@@ -27,17 +27,73 @@ struct Fixture {
 }
 
 /// A repository whose `main` declares the migration registry an ordered-set
-/// merge, so replays onto it read the same landing rules production does.
-fn fixture(bin: &str) -> Fixture {
+/// merge, so replays onto it read the same landing rules production does, with
+/// its store and a main-line workspace (plus the branch's workspace when
+/// `with_branch`), copied from this run's template.
+fn fixture(bin: &str, with_branch: bool) -> (Fixture, PathBuf, Option<PathBuf>) {
     let home = tempfile::tempdir().unwrap();
     let repo = tempfile::tempdir().unwrap();
     let workspaces = tempfile::tempdir().unwrap();
-    let registry = repo.path().join(MIGRATIONS);
+    let jj = crate::jj::environment(bin, home.path());
+    // Where an orchestrator configured at `home` looks for this repo's store.
+    let store = crate::jj::project_store_dir(home.path(), repo.path());
+    let main_ws = workspaces.path().join("main-line");
+    let branch_ws = with_branch.then(|| workspaces.path().join("replay"));
+    cairn_vcs::jj::testing::VcsTemplate::get(
+        bin,
+        &format!(
+            "cairn_core::orchestrator::base_advance::replay_requests_corpus::fixture \
+             with_branch={with_branch}"
+        ),
+        false,
+        1 + usize::from(with_branch),
+        |jj, layout| {
+            build_repository(&layout.repo);
+            crate::jj::ensure_project_store(jj, &layout.store, &layout.repo).unwrap();
+            crate::jj::add_workspace(
+                jj,
+                &layout.store,
+                &layout.workspaces[0],
+                MAIN_LINE,
+                "main",
+                None,
+            )
+            .unwrap();
+            if let Some(branch_ws) = layout.workspaces.get(1) {
+                crate::jj::add_workspace(jj, &layout.store, branch_ws, BRANCH, "main", None)
+                    .unwrap();
+            }
+        },
+    )
+    .materialize(&cairn_vcs::jj::testing::VcsLayout {
+        repo: repo.path().to_path_buf(),
+        store: store.clone(),
+        origin: None,
+        workspaces: std::iter::once(main_ws.clone())
+            .chain(branch_ws.clone())
+            .collect(),
+    });
+    let fixture = Fixture {
+        home: home.path().to_path_buf(),
+        repo: repo.path().to_path_buf(),
+        _home: home,
+        _repo: repo,
+        workspaces,
+        jj,
+        store,
+    };
+    (fixture, main_ws, branch_ws)
+}
+
+/// The project checkout itself: the migration registry, its migrations, and
+/// the landing config, committed as `main`.
+fn build_repository(repo: &Path) {
+    let registry = repo.join(MIGRATIONS);
     std::fs::create_dir_all(registry.parent().unwrap()).unwrap();
-    std::fs::create_dir_all(repo.path().join("src-tauri/turso_migrations")).unwrap();
-    std::fs::create_dir_all(cairn_config::project_source::library_dir(repo.path())).unwrap();
+    std::fs::create_dir_all(repo.join("src-tauri/turso_migrations")).unwrap();
+    std::fs::create_dir_all(cairn_config::project_source::library_dir(repo)).unwrap();
     std::fs::write(
-        cairn_config::project_source::live_config_path(repo.path()),
+        cairn_config::project_source::live_config_path(repo),
         "landing:\n  merge:\n    - paths: [src-tauri/os/cairn-db/src/storage/migrations.rs]\n      kind: ordered-set\n",
     )
     .unwrap();
@@ -48,8 +104,7 @@ fn fixture(bin: &str) -> Fixture {
     .unwrap();
     for stem in ["0227_before", "0229_after"] {
         std::fs::write(
-            repo.path()
-                .join(format!("src-tauri/turso_migrations/{stem}.sql")),
+            repo.join(format!("src-tauri/turso_migrations/{stem}.sql")),
             format!("-- {stem}\n"),
         )
         .unwrap();
@@ -57,7 +112,7 @@ fn fixture(bin: &str) -> Fixture {
     let git = |args: &[&str]| {
         let out = crate::env::git()
             .args(args)
-            .current_dir(repo.path())
+            .current_dir(repo)
             .output()
             .unwrap();
         assert!(
@@ -71,20 +126,6 @@ fn fixture(bin: &str) -> Fixture {
     git(&["config", "user.name", "Cairn tests"]);
     git(&["add", "-A"]);
     git(&["commit", "-q", "-m", "base"]);
-
-    let jj = crate::jj::environment(bin, home.path());
-    // Where an orchestrator configured at `home` looks for this repo's store.
-    let store = crate::jj::project_store_dir(home.path(), repo.path());
-    crate::jj::ensure_project_store(&jj, &store, repo.path()).unwrap();
-    Fixture {
-        home: home.path().to_path_buf(),
-        repo: repo.path().to_path_buf(),
-        _home: home,
-        _repo: repo,
-        workspaces,
-        jj,
-        store,
-    }
 }
 
 fn text_at(fx: &Fixture, revision: &str, path: &str) -> String {
@@ -124,15 +165,16 @@ async fn replay_harness(bin: &str, name: &str, base_files: &[(&str, &str)]) -> R
     use crate::services::testing::TestServicesBuilder;
     use crate::storage::SearchIndex;
 
-    let fx = fixture(bin);
-    let main_ws = fx.workspaces.path().join("main-line");
-    crate::jj::add_workspace(&fx.jj, &fx.store, &main_ws, MAIN_LINE, "main", None).unwrap();
-    if !base_files.is_empty() {
+    // With no base files the branch is cut from the template's own `main`, so
+    // its workspace comes with the template; otherwise it is cut after them.
+    let (fx, main_ws, branch_ws) = fixture(bin, base_files.is_empty());
+    let branch_ws = branch_ws.unwrap_or_else(|| {
         let base = commit(&fx, &main_ws, MAIN_LINE, base_files, "base files");
         set_main(&fx, &base);
-    }
-    let branch_ws = fx.workspaces.path().join("replay");
-    crate::jj::add_workspace(&fx.jj, &fx.store, &branch_ws, BRANCH, "main", None).unwrap();
+        let branch_ws = fx.workspaces.path().join("replay");
+        crate::jj::add_workspace(&fx.jj, &fx.store, &branch_ws, BRANCH, "main", None).unwrap();
+        branch_ws
+    });
 
     let db = Arc::new(crate::storage::migrated_test_db(name).await);
     let repo = fx.repo.to_string_lossy().replace('\'', "''");

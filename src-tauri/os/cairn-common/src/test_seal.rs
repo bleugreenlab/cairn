@@ -24,6 +24,11 @@
 //! shell, seals itself. Each test binary calls [`seal_process`] from a
 //! constructor that runs before `main`, because a test that resolved a home
 //! before the seal moved it would keep the live one.
+//!
+//! The seal is also what test processes share: [`shared_cache_root`] names the
+//! run-wide directory where [`publish_shared`] keeps immutable entries (a
+//! pinned jj snapshot, a git and jj fixture template) that every process of
+//! the run reuses and the runner deletes with the seal.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -165,6 +170,121 @@ pub fn socket_fixture_base_within(temp: &Path, seal_root: Option<&Path>) -> Opti
         .take_while(|dir| dir.starts_with(floor))
         .find(|dir| dir.as_os_str().len() + FIXTURE_RESERVE <= SOCKET_PATH_MAX)
         .map(Path::to_path_buf)
+}
+
+/// The directory every test process of one run shares for immutable,
+/// content-keyed caches, such as a pinned tool snapshot or a fixture template.
+///
+/// Under the Rust test runner that is the run's sealed temp directory, which
+/// the runner hands every process it starts and deletes when the run ends, so
+/// an entry is shared by the whole run and outlives none of it. A process that
+/// sealed itself has a root of its own, removed when it exits. See
+/// [`shared_cache_root_within`] for the rule.
+pub fn shared_cache_root() -> PathBuf {
+    let seal_root = std::env::var_os(SEALED_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    shared_cache_root_within(&std::env::temp_dir(), seal_root.as_deref())
+}
+
+/// The pure rule behind [`shared_cache_root`]: `temp` when it lies inside the
+/// seal, otherwise the seal's own temp directory, and `temp` only when there
+/// is no seal at all.
+///
+/// Never `/tmp` or any other host-wide root. A confined Linux cell grants writes
+/// only inside the tree its seal was created in, and a cache there would also
+/// outlive the run that filled it.
+pub fn shared_cache_root_within(temp: &Path, seal_root: Option<&Path>) -> PathBuf {
+    match seal_root {
+        Some(root) if temp.starts_with(root) => temp.to_path_buf(),
+        Some(root) => Seal::at(root.to_path_buf()).temp,
+        None => temp.to_path_buf(),
+    }
+}
+
+/// A hex SHA-256 over `parts`, each length-prefixed so that no two different
+/// part lists share a key. The name a [`publish_shared`] entry is keyed by.
+pub fn cache_key<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part);
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+/// Find the shared cache entry `root/name`, or publish it: `build` creates a
+/// file or directory at the path it is given, which is then renamed into place
+/// whole, so a reader that finds the entry always finds it complete.
+///
+/// Builders take an exclusive lock on `root/<name>.lock` first, so of the test
+/// processes that need an entry at once, one builds it while the rest wait and
+/// then use it. The lock is released when its holder exits, so a builder that
+/// dies leaves the next one free to start; its partial staging path is left
+/// for the run's scratch removal.
+///
+/// An entry is immutable once published and no test may delete one, because a
+/// process beside it may be executing or copying it. Key `name` by everything
+/// the entry's contents depend on ([`cache_key`]); the entry goes when the
+/// run's seal root does.
+pub fn publish_shared(
+    root: &Path,
+    name: &str,
+    build: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<PathBuf> {
+    let published = root.join(name);
+    if published.exists() {
+        return Ok(published);
+    }
+    std::fs::create_dir_all(root)?;
+    // Held until this function returns; dropping the file releases the lock.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join(format!("{name}.lock")))?;
+    lock.lock()?;
+    if published.exists() {
+        return Ok(published);
+    }
+
+    let staging = root.join(format!(".{name}.{}", unique_suffix()));
+    let remove_staging = |path: &Path| {
+        let _ = std::fs::remove_dir_all(path).or_else(|_| std::fs::remove_file(path));
+    };
+    if let Err(error) = build(&staging) {
+        remove_staging(&staging);
+        return Err(error);
+    }
+    match std::fs::rename(&staging, &published) {
+        Ok(()) => Ok(published),
+        // Someone published without the lock; theirs is complete, so it wins
+        // and only this builder's private staging copy goes.
+        Err(_) if published.exists() => {
+            remove_staging(&staging);
+            Ok(published)
+        }
+        Err(error) => {
+            remove_staging(&staging);
+            Err(error)
+        }
+    }
+}
+
+/// Unique among this host's processes and this process's calls.
+fn unique_suffix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "building-{}-{nanos:x}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 fn temp_candidates() -> Vec<PathBuf> {
@@ -369,6 +489,89 @@ mod tests {
             None,
             "without a seal only the temp directory itself is known writable"
         );
+    }
+
+    /// The cache is shared through the sealed temp directory, never a host root.
+    #[test]
+    fn the_shared_cache_stays_inside_the_seal() {
+        let root = PathBuf::from("/cell/cairn-rust-tests-nextest-AbC123");
+        assert_eq!(
+            shared_cache_root_within(&root.join("tmp"), Some(&root)),
+            root.join("tmp")
+        );
+        assert_eq!(
+            shared_cache_root_within(Path::new("/tmp"), Some(&root)),
+            root.join("tmp"),
+            "a temp directory moved outside the seal gives way to the seal's own"
+        );
+        assert_eq!(
+            shared_cache_root_within(Path::new("/var/folders/T"), None),
+            PathBuf::from("/var/folders/T")
+        );
+    }
+
+    #[test]
+    fn cache_keys_separate_part_boundaries() {
+        let key = |parts: &[&str]| cache_key(parts.iter().map(|part| part.as_bytes()));
+        assert_eq!(key(&["a", "bc"]), key(&["a", "bc"]));
+        assert_ne!(key(&["a", "bc"]), key(&["ab", "c"]));
+        assert_eq!(key(&[]).len(), 64);
+    }
+
+    #[test]
+    fn concurrent_publishers_build_one_entry_and_leave_no_staging() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = tempfile::tempdir().unwrap();
+        let builds = AtomicUsize::new(0);
+        let entries: Vec<PathBuf> = std::thread::scope(|scope| {
+            let callers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        publish_shared(root.path(), "entry", |staging| {
+                            builds.fetch_add(1, Ordering::SeqCst);
+                            // Long enough that every caller arrives mid-build.
+                            std::thread::sleep(std::time::Duration::from_millis(200));
+                            std::fs::create_dir(staging)?;
+                            std::fs::write(staging.join("file"), b"built")
+                        })
+                        .unwrap()
+                    })
+                })
+                .collect();
+            callers
+                .into_iter()
+                .map(|caller| caller.join().unwrap())
+                .collect()
+        });
+        for entry in &entries {
+            assert_eq!(entry, &root.path().join("entry"));
+            assert_eq!(std::fs::read(entry.join("file")).unwrap(), b"built");
+        }
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        let mut names: Vec<String> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["entry", "entry.lock"], "no staging path is left");
+    }
+
+    #[test]
+    fn a_failed_build_publishes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let error = publish_shared(root.path(), "entry", |staging| {
+            std::fs::create_dir(staging)?;
+            Err(std::io::Error::other("builder failed"))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "builder failed");
+        assert!(!root.path().join("entry").exists());
+        let built = publish_shared(root.path(), "entry", |staging| {
+            std::fs::write(staging, b"second try")
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(built).unwrap(), b"second try");
     }
 
     #[test]

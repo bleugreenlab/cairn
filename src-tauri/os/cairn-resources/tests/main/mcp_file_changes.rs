@@ -1285,6 +1285,28 @@ fn assert_successful_change(report: &serde_json::Value, applied_count: usize) {
     );
 }
 
+/// The builder branch every [`ChangeTestRepo`] workspace is provisioned on.
+const CHANGE_BRANCH: &str = "agent/CHG-1-builder-0";
+
+/// A bare `origin` for `project`, configured as its remote.
+fn init_origin(project: &Path, origin: &Path) {
+    let output = std::process::Command::new("git")
+        .args(["init", "-b", "main", "--bare"])
+        .current_dir(origin)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "bare origin setup failed: {output:?}"
+    );
+    let output = std::process::Command::new("git")
+        .args(["remote", "add", "origin", origin.to_str().unwrap()])
+        .current_dir(project)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "origin setup failed: {output:?}");
+}
+
 struct ChangeTestRepo {
     dir: tempfile::TempDir,
     project: tempfile::TempDir,
@@ -1299,42 +1321,68 @@ impl ChangeTestRepo {
     /// Provision a jj-workspace-backed change test, or `None` to self-skip when
     /// jj is unavailable. The cwd (`dir`) is a real `.jj` workspace over a shared
     /// store backed by a throwaway project git repo.
+    ///
+    /// The default base is the same for every test, so the project, its origin,
+    /// the store and the workspace are copied from this run's template of them
+    /// rather than rebuilt.
     async fn try_new() -> Option<Self> {
-        Self::try_new_on_base(|_| {}).await
+        Self::provision(|project, origin, config, workspace| {
+            let template = cairn_vcs::jj::testing::VcsTemplate::get(
+                &common::pinned_jj_bin().to_string_lossy(),
+                "cairn-resources::mcp_file_changes::ChangeTestRepo::try_new",
+                true,
+                1,
+                |jj, layout| {
+                    let origin = layout.origin.as_deref().unwrap();
+                    init_git_repo(&layout.repo);
+                    init_origin(&layout.repo, origin);
+                    common::provision_jj_workspace_in(
+                        jj,
+                        &layout.store,
+                        &layout.repo,
+                        &layout.workspaces[0],
+                        CHANGE_BRANCH,
+                    );
+                },
+            );
+            template.materialize(&cairn_vcs::jj::testing::VcsLayout {
+                repo: project.to_path_buf(),
+                store: jj::project_store_dir(config, project),
+                origin: Some(origin.to_path_buf()),
+                workspaces: vec![workspace.to_path_buf()],
+            });
+            common::verify_provisioned_jj_workspace(config, project, workspace);
+        })
+        .await
     }
 
     /// [`Self::try_new`] over a base `prepare_base` shapes: it runs in the
     /// project repo before the workspace exists, so what it commits is on the
     /// builder's base commit and in the project's primary checkout alike.
     async fn try_new_on_base(prepare_base: impl FnOnce(&Path)) -> Option<Self> {
+        Self::provision(|project, origin, config, workspace| {
+            init_git_repo(project);
+            prepare_base(project);
+            init_origin(project, origin);
+            common::provision_jj_workspace(config, project, workspace, CHANGE_BRANCH);
+        })
+        .await
+    }
+
+    /// The test around a project, origin, config dir and workspace that
+    /// `provision` fills, after the orchestrator over that config exists.
+    async fn provision(provision: impl FnOnce(&Path, &Path, &Path, &Path)) -> Option<Self> {
         let jj_bin = common::jj_bin()?;
         let dir = tempfile::tempdir().unwrap();
         let project = tempfile::Builder::new()
             .prefix("cairn-change-project-")
             .tempdir()
             .unwrap();
-        init_git_repo(project.path());
-        prepare_base(project.path());
         let origin = tempfile::tempdir().unwrap();
-        let output = std::process::Command::new("git")
-            .args(["init", "-b", "main", "--bare"])
-            .current_dir(origin.path())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "bare origin setup failed: {output:?}"
-        );
-        let output = std::process::Command::new("git")
-            .args(["remote", "add", "origin", origin.path().to_str().unwrap()])
-            .current_dir(project.path())
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "origin setup failed: {output:?}");
         let config = tempfile::tempdir().unwrap();
         let orch = orchestrator_with_config(config.path()).await;
-        let branch = "agent/CHG-1-builder-0";
-        common::provision_jj_workspace(config.path(), project.path(), dir.path(), branch);
+        let branch = CHANGE_BRANCH;
+        provision(project.path(), origin.path(), config.path(), dir.path());
         let project_id =
             common::insert_project_with_repo(&orch.db.local, "chg", project.path()).await;
         cairn_core::projects::library_trust::trust_for_test(&orch.db.local, &project_id).await;

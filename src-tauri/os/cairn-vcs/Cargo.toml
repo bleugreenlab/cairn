@@ -9,7 +9,9 @@ homepage = "https://cairn.computer"
 keywords = ["agent", "orchestration", "vcs"]
 
 [features]
-test-utils = ["cairn-platform/test-utils"]
+# `cairn-common/test-utils` brings `test_seal`, whose run-shared cache the
+# fixture templates in `jj::testing` publish into.
+test-utils = ["cairn-platform/test-utils", "cairn-common/test-utils"]
 
 [dependencies]
 cairn-common = { path = "../cairn-common" }
@@ -51,6 +53,7 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "time"] }
 kstring = "=2.0.2"
 
 [dev-dependencies]
+cairn-common = { path = "../cairn-common", features = ["test-utils"] }
 cairn-platform = { path = "../cairn-platform", features = ["test-utils"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 serial_test = "3"

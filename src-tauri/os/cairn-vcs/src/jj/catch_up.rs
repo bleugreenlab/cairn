@@ -176,10 +176,9 @@ mod tests {
     fn fixture(bin: &str) -> Fixture {
         let home = TempDir::new().unwrap();
         let proj = TempDir::new().unwrap();
-        init_project(proj.path());
         let jj = JjEnv::resolve(bin, home.path());
         let store = home.path().join("jj-stores").join("proj");
-        ensure_project_store(&jj, &store, proj.path()).unwrap();
+        provisioned_project(bin, proj.path(), &store, &[]);
         Fixture {
             _home: home,
             _proj: proj,

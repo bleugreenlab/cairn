@@ -1037,12 +1037,15 @@ mod tests {
         let home = TempDir::new().unwrap();
         let proj = TempDir::new().unwrap();
         let wts = TempDir::new().unwrap();
-        init_project(proj.path());
         let jj = JjEnv::resolve(&bin, home.path());
         let store = home.path().join("jj-stores").join("proj");
-        ensure_project_store(&jj, &store, proj.path()).unwrap();
         let ws = wts.path().join("feature");
-        add_workspace(&jj, &store, &ws, FEATURE, "main", None).unwrap();
+        provisioned_project(
+            &bin,
+            proj.path(),
+            &store,
+            &[(std::path::Path::new(&ws), FEATURE)],
+        );
         std::fs::write(ws.join("feature.rs"), "feature\n").unwrap();
         seal(&jj, &ws, "feature work", None).unwrap();
         let main = bookmark_commit(&jj, &store, "main").unwrap();

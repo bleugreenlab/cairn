@@ -11,13 +11,16 @@ fn seal_amend_converts_when_branch_has_no_owned_commit() {
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
     let wts = TempDir::new().unwrap();
-    init_project(proj.path());
     let jj = JjEnv::resolve(&bin, home.path());
     let store = home.path().join("jj-stores").join("proj");
-    ensure_project_store(&jj, &store, proj.path()).unwrap();
     let branch = "agent/cairn-1-builder-0";
     let ws = wts.path().join("job");
-    add_workspace(&jj, &store, &ws, branch, "main", None).unwrap();
+    provisioned_project(
+        &bin,
+        proj.path(),
+        &store,
+        &[(std::path::Path::new(&ws), branch)],
+    );
     let base = bookmark_commit(&jj, &ws, "main").unwrap();
     write_base_marker(&ws, "main", &base).unwrap();
 
@@ -105,10 +108,9 @@ fn sweep_fixture(bin: &str) -> SweepFixture {
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
     let wts = TempDir::new().unwrap();
-    init_project(proj.path());
     let jj = JjEnv::resolve(bin, home.path());
     let store = home.path().join("jj-stores").join("proj");
-    ensure_project_store(&jj, &store, proj.path()).unwrap();
+    provisioned_project(bin, proj.path(), &store, &[]);
     SweepFixture {
         _home: home,
         _proj: proj,
@@ -341,10 +343,9 @@ fn a_seal_whose_export_is_refused_rolls_back_and_reports_the_unpublished_commit(
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
     let wts = TempDir::new().unwrap();
-    init_project(proj.path());
     let jj = JjEnv::resolve(&bin, home.path());
     let store = home.path().join("jj-stores").join("proj");
-    ensure_project_store(&jj, &store, proj.path()).unwrap();
+    provisioned_project(&bin, proj.path(), &store, &[]);
 
     let branch = "agent/CAIRN-3280-builder-0";
     let ws = wts.path().join("job");
@@ -414,10 +415,9 @@ fn a_seal_in_a_checkout_cairn_does_not_own_commits_and_publishes_nothing() {
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
     let wts = TempDir::new().unwrap();
-    init_project(proj.path());
     let jj = JjEnv::resolve(&bin, home.path());
     let store = home.path().join("jj-stores").join("proj");
-    ensure_project_store(&jj, &store, proj.path()).unwrap();
+    provisioned_project(&bin, proj.path(), &store, &[]);
 
     let branch = "agent/CAIRN-3280-builder-1";
     let ws = wts.path().join("job");
@@ -530,10 +530,9 @@ fn import_waits_for_a_held_then_released_packed_refs_lock() {
     };
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
-    init_project(proj.path());
     let jj = JjEnv::resolve(&bin, home.path());
     let store = home.path().join("jj-stores").join("proj");
-    ensure_project_store(&jj, &store, proj.path()).unwrap();
+    provisioned_project(&bin, proj.path(), &store, &[]);
     let advanced = advance_project(proj.path());
     git(proj.path(), &["pack-refs", "--all"]);
 
@@ -565,12 +564,11 @@ fn marker_failure_rolls_back_new_workspace_registration_bookmark_and_path() {
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
     let wts = TempDir::new().unwrap();
-    init_project(proj.path());
     let jj = JjEnv::resolve(&bin, home.path());
     let store = home.path().join("jj-stores").join("proj");
-    ensure_project_store(&jj, &store, proj.path()).unwrap();
     let branch = "agent/CAIRN-2924-marker-failure";
     let ws = wts.path().join("job");
+    provisioned_project(&bin, proj.path(), &store, &[]);
 
     let error = add_workspace_with_marker_writer(
         &jj,
@@ -594,11 +592,10 @@ fn marker_failure_preserves_preexisting_branch_bookmark() {
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
     let wts = TempDir::new().unwrap();
-    init_project(proj.path());
     let jj = JjEnv::resolve(&bin, home.path());
     let store = home.path().join("jj-stores").join("proj");
-    ensure_project_store(&jj, &store, proj.path()).unwrap();
     let branch = "agent/CAIRN-2924-existing-bookmark";
+    provisioned_project(&bin, proj.path(), &store, &[]);
     jj.run(
         &store,
         &["bookmark", "create", branch, "-r", "main"],
@@ -738,10 +735,9 @@ fn list_files_enumerates_jj_workspace_tracked_files() {
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
     let wts = TempDir::new().unwrap();
-    init_project(proj.path());
     let jj = JjEnv::resolve(&bin, home.path());
     let store = home.path().join("jj-stores").join("proj");
-    ensure_project_store(&jj, &store, proj.path()).unwrap();
+    provisioned_project(&bin, proj.path(), &store, &[]);
 
     let ws = wts.path().join("job");
     add_workspace(&jj, &store, &ws, "agent/CAIRN-1-builder-0", "main", None).unwrap();
@@ -1004,12 +1000,15 @@ fn read_blobs_returns_sealed_tree_content_without_a_checkout() {
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
     let wts = TempDir::new().unwrap();
-    init_project(proj.path());
     let jj = JjEnv::resolve(&bin, home.path());
     let store = home.path().join("jj-stores").join("proj");
-    ensure_project_store(&jj, &store, proj.path()).unwrap();
     let ws = wts.path().join("a");
-    add_workspace(&jj, &store, &ws, "agent/CAIRN-1-builder-0", "main", None).unwrap();
+    provisioned_project(
+        &bin,
+        proj.path(),
+        &store,
+        &[(std::path::Path::new(&ws), "agent/CAIRN-1-builder-0")],
+    );
 
     let manifest = "[package]\nname = \"probe\"\n";
     std::fs::write(ws.join("Cargo.toml"), manifest).unwrap();
@@ -1052,10 +1051,9 @@ fn merge_sides_read_in_process_match_the_jj_reader() {
     };
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
-    init_project(proj.path());
     let jj = JjEnv::resolve(&bin, home.path());
     let store = home.path().join("jj-stores").join("proj");
-    ensure_project_store(&jj, &store, proj.path()).unwrap();
+    provisioned_project(&bin, proj.path(), &store, &[]);
     let commit = |parents: &[&str], files: &[(&str, Option<&[u8]>)]| {
         let mut args = vec!["new"];
         args.extend(parents);
@@ -1163,10 +1161,9 @@ fn a_whole_file_restore_that_would_drop_incoming_work_is_detected_and_remediable
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
     let wts = TempDir::new().unwrap();
-    init_project(proj.path());
     let jj = JjEnv::resolve(&bin, home.path());
     let store = home.path().join("jj-stores").join("proj");
-    ensure_project_store(&jj, &store, proj.path()).unwrap();
+    provisioned_project(&bin, proj.path(), &store, &[]);
 
     let advance_main = |content: &str, message: &str| {
         jj.run(&store, &["new", "main"], "new on main").unwrap();
@@ -1343,10 +1340,9 @@ fn setup_divergence_fixture(bin: &str) -> DivergenceFixture {
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
     let wts = TempDir::new().unwrap();
-    init_project(proj.path());
     let jj = JjEnv::resolve(bin, home.path());
     let store = home.path().join("jj-stores").join("proj");
-    ensure_project_store(&jj, &store, proj.path()).unwrap();
+    provisioned_project(bin, proj.path(), &store, &[]);
     add_workspace(
         &jj,
         &store,
@@ -1860,10 +1856,9 @@ fn export_reattaches_detached_main_checkout() {
     };
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
-    init_project(proj.path());
     let jj = JjEnv::resolve(&bin, home.path());
     let store = home.path().join("jj-stores").join("proj");
-    ensure_project_store(&jj, &store, proj.path()).unwrap();
+    provisioned_project(&bin, proj.path(), &store, &[]);
 
     // Precondition: the checkout is attached to main.
     assert_eq!(
@@ -1906,10 +1901,9 @@ fn export_moving_a_non_checkout_branch_leaves_head_attached() {
     };
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
-    init_project(proj.path());
     let jj = JjEnv::resolve(&bin, home.path());
     let store = home.path().join("jj-stores").join("proj");
-    ensure_project_store(&jj, &store, proj.path()).unwrap();
+    provisioned_project(&bin, proj.path(), &store, &[]);
 
     let main_before = git_stdout(proj.path(), &["rev-parse", "main"]);
 
@@ -1959,10 +1953,9 @@ fn export_leaves_preexisting_detached_head_alone() {
     };
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
-    init_project(proj.path());
     let jj = JjEnv::resolve(&bin, home.path());
     let store = home.path().join("jj-stores").join("proj");
-    ensure_project_store(&jj, &store, proj.path()).unwrap();
+    provisioned_project(&bin, proj.path(), &store, &[]);
 
     // The user detaches HEAD themselves before any export.
     git(proj.path(), &["checkout", "--detach", "HEAD"]);
@@ -2004,10 +1997,9 @@ fn export_with_dirty_tree_leaves_head_detached_and_preserves_edits() {
     };
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
-    init_project(proj.path());
     let jj = JjEnv::resolve(&bin, home.path());
     let store = home.path().join("jj-stores").join("proj");
-    ensure_project_store(&jj, &store, proj.path()).unwrap();
+    provisioned_project(&bin, proj.path(), &store, &[]);
 
     // Uncommitted edit to a tracked file (not the regenerable-lockfile allowlist).
     std::fs::write(proj.path().join("shared.rs"), "UNCOMMITTED USER WORK\n").unwrap();
@@ -2091,12 +2083,15 @@ fn scoped_dirty_measures_whole_and_scoped_paths() {
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
     let wts = TempDir::new().unwrap();
-    init_project(proj.path());
     let jj = JjEnv::resolve(&bin, home.path());
     let store = home.path().join("jj-stores").join("proj");
-    ensure_project_store(&jj, &store, proj.path()).unwrap();
     let ws = wts.path().join("w");
-    add_workspace(&jj, &store, &ws, "agent/cairn-1-builder-0", "main", None).unwrap();
+    provisioned_project(
+        &bin,
+        proj.path(),
+        &store,
+        &[(std::path::Path::new(&ws), "agent/cairn-1-builder-0")],
+    );
 
     // Clean working copy: nothing dirty either way.
     assert!(!scoped_dirty(&jj, &ws, &[]).unwrap());
@@ -2141,10 +2136,9 @@ fn seal_paths_commits_path_with_fileset_metacharacters() {
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
     let wts = TempDir::new().unwrap();
-    init_project(proj.path());
     let jj = JjEnv::resolve(&bin, home.path());
     let store = home.path().join("jj-stores").join("proj");
-    ensure_project_store(&jj, &store, proj.path()).unwrap();
+    provisioned_project(&bin, proj.path(), &store, &[]);
 
     let ws = wts.path().join("job");
     add_workspace(&jj, &store, &ws, "agent/cairn-2019-builder-0", "main", None).unwrap();
@@ -2210,10 +2204,9 @@ fn resolve_base_rev_prefers_project_git_sha() {
     };
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
-    init_project(proj.path());
     let jj = JjEnv::resolve(&bin, home.path());
     let store = home.path().join("jj-stores").join("proj");
-    ensure_project_store(&jj, &store, proj.path()).unwrap();
+    provisioned_project(&bin, proj.path(), &store, &[]);
 
     let expected = git_stdout(proj.path(), &["rev-parse", "main"]);
     let got = resolve_base_rev(&jj, &store, "main", rev_parse_closure(proj.path()));
@@ -2233,10 +2226,9 @@ fn resolve_base_rev_keeps_store_only_bookmark() {
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
     let wts = TempDir::new().unwrap();
-    init_project(proj.path());
     let jj = JjEnv::resolve(&bin, home.path());
     let store = home.path().join("jj-stores").join("proj");
-    ensure_project_store(&jj, &store, proj.path()).unwrap();
+    provisioned_project(&bin, proj.path(), &store, &[]);
 
     // A bookmark that lives only in the shared store, never as a git ref in
     // the project repo — the shape of an unsealed coordinator branch.
@@ -2277,10 +2269,9 @@ fn resolve_base_rev_falls_back_to_repo_head() {
     };
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
-    init_project(proj.path());
     let jj = JjEnv::resolve(&bin, home.path());
     let store = home.path().join("jj-stores").join("proj");
-    ensure_project_store(&jj, &store, proj.path()).unwrap();
+    provisioned_project(&bin, proj.path(), &store, &[]);
 
     let head = git_stdout(proj.path(), &["rev-parse", "HEAD"]);
     let got = resolve_base_rev(
@@ -2352,10 +2343,9 @@ fn seal_amend_squashes_in_unmanaged_unbookmarked_checkout() {
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
     let wts = TempDir::new().unwrap();
-    init_project(proj.path());
     let jj = JjEnv::resolve(&bin, home.path());
     let store = home.path().join("jj-stores").join("proj");
-    ensure_project_store(&jj, &store, proj.path()).unwrap();
+    provisioned_project(&bin, proj.path(), &store, &[]);
 
     let branch = "agent/cairn-1-builder-0";
     let ws = wts.path().join("job");
@@ -2710,10 +2700,9 @@ fn reconcile_is_a_clean_noop_without_a_remote() {
     };
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
-    init_project(proj.path());
     let jj = JjEnv::resolve(&bin, home.path());
     let store = home.path().join("jj-stores").join("proj");
-    ensure_project_store(&jj, &store, proj.path()).unwrap();
+    provisioned_project(&bin, proj.path(), &store, &[]);
 
     assert_eq!(
         reconcile_tracked_bookmark(&jj, &store, "main").unwrap(),
@@ -3470,12 +3459,11 @@ fn the_verified_export_refuses_a_bookmark_on_a_tree_carrying_conflict_scaffoldin
     };
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
-    init_project(proj.path());
     let jj = JjEnv::resolve(&bin, home.path());
     let store = home.path().join("jj-stores").join("proj");
-    ensure_project_store(&jj, &store, proj.path()).unwrap();
     let branch = "agent/cairn-5171-export-0";
     let branch_ref = format!("refs/heads/{branch}");
+    provisioned_project(&bin, proj.path(), &store, &[]);
 
     // A clean commit exports, so the guard is not refusing everything.
     jj.run(&store, &["new", "main", "-m", "clean"], "new clean")
@@ -4039,10 +4027,9 @@ fn update_stale_reconciles_every_staleness_state_the_store_can_reach() {
     };
     let home = TempDir::new().unwrap();
     let project = TempDir::new().unwrap();
-    init_project(project.path());
     let jj = JjEnv::resolve(&bin, home.path());
     let store = home.path().join("jj-stores").join("project");
-    ensure_project_store(&jj, &store, project.path()).unwrap();
+    provisioned_project(&bin, project.path(), &store, &[]);
 
     // State 1: `@` rewritten out from under the disk by an `--ignore-working-copy`
     // rebase. This is the shape Cairn's own store traffic produces.
@@ -4156,10 +4143,9 @@ async fn three_successive_publications_each_reach_the_backing_branch_ref() {
     };
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
-    init_project(proj.path());
     let jj = JjEnv::resolve(&bin, home.path());
     let store = home.path().join("jj-stores").join("proj");
-    ensure_project_store(&jj, &store, proj.path()).unwrap();
+    provisioned_project(&bin, proj.path(), &store, &[]);
 
     let branch = "agent/cairn-3270-coordinator-0";
     let base = bookmark_commit(&jj, &store, "main").unwrap();
@@ -4701,13 +4687,16 @@ fn replay_lock_fixture(bin: &str) -> ReplayLockFixture {
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
     let wts = TempDir::new().unwrap();
-    init_project(proj.path());
     let jj = JjEnv::resolve(bin, home.path());
     let store = home.path().join("jj-stores").join("proj");
-    ensure_project_store(&jj, &store, proj.path()).unwrap();
     let branch = "agent/cairn-4994-builder-0";
     let ws = wts.path().join("job");
-    add_workspace(&jj, &store, &ws, branch, "main", None).unwrap();
+    provisioned_project(
+        bin,
+        proj.path(),
+        &store,
+        &[(std::path::Path::new(&ws), branch)],
+    );
     std::fs::write(ws.join("agent.rs"), "agent work\n").unwrap();
     seal(&jj, &ws, "agent work", None).unwrap();
     advance_project(proj.path());
@@ -4825,10 +4814,9 @@ fn publication_refuses_a_branch_that_is_only_empty_commits() {
     let Some(bin) = jj_bin() else { return };
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
-    init_project(proj.path());
     let jj = JjEnv::resolve(&bin, home.path());
     let store = home.path().join("jj-stores").join("proj");
-    ensure_project_store(&jj, &store, proj.path()).unwrap();
+    provisioned_project(&bin, proj.path(), &store, &[]);
 
     let branch = "agent/cairn-5603-builder-0";
     jj.run(
@@ -5029,10 +5017,9 @@ fn a_read_pinned_to_an_operation_never_settles_divergent_heads() {
     };
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
-    init_project(proj.path());
     let jj = JjEnv::resolve(&bin, home.path());
     let store = home.path().join("jj-stores").join("proj");
-    ensure_project_store(&jj, &store, proj.path()).unwrap();
+    provisioned_project(&bin, proj.path(), &store, &[]);
     let op_heads = || {
         std::fs::read_dir(
             store

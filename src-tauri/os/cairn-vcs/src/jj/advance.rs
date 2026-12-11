@@ -7083,10 +7083,9 @@ mod tests {
         let home = TempDir::new().unwrap();
         let proj = TempDir::new().unwrap();
         let wts = TempDir::new().unwrap();
-        init_project(proj.path());
         let jj = JjEnv::resolve(&bin, home.path());
         let store = home.path().join("jj-stores").join("proj");
-        ensure_project_store(&jj, &store, proj.path()).unwrap();
+        provisioned_project(&bin, proj.path(), &store, &[]);
 
         let branch = "agent/cairn-5326-builder-0";
         let at = format!("bookmarks(exact:{branch:?})");
@@ -7701,10 +7700,9 @@ mod tests {
         let Some(bin) = jj_bin() else { return };
         let home = TempDir::new().unwrap();
         let project = TempDir::new().unwrap();
-        init_project(project.path());
         let jj = JjEnv::resolve(&bin, home.path());
         let store = home.path().join("store");
-        ensure_project_store(&jj, &store, project.path()).unwrap();
+        provisioned_project(&bin, project.path(), &store, &[]);
         let run = |args: &[&str]| {
             let mut args = args.to_vec();
             args.push("--ignore-working-copy");
@@ -8166,10 +8164,9 @@ mod tests {
         let Some(bin) = jj_bin() else { return };
         let home = TempDir::new().unwrap();
         let project = TempDir::new().unwrap();
-        init_project(project.path());
         let jj = JjEnv::resolve(&bin, home.path());
         let store = home.path().join("store");
-        ensure_project_store(&jj, &store, project.path()).unwrap();
+        provisioned_project(&bin, project.path(), &store, &[]);
         let run = |args: &[&str]| {
             let mut args = args.to_vec();
             args.push("--ignore-working-copy");

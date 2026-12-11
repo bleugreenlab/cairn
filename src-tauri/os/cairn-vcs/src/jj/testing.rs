@@ -258,6 +258,385 @@ pub fn resolve_jj() -> Option<String> {
         .then_some(bin)
 }
 
+/// The `jj --version` line of `bin`, probed once per binary per process.
+pub fn jj_version(bin: &str) -> String {
+    static VERSIONS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, String>>,
+    > = std::sync::OnceLock::new();
+    let versions = VERSIONS.get_or_init(Default::default);
+    if let Some(version) = versions.lock().unwrap().get(bin) {
+        return version.clone();
+    }
+    let output = cairn_platform::env::command(bin)
+        .arg("--version")
+        .output()
+        .unwrap_or_else(|error| panic!("run {bin} --version: {error}"));
+    assert!(output.status.success(), "{bin} --version: {output:?}");
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    versions
+        .lock()
+        .unwrap()
+        .insert(bin.to_string(), version.clone());
+    version
+}
+
+/// Where one copy of a [`VcsTemplate`] lives: a project's git checkout, the jj
+/// store over it, an optional bare `origin` the checkout names as its remote,
+/// and the store's secondary workspaces, in the order the template built them.
+#[derive(Debug, Clone)]
+pub struct VcsLayout {
+    pub repo: std::path::PathBuf,
+    pub store: std::path::PathBuf,
+    pub origin: Option<std::path::PathBuf>,
+    pub workspaces: Vec<std::path::PathBuf>,
+}
+
+/// A git checkout, jj store, and workspaces built once per test run and copied
+/// into each test that needs that starting point.
+///
+/// Building one fresh (`git init`, a commit, `jj git init`, a `jj workspace
+/// add` or two) costs about a third of a second; copying a built one and
+/// repointing it costs a few tens of milliseconds. nextest runs every test in
+/// its own process, so the built copy is published on disk under the run's
+/// [shared cache](cairn_common::test_seal::shared_cache_root), and every test
+/// gets a private, mutable copy of it: no store is ever shared between tests.
+///
+/// A copy is repointed at its new home exactly where jj and Cairn record
+/// locations: the store's `git_target`, each workspace's `.jj/repo` pointer,
+/// the store's workspace index, the `.jj/cairn-*` markers, and the checkout's
+/// `origin` URL. Everything else in jj's and git's on-disk state is relative or
+/// location-free. Tests of store or workspace creation itself keep calling the
+/// real creation path rather than a template.
+pub struct VcsTemplate {
+    dir: std::path::PathBuf,
+    origin: bool,
+    workspaces: usize,
+}
+
+/// Bump when what a template directory holds, or how a copy is repointed,
+/// changes shape.
+const VCS_TEMPLATE_FORMAT: &str = "cairn-vcs-template/1";
+
+/// Records the absolute directory a template was built in, which the paths
+/// its git config and markers carry are rewritten from.
+const VCS_TEMPLATE_BUILT_AT: &str = "built-at";
+
+impl VcsTemplate {
+    /// The template named `shape`, built by `build` when this run has none yet.
+    ///
+    /// `build` receives a jj environment and a layout whose `repo` (and
+    /// `origin`, when asked for) exist as empty directories; it creates the
+    /// checkout, the store at `store`, and `workspaces` workspaces at the given
+    /// paths. Rename `shape` whenever `build` changes what it creates. The
+    /// cache key also covers the jj version and the running test binary, so a
+    /// rebuilt binary or another jj never reuses an entry.
+    pub fn get(
+        jj_bin: &str,
+        shape: &str,
+        origin: bool,
+        workspaces: usize,
+        build: impl FnOnce(&JjEnv, &VcsLayout),
+    ) -> Self {
+        use cairn_common::test_seal;
+        let version = jj_version(jj_bin);
+        let shape_line = format!("{shape}\norigin={origin}\nworkspaces={workspaces}");
+        let binary = test_binary_identity();
+        let key = test_seal::cache_key([
+            VCS_TEMPLATE_FORMAT.as_bytes(),
+            shape_line.as_bytes(),
+            version.as_bytes(),
+            binary.as_bytes(),
+        ]);
+        let root = test_seal::shared_cache_root().join("cairn-test-vcs-templates");
+        let dir = test_seal::publish_shared(&root, &key, |staging| {
+            std::fs::create_dir(staging)?;
+            let layout = Self::layout_in(staging, origin, workspaces);
+            std::fs::create_dir(&layout.repo)?;
+            if let Some(origin) = &layout.origin {
+                std::fs::create_dir(origin)?;
+            }
+            std::fs::create_dir(staging.join("ws"))?;
+            let home = staging.join("home");
+            build(&JjEnv::with_binary(jj_bin, &home), &layout);
+            // The builder's jj config is not part of any copy.
+            std::fs::remove_dir_all(&home)?;
+            std::fs::write(
+                staging.join(VCS_TEMPLATE_BUILT_AT),
+                staging.to_string_lossy().as_bytes(),
+            )
+        })
+        .unwrap_or_else(|error| panic!("publish the `{shape}` fixture template: {error}"));
+        Self {
+            dir,
+            origin,
+            workspaces,
+        }
+    }
+
+    /// The published template directory. Read-only: other test processes copy
+    /// from it concurrently.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn layout_in(root: &Path, origin: bool, workspaces: usize) -> VcsLayout {
+        VcsLayout {
+            repo: root.join("repo"),
+            store: root.join("store"),
+            origin: origin.then(|| root.join("origin")),
+            workspaces: (0..workspaces)
+                .map(|index| root.join("ws").join(index.to_string()))
+                .collect(),
+        }
+    }
+
+    /// Copy the template into `into` and repoint the copy at its own paths.
+    /// Each destination may be absent or an empty directory.
+    pub fn materialize(&self, into: &VcsLayout) {
+        assert_eq!(
+            into.workspaces.len(),
+            self.workspaces,
+            "the template has {} workspaces",
+            self.workspaces
+        );
+        assert_eq!(
+            into.origin.is_some(),
+            self.origin,
+            "the template's origin and the destination's must agree"
+        );
+        let from = Self::layout_in(&self.dir, self.origin, self.workspaces);
+        let built_at = std::fs::read_to_string(self.dir.join(VCS_TEMPLATE_BUILT_AT))
+            .expect("read the template's build directory");
+        let built = Self::layout_in(Path::new(&built_at), self.origin, self.workspaces);
+
+        copy_tree(&from.repo, &into.repo);
+        copy_tree(&from.store, &into.store);
+        if let (Some(from), Some(into)) = (&from.origin, &into.origin) {
+            copy_tree(from, into);
+        }
+        for (from, into) in from.workspaces.iter().zip(&into.workspaces) {
+            copy_tree(from, into);
+        }
+
+        let repo = std::path::absolute(&into.repo).expect("absolute fixture repo path");
+        // Written the way `jj git init --git-repo` writes it: absolute, the
+        // checkout's own `.git`.
+        std::fs::write(
+            into.store.join(".jj/repo/store/git_target"),
+            repo.join(".git").to_string_lossy().as_bytes(),
+        )
+        .expect("repoint the store's git_target");
+
+        let store_repo = canonical(&into.store.join(".jj").join("repo"));
+        for workspace in &into.workspaces {
+            // Relative to the workspace's `.jj`, as `jj workspace add` writes it.
+            let pointer = relative_path(&canonical(&workspace.join(".jj")), &store_repo);
+            std::fs::write(
+                workspace.join(".jj").join("repo"),
+                pointer.to_string_lossy().as_bytes(),
+            )
+            .expect("repoint a workspace at its store");
+            for marker in std::fs::read_dir(workspace.join(".jj")).unwrap().flatten() {
+                if marker.file_name().to_string_lossy().starts_with("cairn-") {
+                    replace_in_file(&marker.path(), &built.repo, &repo);
+                }
+            }
+        }
+
+        let index = into.store.join(".jj/repo/workspace_store/index");
+        if let Ok(bytes) = std::fs::read(&index) {
+            let built_store_repo = built.store.join(".jj").join("repo");
+            let rewritten = rewrite_workspace_index(&bytes, |path| {
+                let target = lexical_normalize(&built_store_repo.join(path));
+                match built.workspaces.iter().position(|ws| *ws == target) {
+                    Some(index) => relative_path(&store_repo, &canonical(&into.workspaces[index]))
+                        .to_string_lossy()
+                        .into_owned(),
+                    None => path.to_string(),
+                }
+            });
+            std::fs::write(&index, rewritten).expect("repoint the store's workspace index");
+        }
+
+        if let (Some(built_origin), Some(origin)) = (&built.origin, &into.origin) {
+            let origin = std::path::absolute(origin).expect("absolute fixture origin path");
+            replace_in_file(
+                &into.repo.join(".git").join("config"),
+                built_origin,
+                &origin,
+            );
+        }
+    }
+}
+
+/// The running test binary, by path, size and modification time: a rebuilt
+/// binary may build a template differently under the same shape name.
+fn test_binary_identity() -> String {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let metadata = std::fs::metadata(&exe).ok();
+    format!(
+        "{}\n{:?}\n{:?}",
+        exe.display(),
+        metadata.as_ref().map(std::fs::Metadata::len),
+        metadata.and_then(|metadata| metadata.modified().ok())
+    )
+}
+
+fn canonical(path: &Path) -> std::path::PathBuf {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|error| panic!("canonicalize {}: {error}", path.display()))
+}
+
+/// `to` relative to the directory `from`, both absolute. Falls back to `to`
+/// itself when they share no root (another drive on Windows).
+fn relative_path(from: &Path, to: &Path) -> std::path::PathBuf {
+    let from: Vec<_> = from.components().collect();
+    let to_components: Vec<_> = to.components().collect();
+    let common = from
+        .iter()
+        .zip(&to_components)
+        .take_while(|(a, b)| a == b)
+        .count();
+    if common == 0 {
+        return to.to_path_buf();
+    }
+    let mut relative = std::path::PathBuf::new();
+    for _ in common..from.len() {
+        relative.push("..");
+    }
+    for component in &to_components[common..] {
+        relative.push(component.as_os_str());
+    }
+    relative
+}
+
+/// `path` with `.` and `..` resolved by text alone.
+fn lexical_normalize(path: &Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut normalized = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+/// Replace every occurrence of the path `from` in a text file with `to`.
+fn replace_in_file(file: &Path, from: &Path, to: &Path) {
+    let text = std::fs::read_to_string(file)
+        .unwrap_or_else(|error| panic!("read {}: {error}", file.display()));
+    let replaced = text.replace(&*from.to_string_lossy(), &to.to_string_lossy());
+    if replaced != text {
+        std::fs::write(file, replaced)
+            .unwrap_or_else(|error| panic!("write {}: {error}", file.display()));
+    }
+}
+
+/// Copy the tree at `from` into `to`, keeping permissions and, where the copy
+/// is writable, modification times, so jj's working-copy state still matches
+/// the files it describes.
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap_or_else(|error| panic!("create {}: {error}", to.display()));
+    for entry in
+        std::fs::read_dir(from).unwrap_or_else(|error| panic!("read {}: {error}", from.display()))
+    {
+        let entry = entry.unwrap();
+        let source = entry.path();
+        let target = to.join(entry.file_name());
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            copy_tree(&source, &target);
+        } else if kind.is_symlink() {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(std::fs::read_link(&source).unwrap(), &target).unwrap();
+            #[cfg(not(unix))]
+            std::fs::copy(&source, &target).unwrap();
+        } else {
+            std::fs::copy(&source, &target).unwrap_or_else(|error| {
+                panic!("copy {} to {}: {error}", source.display(), target.display())
+            });
+            if let Ok(modified) = entry.metadata().and_then(|metadata| metadata.modified()) {
+                // Git's objects are read-only and their times are irrelevant.
+                let _ = std::fs::File::options()
+                    .write(true)
+                    .open(&target)
+                    .and_then(|file| file.set_modified(modified));
+            }
+        }
+    }
+}
+
+/// Rewrite each workspace path in jj's `workspace_store/index`, a protobuf
+/// whose entries (field 1) each hold a workspace name (field 1) and its path
+/// relative to the repo directory (field 2), every field length-delimited.
+/// Panics on anything else, so a jj that changes the format fails the fixture
+/// loudly instead of leaving a stale path behind.
+fn rewrite_workspace_index(bytes: &[u8], mut path: impl FnMut(&str) -> String) -> Vec<u8> {
+    fn varint(bytes: &[u8], at: &mut usize) -> u64 {
+        let mut value = 0u64;
+        for shift in (0..64).step_by(7) {
+            let byte = *bytes
+                .get(*at)
+                .expect("truncated varint in jj's workspace index");
+            *at += 1;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return value;
+            }
+        }
+        panic!("overlong varint in jj's workspace index")
+    }
+    fn put_varint(out: &mut Vec<u8>, mut value: u64) {
+        while value >= 0x80 {
+            out.push(value as u8 | 0x80);
+            value >>= 7;
+        }
+        out.push(value as u8);
+    }
+    fn fields(bytes: &[u8]) -> Vec<(u64, &[u8])> {
+        let mut at = 0;
+        let mut fields = Vec::new();
+        while at < bytes.len() {
+            let tag = varint(bytes, &mut at);
+            assert_eq!(
+                tag & 7,
+                2,
+                "jj's workspace index has a non-length field {tag}"
+            );
+            let len = varint(bytes, &mut at) as usize;
+            fields.push((tag, &bytes[at..at + len]));
+            at += len;
+        }
+        fields
+    }
+    fn put_field(out: &mut Vec<u8>, tag: u64, value: &[u8]) {
+        put_varint(out, tag);
+        put_varint(out, value.len() as u64);
+        out.extend_from_slice(value);
+    }
+
+    let mut out = Vec::new();
+    for (tag, entry) in fields(bytes) {
+        assert_eq!(tag >> 3, 1, "unexpected field in jj's workspace index");
+        let mut rewritten = Vec::new();
+        for (field, value) in fields(entry) {
+            if field >> 3 == 2 {
+                let old = std::str::from_utf8(value).expect("a UTF-8 workspace path");
+                put_field(&mut rewritten, field, path(old).as_bytes());
+            } else {
+                put_field(&mut rewritten, field, value);
+            }
+        }
+        put_field(&mut out, tag, &rewritten);
+    }
+    out
+}
+
 pub fn git(repo: &Path, args: &[&str]) {
     assert!(
         cairn_platform::env::git()
@@ -282,6 +661,37 @@ pub fn init_project(repo: &Path) {
     std::fs::write(repo.join("shared.rs"), "base\n").unwrap();
     git(repo, &["add", "-A"]);
     git(repo, &["commit", "-q", "-m", "base"]);
+}
+
+/// [`init_project`] at `repo`, [`ensure_project_store`] at `store`, and an
+/// `add_workspace(path, branch, "main")` for each of `workspaces` in order,
+/// copied from this run's template of that shape instead of rebuilt. For tests
+/// whose subject comes after provisioning; a test of the provisioning itself
+/// calls those functions directly.
+pub fn provisioned_project(bin: &str, repo: &Path, store: &Path, workspaces: &[(&Path, &str)]) {
+    let branches: Vec<&str> = workspaces.iter().map(|(_, branch)| *branch).collect();
+    let template = VcsTemplate::get(
+        bin,
+        &format!("cairn_vcs::jj::testing::provisioned_project {branches:?}"),
+        false,
+        branches.len(),
+        |jj, layout| {
+            init_project(&layout.repo);
+            ensure_project_store(jj, &layout.store, &layout.repo).unwrap();
+            for (workspace, branch) in layout.workspaces.iter().zip(&branches) {
+                add_workspace(jj, &layout.store, workspace, branch, "main", None).unwrap();
+            }
+        },
+    );
+    template.materialize(&VcsLayout {
+        repo: repo.to_path_buf(),
+        store: store.to_path_buf(),
+        origin: None,
+        workspaces: workspaces
+            .iter()
+            .map(|(path, _)| path.to_path_buf())
+            .collect(),
+    });
 }
 
 /// Capture trimmed stdout of a git command (test helper).
@@ -408,6 +818,220 @@ mod tests {
                 "an_unresolvable_jj_records_the_calling_test_as_a_jj_skip".to_string(),
                 JJ_UNAVAILABLE_SKIP_REASON.to_string()
             )]
+        );
+    }
+
+    #[test]
+    fn a_workspace_index_rewrite_changes_only_paths() {
+        // Two entries as jj 0.42 writes them: `default` at the store and `w1`.
+        let index = b"\n\x11\n\x07default\x12\x06../../\n\x18\n\x02w1\x12\x12../../../../ws/one";
+        assert_eq!(
+            rewrite_workspace_index(index, str::to_string),
+            index.to_vec()
+        );
+        let moved = rewrite_workspace_index(index, |path| path.replace("ws/one", "elsewhere/w"));
+        let mut seen = Vec::new();
+        rewrite_workspace_index(&moved, |path| {
+            seen.push(path.to_string());
+            path.to_string()
+        });
+        assert_eq!(seen, ["../../", "../../../../elsewhere/w"]);
+    }
+
+    #[test]
+    fn relative_paths_climb_to_the_common_ancestor() {
+        assert_eq!(
+            relative_path(
+                Path::new("/t/ws/a/.jj"),
+                Path::new("/t/home/store/.jj/repo")
+            ),
+            Path::new("../../../home/store/.jj/repo")
+        );
+        assert_eq!(
+            lexical_normalize(Path::new("/t/store/.jj/repo/../../../ws/0")),
+            Path::new("/t/ws/0")
+        );
+    }
+
+    /// Every file under `dir` with its bytes, as one key.
+    fn tree_digest(dir: &Path) -> String {
+        fn walk(root: &Path, dir: &Path, files: &mut Vec<(String, Vec<u8>)>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    walk(root, &path, files);
+                } else {
+                    let name = path
+                        .strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned();
+                    files.push((name, std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(dir, dir, &mut files);
+        files.sort();
+        cairn_common::test_seal::cache_key(
+            files
+                .iter()
+                .flat_map(|(name, bytes)| [name.as_bytes(), bytes.as_slice()]),
+        )
+    }
+
+    struct Sibling {
+        _dirs: [tempfile::TempDir; 3],
+        jj: JjEnv,
+        repo: std::path::PathBuf,
+        store: std::path::PathBuf,
+        ws: std::path::PathBuf,
+    }
+
+    const ISOLATED: &str = "agent/isolated";
+
+    fn sibling(bin: &str, template: &VcsTemplate) -> Sibling {
+        let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+        let [home, repo, workspaces] = &dirs;
+        let store = home.path().join("jj-stores").join("project");
+        let ws = workspaces.path().join("isolated");
+        template.materialize(&VcsLayout {
+            repo: repo.path().to_path_buf(),
+            store: store.clone(),
+            origin: None,
+            workspaces: vec![ws.clone()],
+        });
+        Sibling {
+            jj: JjEnv::with_binary(bin, home.path()),
+            repo: repo.path().to_path_buf(),
+            _dirs: dirs,
+            store,
+            ws,
+        }
+    }
+
+    /// Two copies of one template share nothing: mutating jj operations run in
+    /// both at once land independent histories, each in its own backing git
+    /// repository, and the published template is left byte-for-byte unchanged.
+    #[test]
+    fn sibling_copies_of_a_template_stay_independent_under_parallel_jj_writes() {
+        let Some(bin) = jj_bin() else { return };
+        let template = VcsTemplate::get(
+            &bin,
+            "cairn_vcs::jj::testing::tests isolation",
+            false,
+            1,
+            |jj, layout| {
+                init_project(&layout.repo);
+                ensure_project_store(jj, &layout.store, &layout.repo).unwrap();
+                add_workspace(
+                    jj,
+                    &layout.store,
+                    &layout.workspaces[0],
+                    ISOLATED,
+                    "main",
+                    None,
+                )
+                .unwrap();
+            },
+        );
+        let published = tree_digest(template.dir());
+        let siblings = [sibling(&bin, &template), sibling(&bin, &template)];
+
+        // Raw jj processes, not `JjEnv::run`, whose test-build lock would
+        // serialize the two siblings.
+        let start = std::sync::Barrier::new(siblings.len());
+        let tips: Vec<String> = std::thread::scope(|scope| {
+            let writers: Vec<_> = siblings
+                .iter()
+                .enumerate()
+                .map(|(index, sibling)| {
+                    let start = &start;
+                    let bin = &bin;
+                    scope.spawn(move || {
+                        let jj = |cwd: &Path, args: &[&str]| {
+                            let output = cairn_platform::env::command(bin)
+                                .args(args)
+                                .current_dir(cwd)
+                                .envs(sibling.jj.shell_env())
+                                .output()
+                                .unwrap();
+                            assert!(output.status.success(), "jj {args:?}: {output:?}");
+                            String::from_utf8(output.stdout).unwrap().trim().to_string()
+                        };
+                        std::fs::write(sibling.ws.join(format!("sibling-{index}.rs")), "own\n")
+                            .unwrap();
+                        start.wait();
+                        jj(&sibling.ws, &["commit", "-m", &format!("sibling {index}")]);
+                        jj(&sibling.ws, &["bookmark", "set", ISOLATED, "-r", "@-"]);
+                        jj(&sibling.store, &["git", "export", "--ignore-working-copy"]);
+                        jj(
+                            &sibling.store,
+                            &[
+                                "log",
+                                "-r",
+                                ISOLATED,
+                                "--no-graph",
+                                "-T",
+                                "commit_id",
+                                "--ignore-working-copy",
+                            ],
+                        )
+                    })
+                })
+                .collect();
+            writers
+                .into_iter()
+                .map(|writer| writer.join().unwrap())
+                .collect()
+        });
+
+        assert_ne!(tips[0], tips[1]);
+        for (index, sibling) in siblings.iter().enumerate() {
+            let files = file_list(&sibling.jj, &sibling.store, ISOLATED, "").unwrap();
+            assert_eq!(
+                files,
+                ["shared.rs".to_string(), format!("sibling-{index}.rs")]
+            );
+            let has_commit = |commit: &str| {
+                cairn_platform::env::git()
+                    .args(["cat-file", "-e", &format!("{commit}^{{commit}}")])
+                    .current_dir(&sibling.repo)
+                    .status()
+                    .unwrap()
+                    .success()
+            };
+            assert!(has_commit(&tips[index]), "sibling {index} lost its commit");
+            assert!(
+                !has_commit(&tips[1 - index]),
+                "sibling {index}'s repository holds its sibling's commit"
+            );
+            let git_target =
+                std::fs::read_to_string(sibling.store.join(".jj/repo/store/git_target")).unwrap();
+            assert_eq!(
+                canonical(Path::new(git_target.trim())),
+                canonical(&sibling.repo.join(".git"))
+            );
+            let root = sibling
+                .jj
+                .run(
+                    &sibling.store,
+                    &[
+                        "workspace",
+                        "root",
+                        "--name",
+                        &workspace_name_for_branch(ISOLATED),
+                        "--ignore-working-copy",
+                    ],
+                    "workspace root",
+                )
+                .unwrap();
+            assert_eq!(canonical(Path::new(&root)), canonical(&sibling.ws));
+        }
+        assert_eq!(
+            tree_digest(template.dir()),
+            published,
+            "the published template must never change"
         );
     }
 

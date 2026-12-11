@@ -62,47 +62,70 @@ fn jj_candidate() -> Option<PathBuf> {
     }
 }
 
-/// A process-lifetime snapshot of the real jj executable.
+/// An immutable snapshot of the real jj executable, shared by every test
+/// process of the run.
 ///
 /// Whole-workspace checks can replace their shared sidecar while this integration
 /// binary is running. Resolving that live path once per command creates a TOCTOU
 /// race: `jj --version` succeeds, then `jj git init` fails because the path was
-/// replaced between the two spawns. Copying the executable into an owned tempdir
-/// makes the fixture's toolchain as immutable as its repository and config.
-fn pinned_jj_bin() -> &'static Path {
-    struct PinnedJj {
-        _temp: TempDir,
-        bin: PathBuf,
-    }
-
-    static PINNED: OnceLock<PinnedJj> = OnceLock::new();
+/// replaced between the two spawns. A snapshot makes the fixture's toolchain as
+/// immutable as its repository and config.
+///
+/// nextest runs each test in its own process, so a per-process copy meant
+/// copying (and deleting) the whole ~50 MB executable once per test. The
+/// snapshot is instead published once per run into the seal's shared cache
+/// (`test_seal::publish_shared`), keyed by the executable's `--version` and
+/// the SHA-256 of its bytes, so two different binaries never share an entry.
+/// No test deletes it: other processes may be running it, and the runner
+/// removes it with the run's seal.
+pub fn pinned_jj_bin() -> &'static Path {
+    static PINNED: OnceLock<PathBuf> = OnceLock::new();
     PINNED
         .get_or_init(|| {
+            use cairn_common::test_seal;
+            use std::io::{Read, Write};
+
             let source = jj_candidate()
                 .expect("jj must be provisioned in the build slot or available on PATH");
+            let version = cairn_vcs::jj::testing::jj_version(&source.to_string_lossy());
 
-            // Open before copying. The open handle remains a stable coordinate
-            // even if a platform permits the source directory entry to change.
+            // Read through one open handle, so the bytes hashed are the bytes
+            // published even if the directory entry is replaced meanwhile.
             let mut source_file =
                 std::fs::File::open(&source).expect("open jj executable snapshot");
             let source_permissions = source_file
                 .metadata()
                 .expect("read jj executable metadata")
                 .permissions();
-            let temp = tempdir().expect("create pinned jj directory");
-            let bin = temp.path().join(source.file_name().unwrap_or_default());
-            let mut pinned_file = std::fs::File::create(&bin).expect("create pinned jj executable");
-            std::io::copy(&mut source_file, &mut pinned_file).expect("snapshot jj executable");
-            std::fs::set_permissions(&bin, source_permissions)
-                .expect("preserve jj executable permissions");
-            // Close the destination before executing it. Linux refuses to exec a
-            // file any process still holds open for writing (ETXTBSY, "Text file
-            // busy"), so leaving this handle in scope failed the probe — and with
-            // it every jj-backed test in the binary — on Linux executors.
-            drop(pinned_file);
-            // Closing it is not enough: a thread that forks while the handle is
-            // open gives its child a copy, which holds the file open for writing
-            // until that child execs. The busy error ends when it does.
+            let mut bytes = Vec::new();
+            source_file
+                .read_to_end(&mut bytes)
+                .expect("read jj executable");
+            let key = test_seal::cache_key([version.as_bytes(), bytes.as_slice()]);
+            let name = source.file_name().unwrap_or_default().to_owned();
+            let entry = test_seal::publish_shared(
+                &test_seal::shared_cache_root().join("cairn-test-pinned-jj"),
+                &key,
+                |staging| {
+                    std::fs::create_dir(staging)?;
+                    let mut pinned = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(staging.join(&name))?;
+                    pinned.write_all(&bytes)?;
+                    pinned.set_permissions(source_permissions)?;
+                    // Closed before it is published, let alone executed: Linux
+                    // refuses to exec a file any process holds open for
+                    // writing (ETXTBSY, "Text file busy").
+                    drop(pinned);
+                    Ok(())
+                },
+            )
+            .expect("publish the pinned jj executable");
+            let bin = entry.join(&name);
+            // Closing the handle is not enough: a thread that forked while it
+            // was open gave its child a copy, which holds the file open for
+            // writing until that child execs. The busy error ends when it does.
             let probe = loop {
                 match Command::new(&bin).arg("--version").output() {
                     Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
@@ -118,9 +141,8 @@ fn pinned_jj_bin() -> &'static Path {
             // those calls to the same immutable executable without per-test env
             // mutation.
             std::env::set_var("CAIRN_JJ_BIN", &bin);
-            PinnedJj { _temp: temp, bin }
+            bin
         })
-        .bin
         .as_path()
 }
 
@@ -1931,12 +1953,34 @@ pub fn provision_jj_workspace(
 
     let jj = jj::environment_with_binary(pinned_jj_bin().to_string_lossy(), config_dir);
     let store = jj::project_store_dir(config_dir, project_repo);
-    jj::ensure_project_store(&jj, &store, project_repo).unwrap();
+    provision_jj_workspace_in(&jj, &store, project_repo, ws, branch);
+    verify_provisioned_jj_workspace(config_dir, project_repo, ws)
+}
+
+/// The store and workspace steps of [`provision_jj_workspace`], at an explicit
+/// store path, for a fixture template to build them once and copy them.
+pub fn provision_jj_workspace_in(
+    jj: &jj::JjEnv,
+    store: &Path,
+    project_repo: &Path,
+    ws: &Path,
+    branch: &str,
+) {
+    jj::ensure_project_store(jj, store, project_repo).unwrap();
     let base = head_sha(project_repo);
-    jj::add_workspace(&jj, &store, ws, branch, &base, None).unwrap();
+    jj::add_workspace(jj, store, ws, branch, &base, None).unwrap();
     jj::write_base_marker(ws, "main", &base).unwrap();
     jj::write_project_root_marker(ws, project_repo).unwrap();
+}
 
+/// What [`provision_jj_workspace`] guarantees about the workspace it returns,
+/// checked for one provisioned any way (built or copied from a template).
+pub fn verify_provisioned_jj_workspace(
+    config_dir: &Path,
+    project_repo: &Path,
+    ws: &Path,
+) -> ProvisionedJjWorkspace {
+    let store = jj::project_store_dir(config_dir, project_repo);
     assert!(ws.join(".jj").exists());
     assert!(!ws.join(".git").exists());
     assert_eq!(store, jj::project_store_dir(config_dir, project_repo));

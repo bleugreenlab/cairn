@@ -7049,20 +7049,42 @@ pub mod testing {
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
         let workspaces = tempfile::tempdir().unwrap();
-        std::fs::write(repo.path().join("shared.txt"), "original\n").unwrap();
-        git(repo.path(), &["init", "-q", "-b", "main"]);
-        git(repo.path(), &["config", "user.email", "tests@cairn.local"]);
-        git(repo.path(), &["config", "user.name", "Cairn tests"]);
-        git(repo.path(), &["add", "-A"]);
-        git(repo.path(), &["commit", "-q", "-m", "base"]);
-
         let jj = crate::jj::environment(bin, home.path());
         let store = crate::jj::project_store_dir(home.path(), repo.path());
-        crate::jj::ensure_project_store(&jj, &store, repo.path()).unwrap();
         let main_ws = workspaces.path().join("main-line");
-        crate::jj::add_workspace(&jj, &store, &main_ws, MAIN_LINE, "main", None).unwrap();
         let branch_ws = workspaces.path().join("branch");
-        crate::jj::add_workspace(&jj, &store, &branch_ws, BRANCH, "main", None).unwrap();
+        // `main` holding shared.txt, the store over it, and a workspace each
+        // for the main line and the branch: the same for every test, so it is
+        // built once per run and copied (`VcsTemplate`).
+        cairn_vcs::jj::testing::VcsTemplate::get(
+            bin,
+            "cairn_core::orchestrator::base_advance::preparation::testing::harness",
+            false,
+            2,
+            |jj, layout| {
+                let repo = &layout.repo;
+                std::fs::write(repo.join("shared.txt"), "original\n").unwrap();
+                git(repo, &["init", "-q", "-b", "main"]);
+                git(repo, &["config", "user.email", "tests@cairn.local"]);
+                git(repo, &["config", "user.name", "Cairn tests"]);
+                git(repo, &["add", "-A"]);
+                git(repo, &["commit", "-q", "-m", "base"]);
+                crate::jj::ensure_project_store(jj, &layout.store, repo).unwrap();
+                let [main_ws, branch_ws] = &layout.workspaces[..] else {
+                    unreachable!("two workspaces")
+                };
+                crate::jj::add_workspace(jj, &layout.store, main_ws, MAIN_LINE, "main", None)
+                    .unwrap();
+                crate::jj::add_workspace(jj, &layout.store, branch_ws, BRANCH, "main", None)
+                    .unwrap();
+            },
+        )
+        .materialize(&cairn_vcs::jj::testing::VcsLayout {
+            repo: repo.path().to_path_buf(),
+            store: store.clone(),
+            origin: None,
+            workspaces: vec![main_ws.clone(), branch_ws.clone()],
+        });
 
         let db = Arc::new(crate::storage::migrated_test_db(name).await);
         let repo_sql = repo.path().to_string_lossy().replace('\'', "''");
