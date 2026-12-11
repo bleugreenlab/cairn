@@ -1569,7 +1569,9 @@ fn build_project_checks_section(
          (with test counts) are appended to the committing tool result.\n\
          - `when: review` checks run in the background at every turn-end, re-running the \
          fuller suites. A failing turn-end check wakes this session with the results inlined; \
-         passing results ride along passively into your next turn.\n",
+         passing results ride along passively into your next turn. Once you have handed off, \
+         the wave on your handed-off head is also sent to your reviewer, green or red, so a \
+         reviewer gating a merge on it is woken rather than left to poll your checks.\n",
     );
     if checks
         .values()

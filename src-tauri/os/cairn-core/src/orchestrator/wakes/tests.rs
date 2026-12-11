@@ -979,6 +979,231 @@ async fn one_checks_settlement_is_one_message_per_watcher_however_often_routed()
     assert_eq!(told("j-run").await, 2, "and routing it again is not");
 }
 
+/// One review lane in the shape the settlement snapshot carries it.
+fn handoff_lane(
+    name: &str,
+    state: crate::execution::checks_status::NodeCheckState,
+    observation: Option<&str>,
+) -> crate::execution::checks_status::NodeCheckStatus {
+    crate::execution::checks_status::NodeCheckStatus {
+        observation_id: observation.map(str::to_string),
+        citation: None,
+        job_id: "b".to_string(),
+        request_id: None,
+        name: name.to_string(),
+        state,
+        policy: "advisory".to_string(),
+        when: "review".to_string(),
+        cached: None,
+        duration_ms: None,
+        ran_at: None,
+        passed: None,
+        failed: None,
+        skipped: None,
+        deferred: None,
+        parser: None,
+        complete: None,
+        selection: None,
+        suite_failures: None,
+        failure_names: Vec::new(),
+        output_tail: None,
+        failure_kind: None,
+        suppressed_after: None,
+        executor: None,
+        verified_on: None,
+        notice: None,
+        declared_unverified: None,
+        progress: None,
+        base_attribution: None,
+        evidence: None,
+        plan_audit_note: None,
+    }
+}
+
+fn handoff_snapshot(
+    statuses: Vec<crate::execution::checks_status::NodeCheckStatus>,
+    wave_in_flight: bool,
+) -> crate::execution::checks_settlement::ChecksSnapshot {
+    use crate::execution::checks_settlement::{classify, ChecksSnapshot};
+    ChecksSnapshot {
+        settlement: classify(
+            &statuses,
+            crate::messages::delivery::HeadTurn::Idle,
+            wave_in_flight,
+        ),
+        statuses,
+        terminal_reason: None,
+        wave_state: Some("completed".to_string()),
+        retired: None,
+    }
+}
+
+const HANDOFF_CHECKS: &str = "cairn://p/p/2/1/builder/checks";
+
+fn handoff_wave(head: &str) -> HandoffWave {
+    HandoffWave {
+        issue_uri: CHILD_URI.to_string(),
+        checks_uri: HANDOFF_CHECKS.to_string(),
+        head: head.to_string(),
+        kept_across: Vec::new(),
+    }
+}
+
+/// The handoff-checks messages the child's coordinator `j` has received.
+async fn handoff_messages(db: &LocalDb) -> Vec<String> {
+    db.query_all(
+        "SELECT m.content FROM messages m JOIN message_recipients mr ON mr.message_id = m.id
+          WHERE mr.recipient_run_id = 'j-run' AND m.content LIKE '[Handoff checks settled]%'
+          ORDER BY m.created_at, m.rowid",
+        (),
+        |row| row.text(0),
+    )
+    .await
+    .unwrap()
+}
+
+/// The cairn/8860 sequence. The builder handed off at one head, took a second
+/// turn that moved its head and refreshed its artifact, and the wave on the new
+/// head settled green. The first head's wave was replaced before it settled, so
+/// it is owed nothing; the new head's settlement reaches the coordinator
+/// through the derived parent edge (nobody subscribed, as nobody had for
+/// 8860) exactly once, however many review edges route it, and names the head
+/// and every lane's verdict.
+#[tokio::test(flavor = "current_thread")]
+async fn a_handed_off_heads_green_wave_wakes_its_coordinator_once() {
+    use crate::execution::checks_status::NodeCheckState::{NotApplicable, Passed, Pending};
+
+    let db = migrated_db().await;
+    seed_job(&db).await;
+    seed_child_issue(&db).await;
+    let orch = test_orchestrator(db);
+
+    // The first head's wave, replaced mid-flight: its lanes still owe verdicts
+    // and the successor is in flight, so the reading is moving.
+    let replaced = handoff_snapshot(vec![handoff_lane("rust-tests", Pending, None)], true);
+    assert!(
+        !handoff_wave_due(&replaced),
+        "a replaced head's wave is owed nothing"
+    );
+
+    let green = handoff_snapshot(
+        vec![
+            handoff_lane("rust-tests", Passed, Some("obs-rust")),
+            handoff_lane("migrations", Passed, Some("obs-mig")),
+            handoff_lane("frontend-tests", NotApplicable, None),
+        ],
+        false,
+    );
+    assert!(handoff_wave_due(&green));
+    let wave = handoff_wave("af7994f8892eb430e9b4d8928adb98677a9755aa");
+    for _edge in ["wave released", "artifact refreshed", "PR opened"] {
+        route_handoff_checks(&orch, &wave, &green).await.unwrap();
+    }
+
+    let told = handoff_messages(&orch.db.local).await;
+    assert_eq!(told.len(), 1, "{told:#?}");
+    let message = &told[0];
+    assert!(
+        message.starts_with(
+            "[Handoff checks settled] `p/2` (cairn://p/p/2/1/builder) at head `af7994f8892e` \u{2014} passed"
+        ),
+        "{message}"
+    );
+    assert!(message.contains("- rust-tests [passed]"), "{message}");
+    assert!(message.contains("- migrations [passed]"), "{message}");
+    assert!(message.contains(HANDOFF_CHECKS), "{message}");
+}
+
+/// A red wave is what a merge gate is waiting for as much as a green one, and a
+/// new head is a new fact: its own settlement is its own message.
+#[tokio::test(flavor = "current_thread")]
+async fn a_red_wave_and_each_new_head_are_their_own_wake() {
+    use crate::execution::checks_status::NodeCheckState::{Failed, Passed};
+
+    let db = migrated_db().await;
+    seed_job(&db).await;
+    seed_child_issue(&db).await;
+    let orch = test_orchestrator(db);
+
+    let red = handoff_snapshot(
+        vec![
+            handoff_lane("rust-tests", Failed, Some("obs-red")),
+            handoff_lane("migrations", Passed, Some("obs-mig")),
+        ],
+        false,
+    );
+    let action = route_handoff_checks(&orch, &handoff_wave("1111111111111111"), &red)
+        .await
+        .unwrap();
+    assert_eq!(action, WakeRouteAction::Delivered);
+    let fixed = handoff_snapshot(
+        vec![
+            handoff_lane("rust-tests", Passed, Some("obs-fixed")),
+            handoff_lane("migrations", Passed, Some("obs-mig")),
+        ],
+        false,
+    );
+    route_handoff_checks(&orch, &handoff_wave("2222222222222222"), &fixed)
+        .await
+        .unwrap();
+
+    let told = handoff_messages(&orch.db.local).await;
+    assert_eq!(told.len(), 2, "{told:#?}");
+    assert!(
+        told[0].contains("at head `111111111111` \u{2014} failed"),
+        "{}",
+        told[0]
+    );
+    assert!(told[0].contains("- rust-tests [failed]"), "{}", told[0]);
+    assert!(
+        told[1].contains("at head `222222222222` \u{2014} passed"),
+        "{}",
+        told[1]
+    );
+}
+
+/// A coordinator that muted the child is not woken; the verdict rides along
+/// with its next run, as the artifact's own review wake does. A wave kept across
+/// a base carry says its verdicts stand for the carried head.
+#[tokio::test(flavor = "current_thread")]
+async fn a_muted_reviewer_is_not_woken_and_a_kept_wave_names_its_carry() {
+    use crate::execution::checks_status::NodeCheckState::Passed;
+
+    let db = migrated_db().await;
+    seed_job(&db).await;
+    seed_child_issue(&db).await;
+    db.execute(
+        "INSERT INTO wake_subscriptions(id, job_id, source_kind, source_ref, state, created_by, created_at, updated_at)
+         VALUES('mute', 'j', 'issue', ?1, 'muted', 'agent', 1, 1)",
+        (CHILD_URI.to_string(),),
+    )
+    .await
+    .unwrap();
+    let orch = test_orchestrator(db);
+
+    let green = handoff_snapshot(
+        vec![handoff_lane("rust-tests", Passed, Some("obs-rust"))],
+        false,
+    );
+    let mut wave = handoff_wave("3333333333333333");
+    wave.kept_across = vec!["replay: comparison unchanged".to_string()];
+    let action = route_handoff_checks(&orch, &wave, &green).await.unwrap();
+    assert_eq!(
+        action,
+        WakeRouteAction::Suppressed,
+        "a muted reviewer is told passively, never woken"
+    );
+    let told = handoff_messages(&orch.db.local).await;
+    assert_eq!(told.len(), 1, "{told:#?}");
+    assert!(
+        told[0].contains(
+            "the carry kept its patch (replay: comparison unchanged), so these verdicts stand for the carried head"
+        ),
+        "{}",
+        told[0]
+    );
+}
+
 /// A settled-checks subscription is keyed on the node's canonical `/checks`
 /// URI, so it wakes for that node and no other. The whole point of the
 /// subscription is to let an orchestrator end its turn while a child's suite

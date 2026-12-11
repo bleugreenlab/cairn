@@ -33,6 +33,13 @@ pub(crate) fn format_checks_settled_message(
         snapshot.verdict(),
         snapshot.tally()
     );
+    push_settlement_body(&mut out, snapshot);
+    out
+}
+
+/// What follows a settlement's headline: the lanes, a retired node's note, the
+/// lanes that produced no verdict, and how the wave ended when it did not answer.
+fn push_settlement_body(out: &mut String, snapshot: &ChecksSnapshot) {
     let lanes = snapshot.lane_lines();
     if !lanes.is_empty() {
         out.push_str("\n\n");
@@ -73,7 +80,6 @@ pub(crate) fn format_checks_settled_message(
         out.push_str(if verdictless.is_some() { " " } else { "\n\n" });
         out.push_str(&wave);
     }
-    out
 }
 
 /// The receipt key of one settlement of the lanes at `uri`.
@@ -202,6 +208,168 @@ pub(crate) async fn route_checks_settled_edges_for_issue(orch: &Orchestrator, is
             continue;
         }
         route_checks_settled_edge(orch, &job_id).await;
+    }
+}
+
+/// The fact kind a handed-off head's settled wave reaches its reviewers under.
+/// It is `review` because the verdict is part of the review the artifact asked
+/// for: whoever watches the issue's reviews (its coordinator through the derived
+/// parent edge, or an explicit `review` subscriber) is whoever gates its merge.
+const FACT_KIND_REVIEW: &str = "review";
+
+/// The handed-off head whose review wave a reviewer is told about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HandoffWave {
+    /// The child issue the artifact awaits review on (`cairn://p/KEY/N`).
+    pub(crate) issue_uri: String,
+    /// The producing node's `/checks`.
+    pub(crate) checks_uri: String,
+    /// The commit the wave checked.
+    pub(crate) head: String,
+    /// Each base carry that advanced the branch while the wave ran and kept its
+    /// patch, as the carry describes itself. The verdicts stand for the carried
+    /// head because the change they judge is the same change.
+    pub(crate) kept_across: Vec<String>,
+}
+
+/// Whether a settlement reading is one a reviewer is owed: settled, with lanes
+/// on record, on a node still live. A head replaced before its wave settled
+/// never reads this way, because the replacing wave is armed before the reading
+/// is taken and holds it moving; and a retired node's last word is its
+/// resolution, which reaches the reviewer on its own.
+pub(crate) fn handoff_wave_due(snapshot: &ChecksSnapshot) -> bool {
+    snapshot.settlement.is_settled() && snapshot.retired.is_none() && !snapshot.statuses.is_empty()
+}
+
+/// The reviewer's message: the issue, the node, the head, the verdict and
+/// tally, then every lane with its verdict, so a merge gate is answered
+/// without reading the checks page it links.
+pub(crate) fn format_handoff_checks_message(
+    wave: &HandoffWave,
+    snapshot: &ChecksSnapshot,
+) -> String {
+    let issue = wave
+        .issue_uri
+        .strip_prefix("cairn://p/")
+        .unwrap_or(&wave.issue_uri);
+    let node = wave
+        .checks_uri
+        .strip_suffix("/checks")
+        .unwrap_or(&wave.checks_uri);
+    let head = &wave.head[..wave.head.len().min(12)];
+    let mut out = format!(
+        "[Handoff checks settled] `{issue}` ({node}) at head `{head}` \u{2014} {} ({}). Read {} \
+         for the lanes' own output.",
+        snapshot.verdict(),
+        snapshot.tally(),
+        wave.checks_uri
+    );
+    push_settlement_body(&mut out, snapshot);
+    if !wave.kept_across.is_empty() {
+        out.push_str(&format!(
+            "\n\nThe branch was carried onto a new base while this wave ran, and the carry kept \
+             its patch ({}), so these verdicts stand for the carried head.",
+            wave.kept_across.join("; ")
+        ));
+    }
+    out
+}
+
+/// The receipt key of one handed-off head's settlement: once per recipient for
+/// each head, and again only for a new verdict on it.
+pub(crate) fn handoff_checks_fact_key(wave: &HandoffWave, snapshot: &ChecksSnapshot) -> String {
+    format!(
+        "handoff-checks:{}@{}:{}",
+        wave.checks_uri,
+        wave.head,
+        snapshot.settlement_identity()
+    )
+}
+
+/// Tell the reviewers of a handed-off node what the review wave on its head
+/// settled to, green or red.
+///
+/// Issue-sourced, so the resolver finds the issue's coordinator through the
+/// derived parent edge without anyone subscribing, and an explicit row on the
+/// issue governs it as it governs the artifact's own review wake: a reviewer
+/// who muted the issue has it ride along with their next run rather than waking
+/// them (CAIRN-1900). Keyed by head and settlement, so the wave's release and a
+/// later review edge routing the same reading deliver it once.
+pub(crate) async fn route_handoff_checks(
+    orch: &Orchestrator,
+    wave: &HandoffWave,
+    snapshot: &ChecksSnapshot,
+) -> Result<WakeRouteAction, String> {
+    route_wake(
+        orch,
+        WakeEvent {
+            source: WakeSource::Issue {
+                reference: wave.issue_uri.clone(),
+            },
+            fact_kind: FACT_KIND_REVIEW.to_string(),
+            detail_uri: Some(wave.checks_uri.clone()),
+            delivery: WakeDelivery::Broadcast {
+                message: format_handoff_checks_message(wave, snapshot),
+            },
+            urgency: DeliveryUrgency::Queue,
+            muted: MutedDelivery::RideAlong,
+            fact_key: Some(handoff_checks_fact_key(wave, snapshot)),
+        },
+    )
+    .await
+}
+
+/// The handed-off half of a review evaluation: once `job_id` owns its issue's
+/// reviewable output and the issue is quiescent (the caller's gate), tell the
+/// reviewers what the review wave on its head settled to.
+///
+/// The review evaluation runs both when a wave releases its slot and when a
+/// handoff is made, so this answers both orders: the wave settling after the
+/// artifact wake, and a head whose wave settled before the handoff named it.
+/// A wave released by a newer head arms that head's wave first, so the reading
+/// here is moving and nothing is sent for the replaced head.
+pub(crate) async fn route_handoff_checks_edge(
+    orch: &Orchestrator,
+    db: &crate::storage::LocalDb,
+    job_id: &str,
+    issue_uri: &str,
+) {
+    // The attempt row first: it is one indexed read, and a node that never ran
+    // a review wave (a plan, a report) has nothing to tell.
+    let settled = match crate::execution::checks_turn_end::settled_wave_head(db, job_id).await {
+        Ok(Some(settled)) => settled,
+        Ok(None) => return,
+        Err(error) => {
+            log::warn!("handoff checks for job {job_id}: wave head unread ({error})");
+            return;
+        }
+    };
+    let Ok(Some(coords)) = crate::execution::checks_turn_end::resolve_job_coords(db, job_id).await
+    else {
+        return;
+    };
+    let checks_uri = crate::execution::checks_turn_end::checks_uri_for_job(&coords);
+    let snapshot = match node_checks_settlement(orch, job_id, None).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            log::debug!("handoff checks for {checks_uri}: no settlement snapshot ({error})");
+            return;
+        }
+    };
+    if !handoff_wave_due(&snapshot) {
+        return;
+    }
+    let wave = HandoffWave {
+        issue_uri: issue_uri.to_string(),
+        checks_uri,
+        head: settled.head,
+        kept_across: settled.kept_across,
+    };
+    if let Err(error) = route_handoff_checks(orch, &wave, &snapshot).await {
+        log::warn!(
+            "handoff checks for {}: routing failed ({error})",
+            wave.checks_uri
+        );
     }
 }
 

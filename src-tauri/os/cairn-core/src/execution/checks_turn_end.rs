@@ -525,6 +525,72 @@ async fn promote_prepared_turn_end_attempt(
     Ok(())
 }
 
+const BRANCH_ADVANCE_PREFIX: &str = "Branch advance: ";
+const BRANCH_ADVANCE_SEPARATOR: &str = " — ";
+const BRANCH_ADVANCE_KEPT: &str =
+    "kept; verdicts remain at the wave's original head, not the advanced head";
+
+/// The advances [`record_branch_advance`] recorded as keeping the wave, each as
+/// the advance described itself, from an attempt's `branch_advance_reason`.
+fn kept_branch_advances(reason: &str) -> Vec<String> {
+    reason
+        .lines()
+        .filter_map(|line| line.strip_prefix(BRANCH_ADVANCE_PREFIX))
+        .filter_map(|advance| advance.rsplit_once(BRANCH_ADVANCE_SEPARATOR))
+        .filter(|(_, disposition)| *disposition == BRANCH_ADVANCE_KEPT)
+        .map(|(described, _)| described.to_string())
+        .collect()
+}
+
+/// The head a node's current review wave settled on, with the base carries it
+/// was kept across.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SettledWaveHead {
+    pub(crate) head: String,
+    pub(crate) kept_across: Vec<String>,
+}
+
+/// The head `job_id`'s current review wave checked, once that wave is over and
+/// answered for it. `None` while it is still moving, when it ended before
+/// planning a head (nothing applied, preparation refused), and when a restart
+/// cut it short, since the next boot owes that head a fresh wave.
+pub(crate) async fn settled_wave_head(
+    db: &LocalDb,
+    job_id: &str,
+) -> Result<Option<SettledWaveHead>, String> {
+    let row = db
+        .query_opt(
+            "SELECT a.state, a.reason, a.sealed_commit, COALESCE(a.branch_advance_reason, '')
+               FROM jobs j JOIN turn_end_check_attempts a ON a.id = j.turn_end_check_attempt_id
+              WHERE j.id = ?1",
+            (job_id.to_string(),),
+            |row| {
+                Ok((
+                    row.text(0)?,
+                    row.opt_text(1)?,
+                    row.opt_text(2)?,
+                    row.text(3)?,
+                ))
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some((state, reason, Some(head), advances)) = row else {
+        return Ok(None);
+    };
+    let moving = matches!(
+        state.as_str(),
+        "requested" | "claimed" | "runtime_started" | "deferred" | "submitted"
+    );
+    if moving || attempt_interrupted_by_restart(&state, reason.as_deref()) {
+        return Ok(None);
+    }
+    Ok(Some(SettledWaveHead {
+        head,
+        kept_across: kept_branch_advances(&advances),
+    }))
+}
+
 /// Append evidence to the exact wave captured before an advance. Updating both
 /// columns atomically keeps the row self-contained even if it settles while this
 /// write is queued. Lifecycle writes compose their reason with the durable suffix.
@@ -537,9 +603,12 @@ pub(crate) async fn record_branch_advance(
     let disposition = if advance.supersedes_review() {
         "superseded; cancellation requested"
     } else {
-        "kept; verdicts remain at the wave's original head, not the advanced head"
+        BRANCH_ADVANCE_KEPT
     };
-    let evidence = format!("\nBranch advance: {} — {disposition}", advance.describe());
+    let evidence = format!(
+        "\n{BRANCH_ADVANCE_PREFIX}{}{BRANCH_ADVANCE_SEPARATOR}{disposition}",
+        advance.describe()
+    );
     #[cfg(test)]
     branch_advance_pause::wait(attempt_id).await;
     let changed = db
@@ -5553,6 +5622,26 @@ mod tests {
             slot.cancel().set_runtime_status(&attempt, plan);
             slot.finish("completed", "finished at original head").await;
             other_slot.finish("withdrawn", "branch advanced").await;
+            // What `record_wave_plan` writes for a wave that planned its head.
+            db.execute(
+                "UPDATE turn_end_check_attempts SET sealed_commit = 'old-head-0123456789' WHERE id = ?1",
+                (attempt.clone(),),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                settled_wave_head(db, "j-1").await.unwrap(),
+                Some(SettledWaveHead {
+                    head: "old-head-0123456789".into(),
+                    kept_across: vec![expected.to_string()],
+                }),
+                "the reviewer is told the kept wave's verdicts stand for the carried head"
+            );
+            assert_eq!(
+                settled_wave_head(db, "j-2").await.unwrap(),
+                None,
+                "a wave that ended before planning names no head"
+            );
         }
     }
 

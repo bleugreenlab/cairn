@@ -584,6 +584,16 @@ pub async fn evaluate_review_readiness(orch: &Orchestrator, issue_id: &str) {
             e
         ),
     }
+    // 4. The review wave on the handed-off head, once it has settled. A merge
+    // gate waits on exactly this, so the reviewer is told rather than left to
+    // poll the node's checks.
+    crate::orchestrator::wakes::route_handoff_checks_edge(
+        orch,
+        &db,
+        &producing_job_id,
+        &ctx.issue_uri(),
+    )
+    .await;
 }
 
 /// SQL predicate over `artifacts a` and its owning `jobs j`: reviewable output.
