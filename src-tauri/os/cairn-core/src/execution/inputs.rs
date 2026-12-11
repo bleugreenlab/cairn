@@ -105,6 +105,83 @@ impl BlobReader for TreeBlobs<'_> {
     }
 }
 
+/// A [`BlobReader`] that remembers whether any read through it failed, either
+/// outright or by answering without an object it was asked for (the batch
+/// reader skips a missing object rather than failing the batch).
+///
+/// Input resolution degrades an unreadable blob to whole-tree keying instead
+/// of failing, which is the right answer for one evaluation and the wrong
+/// thing to remember: a caller memoizing what it derived asks
+/// [`Self::any_failed`] before it does.
+pub(crate) struct WitnessedBlobs<'a> {
+    inner: &'a dyn BlobReader,
+    failed: std::sync::atomic::AtomicBool,
+}
+
+impl<'a> WitnessedBlobs<'a> {
+    pub(crate) fn new(inner: &'a dyn BlobReader) -> Self {
+        Self {
+            inner,
+            failed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn any_failed(&self) -> bool {
+        self.failed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl BlobReader for WitnessedBlobs<'_> {
+    fn read(&self, ids: &[&str]) -> Result<HashMap<String, Vec<u8>>, String> {
+        let read = self.inner.read(ids);
+        let complete = read
+            .as_ref()
+            .is_ok_and(|blobs| ids.iter().all(|id| blobs.contains_key(*id)));
+        if !complete {
+            self.failed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        read
+    }
+}
+
+#[cfg(test)]
+mod witnessed_blobs_tests {
+    use super::*;
+
+    struct Partial;
+
+    impl BlobReader for Partial {
+        fn read(&self, ids: &[&str]) -> Result<HashMap<String, Vec<u8>>, String> {
+            if ids.contains(&"broken") {
+                return Err("unreadable".to_string());
+            }
+            Ok(ids
+                .iter()
+                .filter(|id| **id != "absent")
+                .map(|id| (id.to_string(), Vec::new()))
+                .collect())
+        }
+    }
+
+    /// A successful batch that leaves out an object it was asked for is a
+    /// failed read too, and the answer passes through unchanged.
+    #[test]
+    fn a_batch_missing_an_object_is_a_failed_read() {
+        let complete = WitnessedBlobs::new(&Partial);
+        assert_eq!(complete.read(&["a", "b"]).unwrap().len(), 2);
+        assert!(!complete.any_failed());
+
+        let partial = WitnessedBlobs::new(&Partial);
+        assert_eq!(partial.read(&["a", "absent"]).unwrap().len(), 1);
+        assert!(partial.any_failed());
+
+        let failed = WitnessedBlobs::new(&Partial);
+        assert!(failed.read(&["broken"]).is_err());
+        assert!(failed.any_failed());
+    }
+}
+
 /// The sealed tree as graph derivation needs it: the flat `(path, blob_id)`
 /// listing (already fetched by the check runners for cache keying) plus a way to
 /// read the manifest blobs those entries point at.

@@ -42,10 +42,17 @@ use std::time::{Duration, Instant};
 /// invalidation retries against the new generation instead of returning stale
 /// work.
 ///
-/// Two things are layered on top of the primitive here: a job-to-project map, so
-/// a check result recorded for a project can invalidate every job of that project
-/// without the caller having to enumerate them; and a memo of the checks
-/// contract each governing revision declares for a code commit.
+/// Three things are layered on top of the primitive here: a job-to-project map,
+/// so a check result recorded for a project can invalidate every job of that
+/// project without the caller having to enumerate them; a memo of the checks
+/// contract each governing revision declares for a code commit; and a memo of
+/// the keys each range's verdict lookup is formed with ([`RangeKeys`]).
+///
+/// The two memos are the immutable layer under the projection, not a second
+/// projection cache: they hold pure functions of commits, governing revisions
+/// and toolchain pins, so they need no invalidation, and they never hold a
+/// verdict. An invalidation of the projection re-reads verdicts against the
+/// remembered keys instead of re-deriving the keys from the repository.
 ///
 /// While a wave is in flight the same cache serves the live projection through
 /// [`LIVE_CHECK_POLL_WINDOW`], so every observer of one job shares one
@@ -55,6 +62,7 @@ pub(crate) struct NodeCheckStatusCache {
     cache: GenerationCache<Vec<NodeCheckStatus>>,
     projects: Mutex<HashMap<String, String>>,
     contracts: Mutex<HashMap<(ConfigRevision, String), Arc<CommitChecksContract>>>,
+    ranges: Arc<RangeMemo>,
     settled_projection_reads: AtomicU64,
     live_window_reads: AtomicU64,
 }
@@ -70,8 +78,86 @@ pub(crate) struct NodeCheckStatusCache {
 const LIVE_CHECK_POLL_WINDOW: Duration = Duration::from_secs(1);
 
 /// How many commits' contracts the memo holds before it starts over. A job's
-/// head moves a commit at a time, so this is many jobs' worth of heads.
+/// head moves a commit at a time, so this is many jobs' worth of heads. The
+/// range memo shares the bound: it holds one entry per open job per head and
+/// base it has been read at, and a clear costs each open job one derivation.
 const CONTRACT_MEMO_LIMIT: usize = 256;
+
+/// Which range a projection's keys were derived for. The contract, and with it
+/// the Workspace policy, is determined by the governing revision and the head;
+/// the platform and keyed toolchain identities are process constants; the
+/// expected toolchain is read from the checkout's pins, so it is part of the
+/// key rather than assumed.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RangeKey {
+    logical_repository: std::path::PathBuf,
+    head: String,
+    base: Option<String>,
+    governing_revision: ConfigRevision,
+    expected_toolchain: String,
+}
+
+/// The coordinates a range's current verdicts are looked up by: its head tree,
+/// each check's input hash, which checks apply, and whether the Workspace
+/// runner refuses the tree.
+///
+/// Every one is a pure function of immutable inputs, except the base's
+/// recorded lint finding set, which a lane's input hash folds and a later lint
+/// result can supply; [`Self::findings_current`] re-reads that one set before
+/// the keys are reused. Rows are never remembered here. Current evidence still
+/// comes only from the canonical current-input lookup, which runs against
+/// these coordinates on every computation.
+#[derive(Debug)]
+struct RangeKeys {
+    tree_hash: Option<String>,
+    input_hashes: HashMap<String, String>,
+    applicable_names: Option<HashSet<String>>,
+    runner_refusal: Option<String>,
+    lint: Option<RangeLintKey>,
+}
+
+/// Where each base-subtracting check's base finding set is recorded, and the
+/// sets the range's input hashes were formed with.
+#[derive(Debug)]
+struct RangeLintKey {
+    keys: crate::execution::lint_baseline::LintBaselineKeys,
+    findings_used: crate::execution::lint_baseline::LintBaselines,
+}
+
+impl RangeKeys {
+    /// Whether the base finding sets these keys folded are still the ones the
+    /// store records.
+    fn findings_current(&self, db: &Arc<LocalDb>, project_id: &str) -> bool {
+        let Some(lint) = &self.lint else {
+            return true;
+        };
+        crate::execution::lint_baseline::with_recorded_findings(&lint.keys, db.clone(), project_id)
+            .unwrap_or_else(|unread| unread)
+            == lint.findings_used
+    }
+}
+
+/// Range keys by range, under the contract memo's discipline: no
+/// invalidation, and a derivation that a failed read degraded is never
+/// remembered.
+#[derive(Default)]
+struct RangeMemo(Mutex<HashMap<RangeKey, Arc<RangeKeys>>>);
+
+impl RangeMemo {
+    fn get(&self, key: &RangeKey) -> Option<Arc<RangeKeys>> {
+        self.0.lock().ok()?.get(key).cloned()
+    }
+
+    fn remember(&self, key: RangeKey, keys: Arc<RangeKeys>) {
+        if let Ok(mut memo) = self.0.lock() {
+            if memo.len() >= CONTRACT_MEMO_LIMIT {
+                log::info!("node check range memo cleared entries={}", memo.len());
+                memo.clear();
+            }
+            memo.insert(key, keys);
+        }
+    }
+}
 
 /// A status computation slower than this logs where its time went.
 const SLOW_STATUS_LOG_THRESHOLD: Duration = Duration::from_secs(1);
@@ -484,6 +570,7 @@ impl Default for NodeCheckStatusCache {
             cache: GenerationCache::new("node check projection"),
             projects: Mutex::new(HashMap::new()),
             contracts: Mutex::new(HashMap::new()),
+            ranges: Arc::new(RangeMemo::default()),
             settled_projection_reads: AtomicU64::new(0),
             live_window_reads: AtomicU64::new(0),
         }
@@ -563,11 +650,18 @@ impl NodeCheckStatusCache {
         );
         if let Ok(mut memo) = self.contracts.lock() {
             if memo.len() >= CONTRACT_MEMO_LIMIT {
+                log::info!("node check contract memo cleared entries={}", memo.len());
                 memo.clear();
             }
             memo.insert(key, contract.clone());
         }
         Some(contract)
+    }
+
+    /// Every range whose keys are remembered.
+    #[cfg(test)]
+    fn remembered_ranges(&self) -> Vec<Arc<RangeKeys>> {
+        self.ranges.0.lock().unwrap().values().cloned().collect()
     }
 
     fn bind_project(&self, job_id: &str, project_id: &str) {
@@ -714,6 +808,9 @@ struct PhaseClock {
     started: Instant,
     lap_started: Instant,
     phases: Vec<(&'static str, Duration)>,
+    /// What the computation was about (head, base, memo outcome), printed
+    /// before the phases.
+    tags: Vec<(&'static str, String)>,
 }
 
 impl PhaseClock {
@@ -723,7 +820,12 @@ impl PhaseClock {
             started: now,
             lap_started: now,
             phases: Vec::new(),
+            tags: Vec::new(),
         }
+    }
+
+    fn tag(&mut self, key: &'static str, value: impl Into<String>) {
+        self.tags.push((key, value.into()));
     }
 
     /// Close the phase that began at the previous lap.
@@ -740,9 +842,14 @@ impl PhaseClock {
     }
 
     fn breakdown(&self) -> String {
-        self.phases
+        self.tags
             .iter()
-            .map(|(phase, elapsed)| format!("{phase}_ms={}", elapsed.as_millis()))
+            .map(|(key, value)| format!("{key}={value}"))
+            .chain(
+                self.phases
+                    .iter()
+                    .map(|(phase, elapsed)| format!("{phase}_ms={}", elapsed.as_millis())),
+            )
             .collect::<Vec<_>>()
             .join(" ")
     }
@@ -2079,154 +2186,107 @@ async fn statuses_at_range(
     let status_project_id = coords.project_id.clone();
     let status_contract = contract.clone();
     let status_jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    let (rows_by_name, applicable_names, verdicts_elapsed, runner_refusal) =
+    let ranges = orch.node_check_status_cache.ranges.clone();
+    clock.tag("head", short_commit(&logical_head));
+    clock.tag("base", base.as_deref().map_or("none", short_commit));
+    let (rows_by_name, applicable_names, runner_refusal, phases, range) =
         tokio::task::spawn_blocking(move || {
-            let mut commits = vec![logical_head.as_str()];
-            if let Some(base) = &base {
-                commits.push(base.as_str());
-            }
-            let status_jj = status_jj
-                .pin_immutable_read(&logical_repository, &commits)
-                .inspect_err(|error| {
-                    log::debug!("check status immutable read unavailable: {error}")
+            let mut phases = Vec::new();
+            // What a wave planned at this checkout would expect, so the
+            // projection borrows exactly the verdicts the wave would.
+            let expected_toolchain = timed(&mut phases, "blocking.toolchain", || {
+                cairn_checkenv::expected_toolchain_identity_in(&project_root)
+            });
+            let key = RangeKey {
+                logical_repository: logical_repository.clone(),
+                head: logical_head.clone(),
+                base: base.clone(),
+                governing_revision: status_contract.governing_revision.clone(),
+                expected_toolchain,
+            };
+            let remembered = ranges.get(&key).filter(|keys| {
+                timed(&mut phases, "blocking.lint_findings", || {
+                    keys.findings_current(&status_db, &status_project_id)
                 })
-                .ok()?;
-            let checks = &status_contract.contract.checks;
-            let extra_inputs = &status_contract.contract.extra_inputs;
-            // The projection must answer both "does this check apply" and "which
-            // verdict answers it" exactly as the runners do, so it resolves each
-            // check's inputs against the same sealed tree they key by, once.
-            // Workspace always lists the tree: runner support is verified
-            // against the evaluated code, as the cadences verify it.
-            let workspace = status_contract.workspace_policy.is_some();
-            let entries = if workspace || any_check_declares_inputs(checks.values()) {
-                crate::jj::tree_entries(&status_jj, &logical_repository, &logical_head).ok()
-            } else {
-                None
-            };
-            let blobs = TreeBlobs {
-                jj: &status_jj,
-                repository: &logical_repository,
-            };
-            let snapshot = TreeSnapshot::new(entries.as_deref(), &blobs);
-            // A tree whose runner cannot consume the sealed declarations is
-            // refused by every Workspace cadence, so no verdict may be shown as
-            // answering its lanes, borrowed or otherwise.
-            let runner_refusal = workspace
-                .then(|| {
-                    checks.keys().next().and_then(|name| {
-                        crate::execution::inputs::workspace_runner_support(&snapshot)
-                            .err()
-                            .map(|error| format!("Workspace check {name:?} cannot run here: {error}"))
-                    })
-                })
-                .flatten();
-            let inputs = ResolvedInputs::resolve(checks, extra_inputs, &snapshot);
-            let mut verdicts_elapsed = Duration::ZERO;
-            let head_tree = logical_tree_hash(&status_jj, &logical_repository, &logical_head).ok();
-            let changed = base.as_ref().and_then(|base| {
-                logical_changed_files(&status_jj, &logical_repository, base, &logical_head)
-                    .inspect_err(|error| {
-                        log::debug!(
-                            "check status: changed files of {base}..{logical_head} unreadable: {error}"
-                        );
-                    })
-                    .ok()
             });
-            // A base-relative check is keyed by the change it was measured
-            // against, so the projection asks with the same change the runners
-            // planned with; without one it can name no such verdict.
-            let base_entries = base.as_ref().and_then(|base| {
-                crate::execution::checks::key_base_entries(
-                    checks,
-                    &status_jj,
-                    &logical_repository,
-                    base,
-                    &logical_head,
-                    changed.as_deref().unwrap_or(&[]),
-                )
-            });
-            // A base-subtracting check is keyed by the base finding set it is
-            // shipped, so the projection reads the set the runners read.
-            let base_findings = base.as_ref().and_then(|base| {
-                crate::execution::lint_baseline::lint_baseline_for(
-                    &crate::execution::lint_baseline::LintBaselineSource {
-                        governing: &crate::execution::lint_baseline::BaselineGoverning::sealed(
-                            &status_contract.governing_revision,
-                            checks,
-                            extra_inputs,
-                            status_contract.workspace_policy.as_ref(),
-                        ),
-                        jj: &status_jj,
-                        object_repository: &project_root,
-                        repository: &logical_repository,
-                        base,
-                        head: &logical_head,
-                        base_label: None,
-                    },
-                    status_db.clone(),
-                    &status_project_id,
-                    checks.keys().map(String::as_str),
-                )
-            });
-            let basis = match changed.as_deref() {
-                Some(changed) => ChangeBasis::Against {
-                    changed,
-                    base_entries: base_entries.as_deref(),
-                    base_findings: base_findings.as_ref(),
-                },
-                None => ChangeBasis::Unknown,
-            };
-            let live_rows = head_tree.as_deref().filter(|_| runner_refusal.is_none()).map(|tree_hash| {
-                let mut input_hashes =
-                    check_input_hashes(checks, &inputs, entries.as_deref(), tree_hash, basis);
-                // Workspace lanes are keyed by the sealed effective policy and
-                // runner declarations the review wave keys them by; the store
-                // revision itself is deliberately not part of the key.
-                if let Some(policy) = &status_contract.workspace_policy {
-                    for (name, hash) in &mut input_hashes {
-                        *hash = crate::execution::check_identity::workspace_input_hash(
-                            hash,
-                            &checks[name],
-                            policy,
-                            extra_inputs,
-                        );
+            let (keys, range) = match remembered {
+                Some(keys) => (keys, "hit"),
+                None => {
+                    let started = Instant::now();
+                    let mut commits = vec![logical_head.as_str()];
+                    if let Some(base) = &base {
+                        commits.push(base.as_str());
                     }
+                    let status_jj = timed(&mut phases, "blocking.pin", || {
+                        status_jj.pin_immutable_read(&logical_repository, &commits)
+                    })
+                    .inspect_err(|error| {
+                        log::debug!("check status immutable read unavailable: {error}")
+                    })
+                    .ok()?;
+                    let derived = derive_range_keys(
+                        RangeSource {
+                            jj: &status_jj,
+                            repository: &logical_repository,
+                            project_root: &project_root,
+                            head: &logical_head,
+                            base: base.as_deref(),
+                            contract: &status_contract,
+                            db: &status_db,
+                            project_id: &status_project_id,
+                        },
+                        &mut phases,
+                    );
+                    let keys = Arc::new(derived.keys);
+                    log::info!(
+                        "node check range keys derived job={status_job_id} head={} base={} duration_ms={} remembered={}",
+                        short_commit(&logical_head),
+                        base.as_deref().map_or("none", short_commit),
+                        started.elapsed().as_millis(),
+                        derived.complete,
+                    );
+                    if derived.complete {
+                        ranges.remember(key.clone(), keys.clone());
+                    }
+                    (keys, "miss")
                 }
-                // What a wave planned at this checkout would expect, so the
-                // projection borrows exactly the verdicts the wave would.
-                let expected_toolchain =
-                    cairn_checkenv::expected_toolchain_identity_in(&project_root);
-                let verdicts_started = Instant::now();
-                let rows = current_verdict_rows(
-                    status_db.clone(),
-                    &status_project_id,
-                    checks,
-                    Some(HeadVerdictKeys {
-                        tree_hash,
-                        input_hashes: &input_hashes,
-                        job_id: &status_job_id,
-                        commit_sha: &logical_head,
-                        expected_toolchain: &expected_toolchain,
-                        governing_revision: &status_contract.governing_revision,
-                    }),
-                );
-                verdicts_elapsed = verdicts_started.elapsed();
-                rows
-            });
+            };
             // An unreadable coordinate or lookup is not permission to use the
             // job's history: those rows may judge different inputs in either
             // direction. Historical observations remain available in the ledger.
-            let rows = live_rows.unwrap_or_default();
-            let applicable_names = changed.as_ref().map(|changed| {
-                applicable_check_names(checks, &inputs, changed, &project_root, workspace)
-            });
-            Some((rows_by_name(rows), applicable_names, verdicts_elapsed, runner_refusal))
+            let rows = match (&keys.tree_hash, &keys.runner_refusal) {
+                (Some(tree_hash), None) => timed(&mut phases, "blocking.head_verdicts", || {
+                    current_verdict_rows(
+                        status_db.clone(),
+                        &status_project_id,
+                        &status_contract.contract.checks,
+                        Some(HeadVerdictKeys {
+                            tree_hash,
+                            input_hashes: &keys.input_hashes,
+                            job_id: &status_job_id,
+                            commit_sha: &logical_head,
+                            expected_toolchain: &key.expected_toolchain,
+                            governing_revision: &status_contract.governing_revision,
+                        }),
+                    )
+                }),
+                _ => Vec::new(),
+            };
+            Some((
+                rows_by_name(rows),
+                keys.applicable_names.clone(),
+                keys.runner_refusal.clone(),
+                phases,
+                range,
+            ))
         })
         .await
         .ok()??;
     clock.lap("blocking");
-    clock.record("blocking.head_verdicts", verdicts_elapsed);
+    clock.tag("range", range);
+    for (phase, elapsed) in phases {
+        clock.record(phase, elapsed);
+    }
     let attributions = match live_base.as_deref() {
         Some(base) => {
             attribute_lanes(
@@ -2278,6 +2338,217 @@ async fn statuses_at_range(
         job_id,
         &contract.contract.unsupported,
     ))
+}
+
+/// Run one step of a blocking computation, recording how long it took.
+fn timed<T>(
+    phases: &mut Vec<(&'static str, Duration)>,
+    phase: &'static str,
+    step: impl FnOnce() -> T,
+) -> T {
+    let started = Instant::now();
+    let value = step();
+    phases.push((phase, started.elapsed()));
+    value
+}
+
+/// What one range's keys are derived from, the store pinned to an operation
+/// that indexes both of its commits.
+#[derive(Clone, Copy)]
+struct RangeSource<'a> {
+    jj: &'a crate::jj::JjEnv,
+    repository: &'a Path,
+    project_root: &'a Path,
+    head: &'a str,
+    base: Option<&'a str>,
+    contract: &'a CommitChecksContract,
+    db: &'a Arc<LocalDb>,
+    project_id: &'a str,
+}
+
+/// A range's keys, and whether every read they came from succeeded, so they
+/// are facts about the range rather than about this attempt.
+struct DerivedRange {
+    keys: RangeKeys,
+    complete: bool,
+}
+
+/// Derive a range's verdict-lookup keys from the repository, timing each step.
+///
+/// The projection must answer both "does this check apply" and "which verdict
+/// answers it" exactly as the runners do, so it resolves each check's inputs
+/// against the same sealed tree they key by, once.
+fn derive_range_keys(
+    source: RangeSource<'_>,
+    phases: &mut Vec<(&'static str, Duration)>,
+) -> DerivedRange {
+    let RangeSource {
+        jj,
+        repository,
+        project_root,
+        head,
+        base,
+        contract,
+        db,
+        project_id,
+    } = source;
+    let checks = &contract.contract.checks;
+    let extra_inputs = &contract.contract.extra_inputs;
+    // Workspace always lists the tree: runner support is verified against the
+    // evaluated code, as the cadences verify it.
+    let workspace = contract.workspace_policy.is_some();
+    let needs_entries = workspace || any_check_declares_inputs(checks.values());
+    let entries = timed(phases, "blocking.tree_entries", || {
+        needs_entries
+            .then(|| crate::jj::tree_entries(jj, repository, head).ok())
+            .flatten()
+    });
+    let tree_blobs = TreeBlobs { jj, repository };
+    let blobs = crate::execution::inputs::WitnessedBlobs::new(&tree_blobs);
+    let snapshot = TreeSnapshot::new(entries.as_deref(), &blobs);
+    // A tree whose runner cannot consume the sealed declarations is refused
+    // by every Workspace cadence, so no verdict may be shown as answering its
+    // lanes, borrowed or otherwise.
+    let runner_refusal = timed(phases, "blocking.runner_support", || {
+        workspace
+            .then(|| {
+                checks.keys().next().and_then(|name| {
+                    crate::execution::inputs::workspace_runner_support(&snapshot)
+                        .err()
+                        .map(|error| format!("Workspace check {name:?} cannot run here: {error}"))
+                })
+            })
+            .flatten()
+    });
+    let inputs = timed(phases, "blocking.resolve_inputs", || {
+        ResolvedInputs::resolve(checks, extra_inputs, &snapshot)
+    });
+    let head_tree = timed(phases, "blocking.head_tree", || {
+        logical_tree_hash(jj, repository, head).ok()
+    });
+    let changed = timed(phases, "blocking.changed_files", || {
+        base.and_then(|base| {
+            logical_changed_files(jj, repository, base, head)
+                .inspect_err(|error| {
+                    log::debug!(
+                        "check status: changed files of {base}..{head} unreadable: {error}"
+                    );
+                })
+                .ok()
+        })
+    });
+    // A base-relative check is keyed by the change it was measured against,
+    // so the projection asks with the same change the runners planned with;
+    // without one it can name no such verdict.
+    let needs_base_entries = checks
+        .keys()
+        .any(|name| crate::execution::checks::needs_executor_base_content(name));
+    let base_entries = timed(phases, "blocking.base_entries", || {
+        base.and_then(|base| {
+            crate::execution::checks::key_base_entries(
+                checks,
+                jj,
+                repository,
+                base,
+                head,
+                changed.as_deref().unwrap_or(&[]),
+            )
+        })
+    });
+    // A base-subtracting check is keyed by the base finding set it is
+    // shipped, so the projection reads the set the runners read.
+    let lint = timed(phases, "blocking.lint_baseline", || {
+        use crate::execution::lint_baseline::{
+            lint_baseline_keys, with_recorded_findings, BaselineGoverning, LintBaselineSource,
+        };
+        let governing = BaselineGoverning::sealed(
+            &contract.governing_revision,
+            checks,
+            extra_inputs,
+            contract.workspace_policy.as_ref(),
+        );
+        let keys = lint_baseline_keys(
+            &LintBaselineSource {
+                governing: &governing,
+                jj,
+                object_repository: project_root,
+                repository,
+                base: base?,
+                head,
+                base_label: None,
+            },
+            db,
+            project_id,
+            checks.keys().map(String::as_str),
+        )?;
+        let (findings, read) = match with_recorded_findings(&keys, db.clone(), project_id) {
+            Ok(findings) => (findings, true),
+            Err(findings) => (findings, false),
+        };
+        let complete = keys.complete && read;
+        Some((
+            RangeLintKey {
+                keys,
+                findings_used: findings.clone(),
+            },
+            findings,
+            complete,
+        ))
+    });
+    let (lint, base_findings, lint_complete) = match lint {
+        Some((lint, findings, complete)) => (Some(lint), Some(findings), complete),
+        None => (None, None, true),
+    };
+    let basis = match changed.as_deref() {
+        Some(changed) => ChangeBasis::Against {
+            changed,
+            base_entries: base_entries.as_deref(),
+            base_findings: base_findings.as_ref(),
+        },
+        None => ChangeBasis::Unknown,
+    };
+    let input_hashes = timed(phases, "blocking.input_hashes", || {
+        let (Some(tree_hash), None) = (&head_tree, &runner_refusal) else {
+            return HashMap::new();
+        };
+        let mut input_hashes =
+            check_input_hashes(checks, &inputs, entries.as_deref(), tree_hash, basis);
+        // Workspace lanes are keyed by the sealed effective policy and runner
+        // declarations the review wave keys them by; the store revision itself
+        // is deliberately not part of the key.
+        if let Some(policy) = &contract.workspace_policy {
+            for (name, hash) in &mut input_hashes {
+                *hash = crate::execution::check_identity::workspace_input_hash(
+                    hash,
+                    &checks[name],
+                    policy,
+                    extra_inputs,
+                );
+            }
+        }
+        input_hashes
+    });
+    let applicable_names = timed(phases, "blocking.applicable", || {
+        changed.as_ref().map(|changed| {
+            applicable_check_names(checks, &inputs, changed, project_root, workspace)
+        })
+    });
+    let complete = head_tree.is_some()
+        && (base.is_none() || changed.is_some())
+        && (!needs_entries || entries.is_some())
+        && !(needs_base_entries && base.is_some() && base_entries.is_none())
+        && lint_complete
+        && !blobs.any_failed();
+    DerivedRange {
+        keys: RangeKeys {
+            tree_hash: head_tree,
+            input_hashes,
+            applicable_names,
+            runner_refusal,
+            lint,
+        },
+        complete,
+    }
 }
 
 /// Current evidence has one authority. Missing coordinates or a failed lookup
@@ -6544,6 +6815,262 @@ mod moved_wave_projection_tests {
                 assert!(!text.contains(absent), "{absent} in:\n{text}");
             }
         }
+    }
+
+    /// A base-relative check, so the projection lists the tree and diffs the
+    /// range, and two base-subtracting ones, so it keys a lint baseline per
+    /// lane.
+    const RANGE_CONFIG: &str = "checks:\n  migrations:\n    command: bun run check:migrations\n    when: review\n    policy: gate\n    baseRelative: true\n    impact: [src-tauri/**]\n  lint:\n    command: bun run check:lint\n    when: review\n    policy: advisory\n    impact: [src/**]\n  rust-lint:\n    command: bun run check:rust\n    when: review\n    policy: advisory\n    impact: [src-tauri/**]\n";
+
+    struct RangeFixture {
+        f: Fixture,
+        repo: std::path::PathBuf,
+        store: std::path::PathBuf,
+        jj: crate::jj::JjEnv,
+        head: String,
+        base: String,
+    }
+
+    /// A running node on `review-branch`, one commit past its fork from
+    /// `main`. Without `config_on_base` only the branch declares the checks,
+    /// so the base's lint key names an absence.
+    async fn range_fixture(config_on_base: bool) -> Option<RangeFixture> {
+        let bin = jj_bin()?;
+        let mut f = Fixture::new("migrations").await;
+        f.orch.jj_binary_path = bin.clone();
+        f.checks = crate::config::project_settings::parse_project_settings(RANGE_CONFIG)
+            .unwrap()
+            .0
+            .checks
+            .unwrap();
+        let repo = f.root.path().join("repo");
+        for dir in [".cairn", "src-tauri/turso_migrations", "src"] {
+            std::fs::create_dir_all(repo.join(dir)).unwrap();
+        }
+        init_project(&repo);
+        let sql = repo.join("src-tauri/turso_migrations/0291_shared.sql");
+        std::fs::write(&sql, "original\n").unwrap();
+        std::fs::write(repo.join("src/app.ts"), "export {};\n").unwrap();
+        if config_on_base {
+            std::fs::write(repo.join(".cairn/config.yaml"), RANGE_CONFIG).unwrap();
+        }
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "base"]);
+        let base = git_stdout(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["checkout", "-qb", "review-branch"]);
+        std::fs::write(repo.join(".cairn/config.yaml"), RANGE_CONFIG).unwrap();
+        std::fs::write(&sql, "branch\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "branch work"]);
+        let head = git_stdout(&repo, &["rev-parse", "HEAD"]);
+        f.db.execute(
+            "UPDATE projects SET repo_path=?1,default_branch='main' WHERE id='project-a'",
+            (repo.to_string_lossy().into_owned(),),
+        )
+        .await
+        .unwrap();
+        crate::projects::library_trust::trust_for_test(&f.db, "project-a").await;
+        f.db.execute_script(
+            "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+               VALUES('issue-a','project-a',1,'I','active',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
+               VALUES('exec-a','r','issue-a','project-a','running',1,1);
+             INSERT INTO jobs(id,project_id,issue_id,execution_id,status,node_name,uri_segment,branch,base_branch,created_at,updated_at)
+               VALUES('job-a','project-a','issue-a','exec-a','running','builder','builder','review-branch','main',1,1);",
+        )
+        .await
+        .unwrap();
+        f.tools = cairn_checkenv::expected_toolchain_identity_in(&repo);
+        let jj = crate::jj::environment(&bin, &f.orch.config_dir);
+        crate::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
+        let store = crate::jj::project_store_dir(&f.orch.config_dir, &repo);
+        Some(RangeFixture {
+            f,
+            repo,
+            store,
+            jj,
+            head,
+            base,
+        })
+    }
+
+    /// The project-wide fan-out invalidates every job's projection whenever
+    /// any check result lands. An unchanged range must answer those
+    /// recomputations from its remembered keys, with no repository read.
+    #[tokio::test]
+    async fn an_unchanged_range_derives_its_keys_once_across_invalidations() {
+        let Some(RangeFixture { f, store, .. }) = range_fixture(true).await else {
+            return;
+        };
+        let first = node_check_statuses(&f.orch, "job-a").await.unwrap();
+        let reads = crate::jj::repository_reads(&store);
+        assert!(reads > 0, "the first read derives the range from the store");
+        for round in 0..5 {
+            f.orch.invalidate_project_check_results("project-a");
+            let again = node_check_statuses(&f.orch, "job-a").await.unwrap();
+            assert_eq!(again, first, "round {round}");
+            assert_eq!(
+                crate::jj::repository_reads(&store),
+                reads,
+                "round {round} re-derived an unchanged range from the store"
+            );
+        }
+    }
+
+    /// The keys are remembered, the verdicts are not: a result recorded at an
+    /// unchanged range shows on the next computation without a derivation.
+    #[tokio::test]
+    async fn a_new_verdict_at_an_unchanged_range_shows_without_rederiving() {
+        let Some(RangeFixture {
+            f,
+            store,
+            jj,
+            head,
+            base,
+            ..
+        }) = range_fixture(true).await
+        else {
+            return;
+        };
+        let keys = captured_keys(&f, &jj, &store, &head, &base);
+        let lane = |statuses: &[NodeCheckStatus]| {
+            statuses
+                .iter()
+                .find(|status| status.name == "migrations")
+                .unwrap()
+                .state
+        };
+        let warm = node_check_statuses(&f.orch, "job-a").await.unwrap();
+        assert_eq!(lane(&warm), NodeCheckState::Pending);
+        let reads = crate::jj::repository_reads(&store);
+
+        f.observe(&keys, true, "migrations-pass");
+        f.orch.invalidate_project_check_results("project-a");
+        let answered = node_check_statuses(&f.orch, "job-a").await.unwrap();
+        assert_eq!(lane(&answered), NodeCheckState::Passed);
+        assert_eq!(crate::jj::repository_reads(&store), reads);
+    }
+
+    /// What the remembered keys cannot know re-derives them, once: a head
+    /// that moved, and a base lint finding set recorded after the keys folded
+    /// its absence.
+    #[tokio::test]
+    async fn a_moved_head_or_landed_base_findings_rederive_once() {
+        let Some(RangeFixture {
+            f, repo, store, jj, ..
+        }) = range_fixture(true).await
+        else {
+            return;
+        };
+        let cache = &f.orch.node_check_status_cache;
+        let read = || async {
+            f.orch.invalidate_project_check_results("project-a");
+            node_check_statuses(&f.orch, "job-a").await.unwrap();
+            crate::jj::repository_reads(&store)
+        };
+        let warm = read().await;
+        let [first] = cache.remembered_ranges().try_into().unwrap();
+        let lint = first
+            .lint
+            .as_ref()
+            .and_then(|lint| lint.findings_used.for_check("lint"))
+            .expect("the lint check keys its base");
+        assert_eq!(lint.fingerprints, None);
+
+        // The base's lint result lands with its finding set.
+        let document = serde_json::json!({
+            "schemaVersion": 1, "parser": "eslint", "complete": true, "selection": "unknown",
+            "passed": 0, "failed": 1, "skipped": 0, "failures": [],
+            "lintFindings": { "tree": ["eslint|rule|src/app.ts|message"] }
+        });
+        f.db.execute(
+            "INSERT INTO check_result_cache(project_id, tree_hash, input_hash, check_name, exit_code, passed,
+                     output_tail, duration_ms, ran_at, target_results_json)
+                 VALUES ('project-a', ?1, ?2, 'lint', 1, 0, '', 1, 1, ?3)",
+            (
+                lint.tree.clone(),
+                lint.input_hash.clone(),
+                document.to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+        let landed = read().await;
+        assert!(landed > warm, "the landed findings re-derive the keys");
+        let [refolded] = cache.remembered_ranges().try_into().unwrap();
+        assert_eq!(
+            refolded
+                .lint
+                .as_ref()
+                .unwrap()
+                .findings_used
+                .for_check("lint")
+                .unwrap()
+                .fingerprints,
+            Some(vec!["eslint|rule|src/app.ts|message".to_string()])
+        );
+        assert_ne!(
+            refolded.input_hashes["lint"], first.input_hashes["lint"],
+            "the lint lane is keyed by the set it now ships"
+        );
+        assert_eq!(
+            refolded.input_hashes["migrations"],
+            first.input_hashes["migrations"]
+        );
+        assert_eq!(
+            refolded.input_hashes["rust-lint"], first.input_hashes["rust-lint"],
+            "a set landing for one lint lane moves only that lane's key"
+        );
+        assert_eq!(
+            refolded
+                .lint
+                .as_ref()
+                .unwrap()
+                .findings_used
+                .for_check("rust-lint")
+                .unwrap()
+                .fingerprints,
+            None
+        );
+        assert_eq!(read().await, landed, "and only once");
+
+        // The branch moves.
+        std::fs::write(
+            repo.join("src-tauri/turso_migrations/0291_shared.sql"),
+            "moved\n",
+        )
+        .unwrap();
+        git(&repo, &["commit", "-qam", "more branch work"]);
+        crate::jj::import_git(&jj, &store).unwrap();
+        let moved = read().await;
+        assert!(moved > landed, "a moved head re-derives its keys");
+        let trees: HashSet<_> = cache
+            .remembered_ranges()
+            .iter()
+            .map(|keys| keys.tree_hash.clone().unwrap())
+            .collect();
+        assert_eq!(trees.len(), 2, "the moved head is keyed by its own tree");
+        assert_eq!(read().await, moved, "and only once");
+    }
+
+    /// A derivation that names an absence which could be a failed read is
+    /// answered but never remembered: here the base declares no checks
+    /// contract, so its lint key cannot be formed.
+    #[tokio::test]
+    async fn an_incomplete_derivation_is_not_remembered() {
+        let Some(RangeFixture { f, store, .. }) = range_fixture(false).await else {
+            return;
+        };
+        node_check_statuses(&f.orch, "job-a").await.unwrap();
+        let first = crate::jj::repository_reads(&store);
+        f.orch.invalidate_project_check_results("project-a");
+        node_check_statuses(&f.orch, "job-a").await.unwrap();
+        assert!(crate::jj::repository_reads(&store) > first);
+        assert!(f
+            .orch
+            .node_check_status_cache
+            .remembered_ranges()
+            .is_empty());
     }
 
     fn captured_keys(

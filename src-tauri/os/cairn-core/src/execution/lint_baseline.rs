@@ -52,7 +52,7 @@ use cairn_config::project_source::ConfigRevision;
 use crate::config::project_settings::{CheckCommand, ExecutionProjectPolicy};
 use crate::execution::check_parsers::{ESLINT_PARSER, RUST_LINT_PARSER};
 use crate::execution::checks::{check_input_hash, checks_contract_at_commit};
-use crate::execution::inputs::{ResolvedInputs, TreeBlobs, TreeSnapshot};
+use crate::execution::inputs::{ResolvedInputs, TreeBlobs, TreeSnapshot, WitnessedBlobs};
 use crate::jj::{logical_tree_hash, tree_entries, JjEnv};
 use crate::storage::LocalDb;
 
@@ -76,6 +76,14 @@ pub(crate) fn finding_set_parser(check_name: &str) -> Option<&'static str> {
         .iter()
         .find(|(name, _)| *name == check_name)
         .map(|(_, parser)| *parser)
+}
+
+/// The subtracting check whose script writes `parser`.
+fn check_for_parser(parser: &str) -> Option<&'static str> {
+    BASE_SUBTRACTING_CHECKS
+        .iter()
+        .find(|(_, check_parser)| *check_parser == parser)
+        .map(|(name, _)| *name)
 }
 
 /// Whether `check_name`'s lane is judged against its base's recorded findings.
@@ -146,6 +154,11 @@ pub(crate) struct SealedWorkspaceBaseline {
 }
 
 impl BaselineGoverning {
+    /// Whether the base's row was recorded under Workspace provenance.
+    pub(crate) fn is_workspace(&self) -> bool {
+        matches!(self, Self::Workspace(_))
+    }
+
     /// From one loaded contract's parts: its governing revision selects the
     /// source, and a Workspace revision always arrives with its sealed policy.
     pub(crate) fn sealed(
@@ -204,6 +217,31 @@ pub(crate) fn lint_baseline_for<'n>(
     project_id: &str,
     checks: impl IntoIterator<Item = &'n str>,
 ) -> Option<LintBaselines> {
+    let keys = lint_baseline_keys(source, &db, project_id, checks)?;
+    Some(with_recorded_findings(&keys, db, project_id).unwrap_or_else(|unread| unread))
+}
+
+/// Where each subtracting check's base finding set is recorded: the base's
+/// tree and each check's lint input key, with no fingerprints yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LintBaselineKeys {
+    entries: LintBaselines,
+    workspace: bool,
+    /// Every read the keys took succeeded, so they are a fact about the base
+    /// commit and its governing definition rather than about this attempt,
+    /// and may be remembered for them.
+    pub(crate) complete: bool,
+}
+
+/// The immutable half of [`lint_baseline_for`]: every entry through its
+/// base's lint input key, or the reason it has none. A function of the base
+/// commit and the governing definition alone.
+pub(crate) fn lint_baseline_keys<'n>(
+    source: &LintBaselineSource<'_>,
+    db: &Arc<LocalDb>,
+    project_id: &str,
+    checks: impl IntoIterator<Item = &'n str>,
+) -> Option<LintBaselineKeys> {
     let subtracting: BTreeSet<&str> = checks
         .into_iter()
         .filter(|name| subtracts_base_findings(name))
@@ -211,14 +249,17 @@ pub(crate) fn lint_baseline_for<'n>(
     if subtracting.is_empty() || source.base == source.head {
         return None;
     }
+    let workspace = source.governing.is_workspace();
     let template = base_template(source);
-    let every = |template: &LintBaselineTransport| {
-        LintBaselines(
+    let every = |template: &LintBaselineTransport| LintBaselineKeys {
+        entries: LintBaselines(
             subtracting
                 .iter()
                 .filter_map(|name| Some((finding_set_parser(name)?, template.clone())))
                 .collect(),
-        )
+        ),
+        workspace,
+        complete: false,
     };
     if template.missing.is_some() {
         return Some(every(&template));
@@ -230,7 +271,7 @@ pub(crate) fn lint_baseline_for<'n>(
             // InTree context opens no store, so nothing here reads a HEAD.
             let context =
                 match crate::config::project_source_context::ProjectSourceContext::load_blocking(
-                    &db, project_id,
+                    db, project_id,
                 ) {
                     Ok(context) => context,
                     Err(error) => return Some(every(&missing(template, error))),
@@ -261,10 +302,11 @@ pub(crate) fn lint_baseline_for<'n>(
         }
     };
     let entries = tree_entries(source.jj, source.repository, source.base).ok();
-    let blobs = TreeBlobs {
+    let tree_blobs = TreeBlobs {
         jj: source.jj,
         repository: source.repository,
     };
+    let blobs = WitnessedBlobs::new(&tree_blobs);
     let snapshot = TreeSnapshot::new(entries.as_deref(), &blobs);
     let base = BaseLintInputs {
         checks,
@@ -273,25 +315,56 @@ pub(crate) fn lint_baseline_for<'n>(
         inputs: ResolvedInputs::resolve(checks, extra_inputs, &snapshot),
         entries: entries.as_deref(),
     };
-    Some(LintBaselines(
+    let keyed = LintBaselines(
         subtracting
             .iter()
             .filter_map(|name| {
                 let parser = finding_set_parser(name)?;
-                Some((
-                    parser,
-                    recorded_set(
-                        template.clone(),
-                        &base,
-                        db.clone(),
-                        project_id,
-                        name,
-                        parser,
-                    ),
-                ))
+                Some((parser, base_key(template.clone(), &base, name)))
             })
             .collect(),
-    ))
+    );
+    Some(LintBaselineKeys {
+        entries: keyed,
+        workspace,
+        complete: entries.is_some() && !blobs.any_failed(),
+    })
+}
+
+/// The mutable half of [`lint_baseline_for`]: each entry's base finding set
+/// as the store records it now, which a lint result landing later can supply.
+/// An entry that already names an absence is shipped as it is.
+///
+/// `Err` carries the same document, each unreadable entry's absence named in
+/// `missing`, when the store could not be read, so a caller remembering what
+/// it derived from the answer knows the answer was not a fact about the store.
+pub(crate) fn with_recorded_findings(
+    keys: &LintBaselineKeys,
+    db: Arc<LocalDb>,
+    project_id: &str,
+) -> Result<LintBaselines, LintBaselines> {
+    let mut unread = false;
+    let mut recorded = BTreeMap::new();
+    for (parser, transport) in &keys.entries.0 {
+        let mut transport = transport.clone();
+        if let Some(check_name) = check_for_parser(parser) {
+            unread |= !record_set(
+                &mut transport,
+                db.clone(),
+                project_id,
+                check_name,
+                parser,
+                keys.workspace,
+            );
+        }
+        recorded.insert(*parser, transport);
+    }
+    let baselines = LintBaselines(recorded);
+    if unread {
+        Err(baselines)
+    } else {
+        Ok(baselines)
+    }
 }
 
 /// The `(variable, content)` pair a check batch carries for `baselines`.
@@ -342,15 +415,12 @@ fn base_template(source: &LintBaselineSource<'_>) -> LintBaselineTransport {
     }
 }
 
-/// The base's recorded finding set for `check_name`, read from rows `parser`
-/// wrote under that check's name, or the reason there is none.
-fn recorded_set(
+/// `check_name`'s entry keyed by its base's lint input key, or naming why the
+/// base has none.
+fn base_key(
     mut transport: LintBaselineTransport,
     base: &BaseLintInputs<'_>,
-    db: Arc<LocalDb>,
-    project_id: &str,
     check_name: &str,
-    parser: &str,
 ) -> LintBaselineTransport {
     let Some(check) = base.checks.get(check_name) else {
         return missing(
@@ -379,23 +449,45 @@ fn recorded_set(
         ),
         None => input_hash,
     };
+    transport
+}
+
+/// Fill a keyed entry with the base's recorded finding set, read from rows
+/// `parser` wrote under `check_name`, or name in `missing` why there is none.
+/// Returns `false` when the store could not be read.
+fn record_set(
+    transport: &mut LintBaselineTransport,
+    db: Arc<LocalDb>,
+    project_id: &str,
+    check_name: &str,
+    parser: &str,
+    workspace: bool,
+) -> bool {
+    if transport.missing.is_some() {
+        return true;
+    }
     match crate::execution::cache::latest_lint_tree_findings(
         db,
         project_id,
         check_name,
         parser,
         &transport.input_hash,
-        base.workspace_policy.is_some(),
+        workspace,
     ) {
         Ok(Some(fingerprints)) => {
             transport.fingerprints = Some(fingerprints);
-            transport
+            true
         }
-        Ok(None) => missing(
-            transport,
-            format!("no recorded `{parser}` result carries a finding set for its inputs"),
-        ),
-        Err(error) => missing(transport, format!("the store could not be read: {error}")),
+        Ok(None) => {
+            transport.missing = Some(format!(
+                "no recorded `{parser}` result carries a finding set for its inputs"
+            ));
+            true
+        }
+        Err(error) => {
+            transport.missing = Some(format!("the store could not be read: {error}"));
+            false
+        }
     }
 }
 

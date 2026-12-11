@@ -585,9 +585,9 @@ const EVICTION_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 struct GenerationCacheState<V> {
     generations: HashMap<String, u64>,
     cells: HashMap<(String, u64), Arc<Cell<V>>>,
-    /// Invalidations per key since that key was last computed, reported on the
-    /// `computed` line so cause and effect stay together.
-    invalidations_since_compute: HashMap<String, u64>,
+    /// Invalidations per key since that key was last computed, by reason,
+    /// reported on the `computed` line so cause and effect stay together.
+    invalidations_since_compute: HashMap<String, BTreeMap<&'static str, u64>>,
     /// When each key was last read, for idle eviction.
     last_read: HashMap<String, Instant>,
     /// The last generation handed out, to any key. Generations are unique
@@ -762,6 +762,8 @@ impl<V: Clone> GenerationCache<V> {
         *state
             .invalidations_since_compute
             .entry(key.to_string())
+            .or_default()
+            .entry(reason)
             .or_default() += 1;
         Self::note_locked(
             state,
@@ -976,7 +978,7 @@ impl<V: Clone> GenerationCache<V> {
                         .remove(key)
                         .unwrap_or_default()
                 } else {
-                    0
+                    BTreeMap::new()
                 };
                 Self::note_locked(&mut state, self.label, Activity::Read(state_kind));
                 (generation, cell, state_kind, invalidations)
@@ -1001,9 +1003,10 @@ impl<V: Clone> GenerationCache<V> {
                 .clone();
             if state_kind == "miss" {
                 log::info!(
-                    "{} computed key={key} generation={generation} duration_ms={} invalidations={invalidations}",
+                    "{} computed key={key} generation={generation} duration_ms={} {}",
                     self.label,
-                    started.elapsed().as_millis()
+                    started.elapsed().as_millis(),
+                    invalidation_breakdown(&invalidations),
                 );
             }
 
@@ -1033,6 +1036,22 @@ impl<V: Clone> GenerationCache<V> {
             );
         }
     }
+}
+
+/// `invalidations=<total> reasons=<reason>:<count>,...` for a `computed` line;
+/// the total is the sum of the per-reason counts.
+fn invalidation_breakdown(reasons: &BTreeMap<&'static str, u64>) -> String {
+    let total: u64 = reasons.values().sum();
+    let reasons = if reasons.is_empty() {
+        "none".to_string()
+    } else {
+        reasons
+            .iter()
+            .map(|(reason, count)| format!("{reason}:{count}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!("invalidations={total} reasons={reasons}")
 }
 
 /// Rebuild one key's projection from scratch. Owned by the cache rather than
@@ -2089,6 +2108,34 @@ mod tests {
             "a window elapsing must cost one recomputation, not one per reader"
         );
         assert_eq!(cache.generation("k"), warm_generation + 1);
+    }
+
+    /// The `computed` line names why the key went stale, by reason, and its
+    /// total is their sum; a compute consumes the breakdown.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_computed_line_breaks_its_invalidations_down_by_reason() {
+        let cache: GenerationCache<u64> = GenerationCache::new("test");
+        let compute = || async { Some(1u64) };
+        cache.get_or_compute("k", compute).await;
+        for reason in ["project-check-result", "project-check-result", "settlement"] {
+            cache.invalidate("k", reason);
+        }
+        cache.invalidate("other", "settlement");
+        let reasons = cache.state.lock().unwrap().invalidations_since_compute["k"].clone();
+        assert_eq!(
+            invalidation_breakdown(&reasons),
+            "invalidations=3 reasons=project-check-result:2,settlement:1"
+        );
+        assert_eq!(
+            invalidation_breakdown(&BTreeMap::new()),
+            "invalidations=0 reasons=none"
+        );
+
+        cache.get_or_compute("k", compute).await;
+        assert_eq!(cache.counters().misses, 2);
+        let state = cache.state.lock().unwrap();
+        assert!(!state.invalidations_since_compute.contains_key("k"));
+        assert_eq!(state.invalidations_since_compute["other"]["settlement"], 1);
     }
 
     /// A key nobody has read for the idle horizon is dropped, unless a reader

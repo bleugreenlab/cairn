@@ -1038,14 +1038,17 @@ async fn attribute_failing(
             return attributions;
         }
     }
-    let chain = match base_chain(orch, &coords.repository_path, base).await {
-        Ok(chain) if !chain.is_empty() => chain,
+    let started = Instant::now();
+    let (chain, chain_cached) = match base_chain(orch, &coords.repository_path, base).await {
+        Ok((chain, cached)) if !chain.is_empty() => (chain, cached),
         Ok(_) => return attributions,
         Err(error) => {
             log::debug!("base attribution: main's chain at {base} unreadable: {error}");
             return attributions;
         }
     };
+    let chain_elapsed = started.elapsed();
+    let lanes = failing.len();
     let names = |executor: &str| orch.fleet.executor_name_for_text(executor);
     for lane in failing {
         let check = lane.check.to_string();
@@ -1068,8 +1071,21 @@ async fn attribute_failing(
             Err(error) => log::debug!("base attribution for {check} at {base}: {error}"),
         }
     }
+    let total = started.elapsed();
+    if total >= SLOW_ATTRIBUTION_LOG_THRESHOLD {
+        log::info!(
+            "base attribution slow job={job_id} base={} chain_ms={} chain_cached={chain_cached} lanes={lanes} ledger_ms={}",
+            &base[..base.len().min(12)],
+            chain_elapsed.as_millis(),
+            (total - chain_elapsed).as_millis(),
+        );
+    }
     attributions
 }
+
+/// An attribution slower than this logs where its time went, matching the
+/// status projection's own slow line, which it is a phase of.
+const SLOW_ATTRIBUTION_LOG_THRESHOLD: Duration = Duration::from_secs(1);
 
 #[allow(clippy::too_many_arguments)]
 async fn attribute_lane(
@@ -1621,14 +1637,15 @@ async fn cut_from_default_branch(db: &LocalDb, coords: &JobCoords) -> Result<boo
     })
 }
 
+/// Main's first-parent chain at `base`, and whether the memo answered it.
 async fn base_chain(
     orch: &Orchestrator,
     repository_path: &str,
     base: &str,
-) -> Result<Arc<MainChain>, String> {
+) -> Result<(Arc<MainChain>, bool), String> {
     let key = (repository_path.to_string(), base.to_string());
     if let Some(chain) = CHAINS.lock().unwrap().get(&key) {
-        return Ok(chain.clone());
+        return Ok((chain.clone(), true));
     }
     let jj_binary_path = orch.jj_binary_path.clone();
     let config_dir = orch.config_dir.clone();
@@ -1643,7 +1660,7 @@ async fn base_chain(
     .map_err(|error| format!("first-parent walk task failed: {error}"))??;
     let chain = Arc::new(chain);
     remember(&CHAINS, key, chain.clone());
-    Ok(chain)
+    Ok((chain, false))
 }
 
 #[cfg(test)]

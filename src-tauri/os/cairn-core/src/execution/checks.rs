@@ -487,7 +487,7 @@ pub(crate) const CHECK_CONTENT_TRANSPORTS: [(&str, &str); 3] = [
 
 /// Whether a check compares the executor protocol against its base, and so needs
 /// the base-content bundle in its transport.
-fn needs_executor_base_content(check_name: &str) -> bool {
+pub(crate) fn needs_executor_base_content(check_name: &str) -> bool {
     check_name == EXECUTOR_PROTOCOL_CHECK
 }
 
