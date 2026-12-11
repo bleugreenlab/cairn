@@ -666,10 +666,26 @@ mod tests {
         let mut child = Fixture::spawn();
         let parent = read_unreaped_child(std::process::id()).unwrap().identity();
         let child_identity = read_unreaped_child(child.0.id()).unwrap().identity();
+        // The machine census reports any unopenable process with its stale,
+        // unverified Toolhelp parent ID. A bystander whose recorded parent is
+        // this test or its fixture (a reused PID, or a sibling test's fixture
+        // born after the snapshot) makes the tree honestly incomplete. Keep
+        // only this tree's native evidence so the completeness assertion
+        // speaks about its own members; the uncertainty rule is pinned by
+        // `unverified_child_of_a_member_marks_the_reading_incomplete`.
+        let own = [parent.pid, child_identity.pid];
+        let own_tree_census = move |out: &mut Census| {
+            let read = census(out);
+            out.rows.retain(|row| own.contains(&row.process.pid));
+            out.cpu_times.retain(|row| own.contains(&row.process.pid));
+            out.unreadable.retain(|pid| own.contains(pid));
+            out.unverified_parents.retain(|(pid, _)| own.contains(pid));
+            read
+        };
         let sampler = ProcessTreeSampler::with_source(
             Duration::from_secs(1),
             Arc::new(Observer),
-            Arc::new(census),
+            Arc::new(own_tree_census),
             Arc::new(|| TickClocks {
                 monotonic_ms: 1,
                 unix_ms: 1,
@@ -699,6 +715,68 @@ mod tests {
         child.finish();
         sampler.sample_once(&mut out);
         assert!(!watch.members().contains(&child_identity));
+    }
+
+    #[test]
+    fn unverified_child_of_a_member_marks_the_reading_incomplete() {
+        use crate::{
+            BatchObserver, ProcessTreeSampler, SamplingStatus, TickBatch, TickClocks, WatchOptions,
+        };
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        struct Observer;
+        impl BatchObserver for Observer {
+            fn tick(&self, _: &TickBatch<'_>) {}
+        }
+        fn member(pid: u32, parent: u32, start: u64) -> CensusRow {
+            CensusRow {
+                process: process(pid, parent, StartKey(start, 0)),
+                resident_bytes: Some(4096),
+                physical_footprint_bytes: None,
+                cpu_ms: Some(1),
+                uninterruptible: false,
+                storage_io_bytes: None,
+                write_evidence: None,
+                scheduling: None,
+            }
+        }
+        let bystander = Arc::new(AtomicBool::new(false));
+        let names_leader = bystander.clone();
+        let sampler = ProcessTreeSampler::with_source(
+            Duration::from_secs(1),
+            Arc::new(Observer),
+            Arc::new(move |out: &mut Census| {
+                out.rows.extend([member(10, 1, 100), member(11, 10, 200)]);
+                if names_leader.load(Ordering::SeqCst) {
+                    out.unreadable.push(99);
+                    out.unverified_parents.push((99, 10));
+                }
+                true
+            }),
+            Arc::new(|| TickClocks {
+                monotonic_ms: 1,
+                unix_ms: 1,
+            }),
+            false,
+        );
+        let leader = member(10, 1, 100).process.identity();
+        let watch = sampler.watch(leader, WatchOptions::default()).unwrap();
+        let mut out = Census::default();
+        let reading = |out: &mut Census| {
+            sampler.sample_once(out);
+            let SamplingStatus::Measured(reading) = watch.latest() else {
+                panic!("synthetic tree was not measured")
+            };
+            assert_eq!(reading.members_read, 2);
+            reading
+        };
+        assert!(!reading(&mut out).incomplete);
+        bystander.store(true, Ordering::SeqCst);
+        assert!(reading(&mut out).incomplete);
+        bystander.store(false, Ordering::SeqCst);
+        assert!(!reading(&mut out).incomplete);
     }
 
     #[test]
