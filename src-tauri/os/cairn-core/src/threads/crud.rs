@@ -41,7 +41,7 @@ pub fn home_of(thread: &Thread) -> cairn_uri::ThreadHome {
 }
 
 /// The refusal for a child thread whose parent is closed.
-fn closed_parent_refusal(parent: &str) -> String {
+pub(super) fn closed_parent_refusal(parent: &str) -> String {
     format!(
         "thread '{parent}' is closed, so it takes no child threads: reopen it first. A child thread works inside its parent's charter, and closing a parent closes its children."
     )
@@ -51,7 +51,7 @@ fn closed_parent_refusal(parent: &str) -> String {
 /// so two such writes conflict on the parent row instead of each validating
 /// against a parent the other is changing (tenet 1510; `docs/database.md`,
 /// write skew).
-async fn touch_hierarchy_conn(
+pub(super) async fn touch_hierarchy_conn(
     conn: &cairn_db::storage::TrackedConnection,
     parent_id: &str,
 ) -> DbResult<()> {
@@ -206,7 +206,7 @@ fn resolve_model_for_project(
     Ok(resolved)
 }
 
-async fn get_conn(
+pub(super) async fn get_conn(
     conn: &cairn_db::storage::TrackedConnection,
     id: &str,
 ) -> DbResult<Option<Thread>> {
@@ -916,6 +916,10 @@ async fn delete_thread_rows_conn(
         params![id],
     )
     .await?;
+    // Its move journal goes with it. Other threads' rows naming it as a former
+    // or new parent keep that plain id, so their history stays readable.
+    conn.execute("DELETE FROM thread_moves WHERE thread_id = ?1", params![id])
+        .await?;
     conn.execute("DELETE FROM threads WHERE id = ?1", params![id])
         .await?;
     Ok((released_tenets, released_endorsements > 0))

@@ -2051,6 +2051,9 @@ pub(crate) enum SourceEnding<'a> {
     ThreadClosed,
     /// The child thread that asked it was deleted, and the question with it.
     ThreadDeleted,
+    /// A move of the child thread that asked it handed it to the reader `to`,
+    /// so raising it is no longer the old parent's to do.
+    HandedOver { to: &'a str },
 }
 
 /// A parent's forward closed as moot, committed and still to be delivered to
@@ -2084,6 +2087,13 @@ impl MootedForwards {
 
     pub(crate) fn extend(&mut self, more: MootedForwards) {
         self.0.extend(more.0);
+    }
+
+    /// Each mooted forward's own address, where its job has one.
+    pub(crate) fn uris(&self) -> impl Iterator<Item = &str> {
+        self.0
+            .iter()
+            .filter_map(|forward| forward.resume.question_uri.as_deref())
     }
 
     /// Tell each forward's parent, through the path any closure of its own
@@ -2160,6 +2170,9 @@ async fn moot_open_forwards_conn(
         ),
         SourceEnding::ThreadDeleted => format!(
             "it forwards {named}, and the child thread that asked it was deleted with its questions, so nothing is left to ask."
+        ),
+        SourceEnding::HandedOver { to } => format!(
+            "it forwards {named}, which was handed to {to} by a move, so raising it is no longer yours to do."
         ),
     };
     let mut mooted = Vec::new();
@@ -2259,6 +2272,27 @@ pub(crate) async fn moot_forwards_of_deleted_thread_conn(
         thread_id,
         "1 = 1",
         SourceEnding::ThreadDeleted,
+        now,
+        process_state,
+    )
+    .await
+}
+
+/// Close as moot, in the transaction of a thread move that handed the open
+/// question `source` to the reader `new_reader`, every forward of it the old
+/// parent opened.
+pub(crate) async fn moot_forwards_of_handed_question_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    source: &str,
+    new_reader: &str,
+    now: i64,
+    process_state: &crate::agent_process::process::AgentProcessState,
+) -> DbResult<MootedForwards> {
+    moot_open_forwards_conn(
+        conn,
+        source,
+        SourceEnding::HandedOver { to: new_reader },
+        "a thread move",
         now,
         process_state,
     )

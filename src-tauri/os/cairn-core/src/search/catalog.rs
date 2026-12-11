@@ -560,6 +560,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "thread_compactions",
             "thread_db_grants",
             "thread_era_children",
+            "thread_moves",
             "thread_read_positions",
             "thread_services",
             "token_forecast_calibrations",

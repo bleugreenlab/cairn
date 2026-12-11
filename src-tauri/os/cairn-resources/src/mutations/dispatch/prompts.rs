@@ -288,16 +288,44 @@ pub(super) async fn dispatch(
                 // A child thread's question is asked of its parent (tenet
                 // 1510): from this agent-facing path only the parent thread
                 // (its session or a task it spawned) answers it. The operator
-                // answers in the app as for any question.
+                // answers in the app as for any question. The parent is the
+                // asking thread's live one, never the one its address named:
+                // a move hands the question to the new parent at once.
                 if let cairn_uri::NodeAddress::Thread { home } =
                     cairn_uri::NodeAddress::new(number, exec_seq, node_id)
                 {
-                    if let Some(parent) = home.parent_home() {
-                        let db = orch.db.for_project(project).await;
-                        let parent_id =
-                            cairn_core::threads::thread_id_by_home(&db, project, &parent)
-                                .await
-                                .map_err(|error| build_failure(index, item, error.to_string()))?;
+                    let db = orch.db.for_project(project).await;
+                    let live_parent = db
+                        .read(|conn| {
+                            let (project, home) = (project.to_string(), home.clone());
+                            Box::pin(async move {
+                                let Some(child) = cairn_db::lineage::thread_id_for_home_conn(
+                                    conn, &project, &home,
+                                )
+                                .await?
+                                else {
+                                    return Ok(None);
+                                };
+                                let Some((key, child_home)) =
+                                    cairn_db::lineage::home_for_thread_conn(conn, &child).await?
+                                else {
+                                    return Ok(None);
+                                };
+                                let Some(parent_home) = child_home.parent_home() else {
+                                    return Ok(None);
+                                };
+                                let parent = cairn_db::lineage::thread_id_for_home_conn(
+                                    conn,
+                                    &key,
+                                    &parent_home,
+                                )
+                                .await?;
+                                Ok(Some((child_home, parent_home, parent)))
+                            })
+                        })
+                        .await
+                        .map_err(|error| build_failure(index, item, error.to_string()))?;
+                    if let Some((child_home, parent_home, parent_id)) = live_parent {
                         let acting = super::threads::acting_thread(orch, request, project)
                             .await
                             .map(|(id, _)| id);
@@ -307,8 +335,8 @@ pub(super) async fn dispatch(
                                 item,
                                 format!(
                                     "{} is a child thread, and its questions are asked of its parent: only {} answers them (the operator answers in the app)",
-                                    cairn_uri::build_thread_uri(project, &home),
-                                    cairn_uri::build_thread_uri(project, &parent)
+                                    cairn_uri::build_thread_uri(project, &child_home),
+                                    cairn_uri::build_thread_uri(project, &parent_home)
                                 ),
                             ));
                         }

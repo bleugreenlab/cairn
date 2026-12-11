@@ -167,7 +167,14 @@ pub fn job_scratch_dir(job_id: &str) -> PathBuf {
 /// it as `TMPDIR` regardless; a tool then falls back to its own temp handling).
 /// Idempotent, so it is safe to call on every spawn and across resumes.
 pub fn ensure_job_scratch_dir(job_id: &str, home_uri: Option<&str>) -> PathBuf {
-    let dir = if let Some(home_uri) = home_uri {
+    // A job keeps the directory it was first named with. Its home URI changes
+    // when its thread is renamed or moved (tenet 1517), and naming a new
+    // directory then would leave everything the job wrote in the old one
+    // behind.
+    let registered = mapped_job_scratch_dir(job_id).filter(|dir| dir.is_dir());
+    let dir = if let Some(registered) = registered {
+        registered
+    } else if let Some(home_uri) = home_uri {
         let name = node_scratch_name(job_id, home_uri);
         let named = scratch_root().join(&name);
         let map_path = scratch_map_path(job_id);
@@ -317,6 +324,21 @@ mod tests {
         assert_ne!(named, unnamed);
         assert!(!unnamed.exists());
         assert_eq!(std::fs::read(named.join("report.pdf")).unwrap(), b"fixture");
+        remove_job_scratch_dir(&job_id);
+    }
+
+    /// A thread's rename or move changes its session's home URI; the session
+    /// keeps the directory it already has rather than starting an empty one.
+    #[test]
+    fn a_named_job_keeps_its_directory_when_its_address_moves() {
+        let job_id = format!("test-{}", uuid::Uuid::new_v4());
+        let first = ensure_job_scratch_dir(&job_id, Some("cairn://p/cairn/bug-monitor"));
+        std::fs::write(first.join("notes.md"), b"kept").unwrap();
+
+        let after = ensure_job_scratch_dir(&job_id, Some("cairn://p/cairn/general/bug-monitor"));
+
+        assert_eq!(after, first);
+        assert_eq!(std::fs::read(after.join("notes.md")).unwrap(), b"kept");
         remove_job_scratch_dir(&job_id);
     }
 

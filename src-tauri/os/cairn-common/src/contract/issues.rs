@@ -347,9 +347,14 @@ pub(crate) const THREAD_CONTRACT: ResourceContract = ResourceContract {
                     KeyType::Any,
                     "model this thread's session runs on: {backend, model} or a bare name whose provider the name implies; crossing providers closes the current session and requires Continue to launch its successor",
                 ),
+                KeySpec::new(
+                    "parent",
+                    KeyType::Any,
+                    "move the thread: a top-level thread's URI to make it that thread's child, or null to make it top-level; takes name beside it and nothing else. Its session, record and issues stay; its open questions and headline cursor go to its new reader; its old address keeps resolving. The operator moves any thread; a parent moves only its own child; a thread with child threads cannot become one",
+                ),
                 PLACEMENT_DEFAULT_EXECUTOR,
             ],
-            label: "patch or stop thread",
+            label: "patch, move or stop thread",
             example: "write({changes:[{target:\"cairn://p/PROJECT/NAME\",mode:\"patch\",payload:{action:\"stop\"}}]}) | set the placement default: write({changes:[{target:\"cairn:~\",mode:\"patch\",payload:{executor:{name:\"bbs\"}}}]})",
         },
         MutationSpec {

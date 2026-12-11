@@ -606,6 +606,8 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // One row per former address, deleted when another thread takes the name
     // or with its thread.
     owned("thread_address_aliases", "threads"),
+    // One row per move, which is rare; kept as long as its thread.
+    owned("thread_moves", "threads"),
     owned("parent_headline_cursors", "threads"),
     owned("thread_services", "threads"),
     owned("thread_db_grants", "threads").budget(16),

@@ -92,6 +92,57 @@ pub(super) async fn owe(conn: &TrackedConnection, owed: &Owed<'_>) -> DbResult<S
     Ok(written)
 }
 
+/// Owe the parent a wake for a cause a thread move handed to it (cairn/8965):
+/// whatever the cause's wake was before (owed to the old parent, delivered,
+/// settled or fallen back), it is now owed to `owed.parent_thread_id`, due
+/// now, as if the cause had arisen under this parent.
+pub(super) async fn handed_to(conn: &TrackedConnection, owed: &Owed<'_>) -> DbResult<()> {
+    conn.execute(
+        "INSERT INTO parent_wakes(
+            kind, source_id, project_id, job_id, turn_id, child_thread_id,
+            parent_thread_id, at, background, detail_json, state, due_at, next_attempt_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'owed', ?11, ?11)
+         ON CONFLICT(kind, source_id) DO UPDATE SET
+            child_thread_id = excluded.child_thread_id,
+            parent_thread_id = excluded.parent_thread_id,
+            state = 'owed', due_at = excluded.due_at, next_attempt_at = excluded.due_at,
+            attempts = 0, last_error = NULL, finished_at = NULL",
+        params![
+            owed.kind,
+            owed.source_id,
+            owed.project_id,
+            owed.job_id,
+            owed.turn_id,
+            owed.child_thread_id,
+            owed.parent_thread_id,
+            owed.at,
+            i64::from(owed.background),
+            owed.detail_json,
+            owed.due_at
+        ],
+    )
+    .await?;
+    conn.on_commit(crate::admission_hint::evidence_changed);
+    Ok(())
+}
+
+/// A thread move made the operator the reader of `kind`/`source_id`: the
+/// parent it was owed to is owed nothing more.
+pub(super) async fn handed_to_operator(
+    conn: &TrackedConnection,
+    kind: &str,
+    source_id: &str,
+    now: i64,
+) -> DbResult<()> {
+    conn.execute(
+        "UPDATE parent_wakes SET state = 'settled', finished_at = ?3
+          WHERE kind = ?1 AND source_id = ?2 AND state IN ('owed', 'delivered')",
+        params![kind, source_id, now],
+    )
+    .await?;
+    Ok(())
+}
+
 /// Job `job_id` started a successor turn at `at`: its failures are resolved.
 /// One not yet told is no longer owed, and one told is closed, so the same
 /// cause arising again is told again.

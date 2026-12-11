@@ -49,11 +49,16 @@ fn home_of(thread: &models::Thread) -> cairn_uri::ThreadHome {
 /// there is no rename-history lookup on the client or in thread resolution. A
 /// child's address moves when its parent is renamed, so the home, not the
 /// leaf `name`, is what says whether the address moved.
+///
+/// `parentThreadId` is the parent's id beside the home's parent name, so a
+/// cache can re-nest a thread a move put under, or took out from under, a
+/// parent (cairn/8965) without waiting for its refetch.
 pub fn thread_db_change_ids(
     action: &str,
     thread_id: &str,
     project_id: &str,
     home: &cairn_uri::ThreadHome,
+    parent_thread_id: Option<&str>,
     previous_home: Option<&cairn_uri::ThreadHome>,
 ) -> Value {
     json!({
@@ -63,6 +68,7 @@ pub fn thread_db_change_ids(
         "projectId": project_id,
         "name": home.own_name(),
         "home": thread_home_json(home),
+        "parentThreadId": parent_thread_id,
         "previousHome": previous_home.map(thread_home_json),
     })
 }
@@ -73,13 +79,15 @@ pub fn thread_db_change(thread: &models::Thread, action: &str) -> Value {
         &thread.id,
         &thread.project_id,
         &home_of(thread),
+        thread.parent_thread_id.as_deref(),
         None,
     )
 }
 
 /// The `update` payload: `previousHome` is set only when this write actually
-/// moved the thread's address (its own rename, or its parent's), so a status
-/// or definition edit is not mistaken for a rename by the pane re-pointer.
+/// moved the thread's address (its own rename, its parent's, or a move), so a
+/// status or definition edit is not mistaken for a rename by the pane
+/// re-pointer.
 pub fn thread_update_db_change(previous: &models::Thread, updated: &models::Thread) -> Value {
     let before = home_of(previous);
     let after = home_of(updated);
@@ -88,6 +96,7 @@ pub fn thread_update_db_change(previous: &models::Thread, updated: &models::Thre
         &updated.id,
         &updated.project_id,
         &after,
+        updated.parent_thread_id.as_deref(),
         (before != after).then_some(&before),
     )
 }
@@ -1051,7 +1060,7 @@ pub async fn thread_db_change_for_id(db: &LocalDb, thread_id: &str, action: &str
             Box::pin(async move {
                 let mut rows = conn
                     .query(
-                        "SELECT t.project_id, t.name, parent.name
+                        "SELECT t.project_id, t.name, parent.name, t.parent_thread_id
                            FROM threads t LEFT JOIN threads parent ON parent.id = t.parent_thread_id
                           WHERE t.id = ?1 LIMIT 1",
                         (thread_id_owned.as_str(),),
@@ -1061,6 +1070,7 @@ pub async fn thread_db_change_for_id(db: &LocalDb, thread_id: &str, action: &str
                     Some(row) => Ok(Some((
                         row.text(0)?,
                         crate::lineage::thread_home(row.text(1)?, row.opt_text(2)?),
+                        row.opt_text(3)?,
                     ))),
                     None => Ok(None),
                 }
@@ -1068,9 +1078,14 @@ pub async fn thread_db_change_for_id(db: &LocalDb, thread_id: &str, action: &str
         })
         .await;
     match scope {
-        Ok(Some((project_id, home))) => {
-            thread_db_change_ids(action, thread_id, &project_id, &home, None)
-        }
+        Ok(Some((project_id, home, parent))) => thread_db_change_ids(
+            action,
+            thread_id,
+            &project_id,
+            &home,
+            parent.as_deref(),
+            None,
+        ),
         Ok(None) => json!({"table": "threads", "action": action, "threadId": thread_id}),
         Err(error) => {
             log::warn!("Failed to load thread scope for db-change {thread_id}: {error}");

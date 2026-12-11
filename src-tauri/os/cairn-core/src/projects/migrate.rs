@@ -203,6 +203,7 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     owned("thread_read_positions", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),
     owned("headline_read_cursors", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),
     owned("thread_address_aliases", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),
+    owned("thread_moves", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),
     owned(
         "parent_headline_cursors",
         &[owner(OwnerSet::Threads, "child_thread_id IN {ids}")],

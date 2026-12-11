@@ -1335,6 +1335,144 @@ pub async fn parent_wake_fell_back(
     Ok(StatusWritten { changed: true }.merge(written))
 }
 
+/// What [`question_handed_over`] found the question's old reader knew.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandedOver {
+    /// The old reader had been told: the operator's entry was open, or the
+    /// wake to the old parent had been delivered.
+    pub told: bool,
+}
+
+/// A thread move (cairn/8965) changed the reporting line of the job that asked
+/// the open question `prompt_id`: it now belongs to the reader that line
+/// names, read live inside the move's transaction after the thread's parent
+/// was written, exactly as if it had been asked now.
+///
+/// To the operator: a wake owed or delivered to the old parent is settled,
+/// and the operator's entry is written as [`question_asked`] would. To a
+/// parent: the operator's entry, if any, is closed and removed (it was never
+/// his to answer under this line), and the wake is owed to the new parent,
+/// due now, whatever it was before. The question itself, its asker's
+/// `asked_recipient_kind` stamp and any answered history are untouched.
+///
+/// `None` when the question is no longer open or has no job.
+pub async fn question_handed_over(
+    conn: &TrackedConnection,
+    prompt_id: &str,
+    now: i64,
+) -> DbResult<Option<HandedOver>> {
+    let mut rows = conn
+        .query(
+            "SELECT COALESCE(p.job_id, r.job_id), p.turn_id, p.background, p.created_at
+               FROM prompts p JOIN runs r ON r.id = p.run_id
+              WHERE p.id = ?1 AND p.response IS NULL AND p.withdrawn_at IS NULL",
+            params![prompt_id],
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(None);
+    };
+    let (job_id, turn_id, background, at) = (
+        row.opt_text(0)?,
+        row.opt_text(1)?,
+        row.i64(2)? != 0,
+        row.i64(3)?,
+    );
+    drop(rows);
+    let Some(job_id) = job_id else {
+        return Ok(None);
+    };
+    let Some(job) = job_facts(conn, &job_id).await? else {
+        return Ok(None);
+    };
+    let mut rows = conn
+        .query(
+            "SELECT EXISTS (SELECT 1 FROM operator_notifications
+                             WHERE kind = ?1 AND source_id = ?2 AND cause_open = 1),
+                    EXISTS (SELECT 1 FROM parent_wakes
+                             WHERE kind = ?1 AND source_id = ?2 AND state = 'delivered')",
+            params![KIND_QUESTION, prompt_id],
+        )
+        .await?;
+    let told = match rows.next().await? {
+        Some(row) => row.i64(0)? != 0 || row.i64(1)? != 0,
+        None => false,
+    };
+    drop(rows);
+    let cause = Cause {
+        source_id: prompt_id,
+        project_id: &job.project_id,
+        job_id: Some(&job_id),
+        turn_id: turn_id.as_deref(),
+        issue_id: job.issue_id.as_deref(),
+        at,
+    };
+    match crate::lineage::reporting_line_conn(conn, &job_id).await? {
+        crate::lineage::ReportingLine::Operator => {
+            super::parent_wakes::handed_to_operator(conn, KIND_QUESTION, prompt_id, now).await?;
+            // An entry an earlier move closed is born again, not left closed.
+            conn.execute(
+                "DELETE FROM operator_notifications
+                  WHERE kind = ?1 AND source_id = ?2 AND cause_open = 0",
+                params![KIND_QUESTION, prompt_id],
+            )
+            .await?;
+            let on_current_turn =
+                turn_id.is_some() && job.current_turn_id.as_deref() == turn_id.as_deref();
+            let written = insert_row(
+                conn,
+                KIND_QUESTION,
+                &cause,
+                on_current_turn,
+                background,
+                None,
+                "{}",
+                None,
+            )
+            .await?;
+            if written.changed && on_current_turn {
+                move_counter(conn, "open_questions", &job_id, &job.project_id, 1).await?;
+            }
+            if job.ended() {
+                let _ = job_liveness(conn, &job_id, false).await?;
+            }
+        }
+        crate::lineage::ReportingLine::Parent {
+            child_thread_id,
+            parent_thread_id,
+        } => {
+            if let Some((Some(job), project_id, true)) =
+                close(conn, KIND_QUESTION, prompt_id, now).await?
+            {
+                move_counter(conn, "open_questions", &job, &project_id, -1).await?;
+            }
+            conn.execute(
+                "DELETE FROM operator_notifications WHERE kind = ?1 AND source_id = ?2",
+                params![KIND_QUESTION, prompt_id],
+            )
+            .await?;
+            super::parent_wakes::handed_to(
+                conn,
+                &super::parent_wakes::Owed {
+                    kind: KIND_QUESTION,
+                    source_id: prompt_id,
+                    project_id: &job.project_id,
+                    job_id: &job_id,
+                    turn_id: turn_id.as_deref(),
+                    child_thread_id: &child_thread_id,
+                    parent_thread_id: &parent_thread_id,
+                    at,
+                    background,
+                    detail_json: "{}",
+                    due_at: now,
+                },
+            )
+            .await?;
+        }
+    }
+    Ok(Some(HandedOver { told }))
+}
+
 /// A fallen-back failure's `cause`: the child's parent could not be told.
 pub const CAUSE_PARENT_UNREACHABLE: &str = "parent_unreachable";
 

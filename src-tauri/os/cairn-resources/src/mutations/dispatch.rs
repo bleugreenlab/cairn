@@ -83,6 +83,8 @@ mod resource_gate_tests;
 #[cfg(test)]
 pub(crate) mod thread_adoption_tests;
 #[cfg(test)]
+mod thread_move_tests;
+#[cfg(test)]
 mod thread_mutation_tests;
 
 use super::{build_failure, mode_name, target_resource_for_request};

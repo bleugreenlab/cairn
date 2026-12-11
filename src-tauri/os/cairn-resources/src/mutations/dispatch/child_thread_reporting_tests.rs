@@ -11,22 +11,22 @@ use super::*;
 use cairn_core::internal::storage::RowExt;
 use cairn_core::threads::headlines::{reporting_cursor, HeadlineReader};
 
-const PARENT: &str = "cairn://p/cairn/execution";
-const CHILD: &str = "cairn://p/cairn/execution/latency";
+pub(super) const PARENT: &str = "cairn://p/cairn/execution";
+pub(super) const CHILD: &str = "cairn://p/cairn/execution/latency";
 
-struct Tree {
-    orch: Orchestrator,
-    project_id: String,
-    parent_id: String,
-    parent_session: String,
-    parent_run: String,
-    child_id: String,
-    child_session: String,
+pub(super) struct Tree {
+    pub(super) orch: Orchestrator,
+    pub(super) project_id: String,
+    pub(super) parent_id: String,
+    pub(super) parent_session: String,
+    pub(super) parent_run: String,
+    pub(super) child_id: String,
+    pub(super) child_session: String,
 }
 
 /// A parent `execution` with a live session run, and its child `latency`
 /// created by that run, with a live session run `run-latency`.
-async fn tree() -> Tree {
+pub(super) async fn tree() -> Tree {
     let orch = seeded_orch().await;
     seed_running_node(&orch).await;
     let project_id: String = orch
@@ -81,11 +81,11 @@ async fn tree() -> Tree {
     }
 }
 
-async fn int(orch: &Orchestrator, sql: String) -> Option<i64> {
+pub(super) async fn int(orch: &Orchestrator, sql: String) -> Option<i64> {
     orch.db.local.query_opt_i64(sql, ()).await.unwrap()
 }
 
-async fn text(orch: &Orchestrator, sql: String) -> Option<String> {
+pub(super) async fn text(orch: &Orchestrator, sql: String) -> Option<String> {
     orch.db.local.query_opt_text(sql, ()).await.unwrap()
 }
 
@@ -93,7 +93,7 @@ fn headline(n: usize) -> serde_json::Value {
     serde_json::json!({"line": format!("Latency line {n}"), "ref": "cairn://p/cairn/1"})
 }
 
-async fn append_headline(tree: &Tree, n: usize) -> ResourceMutationResult<String> {
+pub(super) async fn append_headline(tree: &Tree, n: usize) -> ResourceMutationResult<String> {
     apply_as_run(
         &tree.orch,
         &change_item(
@@ -106,7 +106,7 @@ async fn append_headline(tree: &Tree, n: usize) -> ResourceMutationResult<String
     .await
 }
 
-fn seen(through: i64) -> ChangeItem {
+pub(super) fn seen(through: i64) -> ChangeItem {
     change_item(
         &format!("{CHILD}/db/headlines"),
         ChangeMode::Patch,
@@ -279,7 +279,7 @@ async fn a_parent_reads_its_childs_headlines_on_its_own_cursor() {
 }
 
 /// Ask on `target`'s questions as `run`, without blocking; the report.
-async fn ask(
+pub(super) async fn ask(
     orch: &Orchestrator,
     run: &str,
     target: &str,
@@ -300,7 +300,7 @@ async fn ask(
     .unwrap()
 }
 
-fn question(text: &str, source: Option<&str>) -> serde_json::Value {
+pub(super) fn question(text: &str, source: Option<&str>) -> serde_json::Value {
     let mut payload = serde_json::json!({
         "questions": [{"question": text, "options": []}],
         "blocking": false,
@@ -311,7 +311,7 @@ fn question(text: &str, source: Option<&str>) -> serde_json::Value {
     payload
 }
 
-fn asked_uri(report: &serde_json::Value) -> String {
+pub(super) fn asked_uri(report: &serde_json::Value) -> String {
     report["blocking"]["artifact_uri"]
         .as_str()
         .unwrap_or_else(|| panic!("not asked: {report}"))
@@ -322,7 +322,7 @@ fn refusal(report: &serde_json::Value) -> String {
     report.to_string()
 }
 
-async fn prompt_of(orch: &Orchestrator, job: &str, segment: &str) -> String {
+pub(super) async fn prompt_of(orch: &Orchestrator, job: &str, segment: &str) -> String {
     text(
         orch,
         format!("SELECT id FROM prompts WHERE job_id = '{job}' AND uri_segment = '{segment}'"),
@@ -333,7 +333,7 @@ async fn prompt_of(orch: &Orchestrator, job: &str, segment: &str) -> String {
 
 /// The parent's session has an open turn its forwards are pinned to, as the
 /// live process state would pin them, so an answer has a turn to reach.
-async fn open_parent_turn(tree: &Tree) {
+pub(super) async fn open_parent_turn(tree: &Tree) {
     let (session, run) = (&tree.parent_session, &tree.parent_run);
     for sql in [
         format!("INSERT INTO sessions (id, job_id, created_at, updated_at) VALUES ('s-parent', '{session}', 1, 1)"),
@@ -348,7 +348,7 @@ async fn open_parent_turn(tree: &Tree) {
     }
 }
 
-async fn pin_parent_questions(tree: &Tree) {
+pub(super) async fn pin_parent_questions(tree: &Tree) {
     exec_sql(
         &tree.orch,
         format!(
@@ -359,7 +359,7 @@ async fn pin_parent_questions(tree: &Tree) {
     .await;
 }
 
-async fn told_parent(tree: &Tree) -> Vec<String> {
+pub(super) async fn told_parent(tree: &Tree) -> Vec<String> {
     tree.orch
         .db
         .local
@@ -372,7 +372,7 @@ async fn told_parent(tree: &Tree) -> Vec<String> {
         .unwrap()
 }
 
-fn operator() -> cairn_core::turns::queries::ResolutionProvenance {
+pub(super) fn operator() -> cairn_core::turns::queries::ResolutionProvenance {
     cairn_core::turns::queries::ResolutionProvenance::new(
         cairn_common::identity::AppearanceTransport::AuthenticatedDesktop,
         None,
@@ -573,7 +573,7 @@ async fn an_answer_to_the_forward_wakes_the_parent_and_leaves_the_child_waiting(
 /// The child asks, its parent forwards the question to the operator, and the
 /// parent's turn holds the forward: the child's question URI and prompt id,
 /// then the forward's.
-async fn forwarded_question(tree: &Tree) -> (String, String, String, String) {
+pub(super) async fn forwarded_question(tree: &Tree) -> (String, String, String, String) {
     let orch = &tree.orch;
     open_parent_turn(tree).await;
     let child_q = asked_uri(
@@ -622,7 +622,7 @@ async fn operator_lists(orch: &Orchestrator, prompt: &str) -> i64 {
 }
 
 /// What the parent was told about its forward `forward_q`.
-async fn told_of(tree: &Tree, forward_q: &str) -> Vec<String> {
+pub(super) async fn told_of(tree: &Tree, forward_q: &str) -> Vec<String> {
     told_parent(tree)
         .await
         .into_iter()

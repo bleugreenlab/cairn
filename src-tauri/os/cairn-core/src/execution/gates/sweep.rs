@@ -173,6 +173,8 @@ pub(crate) async fn sweep_with(
     // pass that fails below cannot keep a lapsed failure from opening.
     crate::notifications::open_lapsed_recoveries(orch, now).await;
     crate::notifications::parent_wakes::deliver_due(orch, now).await;
+    // A move's notices a restart cut off after it committed.
+    crate::threads::moves::deliver_pending_move_notices(orch).await;
     crate::orchestrator::wakes::recover_held_work(orch, now).await?;
     let mut report = SweepReport::default();
     let mut held = Vec::new();

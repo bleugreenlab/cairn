@@ -1366,6 +1366,13 @@ pub(super) async fn dispatch(
                         .ok_or_else(|| {
                             build_failure(index, item, "mode=patch requires an object payload")
                         })?;
+                    if payload.contains_key("parent") {
+                        return move_thread(
+                            orch, request, index, item, dry_run, project, &db, &thread, payload,
+                        )
+                        .await
+                        .map(Some);
+                    }
                     if let Some(action) = payload.get("action") {
                         let action = action.as_str().ok_or_else(|| {
                             build_failure(index, item, "payload.action must be the string 'stop'")
@@ -1599,6 +1606,116 @@ pub(super) async fn dispatch(
         _ => return Ok(None),
     };
     Ok(Some(summary))
+}
+
+/// Move a thread in the tree (tenet 1510): a patch of `{parent, name?}` on the
+/// thread's root, `parent` a top-level thread's URI to move under or `null` to
+/// make it top-level. The verified desktop operator moves any thread; a
+/// thread's session or its tasks move only its own child, to the top level
+/// or under another top-level thread. The move itself, its validation and
+/// that authority against the live tree are one transaction in
+/// [`cairn_core::threads::moves::move_thread`].
+#[allow(clippy::too_many_arguments)]
+async fn move_thread(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    index: usize,
+    item: &ChangeItem,
+    dry_run: bool,
+    project: &str,
+    db: &cairn_db::storage::LocalDb,
+    thread: &cairn_db::models::Thread,
+    payload: &serde_json::Map<String, serde_json::Value>,
+) -> ResourceMutationResult<String> {
+    use cairn_core::threads::moves::{MoveActor, MoveThread};
+    if let Some(key) = payload
+        .keys()
+        .find(|key| !matches!(key.as_str(), "parent" | "name"))
+    {
+        return Err(build_failure(
+            index,
+            item,
+            format!(
+                "a move takes parent and name only; patch {key} in its own item. Nothing changed."
+            ),
+        ));
+    }
+    let parent = match payload.get("parent") {
+        Some(serde_json::Value::Null) | None => None,
+        Some(serde_json::Value::String(uri)) => {
+            let found = db
+                .read(|conn| {
+                    let uri = uri.clone();
+                    Box::pin(async move {
+                        cairn_core::threads::resolve_parent_thread_uri_conn(conn, &uri).await
+                    })
+                })
+                .await
+                .map_err(|error| build_failure(index, item, error.to_string()))?;
+            match found {
+                Some((id, _, _)) => Some(id),
+                None => {
+                    return Err(build_failure(
+                        index,
+                        item,
+                        format!(
+                            "parent takes the URI of a top-level thread in {project} to move under, or null to make the thread top-level; {uri} names no thread here"
+                        ),
+                    ))
+                }
+            }
+        }
+        Some(_) => {
+            return Err(build_failure(
+                index,
+                item,
+                "parent is a top-level thread's URI, or null to make the thread top-level",
+            ))
+        }
+    };
+    let name = match payload.get("name") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(name)) => Some(name.clone()),
+        Some(_) => {
+            return Err(build_failure(
+                index,
+                item,
+                "name is the thread's new leaf name",
+            ))
+        }
+    };
+    let actor = if request.is_desktop_operator() {
+        MoveActor::Operator
+    } else {
+        match acting_thread(orch, request, project).await {
+            Some((acting, _)) => MoveActor::Thread(acting),
+            None => {
+                return Err(build_failure(
+                    index,
+                    item,
+                    "a thread is moved by the operator, or by its parent for its own child; this write acts for no thread. Ask the operator or the thread's parent.",
+                ))
+            }
+        }
+    };
+    let input = MoveThread {
+        id: thread.id.clone(),
+        parent,
+        name,
+        actor,
+    };
+    if dry_run {
+        return cairn_core::threads::moves::preview_move(orch, db, input)
+            .await
+            .map_err(|error| build_failure(index, item, error.to_string()));
+    }
+    let moved = cairn_core::threads::moves::move_thread(orch, db, input)
+        .await
+        .map_err(|error| build_failure(index, item, error.to_string()))?;
+    for change in moved.db_changes() {
+        let _ = orch.services.emitter.emit("db-change", change);
+    }
+    Ok(moved.summary())
 }
 
 /// Create a child thread beneath the top-level thread at `home` (tenet 1510):

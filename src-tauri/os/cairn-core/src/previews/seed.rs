@@ -143,6 +143,7 @@ const COPY: &[&str] = &[
     "thread_compactions",
     "thread_era_children",
     "thread_eras",
+    "thread_moves",
     "thread_read_positions",
     "threads",
     "todos",

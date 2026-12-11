@@ -42,6 +42,14 @@ pub(crate) const CHILD_THREADS: Reporter = Reporter {
     urgency_reason: "A failed child is stopped until its parent steers or closes it.",
 };
 
+pub(crate) const THREAD_MOVES: Reporter = Reporter {
+    name: "thread moves",
+    uri: "cairn://reporters/thread-moves",
+    reports: "A thread moved under, out from under, or between parents (tenet 1510): its new address and reporting line, told to the moved thread, and what was handed over, told to the parent it left and the parent it joined.",
+    urgency: DeliveryUrgency::Steer,
+    urgency_reason: "The moved thread reports to someone else from its next turn, and the parent it left must not answer questions that are no longer its own.",
+};
+
 pub(crate) const TOOL_CALLBACK_WATCHDOG: Reporter = Reporter {
     name: "tool callback watchdog",
     uri: "cairn://reporters/tool-callback-watchdog",
@@ -55,5 +63,6 @@ pub const ALL: &[Reporter] = &[
     JJ_BRANCH_RECOVERY,
     DEFAULT_BRANCH_WATCH,
     CHILD_THREADS,
+    THREAD_MOVES,
     TOOL_CALLBACK_WATCHDOG,
 ];
