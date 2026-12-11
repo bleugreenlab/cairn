@@ -86,7 +86,15 @@ impl ScopedGit<'_> {
 
 impl CheckoutGit for ScopedGit<'_> {
     fn checkout_status(&self, repo: &Path) -> Result<String, String> {
-        let output = self.run_raw(repo, vec!["status".into(), "--porcelain".into()])?;
+        // A read never takes `index.lock` for the stat-cache write-back.
+        let output = self.run_raw(
+            repo,
+            vec![
+                "--no-optional-locks".into(),
+                "status".into(),
+                "--porcelain".into(),
+            ],
+        )?;
         if output.success {
             Ok(output.stdout)
         } else {

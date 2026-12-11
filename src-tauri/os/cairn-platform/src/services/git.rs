@@ -466,7 +466,16 @@ impl GitClient for RealGitClient {
     }
 
     fn status(&self, repo: &Path) -> Result<String, String> {
-        let output = self.run_git_raw_stdout(repo, &["status".into(), "--porcelain".into()])?;
+        // Plain status takes `index.lock` to write back its refreshed stat cache,
+        // which would fail a user's concurrent `git commit` in that checkout.
+        let output = self.run_git_raw_stdout(
+            repo,
+            &[
+                "--no-optional-locks".into(),
+                "status".into(),
+                "--porcelain".into(),
+            ],
+        )?;
         if output.success {
             Ok(output.stdout)
         } else {

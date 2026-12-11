@@ -12,7 +12,7 @@ use crate::execution::checks_status::{
 use crate::mcp::handlers::run::held::{blocking_rows, PrBarrier};
 use crate::models::{MergeableState, PrState};
 use crate::orchestrator::Orchestrator;
-use crate::pr_data::helpers::assert_main_checkout_clean_for_default_merge;
+use crate::pr_data::helpers::read_main_checkout_for_default_merge;
 use cairn_db::models::HumanBaseMergePolicyReadState;
 use std::path::Path;
 
@@ -95,8 +95,9 @@ struct LandingFacts {
     /// The earlier approved merge still being reconciled, when the base gate
     /// requires approval.
     unsettled_approval: Result<Option<String>, String>,
-    /// The checkout assertion, when the merge lands on the default branch.
-    main_checkout: Option<Result<(), String>>,
+    /// The checkout gate read without healing, when the merge lands on the
+    /// default branch: a refusal, or a note for a stale index the merge heals.
+    main_checkout: Option<Result<Option<String>, String>>,
     /// The current base-conflict diagnostic for the source head.
     base_conflict: Option<String>,
     /// The node's check lanes; `None` when the ledger could not be read.
@@ -152,7 +153,8 @@ fn findings(source: RefusalSource, inputs: &ReadinessInputs) -> Vec<Finding> {
         RefusalSource::BaseMergePolicy => base_policy_findings(landing),
         RefusalSource::MainCheckout => match &landing.main_checkout {
             Some(Err(refusal)) => vec![Finding::Refuses(refusal.clone())],
-            _ => Vec::new(),
+            Some(Ok(Some(note))) => vec![Finding::Notes(note.clone())],
+            Some(Ok(None)) | None => Vec::new(),
         },
         RefusalSource::Conflicts => conflict_findings(pull_request, landing),
         RefusalSource::GateChecks => gate_check_findings(
@@ -328,7 +330,8 @@ fn short(oid: &str) -> &str {
 /// and runs any lane that has none.
 ///
 /// It reads only: no held commit is published, no merge attempt journaled, no
-/// store lock held, and no check launched. The checkout assertion and held-row
+/// store lock held, no check launched, and the project checkout is classified
+/// but never repaired (the merge heals a stale index). The checkout read and held-row
 /// description shell out to git, so a caller off the execution runtime runs
 /// this there.
 pub async fn landing_readiness(
@@ -377,11 +380,7 @@ pub async fn landing_readiness(
         Ok(None)
     };
     let main_checkout = crosses_base.then(|| {
-        assert_main_checkout_clean_for_default_merge(
-            &*orch.services.git,
-            repo_path,
-            &resolved_default,
-        )
+        read_main_checkout_for_default_merge(&*orch.services.git, repo_path, &resolved_default)
     });
     let base_conflict = crate::execution::checks_status::current_base_conflict(orch, job_id).await;
     let checks = crate::execution::checks_status::node_check_statuses(orch, job_id).await;
@@ -459,7 +458,7 @@ mod tests {
                 held: Ok(()),
                 base_gate: BaseMergeGate::Disabled,
                 unsettled_approval: Ok(None),
-                main_checkout: Some(Ok(())),
+                main_checkout: Some(Ok(None)),
                 base_conflict: None,
                 checks: Some(checks),
                 head: None,
@@ -602,6 +601,45 @@ mod tests {
                 "Gate check 'api' failed at this head".to_string(),
             ]
         );
+    }
+
+    /// Readiness runs on every pull-request render, so over the stale index an
+    /// interrupted repair leaves it names the state without resetting the
+    /// user's checkout, and does not block the merge that will heal it.
+    #[test]
+    fn readiness_reads_a_stale_index_without_healing_it() {
+        let checkout = crate::pr_data::helpers::tests::StaleCheckout::new();
+        let index = checkout.git(&["write-tree"]);
+        let status = checkout.git(&["status", "--porcelain"]);
+        let files = std::fs::read_to_string(Path::new(checkout.path()).join("landed.txt")).unwrap();
+        assert_ne!(status, "");
+
+        let mut inputs = open_with(Vec::new());
+        inputs.landing.as_mut().unwrap().main_checkout =
+            Some(read_main_checkout_for_default_merge(
+                &crate::services::RealGitClient,
+                checkout.path(),
+                "main",
+            ));
+        let readiness = assess(&inputs);
+
+        assert!(readiness.mergeable, "{readiness:?}");
+        assert_eq!(
+            readiness.notes,
+            vec![
+                "Your checkout's files are behind main after a Cairn landing; Cairn updates \
+                  them when you merge"
+                    .to_string()
+            ]
+        );
+        assert_eq!(checkout.git(&["write-tree"]), index);
+        assert_eq!(checkout.git(&["status", "--porcelain"]), status);
+        assert_eq!(
+            std::fs::read_to_string(Path::new(checkout.path()).join("landed.txt")).unwrap(),
+            files
+        );
+        assert_eq!(checkout.git(&["rev-parse", "HEAD"]), checkout.tip);
+        assert_eq!(checkout.git(&["symbolic-ref", "--short", "HEAD"]), "main");
     }
 
     #[test]
