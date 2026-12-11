@@ -10,6 +10,12 @@
 //! the channel and, after the debounce, become exactly one follow-up pass.
 //! Nothing else waits on a pass: the recipe scheduler fires on its own clock.
 //!
+//! A pass waits on nothing that is not gate evaluation either. Resolving a
+//! confirmed report's issue `done` runs that issue's whole settlement
+//! cascade, which can take minutes on an issue with many sessions to stop; a
+//! pass starts that drain beside the loop ([`spawn_report_drain`]) and goes on
+//! to the gates, and the resolution nudges the loop when its row records.
+//!
 //! ## The pulse
 //!
 //! Each pass stamps [`SweepPulse`] and logs one INFO line ([`pass_line`]). A
@@ -108,6 +114,8 @@ pub struct SweepPulse {
     /// the executions the last pass found held.
     evaluated: Mutex<HashMap<String, i64>>,
     passes: watch::Sender<PassSummary>,
+    /// A report drain started by a pass is still running.
+    report_drain_running: AtomicBool,
 }
 
 impl Default for SweepPulse {
@@ -128,6 +136,7 @@ impl SweepPulse {
             passes_completed: AtomicU64::new(0),
             evaluated: Mutex::new(HashMap::new()),
             passes: watch::channel(PassSummary::default()).0,
+            report_drain_running: AtomicBool::new(false),
         }
     }
 
@@ -302,10 +311,7 @@ async fn pass(orch: &Orchestrator, trigger: Trigger) {
     let pulse = &orch.sweep_pulse;
     pulse.pass_started(orch.services.clock.now());
     let started = Instant::now();
-    // A confirmed report whose execution finished on a path no sweep hook saw
-    // (or whose drain failed) resolves its issue done here, before the gates
-    // that wait on that resolution are evaluated.
-    crate::execution::report_resolution::drain_all(orch).await;
+    spawn_report_drain(orch);
     let outcome = super::sweep::sweep(orch).await;
     let duration = started.elapsed();
     let summary = match outcome {
@@ -334,6 +340,33 @@ async fn pass(orch: &Orchestrator, trigger: Trigger) {
         }
     };
     pulse.pass_completed(orch.services.clock.now(), duration, summary);
+}
+
+/// Resolve, beside the loop, every confirmed report whose execution finished on
+/// a path no sweep hook saw, or whose drain failed. Awaited here it would hold
+/// every gate for as long as the issue's settlement takes. One drain runs at a
+/// time; a pass that finds one running leaves the intents to it or to the next
+/// pass, since an intent stays recorded until it resolves.
+fn spawn_report_drain(orch: &Orchestrator) {
+    struct Running(Arc<SweepPulse>);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.0.report_drain_running.store(false, Ordering::Release);
+        }
+    }
+    if orch
+        .sweep_pulse
+        .report_drain_running
+        .swap(true, Ordering::AcqRel)
+    {
+        return;
+    }
+    let running = Running(orch.sweep_pulse.clone());
+    let drain = orch.clone();
+    orch.spawn_detached(async move {
+        let _running = running;
+        crate::execution::report_resolution::drain_all(&drain).await;
+    });
 }
 
 /// The one INFO line a pass logs.
@@ -478,7 +511,7 @@ pub(crate) fn spawn_sweep_watchdog(pulse: Arc<SweepPulse>, clock: Arc<dyn Clock>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::execution::gates::sweep::testing::{env, execution, file, Env};
+    use crate::execution::gates::sweep::testing::{env, execution, file, resolve_issue, Env};
     use serde_json::json;
 
     fn readings(progress_at: Option<i64>) -> StallReadings {
@@ -624,6 +657,138 @@ mod tests {
         assert_eq!(after.trigger, Some(Trigger::Nudge), "{}", after.line);
         assert_eq!(execution(&env, 2).await.1, "running");
         assert_eq!(execution(&env, 3).await.1, "running");
+    }
+
+    /// Give issue `number` the state a report-ending recipe leaves just before
+    /// its gate owner confirms: a canonical execution of the report recipe, and
+    /// its reporter's unconfirmed terminal report. Returns the reporter's job.
+    async fn report_awaiting_confirmation(env: &Env, number: i32) -> String {
+        use crate::models::{
+            ExecutionSnapshot, RecipeFile, RecipeSnapshot, TriggerContext, TriggerType,
+        };
+        let recipe = RecipeFile::from_yaml(crate::execution::report_resolution::REPORT_RECIPE_YAML)
+            .unwrap()
+            .into_recipe(None, Some("p".to_string()));
+        let snapshot = ExecutionSnapshot::new(
+            RecipeSnapshot {
+                id: recipe.id.clone(),
+                name: recipe.name.clone(),
+                description: recipe.description.clone(),
+                trigger: recipe.trigger.clone(),
+                nodes: recipe.nodes.clone(),
+                edges: recipe.edges.clone(),
+            },
+            Default::default(),
+            Default::default(),
+            TriggerContext {
+                issue_id: Some(format!("i{number}")),
+                project_id: "p".to_string(),
+                trigger_type: TriggerType::Manual,
+                event_payload: None,
+                initiated_via: None,
+            },
+        );
+        let [(node_id, report_name)] = <[_; 1]>::try_from(
+            crate::execution::report_resolution::report_terminals(&snapshot),
+        )
+        .unwrap();
+        let (execution_id, job_id) = (format!("report-{number}"), format!("reporter-{number}"));
+        env.db
+            .execute(
+                "INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot, lifecycle)
+                   VALUES(?1, 'report', ?2, 'p', 'running', 1, 1, ?3, 'canonical')",
+                (
+                    execution_id.clone(),
+                    format!("i{number}"),
+                    snapshot.to_json().unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+        env.db
+            .execute(
+                "INSERT INTO jobs(id, execution_id, project_id, issue_id, node_name, recipe_node_id, status, uri_segment, created_at, updated_at)
+                   VALUES(?1, ?2, 'p', ?3, 'Reporter', ?4, 'complete', 'reporter', 1, 1)",
+                (job_id.clone(), execution_id, format!("i{number}"), node_id),
+            )
+            .await
+            .unwrap();
+        env.db
+            .execute(
+                "INSERT INTO artifacts(id, job_id, artifact_type, data, version, output_name, confirmed, created_at, updated_at)
+                   VALUES(?1, ?2, ?3, '{\"result\":\"measured\"}', 1, ?3, 0, 1, 1)",
+                (format!("report-artifact-{number}"), job_id.clone(), report_name),
+            )
+            .await
+            .unwrap();
+        job_id
+    }
+
+    /// cairn/9047, the route cairn/9026 took: a report-ending issue whose
+    /// report the filing thread confirms resolves `done` through the report
+    /// drain, and an execution held on `done` starts. Resolving runs the
+    /// issue's whole settlement cascade, which on 9026 spent nine minutes
+    /// stopping finished sessions; the issue's resolution guard stands in for
+    /// that here. No sweep pass may wait on it: the held gates of every other
+    /// issue release meanwhile, and this one releases once the resolution
+    /// records.
+    #[tokio::test]
+    async fn a_confirmed_report_releases_its_waiter_without_holding_the_sweep_through_its_resolution(
+    ) {
+        let env = env("pulse-report-done.db").await;
+        let reporter = report_awaiting_confirmation(&env, 1).await;
+        let done_after_1 =
+            json!([{"fact": "issue_resolution", "issue": "cairn://p/prj/1", "resolution": "done"}]);
+        file(&env, 2, done_after_1).await.unwrap();
+        file(&env, 3, merged_after(4)).await.unwrap();
+        assert_eq!(execution(&env, 2).await.1, "held");
+        assert_eq!(execution(&env, 3).await.1, "held");
+
+        // The filing thread confirms the report, and the recipe finishes.
+        crate::execution::checkpoints::confirm_artifact(&env.orch, &env.db, &reporter, None)
+            .await
+            .unwrap();
+        env.db
+            .execute(
+                "UPDATE executions SET status = 'complete' WHERE id = 'report-1'",
+                (),
+            )
+            .await
+            .unwrap();
+
+        let in_flight = crate::issues::crud::lock_resolution(&env.db, "i1").await;
+        resolve_issue(&env, 4, "merged").await;
+        tokio::time::timeout(Duration::from_secs(5), pass(&env.orch, Trigger::Tick))
+            .await
+            .expect("a sweep pass never waits on an issue's resolution cascade");
+        assert_eq!(
+            execution(&env, 3).await.1,
+            "running",
+            "another issue's gate releases while 1 is still resolving"
+        );
+        assert_eq!(execution(&env, 2).await.1, "held", "1 is not done yet");
+
+        drop(in_flight);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while env
+                .db
+                .query_opt_text("SELECT status FROM issues WHERE id = 'i1'", ())
+                .await
+                .unwrap()
+                .as_deref()
+                != Some("done")
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the confirmed report resolves its issue done");
+        pass(&env.orch, Trigger::Nudge).await;
+        assert_eq!(
+            execution(&env, 2).await.1,
+            "running",
+            "the next pass after the resolution releases its waiter"
+        );
     }
 
     /// A loop that has started but never completed a pass counts from its

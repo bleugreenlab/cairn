@@ -620,7 +620,10 @@ pub async fn drain(orch: &Orchestrator, execution_id: &str) -> Result<(), String
 }
 
 /// [`drain`] every execution holding intent, in every open database: the boot
-/// recovery for an intent recorded just before the host stopped.
+/// recovery for an intent recorded just before the host stopped, and the retry
+/// for one whose drain failed. Each gate-sweep pass starts it beside the loop
+/// (`gates::pulse::spawn_report_drain`), never inside the pass, because a
+/// resolution's settlement can outlast many passes.
 pub async fn drain_all(orch: &Orchestrator) {
     for db in orch.db.all_dbs().await {
         let pending = db

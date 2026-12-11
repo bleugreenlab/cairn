@@ -1757,6 +1757,84 @@ pub(crate) mod tests {
             1
         );
     }
+    fn resolved_after(number: i32, resolution: &str) -> Value {
+        json!([{"fact": "issue_resolution", "issue": format!("cairn://p/prj/{number}"), "resolution": resolution}])
+    }
+
+    /// A `done` gate on an issue that is already done when the gate is filed
+    /// releases at filing.
+    #[tokio::test]
+    async fn a_done_gate_on_an_issue_already_done_releases_at_filing() {
+        let env = env("gate-sweep-already-done.db").await;
+        resolve_issue(&env, 1, "done").await;
+        file(&env, 2, resolved_after(1, "done")).await.unwrap();
+        let (_, status, released_at, jobs) = execution(&env, 2).await;
+        assert!(
+            status == "running" && released_at.is_some() && jobs > 0,
+            "released at filing: {status}, {released_at:?}, {jobs} jobs"
+        );
+    }
+
+    /// An execution held on `done` whose issue went done with no nudge reaching
+    /// any sweep (resolved while this host was down, or the hint lost) is
+    /// released by the next host's first pass, with nobody releasing it by hand.
+    #[tokio::test]
+    async fn a_done_gate_whose_issue_went_done_unheard_releases_on_the_next_boot_pass() {
+        let env = env("gate-sweep-done-unheard.db").await;
+        file(&env, 2, resolved_after(1, "done")).await.unwrap();
+        sweep_at(&env.orch, now()).await.unwrap();
+        assert_eq!(
+            count(
+                &env,
+                "SELECT COUNT(*) FROM execution_gates WHERE last_outcome = 'no_evidence'"
+            )
+            .await,
+            1
+        );
+        resolve_issue(&env, 1, "done").await;
+
+        let env = restarted(env);
+        let report = sweep_at(&env.orch, now()).await.unwrap();
+        let (execution_id, status, ..) = execution(&env, 2).await;
+        assert_eq!(report.released, vec![execution_id]);
+        assert_eq!(status, "running");
+    }
+
+    /// A resolution other than the one a gate asks for forecloses it, worded
+    /// for what happened, and wakes its filer once: `done` can never become
+    /// `merged`, and `merged` or `closed` can never become `done`.
+    #[tokio::test]
+    async fn a_resolution_other_than_the_one_asked_for_forecloses_and_wakes_once() {
+        for (resolved, asked, says) in [
+            ("done", "merged", "resolved done with no code landed"),
+            ("merged", "done", "is merged; a resolution is terminal"),
+            ("closed", "done", "is closed; a resolution is terminal"),
+        ] {
+            let case = format!("{resolved} against {asked}");
+            let env = env(&format!("gate-sweep-foreclose-{resolved}-{asked}.db")).await;
+            file(&env, 2, resolved_after(1, asked)).await.unwrap();
+            resolve_issue(&env, 1, resolved).await;
+
+            let first = sweep_at(&env.orch, now()).await.unwrap();
+            let second = sweep_at(&env.orch, now()).await.unwrap();
+            assert_eq!(first.foreclosed.len(), 1, "{case}");
+            assert!(second.foreclosed.is_empty(), "{case}");
+            let (_, status, released_at, _) = execution(&env, 2).await;
+            assert_eq!((status.as_str(), released_at), ("held", None), "{case}");
+            let messages = env
+                .db
+                .query_all(
+                    "SELECT content FROM messages WHERE id IN (SELECT message_id FROM message_recipients WHERE recipient_run_id = 'run-coord')",
+                    (),
+                    |row| row.text(0),
+                )
+                .await
+                .unwrap();
+            assert_eq!(messages.len(), 1, "{case}: {messages:?}");
+            assert!(messages[0].contains(says), "{case}: {}", messages[0]);
+        }
+    }
+
     /// Dismissing the pending foreclosure notification through the real dismiss
     /// path does not re-arm the wake: the message row is the delivery record.
     #[tokio::test]

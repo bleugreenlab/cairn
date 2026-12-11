@@ -744,12 +744,15 @@ pub(crate) fn resolve_terminal_locked<'a>(
         if !criteria_nudges.is_empty() {
             crate::orchestrator::wakes::metrics::nudge_all(orch, criteria_nudges);
         }
+        // The row is terminal now, which is all an `issue_resolution` gate
+        // reads; the settlement below can take minutes on an issue with many
+        // sessions, and its waiters need not wait for it.
+        crate::execution::gates::sweep::notify_gate_evidence_changed();
         if resolution == Resolution::Merged {
             // A freeze may leave starts for the scheduler to resolve, moves
             // the next criterion deadline, and may have answered one, which a
             // `criterion` gate reads.
             crate::orchestrator::wakes::metrics::wake_scheduler();
-            crate::execution::gates::sweep::notify_gate_evidence_changed();
         } else if let Err(error) =
             crate::orchestrator::wakes::measures::settle_closed_issue(orch, &issue_uri).await
         {
@@ -866,8 +869,8 @@ pub(crate) fn resolve_terminal_locked<'a>(
         }
 
         // Every terminal resolution comes through here — the status patch, a PR
-        // merge or close, the recipe action — so this is where `issue_resolution`
-        // and `pr_state` gates hear about it.
+        // merge or close, the recipe action. Its waiters heard when the row
+        // recorded; this hint covers what the settlement itself moved.
         crate::execution::gates::sweep::notify_gate_evidence_changed();
         if let Err(error) = settlement_step(issue_id, "queue settlement", || {
             crate::execution::queue::settle(orch)
