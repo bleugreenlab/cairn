@@ -6436,6 +6436,24 @@ mod tests {
         .await
     }
 
+    /// A delivered first-turn prompt's input, after its clock header. The
+    /// header is stamped when the input reaches the model, so a replay after
+    /// an outage carries a new one; the input beneath it is what must match.
+    fn delivered_body(prompt: &str) -> &str {
+        let (header, body) = prompt
+            .split_once("\n\n")
+            .unwrap_or_else(|| panic!("no clock header on {prompt:?}"));
+        let zone = format!(" ({}, UTC", crate::clock::host().timezone_name());
+        assert!(
+            header.starts_with('[')
+                && header.ends_with(']')
+                && !header.contains('\n')
+                && header.contains(&zone),
+            "a well-formed clock header: {header:?}"
+        );
+        body
+    }
+
     /// Promote until `run` has left `starting`.
     async fn promote_until_settled(orch: &Orchestrator, run: &str) {
         for _ in 0..200 {
@@ -6513,7 +6531,11 @@ mod tests {
         let seen = seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 2, "the successor started once: {seen:?}");
         assert_eq!(seen[1].0, successor);
-        assert_eq!(seen[1].1, seen[0].1, "the same input, sent once");
+        assert_eq!(
+            delivered_body(&seen[1].1),
+            delivered_body(&seen[0].1),
+            "the same input, sent once"
+        );
         assert_eq!(seen[1].2, "new:s1", "a failed New opens a new conversation");
         assert_eq!(
             text(&orch, "SELECT state FROM turns WHERE id='t1'").await,

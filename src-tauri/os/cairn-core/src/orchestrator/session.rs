@@ -1739,16 +1739,21 @@ fn build_messaging_context(
 
         // What the injected messages cite, resolved once for all of them. It
         // rides this per-run section, so the block lands in the user message and
-        // never in the cached system prompt.
+        // never in the cached system prompt. Text that names no address has
+        // nothing to resolve, so the resource surface is not consulted.
         let cited = recent
             .iter()
             .map(|msg| cairn_common::references::without_references_block(&msg.content))
             .collect::<Vec<_>>()
             .join("\n\n");
-        let references = resolver
-            .resources()
-            .references_block(&resolver, &cited)
-            .await;
+        let references = if cairn_common::references::reference_uris(&cited).is_empty() {
+            None
+        } else {
+            resolver
+                .resources()
+                .references_block(&resolver, &cited)
+                .await
+        };
         Ok::<_, String>((peers, recent, references))
     })
     .unwrap_or_default();
