@@ -119,8 +119,11 @@ pub fn retire_bookmark_expecting(
 /// ref: one jj-lib transaction that sets that one bookmark and touches nothing
 /// else. A name that exists in either copy is refused with nothing changed, so
 /// a creation can never take over a branch something else already wrote. The
-/// git ref follows at the branch's next export. The caller holds the branch
-/// reserved and the store lock.
+/// git ref follows at the branch's next export. `commit` may be one the store
+/// has never seen (written into the backing repository directly): it is added
+/// to the view in the same transaction, so the index holds it before any
+/// revset meets the bookmark. The caller holds the branch reserved and the
+/// store lock.
 pub fn create_bookmark_expecting_absent(
     store: &Path,
     branch: &str,
@@ -137,10 +140,16 @@ pub fn create_bookmark_expecting_absent(
                 now.bookmark, now.git_ref
             ));
         }
-        repo.store()
+        let target = repo
+            .store()
             .get_commit(&id)
             .map_err(|error| format!("`{branch}` cannot be created at {commit}: {error}"))?;
         let mut transaction = repo.start_transaction();
+        transaction
+            .repo_mut()
+            .add_head(&target)
+            .await
+            .map_err(|error| format!("`{branch}` cannot be created at {commit}: {error}"))?;
         transaction
             .repo_mut()
             .set_local_bookmark_target(RefName::new(branch), RefTarget::normal(id));

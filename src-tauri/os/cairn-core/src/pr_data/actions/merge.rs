@@ -534,6 +534,7 @@ pub async fn reconcile_after_merge(
         &default_branch,
         &target_branch,
         checkout_reconciliation,
+        true,
     )
     .await;
 
@@ -655,6 +656,10 @@ pub async fn reconcile_after_merge(
 /// moves the main checkout; a child→integration merge never does, and
 /// resetting there only races unrelated work. Shared by every landing on the
 /// default branch, a pull request's or an operator request's.
+///
+/// `report_left_behind` raises the stranded-checkout hold when the checkout
+/// is left behind (`crate::orchestrator::stranded_checkout`). A landing whose
+/// caller moves the checkout itself afterwards passes `false`.
 pub(super) async fn reconcile_project_checkout(
     orch: &Orchestrator,
     project_id: &str,
@@ -662,6 +667,7 @@ pub(super) async fn reconcile_project_checkout(
     stored_default: &str,
     target_branch: &str,
     checkout_reconciliation: CheckoutReconciliation,
+    report_left_behind: bool,
 ) {
     let resolved_default_branch =
         match resolve_project_default_branch(orch, project_id, stored_default).await {
@@ -674,10 +680,18 @@ pub(super) async fn reconcile_project_checkout(
     if should_reconcile_main_checkout_after_merge(target_branch, &resolved_default_branch) {
         let git = &*orch.services.git;
         let pull = checkout_reconciliation.pulls_remote();
-        if let Err(e) =
-            reconcile_main_checkout_after_merge(git, repo_path, &resolved_default_branch, pull)
-        {
-            log::warn!("Failed to reconcile main checkout after merge: {}", e);
+        match reconcile_main_checkout_after_merge(git, repo_path, &resolved_default_branch, pull) {
+            Ok(_) if !report_left_behind => {}
+            Ok(left) => {
+                crate::orchestrator::stranded_checkout::observe(
+                    orch,
+                    project_id,
+                    &resolved_default_branch,
+                    left.as_ref(),
+                )
+                .await
+            }
+            Err(e) => log::warn!("Failed to reconcile main checkout after merge: {}", e),
         }
     } else {
         log::debug!(

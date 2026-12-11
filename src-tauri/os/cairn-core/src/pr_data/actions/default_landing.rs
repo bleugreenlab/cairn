@@ -1128,6 +1128,23 @@ pub(crate) struct RequestLanding {
     pub(crate) landed_commit: String,
 }
 
+/// What a request landing requires of the project checkout before it lands.
+///
+/// The checkout repair after a default-branch landing moves the checkout onto
+/// the new tip by hard-resetting it, and declines (leaving it as it was) when
+/// tracked files are dirty. A command's output may touch any file, so its
+/// landing requires the whole checkout clean. An operator's Settings save
+/// changes only the files it names: it checks those itself and switches the
+/// checkout afterwards in a way that carries every other edit across.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequestCheckout {
+    /// Refuse unless every tracked file outside the regenerable set is clean.
+    WholeCheckoutClean,
+    /// The caller verified that the files its commit changes are clean in
+    /// the checkout, and repairs the checkout itself after the landing.
+    ChangedFilesChecked,
+}
+
 /// Why an operator request's commit did not land.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RequestLandingError {
@@ -1159,6 +1176,7 @@ pub(crate) async fn land_request_commit(
     attempt_id: &str,
     source_branch: &str,
     title: &str,
+    checkout: RequestCheckout,
 ) -> Result<RequestLanding, RequestLandingError> {
     use super::merge::{
         enforce_human_base_merge_policy, journal_merge_attempt_terminal, journal_policy_gate_event,
@@ -1251,13 +1269,15 @@ pub(crate) async fn land_request_commit(
         terminal("failed", refusal.clone()).await;
         return Err(RequestLandingError::PolicyRefused(refusal));
     }
-    if let Err(error) = crate::pr_data::helpers::assert_main_checkout_clean_for_default_merge(
-        &*orch.services.git,
-        &repo_path,
-        &default_branch,
-    ) {
-        terminal("failed", error.clone()).await;
-        return Err(failed(error));
+    if checkout == RequestCheckout::WholeCheckoutClean {
+        if let Err(error) = crate::pr_data::helpers::assert_main_checkout_clean_for_default_merge(
+            &*orch.services.git,
+            &repo_path,
+            &default_branch,
+        ) {
+            terminal("failed", error.clone()).await;
+            return Err(failed(error));
+        }
     }
     let mut landing =
         match land_on_default(orch, attempt_id, &subject, "merge", None, &journal).await {
@@ -1315,6 +1335,7 @@ pub(crate) async fn land_request_commit(
         &subject,
         &stored_default,
         &format!("operator request {attempt_id}"),
+        checkout,
     )
     .await;
     Ok(RequestLanding { landed_commit })
@@ -1330,7 +1351,12 @@ async fn after_default_landing(
     subject: &LandingSubject,
     stored_default: &str,
     label: &str,
+    checkout: RequestCheckout,
 ) {
+    // A caller that checked only its own files moves the checkout itself after
+    // the landing (a Settings save's re-checked switch), so a repair declined
+    // over those files is not the operator's to be told about. The repair
+    // still runs: the landing's export already ran the same one.
     super::merge::reconcile_project_checkout(
         orch,
         &subject.project_id,
@@ -1338,6 +1364,7 @@ async fn after_default_landing(
         stored_default,
         &subject.target_branch,
         super::merge::CheckoutReconciliation::RepairLocalFold,
+        checkout == RequestCheckout::WholeCheckoutClean,
     )
     .await;
     let advance = crate::orchestrator::base_advance::BaseAdvance {

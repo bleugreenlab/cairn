@@ -41,10 +41,21 @@ pub(crate) fn check_staged<R: ConfigResource>(
     }
 }
 
+/// The refusal of a move between the workspace and a project that keeps its
+/// definitions in a git checkout, during the operator's Settings save. The
+/// workspace half would commit before the project half lands, so a landing
+/// that failed would lose the definition.
+fn operator_move_refusal<R: ConfigResource>(id: &str) -> String {
+    format!(
+        "Not saved: moving the {} `{id}` between your workspace and a project that is a git checkout isn't supported from Settings. Copy it to where you want it, then delete the original. Nothing was changed.",
+        R::ENTITY_TYPE
+    )
+}
+
 /// The project's own `id` as the staging copy holds it, so an edit rewrites
 /// the staged file rather than the immutable view it was read from.
-fn restage<R: ConfigResource>(staging: &StoreStaging, id: &str) -> Result<R::File, String> {
-    R::get_file(staging.roots(), id)?
+fn restage<R: ConfigResource>(staging: &LibraryRoots, id: &str) -> Result<R::File, String> {
+    R::get_file(staging, id)?
         .filter(|file| R::file_origin(file).is_project())
         .ok_or_else(|| {
             format!(
@@ -642,6 +653,8 @@ pub(crate) fn create_config<R: ConfigResource>(
             staging.commit(orch, &message)?;
             committed::<R>(orch, project_id.as_deref(), &id)?
         }
+        // The operator's save commits its staged copy once this returns.
+        Some(ProjectWrite::Operator { .. }) => file,
         // Offer the resolved write root as the push target; commit_and_maybe_push
         // only pushes when that repo actually received one of these commits AND
         // has a remote, so a project-scoped create and a personal-workspace
@@ -715,15 +728,22 @@ pub(crate) fn update_config<R: ConfigResource>(
         (true, Some(pid), Some(ProjectWrite::Store(staging)))
             if target_pid.as_deref() == Some(pid) =>
         {
-            restage::<R>(staging, id)?
+            restage::<R>(staging.roots(), id)?
+        }
+        (true, Some(pid), Some(ProjectWrite::Operator { roots, .. }))
+            if target_pid.as_deref() == Some(pid) =>
+        {
+            crate::config::operator_save::ensure_staged(&R::primary_path(&existing))?;
+            restage::<R>(roots, id)?
         }
         (true, Some(pid), _) if target_pid.as_deref() != Some(pid) => {
             match orch.project_write(pid, principal)? {
                 ProjectWrite::Store(staging) => {
-                    let staged = restage::<R>(&staging, id)?;
+                    let staged = restage::<R>(staging.roots(), id)?;
                     source = Some(staging);
                     staged
                 }
+                ProjectWrite::Operator { .. } => return Err(operator_move_refusal::<R>(id)),
                 ProjectWrite::InTree(_) => existing,
             }
         }
@@ -749,6 +769,9 @@ pub(crate) fn update_config<R: ConfigResource>(
     // out of a store never replaces a workspace definition, so the only
     // rollback a refused store commit needs is removing the copy made here.
     let moves_source = scope_changing && R::file_origin(&existing).pack_id().is_none();
+    if moves_source && project.as_ref().is_some_and(ProjectWrite::is_operator_save) {
+        return Err(operator_move_refusal::<R>(id));
+    }
     if source.is_some() && project.is_some() {
         return Err(format!(
             "{} `{id}` is held in another project's config store; moving a definition between projects is not supported. Nothing was changed.",
@@ -773,7 +796,7 @@ pub(crate) fn update_config<R: ConfigResource>(
     )?;
     if existing_is_project {
         library_roots::refuse_store_view_path(&orch.config_dir, &R::primary_path(&existing))?;
-        crate::config::ensure_project_config_write_allowed(R::primary_path(&existing).parent())?;
+        crate::config::operator_save::ensure_write_allowed(R::primary_path(&existing).parent())?;
     }
     let mut file = R::build_update_file(&existing, input, id, new_origin, scope_changing, now);
     R::check_before_save(orch, &file, new_project_id.as_deref())?;
@@ -781,6 +804,9 @@ pub(crate) fn update_config<R: ConfigResource>(
 
     let message = config_commit_message::<R>("update", id);
     match (project, source) {
+        // The operator's save commits its staged copy once this returns; a
+        // move was refused above.
+        (Some(ProjectWrite::Operator { .. }), _) => {}
         (Some(ProjectWrite::Store(target)), _) => {
             // Into a store: the package travels with the staged copy, and the
             // workspace original is removed only after the store commit, so a
@@ -933,11 +959,18 @@ fn save_pack_item_in_layer<R: ConfigResource>(
     )?;
     let dest_path = R::save_file(roots, &file, Some(&origin))?;
     let message = config_commit_message::<R>("update", id);
+    // An operator save's copy is real only once the save finishes, so what it
+    // saved is read back from the staged copy.
+    let staged_roots = project
+        .as_ref()
+        .filter(|project| project.is_operator_save())
+        .map(|project| project.roots().clone());
     match project {
         Some(ProjectWrite::Store(staging)) => {
             check_staged::<R>(&staging, id)?;
             staging.commit(orch, &message)?;
         }
+        Some(ProjectWrite::Operator { .. }) => {}
         _ => crate::config::commit_and_maybe_push(
             &R::stage_paths(&write_base, &dest_path),
             &message,
@@ -946,7 +979,11 @@ fn save_pack_item_in_layer<R: ConfigResource>(
     }
     emit_config_change::<R>(orch, "modified", id);
     emit_db_change::<R>(orch, "update");
-    let saved = R::get_file(&orch.library_roots(project_id.as_deref())?, id)?
+    let read_roots = match staged_roots {
+        Some(roots) => roots,
+        None => orch.library_roots(project_id.as_deref())?,
+    };
+    let saved = R::get_file(&read_roots, id)?
         .ok_or_else(|| format!("`{id}` was saved but does not resolve"))?;
     let workspace = project_id
         .is_none()
@@ -976,9 +1013,18 @@ pub(crate) fn delete_config<R: ConfigResource>(
     let roots = project
         .as_ref()
         .map_or(&workspace_roots, ProjectWrite::roots);
+    // A project definition the operator's save could not stage (git ignores
+    // it) is refused before the staged roots reach past it to another layer.
+    if let (Some(pid), Some(ProjectWrite::Operator { .. })) = (project_id, &project) {
+        if let Some(real) = R::get_file(&orch.library_roots(Some(pid))?, id)? {
+            if R::file_origin(&real).is_project() {
+                crate::config::operator_save::ensure_staged(&R::primary_path(&real))?;
+            }
+        }
+    }
     let existing_is_project = match R::get_file(roots, id)? {
         Some(existing) if R::file_origin(&existing).is_project() => {
-            crate::config::ensure_project_config_write_allowed(
+            crate::config::operator_save::ensure_write_allowed(
                 R::primary_path(&existing).parent(),
             )?;
             true
@@ -991,6 +1037,8 @@ pub(crate) fn delete_config<R: ConfigResource>(
             Some(ProjectWrite::Store(staging)) if existing_is_project => {
                 staging.commit(orch, &message)?;
             }
+            // The operator's save commits its staged copy once this returns.
+            Some(ProjectWrite::Operator { .. }) if existing_is_project => {}
             _ => crate::config::commit_and_maybe_push(
                 &R::stage_paths(&delete_root, &changed),
                 &message,
@@ -1364,6 +1412,8 @@ pub(crate) fn copy_config<R: ConfigResource>(
             staging.commit(orch, &message)?;
             committed::<R>(orch, project_id_string.as_deref(), target_id)?
         }
+        // The operator's save commits its staged copy once this returns.
+        Some(ProjectWrite::Operator { .. }) => file,
         _ => {
             crate::config::commit_and_maybe_push(
                 &R::stage_paths(&save_base, &dest_path),

@@ -24,9 +24,8 @@ use crate::config::project_config_store::{
     concurrent_change_refusal, ProjectConfigStore, StoreEffect, WorkspaceSnapshot,
 };
 use crate::config::project_settings::{
-    load_project_settings_strict, mutate_project_settings, prepare_project_settings,
-    rebase_project_settings, PreparedProjectSettings, ProjectConfigError, ProjectSettingsFile,
-    SettingsRebaseError,
+    load_project_settings_strict, prepare_project_settings, rebase_project_settings,
+    PreparedProjectSettings, ProjectConfigError, ProjectSettingsFile, SettingsRebaseError,
 };
 use cairn_config::project_source::ProjectConfigSource;
 
@@ -139,11 +138,14 @@ async fn write_project_settings_within<T>(
     timeout: Duration,
     mutate: impl FnOnce(&mut ProjectSettingsFile) -> Result<T, String>,
 ) -> Result<T, String> {
-    let witness = match default_branch {
-        Some(_) => Some(store_witness(orch, repo_path, held, timeout).await?),
-        None => None,
-    };
     let context = ProjectSourceContext::load_in(db, &orch.config_dir, project_id).await?;
+    // The operator's save of a checkout project records a new default only
+    // once the save stands, so a refused save leaves the column as it was.
+    let operator_save = context.workspace.is_none() && crate::config::operator_save::in_scope();
+    let witness = match default_branch {
+        Some(_) if !operator_save => Some(store_witness(orch, repo_path, held, timeout).await?),
+        _ => None,
+    };
     let change_settings = |config: &mut ProjectSettingsFile| {
         let output = mutate(config)?;
         if let Some(change) = default_branch {
@@ -164,10 +166,33 @@ async fn write_project_settings_within<T>(
         )?;
         (output, published_settings(&published)?.default_branch)
     } else {
-        let output = mutate_project_settings(&context.source(), change_settings)
-            .map_err(|error| error.to_string())?;
+        let output =
+            crate::config::operator_save::mutate_in_tree_settings(&context, change_settings)?;
         (output, None)
     };
+    if let Some(change) = default_branch.filter(|_| operator_save) {
+        let (orch, repo, id, branch) = (
+            orch.clone(),
+            repo_path.to_path_buf(),
+            project_id.to_string(),
+            change.branch.to_string(),
+        );
+        let record = async move {
+            let db = crate::execution::routing::owning_db_for_project(&orch.db, &id)
+                .await
+                .map_err(|error| error.to_string())?;
+            let witness = store_witness(&orch, &repo, None, timeout).await?;
+            crate::projects::crud::set_default_branch_db(&db, witness.guard(), &id, &branch)
+                .await
+                .map(|()| None)
+                .map_err(|error| error.to_string())
+        };
+        if let Err(record) =
+            crate::config::operator_save::defer("record the new default branch", record)
+        {
+            record.await?;
+        }
+    }
     if let (Some(change), Some(witness)) = (default_branch, witness.as_ref()) {
         // The edit may have been carried onto a store where a concurrent edit
         // declared the default; the column follows what was published.

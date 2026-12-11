@@ -53,7 +53,7 @@ pub use create_pr::{
 pub use default_landing::reconcile_approved_merges;
 pub(crate) use default_landing::{
     comment_on_issue, discard_request_branch, insert_allocations, land_request_commit,
-    retire_request_branch, seal_request_edits, RequestLandingError,
+    retire_request_branch, seal_request_edits, RequestCheckout, RequestLandingError,
 };
 pub(crate) use landing_record::request_publication_pending;
 pub use landing_record::{

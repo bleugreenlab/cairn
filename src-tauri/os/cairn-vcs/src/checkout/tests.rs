@@ -217,6 +217,10 @@ fn a_failure_that_is_not_lock_contention_is_not_retried() {
         .withf(|_, args| *args == ["symbolic-ref", "--quiet", "HEAD"])
         .returning(|_, _| Ok(output(false, "", "")));
     git.expect_status().returning(|_| Ok(String::new()));
+    // The branch adds nothing, so no untracked file can stand in the way.
+    git.expect_run()
+        .withf(|_, args| args.first().map(String::as_str) == Some("diff"))
+        .returning(|_, _| Ok(output(true, "", "")));
     git.expect_run()
         .withf(|_, args| args.first().map(String::as_str) == Some("reset"))
         .times(1)

@@ -288,6 +288,9 @@ impl Orchestrator {
                 })
                 .collect();
             self.commit_workflow_store_effects(snapshot, principal, &message, &effects)?;
+        } else if let Some((staged, _)) = operator_staged_roots(project_ctx.as_ref(), &roots)? {
+            // The operator's save commits its staged copy once this returns.
+            config_workflows::save_workflow(&staged, &spec)?;
         } else {
             let project_path = project_ctx.as_ref().map(|ctx| ctx.checkout.as_path());
             crate::config::ensure_project_config_write_allowed(project_path)?;
@@ -357,13 +360,29 @@ impl Orchestrator {
             }
         }
         let project_path = project_ctx.as_ref().map(|ctx| ctx.checkout.as_path());
-        let roots = library_roots::roots(&self.config_dir, project_ctx.as_ref());
-        if let Some(existing) = config_workflows::get_workflow(&roots, id)? {
-            if existing.origin.is_project() {
-                crate::config::ensure_project_config_write_allowed(Some(&existing.dir_path))?;
+        let checkout_roots = library_roots::roots(&self.config_dir, project_ctx.as_ref());
+        let (roots, operator_save) =
+            match operator_staged_roots(project_ctx.as_ref(), &checkout_roots)? {
+                Some((staged, _)) => (staged, true),
+                None => (checkout_roots.clone(), false),
+            };
+        if operator_save {
+            if let Some(existing) = config_workflows::get_workflow(&checkout_roots, id)? {
+                if existing.origin.is_project() {
+                    crate::config::operator_save::ensure_staged(&existing.dir_path)?;
+                }
             }
         }
-        if let Some(changed) = config_workflows::delete_workflow(&roots, id, None)? {
+        let mut deletes_project_package = false;
+        if let Some(existing) = config_workflows::get_workflow(&roots, id)? {
+            if existing.origin.is_project() {
+                crate::config::operator_save::ensure_write_allowed(Some(&existing.dir_path))?;
+                deletes_project_package = true;
+            }
+        }
+        let changed = config_workflows::delete_workflow(&roots, id, None)?;
+        // The operator's save commits a deletion from its staged copy itself.
+        if let Some(changed) = changed.filter(|_| !(operator_save && deletes_project_package)) {
             let root: &Path = project_path.unwrap_or(self.config_dir.as_path());
             crate::config::commit_and_maybe_push(
                 std::slice::from_ref(&changed),
@@ -432,6 +451,32 @@ impl Orchestrator {
                 })
                 .collect();
             self.commit_workflow_store_effects(snapshot, principal, &message, &effects)?;
+        } else if let Some(staged) = target_ctx
+            .as_ref()
+            .map(crate::config::operator_save::staged_checkout)
+            .transpose()?
+            .flatten()
+        {
+            // The operator's save commits its staged copy once this returns.
+            let dest_dir = cairn_config::project_source::library_kind_dir(&staged, "workflows")
+                .join(target_id);
+            if dest_dir.join(config_workflows::MANIFEST_FILE).exists() {
+                return Err(already_exists());
+            }
+            config_workflows::copy_workflow_package(&source.dir_path, &dest_dir)?;
+            self.emit_workflow_change("created", target_id);
+            let roots = library_roots::roots(&self.config_dir, target_ctx.as_ref());
+            let staged_roots = operator_staged_roots(target_ctx.as_ref(), &roots)?
+                .map(|(roots, _)| roots)
+                .unwrap_or(roots);
+            let copied = config_workflows::get_workflow(&staged_roots, target_id)?
+                .ok_or_else(|| "Copied workflow failed to load".to_string())?;
+            return Ok(to_workflow_config(
+                copied,
+                None,
+                target_project_id.map(str::to_string),
+                now_ts(),
+            ));
         } else {
             let target_project_path = target_ctx.as_ref().map(|ctx| ctx.checkout.as_path());
             let dest_workflows_dir = match target_project_path {
@@ -532,6 +577,18 @@ impl Orchestrator {
 
         invalid.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(invalid)
+    }
+}
+
+/// `roots` with the project layer at the operator save's staged copy, when the
+/// current invoke is the operator's own Settings save of an in-tree project.
+fn operator_staged_roots(
+    project: Option<&ProjectSourceContext>,
+    roots: &cairn_config::library::LibraryRoots,
+) -> Result<Option<(cairn_config::library::LibraryRoots, PathBuf)>, String> {
+    match project {
+        Some(project) => crate::config::operator_save::staged_roots(project, roots.clone()),
+        None => Ok(None),
     }
 }
 

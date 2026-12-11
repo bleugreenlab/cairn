@@ -56,7 +56,8 @@ use crate::operator_requests::registry::{
 use crate::operator_requests::{self, AcceptedRequestContext};
 use crate::orchestrator::Orchestrator;
 use crate::pr_data::actions::{
-    discard_request_branch, land_request_commit, retire_request_branch, RequestLandingError,
+    discard_request_branch, land_request_commit, retire_request_branch, RequestCheckout,
+    RequestLandingError,
 };
 
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(60);
@@ -741,7 +742,15 @@ async fn lands_loop(
             )
             .await;
         }
-        match land_request_commit(orch, &act.project_id, attempt_id, &branch, &lands.message).await
+        match land_request_commit(
+            orch,
+            &act.project_id,
+            attempt_id,
+            &branch,
+            &lands.message,
+            RequestCheckout::WholeCheckoutClean,
+        )
+        .await
         {
             Ok(landing) => {
                 if let Err(error) = retire_request_branch(

@@ -6,7 +6,8 @@
 
 use super::*;
 use crate::pr_data::actions::default_landing::{
-    discard_request_branch, land_request_commit, retire_request_branch, RequestLandingError,
+    discard_request_branch, land_request_commit, retire_request_branch, RequestCheckout,
+    RequestLandingError,
 };
 use crate::pr_data::actions::landing_record::{
     begin_landing_publication, journal_publication_outcome, Publication, PublicationOutcome,
@@ -250,9 +251,16 @@ async fn a_request_commit_seals_at_the_tip_lands_exactly_and_reseals_when_the_ti
     // Origin's main moves before the landing: nothing lands, and the refusal
     // is BaseMoved, not a retried landing.
     let moved = push_main_outside_cairn(&fx, "outside.rs");
-    let base_moved = land_request_commit(&fx.orch, PROJECT, attempt, &branch, "Bump version")
-        .await
-        .unwrap_err();
+    let base_moved = land_request_commit(
+        &fx.orch,
+        PROJECT,
+        attempt,
+        &branch,
+        "Bump version",
+        RequestCheckout::WholeCheckoutClean,
+    )
+    .await
+    .unwrap_err();
     assert!(
         matches!(base_moved, RequestLandingError::BaseMoved(_)),
         "{base_moved:?}"
@@ -290,9 +298,16 @@ async fn a_request_commit_seals_at_the_tip_lands_exactly_and_reseals_when_the_ti
     .await
     .expect("a request seals again on the moved tip");
     assert_eq!(parents_of(&fx, &second.commit), vec![moved.clone()]);
-    let landed = land_request_commit(&fx.orch, PROJECT, attempt, &branch, "Bump version")
-        .await
-        .expect("the request commit lands on the tip it was sealed on");
+    let landed = land_request_commit(
+        &fx.orch,
+        PROJECT,
+        attempt,
+        &branch,
+        "Bump version",
+        RequestCheckout::WholeCheckoutClean,
+    )
+    .await
+    .expect("the request commit lands on the tip it was sealed on");
     assert_eq!(
         landed.landed_commit, second.commit,
         "nothing was carried or squashed"

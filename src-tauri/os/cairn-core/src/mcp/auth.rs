@@ -590,6 +590,11 @@ mod tests {
             // with no logging. Desktop process only. Its test names the header
             // only to assert it is sent.
             "src-tauri/src/commands/operator_messages.rs",
+            // The operator's Settings saves into a project checkout: forwards
+            // the webview's command and arguments unchanged with the header,
+            // main webview only, no logging. Desktop process only. Its test
+            // names the header only to assert it is sent.
+            "src-tauri/src/commands/operator_save.rs",
             // Phone-approval enrollment and the human base-merge policy: both
             // commands route through `operator_target` before anything else,
             // so only the main webview reaches the local runner or a

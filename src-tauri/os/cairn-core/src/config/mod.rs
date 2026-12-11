@@ -53,6 +53,7 @@ pub mod mcp_import;
 pub mod mcp_servers;
 pub mod mcp_setup;
 pub mod mcp_tools;
+pub mod operator_save;
 pub mod pack;
 pub mod project_config_store;
 pub mod project_settings;

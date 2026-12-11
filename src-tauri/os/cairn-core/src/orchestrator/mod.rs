@@ -33,6 +33,7 @@ pub(crate) use decide::{
 pub mod base_branch_sync;
 pub mod complete;
 pub mod embed;
+pub(crate) mod stranded_checkout;
 pub(crate) mod unlanded_default;
 pub use decide::DecisionDiagnostic;
 pub mod docs;

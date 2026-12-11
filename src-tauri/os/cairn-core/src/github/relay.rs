@@ -249,8 +249,19 @@ async fn handle_branch_push(
         if let crate::projects::remote::PushRemoteSyncOutcome::Pulled {
             project_id,
             default_branch,
+            checkout,
         } = &outcome
         {
+            // Only a reconcile that ran says where the checkout is.
+            if let crate::projects::remote::CheckoutAfterPush::Examined(left) = checkout {
+                crate::orchestrator::stranded_checkout::observe(
+                    orch,
+                    project_id,
+                    default_branch,
+                    left.as_ref(),
+                )
+                .await;
+            }
             crate::orchestrator::base_branch_sync::observe_remote_tip(
                 orch,
                 project_id,

@@ -36,6 +36,13 @@ pub(crate) enum ProjectWrite {
     InTree(LibraryRoots),
     /// The project's config store, changed by one attributed transaction.
     Store(StoreStaging),
+    /// The checkout's `.cairn` during the operator's own Settings save:
+    /// written into the save's staged copy, which the save then lands or
+    /// commits (`crate::config::operator_save`).
+    Operator {
+        roots: LibraryRoots,
+        staged_checkout: PathBuf,
+    },
 }
 
 impl ProjectWrite {
@@ -44,16 +51,24 @@ impl ProjectWrite {
         match self {
             Self::InTree(roots) => roots,
             Self::Store(staging) => staging.roots(),
+            Self::Operator { roots, .. } => roots,
         }
     }
 
     /// The checkout the reviewed-branch refusal guards. A store write has
-    /// none: its review is the attributed commit itself.
+    /// none: its review is the attributed commit itself. Nor has the
+    /// operator's own save: he is the reviewer.
     pub(crate) fn reviewed_checkout(&self) -> Option<&Path> {
         match self {
             Self::InTree(roots) => roots.project.as_ref().map(|project| project.path.as_path()),
-            Self::Store(_) => None,
+            Self::Store(_) | Self::Operator { .. } => None,
         }
+    }
+
+    /// Whether the write goes into an operator save's staged copy, which the
+    /// save commits itself once the writer returns.
+    pub(crate) fn is_operator_save(&self) -> bool {
+        matches!(self, Self::Operator { .. })
     }
 
     /// A checkout-shaped path for helpers that still append `.cairn` to a
@@ -62,6 +77,9 @@ impl ProjectWrite {
         match self {
             Self::InTree(roots) => roots.project.as_ref().map(|project| project.path.as_path()),
             Self::Store(staging) => Some(staging.project_path()),
+            Self::Operator {
+                staged_checkout, ..
+            } => Some(staged_checkout.as_path()),
         }
     }
 }
@@ -76,10 +94,17 @@ impl Orchestrator {
         principal: Option<&PrincipalRef>,
     ) -> Result<ProjectWrite, String> {
         let ctx = self.project_source_context(project_id)?;
+        if let Some(staging) = StoreStaging::begin(&self.config_dir, &ctx, principal)? {
+            return Ok(ProjectWrite::Store(staging));
+        }
+        let roots = library_roots::roots(&self.config_dir, Some(&ctx));
         Ok(
-            match StoreStaging::begin(&self.config_dir, &ctx, principal)? {
-                Some(staging) => ProjectWrite::Store(staging),
-                None => ProjectWrite::InTree(library_roots::roots(&self.config_dir, Some(&ctx))),
+            match crate::config::operator_save::staged_roots(&ctx, roots.clone())? {
+                Some((roots, staged_checkout)) => ProjectWrite::Operator {
+                    roots,
+                    staged_checkout,
+                },
+                None => ProjectWrite::InTree(roots),
             },
         )
     }

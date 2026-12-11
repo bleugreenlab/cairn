@@ -626,7 +626,7 @@ pub fn upsert_workspace_mcp_server(
 }
 
 /// A secret-slot card binds the MCP server configuration it shows.
-fn mcp_configuration_changed() {
+pub fn mcp_configuration_changed() {
     crate::operator_requests::republish::signal(
         crate::operator_requests::republish::FactsInput::SecretSlots,
     );
@@ -674,7 +674,7 @@ pub fn upsert_project_mcp_server(
     config: &McpServerConfig,
 ) -> Result<(), String> {
     if !project.is_workspace() {
-        return upsert_in_tree_mcp_server(&project.checkout, name, config);
+        return upsert_in_tree_mcp_server(project, name, config);
     }
     publish_workspace_mcp_servers(orch, project, principal, |servers| {
         servers.insert(name.to_string(), config.clone());
@@ -691,7 +691,7 @@ pub fn delete_project_mcp_server(
     name: &str,
 ) -> Result<(), String> {
     if !project.is_workspace() {
-        return delete_in_tree_mcp_server(&project.checkout, name);
+        return delete_in_tree_mcp_server(project, name);
     }
     publish_workspace_mcp_servers(orch, project, principal, |servers| {
         servers.remove(name);
@@ -722,12 +722,18 @@ fn publish_workspace_mcp_servers(
 
 /// [`upsert_project_mcp_server`] for an in-tree project: only the `mcpServers`
 /// mapping of the checkout's `.cairn/config.yaml` is touched, so every other
-/// project setting is preserved verbatim.
+/// project setting is preserved verbatim. During the operator's own Settings
+/// save the edit goes to the save's staged copy, which the save commits.
 fn upsert_in_tree_mcp_server(
-    project_path: &Path,
+    project: &super::project_source_context::ProjectSourceContext,
     name: &str,
     config: &McpServerConfig,
 ) -> Result<(), String> {
+    if let Some(staged) = super::operator_save::staged_checkout(project)? {
+        let path = super::project_source::live_config_path(&staged);
+        return upsert_mcp_server_in_file(&path, PROJECT_HEADER, name, config);
+    }
+    let project_path = project.checkout.as_path();
     let path = super::project_source::live_config_path(project_path);
     super::ensure_project_config_write_allowed(Some(project_path))?;
     upsert_mcp_server_in_file(&path, PROJECT_HEADER, name, config)?;
@@ -740,8 +746,17 @@ fn upsert_in_tree_mcp_server(
     Ok(())
 }
 
-/// [`delete_project_mcp_server`] for an in-tree project.
-fn delete_in_tree_mcp_server(project_path: &Path, name: &str) -> Result<(), String> {
+/// [`delete_project_mcp_server`] for an in-tree project, staged the same way
+/// as [`upsert_in_tree_mcp_server`].
+fn delete_in_tree_mcp_server(
+    project: &super::project_source_context::ProjectSourceContext,
+    name: &str,
+) -> Result<(), String> {
+    if let Some(staged) = super::operator_save::staged_checkout(project)? {
+        let path = super::project_source::live_config_path(&staged);
+        return delete_mcp_server_from_file(&path, PROJECT_HEADER, name);
+    }
+    let project_path = project.checkout.as_path();
     let path = super::project_source::live_config_path(project_path);
     super::ensure_project_config_write_allowed(Some(project_path))?;
     delete_mcp_server_from_file(&path, PROJECT_HEADER, name)?;
@@ -1964,6 +1979,15 @@ args: ["@playwright/mcp@latest"]
         assert_eq!(vars.len(), 6);
     }
 
+    fn in_tree(checkout: &Path) -> super::super::project_source_context::ProjectSourceContext {
+        super::super::project_source_context::ProjectSourceContext {
+            project_id: "p".into(),
+            project_key: "demo".into(),
+            checkout: checkout.to_path_buf(),
+            workspace: None,
+        }
+    }
+
     fn axon_config() -> McpServerConfig {
         McpServerConfig {
             transport: "stdio".to_string(),
@@ -2074,9 +2098,9 @@ args: ["@playwright/mcp@latest"]
         let original = "mcpServers:\n  axon:\n    command: original\n";
         std::fs::write(&path, original).unwrap();
         let before = git_status(&proj);
-        upsert_in_tree_mcp_server(&proj, "axon", &axon_config()).unwrap_err();
+        upsert_in_tree_mcp_server(&in_tree(&proj), "axon", &axon_config()).unwrap_err();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
-        delete_in_tree_mcp_server(&proj, "axon").unwrap_err();
+        delete_in_tree_mcp_server(&in_tree(&proj), "axon").unwrap_err();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         assert_eq!(git_status(&proj), before);
         assert_eq!(git_commit_count(&proj), 0);
@@ -2129,7 +2153,7 @@ args: ["@playwright/mcp@latest"]
         let proj = TempDir::new().unwrap();
         let config_path = super::super::project_source::live_config_path(proj.path());
 
-        upsert_in_tree_mcp_server(proj.path(), "axon", &axon_config()).unwrap();
+        upsert_in_tree_mcp_server(&in_tree(proj.path()), "axon", &axon_config()).unwrap();
         let loaded = load_project_mcp_servers(&ProjectConfigSource::InTree {
             checkout: proj.path(),
         });
@@ -2139,7 +2163,7 @@ args: ["@playwright/mcp@latest"]
             Some("/opt/homebrew/bin/axon")
         );
 
-        delete_in_tree_mcp_server(proj.path(), "axon").unwrap();
+        delete_in_tree_mcp_server(&in_tree(proj.path()), "axon").unwrap();
         let raw = std::fs::read_to_string(&config_path).unwrap();
         assert!(!raw.contains("mcpServers"));
     }
@@ -2155,7 +2179,7 @@ args: ["@playwright/mcp@latest"]
         )
         .unwrap();
 
-        upsert_in_tree_mcp_server(proj.path(), "axon", &axon_config()).unwrap();
+        upsert_in_tree_mcp_server(&in_tree(proj.path()), "axon", &axon_config()).unwrap();
 
         let raw = std::fs::read_to_string(&config_path).unwrap();
         assert!(raw.contains("defaultBranch: develop"));

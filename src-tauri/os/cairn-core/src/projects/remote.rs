@@ -50,7 +50,23 @@ pub enum PushRemoteSyncOutcome {
     Pulled {
         project_id: String,
         default_branch: String,
+        /// What the reconcile found of the operator's checkout, for the caller
+        /// that holds the orchestrator to report
+        /// (`crate::orchestrator::stranded_checkout::observe`).
+        checkout: CheckoutAfterPush,
     },
+}
+
+/// What a default-branch push's reconcile found of the operator's checkout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckoutAfterPush {
+    /// Not examined: tracked edits kept the reconcile from running, or it
+    /// failed. Says nothing about whether the checkout is on the branch, so
+    /// nothing is reported or released on it.
+    NotExamined,
+    /// The reconcile ran: `None` means the checkout is on the branch, `Some`
+    /// why it was left behind.
+    Examined(Option<crate::pr_data::helpers::LeftBehind>),
 }
 
 pub fn attach_remote(
@@ -143,15 +159,16 @@ pub async fn pull_project_on_default_branch_push(
     // dirt skips only the user's main-checkout update; the caller still receives
     // `Pulled` so it can fetch origin into the shared jj store and reconcile
     // in-flight agent workspaces independently of the user's checkout state.
+    let mut checkout = CheckoutAfterPush::NotExamined;
     match assert_main_checkout_clean_for_default_merge(git, &project.repo_path, &default_branch) {
         Ok(()) => {
-            if let Err(error) =
-                reconcile_main_checkout_after_merge(git, &project.repo_path, &default_branch, true)
+            match reconcile_main_checkout_after_merge(git, &project.repo_path, &default_branch, true)
             {
-                log::warn!(
+                Ok(left) => checkout = CheckoutAfterPush::Examined(left),
+                Err(error) => log::warn!(
                     "Default-branch push for project {}: main checkout reconcile failed (continuing to sibling reconcile): {}",
                     project.id, error
-                );
+                ),
             }
         }
         Err(error) => {
@@ -165,6 +182,7 @@ pub async fn pull_project_on_default_branch_push(
     Ok(PushRemoteSyncOutcome::Pulled {
         project_id: project.id,
         default_branch,
+        checkout,
     })
 }
 
@@ -383,6 +401,58 @@ mod tests {
             PushRemoteSyncOutcome::Pulled {
                 project_id: "local".to_string(),
                 default_branch: "main".to_string(),
+                checkout: CheckoutAfterPush::Examined(None),
+            }
+        );
+    }
+
+    /// A pushed commit that adds a file where the operator holds one git does
+    /// not: the checkout is left behind, and the outcome says why for the
+    /// caller to report.
+    #[tokio::test]
+    async fn push_sync_carries_why_the_checkout_was_left_behind() {
+        let db = migrated_db().await;
+        insert_project(&db, "local", "/repos/local").await;
+
+        let mut git = MockGitClient::new();
+        git.expect_remote_get_url()
+            .returning(|_| Ok("https://github.com/acme/workspace.git".to_string()));
+        git.expect_status().returning(|_| Ok(String::new()));
+        git.expect_run().returning(|_, args| {
+            let (success, stdout) = match args.first().map(String::as_str) {
+                // HEAD detached by the export.
+                Some("symbolic-ref") => (false, ""),
+                Some("diff") => (true, "added.rs"),
+                Some("ls-files") => (true, "added.rs\0"),
+                other => panic!("unexpected git {other:?}"),
+            };
+            Ok(crate::services::GitOutput {
+                success,
+                stdout: stdout.to_string(),
+                stderr: String::new(),
+            })
+        });
+        git.expect_pull().never();
+
+        let outcome = pull_project_on_default_branch_push(
+            &db,
+            Path::new("/nonexistent-cairn-home"),
+            &git,
+            "acme/workspace",
+            "refs/heads/main",
+            "main",
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            PushRemoteSyncOutcome::Pulled {
+                project_id: "local".to_string(),
+                default_branch: "main".to_string(),
+                checkout: CheckoutAfterPush::Examined(Some(
+                    crate::pr_data::helpers::LeftBehind::Untracked(vec!["added.rs".to_string()])
+                )),
             }
         );
     }
@@ -428,8 +498,10 @@ mod tests {
             PushRemoteSyncOutcome::Pulled {
                 project_id: "local".to_string(),
                 default_branch: "main".to_string(),
+                checkout: CheckoutAfterPush::NotExamined,
             },
-            "a failed main-checkout pull must not suppress the sibling reconcile signal"
+            "a failed main-checkout pull must not suppress the sibling reconcile signal, \
+             and a reconcile that failed examined nothing"
         );
     }
 
@@ -459,11 +531,14 @@ mod tests {
         .await
         .unwrap();
 
+        // Tracked edits skip the reconcile: the checkout was not examined, so
+        // an open stranded-checkout hold is not released on it.
         assert_eq!(
             outcome,
             PushRemoteSyncOutcome::Pulled {
                 project_id: "local".to_string(),
                 default_branch: "main".to_string(),
+                checkout: CheckoutAfterPush::NotExamined,
             }
         );
     }
@@ -508,6 +583,7 @@ mod tests {
             PushRemoteSyncOutcome::Pulled {
                 project_id: "local".to_string(),
                 default_branch: "develop".to_string(),
+                checkout: CheckoutAfterPush::Examined(None),
             }
         );
     }

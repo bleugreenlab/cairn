@@ -303,6 +303,8 @@ impl Orchestrator {
                 config_resource::check_staged::<RecipeResource>(&staging, &recipe.id)?;
                 staging.commit(self, &message)?;
             }
+            // The operator's save commits its staged copy once this returns.
+            Some(ProjectWrite::Operator { .. }) => {}
             // Mirror create/update/delete: offer the resolved workspace root as
             // the push target so a team-workspace duplicate/import pushes the
             // shared config repo, while personal-workspace and project writes

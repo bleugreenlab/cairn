@@ -5,6 +5,7 @@
 //! the pre-move commit. [`repair_checkout`] is the one repair for that and for
 //! the residue a half-finished repair can leave behind.
 use cairn_platform::services::{GitClient, GitOutput};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
@@ -241,7 +242,7 @@ fn export_origins<G: CheckoutGit + ?Sized>(
 /// Outcome of a [`repair_checkout`] attempt, made explicit so callers can tell
 /// a repaired or already-current checkout from one the repair declined. A
 /// declined repair must NOT be followed by a `git pull`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RepairOutcome {
     /// HEAD was attached to the branch with no stale index: nothing to repair.
     Current,
@@ -252,6 +253,14 @@ pub enum RepairOutcome {
     DeclinedDirty,
     /// HEAD is attached to a different branch, which no export detaches.
     OnOtherBranch,
+    /// The operator's files, which git does not hold (untracked or ignored),
+    /// that stand in the way of paths the branch adds; the checkout is left
+    /// exactly as it was so the reset cannot destroy them. The caller tells
+    /// the person.
+    DeclinedUntracked(Vec<String>),
+    /// Whether the reset would destroy a file git does not hold could not be
+    /// established (why); the checkout is left exactly as it was.
+    DeclinedUnknown(String),
 }
 
 /// Bring a checkout an export left behind `branch` up to the branch tip, with
@@ -275,8 +284,10 @@ pub enum RepairOutcome {
 ///
 /// Clean-tree guard: any other tracked change beyond the policy's regenerable
 /// paths is the user's work, so the checkout is left untouched and a warning
-/// names the manual repair. A failing step surfaces as an error (the export
-/// wrapper downgrades it to a warning; the next reconcile pass retries).
+/// names the manual repair. A file git does not hold at a path the branch adds
+/// ([`untracked_collisions`]) declines it too, and the outcome names those
+/// files for the caller to report. A failing step surfaces as an error (the
+/// export wrapper downgrades it to a warning; the next reconcile pass retries).
 pub fn repair_checkout<G: CheckoutGit + ?Sized>(
     git: &G,
     repo: &Path,
@@ -300,14 +311,19 @@ pub fn repair_checkout_patiently<G: CheckoutGit + ?Sized>(
         Some(current) if current == branch => false,
         Some(_) => return Ok(RepairOutcome::OnOtherBranch),
     };
-    match classify_checkout_changes(git, repo, branch, policy)? {
+    // The commit whose tree the checkout holds, which the reset moves it from.
+    let holds = match classify_checkout_changes(git, repo, branch, policy)? {
         CheckoutChanges::Clean if !detached => return Ok(RepairOutcome::Current),
-        CheckoutChanges::Clean => {}
-        CheckoutChanges::StaleAfterLanding { from, .. } => log::info!(
-            "Checkout {} holds the tree of {from}, which a Cairn landing moved '{branch}' away \
-             from, with no other edits; updating it to the branch tip",
-            repo.display()
-        ),
+        CheckoutChanges::Clean => "HEAD".to_string(),
+        // HEAD may already be attached at the tip here; the files are `from`'s.
+        CheckoutChanges::StaleAfterLanding { from, .. } => {
+            log::info!(
+                "Checkout {} holds the tree of {from}, which a Cairn landing moved '{branch}' \
+                 away from, with no other edits; updating it to the branch tip",
+                repo.display()
+            );
+            from
+        }
         CheckoutChanges::StaleWithEdits { from, edits, .. } => {
             log::warn!(
                 "Checkout {repo}'s index still holds the tree of {from}, from before a Cairn \
@@ -329,6 +345,29 @@ pub fn repair_checkout_patiently<G: CheckoutGit + ?Sized>(
                 files = paths.join(", "),
             );
             return Ok(RepairOutcome::DeclinedDirty);
+        }
+    };
+
+    match untracked_collisions(git, repo, &holds, branch) {
+        Ok(paths) if paths.is_empty() => {}
+        // Who reports it, and how, is the caller's: a Settings save moves the
+        // checkout itself afterwards, and a landing raises a notice.
+        Ok(paths) => {
+            log::info!(
+                "Left checkout {} behind '{branch}': the branch adds {}, which it holds \
+                 untracked with other contents",
+                repo.display(),
+                paths.join(", ")
+            );
+            return Ok(RepairOutcome::DeclinedUntracked(paths));
+        }
+        Err(why) => {
+            log::warn!(
+                "Left checkout {} behind '{branch}': could not tell whether the branch adds a \
+                 path it holds untracked ({why})",
+                repo.display()
+            );
+            return Ok(RepairOutcome::DeclinedUnknown(why));
         }
     }
 
@@ -362,6 +401,153 @@ pub fn stale_with_edits_recovery(repo: &Path, branch: &str) -> String {
          your edits, run `git -C {repo} diff > edits.patch`, `git -C {repo} reset --hard {branch}`, \
          then `git -C {repo} apply edits.patch`."
     )
+}
+
+/// The most argument bytes one git invocation is handed: under Windows'
+/// 32,767-character command line with room for the command itself.
+const ARGUMENT_BYTES: usize = 24_000;
+
+/// `items` in runs whose arguments, each `overhead` bytes longer than the item
+/// (a pathspec prefix, a revision, a separator), stay within
+/// [`ARGUMENT_BYTES`]. An item longer than that alone is a run of its own.
+fn batches<T: AsRef<str>>(items: &[T], overhead: usize) -> Vec<&[T]> {
+    let mut runs = Vec::new();
+    let (mut start, mut bytes) = (0, 0);
+    for (index, item) in items.iter().enumerate() {
+        let length = item.as_ref().len() + overhead;
+        if index > start && bytes + length > ARGUMENT_BYTES {
+            runs.push(&items[start..index]);
+            (start, bytes) = (index, 0);
+        }
+        bytes += length;
+    }
+    if start < items.len() {
+        runs.push(&items[start..]);
+    }
+    runs
+}
+
+/// The operator's files that `reset --hard` onto `branch` would destroy: files
+/// git does not hold (untracked or ignored) that stand at a path `branch` adds
+/// over `holds` (the commit whose tree the checkout holds, usually `HEAD`)
+/// with other bytes, beneath such a path, or where such a path needs a folder.
+/// git keeps no copy of a file it never tracked.
+/// Anything git tracks is never reported, whatever the type change or case
+/// alias on disk, because git holds it; and a file at exactly an added path
+/// whose bytes are what `branch` gives it is no loss.
+///
+/// The git calls are batched by argument length (see [`ARGUMENT_BYTES`]), so a
+/// landing adding N paths costs a handful of calls per ~24 KB of path names
+/// rather than calls per file: this runs under the store lock.
+///
+/// Known limit: on a case-insensitive filesystem, an untracked file whose name
+/// differs only in case from an added path is not listed by the literal
+/// pathspec, so the reset can still overwrite it.
+pub fn untracked_collisions<G: CheckoutGit + ?Sized>(
+    git: &G,
+    repo: &Path,
+    holds: &str,
+    branch: &str,
+) -> Result<Vec<String>, String> {
+    let run = |args: Vec<String>| -> Result<String, String> {
+        let verb = args.first().cloned().unwrap_or_default();
+        let out = git.checkout_run(repo, args)?;
+        if out.success {
+            Ok(out.stdout)
+        } else {
+            Err(format!("git {verb} failed: {}", out.stderr.trim()))
+        }
+    };
+    let words = |words: &[&str]| {
+        words
+            .iter()
+            .map(|word| word.to_string())
+            .collect::<Vec<_>>()
+    };
+    let nul_separated = |text: &str| -> Vec<String> {
+        text.split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let added = nul_separated(&run(words(&[
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        "--diff-filter=A",
+        holds,
+        branch,
+    ]))?);
+    if added.is_empty() {
+        return Ok(Vec::new());
+    }
+    let folders = |path: &str| -> Vec<String> {
+        Path::new(path)
+            .ancestors()
+            .skip(1)
+            .filter(|ancestor| !ancestor.as_os_str().is_empty())
+            .map(|ancestor| ancestor.to_string_lossy().replace('\\', "/"))
+            .collect()
+    };
+    // A folder an added path needs that stands on disk as something else; git
+    // says below whether it holds it.
+    let standing: BTreeSet<String> = added
+        .iter()
+        .flat_map(|path| folders(path))
+        .filter(|folder| {
+            std::fs::symlink_metadata(repo.join(folder)).is_ok_and(|meta| !meta.is_dir())
+        })
+        .collect();
+    // `--others` with no exclusions lists untracked and ignored files alike.
+    let mut others = BTreeSet::new();
+    let asked: Vec<&String> = added.iter().chain(standing.iter()).collect();
+    for batch in batches(&asked, ":(literal)".len() + 1) {
+        let mut args = words(&["ls-files", "-z", "--others", "--"]);
+        args.extend(batch.iter().map(|path| format!(":(literal){path}")));
+        others.extend(nul_separated(&run(args)?));
+    }
+    if others.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut blocking = BTreeSet::new();
+    let mut compare = Vec::new();
+    for path in &added {
+        let beneath = format!("{path}/");
+        let in_the_way: Vec<String> = others
+            .range(beneath.clone()..)
+            .take_while(|other| other.starts_with(&beneath))
+            .chain(folders(path).iter().filter_map(|folder| others.get(folder)))
+            .cloned()
+            .collect();
+        if !in_the_way.is_empty() {
+            blocking.extend(in_the_way);
+        } else if others.contains(path) {
+            if std::fs::symlink_metadata(repo.join(path)).is_ok_and(|meta| meta.is_file()) {
+                compare.push(path.clone());
+            } else {
+                blocking.insert(path.clone());
+            }
+        }
+    }
+    for batch in batches(&compare, branch.len() + 2) {
+        let mut here = words(&["hash-object", "--"]);
+        here.extend(batch.iter().cloned());
+        let mut there = words(&["rev-parse"]);
+        there.extend(batch.iter().map(|path| format!("{branch}:{path}")));
+        let (here, there) = (run(here)?, run(there)?);
+        let (here, there): (Vec<&str>, Vec<&str>) =
+            (here.lines().collect(), there.lines().collect());
+        if here.len() != batch.len() || there.len() != batch.len() {
+            return Err("git did not name an object for every file".to_string());
+        }
+        for ((path, here), there) in batch.iter().zip(here).zip(there) {
+            if here.trim() != there.trim() {
+                blocking.insert(path.clone());
+            }
+        }
+    }
+    Ok(blocking.into_iter().collect())
 }
 
 /// The branch HEAD is attached to, or `None` when it is detached.
@@ -427,3 +613,5 @@ fn run_git_patiently<G: CheckoutGit + ?Sized>(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod untracked_tests;

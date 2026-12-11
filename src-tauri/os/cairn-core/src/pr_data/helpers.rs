@@ -400,6 +400,18 @@ fn main_checkout_merge_gate(
                 Ok(RepairOutcome::OnOtherBranch | RepairOutcome::DeclinedDirty) => {
                     Err(uncommitted(&paths))
                 }
+                Ok(RepairOutcome::DeclinedUntracked(files)) => Err(format!(
+                    "Refusing to merge: your checkout's files are behind {default_branch} after a \
+                     Cairn landing, and updating them would overwrite {files} in {repo_path}, \
+                     which git does not track. Move them aside, then retry.",
+                    files = files.join(", "),
+                )),
+                Ok(RepairOutcome::DeclinedUnknown(why)) => Err(format!(
+                    "Refusing to merge: your checkout's files are behind {default_branch} after a \
+                     Cairn landing, and Cairn could not tell whether updating them would \
+                     overwrite files git does not track ({why}). Check `git -C {repo_path} \
+                     status`, then retry."
+                )),
                 Err(error) => {
                     log::warn!(
                         "Updating checkout {repo_path} after a Cairn landing failed: {error}"
@@ -437,36 +449,55 @@ fn main_checkout_merge_gate(
 /// pass through a pre-merge dirty-checkout gate, so any remaining tracked dirt is
 /// the allowlisted, regenerable lockfile churn from the two-lockfile dev-build
 /// workflow and can be discarded by the hard reset.
+///
+/// Returns why the checkout was left behind the branch, or `None` when it is on
+/// the branch (or deliberately on another one), for the caller to report.
 pub(crate) fn reconcile_main_checkout_after_merge(
     git: &dyn GitClient,
     repo_path: &str,
     default_branch: &str,
     pull: bool,
-) -> Result<(), String> {
+) -> Result<Option<LeftBehind>, String> {
     let repo = Path::new(repo_path);
-    match repair_checkout(git, repo, default_branch, crate::jj::CHECKOUT_REPAIR_POLICY)? {
+    let left = match repair_checkout(git, repo, default_branch, crate::jj::CHECKOUT_REPAIR_POLICY)?
+    {
         RepairOutcome::OnOtherBranch => {
             // A pull would fight the user's branch choice.
             log::info!("Main repo not on default '{default_branch}'; leaving checkout untouched");
-            return Ok(());
+            return Ok(None);
         }
-        RepairOutcome::DeclinedDirty => {
-            // The repair already warned with the manual commands. Do not claim a
-            // reconcile that did not happen, and do not pull into the edits.
-            log::warn!(
-                "Left main repo at {repo_path} as it was to preserve uncommitted changes; see the warning above"
-            );
-            return Ok(());
-        }
+        RepairOutcome::DeclinedDirty => Some(LeftBehind::TrackedEdits),
+        RepairOutcome::DeclinedUntracked(paths) => Some(LeftBehind::Untracked(paths)),
+        RepairOutcome::DeclinedUnknown(why) => Some(LeftBehind::Unknown(why)),
         RepairOutcome::Repaired => {
-            log::info!("Reconciled main repo at {repo_path} onto {default_branch}")
+            log::info!("Reconciled main repo at {repo_path} onto {default_branch}");
+            None
         }
-        RepairOutcome::Current => {}
+        RepairOutcome::Current => None,
+    };
+    if let Some(why) = left {
+        // The repair declined and already said why. Do not claim a reconcile
+        // that did not happen, and do not pull into the checkout it protected.
+        log::warn!("Left main repo at {repo_path} as it was: {why:?}");
+        return Ok(Some(why));
     }
     if pull {
         git.pull(repo, "origin", default_branch)?;
     }
-    Ok(())
+    Ok(None)
+}
+
+/// Why a reconcile left the operator's checkout behind the default branch
+/// instead of moving it on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeftBehind {
+    /// Uncommitted tracked edits the reset would destroy.
+    TrackedEdits,
+    /// Files git does not hold, at paths the new commit adds, with other
+    /// contents.
+    Untracked(Vec<String>),
+    /// Whether there are such files could not be established (why).
+    Unknown(String),
 }
 
 fn run_git(
@@ -955,6 +986,14 @@ mod tests {
     const RESET: &[&str] = &["reset", "--hard", "refs/heads/main"];
     const ATTACH: &[&str] = &["symbolic-ref", "HEAD", "refs/heads/main"];
 
+    /// Before its reset the repair asks which paths the branch adds; none, so
+    /// no untracked file can stand in the way.
+    fn expect_nothing_added(git: &mut MockGitClient) {
+        git.expect_run()
+            .withf(|_, args| args.first().map(String::as_str) == Some("diff"))
+            .returning(|_, _| Ok(git_output(true, "", "")));
+    }
+
     #[test]
     fn reconcile_skips_if_on_non_default_branch() {
         // A checkout deliberately on a feature branch is never detached by the
@@ -989,6 +1028,7 @@ mod tests {
         let mut git = MockGitClient::new();
         expect_head(&mut git, None);
         git.expect_status().returning(|_| Ok(String::new()));
+        expect_nothing_added(&mut git);
         expect_git(&mut git, RESET, 1);
         expect_git(&mut git, ATTACH, 1);
         git.expect_pull().never();
@@ -1004,6 +1044,7 @@ mod tests {
         let mut git = MockGitClient::new();
         expect_head(&mut git, None);
         git.expect_status().returning(|_| Ok(String::new()));
+        expect_nothing_added(&mut git);
         expect_git(&mut git, RESET, 1);
         expect_git(&mut git, ATTACH, 1);
         git.expect_pull().times(1).returning(|_, _, _| Ok(()));
@@ -1021,6 +1062,7 @@ mod tests {
         expect_head(&mut git, None);
         git.expect_status()
             .returning(|_| Ok(" M src-tauri/Cargo.lock\n".to_string()));
+        expect_nothing_added(&mut git);
         expect_git(&mut git, RESET, 1);
         expect_git(&mut git, ATTACH, 1);
         git.expect_pull().never();
@@ -1036,6 +1078,7 @@ mod tests {
         let mut git = MockGitClient::new();
         expect_head(&mut git, None);
         git.expect_status().returning(|_| Ok(String::new()));
+        expect_nothing_added(&mut git);
         git.expect_run()
             .withf(|_, args| args.as_slice() == RESET)
             .times(1)

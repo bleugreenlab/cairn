@@ -208,6 +208,7 @@ pub(crate) async fn repair(
             &attempt_id,
             &request_branch,
             bind::BIND_SUBJECT,
+            crate::pr_data::actions::RequestCheckout::WholeCheckoutClean,
         )
         .await;
         let ended = match &landed {
