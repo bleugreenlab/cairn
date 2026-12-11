@@ -1058,7 +1058,7 @@ mod tests {
             declared.action.as_mut().unwrap().version = "main".into();
         }
         let consequence = card(&action, &live(&accepted)).consequence.unwrap();
-        let snapshot = format!("{}@{}", action.branch, &"b".repeat(12));
+        let snapshot = format!("{}@{}", action.branch, "b".repeat(12));
         assert!(
             consequence.contains(&format!(
                 "Starts a rehearsal of {}'s desktopRelease at {snapshot}, at the version that commit's package.json names"

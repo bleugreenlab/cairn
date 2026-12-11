@@ -4734,13 +4734,14 @@ mod chain_processor {
         assert_eq!(report.document["ran"], true);
         assert_eq!(report.document["cellAttemptId"], "att-1");
         assert_eq!(report.document["output"], format!("started {RELEASE_URI}"));
-        let started = effects.ledger.started.lock().unwrap();
-        assert_eq!(started[0].commit, Some(commit('t')));
-        assert_eq!(started[0].act_id.as_deref(), Some("att-1"));
-        assert_eq!(started[0].trigger, "accepted");
-        assert_eq!(started[0].start_key.as_deref(), Some("action:att-1"));
-        assert!(!started[0].rehearsal);
-        drop(started);
+        {
+            let started = effects.ledger.started.lock().unwrap();
+            assert_eq!(started[0].commit, Some(commit('t')));
+            assert_eq!(started[0].act_id.as_deref(), Some("att-1"));
+            assert_eq!(started[0].trigger, "accepted");
+            assert_eq!(started[0].start_key.as_deref(), Some("action:att-1"));
+            assert!(!started[0].rehearsal);
+        }
 
         let refused = Action::at(Err("there is no tag v1.2.4".into()));
         let report =
