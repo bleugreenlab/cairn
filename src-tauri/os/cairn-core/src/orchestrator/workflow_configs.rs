@@ -289,6 +289,11 @@ impl Orchestrator {
                 .collect();
             self.commit_workflow_store_effects(snapshot, principal, &message, &effects)?;
         } else if let Some((staged, _)) = operator_staged_roots(project_ctx.as_ref(), &roots)? {
+            // A package git ignores is read in first, so its other files are
+            // kept and the save writes over what it read, in place.
+            if let Some(dir) = staged.layer_dir(LibraryKind::Workflow, &layer) {
+                crate::config::operator_save::stage_ignored(&dir.join(&id))?;
+            }
             // The operator's save commits its staged copy once this returns.
             config_workflows::save_workflow(&staged, &spec)?;
         } else {
@@ -369,7 +374,7 @@ impl Orchestrator {
         if operator_save {
             if let Some(existing) = config_workflows::get_workflow(&checkout_roots, id)? {
                 if existing.origin.is_project() {
-                    crate::config::operator_save::ensure_staged(&existing.dir_path)?;
+                    crate::config::operator_save::stage_ignored(&existing.dir_path)?;
                 }
             }
         }

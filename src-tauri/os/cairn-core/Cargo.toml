@@ -167,6 +167,10 @@ keyring = { version = "3", features = ["async-secret-service", "crypto-rust", "a
 # platform this targets; libc is already in the tree transitively via nix.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# openat/renameat/unlinkat with O_NOFOLLOW: an operator save reaches files in
+# the operator's checkout without following a link at any component
+# (config::checkout_fs). Already in the tree through the workspace hack.
+rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
 # Test binaries install the fixed test identity. Examples compute the real one

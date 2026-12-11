@@ -42,6 +42,7 @@
 pub mod agents;
 pub mod build_services;
 pub mod check_exemption;
+pub(crate) mod checkout_fs;
 pub mod contextual_packages;
 pub mod credential_witness;
 pub mod dev_commands;

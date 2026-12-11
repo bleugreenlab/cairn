@@ -817,59 +817,287 @@ async fn deleting_an_untracked_file_on_the_default_branch_removes_it() {
     assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), base);
 }
 
-/// An existing definition in a folder git ignores was never read, so changing
-/// it from Settings is refused with that reason, and the file is untouched.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial(jj)]
-async fn editing_a_definition_in_an_ignored_folder_is_refused_with_the_reason() {
-    let Some(bin) = jj_bin() else { return };
+/// A checkout whose `.gitignore` covers `.cairn/<kind>/`, with a config the
+/// project's git versions.
+async fn ignoring(bin: &str, folder: &str) -> MergeFixture {
     let fx = setup_clean_merge_seeded(
-        &bin,
+        bin,
         crate::services::RealGitClient,
         &[
-            (".gitignore", ".cairn/agents/\n"),
+            (".gitignore", &format!(".cairn/{folder}/\n")),
             (".cairn/config.yaml", "setupCommands: []\n"),
         ],
     )
     .await;
+    crate::projects::library_trust::trust_for_test(&fx.orch.db.local, "proj-1").await;
+    fx
+}
+
+const AGENT: &str = "---\nname: Mine\ndescription: the operator's own\n---\n\nDo the thing.\n";
+
+/// An agent in a folder git ignores (complib ignores `.cairn/agents/`) is
+/// listed like any other, edited through the agent writer from the file on
+/// disk, written in place and not committed; then deleted the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn an_agent_in_an_ignored_folder_is_edited_and_deleted_in_place() {
+    let Some(bin) = jj_bin() else { return };
+    let fx = ignoring(&bin, "agents").await;
     let repo = fx._proj.path().to_path_buf();
-    std::fs::create_dir_all(repo.join(".cairn/agents")).unwrap();
-    std::fs::write(repo.join(".cairn/agents/mine.md"), "mine\n").unwrap();
+    let base = crate::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
+    let agent = repo.join(".cairn/agents/mine.md");
+    std::fs::create_dir_all(agent.parent().unwrap()).unwrap();
+    std::fs::write(&agent, AGENT).unwrap();
 
-    let refused = save_file(&fx, "agents/mine.md", "from settings\n")
-        .await
-        .expect_err("an unread ignored file is not overwritten");
+    let listed = fx.orch.list_agent_configs(None, Some("proj-1")).unwrap();
     assert!(
-        refused.starts_with(
-            "Not saved: .cairn/agents/mine.md is in a folder git ignores in proj, so Settings cannot change it yet; edit the file directly."
-        ),
-        "{refused}"
-    );
-    assert!(!refused.contains("since this save began"), "{refused}");
-    assert_eq!(
-        std::fs::read_to_string(repo.join(".cairn/agents/mine.md")).unwrap(),
-        "mine\n"
+        listed
+            .iter()
+            .any(|agent| agent.id == "mine" && agent.project_id.as_deref() == Some("proj-1")),
+        "an ignored project agent is listed as the project's"
     );
 
-    // A writer asks before it resolves the definition: the same reason.
-    let project = ProjectSourceContext::load_in(&fx.orch.db.local, &fx.orch.config_dir, "proj-1")
-        .await
-        .unwrap();
-    let (asked, _save) = operator_save::scope(operator(), async {
-        operator_save::staged_checkout(&project).unwrap();
-        (
-            operator_save::unstaged_refusal(&repo.join(".cairn/agents/mine.md")),
-            operator_save::unstaged_refusal(&repo.join(".cairn/config.yaml")),
+    let (edited, save) = operator_save::scope(operator(), async {
+        fx.orch.update_agent_config(
+            "mine",
+            crate::models::UpdateAgentConfig {
+                description: Some("edited in Settings".into()),
+                ..Default::default()
+            },
+            Some("proj-1"),
+            None,
+            None,
         )
     })
     .await;
-    assert!(
-        asked
-            .0
-            .is_some_and(|refusal| refusal.contains("is in a folder git ignores")),
-        "an unstaged ignored definition is named"
+    edited.expect("the ignored agent is edited");
+    let receipt = save
+        .finish(&fx.orch, "cairn: update agent")
+        .await
+        .expect("the edit stands")
+        .unwrap();
+    drop(save);
+    assert_eq!(
+        receipt.outcome,
+        operator_save::SaveOutcome::Written,
+        "{receipt:?}"
     );
-    assert_eq!(asked.1, None, "a staged file is not refused");
+    assert!(
+        receipt.summary.contains(
+            "Saved .cairn/agents/mine.md in proj. git ignores it here, so it was written and not committed."
+        ),
+        "{receipt:?}"
+    );
+    let written = std::fs::read_to_string(&agent).unwrap();
+    assert!(written.contains("edited in Settings"), "{written}");
+    assert!(
+        written.contains("Do the thing."),
+        "the rest is kept: {written}"
+    );
+    assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), base);
+
+    let (deleted, save) = operator_save::scope(operator(), async {
+        fx.orch
+            .delete_agent_config("mine", Some("proj-1"), None, None)
+    })
+    .await;
+    deleted.expect("the ignored agent is deleted");
+    let receipt = save
+        .finish(&fx.orch, "cairn: delete agent")
+        .await
+        .expect("the deletion stands")
+        .unwrap();
+    assert!(
+        receipt
+            .summary
+            .contains("Deleted .cairn/agents/mine.md in proj."),
+        "{receipt:?}"
+    );
+    assert!(!agent.exists());
+    assert!(
+        repo.join(".cairn/agents").is_dir(),
+        "emptying the kind folder does not remove it"
+    );
+    assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), base);
+}
+
+/// An ignored skill package (bgsite ignores `.cairn/skills/`) is read and
+/// written by its own files only: not an 8 MB file or a link beside it in the
+/// same ignored folder, not its own `node_modules`. Deleting it removes the
+/// files it read and says the folder still holds what it did not.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn an_ignored_skill_package_is_read_and_written_alone() {
+    let Some(bin) = jj_bin() else { return };
+    let fx = ignoring(&bin, "skills").await;
+    let repo = fx._proj.path().to_path_buf();
+    let skills = repo.join(".cairn/skills");
+    let package = skills.join("mine");
+    std::fs::create_dir_all(package.join("references")).unwrap();
+    std::fs::create_dir_all(package.join("node_modules/dep")).unwrap();
+    std::fs::write(package.join("SKILL.md"), "---\nname: mine\n---\nold\n").unwrap();
+    std::fs::write(package.join("references/notes.md"), "notes\n").unwrap();
+    std::fs::write(package.join("node_modules/dep/index.js"), "dep\n").unwrap();
+    std::fs::write(skills.join("big.bin"), vec![7u8; 8 * 1024 * 1024]).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), skills.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), package.join("linked")).unwrap();
+
+    let receipt = save_with(&fx, |staged| {
+        operator_save::stage_ignored(&package).unwrap();
+        let staged_skills = staged.join(".cairn/skills");
+        assert!(staged_skills.join("mine/references/notes.md").is_file());
+        assert!(!staged_skills.join("mine/node_modules").exists());
+        assert!(!staged_skills.join("mine/linked").exists());
+        assert!(!staged_skills.join("big.bin").exists());
+        assert!(!staged_skills.join("elsewhere").exists());
+        std::fs::write(
+            staged_skills.join("mine/SKILL.md"),
+            "---\nname: mine\n---\nnew\n",
+        )
+        .unwrap();
+    })
+    .await
+    .expect("the skill is edited")
+    .unwrap();
+    assert_eq!(
+        receipt.files,
+        vec![".cairn/skills/mine/SKILL.md".to_string()],
+        "{receipt:?}"
+    );
+    assert!(
+        receipt
+            .summary
+            .contains("git ignores it here, so it was written and not committed."),
+        "{receipt:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(package.join("SKILL.md")).unwrap(),
+        "---\nname: mine\n---\nnew\n"
+    );
+    assert_eq!(
+        std::fs::metadata(skills.join("big.bin")).unwrap().len(),
+        8 * 1024 * 1024
+    );
+
+    let receipt = save_with(&fx, |staged| {
+        operator_save::stage_ignored(&package).unwrap();
+        std::fs::remove_dir_all(staged.join(".cairn/skills/mine")).unwrap();
+    })
+    .await
+    .expect("the skill is deleted")
+    .unwrap();
+    assert!(!package.join("SKILL.md").exists());
+    assert!(
+        !package.join("references").exists(),
+        "an emptied folder goes"
+    );
+    assert!(package.join("node_modules/dep/index.js").is_file());
+    assert!(outside.path().is_dir());
+    assert!(skills.join("big.bin").is_file());
+    assert!(
+        receipt.warnings.iter().any(|warning| warning
+            .starts_with(".cairn/skills/mine still holds files this save did not read")),
+        "{receipt:?}"
+    );
+}
+
+/// A working file that changes after the save read it is not overwritten,
+/// and the reply says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn an_ignored_file_that_changed_after_it_was_read_is_kept() {
+    let Some(bin) = jj_bin() else { return };
+    let fx = ignoring(&bin, "agents").await;
+    let repo = fx._proj.path().to_path_buf();
+    let agent = repo.join(".cairn/agents/mine.md");
+    std::fs::create_dir_all(agent.parent().unwrap()).unwrap();
+    std::fs::write(&agent, AGENT).unwrap();
+
+    let refused = save_with(&fx, |staged| {
+        operator_save::stage_ignored(&agent).unwrap();
+        std::fs::write(staged.join(".cairn/agents/mine.md"), "from settings\n").unwrap();
+        std::fs::write(&agent, "edited in his editor meanwhile\n").unwrap();
+    })
+    .await
+    .expect_err("a file that moved is not overwritten");
+    assert!(
+        refused
+            .starts_with("Not saved: .cairn/agents/mine.md changed in proj since this save began"),
+        "{refused}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&agent).unwrap(),
+        "edited in his editor meanwhile\n"
+    );
+}
+
+/// An ignored definition bigger than one save reads is refused before any of
+/// it is read; a definition that is a link is refused, not followed; and a
+/// create over an ignored file the save never read is refused.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn ignored_definitions_past_the_bound_or_behind_a_link_are_refused() {
+    let Some(bin) = jj_bin() else { return };
+    let fx = ignoring(&bin, "skills").await;
+    let repo = fx._proj.path().to_path_buf();
+    let skills = repo.join(".cairn/skills");
+    std::fs::create_dir_all(skills.join("huge/assets")).unwrap();
+    std::fs::write(skills.join("huge/SKILL.md"), "---\nname: huge\n---\n").unwrap();
+    std::fs::write(
+        skills.join("huge/assets/video.bin"),
+        vec![0u8; 5 * 1024 * 1024],
+    )
+    .unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("SKILL.md"), "---\nname: linked\n---\n").unwrap();
+    std::os::unix::fs::symlink(outside.path(), skills.join("linked")).unwrap();
+    std::fs::create_dir_all(skills.join("mine")).unwrap();
+    std::fs::write(skills.join("mine/SKILL.md"), "mine\n").unwrap();
+
+    let project = ProjectSourceContext::load_in(&fx.orch.db.local, &fx.orch.config_dir, "proj-1")
+        .await
+        .unwrap();
+    let (asked, save) = operator_save::scope(operator(), async {
+        let staged = operator_save::staged_checkout(&project).unwrap().unwrap();
+        let huge = operator_save::stage_ignored(&skills.join("huge"));
+        let read = staged.join(".cairn/skills/huge/SKILL.md").exists();
+        (
+            huge,
+            read,
+            operator_save::stage_ignored(&skills.join("linked")),
+        )
+    })
+    .await;
+    // Saves run one at a time: this one is over before the next begins.
+    drop(save);
+    let huge = asked.0.expect_err("past the bound");
+    assert_eq!(
+        huge,
+        "Not saved: git ignores .cairn/skills/huge in proj, and changing it from Settings would mean reading more than 4 MB or 200 files from it, the most one save reads from files git does not version. Edit it directly. Nothing was changed."
+    );
+    assert!(!asked.1, "nothing of it was read");
+    let linked = asked.2.expect_err("a link is not followed");
+    assert!(
+        linked.starts_with("Not saved: .cairn/skills/linked in proj is a link."),
+        "{linked}"
+    );
+
+    let refused = save_file(&fx, "skills/mine/SKILL.md", "from settings\n")
+        .await
+        .expect_err("an unread ignored file is not replaced");
+    assert!(
+        refused.starts_with(
+            "Not saved: .cairn/skills/mine/SKILL.md already exists in proj in a folder git ignores, and this save would have replaced it without reading it."
+        ),
+        "{refused}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(skills.join("mine/SKILL.md")).unwrap(),
+        "mine\n"
+    );
 }
 
 /// Any landing onto the default branch, not only a Settings save: a pull
@@ -982,4 +1210,269 @@ async fn save_with(
     .await;
     staged.unwrap();
     save.finish(&fx.orch, "cairn: save").await
+}
+
+/// Every entry in `dir`, by name: a link's target must hold exactly what it
+/// held, with no temporary file left beside it.
+#[cfg(unix)]
+fn entries(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let bytes = std::fs::read(entry.path()).unwrap_or_default();
+            (entry.file_name().to_string_lossy().into_owned(), bytes)
+        })
+        .collect()
+}
+
+/// A checkout whose `.cairn` is a link: a settings save on a branch other than
+/// the default one is refused naming the link, and the folder it points to is
+/// untouched (it used to be written through the link before the commit).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn a_settings_save_through_a_linked_cairn_folder_is_refused() {
+    let Some(bin) = jj_bin() else { return };
+    let fx = setup_clean_merge_with_git(&bin, crate::services::RealGitClient).await;
+    let repo = fx._proj.path().to_path_buf();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("config.yaml"), "setupCommands: []\n").unwrap();
+    // What a save's temporary-file sweep would delete, were it to follow the link.
+    std::fs::write(outside.path().join(".cairn-save-x"), "theirs\n").unwrap();
+    std::os::unix::fs::symlink(outside.path(), repo.join(".cairn")).unwrap();
+    // Committed, as a cloned repository would carry it: git then answers
+    // "not tracked" for a path behind it rather than failing.
+    git_stdout(&repo, &["checkout", "-q", "-b", "side"]);
+    git_stdout(&repo, &["add", ".cairn"]);
+    git_stdout(&repo, &["commit", "-qm", "link .cairn"]);
+    let untouched = entries(outside.path());
+
+    let project = ProjectSourceContext::load_in(&fx.orch.db.local, &fx.orch.config_dir, "proj-1")
+        .await
+        .unwrap();
+    let (staged, save) = operator_save::scope(operator(), async {
+        operator_save::mutate_in_tree_settings(&project, |settings| {
+            settings.setup_commands = Some(vec!["bun install".into()]);
+            Ok(())
+        })
+    })
+    .await;
+    let refused = match staged {
+        Err(refused) => refused,
+        Ok(()) => save
+            .finish(&fx.orch, "cairn: update project settings")
+            .await
+            .expect_err("a save through a link is refused"),
+    };
+    assert!(
+        refused.starts_with("Not saved: .cairn in proj is a link."),
+        "{refused}"
+    );
+    assert!(refused.ends_with("Nothing was changed."), "{refused}");
+    assert_eq!(entries(outside.path()), untouched);
+}
+
+/// A new definition under a linked kind folder, on a branch other than the
+/// default one: refused naming the link, nothing written behind it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn a_new_definition_under_a_linked_kind_folder_is_refused() {
+    let Some(bin) = jj_bin() else { return };
+    let fx = setup_clean_merge_with_git(&bin, crate::services::RealGitClient).await;
+    let repo = fx._proj.path().to_path_buf();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("theirs.md"), "theirs\n").unwrap();
+    std::fs::create_dir_all(repo.join(".cairn")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), repo.join(".cairn/agents")).unwrap();
+    git_stdout(&repo, &["checkout", "-q", "-b", "side"]);
+    git_stdout(&repo, &["add", ".cairn/agents"]);
+    git_stdout(&repo, &["commit", "-qm", "link .cairn/agents"]);
+    let untouched = entries(outside.path());
+
+    let refused = save_file(&fx, "agents/new.md", "new\n")
+        .await
+        .expect_err("a write behind a link is refused");
+    assert!(
+        refused.starts_with("Not saved: .cairn/agents in proj is a link."),
+        "{refused}"
+    );
+    assert!(refused.ends_with("Nothing was changed."), "{refused}");
+    assert_eq!(entries(outside.path()), untouched);
+}
+
+/// The default branch, with the link untracked: the commit would build and
+/// land, and the checkout repair would then write behind the link. Refused
+/// before anything lands.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn a_new_definition_under_an_untracked_link_on_the_default_branch_is_refused() {
+    let Some(bin) = jj_bin() else { return };
+    let fx = setup_clean_merge_with_git(&bin, crate::services::RealGitClient).await;
+    let repo = fx._proj.path().to_path_buf();
+    let base = crate::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("theirs.md"), "theirs\n").unwrap();
+    std::fs::create_dir_all(repo.join(".cairn")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), repo.join(".cairn/agents")).unwrap();
+    let untouched = entries(outside.path());
+
+    let refused = save_file(&fx, "agents/new.md", "new\n")
+        .await
+        .expect_err("a write behind a link is refused");
+    assert!(
+        refused.starts_with("Not saved: .cairn/agents in proj is a link."),
+        "{refused}"
+    );
+    assert!(refused.ends_with("Nothing was changed."), "{refused}");
+    assert_eq!(entries(outside.path()), untouched);
+    assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), base);
+}
+
+/// A project folder that is not a git work tree, whose `.cairn` is a link:
+/// main's save copied everything behind the link and wrote back through it.
+/// Refused, naming the link; the folder it points to is untouched.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn a_save_into_a_linked_cairn_folder_outside_git_is_refused() {
+    let Some(bin) = jj_bin() else { return };
+    let fx = setup_clean_merge_with_git(&bin, crate::services::RealGitClient).await;
+    let repo = fx._proj.path().to_path_buf();
+    std::fs::remove_dir_all(repo.join(".git")).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("config.yaml"), "setupCommands: []\n").unwrap();
+    std::os::unix::fs::symlink(outside.path(), repo.join(".cairn")).unwrap();
+    let untouched = entries(outside.path());
+
+    // Refused when the save first stages the project, before any writer runs.
+    let project = ProjectSourceContext::load_in(&fx.orch.db.local, &fx.orch.config_dir, "proj-1")
+        .await
+        .unwrap();
+    let (staged, save) = operator_save::scope(operator(), async {
+        operator_save::staged_checkout(&project)
+    })
+    .await;
+    let refused = staged.expect_err("a save behind a link is refused");
+    assert!(
+        refused.starts_with("Not saved: .cairn in proj is a link."),
+        "{refused}"
+    );
+    assert!(refused.ends_with("Nothing was changed."), "{refused}");
+    assert_eq!(
+        save.finish(&fx.orch, "cairn: save").await,
+        Ok(None),
+        "nothing is staged, so nothing is made real"
+    );
+    assert_eq!(entries(outside.path()), untouched);
+}
+
+/// An ignored agent behind a linked kind folder, through the agent writer:
+/// the edit and the delete are each refused naming the link, and nothing
+/// behind it changes.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn an_agent_behind_a_linked_kind_folder_is_neither_edited_nor_deleted() {
+    let Some(bin) = jj_bin() else { return };
+    let fx = ignoring(&bin, "agents").await;
+    let repo = fx._proj.path().to_path_buf();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("mine.md"), AGENT).unwrap();
+    std::os::unix::fs::symlink(outside.path(), repo.join(".cairn/agents")).unwrap();
+    let untouched = entries(outside.path());
+
+    let (edited, save) = operator_save::scope(operator(), async {
+        fx.orch.update_agent_config(
+            "mine",
+            crate::models::UpdateAgentConfig {
+                description: Some("edited in Settings".into()),
+                ..Default::default()
+            },
+            Some("proj-1"),
+            None,
+            None,
+        )
+    })
+    .await;
+    drop(save);
+    let refused = edited.expect_err("the edit is refused");
+    assert!(
+        refused.starts_with("Not saved: .cairn/agents in proj is a link."),
+        "{refused}"
+    );
+
+    let (deleted, save) = operator_save::scope(operator(), async {
+        fx.orch
+            .delete_agent_config("mine", Some("proj-1"), None, None)
+    })
+    .await;
+    drop(save);
+    let refused = deleted.expect_err("the delete is refused");
+    assert!(
+        refused.starts_with("Not saved: .cairn/agents in proj is a link."),
+        "{refused}"
+    );
+    assert_eq!(entries(outside.path()), untouched);
+}
+
+/// Past the file bound (201 small files) is refused before anything is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn an_ignored_package_of_more_than_200_files_is_refused() {
+    let Some(bin) = jj_bin() else { return };
+    let fx = ignoring(&bin, "skills").await;
+    let repo = fx._proj.path().to_path_buf();
+    let package = repo.join(".cairn/skills/many");
+    std::fs::create_dir_all(package.join("references")).unwrap();
+    std::fs::write(package.join("SKILL.md"), "---\nname: many\n---\n").unwrap();
+    for n in 0..200 {
+        std::fs::write(package.join(format!("references/{n}.md")), "x\n").unwrap();
+    }
+    let project = ProjectSourceContext::load_in(&fx.orch.db.local, &fx.orch.config_dir, "proj-1")
+        .await
+        .unwrap();
+    let (asked, save) = operator_save::scope(operator(), async {
+        let staged = operator_save::staged_checkout(&project).unwrap().unwrap();
+        let refused = operator_save::stage_ignored(&package);
+        (refused, staged.join(".cairn/skills/many").exists())
+    })
+    .await;
+    drop(save);
+    let refused = asked.0.expect_err("201 files is past the bound");
+    assert!(
+        refused.starts_with("Not saved: git ignores .cairn/skills/many in proj, and changing it from Settings would mean reading more than 4 MB or 200 files from it"),
+        "{refused}"
+    );
+    assert!(!asked.1, "nothing of it was read");
+}
+
+/// When git cannot answer whether a changed path is ignored, the save is
+/// refused: the path is not written in place as if git ignored it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn a_path_git_cannot_classify_is_not_treated_as_ignored() {
+    let Some(bin) = jj_bin() else { return };
+    let fx = ignoring(&bin, "agents").await;
+    let repo = fx._proj.path().to_path_buf();
+    let agent = repo.join(".cairn/agents/mine.md");
+    std::fs::create_dir_all(agent.parent().unwrap()).unwrap();
+    std::fs::write(&agent, AGENT).unwrap();
+    let config = repo.join(".git/config");
+    let kept = std::fs::read(&config).unwrap();
+
+    let refused = save_with(&fx, |staged| {
+        operator_save::stage_ignored(&agent).unwrap();
+        std::fs::write(staged.join(".cairn/agents/mine.md"), "from settings\n").unwrap();
+        // git now fails on every command in this repository.
+        std::fs::write(&config, "[core\n").unwrap();
+    })
+    .await
+    .expect_err("an unclassifiable path is refused");
+    std::fs::write(&config, kept).unwrap();
+    assert!(refused.starts_with("Not saved:"), "{refused}");
+    assert!(refused.contains("could not be read with git"), "{refused}");
+    assert_eq!(std::fs::read_to_string(&agent).unwrap(), AGENT);
 }

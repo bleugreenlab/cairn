@@ -23,6 +23,16 @@
 //! - on another branch: the files are written and committed on that branch;
 //! - not a git checkout: the files are written.
 //!
+//! The staged copy starts from the files git tracks or would track, never
+//! from everything under `.cairn/` (a project's `.cairn/` can hold an
+//! ignored `node_modules` of hundreds of megabytes). A definition that lives
+//! where git ignores it is read in only when a writer is about to edit or
+//! delete it ([`stage_ignored`]): that definition's own file or package
+//! folder and nothing else, bounded by [`IGNORED_READ_LIMIT_BYTES`] and
+//! [`IGNORED_READ_LIMIT_FILES`]. What the save then changes there is written
+//! in place, after the same check that the working file still holds what was
+//! read, and never committed.
+//!
 //! Outside a scope nothing here applies and the refusal stands.
 
 use std::collections::BTreeMap;
@@ -33,6 +43,7 @@ use std::sync::{Arc, Mutex};
 use cairn_common::identity::PrincipalRef;
 use cairn_config::library::LibraryRoots;
 
+use super::checkout_fs::{self, PathError};
 use super::project_source_context::ProjectSourceContext;
 use crate::orchestrator::Orchestrator;
 use crate::storage::RowExt;
@@ -87,6 +98,9 @@ struct Staged {
     /// The checkout's `.cairn/` files as staged, by `/`-separated path: the
     /// bytes each change is judged against when the save is made real.
     before: BTreeMap<String, Vec<u8>>,
+    /// Package folders git ignores that [`stage_ignored`] read in, by path
+    /// under `.cairn/`.
+    ignored_packages: Vec<String>,
 }
 
 /// What a save came to.
@@ -279,11 +293,12 @@ impl OperatorSave {
         let target = cairn_config::project_source::library_dir(dir.path());
         std::fs::create_dir_all(&target)
             .map_err(|error| format!("stage the project settings save: {error}"))?;
-        sweep_save_temporaries(&cairn_config::project_source::library_dir(
-            &project.checkout,
-        ));
+        // Nothing below is read or swept through a linked `.cairn`.
+        checkout_fs::ensure_link_free(&project.checkout, cairn_config::project_source::PROJECT_DIR)
+            .map_err(|error| link_refusal(&project.project_key, error))?;
+        sweep_save_temporaries(&project.checkout);
         let before = {
-            let files = checkout_files(&project.checkout)?;
+            let files = checkout_files(&project.checkout, &project.project_key)?;
             for (path, bytes) in &files {
                 let staged_file = target.join(path);
                 if let Some(parent) = staged_file.parent() {
@@ -300,6 +315,7 @@ impl OperatorSave {
             project: project.clone(),
             dir,
             before,
+            ignored_packages: Vec::new(),
         });
         Ok(path)
     }
@@ -438,6 +454,14 @@ impl OperatorSave {
                 CheckoutState::Unversioned => write_unversioned(&project, &effects),
                 CheckoutState::OnBranch { root, branch } => {
                     let mut files = repo_paths(&project.checkout, &root, &effects, &staged.before)?;
+                    // A linked folder is refused before git is asked about the
+                    // path (git refuses a path behind a link without saying
+                    // which component) and before anything lands or is
+                    // written.
+                    for file in &files {
+                        checkout_fs::ensure_link_free(&root, &file.path)
+                            .map_err(|error| link_refusal(&project.project_key, error))?;
+                    }
                     classify(&root, &mut files).map_err(refused)?;
                     // An existing file git ignores was never read (only an
                     // ignored config.yaml is), so the change was made from
@@ -455,7 +479,7 @@ impl OperatorSave {
                     moved_under_the_save(
                         &project,
                         &files,
-                        |file| std::fs::read(root.join(&file.path)).ok(),
+                        |file| checkout_fs::read(&root, &file.path).ok().flatten(),
                         &head,
                     )?;
                     // A file git does not track is the operator's own: it is
@@ -488,7 +512,9 @@ impl OperatorSave {
                             &project, &root, &branch, &default, &versioned, &message,
                         )?)
                     };
-                    let written = write_repo_files(&root, &local);
+                    let mut written = write_repo_files(&root, &local);
+                    prune_emptied_folders(&root, &local, &written.done);
+                    written.left = staged.packages_left_behind(&written.done);
                     local_receipt(committed, &local, written, &project)
                 }
             }
@@ -695,6 +721,209 @@ impl Staged {
         effects.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(effects)
     }
+
+    /// See [`stage_ignored`].
+    fn stage_ignored(&mut self, path: &Path) -> Result<(), String> {
+        let checkout = self.project.checkout.clone();
+        let real_library = cairn_config::project_source::library_dir(&checkout);
+        let staged_library = cairn_config::project_source::library_dir(self.dir.path());
+        // Only a path naming something inside `.cairn/`, by plain names: a
+        // writer's id must never reach a file outside it.
+        let Some(relative) = path
+            .strip_prefix(&real_library)
+            .or_else(|_| path.strip_prefix(&staged_library))
+            .ok()
+            .filter(|relative| {
+                !relative.as_os_str().is_empty()
+                    && relative
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_)))
+            })
+            .map(Path::to_path_buf)
+        else {
+            return Ok(());
+        };
+        let key = relative.to_string_lossy().replace('\\', "/");
+        let inside = format!("{key}/");
+        if self
+            .before
+            .keys()
+            .any(|staged| *staged == key || staged.starts_with(&inside))
+        {
+            return Ok(());
+        }
+        let real = real_library.join(&relative);
+        let Ok(meta) = std::fs::symlink_metadata(&real) else {
+            return Ok(());
+        };
+        // Outside a git work tree the staged copy already holds every file.
+        if git_text(&checkout, &["rev-parse", "--show-toplevel"]).is_none() {
+            return Ok(());
+        }
+        let shown = format!("{}/{key}", cairn_config::project_source::PROJECT_DIR);
+        let project_key = self.project.project_key.clone();
+        let refused = |why: String| format!("Not saved: {why} Nothing was changed.");
+        // Before asking git, which answers "not ignored" for a path behind a
+        // link: the definition, its kind folder and `.cairn` are each refused
+        // when linked.
+        checkout_fs::ensure_link_free(&checkout, &shown)
+            .map_err(|error| link_refusal(&project_key, error))?;
+        if !git_ignores(&checkout, &shown).map_err(|why| refused(format!("{shown} {why}")))? {
+            return Ok(());
+        }
+        let mut files = Vec::new();
+        if meta.is_file() {
+            files.push((key.clone(), meta.len()));
+        } else if meta.is_dir() {
+            ignored_package_files(&real_library, &real, &mut files)
+                .map_err(|error| refused(format!("Cairn could not read {shown} ({error}).")))?;
+        } else {
+            return Ok(());
+        }
+        let total: u64 = files.iter().map(|(_, len)| len).sum();
+        if files.len() > IGNORED_READ_LIMIT_FILES || total > IGNORED_READ_LIMIT_BYTES {
+            return Err(ignored_limit_refusal(&shown, &project_key));
+        }
+        for (file, _) in &files {
+            let rel = format!("{}/{file}", cairn_config::project_source::PROJECT_DIR);
+            let bytes = checkout_fs::read(&checkout, &rel)
+                .map_err(|error| link_refusal(&project_key, error))?
+                .ok_or_else(|| refused(format!("{rel} disappeared while Cairn read it.")))?;
+            let target = staged_library.join(file);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|error| format!("stage the project settings save: {error}"))?;
+            }
+            std::fs::write(&target, &bytes)
+                .map_err(|error| format!("stage the project settings save: {error}"))?;
+            self.before.insert(file.clone(), bytes);
+        }
+        if meta.is_dir() {
+            self.ignored_packages.push(key);
+        }
+        Ok(())
+    }
+
+    /// The ignored package folders this save deleted (some of whose files it
+    /// removed, `done`) that are still on disk because they hold files the
+    /// save never read, by repository-style path.
+    fn packages_left_behind(&self, done: &[String]) -> Vec<String> {
+        let real = cairn_config::project_source::library_dir(&self.project.checkout);
+        let staged = cairn_config::project_source::library_dir(self.dir.path());
+        self.ignored_packages
+            .iter()
+            .filter(|package| !staged.join(package).exists() && real.join(package).exists())
+            .map(|package| format!("{}/{package}", cairn_config::project_source::PROJECT_DIR))
+            .filter(|shown| {
+                let inside = format!("{shown}/");
+                done.iter().any(|path| path.contains(&inside))
+            })
+            .collect()
+    }
+}
+
+/// The most bytes one save reads from files git ignores: the one definition
+/// it edits or deletes. A definition bigger than this is edited directly.
+pub const IGNORED_READ_LIMIT_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The most files one save reads from a package folder git ignores.
+pub const IGNORED_READ_LIMIT_FILES: usize = 200;
+
+/// Folders inside a package that hold installed dependencies or another
+/// repository, never a definition's own files: not read, not written, and
+/// left as they are.
+const UNREAD_FOLDERS: &[&str] = &["node_modules", ".git", ".venv", "__pycache__"];
+
+/// Read into the operator save in scope the one project definition at `path`
+/// when git ignores it, so the writer edits or deletes it starting from what
+/// is on disk, and the save writes the result back in place, uncommitted.
+/// `path` is a definition file (an agent, recipe, route or response) or a
+/// package folder (a skill or workflow), in the checkout or in the staged
+/// copy.
+///
+/// Only that definition is read: a file is read alone; a package folder is
+/// read file by file, never following a link and never entering
+/// [`UNREAD_FOLDERS`]. Nothing beside it in the same ignored folder is read.
+/// More than [`IGNORED_READ_LIMIT_BYTES`] or [`IGNORED_READ_LIMIT_FILES`] is
+/// refused before anything is read, and a definition that is itself a link is
+/// refused rather than followed.
+///
+/// Does nothing outside a save, before the save has staged its project, for a
+/// path outside the project's `.cairn/`, for one already staged (versioned,
+/// or read in earlier), or for one that does not exist.
+pub fn stage_ignored(path: &Path) -> Result<(), String> {
+    let Some(save) = current() else {
+        return Ok(());
+    };
+    let mut guard = save.lock();
+    match guard.as_mut() {
+        Some(staged) => staged.stage_ignored(path),
+        None => Ok(()),
+    }
+}
+
+/// The refusal for an ignored definition larger than one save reads.
+fn ignored_limit_refusal(shown: &str, project_key: &str) -> String {
+    format!(
+        "Not saved: git ignores {shown} in {project_key}, and changing it from Settings would mean reading more than {} MB or {IGNORED_READ_LIMIT_FILES} files from it, the most one save reads from files git does not version. Edit it directly. Nothing was changed.",
+        IGNORED_READ_LIMIT_BYTES / (1024 * 1024)
+    )
+}
+
+/// Every regular file in the package folder `dir`, as its `/`-separated path
+/// under `library` and its size. Links are skipped, never followed, and
+/// [`UNREAD_FOLDERS`] are not entered. Stops early once past either read
+/// limit, so a huge folder is never walked to the end.
+fn ignored_package_files(
+    library: &Path,
+    dir: &Path,
+    files: &mut Vec<(String, u64)>,
+) -> std::io::Result<()> {
+    let mut pending = vec![dir.to_path_buf()];
+    let mut total = 0u64;
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                let name = entry.file_name();
+                if !UNREAD_FOLDERS.iter().any(|unread| name == *unread) {
+                    pending.push(entry.path());
+                }
+            } else if kind.is_file() {
+                let len = entry.metadata()?.len();
+                let path = entry.path();
+                let relative = path
+                    .strip_prefix(library)
+                    .map_err(|_| std::io::Error::other("a file outside the project's .cairn"))?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                total = total.saturating_add(len);
+                files.push((relative, len));
+                if files.len() > IGNORED_READ_LIMIT_FILES || total > IGNORED_READ_LIMIT_BYTES {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    files.sort();
+    Ok(())
+}
+
+/// Remove the folders that deleting `files` in place left empty (a deleted
+/// package's own folder and its subfolders), stopping at the definition
+/// kind's folder (`.cairn/skills`), which stays.
+fn prune_emptied_folders(root: &Path, files: &[RepoFile], done: &[String]) {
+    for file in files
+        .iter()
+        .filter(|file| file.bytes.is_none() && done.contains(&file.path))
+    {
+        checkout_fs::prune_empty_folders(
+            root,
+            &file.path,
+            cairn_config::project_source::PROJECT_DIR,
+        );
+    }
 }
 
 /// The checkout's `.cairn/` files a save starts from, keyed by their path under
@@ -702,7 +931,7 @@ impl Staged {
 /// ignored folder (a workflow package's `node_modules`) is never read; outside
 /// one, every regular file. Symlinks are not followed or copied: no writer
 /// edits one, and a save leaves them as they are.
-fn checkout_files(checkout: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
+fn checkout_files(checkout: &Path, project_key: &str) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let library = cairn_config::project_source::library_dir(checkout);
     if !library.is_dir() {
         return Ok(BTreeMap::new());
@@ -741,8 +970,11 @@ fn checkout_files(checkout: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> 
         if !std::fs::symlink_metadata(&full).is_ok_and(|meta| meta.is_file()) {
             continue;
         }
-        let bytes =
-            std::fs::read(&full).map_err(|error| format!("read {}: {error}", full.display()))?;
+        let Some(bytes) =
+            checkout_fs::read(checkout, &path).map_err(|error| link_refusal(project_key, error))?
+        else {
+            continue;
+        };
         files.insert(relative.to_string(), bytes);
     }
     // A project may have git ignore its config file (a `.cairn/` ignore);
@@ -750,12 +982,13 @@ fn checkout_files(checkout: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> 
     let config = cairn_config::project_source::live_config_path(checkout);
     if let Ok(relative) = config.strip_prefix(&library) {
         let relative = relative.to_string_lossy().replace('\\', "/");
-        if !files.contains_key(&relative)
-            && std::fs::symlink_metadata(&config).is_ok_and(|meta| meta.is_file())
-        {
-            let bytes = std::fs::read(&config)
-                .map_err(|error| format!("read {}: {error}", config.display()))?;
-            files.insert(relative, bytes);
+        let shown = format!("{prefix}{relative}");
+        if let std::collections::btree_map::Entry::Vacant(slot) = files.entry(relative) {
+            if let Some(bytes) = checkout_fs::read(checkout, &shown)
+                .map_err(|error| link_refusal(project_key, error))?
+            {
+                slot.insert(bytes);
+            }
         }
     }
     Ok(files)
@@ -990,9 +1223,29 @@ fn git_ignores(dir: &Path, path: &str) -> Result<bool, String> {
     }
 }
 
-/// The name every temporary file a save writes beside its target begins with,
-/// so one a crash left behind can be recognised and removed.
-const SAVE_TEMPORARY_PREFIX: &str = ".cairn-save-";
+/// The refusal for a save that would reach a file through a link: the file
+/// behind it could be anywhere, chosen by whoever made the link (a cloned
+/// repository can carry one), so it is never followed.
+fn link_refusal(project_key: &str, error: PathError) -> String {
+    match error {
+        PathError::Link(component) => format!(
+            "Not saved: {component} in {project_key} is a link. Settings does not follow links, because the file behind one can be anywhere, chosen by whoever made the link; edit the file by hand. Nothing was changed."
+        ),
+        PathError::Io(why) => format!(
+            "Not saved: Cairn could not read your checkout of {project_key} ({why}). Nothing was changed."
+        ),
+    }
+}
+
+/// [`PathError`] as the reason one file was not written.
+fn path_phrase(error: PathError) -> String {
+    match error {
+        PathError::Link(component) => {
+            format!("{component} is a link, which Settings does not follow")
+        }
+        PathError::Io(why) => why,
+    }
+}
 
 /// What writing a save's files into the checkout came to, by repository path.
 #[derive(Default)]
@@ -1003,6 +1256,9 @@ struct LocalWrites {
     moved: Vec<String>,
     /// Not written, each with why.
     failed: Vec<(String, String)>,
+    /// Deleted package folders still on disk, holding files the save never
+    /// read.
+    left: Vec<String>,
 }
 
 impl LocalWrites {
@@ -1033,6 +1289,11 @@ impl LocalWrites {
         if !self.failed.is_empty() {
             warnings.push(format!("Cairn could not write {}.", failures(&self.failed)));
         }
+        warnings.extend(self.left.iter().map(|folder| {
+            format!(
+                "{folder} still holds files this save did not read (links, or dependency folders such as node_modules), so the folder was left in place; remove it yourself if you no longer need it."
+            )
+        }));
         warnings
     }
 }
@@ -1052,87 +1313,47 @@ fn failures(failed: &[(String, String)]) -> String {
 fn write_repo_files(root: &Path, files: &[RepoFile]) -> LocalWrites {
     let mut writes = LocalWrites::default();
     for file in files {
-        let target = root.join(&file.path);
-        if std::fs::read(&target).ok() != file.base {
-            writes.moved.push(file.path.clone());
-            continue;
-        }
-        let written = match &file.bytes {
-            Some(bytes) => replace_file(&target, bytes),
-            None => match std::fs::remove_file(&target) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    Err(error.to_string())
-                }
-                _ => Ok(()),
-            },
-        };
-        match written {
-            Ok(()) => writes.done.push(file.path.clone()),
+        match write_repo_file(root, file) {
+            Ok(true) => writes.done.push(file.path.clone()),
+            Ok(false) => writes.moved.push(file.path.clone()),
             Err(why) => writes.failed.push((file.path.clone(), why)),
         }
     }
     writes
 }
 
-/// Replace `target` with `bytes` in one rename, so an interruption leaves
-/// either the old file or the new one. The temporary file is created private;
-/// the result takes the permissions of the file it replaces, or ordinary ones.
-fn replace_file(target: &Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write as _;
-    let parent = target
-        .parent()
-        .ok_or_else(|| "it has no folder".to_string())?;
-    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    let mut temporary = tempfile::Builder::new()
-        .prefix(SAVE_TEMPORARY_PREFIX)
-        .tempfile_in(parent)
-        .map_err(|error| error.to_string())?;
-    temporary
-        .write_all(bytes)
-        .and_then(|()| temporary.as_file().sync_all())
-        .map_err(|error| error.to_string())?;
-    let replaced = std::fs::metadata(target)
-        .ok()
-        .map(|meta| meta.permissions());
-    #[cfg(unix)]
-    let replaced = replaced.or_else(|| {
-        use std::os::unix::fs::PermissionsExt as _;
-        Some(std::fs::Permissions::from_mode(0o644))
-    });
-    if let Some(permissions) = replaced {
-        temporary
-            .as_file()
-            .set_permissions(permissions)
-            .map_err(|error| error.to_string())?;
+/// Write or remove one file, only while it holds the bytes the save read;
+/// `Ok(false)` when it changed. The folder holding it is reached without
+/// following a link, and the comparison and the change are both made
+/// relative to that folder's handle, so a folder swapped for a link in
+/// between cannot send the write elsewhere.
+fn write_repo_file(root: &Path, file: &RepoFile) -> Result<bool, String> {
+    let create = file.bytes.is_some() && file.base.is_none();
+    let Some((folder, name)) =
+        checkout_fs::parent_of(root, &file.path, create).map_err(path_phrase)?
+    else {
+        // A folder on its way is gone, so the file is too.
+        return Ok(file.base.is_none());
+    };
+    if folder.read(&name).map_err(path_phrase)? != file.base {
+        return Ok(false);
     }
-    temporary
-        .persist(target)
-        .map_err(|error| error.error.to_string())?;
-    Ok(())
+    match &file.bytes {
+        Some(bytes) => folder.replace(&name, bytes),
+        None => folder.remove(&name),
+    }
+    .map_err(path_phrase)?;
+    Ok(true)
 }
 
 /// Remove the temporary files a save cut off between writing and renaming left
 /// under `library`. Package dependency folders are not walked.
-fn sweep_save_temporaries(library: &Path) {
-    let mut pending = vec![library.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            let name = entry.file_name();
-            if kind.is_dir() {
-                if name != "node_modules" && name != ".git" {
-                    pending.push(entry.path());
-                }
-            } else if kind.is_file() && name.to_string_lossy().starts_with(SAVE_TEMPORARY_PREFIX) {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-    }
+fn sweep_save_temporaries(checkout: &Path) {
+    checkout_fs::sweep_temporaries(
+        checkout,
+        cairn_config::project_source::PROJECT_DIR,
+        &["node_modules", ".git"],
+    );
 }
 
 /// The reply for a save: whatever was committed, then what was done in place
@@ -1206,54 +1427,23 @@ fn local_receipt(
     Ok(receipt)
 }
 
-/// The refusal for changing a file the save could not read because git ignores
-/// it (`path` from `dir`, which git runs in).
+/// The refusal for a write that would replace an existing file git ignores
+/// that the save never read (`path` from `dir`, which git runs in): a create
+/// or copy over a definition already there. An edit or delete reads its
+/// definition first ([`stage_ignored`]) and never meets this.
 fn ignored_refusal(dir: &Path, project_key: &str, path: &str) -> String {
     let in_folder = Path::new(path)
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .is_some_and(|parent| git_ignores(dir, &parent.to_string_lossy()) == Ok(true));
     let place = if in_folder {
-        "is in a folder git ignores"
+        "in a folder git ignores"
     } else {
-        "is a file git ignores"
+        "as a file git ignores"
     };
     format!(
-        "Not saved: {path} {place} in {project_key}, so Settings cannot change it yet; edit the file directly. Nothing was changed."
+        "Not saved: {path} already exists in {project_key} {place}, and this save would have replaced it without reading it. Edit that definition instead, or change the file directly. Nothing was changed."
     )
-}
-
-/// The refusal for editing or deleting the project definition at `path` (in
-/// the project's checkout or in the staged copy) that the operator save in
-/// scope could not stage because git ignores it: the writer would start from
-/// nothing, or reach past it to a definition of the same name in another
-/// layer. `None` outside a save, or when nothing stands in the way.
-pub fn unstaged_refusal(path: &Path) -> Option<String> {
-    let save = current()?;
-    let guard = save.lock();
-    let staged = guard.as_ref()?;
-    let checkout = &staged.project.checkout;
-    let real_library = cairn_config::project_source::library_dir(checkout);
-    let staged_library = cairn_config::project_source::library_dir(staged.dir.path());
-    let relative = path
-        .strip_prefix(&real_library)
-        .or_else(|_| path.strip_prefix(&staged_library))
-        .ok()?;
-    if staged_library.join(relative).exists() {
-        return None;
-    }
-    std::fs::symlink_metadata(real_library.join(relative)).ok()?;
-    let shown = Path::new(cairn_config::project_source::PROJECT_DIR)
-        .join(relative)
-        .to_string_lossy()
-        .replace('\\', "/");
-    (git_ignores(checkout, &shown) == Ok(true))
-        .then(|| ignored_refusal(checkout, &staged.project.project_key, &shown))
-}
-
-/// [`unstaged_refusal`] as a guard.
-pub fn ensure_staged(path: &Path) -> Result<(), String> {
-    unstaged_refusal(path).map_or(Ok(()), Err)
 }
 
 fn repo_paths(
@@ -1349,8 +1539,7 @@ fn write_unversioned(
     project: &ProjectSourceContext,
     effects: &[(String, Option<Vec<u8>>)],
 ) -> Result<OperatorSaveReceipt, String> {
-    let library = cairn_config::project_source::library_dir(&project.checkout);
-    apply_effects(&library, effects)?;
+    apply_effects(project, effects)?;
     let files: Vec<String> = effects
         .iter()
         .map(|(path, _)| format!("{}/{path}", cairn_config::project_source::PROJECT_DIR))
@@ -1371,24 +1560,25 @@ fn write_unversioned(
     })
 }
 
-fn apply_effects(library: &Path, effects: &[(String, Option<Vec<u8>>)]) -> Result<(), String> {
+/// Write the staged changes into a checkout that is not a git work tree,
+/// never through a link.
+fn apply_effects(
+    project: &ProjectSourceContext,
+    effects: &[(String, Option<Vec<u8>>)],
+) -> Result<(), String> {
+    let refused = |error| link_refusal(&project.project_key, error);
     for (path, bytes) in effects {
-        let target = library.join(path);
+        let rel = format!("{}/{path}", cairn_config::project_source::PROJECT_DIR);
+        let Some((folder, name)) =
+            checkout_fs::parent_of(&project.checkout, &rel, bytes.is_some()).map_err(refused)?
+        else {
+            continue;
+        };
         match bytes {
-            Some(bytes) => {
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|error| format!("write {}: {error}", target.display()))?;
-                }
-                std::fs::write(&target, bytes)
-                    .map_err(|error| format!("write {}: {error}", target.display()))?;
-            }
-            None => match std::fs::remove_file(&target) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(format!("remove {}: {error}", target.display())),
-            },
+            Some(bytes) => folder.replace(&name, bytes),
+            None => folder.remove(&name),
         }
+        .map_err(refused)?;
     }
     Ok(())
 }
@@ -1532,7 +1722,7 @@ async fn land_on_default(
         moved_under_the_save(
             project,
             files,
-            |file| std::fs::read(root.join(&file.path)).ok(),
+            |file| checkout_fs::read(root, &file.path).ok().flatten(),
             &tip,
         )?;
         if let Some(file) = files

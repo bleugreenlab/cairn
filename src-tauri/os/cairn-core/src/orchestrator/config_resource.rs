@@ -349,6 +349,13 @@ pub(crate) trait ConfigResource {
     /// skill's SKILL.md). Used to stage a delete or an old-scope cleanup.
     fn primary_path(file: &Self::File) -> PathBuf;
 
+    /// Everything on disk that is `file`'s own definition: the file itself,
+    /// or a package's folder. An operator save reads exactly this in when git
+    /// ignores it ([`crate::config::operator_save::stage_ignored`]).
+    fn package_path(file: &Self::File) -> PathBuf {
+        Self::primary_path(file)
+    }
+
     /// Map a primary path (as returned by `save_file` or `primary_path`) to the
     /// path(s) git should stage for this entity, given the workspace root the
     /// write went through. Single-file resources stage the file itself;
@@ -733,7 +740,7 @@ pub(crate) fn update_config<R: ConfigResource>(
         (true, Some(pid), Some(ProjectWrite::Operator { roots, .. }))
             if target_pid.as_deref() == Some(pid) =>
         {
-            crate::config::operator_save::ensure_staged(&R::primary_path(&existing))?;
+            crate::config::operator_save::stage_ignored(&R::package_path(&existing))?;
             restage::<R>(roots, id)?
         }
         (true, Some(pid), _) if target_pid.as_deref() != Some(pid) => {
@@ -1013,12 +1020,13 @@ pub(crate) fn delete_config<R: ConfigResource>(
     let roots = project
         .as_ref()
         .map_or(&workspace_roots, ProjectWrite::roots);
-    // A project definition the operator's save could not stage (git ignores
-    // it) is refused before the staged roots reach past it to another layer.
+    // A project definition git ignores is read into the operator's save before
+    // the staged roots resolve the id, so they find it rather than reaching
+    // past it to a same-named definition in another layer.
     if let (Some(pid), Some(ProjectWrite::Operator { .. })) = (project_id, &project) {
         if let Some(real) = R::get_file(&orch.library_roots(Some(pid))?, id)? {
             if R::file_origin(&real).is_project() {
-                crate::config::operator_save::ensure_staged(&R::primary_path(&real))?;
+                crate::config::operator_save::stage_ignored(&R::package_path(&real))?;
             }
         }
     }

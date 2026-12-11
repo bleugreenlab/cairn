@@ -245,6 +245,10 @@ impl ConfigResource for SkillResource {
         file.file_path.clone()
     }
 
+    fn package_path(file: &Self::File) -> PathBuf {
+        file.dir_path.clone()
+    }
+
     fn stage_paths(_write_root: &Path, primary_path: &Path) -> Vec<PathBuf> {
         // primary_path is the skill's SKILL.md; stage the enclosing directory so
         // .meta.json and package subdirs (references/scripts/assets) commit too.
