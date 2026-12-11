@@ -726,3 +726,179 @@ async fn a_held_http_call_reports_progress_on_its_own_stream() {
     );
     client.cancel().await.unwrap();
 }
+
+/// The `run` log line once cut the redacted first command at byte 100, which
+/// panics inside a multi-byte character; the call was never answered and never
+/// reached the runner. Each case must be forwarded whole and answered.
+#[tokio::test]
+async fn a_run_with_a_multibyte_character_at_byte_100_is_forwarded_and_answered() {
+    // '✗' at bytes 98..101: the old cut fell inside it.
+    let across = format!("echo {}✗ done", "a".repeat(93));
+    assert_eq!(across.find('✗'), Some(98));
+    // A 4-byte emoji at bytes 96..100, ending exactly at the cut.
+    let ending = format!("echo {}🙂 done", "b".repeat(91));
+    assert_eq!(ending.find('🙂'), Some(96));
+    for command in [across, ending] {
+        let sink = RecordingSink::answering(host_answer());
+        let client = stdio_client(sink.clone()).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.call_tool(call(
+                "run",
+                serde_json::json!({"commands": [{"command": command.clone()}]}),
+            )),
+        )
+        .await
+        .expect("the call is answered")
+        .expect("the call succeeds at the protocol level");
+        assert!(!result.content.is_empty(), "{result:?}");
+        let forwarded = sink.requests();
+        assert_eq!(forwarded.len(), 1, "{command}");
+        assert_eq!(forwarded[0].payload["commands"][0]["command"], command);
+        client.cancel().await.unwrap();
+    }
+}
+
+/// A sink that panics on any call whose payload carries `PANIC_HOOK`, and
+/// otherwise answers as the host does.
+struct PanicOnMarkerSink;
+
+#[async_trait::async_trait]
+impl crate::sink::CallbackSink for PanicOnMarkerSink {
+    async fn call(&self, request: &cairn_common::protocol::CallbackRequest) -> CallbackOutcome {
+        if request.payload.to_string().contains("PANIC_HOOK") {
+            panic!("test hook: the sink panicked");
+        }
+        host_answer()
+    }
+
+    fn describe(&self) -> &str {
+        "panicking sink"
+    }
+}
+
+async fn send_line(
+    write: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    message: serde_json::Value,
+) {
+    use tokio::io::AsyncWriteExt;
+    let mut line = message.to_string();
+    line.push('\n');
+    write.write_all(line.as_bytes()).await.unwrap();
+}
+
+/// A handler that panics answers its own request id exactly once, as a tool
+/// error, and the same connection answers the next request normally. Spoken
+/// as raw JSON-RPC lines so a duplicate or missing reply cannot be hidden by a
+/// client's correlation.
+#[tokio::test]
+async fn a_panicking_handler_answers_its_request_once_and_the_connection_serves_the_next() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let server = CairnMcpServer::new(
+        Arc::new(PanicOnMarkerSink),
+        Caller::Fixed {
+            run_id: Some(RUN.to_string()),
+            cwd: String::new(),
+        },
+    );
+    let (server_side, client_side) = tokio::io::duplex(1 << 20);
+    tokio::spawn(async move {
+        let _ = server
+            .serve(crate::classic_stdio_transport(server_side))
+            .await
+            .unwrap()
+            .waiting()
+            .await;
+    });
+    let (read, mut write) = tokio::io::split(client_side);
+    let mut lines = BufReader::new(read).lines();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    async fn next_message<R: tokio::io::AsyncBufRead + Unpin>(
+        lines: &mut tokio::io::Lines<R>,
+        deadline: tokio::time::Instant,
+    ) -> serde_json::Value {
+        let line = tokio::time::timeout_at(deadline, lines.next_line())
+            .await
+            .expect("the server answers in time")
+            .unwrap()
+            .expect("the connection stays open");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    send_line(
+        &mut write,
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "raw", "version": "0"}
+        }}),
+    )
+    .await;
+    let initialized = next_message(&mut lines, deadline).await;
+    assert_eq!(initialized["id"], 1, "{initialized}");
+    send_line(
+        &mut write,
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    )
+    .await;
+    send_line(
+        &mut write,
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "run", "arguments": {"commands": [{"command": "echo PANIC_HOOK"}]}
+        }}),
+    )
+    .await;
+    send_line(
+        &mut write,
+        serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+            "name": "read", "arguments": {"paths": ["cairn:~/"]}
+        }}),
+    )
+    .await;
+
+    let mut replies = Vec::new();
+    while !(replies.iter().any(|r: &serde_json::Value| r["id"] == 2)
+        && replies.iter().any(|r: &serde_json::Value| r["id"] == 3))
+    {
+        let message = next_message(&mut lines, deadline).await;
+        if message.get("id").is_some() {
+            replies.push(message);
+        }
+    }
+    // A duplicate would follow closely; give one the chance to arrive.
+    while let Ok(Ok(Some(line))) =
+        tokio::time::timeout(Duration::from_millis(300), lines.next_line()).await
+    {
+        let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if message.get("id").is_some() {
+            replies.push(message);
+        }
+    }
+    let for_id = |id: i64| -> Vec<&serde_json::Value> {
+        replies.iter().filter(|reply| reply["id"] == id).collect()
+    };
+    assert_eq!(for_id(2).len(), 1, "{replies:?}");
+    assert_eq!(for_id(3).len(), 1, "{replies:?}");
+
+    let panicked = &for_id(2)[0]["result"];
+    assert_eq!(panicked["isError"], true, "{panicked}");
+    let text = panicked["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("Cairn's tool shim hit an internal error handling this `run` call after sending it to the runner"),
+        "{text}"
+    );
+    assert!(
+        text.contains("internal error: test hook: the sink panicked"),
+        "{text}"
+    );
+
+    let answered = &for_id(3)[0]["result"];
+    assert_ne!(answered["isError"], true, "{answered}");
+    assert!(
+        answered["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("body"),
+        "{answered}"
+    );
+}

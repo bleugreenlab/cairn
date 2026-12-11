@@ -23,8 +23,9 @@ schemars = "1.0"
 regex = "1"
 url = "2"
 tracing = "0.1"
-# Progress heartbeats on held-open tool calls (src/heartbeat.rs).
-tokio = { version = "1", features = ["time", "macros"] }
+# Progress heartbeats on held-open tool calls (src/heartbeat.rs), and the
+# task-local dispatch flag of src/panic_guard.rs (`rt`).
+tokio = { version = "1", features = ["time", "macros", "rt"] }
 cairn-common = { path = "../cairn-common" }
 cairn-uri = { path = "../cairn-uri" }
 

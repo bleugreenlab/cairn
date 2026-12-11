@@ -5,6 +5,11 @@
 //! endpoint. This binary supplies its stdio transport and HTTP callback sink
 //! (`http_sink`), the `cairn` CLI subcommands (`cli`), and the
 //! interactive shell (`shell`).
+//!
+//! `clippy::string_slice` is denied as in `cairn-mcp-server`: a byte-index
+//! slice inside a multi-byte character panics, and in the MCP server that is a
+//! call nobody answers.
+#![deny(clippy::string_slice)]
 use anyhow::Result;
 use clap::Parser;
 use std::{env, io::IsTerminal};

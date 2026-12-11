@@ -129,6 +129,7 @@ impl Shell {
     /// Pressing enter on a paged read is the obvious gesture, and the footer
     /// already carries a complete, valid next target — so following it needs no
     /// paging state of the shell's own.
+    #[allow(clippy::string_slice, reason = "the end comes from find(']')")]
     fn continuation(&self) -> Option<String> {
         let (_, tail) = self.last_text.rsplit_once("continue: ")?;
         let end = tail.find(']')?;

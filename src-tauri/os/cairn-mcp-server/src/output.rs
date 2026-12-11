@@ -182,6 +182,10 @@ pub fn redact_command(command: &str) -> String {
 
 /// If text exceeds [`MAX_RESULT_BYTES`], truncate at a line boundary and append
 /// continuation info.
+#[allow(
+    clippy::string_slice,
+    reason = "safe_end is walked back to a char boundary, and rfind('\\n') returns one"
+)]
 pub fn cap_text_result(text: &str, offset: usize) -> String {
     if text.len() <= MAX_RESULT_BYTES {
         return text.to_string();
@@ -459,6 +463,10 @@ fn write_transport_error_result(
 /// verdict whole. The diagnostic gets what the verdict leaves and is cut
 /// with a note, never with [`cap_text_result`]'s footer: an instruction to
 /// call again, after a failure whose verdict forbids a repeat, would undo it.
+#[allow(
+    clippy::string_slice,
+    reason = "the cut is walked back to a char boundary before slicing"
+)]
 fn failure_with_verdict(
     outcome: &CallbackOutcome,
     callback_url: &str,
@@ -517,6 +525,41 @@ pub fn run_transport_error_result(
         run_transport_verdict(outcome.failure.as_ref(), is_wait, commit_msg)
     );
     CallToolResult::error(vec![ContentBlock::text(cap_text_result(&message, 0))])
+}
+
+/// The answer to a tool call whose handler panicked (`panic_guard`). A call
+/// that never reached the runner did nothing and is safe to retry. One that
+/// did may have had its effect: a `read` is still safe to retry, a `write`
+/// gets the same effect-unknown verdict and recovery reads as a write whose
+/// answer the transport lost, and a `run` is told where to look before
+/// reissuing. The shim never retries the call itself.
+pub(crate) fn handler_panic_result(
+    tool: &str,
+    panic_message: &str,
+    dispatched: bool,
+    submitted: Option<&serde_json::Value>,
+) -> CallToolResult {
+    let detail = truncate_chars(&redact_command(panic_message), 300);
+    let text = if dispatched {
+        let verdict = match tool {
+            "read" => "A read changes nothing, so it is safe to retry.".to_string(),
+            "write" => {
+                write_transport_verdict(None, submitted.unwrap_or(&serde_json::Value::Null))
+            }
+            "run" => "Effect unknown. The batch may have run, may still be running, and may have committed if it carried a `commit_msg`. Before reissuing it, read `cairn:~/batches` for a batch still running and `cairn:@/vcs/log?limit=5` for a commit it made: an unrefused reissue may run it twice.".to_string(),
+            _ => "Effect unknown. The runner may have done what this call asked; observe its effect before repeating it.".to_string(),
+        };
+        format!(
+            "Cairn's tool shim hit an internal error handling this `{tool}` call after sending it to the runner, and the runner's answer was lost.\nverdict: {verdict}"
+        )
+    } else {
+        format!(
+            "Cairn's tool shim hit an internal error handling this `{tool}` call before sending it to the runner.\nverdict: Not sent. Nothing this call asked for was done, so it is safe to retry."
+        )
+    };
+    CallToolResult::error(vec![ContentBlock::text(format!(
+        "{text}\ninternal error: {detail}"
+    ))])
 }
 
 /// Truncate to at most `max` characters on a char boundary. Response/error
@@ -620,6 +663,48 @@ mod tests {
         assert!(msg.contains("500"));
         assert!(msg.contains("42 bytes"));
         assert!(!msg.contains("body-size limit"));
+    }
+
+    #[test]
+    fn a_handler_panic_says_whether_the_call_reached_the_runner() {
+        let text = |result: &CallToolResult| {
+            assert_eq!(result.is_error, Some(true));
+            result.content[0].as_text().unwrap().text.clone()
+        };
+        assert_eq!(
+            text(&handler_panic_result("run", "boom", false, None)),
+            "Cairn's tool shim hit an internal error handling this `run` call before sending it to the runner.\nverdict: Not sent. Nothing this call asked for was done, so it is safe to retry.\ninternal error: boom"
+        );
+        let read = text(&handler_panic_result("read", "boom", true, None));
+        assert!(read.contains("safe to retry"), "{read}");
+        let run = text(&handler_panic_result("run", "boom", true, None));
+        assert!(
+            run.contains("Effect unknown") && run.contains("cairn:~/batches"),
+            "{run}"
+        );
+        let submitted = serde_json::json!({
+            "changes": [{"target": "cairn:~/todos", "mode": "append"}]
+        });
+        let write = text(&handler_panic_result(
+            "write",
+            "boom",
+            true,
+            Some(&submitted),
+        ));
+        assert!(
+            write.contains("Effect unknown")
+                && write.contains(r#"recovery: read({paths:["cairn:~/todos"]})"#),
+            "{write}"
+        );
+        // The panic text is redacted and cut on a character boundary.
+        let long = text(&handler_panic_result(
+            "run",
+            &format!("Bearer abcdef {}", "✗".repeat(400)),
+            false,
+            None,
+        ));
+        assert!(long.contains("Bearer [REDACTED]"), "{long}");
+        assert!(!long.contains("abcdef"), "{long}");
     }
 
     #[test]

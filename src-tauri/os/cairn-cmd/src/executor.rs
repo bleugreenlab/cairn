@@ -80,6 +80,10 @@ fn ssh_target(request: &AddRequest) -> String {
     format!("{}@{}", request.ssh_user, request.host)
 }
 
+#[allow(
+    clippy::string_slice,
+    reason = "`&arg[2..]` follows starts_with(\"-J\"), an ASCII prefix"
+)]
 fn ssh_copy_id_args(extra_ssh_args: &[String]) -> Vec<String> {
     let mut copy_args = Vec::new();
     let mut args = extra_ssh_args.iter();

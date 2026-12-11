@@ -11,10 +11,18 @@
 //! callback. The orchestrator serves it over streamable HTTP at `/mcp` for an
 //! agent on any host, dispatching in process as the run whose bearer the
 //! request presented.
+//!
+//! A byte-index slice of a `str` panics when the index falls inside a
+//! multi-byte character, and a panicking request handler is a call the client
+//! waits on for ever (see `panic_guard`), so `clippy::string_slice` is denied
+//! here: a slice whose index is provably a char boundary carries an `allow`
+//! with its reason.
+#![deny(clippy::string_slice)]
 
 mod heartbeat;
 mod lifecycle;
 pub mod output;
+mod panic_guard;
 mod resolve;
 pub mod schemas;
 mod server;

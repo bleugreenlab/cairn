@@ -47,9 +47,11 @@ fn provider_tool_use_id(meta: &rmcp::model::RequestMetaObject) -> Option<String>
 
 use crate::heartbeat::{with_heartbeat, HEARTBEAT_INTERVAL};
 use crate::output::{
-    assemble_reminders, change_callback_result, read_transport_error_text, redact_command,
-    run_transport_error_result, tool_result_blocks, CallbackOutcome,
+    assemble_reminders, change_callback_result, handler_panic_result, read_transport_error_text,
+    redact_command, run_transport_error_result, tool_result_blocks, truncate_chars,
+    CallbackOutcome,
 };
+use crate::panic_guard::{catch_panic, mark_dispatched};
 use crate::schemas::{validate_raw_run_input, ChangeInput, RawRunInput, ReadFileInput};
 use crate::sink::{CallbackSink, RequestCaller};
 
@@ -425,11 +427,10 @@ A sole `{waitFor:...}` item suspends until a duration elapses (`{duration:"3m"}`
             .and_then(|item| item.get("command").or_else(|| item.get("target")))
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
-        let redacted = redact_command(first);
         tracing::info!(
             "run called: {} item(s), first={}",
             commands.map_or(0, Vec::len),
-            &redacted[..redacted.len().min(100)]
+            truncate_chars(&redact_command(first), 100)
         );
 
         // Preserve raw keys through transport; only the host normalizes them.
@@ -605,7 +606,84 @@ impl CairnMcpServer {
     /// reminders into the model-visible text at the edge, after parsing any
     /// structured result.
     pub async fn callback(&self, request: &CallbackRequest) -> CallbackOutcome {
+        // From here a panic can no longer claim the call was not sent.
+        mark_dispatched();
         self.sink.call(request).await
+    }
+
+    /// `call_tool` without its panic boundary.
+    async fn answer_tool_call(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, rmcp::ErrorData> {
+        let server = self.for_request(&context.extensions)?;
+        // Every verb can be held open; a client that asked for progress hears
+        // a heartbeat while it waits (see `heartbeat`).
+        let beat = context.meta.get_progress_token().map(|token| {
+            (
+                context.peer.clone(),
+                token,
+                context.ct.clone().cancelled_owned(),
+            )
+        });
+        let tool = request.name.clone();
+        let tcc = ToolCallContext::new(server.as_ref(), request, context);
+        with_heartbeat(
+            server.tool_router.call(tcc),
+            beat,
+            server.heartbeat_every,
+            &tool,
+        )
+        .await
+    }
+
+    /// `read_resource` without its panic boundary.
+    async fn answer_resource_read(
+        &self,
+        request: ReadResourceRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, rmcp::ErrorData> {
+        let server = self.for_request(&context.extensions)?;
+        let uri = &request.uri;
+        let thread_id = server.thread_id(&context.meta);
+        tracing::info!("read_resource called: uri={}", uri);
+
+        if !uri.starts_with("cairn://") {
+            return Err(rmcp::ErrorData::invalid_request(
+                format!("Unknown resource scheme: {}", uri),
+                None,
+            ));
+        }
+        if let Err(refusal) = classify_uri(uri) {
+            return Err(rmcp::ErrorData::invalid_request(
+                refusal_message(uri, &refusal),
+                Some(refusal_data(&refusal)),
+            ));
+        }
+
+        // Resource reads use the same composer as the read tool. The host
+        // reserves reminders against the receiving backend's limit; re-capping
+        // here would cut notices whose delivery has already been recorded.
+        let mut payload = serde_json::json!({ "paths": [uri] });
+        stamp_callback_origin(&mut payload, MODEL_FACING_ORIGIN);
+        let callback_request = CallbackRequest {
+            answer_bound_ms: None,
+            cwd: server.cwd.to_string(),
+            run_id: server.run_id.as_ref().map(|r| r.to_string()),
+            tool: "read_batch".to_string(),
+            payload,
+            tool_use_id: provider_tool_use_id(&context.meta),
+            thread_id,
+            origin: server.origin(),
+        };
+        let response = server.callback(&callback_request).await;
+        let content = serde_json::from_str::<ReadBatchEnvelope>(&response.result)
+            .map(|envelope| envelope.text)
+            .unwrap_or(response.result);
+        let rendered = assemble_reminders(content, &response.reminders);
+        let contents = vec![ResourceContents::text(rendered, uri)];
+        Ok(ReadResourceResult::new(contents).into())
     }
 
     /// The server that answers one request. A fixed server answers as itself. A
@@ -683,30 +761,37 @@ impl ServerHandler for CairnMcpServer {
         Ok(result)
     }
 
+    /// Every return and `?` in the handler yields a `Result`, which rmcp
+    /// answers either way; a panic is the one exit that would leave the call
+    /// unanswered, so it is caught here and answered as a tool error.
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
-        let server = self.for_request(&context.extensions)?;
-        // Every verb can be held open; a client that asked for progress hears
-        // a heartbeat while it waits (see `heartbeat`).
-        let beat = context.meta.get_progress_token().map(|token| {
-            (
-                context.peer.clone(),
-                token,
-                context.ct.clone().cancelled_owned(),
-            )
-        });
         let tool = request.name.clone();
-        let tcc = ToolCallContext::new(server.as_ref(), request, context);
-        with_heartbeat(
-            server.tool_router.call(tcc),
-            beat,
-            server.heartbeat_every,
-            &tool,
-        )
-        .await
+        // Only a write's answer draws recovery reads from what it submitted.
+        let submitted = (tool == "write")
+            .then(|| request.arguments.clone().map(serde_json::Value::Object))
+            .flatten();
+        match catch_panic(self.answer_tool_call(request, context)).await {
+            Ok(response) => response,
+            Err(panic) => {
+                tracing::error!(
+                    tool = %tool,
+                    dispatched = panic.dispatched,
+                    panic = %panic.message,
+                    "tool call handler panicked; answered as an internal error"
+                );
+                Ok(handler_panic_result(
+                    &tool,
+                    &panic.message,
+                    panic.dispatched,
+                    submitted.as_ref(),
+                )
+                .into())
+            }
+        }
     }
 
     async fn read_resource(
@@ -714,46 +799,22 @@ impl ServerHandler for CairnMcpServer {
         request: ReadResourceRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, rmcp::ErrorData> {
-        let server = self.for_request(&context.extensions)?;
-        let uri = &request.uri;
-        let thread_id = server.thread_id(&context.meta);
-        tracing::info!("read_resource called: uri={}", uri);
-
-        if !uri.starts_with("cairn://") {
-            return Err(rmcp::ErrorData::invalid_request(
-                format!("Unknown resource scheme: {}", uri),
-                None,
-            ));
+        match catch_panic(self.answer_resource_read(request, context)).await {
+            Ok(response) => response,
+            Err(panic) => {
+                tracing::error!(
+                    panic = %panic.message,
+                    "resource read handler panicked; answered as an internal error"
+                );
+                Err(rmcp::ErrorData::internal_error(
+                    format!(
+                        "Cairn's tool shim hit an internal error reading this resource. A read changes nothing, so it is safe to retry. internal error: {}",
+                        truncate_chars(&redact_command(&panic.message), 300)
+                    ),
+                    None,
+                ))
+            }
         }
-        if let Err(refusal) = classify_uri(uri) {
-            return Err(rmcp::ErrorData::invalid_request(
-                refusal_message(uri, &refusal),
-                Some(refusal_data(&refusal)),
-            ));
-        }
-
-        // Resource reads use the same composer as the read tool. The host
-        // reserves reminders against the receiving backend's limit; re-capping
-        // here would cut notices whose delivery has already been recorded.
-        let mut payload = serde_json::json!({ "paths": [uri] });
-        stamp_callback_origin(&mut payload, MODEL_FACING_ORIGIN);
-        let callback_request = CallbackRequest {
-            answer_bound_ms: None,
-            cwd: server.cwd.to_string(),
-            run_id: server.run_id.as_ref().map(|r| r.to_string()),
-            tool: "read_batch".to_string(),
-            payload,
-            tool_use_id: provider_tool_use_id(&context.meta),
-            thread_id,
-            origin: server.origin(),
-        };
-        let response = server.callback(&callback_request).await;
-        let content = serde_json::from_str::<ReadBatchEnvelope>(&response.result)
-            .map(|envelope| envelope.text)
-            .unwrap_or(response.result);
-        let rendered = assemble_reminders(content, &response.reminders);
-        let contents = vec![ResourceContents::text(rendered, uri)];
-        Ok(ReadResourceResult::new(contents).into())
     }
 }
 

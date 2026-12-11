@@ -31,6 +31,10 @@ pub(crate) fn default_callback_url() -> String {
 /// read returns the request's object alone; anything around it is tolerated.
 /// An answer with no object in it at all is the runner refusing the read, and
 /// is reported as that refusal, verbatim.
+#[allow(
+    clippy::string_slice,
+    reason = "both bounds come from find/rfind of ASCII braces"
+)]
 fn parse_check_run_observation(raw: &str) -> Result<serde_json::Value, String> {
     let body = match (raw.find('{'), raw.rfind('}')) {
         (Some(start), Some(end)) if end > start => &raw[start..=end],
