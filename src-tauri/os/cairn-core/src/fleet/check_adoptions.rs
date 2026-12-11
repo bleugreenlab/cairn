@@ -1706,9 +1706,6 @@ pub(super) async fn preload(state: &Arc<Mutex<CheckAdoptions>>, db: &Arc<LocalDb
         }
         Err(error) => log::error!("check_lane_adoptions boot preload failed: {error}; post-boot accounts use the existing Cancel path"),
     }
-    if let Err(error) = store::prune(db).await {
-        log::warn!("check_lane_adoptions terminal-row prune failed: {error}");
-    }
 }
 
 /// A grant is authoritative even if the asynchronous purpose journal had not
@@ -1791,6 +1788,28 @@ mod tests {
             observation_id: None,
             updated_ms: 10,
         }
+    }
+
+    #[tokio::test]
+    async fn restart_adoptions_load_without_pruning_terminal_claims() {
+        let db = Arc::new(crate::storage::migrated_test_db("fleet-preload-no-prune").await);
+        let live = claim("main_cadence", "running");
+        let mut old = claim("main_cadence", "cancelled");
+        old.attempt_id = "old-terminal-attempt".into();
+        store::insert(&db, &live).await.unwrap();
+        store::insert(&db, &old).await.unwrap();
+
+        let fleet = Fleet::default();
+        let writes = db.write_transaction_count();
+        fleet.attach_purpose_debt_journal(db.clone());
+        fleet.await_restart_adoptions_loaded().await;
+
+        assert!(fleet.is_check_adoption_reloaded(&identity(&live)));
+        assert_eq!(db.write_transaction_count(), writes);
+        assert!(store::lookup(&db, &old.request_id, &old.attempt_id)
+            .await
+            .unwrap()
+            .is_some());
     }
 
     fn identity(claim: &store::Claim) -> RequestIdentity {

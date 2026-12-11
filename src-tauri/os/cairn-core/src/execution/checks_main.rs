@@ -1677,9 +1677,6 @@ async fn adopt_at_boot(orch: &Orchestrator) {
             return;
         }
     };
-    if let Err(error) = check_lane_adoptions::prune(&orch.db.local).await {
-        log::warn!("check_lane_adoptions terminal-row pruning failed: {error}");
-    }
     let mut batches = Vec::new();
     for claim in claims {
         let waiters = loop {
@@ -1739,6 +1736,14 @@ async fn adopt_at_boot(orch: &Orchestrator) {
             adopt_check_batch(&orch, &claim, waiters).await;
         });
     }
+    // Retention owns no open claims. Schedule it only after their lanes are
+    // reserved, and don't hold up the startup arms waiting for it.
+    let db = orch.db.local.clone();
+    cairn_common::task::spawn(async move {
+        if let Err(error) = check_lane_adoptions::prune(&db).await {
+            log::warn!("check_lane_adoptions terminal-row pruning failed: {error}");
+        }
+    });
 }
 
 /// The boot repair edge: arm every project at once and start the heartbeat.

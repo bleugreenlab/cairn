@@ -168,21 +168,42 @@ pub(crate) async fn prune(db: &LocalDb) -> DbResult<()> {
     prune_before(db, chrono::Utc::now().timestamp_millis() - RETENTION_MS).await
 }
 
+const PRUNE_PAGE_SIZE: i64 = 64;
+const PRUNE_MAX_PAGES: usize = 8;
+
 async fn prune_before(db: &LocalDb, cutoff_ms: i64) -> DbResult<()> {
-    // Boot loads claims asynchronously. Empty housekeeping must not open a
-    // write transaction beside unrelated ingress or other read-only startup.
-    let eligible = db.query_opt(
-        "SELECT 1 FROM check_lane_adoptions WHERE state IN ('recorded','lost','cancelled') AND updated_ms < ?1 AND NOT EXISTS (SELECT 1 FROM check_lane_adoption_waiters w WHERE w.request_id=check_lane_adoptions.request_id AND w.attempt_id=check_lane_adoptions.attempt_id AND (w.state IN ('running','awaiting_adoption','joined','recorded') OR w.updated_ms >= ?1)) LIMIT 1",
-        (cutoff_ms,),
-        |row| row.i64(0),
-    ).await?;
-    if eligible.is_none() {
-        return Ok(());
+    const ELIGIBLE: &str = "state IN ('recorded','lost','cancelled') AND updated_ms < ?1
+        AND NOT EXISTS (SELECT 1 FROM check_lane_adoption_waiters w
+            WHERE w.request_id=check_lane_adoptions.request_id
+              AND w.attempt_id=check_lane_adoptions.attempt_id
+              AND (w.state IN ('running','awaiting_adoption','joined','recorded')
+                   OR w.updated_ms >= ?1))";
+    let probe = format!("SELECT 1 FROM check_lane_adoptions WHERE {ELIGIBLE} LIMIT 1");
+    let delete = format!(
+        "DELETE FROM check_lane_adoptions WHERE rowid IN (
+            SELECT rowid FROM check_lane_adoptions WHERE {ELIGIBLE} LIMIT ?2
+        )"
+    );
+    for _ in 0..PRUNE_MAX_PAGES {
+        // Empty housekeeping must not enter the write pool. Recheck the
+        // predicate in the delete because a waiter can change after the probe.
+        if db
+            .query_opt(probe.as_str(), (cutoff_ms,), |row| row.i64(0))
+            .await?
+            .is_none()
+        {
+            break;
+        }
+        let deleted = db
+            .execute(delete.as_str(), (cutoff_ms, PRUNE_PAGE_SIZE))
+            .await?;
+        if deleted < PRUNE_PAGE_SIZE as u64 {
+            break;
+        }
+        // Each execute commits independently. Cascading waiter deletes can
+        // be expensive, so give other writers a turn between pages.
+        tokio::task::yield_now().await;
     }
-    db.execute(
-        "DELETE FROM check_lane_adoptions WHERE state IN ('recorded','lost','cancelled') AND updated_ms < ?1 AND NOT EXISTS (SELECT 1 FROM check_lane_adoption_waiters w WHERE w.request_id=check_lane_adoptions.request_id AND w.attempt_id=check_lane_adoptions.attempt_id AND (w.state IN ('running','awaiting_adoption','joined','recorded') OR w.updated_ms >= ?1))",
-        (cutoff_ms,),
-    ).await?;
     Ok(())
 }
 
@@ -1131,13 +1152,38 @@ mod tests {
             .await
             .unwrap();
         insert(&db, &claim("recent", "lost", now)).await.unwrap();
+        for (attempt, state, updated_ms) in [
+            ("active-waiter", "running", cutoff - 1),
+            ("recent-waiter", "delivered", cutoff),
+        ] {
+            let physical = claim(attempt, "recorded", cutoff - 1);
+            let mut consumer = waiter(&physical, 0, "main_cadence", "purpose");
+            consumer.state = state.into();
+            consumer.updated_ms = updated_ms;
+            insert_grant(&db, &physical, &[consumer]).await.unwrap();
+        }
+        for i in 0..PRUNE_PAGE_SIZE {
+            insert(&db, &claim(&format!("backlog-{i}"), "lost", cutoff - 1))
+                .await
+                .unwrap();
+        }
+        let writes = db.write_transaction_count();
         prune_before(&db, cutoff).await.unwrap();
+        assert_eq!(db.write_transaction_count() - writes, 2);
+        for i in 0..PRUNE_PAGE_SIZE {
+            assert!(lookup(&db, "request", &format!("backlog-{i}"))
+                .await
+                .unwrap()
+                .is_none());
+        }
         for state in [
             "running",
             "awaiting_adoption",
             "joined",
             "boundary",
             "recent",
+            "active-waiter",
+            "recent-waiter",
         ] {
             assert!(
                 lookup(&db, "request", state).await.unwrap().is_some(),

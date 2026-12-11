@@ -11245,6 +11245,12 @@ pub struct LearnedResourceEstimate {
 /// Enumerating the executor IDs already named by a placement decision is a
 /// runner-side inspection change. It adds no wire fields and neither peer
 /// interprets any existing field differently; an older executor works as before.
+///
+/// cairn/8903 does not move the number. While durable ownership loads, the
+/// runner now notices closed links before attaching them. A live link still
+/// uses the same Hello and Ready exchange, and any early frames that were
+/// buffered go through the existing reader. No fields or peer obligations
+/// change, so older executors need no change to reconnect.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 197;
 
 /// The version `build.rs` derived from the paragraphs above
