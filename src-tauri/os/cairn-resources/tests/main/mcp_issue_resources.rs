@@ -232,6 +232,127 @@ async fn node_and_task_resources_resolve_by_stored_uri_segment() {
     .starts_with("task artifact"));
 }
 
+/// A model-facing read cut inside one overlong line of a markdown artifact
+/// offers a `char_offset` continuation, and following each one resumes exactly
+/// where the shown text stopped until the line is delivered: the view applies
+/// `char_offset` itself, so the artifact producer's strict parameter check
+/// never sees it.
+#[tokio::test]
+async fn a_char_offset_continuation_advances_through_a_markdown_artifact_line() {
+    use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};
+    use cairn_common::read::{ReadBatchEnvelope, SegmentKind};
+    use cairn_core::internal::dispatch::dispatch_tool;
+    use cairn_core::internal::mcp::types::McpCallbackRequest;
+
+    let fixture = issue_project_fixture("mcp").await;
+    let issue_id = fixture
+        .insert_issue_with_status_and_time(1, "Overlong artifact line", "active", 1)
+        .await;
+    // Numbered 10-byte words, so any 64 characters of the line say where they
+    // sit; half again a run-less read's budget, so the line is cut inside.
+    let words = cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES * 3 / 20;
+    let huge: String = (0..words).map(|i| format!("{i:09} ")).collect();
+    let data = format!("# Draft\n\n{huge}\nlast line");
+    let project_id = fixture.project_id.clone();
+    fixture
+        .db
+        .write(|conn| {
+            let project_id = project_id.clone();
+            let issue_id = issue_id.clone();
+            let data = data.clone();
+            Box::pin(async move {
+                conn.execute(
+                    "INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)
+                     VALUES ('exec-long', 'recipe', ?1, ?2, 'running', 1, 1)",
+                    params![issue_id.as_str(), project_id.as_str()],
+                )
+                .await?;
+                conn.execute(
+                    "INSERT INTO jobs(id, execution_id, recipe_node_id, issue_id, project_id, node_name, status, created_at, updated_at, uri_segment)
+                     VALUES ('job-long', 'exec-long', 'builder', ?1, ?2, 'Builder', 'complete', 1, 1, 'builder')",
+                    params![issue_id.as_str(), project_id.as_str()],
+                )
+                .await?;
+                conn.execute(
+                    "INSERT INTO artifacts(id, job_id, artifact_type, data, created_at, updated_at)
+                     VALUES ('artifact-long', 'job-long', 'text', ?1, 3, 3)",
+                    params![data.as_str()],
+                )
+                .await?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+
+    let cursors = std::sync::Mutex::new(std::collections::HashMap::new());
+    let mut target = "cairn://p/mcp/1/1/builder/artifact".to_string();
+    let mut resumed_at = 0usize;
+    let mut pages = 0;
+    loop {
+        pages += 1;
+        assert!(pages < 50, "the continuations never reached the line's end");
+        let mut payload = json!({ "paths": [target.clone()], "include_bodies": true });
+        stamp_callback_origin(&mut payload, MODEL_FACING_ORIGIN);
+        let request = McpCallbackRequest {
+            tool: "read_batch".to_string(),
+            payload,
+            ..Default::default()
+        };
+        let content = dispatch_tool(&fixture.orch, &request, &cursors)
+            .await
+            .into_inner()
+            .content;
+        let envelope: ReadBatchEnvelope =
+            serde_json::from_str(&content).unwrap_or_else(|error| panic!("{error}: {content}"));
+        let segment = &envelope.segments[0];
+        let body = &envelope.bodies.as_ref().unwrap()[0];
+        assert_ne!(segment.kind, SegmentKind::Error, "{target}: {body}");
+        if resumed_at > 0 {
+            assert!(
+                body.contains(&huge[resumed_at..resumed_at + 64]),
+                "{target} resumes where the previous page stopped"
+            );
+            assert!(
+                !body.contains(&huge[resumed_at - 64..resumed_at]),
+                "{target} repeats text the previous page showed"
+            );
+        }
+        let Some(next) = segment.continuation.clone() else {
+            break;
+        };
+        if !segment.char_continuation {
+            if resumed_at == 0 {
+                // Whole lines ahead of the overlong one page by line.
+                target = next;
+                continue;
+            }
+            // The cut moved past the overlong line onto whole lines.
+            assert!(body.contains(&huge[huge.len() - 64..]), "{body}");
+            break;
+        }
+        let offset: usize = next
+            .split("char_offset=")
+            .nth(1)
+            .unwrap_or_else(|| panic!("no char_offset in {next}"))
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .unwrap();
+        assert!(
+            offset > resumed_at,
+            "{next} does not advance past {resumed_at}"
+        );
+        resumed_at = offset;
+        target = next;
+    }
+    assert!(
+        resumed_at > 0,
+        "the artifact read was never cut inside the line"
+    );
+}
+
 /// A delegated task's `return` is the task's output, at the task's address. A
 /// node that never wrote an artifact of its own lists none, neither its named
 /// nor its generic artifact address resolves to the child's, and a confirm at

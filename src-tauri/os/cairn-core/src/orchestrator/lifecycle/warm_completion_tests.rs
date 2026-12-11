@@ -765,6 +765,70 @@ async fn job_complete_then_reopen_preserves_authored_todo_statuses() {
     );
     assert_eq!(statuses().await, authored);
 }
+#[tokio::test]
+async fn completed_turn_waits_for_detached_batch_results() {
+    use crate::mcp::handlers::run::detached;
+
+    let db = test_db().await;
+    seed_suspended_parent_with_running_child(&db, running_child_snapshot()).await;
+    db.execute_script(
+        "INSERT INTO run_batch_detached (request_id, job_id, run_id, state, reason, created_ms)
+         VALUES ('finished-batch','j-child','run-child','running','detached',1),
+                ('lost-batch','j-child','run-child','parked','detached',2);",
+    )
+    .await
+    .unwrap();
+    let orch = test_orchestrator(db);
+    let db = &orch.db.local;
+    register_warm_process(&orch, "run-child", Some("j-child"));
+    orch.process_state
+        .set_current_turn_id("run-child", Some("child-turn"));
+
+    finalize_run(&orch, "run-child", RunStatus::Exited);
+    assert_eq!(turn_state(&orch, "child-turn").await, "complete");
+
+    let completed_at = || {
+        scalar_text(
+            &orch,
+            "SELECT CAST(completed_at AS TEXT) FROM jobs WHERE id = ?1",
+            "j-child",
+        )
+    };
+    let assert_waiting = || async {
+        assert_eq!(
+            scalar_text(&orch, "SELECT status FROM jobs WHERE id = ?1", "j-child").await,
+            Some("running".into())
+        );
+        assert!(completed_at().await.is_none());
+    };
+    assert_waiting().await;
+
+    // A terminal row no longer counts, but the second batch is still live.
+    detached::settle_answered_inline(&orch, db, "finished-batch", "succeeded", "ok").await;
+    crate::execution::advancement::recompute_job(&orch, "j-child").unwrap();
+    assert_waiting().await;
+
+    detached::mark_lost(&orch, db, "lost-batch", "its executor is gone")
+        .await
+        .unwrap()
+        .expect("the remaining batch must settle as lost");
+    let notices =
+        crate::messages::side_channel::claim_pending_side_channel_for_job_async(db, "j-child")
+            .await
+            .unwrap();
+    assert!(notices
+        .iter()
+        .any(|notice| notice.render().contains("its executor is gone")));
+
+    // After the notice is consumed, the normal completion projection applies.
+    crate::execution::advancement::recompute_job(&orch, "j-child").unwrap();
+    assert_eq!(
+        scalar_text(&orch, "SELECT status FROM jobs WHERE id = ?1", "j-child").await,
+        Some("complete".into())
+    );
+    assert!(completed_at().await.is_some());
+}
+
 /// A crash that terminalizes an in-flight turn leaves exactly one open
 /// "agent failed" entry, however often finalization runs, and no legacy event.
 #[tokio::test]

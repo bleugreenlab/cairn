@@ -1332,9 +1332,7 @@ pub(crate) fn notice_sentence(batch: &DetachedBatch) -> String {
     }
 }
 
-/// A committing batch is recorded before preparation while its call still
-/// owns delivery. This is not a detached-call reason.
-pub const INLINE_CAPTURE: &str = "its committing call is still waiting inline";
+pub use cairn_workflow::advancement::recompute::INLINE_CAPTURE;
 
 pub(super) async fn detach_inline(
     db: &LocalDb,

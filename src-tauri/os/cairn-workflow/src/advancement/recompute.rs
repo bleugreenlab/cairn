@@ -102,6 +102,33 @@ async fn has_active_run_conn(
     Ok(rows.next().await?.is_some())
 }
 
+/// A committing call can record a batch while it still owns inline delivery.
+pub const INLINE_CAPTURE: &str = "its committing call is still waiting inline";
+
+async fn has_live_detached_batch_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    job_id: &str,
+) -> DbResult<bool> {
+    let mut rows = conn
+        .query(
+            "SELECT 1 FROM run_batch_detached
+             WHERE job_id = ?1 AND state IN ('parked', 'running') AND reason <> ?2
+             LIMIT 1",
+            (job_id, INLINE_CAPTURE),
+        )
+        .await?;
+    Ok(rows.next().await?.is_some())
+}
+
+async fn job_work_live_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    job_id: &str,
+    turn: &TurnFacts,
+) -> DbResult<bool> {
+    Ok(turn.work_live(has_active_run_conn(conn, job_id).await?)
+        || has_live_detached_batch_conn(conn, job_id).await?)
+}
+
 impl JobStatusChange {
     fn for_sweep_job(
         job: &SweepJob,
@@ -643,7 +670,6 @@ async fn node_job_facts_conn(
     upstream_failed: bool,
 ) -> DbResult<NodeJobFacts> {
     let turn = turn_facts(conn, job_id).await?;
-    let active_run = has_active_run_conn(conn, job_id).await?;
     let node = snapshot.recipe.nodes.iter().find(|node| node.id == node_id);
     let dag_ready = is_action_node_ready_with_snapshot_conn(
         conn,
@@ -700,7 +726,7 @@ async fn node_job_facts_conn(
     let facts = JobFacts {
         dag_ready,
         upstream_failed,
-        live_turn: turn.work_live(active_run),
+        live_turn: job_work_live_conn(conn, job_id, &turn).await?,
         // Interrupt/cancel is a user-initiated pause, NOT a failure: the job
         // rests resumable (derives Pending) and never cascades to downstream.
         // Only a genuine agent/process failure terminalizes.
@@ -1467,14 +1493,13 @@ pub async fn recompute_job_status_conn(
     }
 
     let turn = turn_facts(conn, job_id).await?;
-    let active_run = has_active_run_conn(conn, job_id).await?;
 
     // A thread's session job remains a session after it acquires a passive host
     // execution. Its status is liveness-only in both shapes: live work runs,
     // otherwise the warm session rests Idle. The thread's tasks carry its
     // `thread_id` too, but they are ordinary jobs and derive from their facts.
     if thread_session {
-        return Ok(if turn.work_live(active_run) {
+        return Ok(if job_work_live_conn(conn, job_id, &turn).await? {
             JobStatus::Running
         } else {
             JobStatus::Idle
@@ -1483,10 +1508,10 @@ pub async fn recompute_job_status_conn(
 
     // Other true standalone jobs have no DAG outcome to derive.
     // Their status is only the cached answer to whether work is currently alive:
-    // a live head turn or an admitted/live run means Running; otherwise the warm,
-    // resumable session is Idle.
+    // a live head turn, admitted run, or detached batch means Running;
+    // otherwise the warm, resumable session is Idle.
     if execution_id.is_none() {
-        return Ok(if turn.work_live(active_run) {
+        return Ok(if job_work_live_conn(conn, job_id, &turn).await? {
             JobStatus::Running
         } else {
             JobStatus::Idle
@@ -1643,8 +1668,9 @@ async fn project_execution_jobs_conn(
             continue;
         }
         let turn = turn_facts(conn, &j.id).await?;
-        let active_run = has_active_run_conn(conn, &j.id).await?;
-        let derived = if turn.work_live(active_run) || claimed_launch_job_ids.contains(&j.id) {
+        let derived = if job_work_live_conn(conn, &j.id, &turn).await?
+            || claimed_launch_job_ids.contains(&j.id)
+        {
             JobStatus::Running
         } else {
             JobStatus::Idle
@@ -1984,8 +2010,9 @@ pub async fn reduce_delegated_child_job_with_caller_gone_conn(
     let output_abandoned = output_abandoned_fact(conn, job_id).await?;
     // Turnless calls settle by their owed artifact, but only once every run is
     // inactive. An older live run must not be hidden by a newer terminal run.
+    let detached = has_live_detached_batch_conn(conn, job_id).await?;
     let facts = if no_turn {
-        if has_active_run_conn(conn, job_id).await? {
+        if detached || has_active_run_conn(conn, job_id).await? {
             return Ok(None);
         }
         let run_status = latest_run_status_conn(conn, job_id).await?;
@@ -2014,7 +2041,7 @@ pub async fn reduce_delegated_child_job_with_caller_gone_conn(
         JobFacts {
             dag_ready: true,
             upstream_failed: false,
-            live_turn: turn.live(),
+            live_turn: turn.live() || detached,
             turn_failed: matches!(turn.work_state, Some(TurnState::Failed)),
             turn_complete: matches!(turn.work_state, Some(TurnState::Complete)),
             turn_truncated: turn.work_truncated(),

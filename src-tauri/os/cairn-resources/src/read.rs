@@ -2057,13 +2057,6 @@ pub async fn produce_cairn_resource(
             | CairnResource::ProjectBrowser { .. }
     );
 
-    let is_structured_raw_transcript = matches!(
-        resource,
-        CairnResource::NodeChatRaw { .. } | CairnResource::TaskChatRaw { .. }
-    ) && find_query_value(&split.params, "format")
-        == Some("json");
-    let is_raw_line_resource = is_structured_raw_transcript || raw_artifact;
-
     // A renderer that pages its own records receives both keys and returns a
     // page the view continues in records, so a budget cut can never resume a
     // line count's worth of records further on.
@@ -2090,12 +2083,13 @@ pub async fn produce_cairn_resource(
         }
     }
 
+    // `char_offset` is a view key like `offset`: the renderer names it in a
+    // continuation that resumes inside one overlong line of the rendered body,
+    // so the view applies it below and no producer ever sees it.
     let body_params = if renderer_owns_params || is_browser_resource {
-        strip_params(&split.params, &["offset"])
-    } else if is_raw_line_resource {
-        strip_params(&split.params, &["offset", "limit", "char_offset"])
+        strip_params(&split.params, &["offset", "char_offset"])
     } else {
-        strip_params(&split.params, &["offset", "limit"])
+        strip_params(&split.params, &["offset", "limit", "char_offset"])
     };
     let mut content = match materialized_body {
         Some(results) => results,
@@ -2109,11 +2103,12 @@ pub async fn produce_cairn_resource(
     if let Some(canonical) = migrated_annotation {
         content = with_migrated_annotation(&canonical, &content);
     }
-    if is_raw_line_resource {
-        if let Some(char_offset) = view_char_offset {
-            let line_offset = view_offset.unwrap_or(0).max(0) as usize;
-            content = apply_line_char_offset(&content, line_offset, char_offset);
-        }
+    if let Some(char_offset) = view_char_offset {
+        let line_offset = match view_offset.unwrap_or(0) {
+            raw if raw < 0 => paging::tail_start(raw.unsigned_abs(), content.lines().count()),
+            raw => raw as usize,
+        };
+        content = apply_line_char_offset(&content, line_offset, char_offset);
     }
     RenderedResource::line(
         content,
