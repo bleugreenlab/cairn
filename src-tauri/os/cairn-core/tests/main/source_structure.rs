@@ -650,6 +650,116 @@ fn the_raw_thread_match_detector_refuses_every_field_binding_shape() {
     }
 }
 
+/// The one file that may look a thread up by its name: the resolver, which
+/// also follows a former address (tenet 1517). A lookup anywhere else misses a
+/// renamed thread's alias and, for a child, can match a same-named thread
+/// under another parent.
+const THREAD_RESOLVER: &str = "cairn-db/src/lineage.rs";
+
+/// Whether `sql` holds a `name =` predicate on a whole-word `name` column
+/// (`name`, `t.name`), not one that merely ends in it (`owner_name`).
+fn has_name_predicate(sql: &str) -> bool {
+    sql.match_indices("name").any(|(at, _)| {
+        let before = sql[..at].chars().last();
+        let rest = sql[at + "name".len()..].trim_start();
+        !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
+            && rest.starts_with('=')
+            && !rest.starts_with("==")
+    })
+}
+
+/// Every non-test `path:line` outside the resolver whose SQL reads or updates
+/// `threads` with a `name =` predicate, scanning each statement from
+/// `FROM threads`, `JOIN threads` or `UPDATE threads` to the end of its string
+/// literal. An `UPDATE threads ... WHERE name = ?` finds its row by bare name
+/// exactly as a SELECT would.
+fn bare_thread_name_lookups(files: &[(PathBuf, String)]) -> Vec<String> {
+    const SOURCES: [&str; 3] = ["FROM threads", "JOIN threads", "UPDATE threads"];
+    let test_only = test_only_module_files(files);
+    let mut found = Vec::new();
+    for (path, source) in files {
+        if !SOURCES.iter().any(|keyword| source.contains(keyword))
+            || test_only.contains(path)
+            || path.ends_with("tests/main/source_structure.rs")
+            || path.to_string_lossy().ends_with(THREAD_RESOLVER)
+        {
+            continue;
+        }
+        let lines = non_test_lines(source);
+        for (index, (number, line)) in lines.iter().enumerate() {
+            for keyword in SOURCES {
+                for (at, _) in line.match_indices(keyword) {
+                    let after = &line[at + keyword.len()..];
+                    if after.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+                        continue;
+                    }
+                    let mut statement = after.to_string();
+                    if !statement.contains('"') {
+                        for (_, next) in lines.iter().skip(index + 1).take(16) {
+                            statement.push('\n');
+                            statement.push_str(next);
+                            if next.contains('"') {
+                                break;
+                            }
+                        }
+                    }
+                    let statement = statement.split('"').next().unwrap_or_default();
+                    // An UPDATE's `SET name = ?` assigns; only its WHERE finds a row.
+                    let predicates = if keyword == "UPDATE threads" {
+                        statement.split_once("WHERE").map_or("", |(_, rest)| rest)
+                    } else {
+                        statement
+                    };
+                    if has_name_predicate(predicates) {
+                        found.push(format!("{}:{number}", path.display()));
+                    }
+                }
+            }
+        }
+    }
+    found.dedup();
+    found
+}
+
+#[test]
+fn a_thread_is_looked_up_by_name_only_through_the_one_resolver() {
+    let offenders = bare_thread_name_lookups(&workspace_rust_files());
+    assert!(
+        offenders.is_empty(),
+        "a `FROM threads ... name =` lookup outside {THREAD_RESOLVER} misses a renamed \
+         thread's former address and can match a same-named child under another parent: \
+         resolve the home through cairn_db::lineage::resolve_thread_home_conn (or \
+         crate::threads::thread_id_by_home / active_thread_by_home) instead: {offenders:?}"
+    );
+}
+
+/// The ban above must see a live lookup, across the lines of one statement,
+/// and pass over the resolver, test modules and columns that only end in
+/// `name`, or it passes by matching nothing.
+#[test]
+fn the_bare_thread_name_detector_sees_live_lookups_and_nothing_else() {
+    let live = "fn f() {\n    q(\"SELECT id FROM threads t\n      WHERE t.project_id = ?1 AND t.name = ?2\");\n    q(\"SELECT 1 FROM threads WHERE id = ?1\");\n    q(\"SELECT m.id FROM metrics m JOIN threads t ON t.id = m.owner_thread_id WHERE m.owner_name = ?1\");\n    q(\"UPDATE threads SET status = 'closed' WHERE name = ?1\");\n    q(\"UPDATE threads SET name = ?1 WHERE id = ?2\");\n}\n";
+    let gated = format!("#[cfg(test)]\nmod tests {{\n{live}}}\n");
+    let files = vec![
+        (
+            PathBuf::from("/w/os/cairn-core/src/live.rs"),
+            live.to_string(),
+        ),
+        (PathBuf::from("/w/os/cairn-core/src/gated.rs"), gated),
+        (
+            PathBuf::from("/w/os/cairn-db/src/lineage.rs"),
+            live.to_string(),
+        ),
+    ];
+    assert_eq!(
+        bare_thread_name_lookups(&files),
+        vec![
+            "/w/os/cairn-core/src/live.rs:2".to_string(),
+            "/w/os/cairn-core/src/live.rs:6".to_string()
+        ]
+    );
+}
+
 /// Every non-test `path:line` in workspace Rust whose line contains `needle`.
 fn sites_of(files: &[(PathBuf, String)], needle: &str) -> Vec<String> {
     Scan::new(files).sites_of(needle)

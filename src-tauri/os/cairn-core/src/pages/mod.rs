@@ -115,7 +115,6 @@ pub mod testing {
                     name: Some(name.into()),
                     jurisdiction: None,
                     definition: None,
-                    migrated_from_number: None,
                     model: None,
                 },
             )

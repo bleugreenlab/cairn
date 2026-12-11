@@ -346,8 +346,10 @@ mod tests {
         db.execute_script(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
              VALUES ('p-threads', 'default', 'Threads', 'thr', '/tmp/threads', 1, 1);
-             INSERT INTO threads (id, project_id, name, jurisdiction, migrated_from_number, created_at, updated_at)
-             VALUES ('t-design', 'p-threads', 'design-review', 'Own architecture decisions', 3404, 2, 3);
+             INSERT INTO threads (id, project_id, name, jurisdiction, created_at, updated_at)
+             VALUES ('t-design', 'p-threads', 'design-review', 'Own architecture decisions', 2, 3);
+             INSERT INTO thread_address_aliases (project_id, name, thread_id, kind, created_at)
+             VALUES ('p-threads', '3404', 't-design', 'migrated_number', 2);
              INSERT INTO issues (id, project_id, number, title, description, status, progress, attention, priority, parent_thread_id, created_at, updated_at)
              VALUES ('i-child', 'p-threads', 12, 'Child issue', '', 'backlog', 'backlog', 'none', 0, 't-design', 4, 4);",
         )

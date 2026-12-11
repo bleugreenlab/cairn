@@ -345,9 +345,10 @@ pub const GENERAL_THREAD_NAME: &str = "general";
 /// The project's general thread, created if the project has none.
 async fn ensure_general_thread(db: &LocalDb, project_id: &str) -> Result<String, CairnError> {
     let find = || async {
-        db.query_opt_text(
-            "SELECT id FROM threads WHERE project_id = ?1 AND name = ?2",
-            (project_id.to_string(), GENERAL_THREAD_NAME),
+        crate::threads::thread_id_in_project(
+            db,
+            project_id,
+            &cairn_uri::ThreadHome::top(GENERAL_THREAD_NAME),
         )
         .await
     };
@@ -362,7 +363,6 @@ async fn ensure_general_thread(db: &LocalDb, project_id: &str) -> Result<String,
             name: Some(GENERAL_THREAD_NAME.to_string()),
             jurisdiction: None,
             definition: None,
-            migrated_from_number: None,
             model: None,
         },
     )

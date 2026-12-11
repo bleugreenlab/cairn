@@ -4350,13 +4350,10 @@ fn unobserved_line(report: &CadenceReport<'_>, wake: Wake) -> String {
 }
 
 async fn notify_thread_id(db: &LocalDb, project_id: &str, thread: &str) -> Result<String, String> {
-    db.query_opt_text(
-        "SELECT id FROM threads WHERE project_id = ?1 AND name = ?2 LIMIT 1",
-        (project_id.to_string(), thread.to_string()),
-    )
-    .await
-    .map_err(|error| format!("main cadence notify thread lookup failed: {error}"))?
-    .ok_or_else(|| format!("main cadence notify thread {thread:?} does not exist"))
+    crate::threads::thread_id_in_project(db, project_id, &cairn_uri::ThreadHome::top(thread))
+        .await
+        .map_err(|error| format!("main cadence notify thread lookup failed: {error}"))?
+        .ok_or_else(|| format!("main cadence notify thread {thread:?} does not exist"))
 }
 
 async fn try_deliver(

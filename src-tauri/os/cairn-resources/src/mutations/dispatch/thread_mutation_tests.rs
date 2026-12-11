@@ -96,7 +96,6 @@ async fn a_parent_rename_announces_each_childs_moved_address() {
         name: Some(name.into()),
         jurisdiction: Some("a child".into()),
         definition: None,
-        migrated_from_number: None,
         model: None,
     };
     let db = &orch.db.local;
@@ -490,7 +489,6 @@ async fn seed_thread(orch: &Orchestrator) -> String {
             name: Some("roadmap".into()),
             jurisdiction: None,
             definition: None,
-            migrated_from_number: None,
             model: None,
         },
     )

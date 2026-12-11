@@ -836,19 +836,24 @@ async fn add_thread(
     migrated_from: Option<i32>,
 ) -> String {
     let id = format!("t-{name}");
-    let migrated = match migrated_from {
-        Some(number) => number.to_string(),
-        None => "NULL".to_string(),
-    };
     exec_sql(
         orch,
         format!(
-            "INSERT INTO threads (id, project_id, name, status, attention, \
-             migrated_from_number, created_at, updated_at) \
-             VALUES ('{id}', '{project_id}', '{name}', 'active', 'none', {migrated}, 1, 1)"
+            "INSERT INTO threads (id, project_id, name, status, attention, created_at, updated_at) \
+             VALUES ('{id}', '{project_id}', '{name}', 'active', 'none', 1, 1)"
         ),
     )
     .await;
+    if let Some(number) = migrated_from {
+        exec_sql(
+            orch,
+            format!(
+                "INSERT INTO thread_address_aliases (project_id, name, thread_id, kind, created_at) \
+                 VALUES ('{project_id}', '{number}', '{id}', 'migrated_number', 1)"
+            ),
+        )
+        .await;
+    }
     id
 }
 

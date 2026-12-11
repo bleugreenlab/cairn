@@ -523,7 +523,7 @@ async fn thread_definition_triggers_rebuild_and_route_to_a_new_session() {
     )
     .await
     .unwrap_err()
-    .contains("UNIQUE"));
+    .contains("a thread named 'taken' already exists"));
     assert_eq!(
         orch.db
             .local

@@ -65,7 +65,6 @@ pub struct Thread {
     pub attention: String,
     /// Serialized ThreadDefinition. NULL selects the system default.
     pub definition: Option<String>,
-    pub migrated_from_number: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
     /// Newest non-dismissed child update, independent of issue-list windows.
@@ -100,7 +99,6 @@ pub struct CreateThread {
     pub name: Option<String>,
     pub jurisdiction: Option<String>,
     pub definition: Option<String>,
-    pub migrated_from_number: Option<i64>,
     pub model: Option<crate::ModelSelection>,
     /// The top-level thread to create this one beneath, as a child thread
     /// (tenet 1510). `None` creates a top-level thread.

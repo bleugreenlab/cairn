@@ -67,7 +67,6 @@ async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
                 name: Some(name.into()),
                 jurisdiction: None,
                 definition: None,
-                migrated_from_number: None,
                 model: None,
             },
         )

@@ -1273,6 +1273,8 @@ pub(super) async fn dispatch(
                 let (db, project_id) = project_id(orch, project)
                     .await
                     .map_err(|e| build_failure(index, item, e))?;
+                let took =
+                    cairn_core::threads::aliases::former_holder(&db, &project_id, None, name).await;
                 let thread = cairn_core::threads::crud::create_with_admission(
                     orch,
                     &db,
@@ -1281,7 +1283,6 @@ pub(super) async fn dispatch(
                         name: Some(name.to_string()),
                         jurisdiction,
                         definition: None,
-                        migrated_from_number: None,
                         model,
                         parent_thread_id: None,
                     },
@@ -1307,7 +1308,10 @@ pub(super) async fn dispatch(
                     "db-change",
                     cairn_core::internal::notify::thread_db_change(&thread, "insert"),
                 );
-                format!("Created thread cairn://p/{project}/{}", thread.name)
+                let took = took
+                    .map(|taken| format!(". {}", taken.notice()))
+                    .unwrap_or_default();
+                format!("Created thread cairn://p/{project}/{}{took}", thread.name)
             }
         }
         // The thread itself, top-level or a child. Dispatch delegated the
@@ -1586,8 +1590,13 @@ pub(super) async fn dispatch(
                                     .join(", ")
                             )
                         };
+                        let took = outcome
+                            .took_former_address
+                            .as_ref()
+                            .map(|taken| format!(". {}", taken.notice()))
+                            .unwrap_or_default();
                         format!(
-                            "Patched thread {}{closed}",
+                            "Patched thread {}{closed}{took}",
                             cairn_uri::build_thread_uri(
                                 project,
                                 &cairn_core::threads::crud::home_of(&outcome.thread)
@@ -1737,6 +1746,8 @@ async fn create_child_thread(
             &adjustments,
         ));
     }
+    let took =
+        cairn_core::threads::aliases::former_holder(&db, &project_id, Some(&parent.id), name).await;
     let thread = cairn_core::threads::crud::create_with_admission(
         orch,
         &db,
@@ -1745,7 +1756,6 @@ async fn create_child_thread(
             name: Some(name.to_string()),
             jurisdiction: Some(jurisdiction.to_string()),
             definition,
-            migrated_from_number: None,
             model,
             parent_thread_id: Some(parent.id.clone()),
         },
@@ -1756,9 +1766,12 @@ async fn create_child_thread(
         "db-change",
         cairn_core::internal::notify::thread_db_change(&thread, "insert"),
     );
+    let took = took
+        .map(|taken| format!(" {}.", taken.notice()))
+        .unwrap_or_default();
     Ok(cairn_common::adjustment::with_summary(
         format!(
-            "Created child thread {child_uri}. It reports to {parent_uri}: its headlines, questions and failed turns come here, not to the operator. Steer it by appending {{content}} to {child_uri}; close it by patching it with {{status:\"closed\"}}."
+            "Created child thread {child_uri}. It reports to {parent_uri}: its headlines, questions and failed turns come here, not to the operator. Steer it by appending {{content}} to {child_uri}; close it by patching it with {{status:\"closed\"}}.{took}"
         ),
         &adjustments,
     ))

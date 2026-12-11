@@ -206,42 +206,237 @@ pub fn thread_home(name: String, parent_name: Option<String>) -> cairn_uri::Thre
     }
 }
 
-/// The one home-to-id resolver: the thread `home` names in the project with
-/// key `project_key`, or `None`. A top-level home matches only a top-level
-/// thread and a child home only that parent's child, so a leaf name is never
-/// looked up on its own.
-pub async fn thread_id_for_home_conn(
+/// How a former address came to name a thread (tenet 1517).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AliasKind {
+    /// The thread was renamed away from this address.
+    Renamed,
+    /// The thread was moved under, out from under, or between parents.
+    Moved,
+    /// The issue number a thread migrated from at the thread cutover. It is an
+    /// issue-shaped address, so only [`migrated_number_thread_id_conn`] reads it.
+    MigratedNumber,
+}
+
+impl AliasKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Renamed => "renamed",
+            Self::Moved => "moved",
+            Self::MigratedNumber => "migrated_number",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, DbError> {
+        match value {
+            "renamed" => Ok(Self::Renamed),
+            "moved" => Ok(Self::Moved),
+            "migrated_number" => Ok(Self::MigratedNumber),
+            other => Err(DbError::Row(format!("unknown thread alias kind '{other}'"))),
+        }
+    }
+}
+
+/// What a resolution through a former address records: the address as it was
+/// asked for, how it became former, and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AliasNote {
+    pub old: cairn_uri::ThreadHome,
+    pub kind: AliasKind,
+    /// Unix seconds the address stopped being the thread's own.
+    pub at: i64,
+}
+
+/// A thread home resolved to the thread it names now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedThread {
+    pub thread_id: String,
+    /// The thread's current home; the asked-for home unless `via_alias`.
+    pub canonical_home: cairn_uri::ThreadHome,
+    /// Set when the asked-for home is one of the thread's former addresses.
+    pub via_alias: Option<AliasNote>,
+}
+
+/// The one home resolver (tenet 1517): the thread `home` names in the project
+/// with key `project_key`, or `None`.
+///
+/// A top-level home matches only a top-level thread and a child home only that
+/// parent's child, so a leaf name is never looked up on its own. Each segment
+/// is resolved by its live row first and then by `thread_address_aliases`, the
+/// parent before the child, so one alias row for a renamed parent also covers
+/// `oldparent/child`. A live thread always wins over an alias: taking a name
+/// deletes the alias that held it, so the two never coexist for one scope.
+pub async fn resolve_thread_home_conn(
     conn: &crate::storage::TrackedConnection,
     project_key: &str,
     home: &cairn_uri::ThreadHome,
+) -> Result<Option<ResolvedThread>, DbError> {
+    let key = cairn_uri::canonical_project(project_key);
+    let mut rows = conn
+        .query(
+            "SELECT id FROM projects WHERE key = ?1 LIMIT 1",
+            params![key.as_str()],
+        )
+        .await?;
+    let Some(project_id) = rows
+        .next()
+        .await?
+        .map(|row| row.get::<String>(0))
+        .transpose()?
+    else {
+        return Ok(None);
+    };
+    drop(rows);
+    resolve_thread_home_in_project_conn(conn, &project_id, home).await
+}
+
+/// [`resolve_thread_home_conn`] within a project known by id.
+pub async fn resolve_thread_home_in_project_conn(
+    conn: &crate::storage::TrackedConnection,
+    project_id: &str,
+    home: &cairn_uri::ThreadHome,
+) -> Result<Option<ResolvedThread>, DbError> {
+    let (top, child) = home.parts();
+    let Some((top_id, top_alias)) = top_level_segment_conn(conn, project_id, top).await? else {
+        return Ok(None);
+    };
+    let (thread_id, alias) = match child {
+        None => (top_id, top_alias),
+        Some(child) => match child_segment_conn(conn, &top_id, child).await? {
+            Some((id, child_alias)) => (id, child_alias.or(top_alias)),
+            None => return Ok(None),
+        },
+    };
+    let Some((kind, at)) = alias else {
+        return Ok(Some(ResolvedThread {
+            thread_id,
+            canonical_home: home.clone(),
+            via_alias: None,
+        }));
+    };
+    let Some((_, canonical_home)) = home_for_thread_conn(conn, &thread_id).await? else {
+        return Ok(None);
+    };
+    Ok(Some(ResolvedThread {
+        thread_id,
+        canonical_home,
+        via_alias: Some(AliasNote {
+            old: home.clone(),
+            kind,
+            at,
+        }),
+    }))
+}
+
+type Segment = Option<(String, Option<(AliasKind, i64)>)>;
+
+/// The top-level thread `name` names in the project: its live row, else the
+/// thread whose former top-level address it is.
+async fn top_level_segment_conn(
+    conn: &crate::storage::TrackedConnection,
+    project_id: &str,
+    name: &str,
+) -> Result<Segment, DbError> {
+    let mut rows = conn
+        .query(
+            "SELECT id FROM threads
+              WHERE project_id = ?1 AND name = ?2 AND parent_thread_id IS NULL",
+            params![project_id, name],
+        )
+        .await?;
+    if let Some(row) = rows.next().await? {
+        return Ok(Some((row.get::<String>(0)?, None)));
+    }
+    drop(rows);
+    let mut rows = conn
+        .query(
+            "SELECT thread_id, kind, created_at FROM thread_address_aliases
+              WHERE project_id = ?1 AND name = ?2 AND parent_thread_id IS NULL
+                AND kind != 'migrated_number'",
+            params![project_id, name],
+        )
+        .await?;
+    alias_segment(rows.next().await?)
+}
+
+/// The child of `parent_id` that `name` names: its live row, else the thread
+/// whose former address under that parent it is.
+async fn child_segment_conn(
+    conn: &crate::storage::TrackedConnection,
+    parent_id: &str,
+    name: &str,
+) -> Result<Segment, DbError> {
+    let mut rows = conn
+        .query(
+            "SELECT id FROM threads
+              WHERE parent_thread_id = ?1 AND name = ?2 AND parent_thread_id IS NOT NULL",
+            params![parent_id, name],
+        )
+        .await?;
+    if let Some(row) = rows.next().await? {
+        return Ok(Some((row.get::<String>(0)?, None)));
+    }
+    drop(rows);
+    let mut rows = conn
+        .query(
+            "SELECT thread_id, kind, created_at FROM thread_address_aliases
+              WHERE parent_thread_id = ?1 AND name = ?2 AND parent_thread_id IS NOT NULL",
+            params![parent_id, name],
+        )
+        .await?;
+    alias_segment(rows.next().await?)
+}
+
+fn alias_segment(row: Option<crate::turso::Row>) -> Result<Segment, DbError> {
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    Ok(Some((
+        row.get::<String>(0)?,
+        Some((
+            AliasKind::parse(&row.get::<String>(1)?)?,
+            row.get::<i64>(2)?,
+        )),
+    )))
+}
+
+/// The thread that migrated from issue `number` at the thread cutover, while
+/// no issue holds that number again.
+pub async fn migrated_number_thread_id_conn(
+    conn: &crate::storage::TrackedConnection,
+    project_key: &str,
+    number: i32,
 ) -> Result<Option<String>, DbError> {
     let key = cairn_uri::canonical_project(project_key);
-    let mut rows = match home.parts() {
-        (name, None) => {
-            conn.query(
-                "SELECT t.id FROM threads t JOIN projects p ON p.id = t.project_id
-                  WHERE p.key = ?1 AND t.name = ?2 AND t.parent_thread_id IS NULL",
-                params![key.as_str(), name],
-            )
-            .await?
-        }
-        (parent, Some(child)) => {
-            conn.query(
-                "SELECT c.id FROM threads c
-                   JOIN threads t ON t.id = c.parent_thread_id
-                   JOIN projects p ON p.id = t.project_id
-                  WHERE p.key = ?1 AND t.name = ?2 AND t.parent_thread_id IS NULL
-                    AND c.name = ?3",
-                params![key.as_str(), parent, child],
-            )
-            .await?
-        }
-    };
+    let mut rows = conn
+        .query(
+            "SELECT a.thread_id FROM thread_address_aliases a
+               JOIN projects p ON p.id = a.project_id
+              WHERE p.key = ?1 AND a.name = ?2 AND a.parent_thread_id IS NULL
+                AND a.kind = 'migrated_number'
+                AND NOT EXISTS (
+                    SELECT 1 FROM issues i
+                     WHERE i.project_id = a.project_id AND i.number = ?3)",
+            params![key.as_str(), number.to_string(), number],
+        )
+        .await?;
     rows.next()
         .await?
         .map(|row| row.get::<String>(0))
         .transpose()
         .map_err(Into::into)
+}
+
+/// The thread id [`resolve_thread_home_conn`] resolves `home` to, current or
+/// former address alike.
+pub async fn thread_id_for_home_conn(
+    conn: &crate::storage::TrackedConnection,
+    project_key: &str,
+    home: &cairn_uri::ThreadHome,
+) -> Result<Option<String>, DbError> {
+    Ok(resolve_thread_home_conn(conn, project_key, home)
+        .await?
+        .map(|resolved| resolved.thread_id))
 }
 
 /// [`thread_id_for_home_conn`] within a project known by id.
@@ -250,30 +445,9 @@ pub async fn thread_id_for_home_in_project_conn(
     project_id: &str,
     home: &cairn_uri::ThreadHome,
 ) -> Result<Option<String>, DbError> {
-    let mut rows = match home.parts() {
-        (name, None) => {
-            conn.query(
-                "SELECT id FROM threads
-                  WHERE project_id = ?1 AND name = ?2 AND parent_thread_id IS NULL",
-                params![project_id, name],
-            )
-            .await?
-        }
-        (parent, Some(child)) => {
-            conn.query(
-                "SELECT c.id FROM threads c JOIN threads t ON t.id = c.parent_thread_id
-                  WHERE t.project_id = ?1 AND t.name = ?2 AND t.parent_thread_id IS NULL
-                    AND c.name = ?3",
-                params![project_id, parent, child],
-            )
-            .await?
-        }
-    };
-    rows.next()
+    Ok(resolve_thread_home_in_project_conn(conn, project_id, home)
         .await?
-        .map(|row| row.get::<String>(0))
-        .transpose()
-        .map_err(Into::into)
+        .map(|resolved| resolved.thread_id))
 }
 
 /// The inverse: thread id to its project key and home.

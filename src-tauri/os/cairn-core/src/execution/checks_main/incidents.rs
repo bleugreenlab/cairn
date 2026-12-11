@@ -681,13 +681,13 @@ pub(super) async fn record(
             report.commit.unwrap_or("unresolved"), report.platform), String::new()),
     };
     let fallback = format!("cairn://p/{key}/{notify}");
-    let execution = db
-        .query_opt_text(
-            "SELECT name FROM threads WHERE project_id=?1 AND name='execution' AND status='active'",
-            (project.to_string(),),
-        )
-        .await?
-        .map(|name| format!("cairn://p/{key}/{name}"));
+    let execution = crate::threads::active_thread_in_project(
+        db,
+        project,
+        &cairn_uri::ThreadHome::top("execution"),
+    )
+    .await?
+    .map(|thread| cairn_uri::build_thread_uri(key, &thread.canonical_home));
     let event = match row {
         Some(row) => row.id.clone(),
         None => delivery.map(|(key, _)| key.to_string()).ok_or_else(|| {

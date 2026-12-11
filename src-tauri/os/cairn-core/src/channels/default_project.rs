@@ -76,11 +76,10 @@ pub async fn resolve(orch: &Orchestrator) -> Result<Option<DefaultProject>, Stri
 pub async fn open_general_thread(orch: &Orchestrator, project: &str) -> Result<bool, String> {
     let project = cairn_uri::canonical_project(project);
     let db = orch.db.for_project(&project).await;
-    db.query_opt_i64(
-        "SELECT 1 FROM threads t JOIN projects p ON p.id = t.project_id
-          WHERE p.key = ?1 AND t.name = ?2 AND LOWER(t.status) != 'closed'
-          LIMIT 1",
-        (project, GENERAL_THREAD_NAME),
+    crate::threads::active_thread_by_home(
+        &db,
+        &project,
+        &cairn_uri::ThreadHome::top(GENERAL_THREAD_NAME),
     )
     .await
     .map(|found| found.is_some())

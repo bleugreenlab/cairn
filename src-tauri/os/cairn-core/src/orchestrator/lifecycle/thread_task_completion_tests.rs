@@ -576,7 +576,6 @@ async fn child_thread_session_stays_liveness_only() {
                 name: Some(name.into()),
                 jurisdiction: None,
                 definition: None,
-                migrated_from_number: None,
                 model: None,
             },
         )

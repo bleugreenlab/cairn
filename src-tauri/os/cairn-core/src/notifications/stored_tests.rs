@@ -1382,7 +1382,6 @@ async fn with_child(name: &str) -> (Arc<LocalDb>, Orchestrator, String) {
             name: Some("latency".into()),
             jurisdiction: Some("Latency metrics".into()),
             definition: None,
-            migrated_from_number: None,
             model: None,
             parent_thread_id: Some("t-design".into()),
         },

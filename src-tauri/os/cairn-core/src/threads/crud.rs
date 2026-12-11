@@ -8,7 +8,7 @@ use cairn_db::turso::params;
 use cairn_uri::thread_name::validate_thread_name;
 
 const COLUMNS: &str = "id, project_id, name, jurisdiction, status, attention,
-    definition, migrated_from_number, created_at, updated_at,
+    definition, created_at, updated_at,
     (SELECT MAX(i.updated_at) FROM issues i
      WHERE i.parent_thread_id = threads.id AND i.dismissed_at IS NULL),
     (SELECT COUNT(*) FROM issues i
@@ -26,13 +26,12 @@ fn from_row(row: &cairn_db::turso::Row) -> DbResult<Thread> {
         status: crate::models::ThreadStatus::parse(&row.text(4)?).map_err(DbError::Row)?,
         attention: row.text(5)?,
         definition: row.opt_text(6)?,
-        migrated_from_number: row.opt_i64(7)?,
-        created_at: row.i64(8)?,
-        updated_at: row.i64(9)?,
-        last_child_activity_at: row.opt_i64(10)?,
-        active_child_count: row.i64(11)?,
-        parent_thread_id: row.opt_text(12)?,
-        parent_name: row.opt_text(13)?,
+        created_at: row.i64(7)?,
+        updated_at: row.i64(8)?,
+        last_child_activity_at: row.opt_i64(9)?,
+        active_child_count: row.i64(10)?,
+        parent_thread_id: row.opt_text(11)?,
+        parent_name: row.opt_text(12)?,
     })
 }
 
@@ -462,18 +461,27 @@ pub async fn create(db: &LocalDb, input: CreateThread) -> Result<Thread, CairnEr
                     }
                     touch_hierarchy_conn(conn, parent_id).await?;
                 }
+                // A name that is another thread's former address is taken
+                // under the same rule as a rename takes it (tenet 1517).
+                super::aliases::claim_name_conn(
+                    conn,
+                    &input.project_id,
+                    input.parent_thread_id.as_deref(),
+                    &name,
+                    &id,
+                )
+                .await?;
                 conn.execute(
                     "INSERT INTO threads
                  (id, project_id, name, jurisdiction, definition,
-                  migrated_from_number, created_at, updated_at, parent_thread_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
+                  created_at, updated_at, parent_thread_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
                     params![
                         id.as_str(),
                         input.project_id.as_str(),
                         name.as_str(),
                         input.jurisdiction,
                         input.definition,
-                        input.migrated_from_number,
                         now,
                         input.parent_thread_id.as_deref()
                     ],
@@ -481,12 +489,7 @@ pub async fn create(db: &LocalDb, input: CreateThread) -> Result<Thread, CairnEr
                 .await
                 .map_err(|error| {
                     let message = error.to_string().to_ascii_lowercase();
-                    if message.contains("migrated_from_number") {
-                        DbError::Row(format!(
-                            "thread migration number already exists in project: {}",
-                            input.migrated_from_number.unwrap_or_default()
-                        ))
-                    } else if message.contains("unique") && allocated {
+                    if message.contains("unique") && allocated {
                         // The scan above and the unique index disagreed, which
                         // no ordinary retry produces. Say so distinctly rather
                         // than reporting a name the caller never chose, and
@@ -546,6 +549,9 @@ pub struct ThreadUpdate {
     /// as it stood before and after, so the caller runs the same teardown and
     /// announcements for each as for the parent.
     pub closed_children: Vec<(Thread, Thread)>,
+    /// The former address of another thread this rename took (tenet 1517),
+    /// so the reply can say whose it was.
+    pub took_former_address: Option<super::aliases::TakenAddress>,
     /// Every child thread, closed ones included, whose address this update
     /// moved by renaming its parent, each as it stood before and after. Only
     /// derived addresses move: ids, sessions and stores are untouched, and no
@@ -659,10 +665,48 @@ pub async fn update(db: &LocalDb, input: UpdateThread) -> Result<ThreadUpdate, C
                 Vec::new()
             };
 
+            // A rename leaves the old home resolving to this thread (tenet
+            // 1517), in this transaction, and clears the new name of any
+            // alias first: this thread's own (renaming back) or another's.
+            let renamed = name != previous.name;
+            let parent = previous.parent_thread_id.as_deref();
+            let took_former_address = if renamed {
+                super::aliases::claim_name_conn(conn, &previous.project_id, parent, &name, &id)
+                    .await?
+            } else {
+                None
+            };
             conn.execute(
                 "UPDATE threads SET name=?1, jurisdiction=?2, definition=?3, status=?4, updated_at=unixepoch() WHERE id=?5",
-                params![name, jurisdiction, definition, status.as_str(), id.as_str()],
-            ).await?;
+                params![name.as_str(), jurisdiction, definition, status.as_str(), id.as_str()],
+            )
+            .await
+            .map_err(|error| {
+                if error.to_string().to_ascii_lowercase().contains("unique") {
+                    DbError::Row(match previous.parent_name.as_deref() {
+                        Some(parent) => format!(
+                            "thread '{parent}' already has a child thread named '{name}'; choose another name. Nothing changed."
+                        ),
+                        None => format!(
+                            "a thread named '{name}' already exists in this project; choose another name. Nothing changed."
+                        ),
+                    })
+                } else {
+                    error.into()
+                }
+            })?;
+            if renamed {
+                super::aliases::record_conn(
+                    conn,
+                    &previous.project_id,
+                    parent,
+                    &previous.name,
+                    &id,
+                    cairn_db::lineage::AliasKind::Renamed,
+                    chrono::Utc::now().timestamp(),
+                )
+                .await?;
+            }
             if status.is_active() && (definition_written || reopening) {
                 super::ensure_thread_session_conn(conn, &id, None).await?;
             }
@@ -711,6 +755,7 @@ pub async fn update(db: &LocalDb, input: UpdateThread) -> Result<ThreadUpdate, C
                 thread,
                 previous,
                 closed_children,
+                took_former_address,
                 renamed_children,
             })
         })
@@ -837,6 +882,13 @@ async fn delete_thread_rows_conn(
         params![id],
     )
     .await?;
+    // A deleted thread's former addresses resolve to nothing, as its current
+    // one does; so do the former addresses of children under it.
+    conn.execute(
+        "DELETE FROM thread_address_aliases WHERE thread_id = ?1 OR parent_thread_id = ?1",
+        params![id],
+    )
+    .await?;
     conn.execute("DELETE FROM threads WHERE id = ?1", params![id])
         .await?;
     Ok((released_tenets, released_endorsements > 0))
@@ -895,6 +947,177 @@ mod tests {
         super::super::thread_id_in_project(db, "project-a", home)
             .await
             .unwrap()
+    }
+
+    fn rename(id: &str, name: &str) -> UpdateThread {
+        UpdateThread {
+            id: id.into(),
+            name: Some(name.into()),
+            jurisdiction: None,
+            definition: None,
+            status: None,
+            model: None,
+        }
+    }
+
+    async fn resolved(
+        db: &LocalDb,
+        home: &cairn_uri::ThreadHome,
+    ) -> Option<cairn_db::lineage::ResolvedThread> {
+        super::super::resolve_thread_home(db, "project-a", home)
+            .await
+            .unwrap()
+    }
+
+    /// Tenet 1517: a renamed thread's former address, and a renamed parent's
+    /// former address with a child beneath it, resolve to the thread at its
+    /// current home and say so. A chain of renames is one row per former
+    /// address, each naming the thread, and renaming back retires that row.
+    #[tokio::test]
+    async fn a_renamed_threads_former_addresses_resolve_to_it_without_a_chain() {
+        use cairn_db::lineage::AliasKind;
+        use cairn_uri::ThreadHome;
+        let db = db("thread-alias-rename.db").await;
+        seed_project(&db, "project-a").await;
+        let alpha = create(&db, input("project-a", "alpha")).await.unwrap();
+        let probe = create(&db, child("project-a", &alpha, "probe"))
+            .await
+            .unwrap();
+
+        update(&db, rename(&alpha.id, "beta")).await.unwrap();
+        let via_old = resolved(&db, &ThreadHome::top("alpha")).await.unwrap();
+        assert_eq!(via_old.thread_id, alpha.id);
+        assert_eq!(via_old.canonical_home, ThreadHome::top("beta"));
+        let note = via_old.via_alias.unwrap();
+        assert_eq!(
+            (note.old, note.kind),
+            (ThreadHome::top("alpha"), AliasKind::Renamed)
+        );
+        let child_via_parent = resolved(&db, &ThreadHome::nested("alpha", "probe"))
+            .await
+            .unwrap();
+        assert_eq!(child_via_parent.thread_id, probe.id);
+        assert_eq!(
+            child_via_parent.canonical_home,
+            ThreadHome::nested("beta", "probe")
+        );
+        assert!(child_via_parent.via_alias.is_some());
+        assert_eq!(
+            resolved(&db, &ThreadHome::top("beta"))
+                .await
+                .unwrap()
+                .via_alias,
+            None
+        );
+
+        update(&db, rename(&alpha.id, "gamma")).await.unwrap();
+        update(&db, rename(&probe.id, "sonde")).await.unwrap();
+        for old in [ThreadHome::top("alpha"), ThreadHome::top("beta")] {
+            let current = resolved(&db, &old).await.unwrap();
+            assert_eq!(current.thread_id, alpha.id);
+            assert_eq!(current.canonical_home, ThreadHome::top("gamma"));
+        }
+        assert_eq!(
+            resolved(&db, &ThreadHome::nested("alpha", "probe"))
+                .await
+                .unwrap()
+                .canonical_home,
+            ThreadHome::nested("gamma", "sonde")
+        );
+        let holders = db
+            .query_all(
+                "SELECT thread_id FROM thread_address_aliases WHERE kind = 'renamed' ORDER BY name",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            holders,
+            [alpha.id.clone(), alpha.id.clone(), probe.id.clone()]
+        );
+
+        update(&db, rename(&alpha.id, "alpha")).await.unwrap();
+        assert_eq!(
+            resolved(&db, &ThreadHome::top("alpha"))
+                .await
+                .unwrap()
+                .via_alias,
+            None
+        );
+        assert_eq!(
+            resolved(&db, &ThreadHome::top("gamma"))
+                .await
+                .unwrap()
+                .thread_id,
+            alpha.id
+        );
+        assert!(resolved(&db, &ThreadHome::top("never")).await.is_none());
+    }
+
+    /// Tenet 1517's two mitigations: taking another thread's former address
+    /// is refused while a channel still delivers to it, naming the binding and
+    /// whose address it was, and otherwise retires the alias and says whose it
+    /// was. A live name is still refused, instructively.
+    #[tokio::test]
+    async fn taking_a_former_address_retires_it_and_is_refused_while_a_channel_delivers_to_it() {
+        use cairn_uri::ThreadHome;
+        let db = db("thread-alias-takeover.db").await;
+        seed_project(&db, "project-a").await;
+        let alpha = create(&db, input("project-a", "alpha")).await.unwrap();
+        let other = create(&db, input("project-a", "other")).await.unwrap();
+        update(&db, rename(&alpha.id, "beta")).await.unwrap();
+        let former = cairn_uri::build_thread_uri("project-a", &ThreadHome::top("alpha"));
+        let current = cairn_uri::build_thread_uri("project-a", &ThreadHome::top("beta"));
+        db.execute_script(format!(
+            "INSERT INTO channel_conversation_binding
+               (provider, conversation, target_uri, binding_kind, message_classes, bound_at)
+             VALUES ('discord', 'discord:c1', '{former}/chat', 'structural', 1, 1);"
+        ))
+        .await
+        .unwrap();
+
+        let refused = update(&db, rename(&other.id, "alpha"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains(&format!("former address of {current}"))
+                && refused.contains("discord:c1"),
+            "{refused}"
+        );
+        let refused = create(&db, input("project-a", "alpha"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("discord:c1"), "{refused}");
+        assert_eq!(
+            resolved(&db, &ThreadHome::top("alpha"))
+                .await
+                .unwrap()
+                .thread_id,
+            alpha.id
+        );
+
+        db.execute_script("DELETE FROM channel_conversation_binding;")
+            .await
+            .unwrap();
+        let taken = update(&db, rename(&other.id, "alpha")).await.unwrap();
+        assert_eq!(
+            taken.took_former_address,
+            Some(super::super::aliases::TakenAddress {
+                address: former,
+                former_of: current,
+            })
+        );
+        let now = resolved(&db, &ThreadHome::top("alpha")).await.unwrap();
+        assert_eq!((now.thread_id, now.via_alias), (other.id.clone(), None));
+
+        let collision = update(&db, rename(&other.id, "beta"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(collision.contains("already exists"), "{collision}");
     }
 
     /// Child threads (tenet 1510): a name is unique among a parent's
@@ -1159,7 +1382,6 @@ mod tests {
             name: None,
             jurisdiction: Some("Own this topic".into()),
             definition: None,
-            migrated_from_number: None,
             model: None,
         }
     }
@@ -1477,13 +1699,6 @@ mod tests {
         assert_eq!(get(&db, &created.id).await.unwrap(), Some(created.clone()));
         assert_eq!(list(&db, "project-a").await.unwrap(), vec![created]);
         assert!(create(&db, input("project-b", "roadmap")).await.is_ok());
-
-        let mut migrated = input("project-a", "legacy-one");
-        migrated.migrated_from_number = Some(42);
-        create(&db, migrated).await.unwrap();
-        let mut duplicate_migration = input("project-a", "legacy-two");
-        duplicate_migration.migrated_from_number = Some(42);
-        create(&db, duplicate_migration).await.unwrap_err();
     }
 
     /// Reopening is when routing comes back, so it is when the session and its

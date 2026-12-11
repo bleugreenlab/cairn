@@ -1443,6 +1443,11 @@ impl AuthorityGrant {
     /// matches only that actor, and a bound actor that is not a valid durable
     /// subject matches nothing.
     fn principal_matches(&self, context: &AuthorityContext) -> bool {
+        // An Agent actor's `node` is a thread address, which changes on a
+        // rename or move while a former address may later name another thread
+        // (tenet 1517). A standing grant bound to an agent must therefore be
+        // keyed by thread id, never by node URI; no agent context carries an
+        // actor today, so none is minted.
         if matches!(self.lifetime, AuthorityLifetime::Standing) {
             return match &self.principal.actor {
                 None => true,

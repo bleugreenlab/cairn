@@ -602,6 +602,9 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("message_recipients", "messages"),
     owned("thread_read_positions", "threads"),
     owned("headline_read_cursors", "threads"),
+    // One row per former address, deleted when another thread takes the name
+    // or with its thread.
+    owned("thread_address_aliases", "threads"),
     owned("parent_headline_cursors", "threads"),
     owned("thread_services", "threads"),
     owned("thread_db_grants", "threads").budget(16),

@@ -12,6 +12,7 @@
 //!   repository changes go through a child issue. [`commit_refusal_for_job`] is
 //!   the refusal both commit verbs take before they act on a `commit_msg`.
 
+pub mod aliases;
 pub mod compaction;
 pub mod crud;
 pub mod db_grants;
@@ -30,56 +31,32 @@ pub use definition::{default_thread_definition, resolve_thread_definition, Threa
 
 use crate::storage::LocalDb;
 
-/// Resolve either canonical thread-name syntax or a migrated numeric alias.
+/// Resolve a thread address, current or former, or the issue number a thread
+/// migrated from at the cutover, to the thread's `(id, project_id, name)`.
 ///
-/// Numeric issue addresses remain issue addresses while an issue row exists;
-/// only a number vacated by the thread cutover can resolve through
-/// `threads.migrated_from_number`.
+/// Both go through the one resolver and its alias table (tenet 1517). A
+/// numeric issue address stays an issue address while an issue row holds the
+/// number; only a number the cutover vacated resolves to its thread.
 pub async fn resolve_parent_thread_uri_conn(
     conn: &cairn_db::storage::TrackedConnection,
     uri: &str,
 ) -> crate::storage::DbResult<Option<(String, String, String)>> {
     use cairn_uri::{parse_uri, CairnResource};
     let parsed = parse_uri(uri);
-    if let Some((project, home)) = parsed.as_ref().and_then(cairn_uri::thread_root) {
-        let Some(id) = cairn_db::lineage::thread_id_for_home_conn(conn, &project, &home).await?
-        else {
-            return Ok(None);
-        };
-        let mut rows = conn
-            .query(
-                "SELECT id, project_id, name FROM threads WHERE id = ?1",
-                cairn_db::turso::params![id],
-            )
-            .await?;
-        return match rows.next().await? {
-            Some(row) => Ok(Some((
-                row.get::<String>(0)?,
-                row.get::<String>(1)?,
-                row.get::<String>(2)?,
-            ))),
-            None => Ok(None),
-        };
-    }
-    let (project, name, migrated_number): (String, Option<String>, Option<i32>) = match parsed {
-        Some(CairnResource::Issue { project, number }) => (project, None, Some(number)),
-        _ => return Ok(None),
+    let id = if let Some((project, home)) = parsed.as_ref().and_then(cairn_uri::thread_root) {
+        cairn_db::lineage::thread_id_for_home_conn(conn, &project, &home).await?
+    } else if let Some(CairnResource::Issue { project, number }) = &parsed {
+        cairn_db::lineage::migrated_number_thread_id_conn(conn, project, *number).await?
+    } else {
+        None
+    };
+    let Some(id) = id else {
+        return Ok(None);
     };
     let mut rows = conn
         .query(
-            "SELECT t.id, t.project_id, t.name
-             FROM threads t
-             JOIN projects p ON p.id = t.project_id
-             WHERE LOWER(p.key) = ?1
-               AND ((?2 IS NOT NULL AND t.name = ?2)
-                    OR (?3 IS NOT NULL
-                        AND t.migrated_from_number = ?3
-                        AND NOT EXISTS (
-                            SELECT 1 FROM issues i
-                            WHERE i.project_id = t.project_id AND i.number = ?3
-                        )))
-             LIMIT 1",
-            cairn_db::turso::params![project, name.as_deref(), migrated_number],
+            "SELECT id, project_id, name FROM threads WHERE id = ?1",
+            cairn_db::turso::params![id],
         )
         .await?;
     match rows.next().await? {
@@ -204,6 +181,69 @@ pub async fn thread_id_by_home(
         })
     })
     .await
+}
+
+/// The thread `home` names in the project with key `project_key`, current or
+/// former address alike, with what the resolution went through.
+pub async fn resolve_thread_home(
+    db: &crate::storage::LocalDb,
+    project_key: &str,
+    home: &cairn_uri::ThreadHome,
+) -> crate::storage::DbResult<Option<cairn_db::lineage::ResolvedThread>> {
+    let project_key = project_key.to_string();
+    let home = home.clone();
+    db.read(move |conn| {
+        let project_key = project_key.clone();
+        let home = home.clone();
+        Box::pin(async move {
+            cairn_db::lineage::resolve_thread_home_conn(conn, &project_key, &home).await
+        })
+    })
+    .await
+}
+
+/// The ACTIVE thread `home` names in the project with key `project_key`, for
+/// a system delivery that addresses a thread by a configured or well-known
+/// name: a closed thread takes no work.
+pub async fn active_thread_by_home(
+    db: &crate::storage::LocalDb,
+    project_key: &str,
+    home: &cairn_uri::ThreadHome,
+) -> crate::storage::DbResult<Option<cairn_db::lineage::ResolvedThread>> {
+    let Some(resolved) = resolve_thread_home(db, project_key, home).await? else {
+        return Ok(None);
+    };
+    let active = thread_is_active(db, &resolved.thread_id)
+        .await
+        .map_err(crate::storage::DbError::Internal)?;
+    Ok(active.then_some(resolved))
+}
+
+/// [`active_thread_by_home`] within a project known by id.
+pub async fn active_thread_in_project(
+    db: &crate::storage::LocalDb,
+    project_id: &str,
+    home: &cairn_uri::ThreadHome,
+) -> crate::storage::DbResult<Option<cairn_db::lineage::ResolvedThread>> {
+    let project_id = project_id.to_string();
+    let home = home.clone();
+    let resolved = db
+        .read(move |conn| {
+            let project_id = project_id.clone();
+            let home = home.clone();
+            Box::pin(async move {
+                cairn_db::lineage::resolve_thread_home_in_project_conn(conn, &project_id, &home)
+                    .await
+            })
+        })
+        .await?;
+    let Some(resolved) = resolved else {
+        return Ok(None);
+    };
+    let active = thread_is_active(db, &resolved.thread_id)
+        .await
+        .map_err(crate::storage::DbError::Internal)?;
+    Ok(active.then_some(resolved))
 }
 
 /// The one answer to "which job runs this thread's session", addressed the way

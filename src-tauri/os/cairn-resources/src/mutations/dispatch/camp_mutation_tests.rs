@@ -50,7 +50,6 @@ async fn thread_run(orch: &Orchestrator, name: &str) -> (String, String) {
             name: Some(name.into()),
             jurisdiction: None,
             definition: None,
-            migrated_from_number: None,
             model: None,
         },
     )

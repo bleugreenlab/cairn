@@ -164,6 +164,26 @@ fn route_conversation(address: Option<&crate::channels::ConversationAddress>) ->
 /// conversation (an acknowledgement answering a message the operator just
 /// wrote there) is a reply to the operator, and holding it for minutes reads
 /// as Cairn not answering.
+/// The bindings eligible for `message_class` at any of `addresses`, the
+/// addresses of one thread ([`crate::threads::aliases::thread_addresses`]),
+/// each conversation once.
+fn eligible_at_any(
+    bindings: &ledger::BindingIndex,
+    addresses: &[String],
+    message_class: i64,
+) -> Result<Vec<ledger::EligibleBinding>, String> {
+    let mut seen = HashSet::new();
+    let mut eligible = Vec::new();
+    for address in addresses {
+        for binding in bindings.eligible(address, message_class)? {
+            if seen.insert((binding.conversation.clone(), binding.binding_kind.clone())) {
+                eligible.push(binding);
+            }
+        }
+    }
+    Ok(eligible)
+}
+
 fn route_initiator(submission: &ChannelSubmission) -> OutboundInitiator {
     match submission.initiated_by.as_deref() {
         Some("operator_subscription") => OutboundInitiator::OperatorSubscription,
@@ -1645,10 +1665,10 @@ impl ChannelRouter {
             )));
         };
         let target = subject.uri();
-        if let Some(conversation) = self.discord_structural_conversation(&target).await? {
+        let db = self.orch.db.for_project(subject.project()).await;
+        if let Some(conversation) = self.discord_structural_conversation(&db, &target).await? {
             return Ok(RouteConversation::Deliver(Some(conversation)));
         }
-        let db = self.orch.db.for_project(subject.project()).await;
         if self.ensure_discord_surface(&db, &target).await? {
             Ok(RouteConversation::Awaiting(target))
         } else {
@@ -1662,13 +1682,18 @@ impl ChannelRouter {
     /// surface reconciler bound it: a canonical `discord:<guild>/<channel>`.
     async fn discord_structural_conversation(
         &self,
+        db: &LocalDb,
         target: &str,
     ) -> Result<Option<String>, String> {
         let guild = self.discord_guild()?;
         let (bindings, _) = self.binding_index(false).await?;
-        Ok(bindings
-            .eligible(target, super::bindings::MESSAGE_CLASS_NOTIFY)?
-            .into_iter()
+        let addresses = crate::threads::aliases::thread_addresses(db, target).await;
+        Ok(eligible_at_any(
+            &bindings,
+            &addresses,
+            super::bindings::MESSAGE_CLASS_NOTIFY,
+        )?
+        .into_iter()
         .filter(|binding| {
             binding.binding_kind == super::bindings::BindingKind::Structural.as_str()
         })
@@ -2172,15 +2197,14 @@ impl ChannelRouter {
         let sender_name = channel_sender_name(self.provider_id);
         match target {
             BindingTarget::Thread { project, name } => {
-                let thread_id = db
-                    .query_opt(
-                        "SELECT t.id FROM threads t JOIN projects p ON p.id = t.project_id WHERE LOWER(p.key) = ?1 AND t.name = ?2",
-                        params![cairn_uri::canonical_project(project), name.clone()],
-                        |row| row.text(0),
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .ok_or_else(|| format!("{project} has no thread named {name}"))?;
+                let thread_id = crate::threads::thread_id_by_home(
+                    &db,
+                    project,
+                    &cairn_uri::ThreadHome::top(name.clone()),
+                )
+                .await
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| format!("{project} has no thread named {name}"))?;
                 crate::messages::delivery::append_thread_message(
                     &self.orch,
                     &db,
@@ -3473,6 +3497,9 @@ impl ChannelRouter {
         );
 
         let mut routed = Vec::new();
+        // A thread's bindings are the thread's at whichever of its addresses
+        // they were made (tenet 1517), so a rename never splits a conversation.
+        let mut addresses_of: HashMap<String, Vec<String>> = HashMap::new();
         for gate in gates {
             let Some(target_uri) = gate.target_uri.as_deref() else {
                 // No target means the provider's default conversation, which IS
@@ -3482,7 +3509,12 @@ impl ChannelRouter {
                 }
                 continue;
             };
-            let bindings = bindings.eligible(target_uri, gate.message_class())?;
+            if !addresses_of.contains_key(target_uri) {
+                let addresses = crate::threads::aliases::thread_addresses(db, target_uri).await;
+                addresses_of.insert(target_uri.to_string(), addresses);
+            }
+            let bindings =
+                eligible_at_any(bindings, &addresses_of[target_uri], gate.message_class())?;
             if bindings.is_empty() {
                 if self.provider_id == "discord" {
                     self.ensure_discord_surface(db, target_uri).await?;
@@ -3693,20 +3725,14 @@ impl ChannelRouter {
                     return Ok(false);
                 };
                 // Only a top-level thread has a Discord surface.
-                let Some(name) = home.top_level().map(str::to_string) else {
+                if home.top_level().is_none() {
                     return Ok(false);
-                };
+                }
                 let guild_id = self.discord_guild()?;
-                let active = db
-                    .query_opt_i64(
-                        "SELECT 1 FROM threads t JOIN projects p ON p.id = t.project_id
-                         WHERE upper(p.key) = upper(?1) AND t.name = ?2 AND t.status = 'active'
-                           AND t.parent_thread_id IS NULL",
-                        (project.clone(), name),
-                    )
+                let active = crate::threads::active_thread_by_home(db, &project, &home)
                     .await
                     .map_err(|error| error.to_string())?;
-                if active.is_none() {
+                if !active.is_some_and(|thread| thread.canonical_home.top_level().is_some()) {
                     return Ok(false);
                 }
                 super::discord_surfaces::ensure_thread_surface(
@@ -6036,6 +6062,124 @@ mod tests {
             "the issue's own thread is where the ask lives, held or not"
         );
         assert!(carried[0].conversation.is_some());
+    }
+
+    /// Tenet 1517: a thread renamed with a live Discord binding keeps its one
+    /// conversation both ways. Inbound text addressed by the old name reaches
+    /// the thread; an outbound gate addressed by either name goes to the bound
+    /// conversation; and ensuring the thread's surface under its new name finds
+    /// the existing one rather than creating a second remote channel.
+    #[tokio::test]
+    async fn a_renamed_thread_keeps_its_discord_conversation_in_both_directions() {
+        let (orch, db) = route_test_orchestrator("channel-router-renamed-binding.db").await;
+        seed_threads_and_an_issue(&db).await;
+        db.execute_batch(&format!(
+            "INSERT INTO channel_conversation_binding
+               (provider, conversation, target_uri, binding_kind, message_classes, bound_at)
+             VALUES ('discord', 'discord:42/7', 'cairn://p/cairn/general', 'structural', {}, 1);
+             INSERT INTO discord_surface
+               (guild_id, surface_kind, project_key, target_uri, remote_channel_id, observed_state, updated_at)
+             VALUES ('42', 'thread_channel', 'cairn', 'cairn://p/cairn/general', '7', 'active', 1);",
+            super::super::bindings::MESSAGE_CLASSES_ALL
+        ))
+        .await
+        .unwrap();
+        crate::threads::crud::update(
+            &db,
+            crate::models::UpdateThread {
+                id: "t-general".into(),
+                name: Some("hub".into()),
+                jurisdiction: None,
+                definition: None,
+                status: None,
+                model: None,
+            },
+        )
+        .await
+        .unwrap();
+        let provider = Arc::new(RecordingProvider::new());
+        let router = ChannelRouter::new_for_provider(
+            orch,
+            provider,
+            "discord",
+            "42".into(),
+            MessageClassPolicy::default(),
+            ChannelInboundCapabilities {
+                permissions: true,
+                answers: true,
+                free_text: true,
+            },
+        );
+
+        router
+            .route_to_target(
+                &BindingTarget::parse("cairn://p/cairn/general").unwrap(),
+                "inbound by the old name",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            db.query_opt_text(
+                "SELECT channel_id FROM messages WHERE content = 'inbound by the old name'",
+                (),
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some("t-general")
+        );
+
+        let bindings = ledger::binding_index(&db, "discord").await.unwrap();
+        for target in ["cairn://p/cairn/hub", "cairn://p/cairn/general"] {
+            let gate = Gate {
+                conversation: None,
+                target_uri: Some(target.into()),
+                kind: "route",
+                initiated_by: OutboundInitiator::CairnPush,
+                binding_ref: "route:1".into(),
+                job_id: None,
+                context: String::new(),
+                ask_key: None,
+                held_since: None,
+                ask: OutboundAsk::Notify {
+                    text: "outbound".into(),
+                },
+                reply_to: None,
+            };
+            let routed = router
+                .route_gates(&db, &bindings, vec![gate])
+                .await
+                .unwrap();
+            assert_eq!(routed.len(), 1, "{target}");
+            assert_eq!(
+                routed[0].conversation.as_deref(),
+                Some("discord:42/7"),
+                "{target}"
+            );
+        }
+
+        let surface = super::super::discord_surfaces::ensure_thread_surface(
+            &db,
+            42,
+            "cairn",
+            "cairn://p/cairn/hub",
+            2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            surface.target_uri.as_deref(),
+            Some("cairn://p/cairn/general")
+        );
+        assert_eq!(
+            db.query_opt_i64(
+                "SELECT COUNT(*) FROM discord_surface WHERE surface_kind = 'thread_channel'",
+                (),
+            )
+            .await
+            .unwrap(),
+            Some(1)
+        );
     }
 
     /// An operator-configured route sink is a destination the operator chose, so
@@ -8499,7 +8643,8 @@ mod tests {
         let (orch, db) = route_test_orchestrator("channel-router-migrated-number.db").await;
         seed_threads_and_an_issue(&db).await;
         db.execute(
-            "UPDATE threads SET migrated_from_number = 3404 WHERE id = 't-general'",
+            "INSERT INTO thread_address_aliases (project_id, name, thread_id, kind, created_at)
+             SELECT project_id, '3404', id, 'migrated_number', 1 FROM threads WHERE id = 't-general'",
             (),
         )
         .await

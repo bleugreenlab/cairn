@@ -496,8 +496,20 @@ async fn normalize_write(
                 .resources()
                 .normalize_payloads(orch, request, &mut items)
                 .await;
-            if !mapped.is_empty() {
-                adjustments.extend(mapped);
+            let mut rewritten = !mapped.is_empty();
+            adjustments.extend(mapped);
+            // An item aimed at a thread's former address is carried out at its
+            // current one (tenet 1517), named once on that item.
+            for (index, item) in items.iter_mut().enumerate() {
+                if let Some((canonical, adjustment)) =
+                    canonical_thread_target(orch, request, &item.target).await
+                {
+                    item.target = canonical;
+                    adjustments.push((index, adjustment));
+                    rewritten = true;
+                }
+            }
+            if rewritten {
                 normalized["changes"] =
                     serde_json::to_value(items).expect("change items serialize");
             }
@@ -516,6 +528,26 @@ async fn normalize_write(
         adjustments,
         refused,
     }
+}
+
+/// [`crate::threads::aliases::canonical_target`] for a write item's target. A
+/// `cairn:~` target is the caller's own home and always current, so only an
+/// absolute or project-relative address is looked up.
+async fn canonical_thread_target(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    target: &str,
+) -> Option<(String, cairn_common::adjustment::Adjustment)> {
+    let absolute = if target.starts_with("cairn://p/") {
+        target.to_string()
+    } else if target.starts_with("cairn:@") {
+        crate::resource_support::home::resolve_home_relative_resource_uri(&orch.db, request, target)
+            .await
+            .ok()?
+    } else {
+        return None;
+    };
+    crate::threads::aliases::canonical_target(&orch.db, &absolute).await
 }
 
 /// One write under its commit barrier, with the held commits it drained

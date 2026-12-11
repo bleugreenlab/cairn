@@ -107,7 +107,6 @@ mod tests {
             status: models::ThreadStatus::Active,
             attention: "none".into(),
             definition: None,
-            migrated_from_number: None,
             created_at: 1000,
             updated_at: 2000,
             last_child_activity_at: None,

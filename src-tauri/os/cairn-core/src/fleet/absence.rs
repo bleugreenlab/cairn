@@ -512,16 +512,15 @@ async fn deliver(orch: &Orchestrator) -> Result<(), String> {
         return Ok(());
     }
     let db = orch.db.for_project("cairn").await;
-    let thread = db
-        .query_opt(
-            "SELECT t.id FROM threads t JOIN projects p ON p.id=t.project_id
-         WHERE lower(p.key)='cairn' AND t.name='execution' AND t.status='active'",
-            (),
-            |row| row.text(0),
-        )
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or("active cairn execution thread not found; notices remain pending")?;
+    let thread = crate::threads::active_thread_by_home(
+        &db,
+        "cairn",
+        &cairn_uri::ThreadHome::top("execution"),
+    )
+    .await
+    .map_err(|e| e.to_string())?
+    .ok_or("active cairn execution thread not found; notices remain pending")?
+    .thread_id;
     let job = crate::threads::ensure_thread_session(&db, &thread).await?;
     for (key, content) in pending {
         crate::messages::delivery::queue_system_direct_once_to_job(

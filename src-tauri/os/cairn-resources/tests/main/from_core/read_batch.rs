@@ -639,3 +639,46 @@ async fn grep_beside_offset_searches_the_window_and_an_unread_key_is_set_aside()
         "{text}"
     );
 }
+
+/// Tenet 1517: a read at a renamed thread's former address is carried out at
+/// the current one, under a header naming the current address, with one
+/// Adjusted line naming both.
+#[tokio::test]
+async fn a_read_at_a_former_thread_address_is_read_at_the_current_one() {
+    let orch = seeded_orch().await;
+    seed_project(&orch).await;
+    let thread = cairn_core::threads::crud::create(
+        &orch.db.local,
+        cairn_core::models::CreateThread {
+            project_id: "proj-rb".into(),
+            name: Some("alpha".into()),
+            jurisdiction: Some("Alias fixture".into()),
+            definition: None,
+            model: None,
+            parent_thread_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    cairn_core::threads::crud::update(
+        &orch.db.local,
+        cairn_core::models::UpdateThread {
+            id: thread.id,
+            name: Some("beta".into()),
+            jurisdiction: None,
+            definition: None,
+            status: None,
+            model: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let text = read_batch_text(&orch, serde_json::json!(["cairn://p/rb/alpha"])).await;
+    assert!(text.contains("=== cairn://p/rb/beta"), "{text}");
+    assert!(
+        text.contains("Adjusted: `target` `cairn://p/rb/alpha` \u{2192} `cairn://p/rb/beta`"),
+        "{text}"
+    );
+    assert!(!text.contains("[error]"), "{text}");
+}

@@ -228,6 +228,28 @@ async fn ensure_thread_under(
     category_id: i64,
     now: i64,
 ) -> Result<DiscordSurface, String> {
+    // A thread's channel is the thread's at whichever of its addresses it was
+    // made (tenet 1517): a renamed thread keeps its one remote channel.
+    let guild = guild_id.to_string();
+    let project = project_key.to_ascii_lowercase();
+    for former in crate::threads::aliases::thread_addresses(db, thread_target)
+        .await
+        .iter()
+        .skip(1)
+    {
+        let former = canonical_target(former)?;
+        if let Some(surface) = find_surface(
+            db,
+            &guild,
+            SurfaceKind::ThreadChannel.as_str(),
+            &project,
+            Some(&former),
+        )
+        .await?
+        {
+            return Ok(surface);
+        }
+    }
     ensure_surface(
         db,
         guild_id,

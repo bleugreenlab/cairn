@@ -481,7 +481,6 @@ async fn a_child_threads_request_is_owned_by_the_child() {
             name: Some("latency".into()),
             jurisdiction: Some("Latency metrics".into()),
             definition: None,
-            migrated_from_number: None,
             model: None,
             parent_thread_id: Some("thread".into()),
         },

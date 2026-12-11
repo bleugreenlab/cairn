@@ -137,6 +137,7 @@ const COPY: &[&str] = &[
     "tenet_ruling_imports",
     "tenet_supersessions",
     "tenets",
+    "thread_address_aliases",
     "thread_compaction_entries",
     "thread_compaction_marks",
     "thread_compactions",

@@ -1116,7 +1116,6 @@ mod tests {
             status,
             attention: "none".into(),
             definition: None,
-            migrated_from_number: None,
             created_at: 1,
             updated_at: 1,
             last_child_activity_at: None,

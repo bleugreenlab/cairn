@@ -833,7 +833,38 @@ async fn produce_web_segment(
 /// lines); a `Record` collection (`/issues`, `/messages`) is already
 /// item-windowed by the producer (SQL/cursor pushdown) and must not be
 /// re-windowed by lines. Terminals keep their JSON-extraction path.
+/// A resource target read at its thread's current address when it names a
+/// former one (tenet 1517): the segment's header is the current address, and
+/// its first line says which address was asked for.
 async fn produce_resource_segment(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    read_cursors: &ReadCursorState,
+    target: &str,
+) -> ReadSegment {
+    let absolute = if crate::resource_support::home::is_home_relative_target(target) {
+        match crate::resource_support::home::resolve_home_relative_resource_uri(
+            &orch.db, request, target,
+        )
+        .await
+        {
+            Ok(resolved) => resolved,
+            Err(error) => return error_segment(target, error),
+        }
+    } else {
+        target.to_string()
+    };
+    let Some((canonical, adjustment)) =
+        crate::threads::aliases::canonical_target(&orch.db, &absolute).await
+    else {
+        return produce_resource_segment_at(orch, request, read_cursors, target).await;
+    };
+    let mut segment = produce_resource_segment_at(orch, request, read_cursors, &canonical).await;
+    segment.meta.adjustments.insert(0, adjustment.to_string());
+    segment
+}
+
+async fn produce_resource_segment_at(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     read_cursors: &ReadCursorState,
@@ -1386,6 +1417,62 @@ mod tests {
     pub use super::testing::*;
     use super::*;
     use cairn_common::read::{Affordance, NaturalUnit, ReadBatchEnvelope, SegmentKind};
+
+    /// Tenet 1517: a target at a renamed thread's former address, or anything
+    /// beneath it, is carried to the current address with one Adjusted line
+    /// naming both, its path and query kept. A current address is left alone.
+    /// (The rendered read is proven in cairn-resources' read_batch tests.)
+    #[tokio::test]
+    async fn a_target_at_a_former_thread_address_is_carried_to_the_current_one() {
+        let orch = seeded_orch().await;
+        seed_project(&orch).await;
+        let thread = crate::threads::crud::create(
+            &orch.db.local,
+            crate::models::CreateThread {
+                project_id: "proj-rb".into(),
+                name: Some("alpha".into()),
+                jurisdiction: None,
+                definition: None,
+                model: None,
+                parent_thread_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        crate::threads::crud::update(
+            &orch.db.local,
+            crate::models::UpdateThread {
+                id: thread.id,
+                name: Some("beta".into()),
+                jurisdiction: None,
+                definition: None,
+                status: None,
+                model: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let (canonical, adjustment) = crate::threads::aliases::canonical_target(
+            &orch.db,
+            "cairn://p/rb/alpha/db/journal?limit=2",
+        )
+        .await
+        .unwrap();
+        assert_eq!(canonical, "cairn://p/rb/beta/db/journal?limit=2");
+        let line = adjustment.to_string();
+        assert!(
+            line.starts_with(
+                "Adjusted: `target` `cairn://p/rb/alpha` \u{2192} `cairn://p/rb/beta`, its address since "
+            ) && line.contains("the thread was renamed"),
+            "{line}"
+        );
+        assert!(
+            crate::threads::aliases::canonical_target(&orch.db, "cairn://p/rb/beta/chat")
+                .await
+                .is_none()
+        );
+    }
     fn file_segment(uri: &str, lines: usize) -> ReadSegment {
         let body: String = (1..=lines)
             .map(|i| format!("{:>6}\tline {i}", i))

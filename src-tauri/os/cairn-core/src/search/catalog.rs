@@ -554,6 +554,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "task_parks",
             "task_stops",
             "tenet_ruling_imports",
+            "thread_address_aliases",
             "thread_compaction_marks",
             "thread_compactions",
             "thread_db_grants",

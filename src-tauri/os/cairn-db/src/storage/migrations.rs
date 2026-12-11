@@ -5395,6 +5395,85 @@ mod camps_conversations_migration_tests {
         );
     }
 
+    /// `thread_address_aliases` folds the cutover's migrated issue numbers into
+    /// the alias table and rebuilds `threads` without the column: rows and what
+    /// references them survive by id, a child keeps its parent and its
+    /// parent's revision, and the name rule still holds.
+    #[tokio::test]
+    async fn thread_address_aliases_folds_migrated_numbers_and_keeps_threads() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("aliases.turso.db"))
+            .await
+            .unwrap();
+        let name = "thread_address_aliases";
+        let before: Vec<_> = TURSO_MIGRATIONS
+            .iter()
+            .take_while(|migration| migration.name() != name)
+            .copied()
+            .collect();
+        let target = *TURSO_MIGRATIONS
+            .iter()
+            .find(|migration| migration.name() == name)
+            .expect("thread_address_aliases is in the private lineage");
+        MigrationRunner::new(before).run(&db).await.unwrap();
+        db.execute_script(
+            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES('p','default','P','p','/tmp/p',1,1);
+             INSERT INTO threads(id, project_id, name, migrated_from_number, hierarchy_revision, created_at, updated_at)
+               VALUES('t-general','p','general',3404,0,5,5), ('t-harness','p','harness',NULL,3,1,1);
+             INSERT INTO threads(id, project_id, name, parent_thread_id, created_at, updated_at)
+               VALUES('c-probe','p','probe','t-harness',2,2);
+             INSERT INTO issues(id, project_id, number, title, parent_thread_id, created_at, updated_at)
+               VALUES('i1','p',1,'Owned','t-general',1,1);",
+        )
+        .await
+        .unwrap();
+
+        MigrationRunner::new(vec![target]).run(&db).await.unwrap();
+
+        for (sql, expected) in [
+            (
+                "SELECT COUNT(*) FROM thread_address_aliases
+                  WHERE project_id = 'p' AND parent_thread_id IS NULL AND name = '3404'
+                    AND thread_id = 't-general' AND kind = 'migrated_number' AND created_at = 5",
+                1,
+            ),
+            ("SELECT COUNT(*) FROM thread_address_aliases", 1),
+            (
+                "SELECT COUNT(*) FROM threads WHERE id = 'c-probe' AND parent_thread_id = 't-harness'",
+                1,
+            ),
+            (
+                "SELECT hierarchy_revision FROM threads WHERE id = 't-harness'",
+                3,
+            ),
+            (
+                "SELECT COUNT(*) FROM issues i JOIN threads t ON t.id = i.parent_thread_id",
+                1,
+            ),
+        ] {
+            assert_eq!(count(&db, sql).await, expected, "{sql}");
+        }
+        assert!(db
+            .query_opt_i64("SELECT migrated_from_number FROM threads LIMIT 1", ())
+            .await
+            .is_err());
+        assert!(db
+            .execute_script(
+                "INSERT INTO threads(id, project_id, name, created_at, updated_at)
+                   VALUES('t-dup','p','general',9,9);"
+            )
+            .await
+            .is_err());
+        assert!(db
+            .execute_script(
+                "INSERT INTO thread_address_aliases(project_id, name, thread_id, kind, created_at)
+                   VALUES('p','3404','t-harness','renamed',9);"
+            )
+            .await
+            .is_err());
+    }
+
     /// `child_threads` rebuilds `threads`, which thirteen tables reference.
     /// Existing threads and the rows hanging off them survive by id (a plain
     /// key, a CASCADE key and a SET NULL key), arrive top-level at revision 0,

@@ -1184,8 +1184,10 @@ mod tests {
             "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id, workspace_id, name, key, repo_path, next_issue_number, created_at, updated_at)
                VALUES('p','w','Project','proj','/tmp/repo',1,1,1);
-             INSERT INTO threads(id, project_id, name, status, attention, migrated_from_number, created_at, updated_at)
-               VALUES('thread','p','general','active','none',3404,1,1);
+             INSERT INTO threads(id, project_id, name, status, attention, created_at, updated_at)
+               VALUES('thread','p','general','active','none',1,1);
+             INSERT INTO thread_address_aliases(project_id, name, thread_id, kind, created_at)
+               VALUES('p','3404','thread','migrated_number',1);
              INSERT INTO jobs(id, project_id, thread_id, node_name, status, uri_segment, created_at, updated_at)
                VALUES('thread-session','p','thread','Thread','running','thread',1,1);
              INSERT INTO runs(id, project_id, job_id, status, created_at, updated_at)
