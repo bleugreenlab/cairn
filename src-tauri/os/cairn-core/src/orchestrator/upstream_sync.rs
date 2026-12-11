@@ -1206,7 +1206,7 @@ mod tests {
         advance(&root, &upstream, "main", "two");
         let overtaken = {
             let (orch, db) = (orch.clone(), db.clone());
-            tokio::spawn(async move { check(&orch, &db, "fork").await })
+            cairn_common::task::spawn(async move { check(&orch, &db, "fork").await })
         };
         for _ in 0..100 {
             if started.exists() {
@@ -1248,7 +1248,7 @@ mod tests {
         let held = fetch_lock.lock().await;
         let queued = {
             let (orch, db) = (orch.clone(), db.clone());
-            tokio::spawn(async move { check(&orch, &db, "fork").await })
+            cairn_common::task::spawn(async move { check(&orch, &db, "fork").await })
         };
         for _ in 0..100 {
             if log.exists() {
