@@ -11344,6 +11344,13 @@ pub struct LearnedResourceEstimate {
 /// hold of the new reason in its own room. A batch stating a floor or
 /// exclusive admission is therefore placed only on a peer at this version.
 /// Older executors: gated by [`PeerFeature::StatedAdmission`].
+///
+/// cairn/8851 does not move the number. The executor's storage guard wakes a
+/// waiting capacity refresh as soon as a probe or inventory worker returns,
+/// rather than on its next 20 ms poll; the poll remains for hung probes. The
+/// same evidence and admission decisions are reached, only sooner, and no
+/// frame, field or obligation changes, so a runner gets nothing wrong talking
+/// to an older executor.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 198;
 
 /// The version `build.rs` derived from the paragraphs above
