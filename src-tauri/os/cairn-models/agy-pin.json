@@ -1,14 +1,14 @@
 {
   "integration": 3,
-  "version": "1.5.28",
-  "reason": "Upstream stable bump from 1.5.27 with integration 3 unchanged; merges only by review, after agy-pin passes and agy-contract passes on the operator's signed-in Mac.",
+  "version": "1.5.29",
+  "reason": "Upstream stable bump from 1.5.28 with integration 3 unchanged; merges only by review, after agy-pin passes and agy-contract passes on the operator's signed-in Mac.",
   "skip": [],
   "packages": {
-    "mac_arm64": { "sha256": "ea9343acb68580aa320251fc4d9573fcea11d88871b7f0fb55e42037650941ca", "size": 93174706 },
-    "mac_x64": { "sha256": "ef2d68f91b503eef46546019098a23e657caf8156b714ae30d49d30b055a9271", "size": 99916397 },
-    "linux_arm64": { "sha256": "5080e164544c0fd2f94bb2734e8a510d93793f0d7f0a58e62e5b9542540d7479", "size": 102150569 },
-    "linux_x64": { "sha256": "b648a39bbab6d15c9b8516395cc59a14e39ae6c3ead23dc7f9d98cfe37371613", "size": 112123323 },
-    "linux_arm64_musl": { "sha256": "c2a9aafa35914b4c17409b7719b4112d8d37c0c9eef1d62fea7d1679b2a0b086", "size": 97199138 },
-    "linux_x64_musl": { "sha256": "ed4c848e4685f012b337763402243a5532cb8a87d57cbc9cd1e5eaed2077fc76", "size": 104004537 }
+    "mac_arm64": { "sha256": "66fd36a9d337ab7328d1c5fc617724c2bc1e4cd42918c4cb59dcaa8e4c26e664", "size": 97139070 },
+    "mac_x64": { "sha256": "3a7daf4897fca675e52cba96a81a94feb8f62d78812b22c27d80621f3acecf5d", "size": 103991761 },
+    "linux_arm64": { "sha256": "b9669b72775e0fe604ae71389b2b4fd34bf4a0dc8ed4edae7806349a677a6a20", "size": 107400959 },
+    "linux_x64": { "sha256": "617ab53be8c77ad6c496ca9d3d108f569612b82785d639c69c45b0075b263555", "size": 117410993 },
+    "linux_arm64_musl": { "sha256": "7e068ce4d9d2fd71904d049d00765860ecda5ec264149632b2e0ccef589aecea", "size": 102300503 },
+    "linux_x64_musl": { "sha256": "ec4125092aff08b297cf87320d074ff6e4a829c6972f4b9ee5d2ab17d25308e2", "size": 109205921 }
   }
 }
