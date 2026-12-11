@@ -92,6 +92,7 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
             verdict_branch: None,
             cwd: "/tmp/wt".into(),
             selector_json: Some(r#"{"name":"bginf-sp1"}"#.into()),
+            stated: None,
         },
     )
     .await;

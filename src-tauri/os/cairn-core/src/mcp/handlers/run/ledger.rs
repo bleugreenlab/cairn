@@ -12,6 +12,12 @@
 //! machine's reports (the first look soon after receipt, then every
 //! [`SAMPLE_EVERY`]), and writes the end once.
 //!
+//! It also keeps what the batch's caller stated about its admission
+//! (cairn/8888), the charge its machine admitted it at, and, for a batch that
+//! stated exclusive admission, the interval its machine was held for it
+//! (cairn/8945). The execution thread's daily metrics read those columns
+//! (docs/metrics.md, "Caller-stated admission").
+//!
 //! A process that ends with the call still open writes no end. That absence
 //! is itself the fact: the row's `incarnation` names the runner that received
 //! it, and the reader says that runner ended with the call open.
@@ -75,6 +81,9 @@ pub struct Description {
     pub verdict_branch: Option<String>,
     pub cwd: String,
     pub selector_json: Option<String>,
+    /// What the items stated about their admission, as one statement
+    /// ([`cairn_common::executor_protocol::StatedAdmission::of_batch`]).
+    pub stated: Option<cairn_common::executor_protocol::StatedAdmission>,
 }
 
 /// The bound a batch declares: the sum of its items' timeouts when they run
@@ -142,6 +151,17 @@ enum Write {
     /// An item started: retain its callback time even without a machine snapshot.
     Look {
         started_ms: i64,
+    },
+    /// A machine claimed the batch.
+    Claimed {
+        reserved_memory_bytes: i64,
+        /// Set for a stated-exclusive batch: when its hold began.
+        hold_claimed_ms: Option<i64>,
+    },
+    /// The machine's result for the claimed attempt reached the runner.
+    Released {
+        alone_waited_ms: Option<i64>,
+        at_ms: i64,
     },
     End {
         end: End,
@@ -262,6 +282,35 @@ impl Ledger {
         });
     }
 
+    /// A machine claimed the batch at `reservation`, the reservation it holds
+    /// for it from now. Its memory is recorded at its whole charge (after any
+    /// stated floor), and a stated-exclusive batch's hold begins here: the
+    /// executor holds its machine alone from the claim. A later claim of a
+    /// retried attempt replaces an earlier one.
+    pub(crate) fn claimed(
+        &self,
+        reservation: &cairn_common::executor_protocol::ResourceReservation,
+    ) {
+        self.send(Write::Claimed {
+            reserved_memory_bytes: i64::try_from(reservation.memory_charge_bytes())
+                .unwrap_or(i64::MAX),
+            hold_claimed_ms: reservation
+                .stated_exclusive()
+                .then(|| chrono::Utc::now().timestamp_millis()),
+        });
+    }
+
+    /// The claimed attempt's result reached the runner. The executor sends it
+    /// only after giving back the command's occupancy, its tree reaped, so
+    /// its receipt ends a stated-exclusive batch's hold. `alone_waited_ms` is
+    /// the executor's pre-spawn wait to run alone, when it reported one.
+    pub(crate) fn released(&self, alone_waited_ms: Option<u64>) {
+        self.send(Write::Released {
+            alone_waited_ms: alone_waited_ms.map(|ms| i64::try_from(ms).unwrap_or(i64::MAX)),
+            at_ms: chrono::Utc::now().timestamp_millis(),
+        });
+    }
+
     pub(crate) fn note_refusal(&self, detail: &str) {
         let mut refusal = self.refusal.lock().unwrap_or_else(|p| p.into_inner());
         if refusal.is_none() {
@@ -322,6 +371,16 @@ async fn write_ledger(
                     // and short commands can disappear before it is sampled.
                     if let Err(error) = record_start(&db, &id, started_ms).await {
                         log::warn!("run batch {id}: could not record its first item start: {error}");
+                    }
+                }
+                Some(Write::Claimed { reserved_memory_bytes, hold_claimed_ms }) => {
+                    if let Err(error) = record_claim(&db, &id, reserved_memory_bytes, hold_claimed_ms).await {
+                        log::warn!("run batch {id}: could not record its claim: {error}");
+                    }
+                }
+                Some(Write::Released { alone_waited_ms, at_ms }) => {
+                    if let Err(error) = record_release(&db, &id, alone_waited_ms, at_ms).await {
+                        log::warn!("run batch {id}: could not record its release: {error}");
                     }
                 }
                 Some(Write::End { end: kind, detail, output_bytes, at_ms }) => {
@@ -422,9 +481,11 @@ async fn insert(
 }
 
 async fn describe(db: &LocalDb, id: &str, description: &Description) -> Result<(), String> {
+    let stated = description.stated.unwrap_or_default();
     db.execute(
         "UPDATE run_batch_requests SET label=?2, item_count=?3, sequential=?4, declared_timeout_ms=?5, \
-         verdict_branch=?6, cwd=?7, selector_json=?8 WHERE request_id=?1",
+         verdict_branch=?6, cwd=?7, selector_json=?8, stated_class=?9, stated_floor_bytes=?10, \
+         stated_exclusive=?11 WHERE request_id=?1",
         params![
             id,
             description.label.as_deref(),
@@ -434,7 +495,47 @@ async fn describe(db: &LocalDb, id: &str, description: &Description) -> Result<(
             description.verdict_branch.as_deref(),
             description.cwd.as_str(),
             description.selector_json.as_deref(),
+            stated.class.map(|class| class.as_str()),
+            stated
+                .memory_bytes
+                .map(|bytes| i64::try_from(bytes).unwrap_or(i64::MAX)),
+            stated.exclusive.then_some(1_i64),
         ],
+    )
+    .await
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
+/// A claim replaces whatever an earlier attempt's claim and release wrote.
+async fn record_claim(
+    db: &LocalDb,
+    id: &str,
+    reserved_memory_bytes: i64,
+    hold_claimed_ms: Option<i64>,
+) -> Result<(), String> {
+    db.execute(
+        "UPDATE run_batch_requests SET reserved_memory_bytes=?2, hold_claimed_ms=?3, \
+         hold_released_ms=NULL, alone_waited_ms=NULL WHERE request_id=?1",
+        params![id, reserved_memory_bytes, hold_claimed_ms],
+    )
+    .await
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
+/// A release ends a hold only where a claim began one.
+async fn record_release(
+    db: &LocalDb,
+    id: &str,
+    alone_waited_ms: Option<i64>,
+    at_ms: i64,
+) -> Result<(), String> {
+    db.execute(
+        "UPDATE run_batch_requests SET alone_waited_ms=?2, \
+         hold_released_ms=CASE WHEN hold_claimed_ms IS NULL THEN NULL ELSE ?3 END \
+         WHERE request_id=?1",
+        params![id, alone_waited_ms, at_ms],
     )
     .await
     .map(drop)
@@ -636,6 +737,110 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(started_ms, 150);
+    }
+
+    #[tokio::test]
+    async fn a_stated_batch_records_its_statement_charge_and_hold() {
+        use cairn_common::executor_protocol::{
+            CellCommandClass, ResourceReservation, StatedAdmission, StatedReservation,
+        };
+        const GIB: i64 = 1 << 30;
+        let orch = super::super::host_batch_testing::env().await;
+        let db = orch.db.local.clone();
+        // Apply what `writes` sends, in order, as the request's writer does.
+        let replay = |id: &'static str, writes: &dyn Fn(&Ledger)| {
+            let ledger = Ledger::default();
+            let (tx, rx) = mpsc::unbounded_channel();
+            ledger.tx.set(tx).unwrap();
+            writes(&ledger);
+            drop(ledger);
+            write_ledger(orch.clone(), db.clone(), id.into(), rx)
+        };
+        let row = |id: &'static str| {
+            db.query_one(
+                "SELECT stated_class, stated_floor_bytes, stated_exclusive, reserved_memory_bytes, \
+                 alone_waited_ms, hold_claimed_ms IS NOT NULL, hold_released_ms IS NOT NULL \
+                 FROM run_batch_requests WHERE request_id=?1",
+                (id.to_string(),),
+                |row| {
+                    Ok((
+                        row.opt_text(0)?,
+                        row.opt_i64(1)?,
+                        row.opt_i64(2)?,
+                        row.opt_i64(3)?,
+                        row.opt_i64(4)?,
+                        row.i64(5)? == 1,
+                        row.i64(6)? == 1,
+                    ))
+                },
+            )
+        };
+        // A floor raised the charge to 18 GiB, over the 12 GiB learned peak.
+        let reservation = |exclusive| ResourceReservation {
+            memory_bytes: 18 << 30,
+            measured_peak_bytes: Some(12 << 30),
+            stated: Some(StatedReservation {
+                floor_bytes: Some(18 << 30),
+                exclusive,
+            }),
+            ..ResourceReservation::default()
+        };
+
+        testing::seed(&db, "alone", "tool", "job-1", "run-1", "p", 100).await;
+        replay("alone", &|ledger| {
+            ledger.describe(Description {
+                stated: Some(StatedAdmission {
+                    class: Some(CellCommandClass::ReleaseBuild),
+                    memory_bytes: Some(18 << 30),
+                    exclusive: true,
+                }),
+                ..Description::default()
+            });
+            // A retried attempt's claim replaces the first, release and all.
+            ledger.claimed(&reservation(true));
+            ledger.released(Some(1));
+            ledger.claimed(&reservation(true));
+        })
+        .await;
+        let statement = (Some("releaseBuild".to_string()), Some(18 * GIB), Some(1));
+        let (class, floor, exclusive, reserved, waited, claimed, released) =
+            row("alone").await.unwrap();
+        assert_eq!((class, floor, exclusive), statement);
+        assert_eq!(
+            (reserved, waited, claimed, released),
+            (Some(18 * GIB), None, true, false)
+        );
+        replay("alone", &|ledger| ledger.released(Some(4_000))).await;
+        let (.., waited, claimed, released) = row("alone").await.unwrap();
+        assert_eq!((waited, claimed, released), (Some(4_000), true, true));
+
+        // Work that states only a floor holds nothing alone, so its release
+        // ends no hold.
+        testing::seed(&db, "floor", "tool", "job-1", "run-1", "p", 100).await;
+        replay("floor", &|ledger| {
+            ledger.describe(Description {
+                stated: Some(StatedAdmission {
+                    memory_bytes: Some(18 << 30),
+                    ..StatedAdmission::default()
+                }),
+                ..Description::default()
+            });
+            ledger.claimed(&reservation(false));
+            ledger.released(None);
+        })
+        .await;
+        assert_eq!(
+            row("floor").await.unwrap(),
+            (
+                None,
+                Some(18 * GIB),
+                None,
+                Some(18 * GIB),
+                None,
+                false,
+                false
+            )
+        );
     }
 
     #[test]

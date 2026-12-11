@@ -3074,12 +3074,7 @@ pub(crate) fn admission_feedback(
             ));
         }
     }
-    let waited_ms = metadata
-        .allocation
-        .as_ref()
-        .and_then(|allocation| allocation.build_jobs)
-        .and_then(|jobs| jobs.alone_waited_ms)
-        .unwrap_or(0);
+    let waited_ms = alone_waited_ms(metadata).unwrap_or(0);
     if waited_ms >= 1_000 {
         lines.push(format!(
             "Waited {} for {machine} to be alone before starting: its caller stated exclusive admission, and work admitted before it had to end first. The wait was not charged to any item's timeout.",
@@ -3136,6 +3131,18 @@ pub(crate) fn admission_feedback(
         None => {}
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// How long a completed command waited, after its cell was ready, for its
+/// machine to be alone, when its caller stated exclusive admission and it did.
+pub(crate) fn alone_waited_ms(
+    metadata: &cairn_common::executor_protocol::CellExecutionMeta,
+) -> Option<u64> {
+    metadata
+        .allocation
+        .as_ref()
+        .and_then(|allocation| allocation.build_jobs)
+        .and_then(|jobs| jobs.alone_waited_ms)
 }
 
 /// `3 m 12 s`, `40 s`.

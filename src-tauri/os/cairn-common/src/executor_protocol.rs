@@ -11326,6 +11326,12 @@ pub struct LearnedResourceEstimate {
 /// publisher was enrolled for live in the runner's fleet settings, so no
 /// executor sees either; an older executor gets nothing wrong.
 ///
+/// cairn/8945 does not move the number. Combining a batch's item statements
+/// moves into [`StatedAdmission::of_batch`], so the runner's request ledger
+/// records the same statement [`ProcessBatch::stated_admission`] computes.
+/// The combination is unchanged and nothing is serialized differently, so a
+/// runner gets nothing wrong from an older executor.
+///
 /// Version 198 (cairn/8888) lets a `run` item state the admission of work
 /// the executor cannot see inside it. [`ProcessBatchItem`] gains a defaulted
 /// `statedAdmission` ([`StatedAdmission`]), [`ResourceReservation`] a
@@ -14092,6 +14098,33 @@ impl StatedAdmission {
     /// Whether it states nothing at all.
     pub fn is_empty(&self) -> bool {
         self.class.is_none() && self.memory_bytes.is_none() && !self.exclusive
+    }
+
+    /// One batch's item statements as one: the heaviest stated class, the
+    /// floors summed over a parallel batch and the largest of a sequential
+    /// one's, and exclusive when any item is. `None` when no item stated
+    /// anything.
+    pub fn of_batch(items: impl IntoIterator<Item = Self>, sequential: bool) -> Option<Self> {
+        let stated: Vec<Self> = items
+            .into_iter()
+            .filter(|stated| !stated.is_empty())
+            .collect();
+        if stated.is_empty() {
+            return None;
+        }
+        let floors = stated.iter().filter_map(|stated| stated.memory_bytes);
+        Some(Self {
+            class: stated
+                .iter()
+                .filter_map(|stated| stated.class)
+                .reduce(CellCommandClass::heavier),
+            memory_bytes: if sequential {
+                floors.max()
+            } else {
+                floors.reduce(u64::saturating_add)
+            },
+            exclusive: stated.iter().any(|stated| stated.exclusive),
+        })
     }
 }
 
@@ -30204,32 +30237,12 @@ impl ProcessBatch {
     }
 
     /// What the batch's items stated about their admission, as one
-    /// statement: the heaviest stated class, the floors summed over a
-    /// parallel batch and the largest of a sequential one's, and exclusive
-    /// when any item is. `None` when no item stated anything.
+    /// statement ([`StatedAdmission::of_batch`]).
     pub fn stated_admission(&self) -> Option<StatedAdmission> {
-        let stated: Vec<StatedAdmission> = self
-            .items
-            .iter()
-            .filter_map(|item| item.stated_admission)
-            .filter(|stated| !stated.is_empty())
-            .collect();
-        if stated.is_empty() {
-            return None;
-        }
-        let floors = stated.iter().filter_map(|stated| stated.memory_bytes);
-        Some(StatedAdmission {
-            class: stated
-                .iter()
-                .filter_map(|stated| stated.class)
-                .reduce(CellCommandClass::heavier),
-            memory_bytes: if self.sequential {
-                floors.max()
-            } else {
-                floors.reduce(u64::saturating_add)
-            },
-            exclusive: stated.iter().any(|stated| stated.exclusive),
-        })
+        StatedAdmission::of_batch(
+            self.items.iter().filter_map(|item| item.stated_admission),
+            self.sequential,
+        )
     }
 
     /// Whether any item of this batch spawns under a fence profile, read from

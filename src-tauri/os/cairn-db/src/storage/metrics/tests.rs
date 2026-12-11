@@ -716,3 +716,236 @@ async fn the_queue_wait_p95_counts_started_placements_in_its_project_and_window(
     );
     assert!(!plan.contains("SCAN run_batch_requests"), "{plan}");
 }
+
+/// The rows of the past day's received placements, shared by the three
+/// stated-key counts (docs/metrics.md, "Caller-stated admission"): each
+/// counts its own column over every placement received.
+fn stated_batches_sql(column: &str) -> String {
+    format!(
+        "SELECT COUNT({column}) AS value, COUNT(*) AS n
+FROM run_batch_requests
+WHERE project_id = (SELECT id FROM projects WHERE key = 'cairn')
+  AND received_ms >= (unixepoch('now') - 86400) * 1000
+  AND received_ms < unixepoch('now') * 1000
+  AND COALESCE(label, '') NOT LIKE 'cairn://mcp/' || '%'
+  AND COALESCE(label, '') NOT LIKE 'cairn://models/' || '%'
+  AND COALESCE(label, '') NOT LIKE 'cairn://responses/' || '%'"
+    )
+}
+
+/// Seconds of caller-stated exclusive hold released in the past day.
+pub(crate) const STATED_EXCLUSIVE_HOLD_SECONDS_SQL: &str = "SELECT
+  COALESCE(SUM(MAX(0, hold_released_ms - hold_claimed_ms)), 0) / 1000.0 AS value,
+  COUNT(*) AS n
+FROM run_batch_requests
+WHERE project_id = (SELECT id FROM projects WHERE key = 'cairn')
+  AND hold_released_ms IS NOT NULL
+  AND hold_released_ms >= (unixepoch('now') - 86400) * 1000
+  AND hold_released_ms < unixepoch('now') * 1000";
+
+/// The floor-stating batches the memory ratios read: received the day
+/// before the past day, so their peaks are final, and measured.
+const STATED_FLOOR_ROWS: &str = "FROM run_batch_requests
+  WHERE project_id = (SELECT id FROM projects WHERE key = 'cairn')
+    AND received_ms >= (unixepoch('now') - 172800) * 1000
+    AND received_ms < (unixepoch('now') - 86400) * 1000
+    AND stated_floor_bytes IS NOT NULL
+    AND reserved_memory_bytes IS NOT NULL
+    AND peak_resident_bytes > 0";
+
+/// The nearest-rank (lower) median of `ratio` over [`STATED_FLOOR_ROWS`].
+fn stated_floor_median_sql(ratio: &str) -> String {
+    format!(
+        "SELECT COALESCE((
+  SELECT {ratio} AS ratio
+  {STATED_FLOOR_ROWS}
+  ORDER BY ratio
+  LIMIT 1 OFFSET (SELECT MAX(0, (COUNT(*) - 1) / 2) {STATED_FLOOR_ROWS})
+), 0.0) AS value,
+(SELECT COUNT(*) {STATED_FLOOR_ROWS}) AS n"
+    )
+}
+
+fn stated_floor_count_sql(condition: &str) -> String {
+    format!("SELECT COUNT(CASE WHEN {condition} THEN 1 END) AS value, COUNT(*) AS n\n{STATED_FLOOR_ROWS}")
+}
+
+async fn reading(db: &LocalDb, sql: &str) -> (Value, Value) {
+    let sql = sql.to_owned();
+    db.read(move |conn| {
+        let sql = sql.clone();
+        Box::pin(async move {
+            let mut rows = conn.query(&sql, ()).await?;
+            let row = rows.next().await?.unwrap();
+            let reading = (row.get_value(0)?, row.get_value(1)?);
+            assert!(rows.next().await?.is_none(), "one row");
+            Ok(reading)
+        })
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn the_stated_admission_metrics_read_their_own_columns_and_windows() {
+    const GIB: i64 = 1 << 30;
+    let db = migrated_test_db("metrics-stated-admission.db").await;
+    db.execute_script(
+        "INSERT INTO workspaces (id,name,created_at,updated_at) VALUES ('w','W',1,1);
+         INSERT INTO projects (id,workspace_id,name,key,repo_path,created_at,updated_at)
+             VALUES ('pc','w','cairn','cairn','/tmp/c',1,1);
+         INSERT INTO projects (id,workspace_id,name,key,repo_path,created_at,updated_at)
+             VALUES ('po','w','other','other','/tmp/o',1,1);",
+    )
+    .await
+    .unwrap();
+    let now = chrono::Utc::now().timestamp() * 1_000;
+    let day = 86_400_000;
+    let row = |id: &str, project: &str, received: i64, columns: &[(&str, String)]| {
+        let names: String = columns.iter().map(|(name, _)| format!(",{name}")).collect();
+        let values: String = columns
+            .iter()
+            .map(|(_, value)| format!(",{value}"))
+            .collect();
+        format!(
+            "INSERT INTO run_batch_requests (request_id,job_id,run_id,project_id,received_ms{names}) \
+             VALUES ('{id}','j','r','{project}',{received}{values});"
+        )
+    };
+    let v = |value: i64| value.to_string();
+    let rows = [
+        // The past day: one states every key, one only a floor, one nothing.
+        row(
+            "all",
+            "pc",
+            now - 60_000,
+            &[
+                ("stated_class", "'releaseBuild'".into()),
+                ("stated_floor_bytes", v(18 * GIB)),
+                ("stated_exclusive", v(1)),
+                ("hold_claimed_ms", v(now - 100_000)),
+                ("hold_released_ms", v(now - 40_000)),
+            ],
+        ),
+        row(
+            "floor",
+            "pc",
+            now - 60_000,
+            &[("stated_floor_bytes", v(GIB))],
+        ),
+        row("none", "pc", now - 60_000, &[]),
+        // Not placements, another project, and a receipt before the day.
+        row(
+            "mcp",
+            "pc",
+            now - 60_000,
+            &[("label", "'cairn://mcp/axon/click'".into())],
+        ),
+        row("other", "po", now - 60_000, &[("stated_exclusive", v(1))]),
+        // A hold counts on the day it is released, whenever it was received;
+        // one released before the day, or never, does not.
+        row(
+            "long",
+            "pc",
+            now - 3 * day,
+            &[
+                ("stated_exclusive", v(1)),
+                ("hold_claimed_ms", v(now - 20_000)),
+                ("hold_released_ms", v(now - 10_000)),
+            ],
+        ),
+        row(
+            "old",
+            "pc",
+            now - 3 * day,
+            &[
+                ("stated_exclusive", v(1)),
+                ("hold_claimed_ms", v(now - 2 * day - 5_000)),
+                ("hold_released_ms", v(now - 2 * day)),
+            ],
+        ),
+        row(
+            "open",
+            "pc",
+            now - 3 * day,
+            &[
+                ("stated_exclusive", v(1)),
+                ("hold_claimed_ms", v(now - 1_000)),
+            ],
+        ),
+    ];
+    db.execute_script(rows.concat()).await.unwrap();
+    for (column, stated) in [
+        ("stated_class", 1),
+        ("stated_floor_bytes", 2),
+        ("stated_exclusive", 1),
+    ] {
+        assert_eq!(
+            reading(&db, &stated_batches_sql(column)).await,
+            (Value::Integer(stated), Value::Integer(3)),
+            "{column}"
+        );
+    }
+    assert_eq!(
+        reading(&db, STATED_EXCLUSIVE_HOLD_SECONDS_SQL).await,
+        (Value::Real(70.0), Value::Integer(2))
+    );
+
+    let floor = |id: &str, received: i64, floor: i64, reserved: i64, peak: Option<i64>| {
+        let mut columns = vec![
+            ("stated_floor_bytes", v(floor * GIB)),
+            ("reserved_memory_bytes", v(reserved * GIB)),
+        ];
+        columns.extend(peak.map(|peak| ("peak_resident_bytes", v(peak * GIB))));
+        row(id, "pc", received, &columns)
+    };
+    let floors = [
+        // Over four times its peak, under a quarter of it, and on it.
+        floor("over", now - day - day / 2, 16, 16, Some(2)),
+        floor("under", now - day - day / 2, 1, 10, Some(8)),
+        floor("even", now - day - day / 2, 4, 6, Some(4)),
+        // Unmeasured, and too recent for its peak to be final.
+        floor("unmeasured", now - day - day / 2, 4, 4, None),
+        floor("recent", now - 60_000, 100, 100, Some(1)),
+    ];
+    db.execute_script(floors.concat()).await.unwrap();
+    let floor_ratio = "stated_floor_bytes * 1.0 / peak_resident_bytes";
+    let reserved_ratio = "reserved_memory_bytes * 1.0 / peak_resident_bytes";
+    assert_eq!(
+        reading(&db, &stated_floor_median_sql(floor_ratio)).await,
+        (Value::Real(1.0), Value::Integer(3))
+    );
+    assert_eq!(
+        reading(&db, &stated_floor_median_sql(reserved_ratio)).await,
+        (Value::Real(1.5), Value::Integer(3))
+    );
+    for condition in [
+        "stated_floor_bytes > 4 * peak_resident_bytes",
+        "peak_resident_bytes > 4 * stated_floor_bytes",
+    ] {
+        assert_eq!(
+            reading(&db, &stated_floor_count_sql(condition)).await,
+            (Value::Integer(1), Value::Integer(3)),
+            "{condition}"
+        );
+    }
+
+    for (sql, index) in [
+        (
+            stated_batches_sql("stated_exclusive"),
+            "idx_run_batch_requests_project_received",
+        ),
+        (
+            STATED_EXCLUSIVE_HOLD_SECONDS_SQL.to_owned(),
+            "idx_run_batch_requests_project_hold",
+        ),
+        (
+            stated_floor_median_sql(floor_ratio),
+            "idx_run_batch_requests_project_received",
+        ),
+    ] {
+        let plan = query_plan(&db, &sql, Vec::new()).await;
+        assert!(plan.contains(index), "{plan}");
+        assert!(!plan.contains("SCAN run_batch_requests"), "{plan}");
+    }
+}

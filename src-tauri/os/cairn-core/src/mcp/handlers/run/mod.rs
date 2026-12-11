@@ -8468,6 +8468,15 @@ async fn prepare_and_run_batch(
             .executor
             .as_ref()
             .and_then(|selector| serde_json::to_string(selector).ok()),
+        stated: cairn_common::executor_protocol::StatedAdmission::of_batch(
+            resolved.iter().filter_map(|(_, spec)| match spec {
+                Ok(RunSpec::Shell { admission, .. } | RunSpec::Script { admission, .. }) => {
+                    *admission
+                }
+                _ => None,
+            }),
+            sequential,
+        ),
     });
 
     // The node scratch: this batch's `$TMPDIR` wherever it lands. Resolved
@@ -12658,6 +12667,21 @@ impl BatchControl {
     }
 
     /// Accept in the same poll that observed the completed bind, before Granted.
+    /// A machine claimed this batch at `reservation`
+    /// ([`ledger::Ledger::claimed`]).
+    pub(crate) fn record_claim(
+        &self,
+        reservation: &cairn_common::executor_protocol::ResourceReservation,
+    ) {
+        self.ledger.claimed(reservation);
+    }
+
+    /// The claimed attempt's result reached the runner
+    /// ([`ledger::Ledger::released`]).
+    pub(crate) fn record_release(&self, alone_waited_ms: Option<u64>) {
+        self.ledger.released(alone_waited_ms);
+    }
+
     pub(crate) fn accept_grant(&self) {
         let pending = self
             .pending_grant

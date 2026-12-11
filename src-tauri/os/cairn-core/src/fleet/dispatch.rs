@@ -3901,6 +3901,7 @@ impl Fleet {
             match answer {
                 OfferAnswer::Claimed => {
                     if let Some(control) = binding.as_ref() {
+                        control.record_claim(&attempt_request.resource_reservation);
                         // A claim reserves the machine's resources, but confers no
                         // permission to execute until the branch is bound.
                         let horizon = std::time::Duration::from_millis(
@@ -4384,6 +4385,18 @@ impl Fleet {
                 (silence.outcome(&key, executor_name), true, Some(abandoned))
             }
         };
+        // Only the machine's own answer is sent after it released the work;
+        // a wait the runner ended says nothing about when the hold ended.
+        if !ended_by_runner && abandoned_grant.is_none() {
+            if let Some(control) = binding.as_ref() {
+                control.record_release(match &outcome {
+                    CellOutcome::Completed { metadata, .. } => {
+                        super::selection::alone_waited_ms(metadata)
+                    }
+                    _ => None,
+                });
+            }
+        }
         // An answered wait is not publication: the batch's durable settlement
         // owns ResultAck, which retires the object grant. Only a wait ending
         // without an answer has lost the attempt here.
