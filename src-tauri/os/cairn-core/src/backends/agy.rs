@@ -200,13 +200,10 @@ impl AgentBackend for AgyBackend {
         }
 
         let workspace = crate::workspace::instructions::read_workspace_instructions();
-        let project = crate::workspace::instructions::read_project_instructions(
-            std::path::Path::new(&config.working_dir),
-        );
         let segments = assemble_prompt_segments(
             &crate::system_prompt::cairn_system_prompt(config.prompt_profile),
             workspace.as_deref(),
-            project.as_deref(),
+            config.project_instructions.as_deref(),
             config.system_prompt_content.as_deref(),
             config.system_prompt_dynamic_tail.as_deref(),
         );
@@ -499,10 +496,8 @@ fn agy_home() -> Result<AgyHome, String> {
 }
 
 /// agy's working directory: its own directory inside the run's residence.
-/// agy reads `.agents/` from its working directory, and project instructions
-/// are read from `AGENTS.md` in the residence itself; keeping agy's files a
-/// level down means nothing Cairn writes for agy is ever read back as the
-/// next launch's project instructions.
+/// agy reads `.agents/` from its working directory, so the files Cairn writes
+/// for agy stay apart from the rest of the residence the run shares.
 fn agy_residence(working_dir: &str) -> String {
     std::path::Path::new(working_dir)
         .join("agy")
@@ -1116,40 +1111,6 @@ mod tests {
         assert!(cairn_common::paths::agy_home().ends_with(cairn_common::paths::AGY_HOME_DIR));
     }
 
-    /// What a launch writes for agy is the assembled prompt; read back as
-    /// project instructions it would compound into every later launch's
-    /// prompt.
-    #[test]
-    fn a_launchs_files_are_never_read_back_as_project_instructions() {
-        let residence = tempfile::tempdir().unwrap();
-        let working_dir = residence.path().to_string_lossy().into_owned();
-        let files = cairn_models::session::agy::launch::residence_files(
-            &agy_residence(&working_dir),
-            "the whole assembled prompt",
-            &cairn_models::session::mcp::McpServers::new(Vec::new()).unwrap(),
-            &BTreeMap::new(),
-            &AgyHome {
-                private: "/h/.cairn/agy-home".to_string(),
-                runner_home: "/h".to_string(),
-                cairn_home: "/h/.cairn".to_string(),
-            },
-        )
-        .unwrap();
-        for file in files {
-            std::fs::create_dir_all(&file.dir).unwrap();
-            std::fs::write(
-                std::path::Path::new(&file.dir).join(&file.name),
-                file.contents,
-            )
-            .unwrap();
-        }
-
-        assert_eq!(
-            crate::workspace::instructions::read_project_instructions(residence.path()),
-            None
-        );
-    }
-
     #[test]
     fn a_quota_waits_only_on_a_future_reset_agy_printed() {
         let hold = refusal_hold(
@@ -1675,6 +1636,7 @@ mod tests {
             opening_author: cairn_models::interface::session::InputAuthor::Operator,
             system_prompt_content: None,
             system_prompt_dynamic_tail: None,
+            project_instructions: None,
             model: Some(crate::models::Model::new("gemini-4-neon")),
             session_start: super::super::SessionStart::New {
                 session_id: "sess-ref".to_string(),
@@ -2053,6 +2015,7 @@ mod tests {
             opening_author: cairn_models::interface::session::InputAuthor::Operator,
             system_prompt_content: None,
             system_prompt_dynamic_tail: None,
+            project_instructions: None,
             model: Some(crate::models::Model::new("gemini-4-neon")),
             session_start: super::super::SessionStart::New {
                 session_id: "sess-successor".to_string(),

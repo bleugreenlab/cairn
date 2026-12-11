@@ -1405,6 +1405,8 @@ pub(crate) struct ClaudeOpenConfig {
     pub(crate) prompt_profile: crate::system_prompt::PromptProfile,
     pub(crate) system_prompt_content: Option<String>,
     pub(crate) system_prompt_dynamic_tail: Option<String>,
+    /// The project segment's body, read at launch ([`SessionConfig::project_instructions`]).
+    pub(crate) project_instructions: Option<String>,
 }
 
 impl ClaudeOpenConfig {
@@ -1425,6 +1427,7 @@ impl ClaudeOpenConfig {
             prompt_profile: config.prompt_profile,
             system_prompt_content: config.system_prompt_content.clone(),
             system_prompt_dynamic_tail: config.system_prompt_dynamic_tail.clone(),
+            project_instructions: config.project_instructions.clone(),
         }
     }
 
@@ -1433,16 +1436,14 @@ impl ClaudeOpenConfig {
     /// --system-prompt-file, fully replacing CC's default. The file bytes equal
     /// the persisted segment concatenation exactly. Project/local CLAUDE.md
     /// native memory is suppressed via --setting-sources user in the CLI args,
-    /// so the project instruction layer reaches Claude exactly once.
+    /// so the project instruction layer reaches Claude only as this `project`
+    /// segment.
     pub(crate) fn prompt_segments(&self) -> Vec<crate::orchestrator::session::PromptSegment> {
         let workspace_instructions = crate::workspace::instructions::read_workspace_instructions();
-        let project_instructions = crate::workspace::instructions::read_project_instructions(
-            std::path::Path::new(&self.working_dir),
-        );
         assemble_prompt_segments(
             &crate::system_prompt::cairn_system_prompt(self.prompt_profile),
             workspace_instructions.as_deref(),
-            project_instructions.as_deref(),
+            self.project_instructions.as_deref(),
             self.system_prompt_content.as_deref(),
             self.system_prompt_dynamic_tail.as_deref(),
         )

@@ -163,6 +163,7 @@ pub(in crate::backends) fn session_config(model: &str) -> SessionConfig {
         opening_author: cairn_models::interface::session::InputAuthor::Operator,
         system_prompt_content: None,
         system_prompt_dynamic_tail: None,
+        project_instructions: None,
         model: Some(model.into()),
         session_start: SessionStart::New {
             session_id: SESSION_ID.to_string(),

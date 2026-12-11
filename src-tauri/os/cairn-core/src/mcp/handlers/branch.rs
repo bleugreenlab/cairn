@@ -36,6 +36,28 @@ pub async fn resolve_current_for_read(
     request: &McpCallbackRequest,
 ) -> Result<BranchResolution, String> {
     let (run, db) = super::run_context::lookup_run_routed(&orch.db, request).await?;
+    resolve_run_coordinate(orch, run, db).await
+}
+
+/// [`resolve_current_for_read`] for a run named by id rather than by an agent
+/// request: what a launch reads the project's own content at, before the run's
+/// session exists to ask.
+pub(crate) async fn resolve_current_for_run(
+    orch: &Orchestrator,
+    run_id: &str,
+) -> Result<BranchResolution, String> {
+    let db = crate::execution::routing::routing_db_for_id(&orch.db, run_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let run = super::run_context::lookup_run_by_id(&db, run_id).await?;
+    resolve_run_coordinate(orch, run, db).await
+}
+
+async fn resolve_run_coordinate(
+    orch: &Orchestrator,
+    run: super::RunContext,
+    db: std::sync::Arc<crate::storage::LocalDb>,
+) -> Result<BranchResolution, String> {
     let project = project_context_by_id_in_db(&db, &orch.config_dir, &run.project_id).await?;
     let job_id = run.job_id.clone();
     let coordinates = db

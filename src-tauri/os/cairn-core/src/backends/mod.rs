@@ -180,6 +180,12 @@ pub struct SessionConfig {
     /// `system_prompt_content`; used only to split the agent content into a static
     /// head and the inlined dynamic tail when recording the segment boundary map.
     pub(crate) system_prompt_dynamic_tail: Option<String>,
+    /// The body of the `project` prompt segment: the repository-root
+    /// `AGENTS.md` at the run's coordinate, read from the store once per launch
+    /// (`workspace::instructions::project_instructions_for_launch`). Every
+    /// backend assembles from this; none reads `working_dir`, which is a
+    /// scratch residence and never a checkout.
+    pub(crate) project_instructions: Option<String>,
     /// Resolved model (job > agent > workspace default)
     pub(crate) model: Option<Model>,
     /// Explicit session start semantics for this backend invocation.

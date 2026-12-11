@@ -466,9 +466,6 @@ impl AgentBackend for CodexBackend {
         let unclaimed = UnclaimedServer(Some(client));
 
         let workspace_instructions = crate::workspace::instructions::read_workspace_instructions();
-        let project_instructions = crate::workspace::instructions::read_project_instructions(
-            std::path::Path::new(&config.working_dir),
-        );
         // Assemble the uniform segment stack once, then derive Codex's two
         // payloads by slicing it: baseInstructions = cairn + workspace + project,
         // developerInstructions = agent + orientation. Sent and persisted bytes
@@ -476,7 +473,7 @@ impl AgentBackend for CodexBackend {
         let prompt_segments = assemble_prompt_segments(
             &crate::system_prompt::cairn_system_prompt(config.prompt_profile),
             workspace_instructions.as_deref(),
-            project_instructions.as_deref(),
+            config.project_instructions.as_deref(),
             config.system_prompt_content.as_deref(),
             config.system_prompt_dynamic_tail.as_deref(),
         );
@@ -1082,13 +1079,10 @@ fn start_pooled_call(config: SessionConfig, orch: &Orchestrator) -> Result<(), S
     })?;
 
     let workspace_instructions = crate::workspace::instructions::read_workspace_instructions();
-    let project_instructions = crate::workspace::instructions::read_project_instructions(
-        std::path::Path::new(&config.working_dir),
-    );
     let prompt_segments = assemble_prompt_segments(
         &crate::system_prompt::cairn_system_prompt(config.prompt_profile),
         workspace_instructions.as_deref(),
-        project_instructions.as_deref(),
+        config.project_instructions.as_deref(),
         config.system_prompt_content.as_deref(),
         config.system_prompt_dynamic_tail.as_deref(),
     );

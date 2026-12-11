@@ -1108,6 +1108,7 @@ pub(crate) fn held_open_config(
             prompt_profile: Default::default(),
             system_prompt_content: None,
             system_prompt_dynamic_tail: None,
+            project_instructions: None,
         },
         segments,
     ))

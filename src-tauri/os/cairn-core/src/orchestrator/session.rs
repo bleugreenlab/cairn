@@ -2530,8 +2530,9 @@ impl PromptSegment {
 /// when `dynamic_tail` is a non-empty suffix of `agent`.
 ///
 /// `cairn` is the Cairn base prompt (always first). `workspace` is the raw
-/// `~/.cairn/AGENTS.md` body and `project` the raw run repo-root `AGENTS.md`
-/// body (each header is added here). `agent` is the full agent role content;
+/// `~/.cairn/AGENTS.md` body and `project` the raw repository-root `AGENTS.md`
+/// body at the run's coordinate, read from the store at launch (each header is
+/// added here). `agent` is the full agent role content;
 /// when `dynamic_tail` does not apply, the whole agent content stays one static
 /// segment (still correct, just less dedup).
 pub(crate) fn assemble_prompt_segments(
@@ -3472,6 +3473,9 @@ pub fn start_agent_session(
         clear_native_goal: !constrain_output_natively && db_context.clear_native_goal,
         system_prompt_content,
         system_prompt_dynamic_tail,
+        project_instructions: crate::workspace::instructions::project_instructions_for_launch(
+            orch, run_id,
+        ),
         model: effective_model,
         session_start,
         mcp,

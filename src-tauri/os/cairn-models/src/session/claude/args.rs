@@ -68,9 +68,10 @@ pub fn build_claude_args(config: &ClaudeArgsConfig) -> Vec<String> {
         // project/local CLAUDE.md memory. That native memory is injected as
         // context OUTSIDE the system prompt, so it would not appear in the
         // persisted `system:prompt` segments and would double-feed the project
-        // instructions Cairn now assembles itself (the `project` segment). Cairn
-        // owns that layer and supplies hooks via --settings and MCP via
-        // --mcp-config, so project/local sources are pure redundancy. Verified
+        // instructions Cairn assembles itself (the `project` segment, read from
+        // the store at the run's coordinate). Cairn owns that layer and supplies
+        // hooks via --settings and MCP via --mcp-config, so project/local
+        // sources are pure redundancy. Verified
         // against the Claude CLI: `--setting-sources user` suppresses a
         // project-local CLAUDE.md while leaving --mcp-config attachment and
         // user-level auth/settings intact (unlike --bare/--safe-mode, which also
@@ -380,8 +381,9 @@ mod tests {
     #[test]
     fn test_setting_sources_restricted_to_user() {
         // Project/local CLAUDE.md memory must not be natively auto-loaded: Cairn
-        // assembles the project segment itself, and native memory would be
-        // injected outside the persisted system-prompt segments.
+        // assembles the project segment itself from the repository's AGENTS.md,
+        // and native memory would be injected outside the persisted
+        // system-prompt segments.
         let args = build_claude_args(&base_config());
         let idx = args
             .iter()

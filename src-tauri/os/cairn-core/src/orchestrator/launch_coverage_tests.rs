@@ -55,6 +55,9 @@ const OPENROUTER_KEY: &str = "sk-or-coverage-key";
 const OPENCODE_KEY: &str = "sk-oc-coverage-key";
 const TYPESAFE_KEY: &str = "ts-coverage-key";
 const WAIT: Duration = Duration::from_secs(20);
+/// The project instructions every coverage launch carries, which each
+/// backend's recorded launch prompt must hold as its `project` segment.
+const PROJECT_DOCTRINE: &str = "Coverage project doctrine, read from the store at launch.";
 
 /// The coverage deployment's model, by the real name runs name it by.
 const INFERENCE_MODEL: &str = "coverage/Coverage-Chat";
@@ -948,6 +951,9 @@ pub(crate) fn config(
         opening_author: cairn_models::interface::session::InputAuthor::Operator,
         system_prompt_content: None,
         system_prompt_dynamic_tail: None,
+        // A launch's project segment as the store read it. `working_dir` is
+        // not a checkout and holds no AGENTS.md: assembly must not look there.
+        project_instructions: Some(PROJECT_DOCTRINE.to_string()),
         model: Some(Model::new(model)),
         session_start: SessionStart::New {
             session_id: session_id.to_string(),
@@ -1100,6 +1106,10 @@ async fn every_catalog_provider_launches_through_the_facet() {
         for call in &plan.launch {
             recorder.wait_for(call);
         }
+        // Every backend assembles the project segment from the launch's
+        // instructions, whatever its working directory holds.
+        wait_for_events(&orch, &run_id, "system:prompt", PROJECT_DOCTRINE).await;
+        wait_for_events(&orch, &run_id, "system:prompt", r#""kind":"project""#).await;
 
         if let Some(provider) = plan.warm {
             let state = orch.process_state.clone();
@@ -2870,6 +2880,7 @@ async fn a_held_claude_replacement_delivers_its_correction_once_through_the_actu
             prompt_profile: Default::default(),
             system_prompt_content: None,
             system_prompt_dynamic_tail: None,
+            project_instructions: None,
         };
         let key = crate::backends::claude_held::HeldKey {
             operation_id: operation.to_string(),

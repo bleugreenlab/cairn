@@ -148,6 +148,13 @@ fn render_codex_config_toml(model_catalog_toml: &str) -> String {
 # default), which would cut a model door's reply from `mcp__cairn__run` short;
 # Cairn's own composer decides what a result shows. Codex counts 4 bytes a token.
 tool_output_token_limit = {tool_output_token_limit}
+# Turn off Codex's native AGENTS.md discovery. Codex would otherwise walk up
+# from the session's cwd to the nearest `.git` and inject every AGENTS.md on
+# the way as user instructions, outside the persisted prompt. Cairn assembles
+# the workspace and project instructions into baseInstructions itself, so this
+# path could only deliver them twice. A zero budget stops the loader before it
+# walks (codex `core/src/agents_md.rs`, load_project_instructions).
+project_doc_max_bytes = 0
 [features]
 goals = true
 # Disable Codex's ChatGPT Apps/Connectors subsystem. It is on by default for
@@ -463,6 +470,20 @@ mod tests {
                 .and_then(toml::Value::as_bool),
             Some(false),
             "config must set `plugins = false` under [features], got:\n{config}"
+        );
+    }
+
+    #[test]
+    fn test_codex_config_disables_native_agents_md_discovery() {
+        // Cairn's baseInstructions already carry the workspace and project
+        // AGENTS.md; a native walk that found either would deliver it twice.
+        // The key is top-level, so it must precede the first table.
+        let config = render_codex_config_toml("");
+        let parsed: toml::Table = toml::from_str(&config).expect("config is TOML");
+        assert_eq!(
+            parsed["project_doc_max_bytes"].as_integer(),
+            Some(0),
+            "{config}"
         );
     }
 
