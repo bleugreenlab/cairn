@@ -150,18 +150,97 @@ pub(crate) fn room_wait_clause(status: &crate::fleet::CheckCandidateStatus) -> O
     })
 }
 
+/// What keeps the work off a machine that is neither waiting on its room nor
+/// refusing or not offered it, without the machine's name: a stale link, an
+/// absence, or a better machine the work waits for. `None` for every other
+/// status.
+fn held_off_clause(status: &crate::fleet::CheckCandidateStatus) -> Option<String> {
+    use crate::fleet::CheckCandidateStatus;
+    Some(match status {
+        CheckCandidateStatus::LinkStale { since_unix_ms } => {
+            format!("link stale since {}", clock_utc(*since_unix_ms))
+        }
+        CheckCandidateStatus::Away { sentence, .. } => format!("away for now: {sentence}"),
+        CheckCandidateStatus::WaitsFor {
+            executor_name,
+            room_seq,
+            first_room,
+        } => match first_room {
+            Some((remaining_ms, reason, until_unix_ms)) => format!(
+                "its room #{room_seq} fits; waiting up to {} s more for {executor_name}, preferred for {reason}; preference ends at {}",
+                remaining_ms.div_ceil(1_000),
+                clock_utc(*until_unix_ms),
+            ),
+            None => format!(
+                "its room #{room_seq} fits, but the work waits for {executor_name}, which could hold it and ranks ahead on memory"
+            ),
+        },
+        _ => return None,
+    })
+}
+
+/// The pin a queued request waits under, and the machines it keeps the work
+/// off, as one clause.
+fn pinned_clause(pin: &crate::fleet::PinnedPlacement) -> String {
+    match pin.passed_over.as_slice() {
+        [] => format!("pinned to {}", pin.executor_name),
+        names => format!(
+            "pinned to {}, so not offered to {}",
+            pin.executor_name,
+            names.join(", ")
+        ),
+    }
+}
+
+/// Where a queued request stands with one machine, for that machine's own
+/// placement page: its refusal, the runner's reason for not offering it, the
+/// pin that keeps the work off it, or what its room wait is. `None` when the
+/// account does not name the machine at all.
+pub fn describe_machine_standing(
+    account: &crate::fleet::CheckPlacementAccount,
+    executor_name: &str,
+) -> Option<String> {
+    use crate::fleet::CheckCandidateStatus;
+    if let Some(pin) = account
+        .pinned
+        .as_ref()
+        .filter(|pin| pin.passed_over.iter().any(|name| name == executor_name))
+    {
+        return Some(format!(
+            "not offered it: the request is pinned to {}",
+            pin.executor_name
+        ));
+    }
+    let machine = account
+        .machines
+        .iter()
+        .find(|machine| machine.executor_name == executor_name)?;
+    Some(match &machine.status {
+        CheckCandidateStatus::Declined(decline) => {
+            format!("refused it: {}", describe_decline(decline))
+        }
+        CheckCandidateStatus::NotOffered(reason) => {
+            format!("not offered it: {}", reason.describe())
+        }
+        status => room_wait_clause(status)
+            .or_else(|| held_off_clause(status))
+            .unwrap_or_default(),
+    })
+}
+
 /// Where a queued request stands with every machine, so a wait whose
 /// machines have no room, have said nothing yet, or are away says which,
-/// and silence never reads as a lack of room. A refusal under a room the
-/// machine has since replaced is told as superseded, never as the reason
-/// now. A decline from a machine the account does not name (one since
-/// detached) is still told, as earlier.
+/// and silence never reads as a lack of room. Every machine the account
+/// names is told: a pinned request leads with its pin and the machines the
+/// pin keeps it off. A refusal under a room the machine has since replaced
+/// is told as superseded, never as the reason now. A decline from a machine
+/// the account does not name (one since detached) is still told, as
+/// earlier.
 pub(super) fn describe_placement_account(
     account: &crate::fleet::CheckPlacementAccount,
     declines: &[crate::fleet::CheckDispatchDecline],
 ) -> String {
     use crate::fleet::CheckCandidateStatus;
-    use cairn_common::executor_protocol::PlacementRejectionReason;
     let mut offered = Vec::new();
     let mut declined = Vec::new();
     let mut each = Vec::new();
@@ -182,7 +261,9 @@ pub(super) fn describe_placement_account(
         }
         let wait = room_wait_clause(&machine.status);
         match &machine.status {
-            CheckCandidateStatus::Offered => offered.push(format!("offered to {placed_name}, unanswered")),
+            CheckCandidateStatus::Offered => {
+                offered.push(format!("offered to {placed_name}, unanswered"))
+            }
             CheckCandidateStatus::Declined(decline) => declined.push(decline.clone()),
             CheckCandidateStatus::OfferUndelivered { .. }
             | CheckCandidateStatus::NoRoomFits { .. }
@@ -196,28 +277,15 @@ pub(super) fn describe_placement_account(
             CheckCandidateStatus::HoldingRoom { .. } | CheckCandidateStatus::HoldLost { .. } => {
                 each.push(format!("{placed_name} {}", wait.unwrap_or_default()))
             }
-            CheckCandidateStatus::LinkStale { since_unix_ms } => each.push(format!(
-                "{name}: link stale since {}",
-                clock_utc(*since_unix_ms)
+            CheckCandidateStatus::LinkStale { .. } | CheckCandidateStatus::WaitsFor { .. } => each
+                .push(format!(
+                    "{name}: {}",
+                    held_off_clause(&machine.status).unwrap_or_default()
+                )),
+            CheckCandidateStatus::Away { .. } => each.push(format!(
+                "{placed_name}: {}",
+                held_off_clause(&machine.status).unwrap_or_default()
             )),
-            CheckCandidateStatus::Away { sentence, .. } => {
-                each.push(format!("{placed_name}: away for now: {sentence}"))
-            }
-            CheckCandidateStatus::WaitsFor {
-                executor_name,
-                room_seq,
-                first_room,
-            } => each.push(match first_room {
-                Some((remaining_ms, reason, until_unix_ms)) => format!(
-                    "{name}: its room #{room_seq} fits; waiting up to {} s more for {executor_name}, preferred for {reason}; preference ends at {}",
-                    remaining_ms.div_ceil(1_000),
-                    clock_utc(*until_unix_ms),
-                ),
-                None => format!(
-                    "{name}: its room #{room_seq} fits, but the work waits for {executor_name}, which could hold it and ranks ahead on memory"
-                ),
-            }),
-            CheckCandidateStatus::NotOffered(PlacementRejectionReason::CadenceTurn { .. }) => {}
             CheckCandidateStatus::NotOffered(reason) => {
                 let why = reason.describe();
                 match not_offered.iter_mut().find(|(told, _)| *told == why) {
@@ -237,7 +305,8 @@ pub(super) fn describe_placement_account(
         })
         .map(describe_decline)
         .collect();
-    let mut clauses = offered;
+    let mut clauses: Vec<String> = account.pinned.iter().map(pinned_clause).collect();
+    clauses.extend(offered);
     clauses.extend(account.machines.iter().flat_map(|machine| {
         machine
             .unreadable_memory

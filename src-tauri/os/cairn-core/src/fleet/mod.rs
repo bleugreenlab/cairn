@@ -494,8 +494,27 @@ pub struct CheckPlacementAccount {
     pub(crate) request_id: String,
     pub(crate) attempt_id: String,
     /// Every machine the request may run on, then every machine it is kept
-    /// off, each once.
+    /// off, each once. A machine kept off only by the request's pin is not
+    /// here but in [`Self::pinned`].
     pub(crate) machines: Vec<CheckPlacementCandidate>,
+    /// The machine the request is pinned to, when it is, and the machines
+    /// the pin alone keeps it off.
+    pub(crate) pinned: Option<PinnedPlacement>,
+}
+
+/// A pinned request's one machine and the machines it is never offered to
+/// because of the pin. Those machines are not candidates and a decision does
+/// not record them, but the account names them: an agent that asked for
+/// "any Mac" and sees only its home's room named cannot otherwise tell a
+/// busy fleet from a pin (cairn/8815).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PinnedPlacement {
+    /// The pinned machine's public name.
+    pub(crate) executor_name: String,
+    /// Public names of the machines that pass what the request asked for
+    /// (its selector, fence and verdict platforms) and are rejected only
+    /// because the work is pinned elsewhere, in executor-id order.
+    pub(crate) passed_over: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

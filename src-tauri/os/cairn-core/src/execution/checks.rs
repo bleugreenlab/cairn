@@ -193,8 +193,8 @@ use render::{
     tail, write_check_attributions,
 };
 pub use render::{
-    describe_decline, describe_queued_hold, format_check_summary, lane_breaker_sentence,
-    suppressed_check_message,
+    describe_decline, describe_machine_standing, describe_queued_hold, format_check_summary,
+    lane_breaker_sentence, suppressed_check_message,
 };
 #[cfg(test)]
 use write_wave::{

@@ -7397,6 +7397,13 @@ pub struct LearnedResourceEstimate {
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
 ///
+/// cairn/8815 does not move the number. The runner's account of a queued
+/// request now names the machine a pinned request is pinned to and the
+/// machines that pin alone keeps it off, and renders a recorded
+/// [`PlacementRejectionReason::CadenceTurn`] instead of dropping it. The
+/// account is built and read in the runner only; no frame, and no field an
+/// executor reads or sends, changes.
+///
 /// cairn/8764 does not move the number. The executor names a command's cell
 /// temp `t<12 hex>` instead of `cairn-cell-tmp-<uuid>`. The directory is made,
 /// exported as `CAIRN_CELL_TMPDIR`, and removed by the executor alone; no frame
@@ -29060,6 +29067,11 @@ pub enum PlacementRejectionReason {
     /// machine's answer: interactive work and other such lanes are offered as
     /// before, and nothing running is displaced. Waited for like a decline;
     /// the machine is offered this work once the lane has had its turn.
+    ///
+    /// No longer recorded: since the room-driven dispatcher (cairn/7303) a
+    /// cadence lane takes its turn through its seat, not by withholding
+    /// offers. Kept so decisions journaled before then still decode, and
+    /// rendered as any other reason when one is read.
     CadenceTurn {
         check: String,
         platform: String,

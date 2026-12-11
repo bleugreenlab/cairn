@@ -409,6 +409,15 @@ fn drain_sentence(
     format!("{name} held from new admission: {}", held.join(", "))
 }
 
+/// An entry's account rows, and the machines its pin alone keeps it off.
+struct AccountRows {
+    rows: Vec<MachineRow>,
+    /// Public names of the machines rejected only because the work is
+    /// pinned elsewhere. Not rows: a decision does not record them, and a
+    /// pinned placement would otherwise record every other machine.
+    pinned_elsewhere: Vec<String>,
+}
+
 /// Every machine's row of `entry_id`'s account: the machines it may run on
 /// in executor-id order, then the ones it is kept off. `declines` and
 /// `offered_to` are the queue's, read before the placing lock was taken.
@@ -421,7 +430,7 @@ fn account_rows(
     declines: &HashMap<String, queue::EntryDecline>,
     offered_to: Option<&str>,
     now: u64,
-) -> Option<Vec<MachineRow>> {
+) -> Option<AccountRows> {
     let pending = placing.pending.get(entry_id)?;
     let core = &placing.core;
     let candidates = core.candidates(entry_id)?;
@@ -617,14 +626,20 @@ fn account_rows(
         Ok(survey) => survey.rejected,
         Err(failure) => failure.rejected,
     };
+    let mut pinned_elsewhere = Vec::new();
     for rejection in pending.excluded.iter().chain(surveyed.iter()) {
-        // A pinned request waits on its machine alone; every other machine
-        // would say only that it is not that one.
+        if !seen.insert(rejection.executor_id.clone()) {
+            continue;
+        }
+        // A pinned request waits on its machine alone. Every other machine
+        // that passed what the request asked for says only that it is not
+        // that one, so it is named once, beside the pin, rather than as a
+        // row of its own.
         if matches!(
             rejection.reason,
             PlacementRejectionReason::PinMismatch { .. }
-        ) || !seen.insert(rejection.executor_id.clone())
-        {
+        ) {
+            pinned_elsewhere.push(rejection.executor_name.clone());
             continue;
         }
         let machine = connections.get(&rejection.executor_id);
@@ -661,7 +676,10 @@ fn account_rows(
             },
         });
     }
-    Some(rows)
+    Some(AccountRows {
+        rows,
+        pinned_elsewhere,
+    })
 }
 
 /// What one entry needs on the machines it may run on.
@@ -1352,6 +1370,7 @@ impl Fleet {
                     offered_to.as_deref(),
                     now,
                 )
+                .map(|account| account.rows)
                 .unwrap_or_default()
                 .into_iter()
                 .map(|row| row.recorded(now))
@@ -2155,6 +2174,7 @@ impl Fleet {
             None,
             now,
         )
+        .map(|account| account.rows)
         .unwrap_or_default();
         #[cfg(any(test, feature = "test-utils"))]
         if let Some(capture) = &placing.candidate_capture {
@@ -2281,11 +2301,11 @@ impl Fleet {
         now_unix_ms: u64,
     ) -> Option<CheckPlacementAccount> {
         let unattached = self.unattached_enrolled_remotes();
-        let (request_id, attempt_id, rows) = {
+        let (request_id, attempt_id, rows, pinned) = {
             let connections = self.lock_connections();
             let placing = self.lock_placing();
             let request = placing.pending.get(entry_id)?.request.clone();
-            let rows = account_rows(
+            let account = account_rows(
                 &connections,
                 &unattached,
                 &placing,
@@ -2294,7 +2314,28 @@ impl Fleet {
                 offered_to,
                 now_unix_ms,
             )?;
-            (request.request_id.clone(), request.attempt_id.clone(), rows)
+            let pinned = request.pinned_executor_id.as_deref().map(|id| {
+                let executor_name = connections
+                    .get(id)
+                    .map(executor_public_name)
+                    .or_else(|| {
+                        unattached
+                            .iter()
+                            .find(|machine| machine.executor_id == id)
+                            .map(|machine| machine.name.clone())
+                    })
+                    .unwrap_or_else(|| id.to_string());
+                PinnedPlacement {
+                    executor_name,
+                    passed_over: account.pinned_elsewhere,
+                }
+            });
+            (
+                request.request_id.clone(),
+                request.attempt_id.clone(),
+                account.rows,
+                pinned,
+            )
         };
         // The rollout's lock, once the others are released. The update is
         // told at the minute: it says how long the drain still waits, and a
@@ -2321,6 +2362,7 @@ impl Fleet {
             request_id,
             attempt_id,
             machines,
+            pinned,
         })
     }
 
@@ -2350,6 +2392,7 @@ impl Fleet {
                 offered_to.as_deref(),
                 now,
             )
+            .map(|account| account.rows)
             .unwrap_or_default()
             .into_iter()
             .map(|row| row.recorded(now))

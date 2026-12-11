@@ -4974,7 +4974,18 @@ pub(crate) fn render_queued_account(
                 .saturating_sub(decline.at_unix_ms)),
             cairn_core::internal::execution::checks::describe_decline(decline)
         )),
-        None => out.push_str(&format!("- {} has not refused it\n", executor.name)),
+        None => match placement.as_ref().and_then(|account| {
+            cairn_core::internal::execution::checks::describe_machine_standing(
+                account,
+                &executor.name,
+            )
+        }) {
+            Some(standing) => out.push_str(&format!(
+                "- {} has not refused it; where it stands here: {standing}\n",
+                executor.name
+            )),
+            None => out.push_str(&format!("- {} has not refused it\n", executor.name)),
+        },
     }
     out.push_str(&format!(
         "- What holds it: {}\n",

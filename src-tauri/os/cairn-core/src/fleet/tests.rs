@@ -4852,6 +4852,199 @@ fn request_dispatch_phase_reads_a_write_check_batch_by_its_own_identity() {
     );
 }
 
+/// cairn/8815's specimen: a run batch asked for any Mac and was held to its
+/// home on `local`, whose room was short. Its account named only local's
+/// room and the machines that do not match, so two idle-looking Macs read as
+/// busy or mispinned. The account now leads with the pin and names both Macs
+/// it keeps the batch off, and each Mac's own page says the same.
+#[tokio::test]
+async fn a_pinned_request_names_every_machine_its_selector_matches() {
+    let policy = ActivePlacementPolicy::default_profile();
+    let now = unix_time_ms();
+    let pool = Fleet::default();
+    let mut connections = HashMap::new();
+    for (id, os) in [
+        ("local", "macos"),
+        ("bginf-studio", "macos"),
+        ("bgsrv-mac", "macos"),
+        ("fedora", "linux"),
+    ] {
+        let (id, entry) = fleet_entry_at(id, os, 0, &[], now);
+        connections.insert(id, entry);
+    }
+    *pool.lock_connections() = connections;
+    pool.announce_room_with_memory_for_test("local", 1, Some((0, 512 << 30)));
+    for id in ["bginf-studio", "bgsrv-mac", "fedora"] {
+        pool.announce_room_with_memory_for_test(id, 1, None);
+    }
+    let mut request = spillable_request();
+    request.request_id = "specimen".into();
+    request.executor = Some(ExecutorSelector {
+        os: Some("macos".into()),
+        ..ExecutorSelector::default()
+    });
+    request.pinned_executor_id = Some("local".into());
+    request.wait_horizon_unix_ms = now + 600_000;
+    let (entry, _waiter) = pool
+        .queue
+        .enqueue(
+            queue::NewEntry {
+                request: request.clone(),
+                admission_kind: CellAdmissionKind::Command,
+                interactive: false,
+                execution_residency: None,
+                seat: crate::fleet::seat::Seat::Ordinary,
+            },
+            now,
+        )
+        .unwrap();
+    let _deliveries = pool
+        .join_dispatcher(&entry, &request, None, &policy)
+        .await
+        .unwrap_or_else(|outcome| panic!("waits for local's room rather than {outcome:?}"));
+    let Some(CheckDispatchPhase::Placing {
+        declines,
+        placement: Some(account),
+        turn,
+        ..
+    }) = pool.queued_request_account("specimen")
+    else {
+        panic!("a queued request in the dispatcher has an account");
+    };
+    assert_eq!(
+        account.pinned,
+        Some(PinnedPlacement {
+            executor_name: "local".into(),
+            passed_over: vec!["bginf-studio".into(), "bgsrv-mac".into()],
+        })
+    );
+    let held =
+        crate::execution::checks::describe_queued_hold(&declines, Some(&account), turn.as_ref())
+            .unwrap();
+    for phrase in [
+        "pinned to local, so not offered to bginf-studio, bgsrv-mac",
+        "local: no announced room fits: needs ",
+        "not offered to fedora (does not match ",
+    ] {
+        assert!(held.contains(phrase), "{phrase} in {held}");
+    }
+    for mac in ["bginf-studio", "bgsrv-mac"] {
+        assert_eq!(
+            crate::execution::checks::describe_machine_standing(&account, mac).as_deref(),
+            Some("not offered it: the request is pinned to local")
+        );
+    }
+    let local = crate::execution::checks::describe_machine_standing(&account, "local").unwrap();
+    assert!(local.starts_with("no announced room fits"), "{local}");
+}
+
+/// No status an account can hold renders as silence: each machine is named
+/// in the account's sentence and has a standing of its own for its page,
+/// including a cadence turn read back from an older decision.
+#[test]
+fn every_candidate_status_is_told_in_the_account_and_on_its_machine_page() {
+    use cairn_common::executor_protocol::PlacementRejectionReason;
+    let statuses = vec![
+        CheckCandidateStatus::Offered,
+        CheckCandidateStatus::Declined(CheckDispatchDecline {
+            executor_name: "machine1x".into(),
+            reason: DeclineReason::Capacity,
+            detail: None,
+            at_unix_ms: 1,
+            room_seq: Some(2),
+        }),
+        CheckCandidateStatus::OfferUndelivered { room_seq: 3 },
+        CheckCandidateStatus::NoRoomFits {
+            needs: "10 unit(s), 9 of 14 free".into(),
+            room_seq: 4,
+            since_unix_ms: 5,
+        },
+        CheckCandidateStatus::RefusedTwice { room_seq: 6 },
+        CheckCandidateStatus::HoldingRoom {
+            room_seq: 7,
+            hold: None,
+        },
+        CheckCandidateStatus::HoldLost { room_seq: 8 },
+        CheckCandidateStatus::RoomNotAnnounced {
+            attached_at_unix_ms: None,
+        },
+        CheckCandidateStatus::LinkStale { since_unix_ms: 9 },
+        CheckCandidateStatus::Away {
+            reason: PlacementRejectionReason::Drained,
+            sentence: "drained, refusing new work".into(),
+        },
+        CheckCandidateStatus::Fits { room_seq: 10 },
+        CheckCandidateStatus::WaitsFor {
+            executor_name: "preferred".into(),
+            room_seq: 11,
+            first_room: None,
+        },
+        CheckCandidateStatus::NotOffered(PlacementRejectionReason::CadenceTurn {
+            check: "macos-tests".into(),
+            platform: "macos".into(),
+            ahead_request_id: "ahead".into(),
+            ahead_waiting_since_unix_ms: 12,
+        }),
+    ];
+    // No wildcard: a status added later fails to compile here until it is
+    // considered, and then listed above.
+    for status in &statuses {
+        match status {
+            CheckCandidateStatus::Offered
+            | CheckCandidateStatus::Declined(_)
+            | CheckCandidateStatus::OfferUndelivered { .. }
+            | CheckCandidateStatus::NoRoomFits { .. }
+            | CheckCandidateStatus::RefusedTwice { .. }
+            | CheckCandidateStatus::HoldingRoom { .. }
+            | CheckCandidateStatus::HoldLost { .. }
+            | CheckCandidateStatus::RoomNotAnnounced { .. }
+            | CheckCandidateStatus::LinkStale { .. }
+            | CheckCandidateStatus::Away { .. }
+            | CheckCandidateStatus::Fits { .. }
+            | CheckCandidateStatus::WaitsFor { .. }
+            | CheckCandidateStatus::NotOffered(_) => {}
+        }
+    }
+    let account = CheckPlacementAccount {
+        request_id: "r".into(),
+        attempt_id: "a".into(),
+        machines: statuses
+            .into_iter()
+            .enumerate()
+            .map(|(i, status)| CheckPlacementCandidate {
+                unreadable_memory: Vec::new(),
+                executor_name: format!("machine{i}x"),
+                status,
+                superseded: None,
+            })
+            .collect(),
+        pinned: Some(PinnedPlacement {
+            executor_name: "home".into(),
+            passed_over: vec!["kept-off".into()],
+        }),
+    };
+    let held = crate::execution::checks::describe_queued_hold(&[], Some(&account), None).unwrap();
+    let names = account
+        .machines
+        .iter()
+        .map(|machine| machine.executor_name.clone())
+        .chain(["kept-off".to_string()]);
+    for name in names {
+        assert!(held.contains(&name), "{name} in {held}");
+        let standing = crate::execution::checks::describe_machine_standing(&account, &name)
+            .unwrap_or_else(|| panic!("{name} has a standing"));
+        assert!(!standing.is_empty(), "{name}");
+    }
+    assert!(
+        held.contains("in line: behind main's cadence lane for macos-tests on macos"),
+        "{held}"
+    );
+    assert_eq!(
+        crate::execution::checks::describe_machine_standing(&account, "nowhere"),
+        None
+    );
+}
+
 /// The kind of an account row, for assertions that name it.
 fn status_kind(status: &CheckCandidateStatus) -> &'static str {
     match status {
@@ -5019,6 +5212,35 @@ async fn one_account_says_why_a_pinned_or_spillable_request_waits_on_each_machin
             }
         }
         assert!(!held.contains("private-away"), "{held}");
+        // A pin is named, with every machine it alone keeps the work off.
+        let public = |name: &'static str| match name {
+            "private-away" => "public-away",
+            name => name,
+        };
+        match pin {
+            None => assert_eq!(account.pinned, None, "{held}"),
+            Some(pin) => {
+                let pinned = account
+                    .pinned
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{pin}: a pinned request names its pin"));
+                assert_eq!(pinned.executor_name, public(pin), "{held}");
+                let mut passed_over: Vec<&str> =
+                    pinned.passed_over.iter().map(String::as_str).collect();
+                passed_over.sort_unstable();
+                let mut others: Vec<&str> = expected
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .filter(|name| *name != public(pin))
+                    .collect();
+                others.sort_unstable();
+                assert_eq!(passed_over, others, "{held}");
+                assert!(
+                    held.contains(&format!("pinned to {}, so not offered to ", public(pin))),
+                    "{held}"
+                );
+            }
+        }
         if pin.is_none() {
             // The same figures announced again move the seq, but the machine
             // would refuse the same need against them: the refusal stands.
