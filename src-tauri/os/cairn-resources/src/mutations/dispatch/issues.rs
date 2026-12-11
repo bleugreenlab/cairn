@@ -89,7 +89,9 @@ pub(super) async fn dispatch(
             } else {
                 None
             };
-            let mut execution = parse_create_execution_spec(index, item, payload)?;
+            let mut adjustments = Vec::new();
+            let mut execution =
+                parse_create_execution_spec(index, item, payload, &mut adjustments)?;
             let labels = parse_string_array_field(index, item, payload, "labels", &[])?;
             let success = parse_success(index, item, payload)?;
             if let Some(success) = &success {
@@ -97,15 +99,15 @@ pub(super) async fn dispatch(
                     .await
                     .map_err(|error| build_failure(index, item, error))?;
             }
-            let mut adjustments = Vec::new();
             if let Some(spec) = execution.as_mut() {
-                adjustments =
+                adjustments.extend(
                     cairn_core::internal::execution::gates::authoring::adjust_report_resolutions(
                         orch,
                         &mut spec.after,
                         "payload.execution.after",
                     )
-                    .await;
+                    .await,
+                );
                 spec.principal =
                     cairn_core::internal::execution::gates::cancellation::filing_actor(
                         orch, request,
@@ -862,6 +864,7 @@ fn parse_create_execution_spec(
     index: usize,
     item: &ChangeItem,
     payload: &serde_json::Value,
+    adjustments: &mut Vec<cairn_common::adjustment::Adjustment>,
 ) -> ResourceMutationResult<Option<issues::CreateExecutionSpec>> {
     let value = match payload.get("execution") {
         None | Some(serde_json::Value::Null) => return Ok(None),
@@ -951,6 +954,7 @@ fn parse_create_execution_spec(
                 item,
                 obj.get("after"),
                 "payload.execution.after",
+                adjustments,
             )?
         },
     }))

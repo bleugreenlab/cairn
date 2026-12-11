@@ -198,13 +198,19 @@ mod issue_filing_reply {
         let env = filed("filing-reply-held.db").await;
         let applied = file(
             &env,
-            json!({"title": TITLE, "execution": {"recipe": RECIPE, "after": [
-                {"fact": "issue_resolution", "issue": "cairn://p/prj/1", "resolution": "merged"}
-            ]}}),
+            json!({"title": TITLE, "execution": {"recipe": RECIPE}, "after": [
+                {"fact": "issue_merged", "issue": "cairn://p/prj/1"}
+            ]}),
         )
         .await;
         let summary = assert_reply(&applied, "held until after ", "held");
         assert!(summary.contains("cairn://p/prj/1"), "{summary}");
+        assert!(summary.contains("`after` → `execution.after`"), "{summary}");
+        assert!(
+            summary.contains("`issue_merged` → `issue_resolution` with `resolution: \"merged\"`"),
+            "{summary}"
+        );
+        assert_eq!(summary.matches("Adjusted:").count(), 2, "{summary}");
     }
 
     /// A lifted key keeps its `Adjusted:` line, unshortened, after the reply.

@@ -96,14 +96,16 @@ pub(super) async fn dispatch(
                 item,
                 item.payload.as_ref().and_then(|p| p.get("after")),
                 "payload.after",
+                &mut adjustments,
             )?;
-            adjustments =
+            adjustments.extend(
                 cairn_core::internal::execution::gates::authoring::adjust_report_resolutions(
                     orch,
                     &mut after,
                     "payload.after",
                 )
-                .await;
+                .await,
+            );
             // CAIRN-4665: the default is the issue's next ATTEMPT, which
             // supersedes whichever execution owns the issue now. A caller that
             // wants a second opinion running beside the canonical one must
@@ -386,14 +388,14 @@ pub(super) async fn dispatch(
                 return Ok(Some(summary));
             }
 
-            if let Some(mut patch) = parse_gate_patch(index, item, payload)? {
+            if let Some(mut patch) = parse_gate_patch(index, item, payload, &mut adjustments)? {
                 if let executions::GatePatch::Replace(clauses) = &mut patch {
-                    adjustments = cairn_core::internal::execution::gates::authoring::adjust_report_resolutions(
+                    adjustments.extend(cairn_core::internal::execution::gates::authoring::adjust_report_resolutions(
                         orch,
                         clauses,
                         "payload.after",
                     )
-                    .await;
+                    .await);
                 }
                 let summary = executions::patch_execution_gates(
                     orch, request, project, *number, *exec_seq, patch, dry_run,
@@ -456,19 +458,17 @@ pub(super) async fn dispatch(
 }
 
 /// Parse an `after` array of gate clause objects, refusing prose, malformed
-/// clauses, and unknown facts at write time with the corrected object. Shared by
+/// clauses, and unknown facts at write time. Shared by
 /// both launch doors and the gate patch, so one grammar is refused one way.
 pub(super) fn parse_after_clauses(
     index: usize,
     item: &ChangeItem,
     value: Option<&serde_json::Value>,
     key: &str,
+    adjustments: &mut Vec<cairn_common::adjustment::Adjustment>,
 ) -> ResourceMutationResult<Vec<cairn_core::routes::TriggerClause>> {
-    let clauses = cairn_core::internal::execution::gates::authoring::parse_after(value, key)
-        .map_err(|error| build_failure(index, item, error))?;
-    cairn_core::internal::execution::gates::authoring::canonical_predicates(&clauses, key)
-        .map_err(|error| build_failure(index, item, error))?;
-    Ok(clauses)
+    cairn_core::internal::execution::gates::authoring::parse_authored_after(value, key, adjustments)
+        .map_err(|error| build_failure(index, item, error))
 }
 
 /// The gate half of an execution patch: `{release: true}`
@@ -478,6 +478,7 @@ fn parse_gate_patch(
     index: usize,
     item: &ChangeItem,
     payload: &serde_json::Value,
+    adjustments: &mut Vec<cairn_common::adjustment::Adjustment>,
 ) -> ResourceMutationResult<Option<executions::GatePatch>> {
     let release = payload.get("release");
     let after = payload.get("after");
@@ -515,6 +516,7 @@ fn parse_gate_patch(
         item,
         after,
         "payload.after",
+        adjustments,
     )?)))
 }
 

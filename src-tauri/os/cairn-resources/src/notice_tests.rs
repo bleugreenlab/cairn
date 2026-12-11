@@ -24,13 +24,12 @@ async fn live_notices_cross_resource_read_boundaries_and_expire() {
         .await
         .unwrap();
     let orch = &env.orch;
-    let expiry =
-        json!([{"fact":"issue_resolution","issue":"cairn://p/prj/1","resolution":"merged"}]);
+    let expiry = json!([{"fact":"issue_merged","issue":"cairn://p/prj/1"}]);
     for (resource, text) in [
         ("cairn://executors/local", "executor-boundary-token"),
         ("cairn://p/prj/*/*/*/rebase", "rebase-boundary-token"),
     ] {
-        cairn_core::internal::resource_notices::set(
+        let summary = cairn_core::internal::resource_notices::set(
             orch,
             "prj",
             resource,
@@ -40,6 +39,10 @@ async fn live_notices_cross_resource_read_boundaries_and_expire() {
         )
         .await
         .unwrap();
+        assert!(
+            summary.contains("Adjusted: `payload.until[0].fact`"),
+            "{summary}"
+        );
     }
     cairn_core::internal::resource_notices::set(
         orch,

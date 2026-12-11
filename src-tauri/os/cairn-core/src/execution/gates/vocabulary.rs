@@ -42,6 +42,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use cairn_common::adjustment::Adjustment;
 use cairn_config::project_source::ConfigRevision;
 use cairn_db::turso::params;
 use serde_json::Value;
@@ -66,6 +67,9 @@ use crate::models::IssueStatus;
 use crate::orchestrator::Orchestrator;
 use crate::routes::{value_matches, FieldKind, TriggerClause};
 use crate::storage::{DbError, DbResult, LocalDb, RowExt};
+
+pub(super) const GATE_CLAUSE_EXAMPLE: &str =
+    r#"{"fact":"issue_resolution","issue":"cairn://p/PROJECT/N","resolution":"merged"}"#;
 
 /// The terminal resolutions an issue can reach. An issue that has not reached
 /// one of these bears no `issue_resolution` value at all, which is why an
@@ -167,8 +171,7 @@ pub trait GateFact: Send + Sync + std::fmt::Debug {
     /// it, so the registry cannot describe a field the validator refuses.
     fn fields(&self) -> &'static [(&'static str, FieldKind)];
 
-    /// A well-formed clause for this source, used to build the corrected object
-    /// a refusal shows.
+    /// A well-formed example of this source's clause.
     fn example(&self) -> TriggerClause;
 
     /// Authoring-time refusal: unknown field, unparseable URI, malformed
@@ -257,9 +260,8 @@ impl GateVocabulary {
     pub fn source_for(&self, clause: &TriggerClause) -> Result<&Arc<dyn GateFact>, String> {
         let Some(fact) = clause.get("fact").and_then(Value::as_str) else {
             return Err(format!(
-                "a gate predicate needs a 'fact' key naming one of: {}. Corrected: {}",
-                self.fact_names().join(", "),
-                render_clause(&IssueResolutionFact.example())
+                "a gate predicate needs a 'fact' key naming one of: {}; e.g. {GATE_CLAUSE_EXAMPLE}",
+                self.fact_names().join(", ")
             ));
         };
         self.sources
@@ -273,22 +275,99 @@ impl GateVocabulary {
             })
     }
 
-    /// Refuse a malformed clause, showing the corrected object.
-    ///
-    /// A malformed clause is how an agent learns the shape, so the refusal
-    /// carries a repaired version of what was actually written — the author's
-    /// own good fields kept, the bad ones filled from the source's example —
-    /// rather than a generic template.
+    /// Validate a canonical clause without inventing values or dropping fields.
     pub fn validate(&self, clause: &TriggerClause) -> Result<(), String> {
         let source = self.source_for(clause)?;
-        validate_fields(source.as_ref(), clause)
-            .and_then(|()| source.validate(clause))
-            .map_err(|problem| {
-                format!(
-                    "{problem}. Corrected: {}",
-                    render_clause(&correction(source.as_ref(), clause))
-                )
-            })
+        validate_fields(source.as_ref(), clause)?;
+        source.validate(clause)
+    }
+
+    /// Normalize the unambiguous authoring spellings before validating. Record
+    /// key moves even when the fact's validator subsequently refuses the value.
+    pub(super) fn normalize(
+        &self,
+        clause: &mut TriggerClause,
+        path: &str,
+        adjustments: &mut Vec<Adjustment>,
+    ) -> Result<(), String> {
+        const OUTCOME_KEYS: &[&str] = &["resolution", "state", "outcome", "status", "verdict"];
+
+        let alias = match clause_str(clause, "fact") {
+            Some("issue_merged") => {
+                Some(("issue_merged", "issue_resolution", "resolution", "merged"))
+            }
+            Some("issue_closed") => {
+                Some(("issue_closed", "issue_resolution", "resolution", "closed"))
+            }
+            Some("issue_done") => Some(("issue_done", "issue_resolution", "resolution", "done")),
+            Some("pr_merged") => Some(("pr_merged", "pr_state", "state", "merged")),
+            _ => None,
+        };
+        let source = if let Some((_, fact, _, _)) = alias {
+            self.sources
+                .iter()
+                .find(|source| source.fact() == fact)
+                .ok_or_else(|| format!("unknown gate fact '{fact}'"))?
+        } else {
+            self.source_for(clause)?
+        };
+
+        let mut outcome_fields = source
+            .fields()
+            .iter()
+            .map(|(key, _)| *key)
+            .filter(|key| OUTCOME_KEYS.contains(key));
+        if let Some(canonical) = outcome_fields
+            .next()
+            .filter(|_| outcome_fields.next().is_none())
+        {
+            let mut supplied = OUTCOME_KEYS
+                .iter()
+                .copied()
+                .filter(|key| clause.contains_key(*key));
+            let first = supplied.next();
+            if let (Some(first), Some(second)) = (first, supplied.next()) {
+                return Err(format!(
+                    "gate fact '{}' names its outcome twice with '{first}' and '{second}'; keep only '{canonical}'",
+                    source.fact()
+                ));
+            }
+            if let Some(key) = first.filter(|key| *key != canonical) {
+                let value = clause.remove(key).expect("the supplied field exists");
+                clause.insert(canonical.into(), value);
+                adjustments.push(Adjustment::new(
+                    format!("{path}.{key}"),
+                    format!("`{key}`"),
+                    format!("`{canonical}`"),
+                    "this gate fact names its outcome with that field",
+                ));
+            }
+        }
+
+        if let Some((received, fact, key, implied)) = alias {
+            let expected = Value::String(implied.into());
+            if let Some(value) = clause.get(key) {
+                if value != &expected
+                    && !value
+                        .as_array()
+                        .is_some_and(|values| values.as_slice() == std::slice::from_ref(&expected))
+                {
+                    return Err(format!(
+                        "gate fact '{received}' implies {key}={expected}, but the clause supplied {key}={value}"
+                    ));
+                }
+            } else {
+                clause.insert(key.into(), expected);
+            }
+            clause.insert("fact".into(), Value::String(fact.into()));
+            adjustments.push(Adjustment::new(
+                format!("{path}.fact"),
+                format!("`{received}`"),
+                format!("`{fact}` with `{key}: \"{implied}\"`"),
+                "this fact shorthand names one gate outcome",
+            ));
+        }
+        Ok(())
     }
 
     pub async fn resolve(
@@ -348,29 +427,6 @@ pub fn validate_fields(source: &dyn GateFact, clause: &TriggerClause) -> Result<
         }
     }
     Ok(())
-}
-
-/// The repaired clause a refusal shows: the author's fields that this source
-/// accepts, plus every example field they left out or got wrong.
-fn correction(source: &dyn GateFact, clause: &TriggerClause) -> TriggerClause {
-    let known: Vec<&str> = source.fields().iter().map(|(name, _)| *name).collect();
-    let mut corrected: TriggerClause = clause
-        .iter()
-        .filter(|(key, _)| key.as_str() == "fact" || known.contains(&key.as_str()))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
-    corrected.insert("fact".into(), Value::String(source.fact().into()));
-    for (key, value) in source.example() {
-        let repairable = {
-            let mut probe = corrected.clone();
-            probe.insert(key.clone(), value.clone());
-            source.validate(&probe).is_ok()
-        };
-        if source.validate(&corrected).is_err() && repairable {
-            corrected.insert(key, value);
-        }
-    }
-    corrected
 }
 
 fn render_clause(clause: &TriggerClause) -> String {
@@ -2362,38 +2418,95 @@ mod tests {
     // -- authoring refusals ------------------------------------------------
 
     #[test]
-    fn every_refusal_shows_the_corrected_object() {
+    fn gate_authoring_round_trips_lossless_mappings_and_refuses_without_guessing() {
+        use super::super::authoring::parse_authored_after;
+        use serde_json::json;
+
         let vocabulary = GateVocabulary::default();
-        let cases = [
-            // An unknown field.
-            clause(&[
-                ("fact", text("issue_resolution")),
-                ("issue", text("cairn://p/CAIRN/123")),
-                ("resolutions", text("merged")),
-            ]),
-            // An unparseable URI.
-            clause(&[
-                ("fact", text("issue_resolution")),
-                ("issue", text("CAIRN-123")),
-            ]),
-            // A value outside the closed set.
-            issue_clause("pr_state", &[("state", text("squashed"))]),
-            // A malformed timestamp.
-            clause(&[("fact", text("clock")), ("notBefore", text("tomorrow-ish"))]),
-            // A missing required field.
-            clause(&[("fact", text("clock"))]),
-        ];
-        for case in cases {
-            let error = vocabulary.validate(&case).unwrap_err();
-            let corrected = error
-                .split_once("Corrected: ")
-                .unwrap_or_else(|| panic!("{error} shows no corrected object"))
-                .1;
-            let corrected: TriggerClause = serde_json::from_str(corrected)
-                .unwrap_or_else(|_| panic!("{error} shows unparseable JSON"));
-            vocabulary.validate(&corrected).unwrap_or_else(|why| {
-                panic!("the correction offered by {error} is itself refused: {why}")
-            });
+        let parse = |input: &TriggerClause, adjustments: &mut Vec<Adjustment>| {
+            parse_authored_after(Some(&json!([input])), "payload.after", adjustments)
+        };
+        for source in vocabulary.sources() {
+            let canonical = source.example();
+            let mut notes = Vec::new();
+            assert_eq!(
+                parse(&canonical, &mut notes).unwrap().as_slice(),
+                std::slice::from_ref(&canonical)
+            );
+            assert!(notes.is_empty());
+
+            if let Some(key) = ["resolution", "state", "outcome", "verdict"]
+                .into_iter()
+                .find(|key| canonical.contains_key(*key))
+            {
+                for alias in ["resolution", "state", "outcome", "verdict", "status"] {
+                    if alias == key {
+                        continue;
+                    }
+                    let mut authored = canonical.clone();
+                    let value = authored.remove(key).unwrap();
+                    authored.insert(alias.into(), value);
+                    let mut notes = Vec::new();
+                    let mapped = parse(&authored, &mut notes).unwrap();
+                    assert_eq!(mapped.as_slice(), std::slice::from_ref(&canonical));
+                    assert_eq!(notes.len(), 1);
+                    assert_eq!(notes[0].location, format!("payload.after[0].{alias}"));
+                    assert_eq!(parse(&mapped[0], &mut Vec::new()).unwrap(), mapped);
+
+                    authored.insert(alias.into(), text("banana"));
+                    let error = parse(&authored, &mut Vec::new()).unwrap_err();
+                    let mut invalid = canonical.clone();
+                    invalid.insert(key.into(), text("banana"));
+                    assert!(error.starts_with("Adjusted: "), "{error}");
+                    assert!(
+                        error.ends_with(&vocabulary.validate(&invalid).unwrap_err()),
+                        "{error}"
+                    );
+                    assert!(!error.contains("Corrected:"), "{error}");
+
+                    authored.insert(key.into(), canonical[key].clone());
+                    let error = parse(&authored, &mut Vec::new()).unwrap_err();
+                    assert!(error.contains("names its outcome twice"), "{error}");
+                    assert!(!error.contains("Corrected:"), "{error}");
+                }
+            }
+
+            for (key, value) in [("unexpected", text("keep me")), ("fact", Value::Null)] {
+                let mut invalid = canonical.clone();
+                invalid.insert(key.into(), value);
+                let error = parse(&invalid, &mut Vec::new()).unwrap_err();
+                assert!(!error.contains("Corrected:"), "{error}");
+            }
+        }
+
+        for (alias, fact, key, implied) in [
+            ("issue_merged", "issue_resolution", "resolution", "merged"),
+            ("issue_closed", "issue_resolution", "resolution", "closed"),
+            ("issue_done", "issue_resolution", "resolution", "done"),
+            ("pr_merged", "pr_state", "state", "merged"),
+        ] {
+            let mut notes = Vec::new();
+            let mut authored = issue_clause(alias, &[]);
+            let canonical = issue_clause(fact, &[(key, text(implied))]);
+            assert_eq!(
+                parse(&authored, &mut notes).unwrap().as_slice(),
+                std::slice::from_ref(&canonical)
+            );
+            assert_eq!(notes.len(), 1);
+            assert_eq!(notes[0].location, "payload.after[0].fact");
+            assert_eq!(parse(&canonical, &mut Vec::new()).unwrap(), [canonical]);
+
+            authored.insert(key.into(), text("banana"));
+            let error = parse(&authored, &mut Vec::new()).unwrap_err();
+            assert!(
+                error.contains(&format!("implies {key}=\"{implied}\"")),
+                "{error}"
+            );
+            assert!(
+                error.contains(&format!("supplied {key}=\"banana\"")),
+                "{error}"
+            );
+            assert!(!error.contains("Corrected:"), "{error}");
         }
     }
 

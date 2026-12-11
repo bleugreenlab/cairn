@@ -102,13 +102,13 @@ pub(crate) async fn run_blocking_group(
                     .to_string()
                     .into();
             };
-            let mode = match QuestionAskMode::of(&mut payload) {
+            let mut mode = match QuestionAskMode::of(&mut payload) {
                 Ok(mode) => mode,
                 Err(refusal) => return refusal.into(),
             };
             let moot_when = match mode.moot_when.as_ref() {
                 Some(value) => {
-                    match cairn_core::internal::execution::gates::ask_conditions::question_moot_when(orch, value)
+                    match cairn_core::internal::execution::gates::ask_conditions::question_moot_when(orch, value, &mut mode.adjustments)
                         .await
                     {
                         Ok(moot_when) => Some(moot_when),
@@ -1273,7 +1273,8 @@ mod non_blocking_question_tests {
         seed_thread(&db).await;
         let flat = serde_json::json!({
             "blocking": false, "question": "Merge now?",
-            "context": "About cairn://p/prj/10", "moot_when": merged(10),
+            "context": "About cairn://p/prj/10",
+            "moot_when": [{"fact": "issue_merged", "issue": "cairn://p/prj/10"}],
             "options": ["Accept and merge", "Do not merge: explain"],
             "header": "Merge", "multiSelect": false
         });
@@ -1286,7 +1287,8 @@ mod non_blocking_question_tests {
             1,
             "{report}"
         );
-        assert_eq!(rendered.matches("Adjusted:").count(), 2, "{report}");
+        assert!(rendered.contains("payload.moot_when[0].fact"), "{report}");
+        assert_eq!(rendered.matches("Adjusted:").count(), 3, "{report}");
         assert_eq!(prompt_count(&db).await, 1, "{report}");
         let nested = serde_json::json!({
             "blocking": false, "context": "About cairn://p/prj/10",

@@ -32,7 +32,7 @@
 use cairn_db::turso::params;
 use serde_json::Value;
 
-use super::authoring::{canonical_predicates, gate_vocabulary, parse_after};
+use super::authoring::{canonical_predicates, gate_vocabulary, parse_authored_after};
 use super::vocabulary::{GateContext, GateOutcome, GateVocabulary};
 use crate::execution::approvals::{
     pending_approval_for_job_conn, pending_approvals_conn, render_until, ApprovalScope,
@@ -86,11 +86,12 @@ pub(crate) async fn assess_until(
     until: Option<&Value>,
     key: &str,
 ) -> Result<Option<AssessedUntil>, String> {
-    let mut clauses = parse_after(until, key)?;
+    let mut adjustments = Vec::new();
+    let mut clauses = parse_authored_after(until, key, &mut adjustments)?;
     if clauses.is_empty() {
         return Ok(None);
     }
-    let adjustments = super::authoring::adjust_report_resolutions(orch, &mut clauses, key).await;
+    adjustments.extend(super::authoring::adjust_report_resolutions(orch, &mut clauses, key).await);
     let predicates = canonical_predicates(&clauses, key)?;
     let clauses: Vec<TriggerClause> = predicates
         .iter()
@@ -139,7 +140,11 @@ pub struct MootWhen {
 
 /// Validate a questions append's `moot_when`: clauses in the `after:`
 /// vocabulary that can still come true and are not all true yet.
-pub async fn question_moot_when(orch: &Orchestrator, value: &Value) -> Result<MootWhen, String> {
+pub async fn question_moot_when(
+    orch: &Orchestrator,
+    value: &Value,
+    adjustments: &mut Vec<cairn_common::adjustment::Adjustment>,
+) -> Result<MootWhen, String> {
     let key = "payload.moot_when";
     let Some(assessed) = assess_until(orch, Some(value), key).await? else {
         return Err(format!(
@@ -147,6 +152,7 @@ pub async fn question_moot_when(orch: &Orchestrator, value: &Value) -> Result<Mo
              moot_when:[{{fact:\"pr_state\",issue:\"cairn://p/PROJECT/N\",state:\"merged\"}}], or omit it"
         ));
     };
+    adjustments.extend(assessed.adjustments.iter().cloned());
     match assessed.standing {
         UntilStanding::Open => Ok(MootWhen {
             until_json: assessed.until_json(),
@@ -1019,7 +1025,17 @@ mod tests {
     async fn a_deferral_until_an_issue_merges_rewakes_its_approver_exactly_once() {
         let env = env("ask-conditions-merge.db").await;
         pending_plan(&env, "i2", 2).await;
-        defer_on(&env, "i2", merged(1)).await.unwrap();
+        let summary = defer_on(
+            &env,
+            "i2",
+            json!([{"fact": "issue_resolution", "issue": "cairn://p/prj/1", "outcome": "merged"}]),
+        )
+        .await
+        .unwrap();
+        assert!(
+            summary.contains("Adjusted: `payload.defer.until[0].outcome`"),
+            "{summary}"
+        );
 
         let before = sweep_at(&env.orch, now()).await.unwrap();
         assert!(before.asks.fired.is_empty(), "{before:?}");

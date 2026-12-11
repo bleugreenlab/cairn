@@ -474,7 +474,21 @@ async fn only_the_tenets_append_reports_a_proposed_tenet() {
 async fn an_after_tenet_clause_holds_the_filing_on_the_verdict() {
     let env = env("tenet-gate-held.db").await;
     let tenet = proposed_tenet(&env, None).await;
-    file_on(&env, THREAD_RUN, 1, tenet).await;
+    let mut after = on_tenet(tenet);
+    after[0].as_object_mut().unwrap().remove("outcome");
+    after[0]["resolution"] = json!("answered");
+    let summary = write(
+        &env,
+        THREAD_RUN,
+        "cairn://p/prj/1/executions",
+        json!({"recipe": RECIPE, "after": after}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        summary.contains("Adjusted: `payload.after[0].resolution`"),
+        "{summary}"
+    );
 
     let (execution_id, status) = execution(&env, 1).await;
     assert_eq!(status, "held");

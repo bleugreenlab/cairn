@@ -4,11 +4,10 @@
 //! Three refusals live here, all at write time and before any row exists:
 //!
 //! - **Shape.** `after` is an array of clause OBJECTS. Prose (`"after cairn/4724
-//!   merges"`) is the census rendering, never a grammar, so a string is refused
-//!   with the clause object it should have been.
-//! - **Vocabulary.** Every clause is validated through the shared
-//!   [`crate::routes::FactRegistry`]'s gate vocabulary, whose refusals carry the
-//!   corrected object.
+//!   merges"`) is the census rendering, never a grammar, so a string is refused.
+//! - **Vocabulary.** Every clause is normalized and validated through the shared
+//!   [`crate::routes::FactRegistry`]'s gate vocabulary. Refusals do not offer
+//!   guessed replacements for values that cannot be carried through.
 //! - **Cycles.** A held execution on issue X gated on issue Y waits on Y; if Y's
 //!   own held executions wait, transitively, on X, nothing in the cycle can ever
 //!   start. Every unsatisfied clause that names an issue is an edge; a clause
@@ -16,9 +15,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+use cairn_common::adjustment::{self, Adjustment};
 use serde_json::Value;
 
-use super::vocabulary::{GateContext, GateOutcome, GateVocabulary};
+use super::vocabulary::{GateContext, GateOutcome, GateVocabulary, GATE_CLAUSE_EXAMPLE};
 use crate::issues::relations::{canonicalize_issue_uri, issue_uri_for_id};
 use crate::routes::{FactRegistry, TriggerClause};
 use crate::storage::{DbError, DbResult};
@@ -54,14 +54,13 @@ pub fn gate_vocabulary() -> GateVocabulary {
 /// `key` names the payload path in refusals (`payload.after`,
 /// `payload.execution.after`). `null` is the same as absent.
 pub fn parse_after(value: Option<&Value>, key: &str) -> Result<Vec<TriggerClause>, String> {
-    let example = example_clause();
     let items = match value {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::Array(items)) => items,
         Some(_) => {
             return Err(format!(
-                "{key} must be an array of gate clause objects. Corrected: [{example}]"
-            ))
+                "{key} must be an array of gate clause objects; e.g. [{GATE_CLAUSE_EXAMPLE}]"
+            ));
         }
     };
     items
@@ -74,10 +73,10 @@ pub fn parse_after(value: Option<&Value>, key: &str) -> Result<Vec<TriggerClause
                 .collect()),
             Value::String(prose) => Err(format!(
                 "{key}[{index}] is prose (\"{prose}\"); clause objects are the only authoring \
-                 form. Corrected: {example}"
+                 form; e.g. {GATE_CLAUSE_EXAMPLE}"
             )),
             _ => Err(format!(
-                "{key}[{index}] must be a gate clause object. Corrected: {example}"
+                "{key}[{index}] must be a gate clause object; e.g. {GATE_CLAUSE_EXAMPLE}"
             )),
         })
         .collect()
@@ -151,12 +150,29 @@ async fn issue_ends_in_report(ctx: &super::vocabulary::GateContext<'_>, uri: &st
         .unwrap_or(false)
 }
 
-fn example_clause() -> String {
-    gate_vocabulary()
-        .sources()
-        .first()
-        .map(|source| serde_json::to_string(&source.example()).unwrap_or_default())
-        .unwrap_or_default()
+/// Parse and validate authored gates before contextual adjustments or storage.
+pub fn parse_authored_after(
+    value: Option<&Value>,
+    key: &str,
+    adjustments: &mut Vec<Adjustment>,
+) -> Result<Vec<TriggerClause>, String> {
+    let mut clauses = parse_after(value, key)?;
+    let vocabulary = gate_vocabulary();
+    for (index, clause) in clauses.iter_mut().enumerate() {
+        let path = format!("{key}[{index}]");
+        vocabulary
+            .normalize(clause, &path, adjustments)
+            .and_then(|()| vocabulary.validate(clause))
+            .map_err(|error| {
+                let error = format!("{path}: {error}");
+                if adjustments.is_empty() {
+                    error
+                } else {
+                    format!("{}\n{error}", adjustment::render(adjustments))
+                }
+            })?;
+    }
+    Ok(clauses)
 }
 
 /// Validate every clause and return each one's canonical stored form, in
@@ -899,14 +915,16 @@ mod tests {
     }
 
     #[test]
-    fn prose_is_refused_with_the_clause_object_it_should_have_been() {
-        parse_after(
-            Some(&json!(["issue cairn://p/cairn/4724 merged"])),
-            "payload.after",
-        )
-        .unwrap_err();
-
-        parse_after(Some(&json!({"fact": "clock"})), "payload.after").unwrap_err();
+    fn malformed_clause_shapes_are_refused_without_inventing_a_clause() {
+        for value in [
+            json!(["issue cairn://p/cairn/4724 merged"]),
+            json!({"fact": "clock"}),
+            json!([42]),
+        ] {
+            let error = parse_after(Some(&value), "payload.after").unwrap_err();
+            assert!(error.contains("e.g."), "{error}");
+            assert!(!error.contains("Corrected:"), "{error}");
+        }
         assert_eq!(parse_after(Some(&Value::Null), "payload.after"), Ok(vec![]));
     }
 

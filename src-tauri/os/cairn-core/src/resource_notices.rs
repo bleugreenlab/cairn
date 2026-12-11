@@ -113,11 +113,13 @@ pub async fn set(
     };
     let until = assess_until(orch, object.get("until"), "payload.until").await?;
     let expires = until.as_ref().map(|u| u.until_json());
+    let adjustments = until.map_or_else(Vec::new, |until| until.adjustments);
+    let adjusted = |summary| cairn_common::adjustment::with_summary(summary, &adjustments);
     if dry_run {
-        return Ok(format!(
+        return Ok(adjusted(format!(
             "Would {} notice on {resource}",
             if text.is_some() { "set" } else { "clear" }
-        ));
+        )));
     }
     if let Some(text) = text {
         orch.db.local.execute(
@@ -128,13 +130,13 @@ pub async fn set(
             params![uuid::Uuid::new_v4().to_string(), project_id, resource, author, text,
                 serde_json::to_string(&refs).map_err(|e| e.to_string())?, orch.services.clock.now(), expires],
         ).await.map_err(|e| e.to_string())?;
-        Ok(format!("Set notice on {resource}"))
+        Ok(adjusted(format!("Set notice on {resource}")))
     } else {
         orch.db.local.execute(
             "DELETE FROM resource_notices WHERE project_id=?1 AND resource_uri=?2 AND author=?3",
             params![project_id, resource, author],
         ).await.map_err(|e| e.to_string())?;
-        Ok(format!("Cleared notice on {resource}"))
+        Ok(adjusted(format!("Cleared notice on {resource}")))
     }
 }
 
