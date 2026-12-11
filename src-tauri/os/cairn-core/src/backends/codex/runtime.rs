@@ -3322,11 +3322,10 @@ mod tests {
     #[tokio::test]
     async fn nodeless_run_does_not_enter_goal_turn_admission() {
         let db = Arc::new(crate::storage::migrated_test_db("nodeless-goal-admission").await);
-        db.execute_script(
-            "PRAGMA foreign_keys = OFF;
-             INSERT INTO runs (id, status, created_at, updated_at)
-               VALUES ('project-chat', 'live', 1, 1);
-             PRAGMA foreign_keys = ON;",
+        db.execute(
+            "INSERT INTO runs (id, status, created_at, updated_at)
+               VALUES ('project-chat', 'live', 1, 1)",
+            (),
         )
         .await
         .unwrap();

@@ -2076,6 +2076,8 @@ impl LocalDb {
     ) -> DbCall<'_, u64> {
         let holder = Holder::new(caller, Some(&sql));
         DbCall::new(holder.clone(), move || async move {
+            #[cfg(any(test, feature = "test-utils"))]
+            refuse_pooled_foreign_keys_pragma(&sql)?;
             let params = params?;
             let watch = may_commit(&sql);
             let mut body = TxValue::new(move |conn: &TrackedConnection| {
@@ -2121,6 +2123,8 @@ impl LocalDb {
     fn execute_script_at(&self, caller: Caller, sql: String) -> DbCall<'_, ()> {
         let holder = Holder::new(caller, Some(&sql));
         DbCall::new(holder.clone(), move || async move {
+            #[cfg(any(test, feature = "test-utils"))]
+            refuse_pooled_foreign_keys_pragma(&sql)?;
             let schema_change = plan_audit::is_schema_change(&sql);
             let mut body = TxValue::new(move |conn: &TrackedConnection| {
                 let sql = sql.clone();
@@ -2218,6 +2222,8 @@ impl LocalDb {
         let caller = Location::caller();
         let holder = Holder::new(caller, Some(sql));
         DbCall::new(holder.clone(), move || async move {
+            #[cfg(any(test, feature = "test-utils"))]
+            refuse_pooled_foreign_keys_pragma(sql)?;
             let conn = self
                 .checkout(caller, HolderKind::PooledWrite, &holder)
                 .await?;
@@ -2674,6 +2680,51 @@ impl LocalDb {
         self.consume_query("PRAGMA foreign_keys = ON").await?;
         Ok(())
     }
+}
+
+/// Refuses, in test builds, SQL that sets `foreign_keys` through a pooled write
+/// helper. A pooled connection keeps its pragmas across checkouts, so the
+/// setting outlives the call: a later write that gets the same connection runs
+/// unchecked, and one that gets another connection fails. A fixture that needs
+/// rows violating a foreign key writes them on a `LocalDb::connect()`
+/// connection, which is never pooled, so the setting goes away with it.
+#[cfg(any(test, feature = "test-utils"))]
+fn refuse_pooled_foreign_keys_pragma(sql: &str) -> DbResult<()> {
+    if sets_foreign_keys(sql) {
+        return Err(DbError::internal(
+            "PRAGMA foreign_keys may not be set through a pooled write helper: the pooled \
+             connection would keep the setting for whichever write checks it out next. Seed \
+             rows that satisfy the foreign keys, or do the writes on a dedicated \
+             LocalDb::connect() connection, which is never pooled.",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `sql` assigns the `foreign_keys` pragma (`PRAGMA foreign_keys = …`,
+/// `PRAGMA main.foreign_keys(…)`) anywhere in it; reading the setting does not.
+#[cfg(any(test, feature = "test-utils"))]
+fn sets_foreign_keys(sql: &str) -> bool {
+    let compact: String = sql
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    compact.match_indices("foreign_keys").any(|(at, name)| {
+        let assigns = matches!(compact[at + name.len()..].chars().next(), Some('=' | '('));
+        let before = &compact[..at];
+        let pragma = before.rfind("pragma").is_some_and(|start| {
+            let schema = &before[start + "pragma".len()..];
+            schema.is_empty()
+                || schema.strip_suffix('.').is_some_and(|schema| {
+                    !schema.is_empty()
+                        && schema.chars().all(|c| {
+                            c.is_alphanumeric() || matches!(c, '_' | '"' | '`' | '[' | ']')
+                        })
+                })
+        });
+        assigns && pragma
+    })
 }
 
 /// The set of live connections that might hold an MVCC transaction, and the
@@ -5092,6 +5143,50 @@ mod tests {
             error.to_string().to_lowercase().contains("foreign key"),
             "expected a foreign-key violation on a recycled connection, got: {error}"
         );
+        assert_eq!(query_i64(&db, "PRAGMA foreign_keys").await.unwrap(), 1);
+    }
+
+    /// Setting `foreign_keys` through a pooled helper would leave the setting
+    /// on a connection the pool hands to the next writer, so test builds refuse
+    /// it before the statement runs, and point at `connect()`.
+    #[tokio::test]
+    async fn pooled_write_helpers_refuse_to_set_foreign_keys() {
+        let db = test_db().await.unwrap();
+        for sql in [
+            "PRAGMA foreign_keys = OFF",
+            "pragma\n  FOREIGN_KEYS=0;",
+            "PRAGMA main.foreign_keys = OFF",
+            "PRAGMA foreign_keys(off)",
+            "INSERT INTO counters(id, value) VALUES ('refused', 1); PRAGMA foreign_keys = ON;",
+        ] {
+            let refusals = [
+                db.execute(sql, ()).await.map(drop).unwrap_err(),
+                db.execute_script(sql).await.unwrap_err(),
+                db.execute_batch(sql).await.unwrap_err(),
+            ];
+            for error in refusals {
+                assert!(
+                    error.to_string().contains("LocalDb::connect()"),
+                    "{sql:?}: {error}"
+                );
+            }
+        }
+        assert_eq!(
+            query_i64(&db, "SELECT COUNT(*) FROM counters")
+                .await
+                .unwrap(),
+            0,
+            "a refused script runs none of its statements"
+        );
+
+        // Reading the setting, or a value that merely names it, is not setting it.
+        db.execute(
+            "INSERT INTO counters(id, value) VALUES ('foreign_keys = OFF', 1)",
+            (),
+        )
+        .await
+        .unwrap();
+        db.execute_batch("PRAGMA foreign_keys;").await.unwrap();
         assert_eq!(query_i64(&db, "PRAGMA foreign_keys").await.unwrap(), 1);
     }
 

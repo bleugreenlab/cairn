@@ -503,9 +503,9 @@ mod tests {
 
         let (orch, db) = goal_env("running", "codex").await;
         db.execute_batch(
-            "PRAGMA foreign_keys = OFF;
-             UPDATE jobs SET thread_id='thread-1', uri_segment='thread' WHERE id='j';
-             PRAGMA foreign_keys = ON;",
+            "INSERT INTO threads(id,project_id,name,created_at,updated_at)
+               VALUES('thread-1','p','thread',1,1);
+             UPDATE jobs SET thread_id='thread-1', uri_segment='thread' WHERE id='j';",
         )
         .await
         .unwrap();

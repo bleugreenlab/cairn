@@ -1704,11 +1704,11 @@ mod tests {
     async fn a_lineage_cycle_is_an_error_not_the_operator() {
         let db = crate::storage::migrated_test_db("reporting-line-cycle.db").await;
         db.execute_script(
-            "PRAGMA foreign_keys = OFF;
-             INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
                VALUES ('p', 'default', 'P', 'p', '/tmp/p', 1, 1);
              INSERT INTO jobs (id, parent_job_id, project_id, status, created_at, updated_at)
-               VALUES ('a', 'b', 'p', 'running', 1, 1), ('b', 'a', 'p', 'running', 1, 1);",
+               VALUES ('a', NULL, 'p', 'running', 1, 1), ('b', 'a', 'p', 'running', 1, 1);
+             UPDATE jobs SET parent_job_id = 'b' WHERE id = 'a';",
         )
         .await
         .unwrap();

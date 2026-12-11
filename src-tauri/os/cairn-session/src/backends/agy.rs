@@ -897,12 +897,10 @@ mod tests {
     async fn settled_turn_cannot_rearm_while_current_marker_lingers() {
         let db = Arc::new(cairn_db::storage::migrated_test_db("agy-settled-watchdog.db").await);
         db.execute_batch(
-            "PRAGMA foreign_keys = OFF;
-             INSERT INTO sessions (id, chat_id, backend, status, sequence, created_at, updated_at)
+            "INSERT INTO sessions (id, chat_id, backend, status, sequence, created_at, updated_at)
              VALUES ('sess-1', 'chat', 'agy', 'open', 1, 1, 1);
              INSERT INTO runs (id, status, session_id, created_at, updated_at, start_mode)
-             VALUES ('run-1', 'live', 'sess-1', 1, 1, 'new');
-             PRAGMA foreign_keys = ON;",
+             VALUES ('run-1', 'live', 'sess-1', 1, 1, 'new');",
         )
         .await
         .unwrap();

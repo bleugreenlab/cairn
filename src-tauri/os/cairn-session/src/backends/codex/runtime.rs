@@ -2661,12 +2661,10 @@ mod tests {
                 .unwrap(),
         );
         db.execute_batch(
-            "PRAGMA foreign_keys = OFF;
-             INSERT INTO sessions (id, chat_id, backend, status, sequence, created_at, updated_at)
+            "INSERT INTO sessions (id, chat_id, backend, status, sequence, created_at, updated_at)
                VALUES ('session', 'chat', 'codex', 'open', 1, 1, 1);
              INSERT INTO runs (id, status, session_id, created_at, updated_at, start_mode)
-               VALUES ('run', 'live', 'session', 1, 1, 'new');
-             PRAGMA foreign_keys = ON;",
+               VALUES ('run', 'live', 'session', 1, 1, 'new');",
         )
         .await
         .unwrap();

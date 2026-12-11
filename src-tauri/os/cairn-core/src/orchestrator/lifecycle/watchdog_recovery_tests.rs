@@ -11,24 +11,24 @@ use crate::runs::watchdog_ledger::{
     list_watchdog_lifecycle, NewWatchdogLease, NewWatchdogLifecycle, WatchdogIdentity,
     WatchdogLeaseState, WatchdogLifecycleKind, WatchdogPhase,
 };
-use crate::storage::{migrated_test_db, RowExt};
+use crate::storage::{migrated_test_db, RowExt, TEST_PROJECT_SQL};
 use std::sync::{Arc, Mutex};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn post_tool_hang_interrupts_only_the_lease_and_rearms_the_goal() {
     let db = migrated_test_db("post-tool-goal-continuation").await;
-    db.execute_batch(
-        "PRAGMA foreign_keys = OFF;
-         INSERT INTO jobs (id, project_id, status, current_session_id, current_turn_id, created_at, updated_at)
-           VALUES ('job', 'project', 'running', 'session', 'turn', 1, 1);
+    db.execute_batch(&format!(
+        "{TEST_PROJECT_SQL}
+         INSERT INTO jobs (id, project_id, status, current_session_id, created_at, updated_at)
+           VALUES ('job', 'project', 'running', 'session', 1, 1);
          INSERT INTO sessions (id, job_id, backend, backend_id, status, sequence, created_at, updated_at)
            VALUES ('session', 'job', 'codex', 'native-thread', 'open', 1, 1, 1);
          INSERT INTO runs (id, job_id, session_id, status, created_at, updated_at)
            VALUES ('run', 'job', 'session', 'live', 1, 1);
          INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, start_reason, created_at, updated_at)
            VALUES ('turn', 'job', 'session', 'run', 1, 'running', 'initial', 1, 1);
-         PRAGMA foreign_keys = ON;",
-    ).await.unwrap();
+         UPDATE jobs SET current_turn_id = 'turn' WHERE id = 'job';"
+    )).await.unwrap();
     let identity = WatchdogIdentity {
         run_id: "run".into(),
         session_id: "session".into(),
@@ -211,18 +211,18 @@ async fn post_tool_hang_interrupts_only_the_lease_and_rearms_the_goal() {
 #[tokio::test(flavor = "multi_thread")]
 async fn failed_goal_read_after_acknowledged_interrupt_preserves_the_session() {
     let db = migrated_test_db("post-tool-goal-read-failure").await;
-    db.execute_batch(
-        "PRAGMA foreign_keys = OFF;
-         INSERT INTO jobs (id, project_id, status, current_session_id, current_turn_id, created_at, updated_at)
-           VALUES ('job', 'project', 'running', 'session', 'turn', 1, 1);
+    db.execute_batch(&format!(
+        "{TEST_PROJECT_SQL}
+         INSERT INTO jobs (id, project_id, status, current_session_id, created_at, updated_at)
+           VALUES ('job', 'project', 'running', 'session', 1, 1);
          INSERT INTO sessions (id, job_id, backend, backend_id, status, sequence, created_at, updated_at)
            VALUES ('session', 'job', 'codex', 'native-thread', 'open', 1, 1, 1);
          INSERT INTO runs (id, job_id, session_id, status, created_at, updated_at)
            VALUES ('run', 'job', 'session', 'live', 1, 1);
          INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, start_reason, created_at, updated_at)
            VALUES ('turn', 'job', 'session', 'run', 1, 'running', 'initial', 1, 1);
-         PRAGMA foreign_keys = ON;",
-    )
+         UPDATE jobs SET current_turn_id = 'turn' WHERE id = 'job';"
+    ))
     .await
     .unwrap();
     let identity = WatchdogIdentity {
@@ -379,16 +379,16 @@ async fn watchdog_fixture(
 ) -> (Orchestrator, WatchdogIdentity) {
     let db = migrated_test_db(name).await;
     db.execute_batch(&format!(
-        "PRAGMA foreign_keys = OFF;
-         INSERT INTO jobs (id, project_id, status, current_session_id, current_turn_id, created_at, updated_at)
-           VALUES ('job', 'project', 'running', 'session', 'turn', 1, 1);
+        "{TEST_PROJECT_SQL}
+         INSERT INTO jobs (id, project_id, status, current_session_id, created_at, updated_at)
+           VALUES ('job', 'project', 'running', 'session', 1, 1);
          INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at)
            VALUES ('session', 'job', '{backend}', 'open', 1, 1, 1);
          INSERT INTO runs (id, job_id, session_id, status, created_at, updated_at)
            VALUES ('run', 'job', 'session', 'live', 1, 1);
          INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, start_reason, created_at, updated_at)
            VALUES ('turn', 'job', 'session', 'run', 1, 'running', 'initial', 1, 1);
-         PRAGMA foreign_keys = ON;",
+         UPDATE jobs SET current_turn_id = 'turn' WHERE id = 'job';"
     ))
     .await
     .unwrap();
@@ -562,18 +562,18 @@ async fn undetermined_reservation_is_visible_and_preserves_the_session() {
 #[tokio::test(flavor = "multi_thread")]
 async fn complete_turn_with_open_session_and_blocked_job_reconciles_once() {
     let db = migrated_test_db("terminal-watchdog-ownership").await;
-    db.execute_batch(
-        "PRAGMA foreign_keys = OFF;
-         INSERT INTO jobs (id, project_id, status, current_session_id, current_turn_id, created_at, updated_at)
-           VALUES ('job', 'project', 'blocked', 'session', 'turn', 1, 1);
+    db.execute_batch(&format!(
+        "{TEST_PROJECT_SQL}
+         INSERT INTO jobs (id, project_id, status, current_session_id, created_at, updated_at)
+           VALUES ('job', 'project', 'blocked', 'session', 1, 1);
          INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at)
            VALUES ('session', 'job', 'codex', 'open', 1, 1, 1);
          INSERT INTO runs (id, job_id, session_id, status, created_at, updated_at)
            VALUES ('run', 'job', 'session', 'live', 1, 1);
          INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, start_reason, created_at, ended_at, updated_at)
            VALUES ('turn', 'job', 'session', 'run', 1, 'complete', 'initial', 1, 2, 2);
-         PRAGMA foreign_keys = ON;",
-    )
+         UPDATE jobs SET current_turn_id = 'turn' WHERE id = 'job';"
+    ))
     .await
     .unwrap();
     let identity = WatchdogIdentity {
@@ -867,18 +867,18 @@ async fn lease_claimed_after_its_turn_completed_kills_nothing() {
     };
 
     let db = migrated_test_db("watchdog-claim-after-completion").await;
-    db.execute_batch(
-        "PRAGMA foreign_keys = OFF;
-         INSERT INTO jobs (id, project_id, status, current_session_id, current_turn_id, created_at, updated_at)
-           VALUES ('job', 'project', 'running', 'session', 'turn', 1, 1);
+    db.execute_batch(&format!(
+        "{TEST_PROJECT_SQL}
+         INSERT INTO jobs (id, project_id, status, current_session_id, created_at, updated_at)
+           VALUES ('job', 'project', 'running', 'session', 1, 1);
          INSERT INTO sessions (id, job_id, backend, backend_id, status, sequence, created_at, updated_at)
            VALUES ('session', 'job', 'codex', 'native-thread', 'open', 1, 1, 1);
          INSERT INTO runs (id, job_id, session_id, status, created_at, updated_at)
            VALUES ('run', 'job', 'session', 'live', 1, 1);
          INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, start_reason, created_at, ended_at, updated_at)
            VALUES ('turn', 'job', 'session', 'run', 1, 'complete', 'initial', 100, 459, 459);
-         PRAGMA foreign_keys = ON;",
-    )
+         UPDATE jobs SET current_turn_id = 'turn' WHERE id = 'job';"
+    ))
     .await
     .unwrap();
     let identity = WatchdogIdentity {
@@ -1094,18 +1094,18 @@ async fn claude_post_tool_silence_takes_the_generic_recovery() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_provider_still_serving_the_turn_is_killed_under_a_settled_cairn_turn() {
     let db = migrated_test_db("watchdog-provider-serves-settled-turn").await;
-    db.execute_batch(
-        "PRAGMA foreign_keys = OFF;
-         INSERT INTO jobs (id, project_id, status, current_session_id, current_turn_id, created_at, updated_at)
-           VALUES ('job', 'project', 'running', 'session', 'turn', 1, 1);
+    db.execute_batch(&format!(
+        "{TEST_PROJECT_SQL}
+         INSERT INTO jobs (id, project_id, status, current_session_id, created_at, updated_at)
+           VALUES ('job', 'project', 'running', 'session', 1, 1);
          INSERT INTO sessions (id, job_id, backend, backend_id, status, sequence, created_at, updated_at)
            VALUES ('session', 'job', 'codex', 'native-thread', 'open', 1, 1, 1);
          INSERT INTO runs (id, job_id, session_id, status, created_at, updated_at)
            VALUES ('run', 'job', 'session', 'live', 1, 1);
          INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, start_reason, created_at, ended_at, updated_at)
            VALUES ('turn', 'job', 'session', 'run', 1, 'complete', 'initial', 100, 200, 200);
-         PRAGMA foreign_keys = ON;",
-    )
+         UPDATE jobs SET current_turn_id = 'turn' WHERE id = 'job';"
+    ))
     .await
     .unwrap();
     let identity = WatchdogIdentity {
@@ -1276,20 +1276,19 @@ fn register_codex_process_aborting_on_interrupt(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_watchdog_kill_whose_abort_lands_first_is_not_mistaken_for_a_completion() {
     let db = migrated_test_db("watchdog-specimen-4634").await;
-    db.execute_batch(
-        "PRAGMA foreign_keys = OFF;
-         INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
-           VALUES('project','w','Cairn','cairn','/tmp',1,1);
-         INSERT INTO jobs (id, project_id, status, current_session_id, current_turn_id, created_at, updated_at)
-           VALUES ('job', 'project', 'running', 'session', 'turn', 1, 1);
+    db.execute_batch(&format!(
+        "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+           VALUES('project','default','Cairn','cairn','/tmp',1,1);
+         INSERT INTO jobs (id, project_id, status, current_session_id, created_at, updated_at)
+           VALUES ('job', 'project', 'running', 'session', 1, 1);
          INSERT INTO sessions (id, job_id, backend, backend_id, status, sequence, created_at, updated_at)
            VALUES ('session', 'job', 'codex', 'native-thread', 'open', 1, 1, 1);
          INSERT INTO runs (id, job_id, session_id, status, created_at, updated_at)
            VALUES ('run', 'job', 'session', 'live', 1, 1);
          INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, start_reason, created_at, updated_at)
            VALUES ('turn', 'job', 'session', 'run', 1, 'running', 'initial', 1, 1);
-         PRAGMA foreign_keys = ON;",
-    )
+         UPDATE jobs SET current_turn_id = 'turn' WHERE id = 'job';"
+    ))
     .await
     .unwrap();
     let identity = WatchdogIdentity {

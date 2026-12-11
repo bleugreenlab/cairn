@@ -1456,10 +1456,10 @@ mod continuation_tests {
 
     /// The job, session, run and turn that the fixtures' replacement and event
     /// rows reference. Every pooled connection enforces foreign keys, so the
-    /// parents must exist; only this batch's own connection skips the project.
+    /// parents must exist.
     async fn seed_job(db: &LocalDb) {
-        db.execute_batch(
-            "PRAGMA foreign_keys = OFF;
+        db.execute_batch(&format!(
+            "{}
              INSERT INTO jobs (id, project_id, status, created_at, updated_at)
                VALUES ('job', 'project', 'running', 1, 1);
              INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at)
@@ -1467,9 +1467,9 @@ mod continuation_tests {
              INSERT INTO runs (id, job_id, session_id, status, created_at, updated_at)
                VALUES ('run', 'job', 'session', 'live', 1, 1);
              INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, start_reason, created_at, updated_at)
-               VALUES ('turn', 'job', 'session', 'run', 1, 'running', 'initial', 1, 1);
-             PRAGMA foreign_keys = ON;",
-        )
+               VALUES ('turn', 'job', 'session', 'run', 1, 'running', 'initial', 1, 1);",
+            crate::storage::TEST_PROJECT_SQL
+        ))
         .await
         .unwrap();
     }

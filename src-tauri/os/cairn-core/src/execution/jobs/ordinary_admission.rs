@@ -2939,8 +2939,7 @@ mod tests {
     /// the job's current history revision.
     async fn queue_correction(orch: &Orchestrator) {
         orch.db.local.execute_script(
-            "PRAGMA foreign_keys = OFF;
-             INSERT INTO message_replacements (id, job_id, idempotency_key, request_payload,
+            "INSERT INTO message_replacements (id, job_id, idempotency_key, request_payload,
                  expected_history_revision, send_generation, target_delivery_id, target_revision,
                  captured_turn_id, old_session_id, replacement_payload, cut_event_id,
                  cut_item_ordinal, continuation, stage, new_session_id, new_turn_id, new_run_id,
@@ -2987,7 +2986,9 @@ mod tests {
             ),
             (
                 "head-moved",
-                "UPDATE jobs SET current_turn_id = 'elsewhere' WHERE id = 'j';",
+                "INSERT INTO turns (id, session_id, sequence, state, start_reason, created_at, updated_at)
+                   VALUES ('elsewhere', 'elsewhere', 1, 'complete', 'initial', 1, 1);
+                 UPDATE jobs SET current_turn_id = 'elsewhere' WHERE id = 'j';",
                 Owned::Stale,
                 Some(super::STALE_CORRECTION_REFUSAL),
                 stale,
@@ -3001,7 +3002,8 @@ mod tests {
             ),
             (
                 "rebound",
-                "UPDATE turns SET run_id = 'later' WHERE id = 't';",
+                "INSERT INTO runs (id, status, created_at, updated_at) VALUES ('later', 'starting', 1, 1);
+                 UPDATE turns SET run_id = 'later' WHERE id = 't';",
                 Owned::Current,
                 Some("run or turn is no longer launchable"),
                 "pending:later",
@@ -3023,11 +3025,9 @@ mod tests {
                 lifecycle_fixture(&format!("ordinary-correction-{case}.db")).await;
             queue_correction(&orch).await;
             if !mutation.is_empty() {
-                // "head-moved" and "rebound" point at a turn and a run that do
-                // not exist; the parents are beside the point of the case.
-                let script =
-                    format!("PRAGMA foreign_keys = OFF; {mutation} PRAGMA foreign_keys = ON;");
-                orch.db.local.execute_batch(&script).await.unwrap();
+                // The turn "head-moved" points at and the run "rebound" points at
+                // belong to no job: they exist only to satisfy foreign keys.
+                orch.db.local.execute_batch(mutation).await.unwrap();
             }
             assert_eq!(ownership_of_t(&orch).await, ownership, "{case}");
             let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));

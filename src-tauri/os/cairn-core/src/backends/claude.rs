@@ -177,12 +177,10 @@ mod tests {
 
         let db = Arc::new(crate::storage::migrated_test_db("claude-watchdog-lifecycle").await);
         db.execute_script(
-            "PRAGMA foreign_keys = OFF;
-             INSERT INTO sessions (id, chat_id, backend, status, sequence, created_at, updated_at)
+            "INSERT INTO sessions (id, chat_id, backend, status, sequence, created_at, updated_at)
                VALUES ('session', 'chat', 'claude', 'open', 1, 1, 1);
              INSERT INTO runs (id, session_id, status, created_at, updated_at)
-               VALUES ('run', 'session', 'live', 1, 1);
-             PRAGMA foreign_keys = ON;",
+               VALUES ('run', 'session', 'live', 1, 1);",
         )
         .await
         .unwrap();

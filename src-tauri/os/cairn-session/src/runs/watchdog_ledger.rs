@@ -865,15 +865,12 @@ mod tests {
     }
 
     async fn seed_identity(db: &LocalDb) -> WatchdogIdentity {
-        // The ledger's FK contract is the relevant fixture; disable checks only
-        // while creating the two canonical parent rows without the full job tree.
+        // A chat session and its run: the ledger's parents, with no job tree.
         db.execute_batch(
-            "PRAGMA foreign_keys = OFF;
-          INSERT INTO sessions (id, chat_id, backend, status, sequence, created_at, updated_at)
-            VALUES ('session', 'chat', 'codex', 'open', 1, 1, 1);
-          INSERT INTO runs (id, status, session_id, created_at, updated_at, start_mode)
-            VALUES ('run', 'live', 'session', 1, 1, 'new');
-          PRAGMA foreign_keys = ON;",
+            "INSERT INTO sessions (id, chat_id, backend, status, sequence, created_at, updated_at)
+               VALUES ('session', 'chat', 'codex', 'open', 1, 1, 1);
+             INSERT INTO runs (id, status, session_id, created_at, updated_at, start_mode)
+               VALUES ('run', 'live', 'session', 1, 1, 'new');",
         )
         .await
         .unwrap();
@@ -943,11 +940,13 @@ mod tests {
     async fn successor_reservation_is_persisted_and_bounded() {
         let db = migrated_db().await;
         let identity = seed_identity(&db).await;
-        db.execute_batch(
-            "PRAGMA foreign_keys = OFF;
-             UPDATE runs SET job_id = 'job' WHERE id = 'run';
-             PRAGMA foreign_keys = ON;",
-        )
+        db.execute_batch(&format!(
+            "{}
+             INSERT INTO jobs (id, project_id, status, created_at, updated_at)
+               VALUES ('job', 'project', 'running', 1, 1);
+             UPDATE runs SET job_id = 'job' WHERE id = 'run';",
+            cairn_db::storage::TEST_PROJECT_SQL
+        ))
         .await
         .unwrap();
 

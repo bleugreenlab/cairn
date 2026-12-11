@@ -162,6 +162,14 @@ pub async fn migrated_test_db(name: &str) -> LocalDb {
     LocalDb::open_migrated_for_test(path).await.unwrap()
 }
 
+/// The project row `'project'` in the migrated store's `default` workspace, for
+/// fixtures whose jobs, runs or threads reference one. Pooled connections
+/// enforce foreign keys, so a fixture seeds the parents its rows name.
+#[cfg(any(test, feature = "test-utils"))]
+pub const TEST_PROJECT_SQL: &str =
+    "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+   VALUES ('project', 'default', 'Project', 'project', '/tmp/project', 1, 1);";
+
 /// Tables whose rows hold credential material: no agent-facing read reaches
 /// them. Every ad hoc read refuses a statement naming one
 /// ([`LocalDb::read_ad_hoc`], the path `cairn://db?sql=`, wake conditions and

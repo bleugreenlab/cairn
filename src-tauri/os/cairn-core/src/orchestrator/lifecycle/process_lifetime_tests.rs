@@ -2,7 +2,7 @@ use super::warm_completion_tests::test_orchestrator;
 use super::{retire_unowned_idle, sweep_process_lifetimes, NotRetired, RetireGrounds};
 use crate::agent_process::process::RunHandle;
 use crate::orchestrator::Orchestrator;
-use crate::storage::{migrated_test_db, RowExt};
+use crate::storage::{migrated_test_db, RowExt, TEST_PROJECT_SQL};
 use std::time::{Duration, Instant};
 
 async fn fixture(
@@ -13,14 +13,13 @@ async fn fixture(
 ) -> Orchestrator {
     let db = migrated_test_db(name).await;
     db.execute_batch(&format!(
-        "PRAGMA foreign_keys = OFF;
+        "{TEST_PROJECT_SQL}
          INSERT INTO jobs (id, project_id, status, current_session_id, created_at, updated_at)
            VALUES ('job', 'project', '{job_status}', 'session', 1, 1);
          INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at)
            VALUES ('session', 'job', '{backend}', '{session_status}', 1, 1, 1);
          INSERT INTO runs (id, job_id, session_id, status, created_at, updated_at)
-           VALUES ('run', 'job', 'session', 'live', 1, 1);
-         PRAGMA foreign_keys = ON;"
+           VALUES ('run', 'job', 'session', 'live', 1, 1);"
     ))
     .await
     .unwrap();
@@ -112,10 +111,7 @@ fn owner_rows(owner: &str) -> &'static str {
 async fn seed_yield(orch: &Orchestrator, owner: &str) {
     orch.db
         .local
-        .execute_batch(&format!(
-            "PRAGMA foreign_keys = OFF; {YIELDED_TURN} {} PRAGMA foreign_keys = ON;",
-            owner_rows(owner)
-        ))
+        .execute_batch(&format!("{YIELDED_TURN} {}", owner_rows(owner)))
         .await
         .unwrap();
 }
