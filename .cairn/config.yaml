@@ -1863,6 +1863,11 @@ landing:
   # their cargo metadata --locked resolves it, so they must see it regenerated.
   # generate took 115 s on a 36-core arm64 Mac with CARGO_BUILD_JOBS=8 (its
   # unit-graph pool is 8 wide); check takes seconds.
+  # Placement: the batch runs only on a platform the `workspace-hack` lane's
+  # verdictPlatforms (linux, macos) name; the lane is the one source of them.
+  # generate writes a /bin/sh rustc wrapper per target and refuses Windows.
+  # Do not add `os: windows` here: a rule's os outside its lane's platforms
+  # fails the config parse.
   - paths:
     - src-tauri/os/cairn-workspace-hack/Cargo.toml
     regenerate: bun run workspace-hack:generate

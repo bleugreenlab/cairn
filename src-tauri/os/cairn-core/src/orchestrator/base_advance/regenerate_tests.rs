@@ -96,6 +96,7 @@ impl RegenerationRunner for Fake {
                     exit: Some(exit),
                     timed_out: false,
                     output: output.to_string(),
+                    executor: Some("bgsrv-ub".to_string()),
                 })
             };
             let request_id = Some(format!("request-{}-{}", job.row.id, self.runs()));
@@ -455,8 +456,9 @@ async fn a_failed_regeneration_releases_the_hold_and_leaves_the_named_fact() {
         ("derive", Some(3))
     );
     assert!(failure.output_tail.contains("wasm32"), "{failure:?}");
-    let line =
-        "`*.gen` is stale: regeneration failed (`derive`, exit 3); run `derive` on the branch";
+    assert_eq!(failure.executor.as_deref(), Some("bgsrv-ub"));
+    let line = "`*.gen` is stale: regeneration failed (`derive`, exit 3, on bgsrv-ub); run \
+                `derive` on the branch";
     assert!(regenerate::holding(&h.db, PROJECT, BRANCH)
         .await
         .unwrap()
@@ -863,6 +865,7 @@ async fn failed_lane_lines_reads_impact_at_base_commit() {
         exit: Some(3),
         output_tail: String::new(),
         reason: None,
+        executor: None,
     })
     .unwrap();
     h.db.execute(

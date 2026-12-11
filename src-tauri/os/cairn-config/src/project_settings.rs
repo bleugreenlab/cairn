@@ -916,6 +916,42 @@ impl LandingRegenerateRule {
         }
         Ok(())
     }
+
+    /// A rule's batch is placed only on a platform its proving lane's verdict
+    /// counts on, so an `executor.os` outside the lane's declared
+    /// `verdictPlatforms` names a machine it could never run on. The lane is
+    /// the one source of the platforms; a lane that declares none counts the
+    /// runner's own platform, which only the runner knows.
+    fn validate_placement(
+        &self,
+        checks: Option<&HashMap<String, CheckCommand>>,
+    ) -> Result<(), String> {
+        let (Some(lane), Some(os)) = (
+            self.lane.as_deref(),
+            self.executor
+                .as_ref()
+                .and_then(|selector| selector.os.as_deref()),
+        ) else {
+            return Ok(());
+        };
+        let Some(platforms) = checks
+            .and_then(|checks| checks.get(lane))
+            .and_then(|check| check.verdict_platforms.as_ref())
+        else {
+            return Ok(());
+        };
+        if platforms
+            .iter()
+            .any(|platform| platform.eq_ignore_ascii_case(os))
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "`executor.os: {os}` is outside `verdictPlatforms` [{}] of its proving lane `{lane}`; \
+             a regeneration is placed only where that lane's verdict counts",
+            platforms.join(", ")
+        ))
+    }
 }
 
 /// One declared sequential identifier: a binding rule and where it applies.
@@ -1478,9 +1514,13 @@ fn parse_project_settings_under(
     }
     if let Some(landing) = &settings.landing {
         for (index, rule) in landing.regenerate.iter().enumerate() {
-            rule.validate().map_err(|error| {
-                format!("Failed to parse project config file: landing.regenerate[{index}]: {error}")
-            })?;
+            rule.validate()
+                .and_then(|()| rule.validate_placement(settings.checks.as_ref()))
+                .map_err(|error| {
+                    format!(
+                        "Failed to parse project config file: landing.regenerate[{index}]: {error}"
+                    )
+                })?;
         }
     }
     if let Some(commands) = &settings.approved_commands {
@@ -3472,6 +3512,36 @@ landing:
         let no_paths =
             "landing:\n  regenerate:\n  - paths: []\n    regenerate: make gen\n    check: make check\n";
         parse_project_settings(no_paths).expect_err("a rule covers something");
+    }
+
+    #[test]
+    fn a_regenerate_rule_placed_outside_its_lanes_platforms_is_refused() {
+        let config = |os: &str| {
+            format!(
+                r#"
+checks:
+  workspace-hack:
+    command: bun run check:workspace-hack
+    verdictPlatforms: [linux, macos]
+landing:
+  regenerate:
+  - paths: [src-tauri/os/cairn-workspace-hack/Cargo.toml]
+    regenerate: bun run workspace-hack:generate
+    check: bun run check:workspace-hack
+    executor:
+      os: {os}
+    lane: workspace-hack
+"#
+            )
+        };
+        let refused = parse_project_settings(&config("windows")).unwrap_err();
+        assert!(
+            refused.contains("landing.regenerate[0]")
+                && refused.contains("`executor.os: windows`")
+                && refused.contains("`workspace-hack`"),
+            "{refused}"
+        );
+        parse_project_settings(&config("Linux")).expect("a platform the lane counts is accepted");
     }
 
     /// A fixture modelled on this repository's `.cairn/config.yaml`, not the

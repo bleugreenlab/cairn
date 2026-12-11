@@ -25,7 +25,9 @@
 //! After the install and outside every lock, [`dispatch`] spawns the
 //! regeneration; nothing in the replay awaits it (tenet 1442). It is one cell
 //! at the installed head, admitted and counted like any lane, on a machine the
-//! rule's selector matches; a selector nothing matches is refused by name. The
+//! rule's selector matches and, when the rule names its proving lane, only on
+//! a platform that lane's verdict counts on ([`placement_platforms`]); a
+//! selector nothing matches is refused by name. The
 //! cell runs `regenerate`, then `check`. What they changed is sealed onto the
 //! branch as a Cairn-authored commit, `regenerate <globs> after base advance`,
 //! and only when it touches nothing outside the rule's globs. Like any check
@@ -70,7 +72,7 @@ use cairn_db::turso::params;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
-use crate::config::project_settings::{CheckResourceClass, LandingRegenerateRule};
+use crate::config::project_settings::{CheckCommand, CheckResourceClass, LandingRegenerateRule};
 use crate::execution::cache::InfraScopes;
 use crate::execution::checks::{
     submit_regeneration_lease, CheckExecutionFailure, PlannedCheckBatchItem,
@@ -125,14 +127,22 @@ pub(crate) struct RegenerationFailure {
     /// Set when no exit code says what happened: nothing was placed, the
     /// batch was lost or outlived its bound, or its result could not land.
     pub(crate) reason: Option<String>,
+    /// The public name of the machine the failing command ran on; `None` when
+    /// no command ran or its result named no machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) executor: Option<String>,
 }
 
 impl RegenerationFailure {
     fn how(&self) -> String {
-        match (self.exit, &self.reason) {
+        let how = match (self.exit, &self.reason) {
             (Some(exit), _) => format!("exit {exit}"),
             (None, Some(reason)) => reason.clone(),
             (None, None) => "no exit status".to_string(),
+        };
+        match &self.executor {
+            Some(executor) => format!("{how}, on {executor}"),
+            None => how,
         }
     }
 }
@@ -1352,6 +1362,8 @@ pub(crate) struct CommandEnding {
     pub(crate) exit: Option<i32>,
     pub(crate) timed_out: bool,
     pub(crate) output: String,
+    /// The public name of the machine it ran on, when its result says.
+    pub(crate) executor: Option<String>,
 }
 
 impl CommandEnding {
@@ -1687,12 +1699,14 @@ async fn run_once(
                 exit: ending.exit,
                 output_tail: tail(&ending.output),
                 reason: ending.timed_out.then(|| "timed out".to_string()),
+                executor: ending.executor.clone(),
             },
             Err(reason) => RegenerationFailure {
                 command: command.clone(),
                 exit: None,
                 output_tail: String::new(),
                 reason: Some(reason.clone()),
+                executor: None,
             },
         };
         fail(orch, db, &row, failure).await;
@@ -1732,6 +1746,7 @@ async fn run_once(
                 exit: None,
                 output_tail: String::new(),
                 reason: Some(reason),
+                executor: None,
             };
             fail(orch, db, &row, failure).await;
             Next::Done
@@ -1750,6 +1765,7 @@ async fn superseded(orch: &Orchestrator, db: &LocalDb, row: &Regeneration) -> Ne
             exit: None,
             output_tail: String::new(),
             reason: Some("superseded twice".to_string()),
+            executor: None,
         };
         fail(orch, db, row, failure).await;
         return Next::Done;
@@ -1885,6 +1901,7 @@ fn not_run(row: &Regeneration, reason: String) -> RegenerationFailure {
         exit: None,
         output_tail: String::new(),
         reason: Some(reason),
+        executor: None,
     }
 }
 
@@ -2103,6 +2120,14 @@ async fn run_in_fleet(orch: &Orchestrator, job: &RegenerationJob) -> BatchOutcom
     if let Some(reason) = regeneration_refusal(&db, &orch.config_dir, &row.project_id).await {
         return BatchOutcome::NotRun { reason };
     }
+    let platforms = match placement_platforms(orch, &db, row).await {
+        Ok(platforms) => platforms,
+        Err(error) => {
+            return BatchOutcome::NotRun {
+                reason: format!("its regeneration rule did not run: {error}"),
+            }
+        }
+    };
     let requester = batch_job_id(row.id);
     let head = row.installed_head.clone();
     // A Workspace project's lease runs under one sealed store snapshot, as its
@@ -2125,27 +2150,15 @@ async fn run_in_fleet(orch: &Orchestrator, job: &RegenerationJob) -> BatchOutcom
             }
         }
     };
-    let timeout_ms = u64::try_from(row.command_timeout().as_millis()).unwrap_or(u64::MAX);
-    let item = |index: usize, name: &str, command: &str| PlannedCheckBatchItem {
-        sealed_workspace_check: sealed_workspace_check.clone(),
-        recording_plan: None,
-        index,
-        name: name.to_string(),
-        input_hash: format!("regenerate:{}:{head}:{index}", row.id),
-        resource_identity: CheckResourceIdentityInput::Checkpoint {
-            name: name.to_string(),
-            command: command.to_string(),
-        },
-        command: command.to_string(),
-        stream_id: format!("regenerate:{}:{index}", row.id),
-        env: Vec::new(),
-        verdict_environment_names: Vec::new(),
-        timeout_ms,
-        executor: row.rule.executor.clone(),
-        verdict_platforms: Vec::new(),
-        resource_class: CheckResourceClass::Shared,
-        infra_scopes: InfraScopes::head_only(&requester, &head),
-        avoid_executor_ids: Vec::new(),
+    let item = |index: usize, name: &str, command: &str| {
+        lease_item(
+            row,
+            &platforms,
+            &sealed_workspace_check,
+            index,
+            name,
+            command,
+        )
     };
     let submitted = submit_regeneration_lease(
         orch,
@@ -2195,6 +2208,10 @@ async fn run_in_fleet(orch: &Orchestrator, job: &RegenerationJob) -> BatchOutcom
             exit: ran.exit_code,
             timed_out: ran.timed_out,
             output: ran.output,
+            executor: ran
+                .provenance
+                .filter(|meta| !meta.executor_id.is_empty())
+                .map(|meta| orch.fleet.executor_name_for_text(&meta.executor_id)),
         }),
         Some(Err(failure)) => Err(describe_failure(&failure)),
         None => Err("the batch returned no result for it".to_string()),
@@ -2226,6 +2243,112 @@ async fn run_in_fleet(orch: &Orchestrator, job: &RegenerationJob) -> BatchOutcom
         check,
         delta,
     }
+}
+
+/// One command of `row`'s lease. It is placed where the rule's selector
+/// matches and, through `verdict_platforms`, only on a platform in
+/// `platforms` ([`placement_platforms`]): placement refuses a machine on any
+/// other.
+fn lease_item(
+    row: &Regeneration,
+    platforms: &[String],
+    sealed_workspace_check: &Option<cairn_common::executor_protocol::WorkspaceCheckConfig>,
+    index: usize,
+    name: &str,
+    command: &str,
+) -> PlannedCheckBatchItem {
+    let head = &row.installed_head;
+    PlannedCheckBatchItem {
+        sealed_workspace_check: sealed_workspace_check.clone(),
+        recording_plan: None,
+        index,
+        name: name.to_string(),
+        input_hash: format!("regenerate:{}:{head}:{index}", row.id),
+        resource_identity: CheckResourceIdentityInput::Checkpoint {
+            name: name.to_string(),
+            command: command.to_string(),
+        },
+        command: command.to_string(),
+        stream_id: format!("regenerate:{}:{index}", row.id),
+        env: Vec::new(),
+        verdict_environment_names: Vec::new(),
+        timeout_ms: u64::try_from(row.command_timeout().as_millis()).unwrap_or(u64::MAX),
+        executor: row.rule.executor.clone(),
+        verdict_platforms: platforms.to_vec(),
+        resource_class: CheckResourceClass::Shared,
+        infra_scopes: InfraScopes::head_only(&batch_job_id(row.id), head),
+        avoid_executor_ids: Vec::new(),
+    }
+}
+
+/// The platforms `row`'s batch may be placed on: those its proving lane's
+/// verdict counts on, read from the config at the base commit the rule was
+/// read at. A regeneration on a platform whose answer its own lane would not
+/// count proves nothing that lane accepts, and a generator may not run there
+/// at all. Empty, so anywhere the selector matches, for a rule naming no lane.
+async fn placement_platforms(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    row: &Regeneration,
+) -> Result<Vec<String>, String> {
+    let Some(lane) = row.rule.lane.clone() else {
+        return Ok(Vec::new());
+    };
+    let context = crate::config::project_source_context::ProjectSourceContext::load_in(
+        db,
+        &orch.config_dir,
+        &row.project_id,
+    )
+    .await
+    .map_err(|error| format!("the project's config source is unavailable: {error}"))?;
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let (store, commit) = (PathBuf::from(&row.store_path), row.base_commit.clone());
+    let checks =
+        tokio::task::spawn_blocking(move || checks_at(&context.source(), &jj, &store, &commit))
+            .await
+            .map_err(|error| format!("reading its proving lane `{lane}` failed: {error}"))??;
+    lane_platforms(&lane, &checks)
+}
+
+/// The checks `source` declares at `commit` in `store`.
+fn checks_at(
+    source: &crate::config::project_source::ProjectConfigSource<'_>,
+    jj: &crate::jj::JjEnv,
+    store: &Path,
+    commit: &str,
+) -> Result<HashMap<String, CheckCommand>, String> {
+    use crate::execution::checks::{parse_commit_checks_contract, CommitChecksContractError};
+    let resolved = crate::config::project_source::resolve(
+        source,
+        crate::config::project_source::Revision::At {
+            commit,
+            reader: &crate::config::tree_readers::JjStoreTree { jj, store },
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    let Some(bytes) = resolved.bytes else {
+        return Ok(HashMap::new());
+    };
+    match parse_commit_checks_contract(bytes, commit) {
+        Ok(parsed) => Ok(parsed.contract.checks),
+        Err(CommitChecksContractError::NoChecks) => Ok(HashMap::new()),
+        Err(error) => Err(error.manual_diagnostic(commit)),
+    }
+}
+
+/// The verdict platforms of `lane`, resolved as the lane itself resolves them.
+fn lane_platforms(
+    lane: &str,
+    checks: &HashMap<String, CheckCommand>,
+) -> Result<Vec<String>, String> {
+    checks
+        .get(lane)
+        .map(crate::execution::check_identity::verdict_platforms)
+        .ok_or_else(|| {
+            format!(
+                "its proving lane `{lane}` is not a check the base declares, so no platform its verdict counts on is known"
+            )
+        })
 }
 
 fn describe_failure(failure: &CheckExecutionFailure) -> String {
@@ -2430,6 +2553,7 @@ mod tests {
                     exit: Some(1),
                     output_tail: String::new(),
                     reason: None,
+                    executor: None,
                 };
                 let (commit, failure) = match state {
                     SUCCEEDED => (Some("c1"), None),
@@ -2522,6 +2646,76 @@ mod tests {
             created_ms: 0,
             updated_ms: 0,
         }
+    }
+
+    /// A rule's lease goes only where its proving lane's verdict counts: the
+    /// workspace-hack lane counts linux and macos, so the bgsrv-win machine
+    /// that once ran its generator (which cannot run on Windows) is never a
+    /// candidate. A rule naming no lane is placed wherever its selector
+    /// matches, as before.
+    #[test]
+    fn a_lease_is_placed_only_on_its_proving_lanes_platforms() {
+        let (settings, _) = crate::config::project_settings::parse_project_settings(
+            r#"
+checks:
+  workspace-hack:
+    command: bun run check:workspace-hack
+    verdictPlatforms: [linux, macos]
+landing:
+  regenerate:
+  - paths: [src-tauri/os/cairn-workspace-hack/Cargo.toml]
+    regenerate: bun run workspace-hack:generate
+    check: bun run check:workspace-hack
+    executor:
+      requiredToolchains: [bun, rust]
+    lane: workspace-hack
+"#,
+        )
+        .unwrap();
+        let checks = settings.checks.clone().unwrap();
+        let mut hack = row(PROJECT, 1, "install");
+        hack.rule = crate::config::project_settings::landing_from(&settings).regenerate[0].clone();
+
+        let platforms = lane_platforms(hack.rule.lane.as_deref().unwrap(), &checks).unwrap();
+        let item = lease_item(
+            &hack,
+            &platforms,
+            &None,
+            0,
+            "regenerate",
+            &hack.rule.regenerate,
+        );
+        assert_eq!(item.verdict_platforms, ["linux", "macos"]);
+        assert!(
+            !item
+                .verdict_platforms
+                .iter()
+                .any(|platform| platform.eq_ignore_ascii_case("windows")),
+            "placement refuses a machine outside verdict_platforms, so Windows never takes it"
+        );
+        assert_eq!(
+            item.executor, hack.rule.executor,
+            "the selector still applies"
+        );
+
+        let refused = lane_platforms("uri-wasm", &checks).unwrap_err();
+        assert!(refused.contains("`uri-wasm`"), "{refused}");
+
+        let mut laneless = hack.clone();
+        laneless.rule.lane = None;
+        let item = lease_item(
+            &laneless,
+            &[],
+            &None,
+            0,
+            "regenerate",
+            &laneless.rule.regenerate,
+        );
+        assert!(
+            item.verdict_platforms.is_empty(),
+            "no lane: placed where the selector matches"
+        );
+        assert_eq!(item.executor, laneless.rule.executor);
     }
 
     /// The local database and a team replica both number their rows from 1;
