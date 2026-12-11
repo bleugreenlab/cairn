@@ -58,6 +58,69 @@ fn recovery_phase(db: Arc<LocalDb>, identity: &WatchdogIdentity) -> Result<Watch
     })
 }
 
+/// Seams for tests that must order a recovery against the session reader's
+/// completion of the turn it interrupted. Tests share one process, so a hook is
+/// registered for one database and fires only for work acting on it.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use crate::storage::LocalDb;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(crate) enum Seam {
+        /// In recovery, once the reader has settled the turn an exact interrupt
+        /// ended, before recovery takes the job's launch lock to confirm it
+        /// still owns the job and launch the successor.
+        BeforeSuccessorOwnershipCheck,
+        /// In the reader's warm transition, once the completed turn is settled
+        /// and the process parked warm, before the job's turn-end (its status
+        /// recompute and the rest) runs.
+        BeforeWarmTurnEnd,
+    }
+
+    pub(crate) type Hook = Arc<dyn Fn() + Send + Sync>;
+    static HOOKS: Mutex<Vec<(usize, Seam, Hook)>> = Mutex::new(Vec::new());
+
+    fn key(db: &Arc<LocalDb>) -> usize {
+        Arc::as_ptr(db) as usize
+    }
+
+    /// Unregisters its hook when dropped.
+    pub(crate) struct HookGuard(usize, Seam);
+
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            HOOKS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|(key, seam, _)| (*key, *seam) != (self.0, self.1));
+        }
+    }
+
+    /// Run `hook` whenever work on `db` reaches `seam`.
+    pub(crate) fn set(db: &Arc<LocalDb>, seam: Seam, hook: Hook) -> HookGuard {
+        let key = key(db);
+        HOOKS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((key, seam, hook));
+        HookGuard(key, seam)
+    }
+
+    pub(crate) fn reach(db: &Arc<LocalDb>, seam: Seam) {
+        let key = key(db);
+        let hook = HOOKS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|(registered, at, _)| (*registered, *at) == (key, seam))
+            .map(|(_, _, hook)| hook.clone());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
 /// How long a successor waits for the session's reader to settle the turn an
 /// acknowledged interrupt ended.
 const INTERRUPTED_TURN_SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -322,6 +385,40 @@ fn job_is_still_live(db: Arc<LocalDb>, job_id: &str) -> Result<bool, String> {
         db.query_opt(
             "SELECT 1 FROM jobs WHERE id = ?1 AND status IN ('blocked', 'running')",
             (job_id,),
+            |_| Ok(()),
+        )
+        .await
+        .map(|row| row.is_some())
+        .map_err(|error| error.to_string())
+    })
+}
+
+/// Whether a job whose head turn `turn_id` an exact interrupt just ended is
+/// still this recovery's to continue: live, or resting `idle` on that turn.
+///
+/// The status projection settles a turn the watchdog cut off as the completion
+/// it used to be recorded as, so any recompute between the reader's settlement
+/// and this check (the reader's own turn-end runs one, concurrently with this
+/// recovery) rests a thread session, a standalone job or a long-running node
+/// `idle` on it. Idle is resumable, and nothing but this recovery resumes it: a
+/// recovery that stood down there left the job stopped mid-work. A job that
+/// ended (`complete`, `failed`, `cancelled`) or moved to another turn is not
+/// continued.
+fn job_awaits_interrupt_successor(
+    db: Arc<LocalDb>,
+    job_id: &str,
+    turn_id: &str,
+) -> Result<bool, String> {
+    let job_id = job_id.to_string();
+    let turn_id = turn_id.to_string();
+    run_db_blocking(move || async move {
+        db.query_opt(
+            "SELECT 1 FROM jobs j JOIN turns t ON t.id = j.current_turn_id
+             WHERE j.id = ?1 AND t.id = ?2
+               AND (j.status IN ('blocked', 'running')
+                    OR (j.status = 'idle' AND t.state = 'interrupted'
+                        AND t.end_reason = 'watchdog_recovery'))",
+            (job_id, turn_id),
             |_| Ok(()),
         )
         .await
@@ -947,6 +1044,8 @@ fn continue_after_exact_interrupt(
             reason: reason.to_string(),
         });
     }
+    #[cfg(test)]
+    test_hooks::reach(&db, test_hooks::Seam::BeforeSuccessorOwnershipCheck);
     // Settlement parks the process warm under this same lock, so holding it
     // here means the successor finds the warm process.
     let launch_lock = orch.job_launch_lock(&target.job_id);
@@ -954,7 +1053,7 @@ fn continue_after_exact_interrupt(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if !still_owns_recovery_target(db.clone(), identity, target, claimed_at)?
-        || !job_is_still_live(db.clone(), &target.job_id)?
+        || !job_awaits_interrupt_successor(db.clone(), &target.job_id, &target.cairn_turn_id)?
     {
         drop(launch_guard);
         if !recovery_claim_is_owned(db.clone(), identity, claimed_at)? {

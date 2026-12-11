@@ -1170,19 +1170,40 @@ async fn provider_limit_holds(orch: &Orchestrator) -> Option<i64> {
         .unwrap()
 }
 
-/// Claude silent after a tool is interrupted exactly and kept warm. The CLI
-/// ends an interrupted turn with an error `result` and stays up (pinned by
-/// the claude-contract case `interrupt_is_acknowledged_and_session_survives`),
-/// which this fixture plays through the real completion path. The turn reads
-/// as the watchdog's, the process is not killed, the job continues in a
-/// successor turn on the same run, and the provider is charged nothing.
-#[tokio::test(flavor = "multi_thread")]
-async fn claude_post_tool_silence_is_interrupted_and_continued_on_the_warm_process() {
+/// Which of two concurrent actors acts first once the CLI's `result` ends a
+/// turn the watchdog interrupted: recovery, which continues the job under its
+/// launch lock, or the session reader's turn-end, which recomputes the job's
+/// status from the settled turn. Both orders happen in production, because the
+/// interrupt is acknowledged as the reader takes the `result` off stdout,
+/// before its completion bookkeeping begins.
+#[derive(Clone, Copy, Debug)]
+enum InterruptRace {
+    /// Recovery confirms it owns the job and launches the successor before
+    /// the reader's turn-end runs.
+    RecoveryContinuesFirst,
+    /// The reader's whole completion, its turn-end recompute included, runs
+    /// before recovery checks it still owns the job.
+    ReaderTurnEndFirst,
+}
+
+/// Claude silent after a tool, interrupted exactly, with the CLI's `result`
+/// played through the real completion path on a reader thread and ordered
+/// against recovery by `race`. The CLI ends an interrupted turn with an error
+/// `result` and stays up (pinned by the claude-contract case
+/// `interrupt_is_acknowledged_and_session_survives`). Whatever the order, the
+/// turn reads as the watchdog's, the process is not killed, the job continues
+/// in a successor turn on the same run, and the provider is charged nothing.
+async fn assert_claude_post_tool_interrupt_continues_the_job(name: &str, race: InterruptRace) {
+    use super::watchdog_recovery::test_hooks::{self, Seam};
     use crate::agent_process::completion::ClaudeTurnOutcome;
     use crate::orchestrator::lifecycle::{apply_claude_turn_completion, ClaudeTurnContext};
+    use std::sync::mpsc;
 
     let turn_ends = cairn_models::session::claude::ClaudeTurnEnds::default();
     let orch_slot: Arc<std::sync::OnceLock<Orchestrator>> = Arc::default();
+    let (reader_tx, reader_rx) = mpsc::channel::<std::thread::JoinHandle<()>>();
+    let (reader_done_tx, reader_done_rx) = mpsc::channel::<()>();
+    let reader_slot = Arc::new(Mutex::new(Some((reader_tx, reader_done_tx))));
     let stdin = ClaudeStdin {
         on_interrupt: Some(Arc::new({
             let turn_ends = turn_ends.clone();
@@ -1190,9 +1211,10 @@ async fn claude_post_tool_silence_is_interrupted_and_continued_on_the_warm_proce
             move || {
                 let turn_ends = turn_ends.clone();
                 let orch = orch_slot.get().unwrap().clone();
+                let (reader_tx, reader_done_tx) = reader_slot.lock().unwrap().take().unwrap();
                 // The session's reader: the CLI's `result` comes off stdout,
                 // then the host's completion policy acts on it.
-                std::thread::spawn(move || {
+                let reader = std::thread::spawn(move || {
                     turn_ends.observe(
                         br#"{"type":"result","subtype":"error_during_execution","session_id":"claude-session","is_error":true,"terminal_reason":"aborted_streaming"}"#,
                     );
@@ -1209,14 +1231,16 @@ async fn claude_post_tool_silence_is_interrupted_and_continued_on_the_warm_proce
                             terminal_interrupt_ack_pending: false,
                         },
                     );
+                    let _ = reader_done_tx.send(());
                 });
+                reader_tx.send(reader).unwrap();
             }
         })),
         ..ClaudeStdin::default()
     };
     let lines = stdin.lines.clone();
     let (orch, identity) = claude_post_tool_fixture(
-        "watchdog-claude-post-tool-warm",
+        name,
         Box::new(cairn_models::session::claude::ClaudeControl::observed(
             Box::new(stdin),
             turn_ends,
@@ -1225,10 +1249,79 @@ async fn claude_post_tool_silence_is_interrupted_and_continued_on_the_warm_proce
     .await;
     orch_slot.set(orch.clone()).ok().unwrap();
 
+    // A gate waits on a channel its counterpart always answers; the bound only
+    // turns a broken ordering into a failure instead of a hang.
+    let gate_bound = std::time::Duration::from_secs(60);
+    let (recovery_done_tx, recovery_done_rx) = mpsc::channel::<()>();
+    let _gate = match race {
+        InterruptRace::RecoveryContinuesFirst => {
+            let recovery_done_rx = Mutex::new(recovery_done_rx);
+            test_hooks::set(
+                &orch.db.local,
+                Seam::BeforeWarmTurnEnd,
+                Arc::new(move || {
+                    recovery_done_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(gate_bound)
+                        .expect("recovery returns before the reader's turn-end");
+                }),
+            )
+        }
+        InterruptRace::ReaderTurnEndFirst => {
+            let reader_done_rx = Mutex::new(reader_done_rx);
+            test_hooks::set(
+                &orch.db.local,
+                Seam::BeforeSuccessorOwnershipCheck,
+                Arc::new(move || {
+                    reader_done_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(gate_bound)
+                        .expect("the reader's completion returns before recovery's check");
+                }),
+            )
+        }
+    };
+
     let recovery = recover_provider_watchdog(&orch, &identity, 300);
+    let _ = recovery_done_tx.send(());
+    reader_rx
+        .recv_timeout(gate_bound)
+        .expect("the interrupt reached the CLI")
+        .join()
+        .expect("the reader's completion");
+
     let lifecycle = list_watchdog_lifecycle(&orch.db.local, &identity)
         .await
         .unwrap();
+    let turns = orch
+        .db
+        .local
+        .query_all(
+            "SELECT id, state, end_reason FROM turns ORDER BY sequence",
+            (),
+            |row| Ok((row.text(0)?, row.text(1)?, row.opt_text(2)?)),
+        )
+        .await
+        .unwrap();
+    let job = orch
+        .db
+        .local
+        .query_opt(
+            "SELECT status, current_turn_id FROM jobs WHERE id = 'job'",
+            (),
+            |row| Ok((row.text(0)?, row.opt_text(1)?)),
+        )
+        .await
+        .unwrap();
+    let state = format!(
+        "{race:?}: recovery={recovery:?}; turns={turns:?}; job={job:?}; lifecycle={:?}",
+        lifecycle
+            .iter()
+            .map(|event| (event.kind, event.reason.as_deref()))
+            .collect::<Vec<_>>()
+    );
 
     assert!(
         lifecycle.iter().any(|event| {
@@ -1239,7 +1332,7 @@ async fn claude_post_tool_silence_is_interrupted_and_continued_on_the_warm_proce
                     .as_deref()
                     .is_some_and(|details| details.contains("successor_turn"))
         }),
-        "{recovery:?}; {lifecycle:?}"
+        "{state}"
     );
     assert_eq!(
         lines
@@ -1252,16 +1345,13 @@ async fn claude_post_tool_silence_is_interrupted_and_continued_on_the_warm_proce
         "one interrupt control request"
     );
     assert_eq!(
-        orch.db
-            .local
-            .query_opt(
-                "SELECT state, end_reason FROM turns WHERE id = 'turn'",
-                (),
-                |row| Ok((row.text(0)?, row.opt_text(1)?)),
-            )
-            .await
-            .unwrap(),
-        Some(("interrupted".into(), Some("watchdog_recovery".into())))
+        turns.first(),
+        Some(&(
+            "turn".to_string(),
+            "interrupted".to_string(),
+            Some("watchdog_recovery".to_string())
+        )),
+        "{state}"
     );
     // Warm: the process and its run survive, and the successor is this run's.
     assert_eq!(orch.process_state.has_process("run"), Some(true));
@@ -1276,22 +1366,30 @@ async fn claude_post_tool_silence_is_interrupted_and_continued_on_the_warm_proce
         Some("live")
     );
     assert_eq!(session_status(&orch).await, "open");
-    match &recovery {
+    let successor_turn = match &recovery {
         Ok(
             ProviderWatchdogRecovery::Recovered {
                 reason,
-                successor: Some((run, _)),
+                successor: Some((run, turn)),
             }
             | ProviderWatchdogRecovery::Queued {
                 reason,
-                successor: (run, _),
+                successor: (run, turn),
             },
         ) => {
-            assert_eq!(reason, "post_tool_interrupt_successor");
+            assert_eq!(reason, "post_tool_interrupt_successor", "{state}");
             assert_eq!(run, "run", "the successor turn runs on the warm process");
+            turn.clone()
         }
-        other => panic!("recovery must continue the job in a successor: {other:?}"),
-    }
+        _ => panic!("recovery must continue the job in a successor: {state}"),
+    };
+    // The job is the successor's, and live, whichever actor wrote its status
+    // last.
+    assert_eq!(
+        job,
+        Some(("running".to_string(), Some(successor_turn))),
+        "{state}"
+    );
     assert_eq!(
         lifecycle
             .iter()
@@ -1301,6 +1399,28 @@ async fn claude_post_tool_silence_is_interrupted_and_continued_on_the_warm_proce
         "a warm successor spends the job's recovery budget like any other"
     );
     assert_eq!(provider_limit_holds(&orch).await, Some(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_post_tool_silence_is_interrupted_and_continued_on_the_warm_process() {
+    assert_claude_post_tool_interrupt_continues_the_job(
+        "watchdog-claude-post-tool-warm",
+        InterruptRace::RecoveryContinuesFirst,
+    )
+    .await;
+}
+
+/// The reader's turn-end recompute settles the watchdog-cut turn as a
+/// completion and rests this standalone job `idle` before recovery checks it
+/// still owns the job. Idle is resumable and nothing else resumes it, so
+/// recovery continues it rather than standing down.
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_post_tool_interrupt_continues_a_job_the_readers_turn_end_rested_idle() {
+    assert_claude_post_tool_interrupt_continues_the_job(
+        "watchdog-claude-post-tool-reader-first",
+        InterruptRace::ReaderTurnEndFirst,
+    )
+    .await;
 }
 
 /// A Claude interrupt that cannot be delivered is not preserved as

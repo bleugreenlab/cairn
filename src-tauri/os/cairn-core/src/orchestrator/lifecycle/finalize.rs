@@ -66,6 +66,11 @@ pub fn transition_owned_completion_to_warm(
     if !release_owned_completion(orch, identity, owner, outcome, FailureOwner::Operator) {
         return false;
     }
+    #[cfg(test)]
+    super::watchdog_recovery::test_hooks::reach(
+        &orch.db.local,
+        super::watchdog_recovery::test_hooks::Seam::BeforeWarmTurnEnd,
+    );
     finish_warm_transition(orch, identity.run_id(), owner.map(|owner| owner.turn_id()))
 }
 
