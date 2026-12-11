@@ -58,6 +58,19 @@ pub struct AuthorityPromptDetail {
     /// Such a card owns only its isolated move, never the caller's turn/batch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queue_move_ask: bool,
+    /// Set when the queue move is of an entry in another thread's slice: whose
+    /// it is. Its approval is applied as that thread's slice, and that thread
+    /// is told when it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_move_owner: Option<QueueMoveOwner>,
+}
+
+/// The thread whose queue slice holds an entry another thread asked to move.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueMoveOwner {
+    /// `None` for an entry whose issue hangs from no thread.
+    pub thread_id: Option<String>,
+    pub thread_name: String,
 }
 
 impl AuthorityPromptDetail {
@@ -82,6 +95,7 @@ impl AuthorityPromptDetail {
             audience,
             request,
             queue_move_ask: false,
+            queue_move_owner: None,
         }
     }
 
@@ -276,6 +290,7 @@ mod tests {
     fn detail() -> AuthorityPromptDetail {
         AuthorityPromptDetail {
             queue_move_ask: false,
+            queue_move_owner: None,
             kind: AUTHORITY_KIND.to_string(),
             verb: "write".to_string(),
             act: None,

@@ -756,6 +756,72 @@ pub async fn await_permission_for_test(
     }
 }
 
+/// File the card for a move of another thread's entry. There is no own slot
+/// to hold meanwhile, so nothing is reordered and the card commits alone.
+pub async fn file_foreign_queue_move_ask(
+    orch: &Orchestrator,
+    detail: &super::authority::AuthorityPromptDetail,
+) -> Result<(), String> {
+    let card = QueueMoveAsk::new(detail)?;
+    let now = orch.services.clock.now();
+    let filed = card.clone();
+    let segment = orch
+        .db
+        .local
+        .write(move |conn| {
+            let card = filed.clone();
+            Box::pin(async move { card.file_conn(conn, now).await })
+        })
+        .await
+        .map_err(|error| format!("Could not file the queue move ask: {error}"))?;
+    card.announce(orch, &segment).await;
+    Ok(())
+}
+
+/// Tell the thread whose entry another thread moved, once the operator's
+/// approval is applied: one passive line at its session's next boundary. A
+/// failure to tell is logged and never undoes the move.
+pub async fn tell_queue_move_owner(
+    orch: &Orchestrator,
+    owner_thread_id: &str,
+    line: &str,
+    key: &str,
+) {
+    use crate::orchestrator::attention_push::{push, Boundary, Wake};
+    let job = orch
+        .db
+        .local
+        .query_opt_text(
+            format!(
+                "SELECT j.id FROM jobs j WHERE j.thread_id = ?1 AND {}
+                 ORDER BY j.created_at DESC, j.rowid DESC LIMIT 1",
+                crate::threads::SESSION_JOB_SHAPE
+            ),
+            params![owner_thread_id],
+        )
+        .await;
+    let job = match job {
+        Ok(Some(job)) => job,
+        Ok(None) => return,
+        Err(error) => {
+            log::warn!("queue move {key}: the owner's session could not be read: {error}");
+            return;
+        }
+    };
+    if let Err(error) = push(
+        &orch.db.local,
+        &job,
+        line,
+        Wake::Passive,
+        Boundary::Event,
+        &format!("queue-moved-by-other:{key}"),
+    )
+    .await
+    {
+        log::warn!("queue move {key}: the owner could not be told: {error}");
+    }
+}
+
 /// The card that must commit together with its own-slot fallback.
 #[derive(Clone)]
 pub(crate) struct QueueMoveAsk {
@@ -2939,6 +3005,19 @@ async fn resolve_permission_request_impl(
             } else if matches!(decision, PermissionDecision::Allow) {
                 match apply_approved_queue_move(orch, detail, record.created_at).await {
                     Ok(position) => {
+                        if let Some(thread) = detail
+                            .queue_move_owner
+                            .as_ref()
+                            .and_then(|owner| owner.thread_id.as_deref())
+                        {
+                            let move_facts = detail.authority.facts.queue_move.as_ref();
+                            let line = format!(
+                                "Queue: {} moved your entry {} to position {position} with the operator's single-use approval.",
+                                move_facts.map_or("another thread", |m| m.asking_thread.as_str()),
+                                move_facts.map_or("an entry", |m| m.issue_ref.as_str()),
+                            );
+                            tell_queue_move_owner(orch, thread, &line, request_id).await;
+                        }
                         format!("Queue move approved: the entry is now at position {position}.")
                     }
                     Err(error) => format!("Queue move approved but not applied: {error}"),
@@ -3654,16 +3733,24 @@ async fn apply_approved_queue_move(
     };
     let project_db = orch.db.for_project(&project).await;
     let project_id = super::run_context::project_id_by_key(&project_db, &project).await?;
-    let thread = detail
-        .authority
-        .facts
-        .acting_thread
-        .clone()
-        .ok_or("The stored move has no acting thread.")?;
+    // Another thread's entry moves as that thread's slice, so the protection
+    // check confirms under the queue lock that it is still the owner's; the
+    // provenance stays the asking run.
+    let thread = match &detail.queue_move_owner {
+        Some(owner) => owner.thread_id.clone(),
+        None => Some(
+            detail
+                .authority
+                .facts
+                .acting_thread
+                .clone()
+                .ok_or("The stored move has no acting thread.")?,
+        ),
+    };
     let actor = crate::execution::placement::protection::Actor {
         provenance: serde_json::to_value(&detail.principal).map_err(|error| error.to_string())?,
         project_id: Some(project_id),
-        thread_id: Some(thread),
+        thread_id: thread,
     };
     crate::execution::queue::move_on_approval(
         orch,
@@ -3672,6 +3759,7 @@ async fn apply_approved_queue_move(
         position,
         project_db,
         filed_at,
+        detail.queue_move_owner.is_none(),
     )
     .await
 }

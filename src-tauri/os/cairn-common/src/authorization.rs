@@ -737,6 +737,10 @@ pub struct QueueMovePreview {
     pub to: usize,
     pub displaced_threads: Vec<QueueMoveImpact>,
     pub unowned_entries: usize,
+    /// The thread the entry belongs to, set only when that is not the asking
+    /// thread (`no thread` for an entry whose issue hangs from none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_thread: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

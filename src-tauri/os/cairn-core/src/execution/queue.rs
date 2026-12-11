@@ -2009,6 +2009,7 @@ pub async fn move_preview(
         to,
         displaced_threads,
         unowned_entries,
+        owner_thread: None,
     })
 }
 
@@ -2021,6 +2022,9 @@ pub fn move_digest(execution_id: &str, position: usize) -> cairn_common::authori
 
 /// Apply an independent approval only while its target is still waiting for
 /// the move. Test and change the rank under the same queue lock.
+/// `trade_own_slice` is false for a move of another thread's entry: the asker
+/// has no slots of its own to trade, so the approval is a move in the shown
+/// order, which carries the approved act's claim on a seat.
 pub(crate) async fn move_on_approval(
     orch: &Orchestrator,
     actor: super::placement::protection::Actor,
@@ -2028,6 +2032,7 @@ pub(crate) async fn move_on_approval(
     position: usize,
     project_db: Arc<LocalDb>,
     filed_at: i64,
+    trade_own_slice: bool,
 ) -> Result<usize, String> {
     apply_override_scoped(
         orch,
@@ -2039,6 +2044,7 @@ pub(crate) async fn move_on_approval(
         OverrideMode::Approved {
             project_db,
             filed_at,
+            trade_own_slice,
         },
         None,
     )
@@ -2089,6 +2095,7 @@ enum OverrideMode {
     Approved {
         project_db: Arc<LocalDb>,
         filed_at: i64,
+        trade_own_slice: bool,
     },
     OwnSlice,
     OwnSliceWithAsk(Box<crate::mcp::handlers::permission::QueueMoveAsk>),
@@ -2111,6 +2118,7 @@ async fn apply_override_scoped(
     if let OverrideMode::Approved {
         project_db,
         filed_at,
+        ..
     } = &mode
     {
         let protection::Mutation::Move { execution_id, .. } = &mutation else {
@@ -2234,15 +2242,25 @@ async fn apply_override_scoped(
             return Err("Only a move can reorder an own slice.".into());
         };
         let requested = *position;
-        let actual = plan_slice_move(
-            &mut rows,
-            &facts,
-            fleet_cap,
-            &actor,
-            execution_id,
-            requested,
-            false,
-        )?;
+        let actual = if matches!(
+            mode,
+            OverrideMode::Approved {
+                trade_own_slice: false,
+                ..
+            }
+        ) {
+            None
+        } else {
+            plan_slice_move(
+                &mut rows,
+                &facts,
+                fleet_cap,
+                &actor,
+                execution_id,
+                requested,
+                false,
+            )?
+        };
         own_slice = !approved || actual.is_some();
         let actual = match (actual, mode) {
             (Some(actual), _) => actual,
