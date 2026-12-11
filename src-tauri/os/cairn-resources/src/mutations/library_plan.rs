@@ -792,6 +792,7 @@ mod tests {
             &db,
             &RealClock,
             &cairn_core::models::CreateProject {
+                config_source: cairn_core::models::CreateProjectConfigSource::InTree,
                 id: None,
                 name: "Library".into(),
                 key: "library".into(),

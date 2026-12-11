@@ -244,6 +244,7 @@ mod tests {
             db,
             &FixedClock,
             &CreateProject {
+                config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some(id.to_string()),
                 name: id.to_string(),
                 key: cairn_uri::canonical_project(id.chars().take(8).collect::<String>()),

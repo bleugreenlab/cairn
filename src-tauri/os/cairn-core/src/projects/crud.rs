@@ -36,6 +36,9 @@ pub async fn create(
     store_init: Option<StoreInit<'_>>,
     device_id: &str,
 ) -> Result<DbProject, CairnError> {
+    if input.config_source != crate::models::CreateProjectConfigSource::InTree {
+        return Err(CairnError::Internal("InTree creation requires configSource: in_tree; Workspace creation requires an authenticated principal and the workspace creation API".into()));
+    }
     create_with_source(
         db,
         clock,
@@ -72,11 +75,13 @@ enum NewConfigSource<'a> {
 /// [`create`] for a project whose configuration lives in the workspace store
 /// at `<home>/project-config/<project-id>/` instead of its checkout's `.cairn/`.
 ///
-/// The store is initialized with an empty commit authored by `creator`, the
+/// The store and its default template are committed by `creator`, the
 /// authenticated principal creating the project. No `.cairn/config.yaml` is
 /// written into the checkout, and none there is ever read, including for the
-/// initial default branch. A store failure rolls the row back; the store
-/// directory, if one was begun, is retained like every store.
+/// initial default branch. A failure after the row is inserted rolls it back
+/// and removes the store this call began, so the same project ID can be
+/// retried; a store that already existed under the ID is refused, never
+/// reused or removed.
 #[allow(clippy::too_many_arguments)]
 pub async fn create_with_workspace_config(
     db: &LocalDb,
@@ -88,6 +93,18 @@ pub async fn create_with_workspace_config(
     creator: &cairn_common::identity::PrincipalRef,
     device_id: &str,
 ) -> Result<DbProject, CairnError> {
+    if input.config_source != crate::models::CreateProjectConfigSource::Workspace {
+        return Err(CairnError::Internal(
+            "Workspace creation requires configSource: workspace".into(),
+        ));
+    }
+    creator
+        .validate_at(cairn_common::identity::PrincipalPosition::DecisionActor)
+        .map_err(|error| {
+            CairnError::Internal(format!(
+                "Workspace project creation requires a valid authenticated principal: {error}"
+            ))
+        })?;
     if input.repo_path.is_empty() && projects_dir.is_none() {
         return Err(CairnError::Internal(
             "a workspace-configured project needs a checkout to populate code from".to_string(),
@@ -223,32 +240,58 @@ async fn create_with_source(
         }
     }
 
+    // The store this call began, owned until the project is born: a later
+    // failure discards it before releasing the row, so the row keeps the ID
+    // exclusive throughout and a retry under the same ID finds it free. A
+    // store that already existed is never this call's, and is never touched.
+    let mut begun_store = None;
     if let NewConfigSource::Workspace { home, creator } = source {
         let home = home.to_path_buf();
         let creator = creator.clone();
         let project_id = db_project.id.clone();
         let initialized = tokio::task::spawn_blocking(move || {
-            crate::config::project_config_store::ProjectConfigStore::initialize(
-                &home,
-                &project_id,
-                &creator,
-            )
-            .map(|_| ())
+            use crate::config::project_config_store::{ProjectConfigStore, StoreEffect};
+            let created = ProjectConfigStore::create(&home, &project_id, &creator)?;
+            let published = (|| {
+                let store = created.store();
+                let snapshot = store.snapshot()?;
+                store
+                    .transaction(
+                        snapshot.sha(),
+                        &creator,
+                        "Initialize default project configuration",
+                        &[StoreEffect::Write {
+                            path: "config.yaml".into(),
+                            bytes:
+                                crate::config::project_settings::default_project_config_template()
+                                    .as_bytes()
+                                    .to_vec(),
+                        }],
+                    )
+                    .map_err(String::from)
+            })();
+            match published {
+                Ok(_) => Ok(created),
+                Err(error) => Err(format!("{error}{}", discarded_note(created))),
+            }
         })
         .await
         .map_err(|error| format!("workspace config store initialization task failed: {error}"))
         .and_then(|result| result);
-        if let Err(error) = initialized {
-            if let Err(rollback_error) = delete_db(db, &db_project.id, device_id).await {
+        match initialized {
+            Ok(store) => begun_store = Some(store),
+            Err(error) => {
+                if let Err(rollback_error) = delete_db(db, &db_project.id, device_id).await {
+                    return Err(CairnError::Internal(format!(
+                        "failed to initialize the workspace config store for project {}: {error}; additionally failed to roll back project row: {rollback_error}",
+                        db_project.key
+                    )));
+                }
                 return Err(CairnError::Internal(format!(
-                    "failed to initialize the workspace config store for project {}: {error}; additionally failed to roll back project row: {rollback_error}",
+                    "failed to initialize the workspace config store for project {}: {error}. The project row was rolled back",
                     db_project.key
                 )));
             }
-            return Err(CairnError::Internal(format!(
-                "failed to initialize the workspace config store for project {}: {error}. The project row was rolled back",
-                db_project.key
-            )));
         }
     }
 
@@ -262,19 +305,36 @@ async fn create_with_source(
         Err(error) => Err(error),
     };
     if let Err(error) = born {
+        let store_note = match begun_store {
+            Some(created) => tokio::task::spawn_blocking(move || discarded_note(created))
+                .await
+                .unwrap_or_else(|join| {
+                    format!("; the workspace config store it began may remain: {join}")
+                }),
+            None => String::new(),
+        };
         if let Err(rollback_error) = delete_db(db, &db_project.id, device_id).await {
             return Err(CairnError::Internal(format!(
-                "failed to establish base camp for project {}: {error}; additionally failed to roll back project row: {rollback_error}",
+                "failed to establish base camp for project {}: {error}{store_note}; additionally failed to roll back project row: {rollback_error}",
                 db_project.key
             )));
         }
         return Err(CairnError::Internal(format!(
-            "failed to establish base camp for project {}: {error}. The project row was rolled back; retrying is safe",
+            "failed to establish base camp for project {}: {error}{store_note}. The project row was rolled back",
             db_project.key
         )));
     }
 
     Ok(db_project)
+}
+
+/// Discard the workspace config store a failed creation began, reporting the
+/// outcome as a suffix for the creation's error.
+fn discarded_note(created: crate::config::project_config_store::CreatedStore) -> String {
+    match created.discard() {
+        Ok(()) => "; the workspace config store it began was removed".to_string(),
+        Err(error) => format!("; the workspace config store it began was retained: {error}"),
+    }
 }
 
 /// The thread every project is born with: the project's general thread, and
@@ -618,6 +678,9 @@ pub async fn create_db(
     clock: &dyn Clock,
     input: &CreateProject,
 ) -> Result<DbProject, CairnError> {
+    if input.config_source != crate::models::CreateProjectConfigSource::InTree {
+        return Err(CairnError::Internal("Database-only project creation requires explicit configSource: in_tree; Workspace creation requires an authenticated principal and the workspace creation API".into()));
+    }
     create_db_with_default_branch(db, clock, input, "main", ConfigSourceKind::InTree).await
 }
 
@@ -774,6 +837,9 @@ pub async fn seed_workspace_project_db(
 ) -> Result<(), CairnError> {
     let now = clock.now() as i32;
     let repo_path = repo_path.to_string_lossy().to_string();
+    // This boot singleton represents the workspace library itself, not a
+    // local-folder add. Keep its existing home-backed InTree semantics; boot
+    // has no authenticated creator to author a project configuration store.
     db.write(|conn| {
         let repo_path = repo_path.clone();
         Box::pin(async move {
@@ -781,10 +847,10 @@ pub async fn seed_workspace_project_db(
                 "INSERT OR IGNORE INTO projects(
                     id, workspace_id, name, key, repo_path, repository_id, context, docs_enabled,
                     default_branch, next_issue_number, created_at, updated_at,
-                    hidden, is_workspace
+                    hidden, is_workspace, config_source
                  )
                  VALUES ('workspace', 'default', 'Workspace', 'WS', ?1, 'workspace', '', 1,
-                         'main', 1, ?2, ?3, 0, 1)",
+                         'main', 1, ?2, ?3, 0, 1, 'in_tree')",
                 (repo_path.as_str(), now, now),
             )
             .await?;
@@ -1097,6 +1163,7 @@ fn db_project_from_row(row: &cairn_db::turso::Row) -> Result<DbProject, DbError>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::project_config_store::ProjectConfigStore;
     use crate::services::Clock;
     use crate::storage::{LocalDb, RowExt, SearchIndex};
     use tempfile::tempdir;
@@ -1129,6 +1196,189 @@ mod tests {
             crate::resource_support::testing::port(),
         )
         .build()
+    }
+
+    fn workspace_input(id: &str, path: &Path) -> CreateProject {
+        CreateProject {
+            id: Some(id.into()),
+            name: id.into(),
+            key: id.into(),
+            repo_path: path.to_string_lossy().into_owned(),
+            config_source: crate::models::CreateProjectConfigSource::Workspace,
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_creation_bootstraps_plain_and_unborn_without_checkout_config() {
+        let db = migrated_db().await;
+        let home = tempdir().unwrap();
+        let principal = cairn_common::identity::PrincipalRef::Machine {
+            device_id: "creation-test".into(),
+        };
+        for unborn in [false, true] {
+            let repo = tempdir().unwrap();
+            if unborn {
+                run_git(&["init", "-q", "-b", "main"], repo.path()).unwrap();
+            }
+            std::fs::write(repo.path().join("code.txt"), "code\n").unwrap();
+            let id = if unborn { "unborn" } else { "plain" };
+            let project = create_with_workspace_config(
+                &db,
+                &FixedClock,
+                workspace_input(id, repo.path()),
+                None,
+                None,
+                home.path(),
+                &principal,
+                "test-device",
+            )
+            .await
+            .unwrap();
+            assert_eq!(project.config_source, "workspace");
+            assert!(!repo.path().join(".cairn").exists());
+            assert_eq!(git_stdout(repo.path(), &["show", "HEAD:code.txt"]), "code");
+            let store = ProjectConfigStore::open(home.path(), id).unwrap();
+            let snapshot = store.snapshot().unwrap();
+            assert_eq!(
+                snapshot.file("config.yaml").unwrap().unwrap(),
+                crate::config::project_settings::default_project_config_template().as_bytes()
+            );
+            assert_eq!(
+                git_stdout(
+                    snapshot.repo_path(),
+                    &["rev-list", "--count", "refs/heads/config"]
+                ),
+                "2"
+            );
+            let message = git_stdout(
+                snapshot.repo_path(),
+                &["log", "-1", "--format=%B", "refs/heads/config"],
+            );
+            assert!(message.contains("creation-test"), "{message}");
+            assert!(db
+                .query_opt_text(
+                    "SELECT id FROM threads WHERE project_id = ?1 AND name = 'general'",
+                    (id,)
+                )
+                .await
+                .unwrap()
+                .is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_creation_rolls_back_when_default_publication_cannot_prepare_a_view() {
+        let db = migrated_db().await;
+        let home = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        run_git(&["init", "-q", "-b", "main"], repo.path()).unwrap();
+        ensure_initial_commit(repo.path()).unwrap();
+        let head = git_stdout(repo.path(), &["rev-parse", "HEAD"]);
+        // Initialization can commit its empty tree, but default publication
+        // cannot prepare a snapshot under a non-directory view root.
+        std::fs::write(home.path().join("project-config-views"), "blocked").unwrap();
+        let principal = cairn_common::identity::PrincipalRef::Machine {
+            device_id: "rollback-test".into(),
+        };
+        let error = create_with_workspace_config(
+            &db,
+            &FixedClock,
+            workspace_input("failed-default", repo.path()),
+            None,
+            None,
+            home.path(),
+            &principal,
+            "test-device",
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("rolled back"), "{error}");
+        assert!(error.to_string().contains("was removed"), "{error}");
+        assert!(get_db(&db, "failed-default").await.unwrap().is_none());
+        let stores = home.path().join("project-config");
+        assert_eq!(std::fs::read_dir(&stores).unwrap().count(), 0);
+        assert_eq!(git_stdout(repo.path(), &["rev-parse", "HEAD"]), head);
+        assert!(!repo.path().join(".cairn").exists());
+
+        // The failure left the supplied ID free: the same request succeeds once
+        // publication can.
+        std::fs::remove_file(home.path().join("project-config-views")).unwrap();
+        let retried = create_with_workspace_config(
+            &db,
+            &FixedClock,
+            workspace_input("failed-default", repo.path()),
+            None,
+            None,
+            home.path(),
+            &principal,
+            "test-device",
+        )
+        .await
+        .unwrap();
+        assert_eq!(retried.id, "failed-default");
+        let snapshot = ProjectConfigStore::open(home.path(), "failed-default")
+            .unwrap()
+            .snapshot()
+            .unwrap();
+        assert!(snapshot.file("config.yaml").unwrap().is_some());
+        assert_eq!(
+            git_stdout(
+                snapshot.repo_path(),
+                &["rev-list", "--count", "refs/heads/config"]
+            ),
+            "2"
+        );
+
+        // A store that predates the request is not this creation's: it is
+        // refused, and kept with its history intact.
+        let other = cairn_common::identity::PrincipalRef::Machine {
+            device_id: "earlier-owner".into(),
+        };
+        let existing = ProjectConfigStore::initialize(home.path(), "preexisting", &other).unwrap();
+        let existing_head = git_stdout(
+            existing.snapshot().unwrap().repo_path(),
+            &["rev-parse", "refs/heads/config"],
+        );
+        let refused = create_with_workspace_config(
+            &db,
+            &FixedClock,
+            workspace_input("preexisting", repo.path()),
+            None,
+            None,
+            home.path(),
+            &principal,
+            "test-device",
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.to_string().contains("already exists"), "{refused}");
+        assert!(get_db(&db, "preexisting").await.unwrap().is_none());
+        assert_eq!(
+            git_stdout(
+                &stores.join("preexisting"),
+                &["rev-parse", "refs/heads/config"]
+            ),
+            existing_head
+        );
+
+        let missing = repo.path().join("must-not-be-created");
+        let invalid = cairn_common::identity::PrincipalRef::Machine {
+            device_id: String::new(),
+        };
+        assert!(create_with_workspace_config(
+            &db,
+            &FixedClock,
+            workspace_input("invalid-author", &missing),
+            None,
+            None,
+            home.path(),
+            &invalid,
+            "test-device",
+        )
+        .await
+        .is_err());
+        assert!(!missing.exists());
+        assert!(get_db(&db, "invalid-author").await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -1205,6 +1455,7 @@ mod tests {
     async fn delete_releases_the_project_key_for_reuse() {
         let db = migrated_db().await;
         let input = |id: &str| CreateProject {
+            config_source: crate::models::CreateProjectConfigSource::InTree,
             id: Some(id.to_string()),
             name: id.to_string(),
             key: "Reusable".to_string(),
@@ -1238,6 +1489,7 @@ mod tests {
             &db,
             &FixedClock,
             CreateProject {
+                config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some("store-ready".to_string()),
                 name: "Store Ready".to_string(),
                 key: "READY".to_string(),
@@ -1263,6 +1515,7 @@ mod tests {
             &db,
             &FixedClock,
             CreateProject {
+                config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some("mixed-case".to_string()),
                 name: "Mixed Case".to_string(),
                 key: "LCLTW".to_string(),
@@ -1298,6 +1551,7 @@ mod tests {
                 &db,
                 &FixedClock,
                 CreateProject {
+                    config_source: crate::models::CreateProjectConfigSource::InTree,
                     id: Some(id.to_string()),
                     name: id.to_string(),
                     key: key.to_string(),
@@ -1329,6 +1583,7 @@ mod tests {
             &db,
             &FixedClock,
             CreateProject {
+                config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some("empty-repo".to_string()),
                 name: "Empty Repo".to_string(),
                 key: "ER".to_string(),
@@ -1381,6 +1636,7 @@ mod tests {
             &db,
             &FixedClock,
             CreateProject {
+                config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some("plain-folder".to_string()),
                 name: "Plain Folder".to_string(),
                 key: "PLAIN".to_string(),
@@ -1441,6 +1697,7 @@ mod tests {
             &db,
             &FixedClock,
             CreateProject {
+                config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some("healthy".to_string()),
                 name: "Healthy".to_string(),
                 key: "HEALTHY".to_string(),
@@ -1490,6 +1747,7 @@ mod tests {
             &db,
             &FixedClock,
             CreateProject {
+                config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some("declared".to_string()),
                 name: "Declared".to_string(),
                 key: "DECLARED".to_string(),
@@ -1527,6 +1785,7 @@ mod tests {
             &db,
             &FixedClock,
             CreateProject {
+                config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some("nested".to_string()),
                 name: "Nested".to_string(),
                 key: "NESTED".to_string(),
@@ -1558,6 +1817,7 @@ mod tests {
             &db,
             &FixedClock,
             CreateProject {
+                config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some("missing-repo".to_string()),
                 name: "Missing Repo".to_string(),
                 key: "MISSING".to_string(),
@@ -1585,6 +1845,7 @@ mod tests {
             &db,
             &FixedClock,
             CreateProject {
+                config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some("broken".to_string()),
                 name: "Broken".to_string(),
                 key: "BROKEN".to_string(),
@@ -1605,6 +1866,7 @@ mod tests {
             db,
             &FixedClock,
             &CreateProject {
+                config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some(id.to_string()),
                 name: "Existing".to_string(),
                 key: format!("{id}-existing"),
@@ -1626,6 +1888,7 @@ mod tests {
             &db,
             &FixedClock,
             CreateProject {
+                config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some("duplicate-plain".to_string()),
                 name: "Duplicate".to_string(),
                 key: "DUPLICATE".to_string(),
@@ -1655,6 +1918,7 @@ mod tests {
             &db,
             &FixedClock,
             &CreateProject {
+                config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some("legacy".to_string()),
                 name: "Legacy".to_string(),
                 key: "LEGACY".to_string(),
@@ -1833,6 +2097,7 @@ mod tests {
             &db,
             &FixedClock,
             &CreateProject {
+                config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some("p".to_string()),
                 name: "p".to_string(),
                 key: "p".to_string(),
@@ -1871,6 +2136,7 @@ mod tests {
             &db,
             &FixedClock,
             &CreateProject {
+                config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some("p3".to_string()),
                 name: "p3".to_string(),
                 key: "p3".to_string(),
@@ -1917,6 +2183,7 @@ mod tests {
             &db,
             &FixedClock,
             &CreateProject {
+                config_source: crate::models::CreateProjectConfigSource::InTree,
                 id: Some("p2".to_string()),
                 name: "P2".to_string(),
                 key: "P2".to_string(),

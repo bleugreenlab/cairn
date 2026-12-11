@@ -2,7 +2,9 @@
 //!
 //! The store's Git history is the record check verdicts cite: nothing here
 //! rewrites, prunes or garbage-collects it. A SHA named by a check observation
-//! must remain available for immutable replay. Publication is a compare-and-swap
+//! must remain available for immutable replay. The one removal is of a store
+//! whose project never came into being, by the creation that began it
+//! ([`CreatedStore::discard`]); no project ever cited it. Publication is a compare-and-swap
 //! ref update, so a stale caller re-reads and re-plans
 //! ([`ProjectConfigStore::publish_replanning`]) and never overwrites a
 //! concurrent change.
@@ -315,6 +317,48 @@ pub struct ProjectConfigStore {
     home: PathBuf,
     project_id: String,
     repo: PathBuf,
+}
+
+/// A store [`ProjectConfigStore::create`] has just created exclusively, and
+/// the only handle that can remove it again. Dropping it keeps the store.
+pub(crate) struct CreatedStore {
+    store: ProjectConfigStore,
+    creator: PrincipalRef,
+}
+
+impl CreatedStore {
+    pub(crate) fn store(&self) -> &ProjectConfigStore {
+        &self.store
+    }
+
+    pub(crate) fn keep(self) -> ProjectConfigStore {
+        self.store
+    }
+
+    /// Remove the store, whose project never came into being, so creation
+    /// can be retried under the same ID.
+    ///
+    /// The caller must have held the project ID exclusively since creating
+    /// it (project creation holds the project row). Even so, a store holding
+    /// any commit not authored by its creator was written by someone else and
+    /// is refused, left in place. A store set aside but not fully deleted
+    /// still frees the ID: the remains sit under a `.discarded-*` name no
+    /// project ID can take. Views already materialized from its commits stay
+    /// under `project-config-views/<project-id>/` for [`sweep_views`], which
+    /// retires a view no store HEAD names once it ages; a view is always
+    /// verified against its own commit, so a retry's store never reads one.
+    pub(crate) fn discard(self) -> Result<(), String> {
+        let repo = &self.store.repo;
+        let (_, email, _) = author(&self.creator)?;
+        let authors = text(git(repo, &["log", "--all", "--format=%ae"], None)?)?;
+        if authors.lines().any(|author| author != email) {
+            return Err(format!(
+                "project config store {} holds history by another principal and was retained",
+                repo.display()
+            ));
+        }
+        discard_dir(repo)
+    }
 }
 
 /// Owns committed bytes and a fully materialized, commit-specific library view.
@@ -701,6 +745,16 @@ impl ProjectConfigStore {
         project_id: &str,
         principal: &PrincipalRef,
     ) -> Result<Self, String> {
+        Self::create(home, project_id, principal).map(CreatedStore::keep)
+    }
+
+    /// [`Self::initialize`], returning the capability to discard the store
+    /// again should the project it was created for never come into being.
+    pub(crate) fn create(
+        home: &Path,
+        project_id: &str,
+        principal: &PrincipalRef,
+    ) -> Result<CreatedStore, String> {
         safe_component(project_id)?;
         let _ = author(principal)?;
         let home = std::fs::canonicalize(home).map_err(|e| format!("project config home: {e}"))?;
@@ -708,26 +762,50 @@ impl ProjectConfigStore {
         check_components(&repo)?;
         std::fs::create_dir_all(repo.parent().ok_or("missing store parent")?)
             .map_err(|e| e.to_string())?;
-        // Never repair or overwrite a partially initialized/unborn store implicitly.
-        std::fs::create_dir(&repo).map_err(|e| format!("create project config store: {e}"))?;
-        git(
-            &repo,
-            &["init", "--quiet", "--initial-branch=config", "."],
-            None,
-        )?;
+        // Never repair or overwrite an existing store, partial or not: its
+        // history may be cited. The exclusive create is what makes the
+        // directory this call's to remove if initialization fails below.
+        match std::fs::create_dir(&repo) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(format!(
+                    "a project config store already exists for project {project_id} and is never reused or overwritten: {}",
+                    repo.display()
+                ))
+            }
+            Err(e) => return Err(format!("create project config store: {e}")),
+        }
         let store = Self {
-            home: home.to_owned(),
+            home,
             project_id: project_id.to_owned(),
             repo,
         };
-        let tree = text(git(&store.repo, &["mktree"], Some(b""))?)?;
-        let sha = store.commit(&tree, None, principal, "Initialize project configuration")?;
-        git(
-            &store.repo,
-            &["update-ref", HEAD_REF, &sha, &"0".repeat(40)],
-            None,
-        )?;
-        Ok(store)
+        let begun = (|| {
+            git(
+                &store.repo,
+                &["init", "--quiet", "--initial-branch=config", "."],
+                None,
+            )?;
+            let tree = text(git(&store.repo, &["mktree"], Some(b""))?)?;
+            let sha = store.commit(&tree, None, principal, "Initialize project configuration")?;
+            git(
+                &store.repo,
+                &["update-ref", HEAD_REF, &sha, &"0".repeat(40)],
+                None,
+            )
+        })();
+        match begun {
+            Ok(_) => Ok(CreatedStore {
+                store,
+                creator: principal.clone(),
+            }),
+            Err(error) => match discard_dir(&store.repo) {
+                Ok(()) => Err(error),
+                Err(discard) => Err(format!(
+                    "{error}; additionally failed to remove the partial store: {discard}"
+                )),
+            },
+        }
     }
 
     fn head(&self) -> Result<String, String> {
@@ -1245,6 +1323,31 @@ fn retire_views(home: &Path, root: &Path, retention: ViewRetention) -> Result<Vi
         }
     }
     Ok(swept)
+}
+
+/// Remove a store directory this process created exclusively. It is first
+/// renamed aside, so the project ID is free the moment the rename lands even
+/// if deleting the contents then fails; `safe_component` refuses the leading
+/// `.`, so no project ID can collide with the set-aside name.
+fn discard_dir(repo: &Path) -> Result<(), String> {
+    let name = repo
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("project config store has no name")?;
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let aside = repo.with_file_name(format!(".discarded-{name}-{}-{nonce}", std::process::id()));
+    std::fs::rename(repo, &aside)
+        .map_err(|e| format!("set aside project config store {}: {e}", repo.display()))?;
+    if let Err(e) = std::fs::remove_dir_all(&aside) {
+        log::warn!(
+            "discarded project config store left at {}: {e}",
+            aside.display()
+        );
+    }
+    Ok(())
 }
 
 /// A removal that found nothing to remove has nothing left to do.

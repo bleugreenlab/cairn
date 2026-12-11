@@ -19,6 +19,7 @@ impl Clock for FixedClock {
 
 fn create_input(id: &str, name: &str, key: &str, repo_path: &str) -> CreateProject {
     CreateProject {
+        config_source: cairn_core::models::CreateProjectConfigSource::InTree,
         id: Some(id.to_string()),
         name: name.to_string(),
         key: key.to_string(),

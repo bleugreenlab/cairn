@@ -83,7 +83,26 @@ pub(super) async fn dispatch(
                 .map_err(|error| build_failure(index, item, error))?
         }
         (CairnResource::Projects, ChangeMode::Create) => {
-            apply_projects_create(orch, payload()?, dry_run)
+            let payload = payload()?;
+            let source = super::super::projects::creation_config_source(payload)
+                .map_err(|error| build_failure(index, item, error))?;
+            let principal = if !dry_run
+                && source == cairn_core::models::CreateProjectConfigSource::Workspace
+            {
+                let actor = cairn_core::authorization::mutation_principal(orch, request)
+                    .await
+                    .map_err(|error| {
+                        build_failure(
+                            index,
+                            item,
+                            format!("{error} Workspace is the default for project creation. If checkout-held configuration is intended, explicitly pass configSource: in_tree."),
+                        )
+                    })?;
+                Some(actor)
+            } else {
+                None
+            };
+            apply_projects_create(orch, payload, dry_run, principal.as_ref())
                 .await
                 .map_err(|error| build_failure(index, item, error))?
         }

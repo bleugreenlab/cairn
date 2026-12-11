@@ -25,7 +25,7 @@ use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode};
 use cairn_core::internal::orchestrator::{JjStoreGuard, Orchestrator};
 use cairn_core::internal::services::RealClock;
 use cairn_core::internal::storage::{LocalDb, RowExt};
-use cairn_core::models::{CreateProject, TerminalCommand};
+use cairn_core::models::{CreateProject, CreateProjectConfigSource, TerminalCommand};
 use cairn_core::projects::default_branch::{
     write_project_settings, ConfigDefault, DefaultBranchChange,
 };
@@ -250,7 +250,7 @@ pub(super) async fn resolve_project(
 /// the config's `defaultBranch` is the effective default, and the row mirrors it
 /// from creation. Refused before the route, the row, or any file is written.
 fn refuse_default_contradicting_config(repo_path: &Path, requested: &str) -> Result<(), String> {
-    // This mutation creates in-tree projects, so creation's own answer applies.
+    // Only InTree creation consults checkout declarations.
     let effective =
         cairn_core::projects::crud::in_tree_creation_default(repo_path, Some(requested));
     if effective == requested {
@@ -264,10 +264,18 @@ fn refuse_default_contradicting_config(repo_path: &Path, requested: &str) -> Res
     ))
 }
 
+pub(super) fn creation_config_source(payload: &Value) -> Result<CreateProjectConfigSource, String> {
+    match payload.get("configSource") {
+        None => Ok(CreateProjectConfigSource::Workspace),
+        Some(value) => serde_json::from_value(value.clone()).map_err(|error| error.to_string()),
+    }
+}
+
 pub(super) async fn apply_projects_create(
     orch: &Orchestrator,
     payload: &Value,
     dry_run: bool,
+    principal: Option<&PrincipalRef>,
 ) -> Result<String, String> {
     if first_value(
         payload,
@@ -284,32 +292,65 @@ pub(super) async fn apply_projects_create(
     let name = req_str(payload, &["name"], "name")?;
     let repo_path = req_str(payload, &["repoPath", "repo_path"], "repoPath")?;
     let default_branch = opt_trimmed(payload, &["defaultBranch", "default_branch"]);
-    if let Some(requested) = default_branch.as_deref() {
-        refuse_default_contradicting_config(Path::new(&repo_path), requested)?;
+    let config_source = creation_config_source(payload)?;
+    if config_source == CreateProjectConfigSource::InTree {
+        if let Some(requested) = default_branch.as_deref() {
+            refuse_default_contradicting_config(Path::new(&repo_path), requested)?;
+        }
     }
 
     if dry_run {
         return Ok(format!("Would create project {key} at {repo_path}"));
     }
 
+    let creator = if config_source == CreateProjectConfigSource::Workspace {
+        let principal = principal
+            .ok_or("Workspace project creation requires an authenticated writing principal")?;
+        principal
+            .validate_at(cairn_common::identity::PrincipalPosition::DecisionActor)
+            .map_err(|error| error.to_string())?;
+        Some(principal)
+    } else {
+        None
+    };
     let input = CreateProject {
         id: None,
         name,
         key: key.clone(),
         repo_path,
+        config_source,
     };
-    let project = crud::create(
-        &orch.db.local,
-        &RealClock,
-        input,
-        None,
-        Some(crud::StoreInit {
-            jj_binary_path: &orch.jj_binary_path,
-            config_dir: &orch.config_dir,
-        }),
-        &orch.anon_device_manager.device_id(),
-    )
-    .await;
+    let store_init = Some(crud::StoreInit {
+        jj_binary_path: &orch.jj_binary_path,
+        config_dir: &orch.config_dir,
+    });
+    let device_id = orch.anon_device_manager.device_id();
+    let project = match creator {
+        Some(creator) => {
+            crud::create_with_workspace_config(
+                &orch.db.local,
+                &RealClock,
+                input,
+                None,
+                store_init,
+                &orch.config_dir,
+                creator,
+                &device_id,
+            )
+            .await
+        }
+        None => {
+            crud::create(
+                &orch.db.local,
+                &RealClock,
+                input,
+                None,
+                store_init,
+                &device_id,
+            )
+            .await
+        }
+    };
     if project.is_err() {
         // A failed creation can have deleted a project visible to other writers.
         if let Err(error) = cairn_core::execution::queue::settle(orch).await {
@@ -326,6 +367,7 @@ pub(super) async fn apply_projects_create(
             .map_err(|error| error.to_string())?;
     }
 
+    cairn_core::projects::library_trust::refresh(&orch.db, principal).await?;
     emit_db_change(orch, "insert");
     Ok(format!("Created project {key}"))
 }
@@ -1230,6 +1272,163 @@ pub(super) async fn apply_project_settings_patch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn public_creation_selects_source_before_preflight_and_settings_publish() {
+        use cairn_core::config::project_config_store::ProjectConfigStore;
+        use cairn_core::projects::default_branch::testing::git;
+        let fixture = cairn_core::projects::default_branch::testing::unversioned_fixture().await;
+        let orch = &fixture.orch;
+        let repo = fixture._root.path().join("checkout");
+        std::fs::create_dir_all(repo.join(".cairn")).unwrap();
+        let tree = repo.join(".cairn/config.yaml");
+        let planted = "defaultBranch: shipped\nsetupCommands: [planted]\n";
+        std::fs::write(&tree, planted).unwrap();
+        git(&["init", "-q", "-b", "main"], &repo);
+        git(&["config", "user.email", "t@example.com"], &repo);
+        git(&["config", "user.name", "Test"], &repo);
+        git(&["add", "."], &repo);
+        git(&["commit", "-qm", "fixture"], &repo);
+        let principal = PrincipalRef::Agent {
+            node: "cairn://p/demo/1/1/builder".into(),
+            run_id: Some("creation-run".into()),
+        };
+        let mut payload = json!({
+            "key":"added", "name":"Added", "repoPath":repo,
+            "defaultBranch":"main"
+        });
+        for source in [None, Some("workspace")] {
+            if let Some(source) = source {
+                payload["configSource"] = json!(source);
+            }
+            apply_projects_create(orch, &payload, true, None)
+                .await
+                .unwrap();
+        }
+        payload["configSource"] = json!("in_tree");
+        assert!(apply_projects_create(orch, &payload, true, None)
+            .await
+            .is_err());
+        for bad in [json!("other"), json!(null), json!(1)] {
+            payload["configSource"] = bad;
+            assert!(apply_projects_create(orch, &payload, true, None)
+                .await
+                .is_err());
+        }
+        payload.as_object_mut().unwrap().remove("configSource");
+        assert!(apply_projects_create(orch, &payload, false, None)
+            .await
+            .is_err());
+        assert!(resolve_project(orch, "added").await.is_err());
+        for sql in [
+            "INSERT INTO issues (id,project_id,number,title,status,created_at,updated_at) VALUES ('i','p',1,'Fixture','active',1,1)",
+            "INSERT INTO executions (id,recipe_id,issue_id,project_id,status,started_at,seq) VALUES ('e','recipe','i','p','running',1,1)",
+            "INSERT INTO jobs (id,execution_id,issue_id,project_id,node_name,status,created_at,updated_at,uri_segment) VALUES ('j','e','i','p','Builder','running',1,1,'builder')",
+            "INSERT INTO sessions (id,job_id,status,backend_id,created_at,updated_at) VALUES ('s','j','open','handle',1,1)",
+            "INSERT INTO runs (id,issue_id,project_id,job_id,status,session_id,created_at,updated_at) VALUES ('creation-run','i','p','j','live','s',1,1)",
+        ] {
+            orch.db.local.execute(sql, ()).await.unwrap();
+        }
+        let request = cairn_core::internal::mcp::types::McpCallbackRequest {
+            cwd: repo.to_string_lossy().into_owned(),
+            run_id: Some("creation-run".into()),
+            tool: "write".into(),
+            payload: json!({}),
+            tool_use_id: None,
+            thread_id: None,
+            answer_bound_ms: None,
+            origin: None,
+        };
+        assert_eq!(
+            cairn_core::authorization::mutation_principal(orch, &request)
+                .await
+                .unwrap(),
+            principal
+        );
+        super::super::dispatch::dispatch_resource_change(
+            orch,
+            &request,
+            0,
+            &ChangeItem {
+                target: "cairn://projects".into(),
+                mode: ChangeMode::Create,
+                payload: Some(payload.clone()),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        let layer = cairn_config::library::trust::project_layer(&repo);
+        assert_eq!(layer.key, "added");
+        assert!(!layer.trust.is_trusted());
+        let (_, id, _, branch) = resolve_project(orch, "added").await.unwrap();
+        assert_eq!(branch.as_deref(), Some("main"));
+        let context = ProjectSourceContext::load_in(&orch.db.local, &orch.config_dir, &id)
+            .await
+            .unwrap();
+        assert!(context.is_workspace());
+        let store = ProjectConfigStore::open(&orch.config_dir, &id).unwrap();
+        let initial = store.snapshot().unwrap();
+        assert!(initial.file("config.yaml").unwrap().is_some());
+        let roots = cairn_core::config::library_roots::roots(&orch.config_dir, Some(&context));
+        assert!(roots.project.as_ref().unwrap().trust.is_trusted());
+        assert!(roots.project.as_ref().unwrap().pinned);
+        super::super::dispatch::dispatch_resource_change(
+            orch,
+            &request,
+            0,
+            &ChangeItem {
+                target: "cairn://p/added/settings".into(),
+                mode: ChangeMode::Patch,
+                payload: Some(json!({"setupCommands":["selected"]})),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        let updated = store.snapshot().unwrap();
+        assert_ne!(initial.sha(), updated.sha());
+        let config = load_project_settings_read_only(
+            &cairn_config::project_source::ProjectConfigSource::Workspace { snapshot: &updated },
+        );
+        assert_eq!(config.setup_commands.unwrap(), vec!["selected"]);
+        let commit = std::process::Command::new("git")
+            .arg("-C")
+            .arg(updated.repo_path())
+            .args(["show", "-s", "--format=%B", updated.sha()])
+            .output()
+            .unwrap();
+        assert!(commit.status.success());
+        assert!(String::from_utf8(commit.stdout)
+            .unwrap()
+            .contains("creation-run"));
+        assert_eq!(std::fs::read_to_string(tree).unwrap(), planted);
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+        assert!(status.stdout.is_empty());
+
+        payload["key"] = json!("tree");
+        payload["configSource"] = json!("in_tree");
+        payload["defaultBranch"] = json!("shipped");
+        apply_projects_create(orch, &payload, false, None)
+            .await
+            .unwrap();
+        let (_, tree_id, _, branch) = resolve_project(orch, "tree").await.unwrap();
+        assert_eq!(branch.as_deref(), Some("shipped"));
+        let context = ProjectSourceContext::load_in(&orch.db.local, &orch.config_dir, &tree_id)
+            .await
+            .unwrap();
+        assert!(!context.is_workspace());
+        assert_eq!(
+            std::fs::read_to_string(repo.join(".cairn/config.yaml")).unwrap(),
+            planted
+        );
+    }
 
     #[tokio::test]
     async fn workspace_settings_commit_all_policy_fields_and_preserve_checkout() {

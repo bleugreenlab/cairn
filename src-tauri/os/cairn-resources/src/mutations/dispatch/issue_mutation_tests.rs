@@ -419,6 +419,7 @@ async fn seed_issue(orch: &Orchestrator) -> (String, i32) {
         &orch.db.local,
         &clock,
         &CreateProject {
+            config_source: cairn_core::models::CreateProjectConfigSource::InTree,
             id: None,
             name: "Cairn".to_string(),
             key: "cairn".to_string(),
@@ -2304,6 +2305,7 @@ async fn a_thread_filing_into_another_project_infers_no_parent() {
         &orch.db.local,
         &RealClock,
         &CreateProject {
+            config_source: cairn_core::models::CreateProjectConfigSource::InTree,
             id: None,
             name: "Other".to_string(),
             key: "OTHER".to_string(),
@@ -2481,6 +2483,7 @@ async fn patch_parent_cross_project_thread_rejected() {
         &orch.db.local,
         &RealClock,
         &CreateProject {
+            config_source: cairn_core::models::CreateProjectConfigSource::InTree,
             id: None,
             name: "Agg".to_string(),
             key: "AGG".to_string(),
@@ -2546,6 +2549,7 @@ async fn patch_parent_cross_project_rejected() {
         &orch.db.local,
         &RealClock,
         &CreateProject {
+            config_source: cairn_core::models::CreateProjectConfigSource::InTree,
             id: None,
             name: "Agg".to_string(),
             key: "AGG".to_string(),
@@ -3754,6 +3758,7 @@ async fn seed_other_project(orch: &Orchestrator) -> String {
         &orch.db.local,
         &RealClock,
         &CreateProject {
+            config_source: cairn_core::models::CreateProjectConfigSource::InTree,
             id: None,
             name: "Other".to_string(),
             key: "other".to_string(),

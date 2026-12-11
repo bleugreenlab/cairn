@@ -2270,25 +2270,13 @@ fn guard_destructive_change(
     Ok(())
 }
 
-/// Create a default project config file with commented template
-pub fn create_default_project_config(project_path: &Path) -> Result<(), String> {
-    let path = crate::project_source::live_config_path(project_path);
-
-    // Don't overwrite existing config
-    if path.exists() {
-        return Ok(());
-    }
-
-    // Ensure .cairn directory exists
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create .cairn directory: {}", e))?;
-    }
-
-    let template = r#"# Cairn Project Configuration
+/// The single comments-only template for either configuration source.
+pub fn default_project_config_template() -> &'static str {
+    r#"# Cairn Project Configuration
 #
 # This file configures how Cairn works with this project.
-# It can be committed to version control to share settings with your team.
+# InTree projects share this file through repository version control.
+# Workspace projects publish it through the project settings resource.
 #
 # Build-cell population: control which gitignored content is pre-populated.
 # Paths matching 'copy' patterns are copied from the main repo into each cell.
@@ -2322,9 +2310,25 @@ pub fn create_default_project_config(project_path: &Path) -> Result<(), String> 
 #   - name: specs
 #     path: ~/Documents/specs
 #     description: Hardware specifications
-"#;
+"#
+}
 
-    std::fs::write(&path, template)
+/// Create a default project config file with commented template
+pub fn create_default_project_config(project_path: &Path) -> Result<(), String> {
+    let path = crate::project_source::live_config_path(project_path);
+
+    // Don't overwrite existing config
+    if path.exists() {
+        return Ok(());
+    }
+
+    // Ensure .cairn directory exists
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create .cairn directory: {}", e))?;
+    }
+
+    std::fs::write(&path, default_project_config_template())
         .map_err(|e| format!("Failed to write project config template: {}", e))
 }
 

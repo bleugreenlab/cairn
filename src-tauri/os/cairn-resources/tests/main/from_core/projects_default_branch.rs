@@ -81,6 +81,7 @@ async fn project_create_refuses_a_default_contradicting_the_declared_one() {
             "name": "Other",
             "repoPath": other.to_string_lossy(),
             "defaultBranch": "release",
+            "configSource": "in_tree",
         })),
     };
     let request = McpCallbackRequest {

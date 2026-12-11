@@ -218,6 +218,15 @@ pub struct TerminalCommand {
     pub command: String,
 }
 
+/// Explicit opt-in to checkout configuration for a new local project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CreateProjectConfigSource {
+    #[default]
+    Workspace,
+    InTree,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateProject {
@@ -226,6 +235,8 @@ pub struct CreateProject {
     pub name: String,
     pub key: String,
     pub repo_path: String,
+    #[serde(default)]
+    pub config_source: CreateProjectConfigSource,
 }
 
 #[derive(Debug, Deserialize)]

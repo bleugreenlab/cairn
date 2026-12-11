@@ -54,10 +54,11 @@ pub use workspace::{
 // Project types
 pub use project::{
     read_declared_check, CheckCommand, CheckPolicy, CheckResourceClass, CheckScopeSelector,
-    CheckTree, CheckVocabulary, CheckWhen, CreateProject, DeclaredCheck, HumanBaseMergePolicy,
-    HumanBaseMergePolicyError, HumanBaseMergePolicyReadState, HumanBaseMergePolicyState,
-    MainCadence, NarrowMemoryClass, PopulateConfig, Project, ProjectRemoteStatus,
-    RuntimeInstrument, TerminalCommand, UnsupportedCheck, UpdateProject, VERDICT_PLATFORMS,
+    CheckTree, CheckVocabulary, CheckWhen, CreateProject, CreateProjectConfigSource, DeclaredCheck,
+    HumanBaseMergePolicy, HumanBaseMergePolicyError, HumanBaseMergePolicyReadState,
+    HumanBaseMergePolicyState, MainCadence, NarrowMemoryClass, PopulateConfig, Project,
+    ProjectRemoteStatus, RuntimeInstrument, TerminalCommand, UnsupportedCheck, UpdateProject,
+    VERDICT_PLATFORMS,
 };
 
 // Context token snapshot types
