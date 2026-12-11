@@ -1011,10 +1011,60 @@ mod tests {
             declaration_digest: "e".repeat(64),
             lands: None,
             then: None,
+            action: None,
         });
         let consequence = card(&declared, &live(&accepted)).consequence.unwrap();
         assert!(
             consequence.starts_with("Lands 1.2.4. Runs agent/x's own `bump` once on mac"),
+            "{consequence}"
+        );
+
+        // An action's card says what it starts and where that builds, and
+        // that acceptance runs no shell command.
+        let mut action = declared.clone();
+        if let Some(declared) = action.declaration.as_mut() {
+            declared.consequence = "Publishes 1.2.4.".into();
+            declared.action = Some(cairn_common::requests::DeclaredPublish {
+                kind: "desktopRelease".into(),
+                version: "1.2.4".into(),
+                rehearsal: false,
+            });
+        }
+        let consequence = card(&action, &live(&accepted)).consequence.unwrap();
+        assert!(
+            consequence.starts_with("Publishes 1.2.4. Starts ")
+                && consequence.contains("desktopRelease 1.2.4 when you accept")
+                && consequence.contains("The release builds on Cairn's publisher machines")
+                && consequence.contains("no shell command runs on acceptance"),
+            "{consequence}"
+        );
+
+        // A rehearsal's card says nothing is published.
+        if let Some(declared) = action.declaration.as_mut() {
+            declared.consequence = "Rehearses 1.2.4.".into();
+            declared.action.as_mut().unwrap().rehearsal = true;
+        }
+        let consequence = card(&action, &live(&accepted)).consequence.unwrap();
+        assert!(
+            consequence.contains("Starts a rehearsal of ")
+                && consequence.contains("in shadow mode and publishes nothing")
+                && !consequence.contains("The release builds"),
+            "{consequence}"
+        );
+
+        // A rehearsal of main names the snapshot it builds, not a version.
+        if let Some(declared) = action.declaration.as_mut() {
+            declared.consequence = "Rehearses main.".into();
+            declared.action.as_mut().unwrap().version = "main".into();
+        }
+        let consequence = card(&action, &live(&accepted)).consequence.unwrap();
+        let snapshot = format!("{}@{}", action.branch, &"b".repeat(12));
+        assert!(
+            consequence.contains(&format!(
+                "Starts a rehearsal of {}'s desktopRelease at {snapshot}, at the version that commit's package.json names"
+            , action.project_id))
+                && consequence.contains("publishes nothing")
+                && !consequence.contains("desktopRelease main"),
             "{consequence}"
         );
     }

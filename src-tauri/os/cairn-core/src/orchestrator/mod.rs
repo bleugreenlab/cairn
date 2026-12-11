@@ -5041,6 +5041,7 @@ mod tests {
             drain_state: Default::default(),
             build_volume: None,
             model_residents: Vec::new(),
+            publish_kinds: Vec::new(),
             identity: identity.clone(),
             public_name: "bglab-win".into(),
             colocated: false,

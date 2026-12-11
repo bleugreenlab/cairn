@@ -1586,6 +1586,8 @@ extraInputs:
   - src-tauri/Cargo.lock
   - src-tauri/Cargo.toml
   - src-tauri/tauri.conf.json
+  # The desktop release plan leg finds the compiled ML-DSA release key here.
+  - src-tauri/os/cairn-common/src/pq/release_keys.rs
   # sidecars.test.ts holds the app build script's sidecar exclusions to the registry.
   - src-tauri/build.rs
   - src-tauri/os/cairn-common/src/service/executor-task.xml

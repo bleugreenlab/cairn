@@ -1,6 +1,6 @@
 //! Persisted fleet policy and executor declarations; no running fleet.
 pub use crate::drain::*;
-pub use cairn_common::executor_protocol::{MachineRole, PlacementWorkClass};
+pub use cairn_common::executor_protocol::{MachineRole, PlacementWorkClass, PublicationKind};
 use cairn_common::executor_protocol::{EXECUTOR_NAME_RULE, LOCAL_EXECUTOR_NAME};
 use cairn_uri::normalize_executor_name;
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,14 @@ pub const MAX_PREFERENCE_DELAY_SECONDS: u64 = 60 * 60;
 
 /// The refusal for any role change to or from `publishOnly` after enrolment.
 pub const PUBLISH_ONLY_IS_FIXED: &str = "publishOnly is fixed at enrolment: remove the machine and enrol its publisher account with --role publishOnly";
+
+/// The refusal for any change to a publisher's publication kinds after
+/// enrolment.
+pub const PUBLISH_KINDS_ARE_FIXED: &str = "a publisher's publication kinds are fixed at enrolment: remove the machine and enrol its publisher account again with --role publishOnly --publish-kinds <kinds>";
+
+/// The refusal for publication kinds named on a machine that is no publisher.
+pub const PUBLISH_KINDS_NEED_PUBLISH_ONLY: &str =
+    "publication kinds are only for a publisher: enrol it with --role publishOnly";
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -290,6 +298,14 @@ pub struct FleetConfig {
     /// in-memory copy is rebuilt from it whenever it is written or loaded.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub machine_roles: BTreeMap<String, MachineRole>,
+    /// Which publication kinds each `publishOnly` machine publishes, by the
+    /// key [`FleetConfig::drain_key`] gives it. Only a set other than
+    /// [`PublicationKind::PUBLISHER_DEFAULT`] is stored, so an absent entry IS
+    /// the default. Like the role it is held by the runner, never told to the
+    /// machine, and fixed at enrolment: the account holding the desktop
+    /// release keys is never offered an executor publication's legs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub publish_kinds: BTreeMap<String, Vec<PublicationKind>>,
     /// Each machine's extra read-only weight roots, by the key
     /// [`FleetConfig::drain_key`] gives it: absolute directories on that
     /// machine, such as another account's Hugging Face cache, where its
@@ -702,6 +718,11 @@ pub struct RemoteExecutorDeclaration {
     /// configuration, never to the machine itself.
     #[serde(default)]
     pub role: MachineRole,
+    /// What a `publishOnly` machine publishes. Empty means
+    /// [`PublicationKind::PUBLISHER_DEFAULT`]; persisted to
+    /// [`FleetConfig::publish_kinds`] in the same write as the role.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub publish_kinds: Vec<PublicationKind>,
 }
 
 impl RemoteExecutorDeclaration {
@@ -739,6 +760,9 @@ impl RemoteExecutorDeclaration {
             if !projects.insert(project_id) {
                 return Err(format!("remote executor repeats project UUID {project_id}"));
             }
+        }
+        if !self.publish_kinds.is_empty() && self.role != MachineRole::PublishOnly {
+            return Err(PUBLISH_KINDS_NEED_PUBLISH_ONLY.into());
         }
         validate_extra_ssh_args(&self.extra_ssh_args)
     }
@@ -1020,6 +1044,7 @@ impl FleetConfig {
         self.remote_executors.remove(&executor_id);
         self.remote_host_identities.remove(&executor_id);
         self.machine_roles.remove(Self::drain_key(&executor_id));
+        self.publish_kinds.remove(Self::drain_key(&executor_id));
         self.weight_roots.remove(Self::drain_key(&executor_id));
         self.machine_services.forget_machine(&display_name);
         Ok(receipt)
@@ -1033,6 +1058,7 @@ impl FleetConfig {
             return Err("machine has standing owned drains; checked removal is required".into());
         }
         self.machine_roles.remove(Self::drain_key(executor_id));
+        self.publish_kinds.remove(Self::drain_key(executor_id));
         self.weight_roots.remove(Self::drain_key(executor_id));
         Ok(())
     }
@@ -1137,6 +1163,63 @@ impl FleetConfig {
         self.machine_roles
             .iter()
             .map(|(key, role)| (Self::executor_id_for_key(key), *role))
+            .collect()
+    }
+
+    /// What a publisher publishes. Absent means the default set.
+    pub fn publish_kinds_of(&self, executor_id: &str) -> Vec<PublicationKind> {
+        self.publish_kinds
+            .get(Self::drain_key(executor_id))
+            .cloned()
+            .unwrap_or_else(|| PublicationKind::PUBLISHER_DEFAULT.to_vec())
+    }
+
+    /// Record a publisher's kinds, sorted and without repeats. Empty or the
+    /// default set removes the entry, since absence is the default. Returns
+    /// whether the stored state changed.
+    pub fn set_publish_kinds(&mut self, executor_id: &str, kinds: &[PublicationKind]) -> bool {
+        let key = Self::drain_key(executor_id).to_string();
+        let kinds = normalized_publish_kinds(kinds);
+        if kinds.is_empty() || kinds == PublicationKind::PUBLISHER_DEFAULT {
+            self.publish_kinds.remove(&key).is_some()
+        } else {
+            self.publish_kinds.insert(key, kinds.clone()) != Some(kinds)
+        }
+    }
+
+    /// Name a machine's kinds again after enrolment, as a re-enrolment does.
+    /// The kinds are fixed at enrolment like `publishOnly` itself, so naming
+    /// any set but the one held is refused; empty names the default set.
+    pub fn change_publish_kinds(
+        &mut self,
+        executor_id: &str,
+        kinds: &[PublicationKind],
+    ) -> Result<bool, String> {
+        let wanted = match normalized_publish_kinds(kinds) {
+            kinds if kinds.is_empty() => PublicationKind::PUBLISHER_DEFAULT.to_vec(),
+            kinds => kinds,
+        };
+        if wanted != self.publish_kinds_of(executor_id) {
+            return Err(PUBLISH_KINDS_ARE_FIXED.to_string());
+        }
+        Ok(false)
+    }
+
+    /// Take `kinds` as this config's publication kinds, keeping only those of
+    /// machines this config holds `publishOnly`, so a write that removes a
+    /// publisher also drops its kinds.
+    pub fn carry_publish_kinds(&mut self, kinds: BTreeMap<String, Vec<PublicationKind>>) {
+        self.publish_kinds = kinds
+            .into_iter()
+            .filter(|(key, _)| self.machine_roles.get(key) == Some(&MachineRole::PublishOnly))
+            .collect();
+    }
+
+    /// Every publisher with a set other than the default, by executor identity.
+    pub fn publish_kind_executor_ids(&self) -> Vec<(String, Vec<PublicationKind>)> {
+        self.publish_kinds
+            .iter()
+            .map(|(key, kinds)| (Self::executor_id_for_key(key), kinds.clone()))
             .collect()
     }
 
@@ -1434,6 +1517,18 @@ impl FleetConfig {
                 ));
             }
         }
+        for (key, kinds) in &self.publish_kinds {
+            if self.machine_roles.get(key) != Some(&MachineRole::PublishOnly) {
+                return Err(format!(
+                    "publishKinds names {key}, which is not a publishOnly machine"
+                ));
+            }
+            if kinds.is_empty() {
+                return Err(format!(
+                    "publishKinds for {key} is empty; a publisher publishes at least one kind"
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -1457,10 +1552,18 @@ impl Default for FleetConfig {
             executor_listener: None,
             drains: DrainState::default(),
             machine_roles: BTreeMap::new(),
+            publish_kinds: BTreeMap::new(),
             weight_roots: BTreeMap::new(),
             colocated_build_root: None,
         }
     }
+}
+
+fn normalized_publish_kinds(kinds: &[PublicationKind]) -> Vec<PublicationKind> {
+    let mut kinds = kinds.to_vec();
+    kinds.sort();
+    kinds.dedup();
+    kinds
 }
 
 fn default_capacity_wait_horizon_seconds() -> u64 {
@@ -1687,6 +1790,88 @@ mod tests {
             Ok(false),
             "naming the role it holds is no change"
         );
+    }
+
+    #[test]
+    fn publish_kinds_round_trip_and_are_fixed_at_enrolment() {
+        use PublicationKind::{DesktopRelease, Executor, ToolPin};
+        let mut config = FleetConfig::default();
+        config.set_machine_role("publisher", MachineRole::PublishOnly);
+        assert!(
+            !config.set_publish_kinds("publisher", &[ToolPin, Executor]),
+            "the default set is stored as absence"
+        );
+        assert!(config.publish_kinds.is_empty());
+        assert!(config.set_publish_kinds("publisher", &[DesktopRelease, DesktopRelease]));
+        assert_eq!(config.publish_kinds_of("publisher"), vec![DesktopRelease]);
+
+        let yaml = serde_yaml::to_string(&config).unwrap();
+        assert!(yaml.contains("publishKinds:"), "{yaml}");
+        assert!(yaml.contains("- desktopRelease"), "{yaml}");
+        let read: FleetConfig = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(
+            read.publish_kind_executor_ids(),
+            vec![("publisher".to_string(), vec![DesktopRelease])]
+        );
+        assert!(
+            !serde_yaml::to_string(&FleetConfig::default())
+                .unwrap()
+                .contains("publishKinds"),
+            "a fleet with no non-default publisher serializes nothing"
+        );
+
+        for other in [vec![Executor], vec![Executor, ToolPin], vec![]] {
+            assert_eq!(
+                config.change_publish_kinds("publisher", &other),
+                Err(PUBLISH_KINDS_ARE_FIXED.to_string()),
+                "{other:?}"
+            );
+        }
+        assert_eq!(
+            config.change_publish_kinds("publisher", &[DesktopRelease]),
+            Ok(false),
+            "naming the kinds it holds is no change"
+        );
+        assert_eq!(
+            config.change_publish_kinds("dev", &[]),
+            Ok(false),
+            "a machine enrolled without kinds holds the default"
+        );
+        assert_eq!(
+            config.change_publish_kinds("dev", &[DesktopRelease]),
+            Err(PUBLISH_KINDS_ARE_FIXED.to_string())
+        );
+
+        let mut forgotten = config.clone();
+        forgotten.forget_machine("publisher").unwrap();
+        assert!(
+            forgotten.publish_kinds.is_empty(),
+            "kinds leave with the machine"
+        );
+
+        let mut carried = FleetConfig::default();
+        carried.set_machine_role("other", MachineRole::PublishOnly);
+        carried.carry_publish_kinds(config.publish_kinds.clone());
+        assert!(
+            carried.publish_kinds.is_empty(),
+            "kinds are carried only for a machine still held publishOnly"
+        );
+    }
+
+    #[test]
+    fn validate_refuses_publish_kinds_off_a_publisher_or_empty() {
+        let mut config = FleetConfig::default();
+        config.publish_kinds.insert(
+            LOCAL_EXECUTOR_NAME.into(),
+            vec![PublicationKind::DesktopRelease],
+        );
+        assert!(config.validate().unwrap_err().contains("not a publishOnly"));
+        config.set_machine_role(COLOCATED_EXECUTOR_ID, MachineRole::PublishOnly);
+        assert_eq!(config.validate(), Ok(()));
+        config
+            .publish_kinds
+            .insert(LOCAL_EXECUTOR_NAME.into(), Vec::new());
+        assert!(config.validate().unwrap_err().contains("at least one kind"));
     }
 
     #[test]

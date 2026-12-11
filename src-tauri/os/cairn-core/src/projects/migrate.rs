@@ -1345,9 +1345,13 @@ pub(super) mod tests {
         if let Some(owner) = owner {
             return format!("'{owner}'");
         }
+        // A table rebuilt and renamed keeps its CHECKs with a keyword column
+        // (`trigger`) quoted.
         for check in [
             format!("CHECK ({column} IN ("),
             format!("CHECK({column} IN ("),
+            format!("CHECK (\"{column}\" IN ("),
+            format!("CHECK(\"{column}\" IN ("),
         ] {
             if let Some(at) = create_sql.find(&check) {
                 let rest = &create_sql[at + check.len()..];

@@ -1784,6 +1784,164 @@ pub fn push_refs_leased(
     })
 }
 
+/// What [`push_release_tag`] found or did on origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseTag {
+    /// Origin did not have the tag, and now has it at the commit.
+    Pushed,
+    /// Origin already had the tag at exactly the commit: nothing was sent.
+    AlreadyThere,
+}
+
+/// Publish the annotated release tag `tag` at `commit` to origin under the
+/// lease "must not exist". A tag origin already holds at `commit` is a no-op,
+/// and one at any other commit is refused: a release tag never moves.
+///
+/// The annotated tag object is made once in the store's backing checkout
+/// (`refs/tags/<tag>`, as a fetch of origin's tags would also write) and
+/// reused by a retry, so every retry pushes the same object. The push goes to
+/// origin's push URL, as the branch pushes here do.
+pub fn push_release_tag(
+    jj: &JjEnv,
+    store: &Path,
+    tag: &str,
+    commit: &str,
+    message: &str,
+) -> Result<ReleaseTag, String> {
+    let repo = backing_checkout(store)?;
+    let url = run_git(
+        jj,
+        &repo,
+        &["remote", "get-url", "--push", "origin"],
+        "git remote get-url --push origin",
+    )?;
+    let full = format!("refs/tags/{tag}");
+    let refuse_moved = |held: &str| {
+        format!("origin's {tag} names {held}, not {commit}: a release tag never moves")
+    };
+    match origin_tag_commit(jj, &repo, &url, &full)? {
+        Some(held) if held == commit => return Ok(ReleaseTag::AlreadyThere),
+        Some(held) => return Err(refuse_moved(&held)),
+        None => {}
+    }
+    let local = jj.command_output(
+        cairn_platform::env::git()
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{full}^{{commit}}"),
+            ])
+            .current_dir(&repo),
+        JJ_DEFAULT_TIMEOUT,
+        "git rev-parse (release tag)",
+    )?;
+    let local = String::from_utf8_lossy(&local.stdout).trim().to_string();
+    if local.is_empty() {
+        run_git(
+            jj,
+            &repo,
+            &[
+                "-c",
+                "user.name=Cairn",
+                "-c",
+                "user.email=cairn@local.invalid",
+                "tag",
+                "--annotate",
+                "--message",
+                message,
+                tag,
+                commit,
+            ],
+            "git tag (release tag)",
+        )?;
+    } else if local != commit {
+        return Err(format!(
+            "the store's own {tag} names {local}, not {commit}: a release tag never moves"
+        ));
+    }
+    let output = jj.command_output(
+        cairn_platform::env::git()
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args([
+                "push",
+                "--porcelain",
+                "--no-verify",
+                &format!("--force-with-lease={full}:"),
+                &url,
+                &format!("{full}:{full}"),
+            ])
+            .current_dir(&repo),
+        JJ_NETWORK_TIMEOUT,
+        "git push (release tag)",
+    );
+    let error = match output {
+        Ok(output)
+            if output.status.success()
+                && parse_porcelain(&String::from_utf8_lossy(&output.stdout))
+                    .iter()
+                    .any(|status| status.dst == full && status.accepted()) =>
+        {
+            return Ok(ReleaseTag::Pushed)
+        }
+        Ok(output) => String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        Err(error) => error,
+    };
+    // The push's outcome is unknown or refused: origin's tag decides.
+    match origin_tag_commit(jj, &repo, &url, &full)? {
+        Some(held) if held == commit => Ok(ReleaseTag::Pushed),
+        Some(held) => Err(refuse_moved(&held)),
+        None => Err(format!("pushing {tag} to origin failed: {error}")),
+    }
+}
+
+/// The commit origin's `full` tag ref names, peeled through an annotated tag.
+fn origin_tag_commit(
+    jj: &JjEnv,
+    repo: &Path,
+    url: &str,
+    full: &str,
+) -> Result<Option<String>, String> {
+    let output = jj.command_output(
+        cairn_platform::env::git()
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["ls-remote", url, full, &format!("{full}^{{}}")])
+            .current_dir(repo),
+        JJ_NETWORK_TIMEOUT,
+        "git ls-remote (release tag)",
+    )?;
+    if !output.status.success() {
+        return Err(format!(
+            "ls-remote could not reach origin: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(peeled_tag_commit(
+        &String::from_utf8_lossy(&output.stdout),
+        full,
+    ))
+}
+
+/// From `ls-remote` lines for `full` and `full^{}`: the peeled commit of an
+/// annotated tag, else the lightweight tag's own target.
+fn peeled_tag_commit(listing: &str, full: &str) -> Option<String> {
+    let peeled = format!("{full}^{{}}");
+    let mut direct = None;
+    for line in listing.lines() {
+        let Some((object, name)) = line.split_once('\t') else {
+            continue;
+        };
+        let (object, name) = (object.trim(), name.trim());
+        if name == peeled {
+            return Some(object.to_string());
+        }
+        if name == full {
+            direct = Some(object.to_string());
+        }
+    }
+    direct
+}
+
 // ── Preconditions (read-only) ───────────────────────────────────────────────
 
 fn check_preconditions(
@@ -2127,6 +2285,20 @@ mod tests {
     use super::*;
     use crate::jj::testing::{git, git_stdout, init_project, jj_bin, push_bookmark_to_origin};
     use tempfile::TempDir;
+
+    #[test]
+    fn a_release_tag_reads_as_its_peeled_commit() {
+        let full = "refs/tags/v1.2.3";
+        let annotated = "aaaa\trefs/tags/v1.2.3\nbbbb\trefs/tags/v1.2.3^{}\n";
+        assert_eq!(peeled_tag_commit(annotated, full).as_deref(), Some("bbbb"));
+        let lightweight = "cccc\trefs/tags/v1.2.3\n";
+        assert_eq!(
+            peeled_tag_commit(lightweight, full).as_deref(),
+            Some("cccc")
+        );
+        assert_eq!(peeled_tag_commit("", full), None);
+        assert_eq!(peeled_tag_commit("dddd\trefs/tags/v1.2.30\n", full), None);
+    }
 
     #[test]
     fn porcelain_lines_parse_into_flag_ref_and_summary() {

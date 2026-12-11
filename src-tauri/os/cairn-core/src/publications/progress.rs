@@ -332,12 +332,15 @@ mod tests {
                 mode: "shadow".into(),
                 live_targets: vec![],
                 created_at: 1,
+                act_id: None,
+                version: None,
+                start_key: None,
             },
             "",
         )
         .await
         .unwrap();
-        ledger::claim_next(&db, "p").await.unwrap();
+        ledger::claim_next(&db, "p", "executor").await.unwrap();
         ledger::add_leg(&db, "pub-1", "t", "build", 1, "shadow")
             .await
             .unwrap();
@@ -439,12 +442,15 @@ mod tests {
                 mode: "live".into(),
                 live_targets: vec!["t".into()],
                 created_at: 1,
+                act_id: None,
+                version: None,
+                start_key: None,
             },
             "",
         )
         .await
         .unwrap();
-        ledger::claim_next(&db, "p").await.unwrap();
+        ledger::claim_next(&db, "p", "executor").await.unwrap();
         for (leg, seq) in [("build", 1), ("publish", 2)] {
             ledger::add_leg(&db, "pub-2", "t", leg, seq, "live")
                 .await

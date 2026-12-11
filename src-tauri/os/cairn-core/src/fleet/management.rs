@@ -923,6 +923,11 @@ pub struct EnrollmentRequest {
     /// What the machine is for. Omitted means general for a new machine and
     /// the role it already holds for one being enrolled again.
     pub role: Option<crate::fleet::MachineRole>,
+    /// What a `publishOnly` machine publishes. Omitted means the default set
+    /// for a new publisher and the kinds it already holds for one being
+    /// enrolled again; named for any other role, it is refused.
+    #[serde(alias = "publish_kinds")]
+    pub publish_kinds: Option<Vec<cairn_common::executor_protocol::PublicationKind>>,
 }
 
 /// What starting an enrollment answers with, immediately.
@@ -977,6 +982,11 @@ pub fn declaration_defaults(
             legacy_tunnel_port: None,
             extra_ssh_args: existing.extra_ssh_args.clone(),
             role: configured.machine_role(&existing.executor_id),
+            publish_kinds: configured
+                .publish_kinds
+                .get(FleetConfig::drain_key(&existing.executor_id))
+                .cloned()
+                .unwrap_or_default(),
         });
     }
     Ok(RemoteExecutorDeclaration {
@@ -991,6 +1001,7 @@ pub fn declaration_defaults(
         legacy_tunnel_port: None,
         extra_ssh_args: Vec::new(),
         role: crate::fleet::MachineRole::General,
+        publish_kinds: Vec::new(),
     })
 }
 
@@ -1058,6 +1069,7 @@ pub async fn build_declaration(
 ) -> Result<RemoteExecutorDeclaration, String> {
     let configured = crate::config::settings::load_fleet(&orch.config_dir);
     let defaults = declaration_defaults(&request, &configured)?;
+    let (role, publish_kinds) = resolve_role_and_publish_kinds(&request, &defaults)?;
     let project_ids = match request.project_keys.as_deref() {
         Some(keys) => resolve_project_ids(orch, keys).await?,
         None => defaults.project_ids.clone(),
@@ -1073,8 +1085,38 @@ pub async fn build_declaration(
         project_ids,
         legacy_tunnel_port: None,
         extra_ssh_args: request.extra_ssh_args.unwrap_or(defaults.extra_ssh_args),
-        role: request.role.unwrap_or(defaults.role),
+        role,
+        publish_kinds,
     })
+}
+
+/// The role a request enrols under and the publication kinds that go with
+/// it. Kinds are only for a publisher, and a publisher named with kinds
+/// publishes at least one; an omitted role or kinds list keeps what the
+/// defaults (a re-enrolment's stored state) hold.
+fn resolve_role_and_publish_kinds(
+    request: &EnrollmentRequest,
+    defaults: &RemoteExecutorDeclaration,
+) -> Result<
+    (
+        crate::fleet::MachineRole,
+        Vec<cairn_common::executor_protocol::PublicationKind>,
+    ),
+    String,
+> {
+    let role = request.role.unwrap_or(defaults.role);
+    let publish_kinds = match &request.publish_kinds {
+        None if role == crate::fleet::MachineRole::PublishOnly => defaults.publish_kinds.clone(),
+        None => Vec::new(),
+        Some(_) if role != crate::fleet::MachineRole::PublishOnly => {
+            return Err(cairn_config::fleet::PUBLISH_KINDS_NEED_PUBLISH_ONLY.into());
+        }
+        Some(kinds) if kinds.is_empty() => {
+            return Err("publishKinds names no kind; a publisher publishes at least one, or omit it for the default (executor, toolPin)".into());
+        }
+        Some(kinds) => kinds.clone(),
+    };
+    Ok((role, publish_kinds))
 }
 
 /// Start enrolling a machine and answer with the operation to watch.
@@ -2332,6 +2374,8 @@ pub fn mutate_fleet<T>(
 ) -> Result<T, String> {
     crate::config::settings::mutate_fleet(&orch.config_dir, mutate, |config| {
         orch.fleet.hydrate_machine_roles(config.role_executor_ids());
+        orch.fleet
+            .hydrate_publish_kinds(config.publish_kind_executor_ids());
         orch.fleet
             .hydrate_weight_roots(config.weight_root_executor_ids());
         orch.fleet.hydrate_publisher_hosts(config.publisher_hosts());
@@ -4800,6 +4844,59 @@ mod tests {
         }))
         .expect("the snake_case aliases the contract advertises decode");
         assert_eq!(aliased.project_keys, Some(vec!["CAIRN".to_string()]));
+        let unknown_kind = serde_json::from_value::<EnrollmentRequest>(serde_json::json!({
+            "host": "fedora", "sshUser": "cairn-publish", "role": "publishOnly",
+            "publishKinds": ["desktopRelease", "docs"]
+        }))
+        .expect_err("an unknown publication kind is refused")
+        .to_string();
+        for kind in cairn_common::executor_protocol::PublicationKind::ALL {
+            assert!(unknown_kind.contains(kind.as_str()), "{unknown_kind}");
+        }
+    }
+
+    /// Publication kinds go only with `publishOnly`, name at least one kind,
+    /// and a re-enrolment that omits them keeps what the publisher holds.
+    #[test]
+    fn publish_kinds_resolve_only_for_a_publisher() {
+        use crate::fleet::MachineRole;
+        use cairn_common::executor_protocol::PublicationKind::DesktopRelease;
+        let defaults = declaration_defaults(&request("fedora"), &FleetConfig::default()).unwrap();
+        let with = |role: Option<MachineRole>, kinds: Option<Vec<_>>| {
+            resolve_role_and_publish_kinds(
+                &EnrollmentRequest {
+                    role,
+                    publish_kinds: kinds,
+                    ..request("fedora")
+                },
+                &defaults,
+            )
+        };
+        assert_eq!(
+            with(Some(MachineRole::PublishOnly), Some(vec![DesktopRelease])),
+            Ok((MachineRole::PublishOnly, vec![DesktopRelease]))
+        );
+        assert_eq!(
+            with(Some(MachineRole::PublishOnly), None),
+            Ok((MachineRole::PublishOnly, Vec::new())),
+            "omitted is the default set"
+        );
+        assert_eq!(
+            with(None, Some(vec![DesktopRelease])),
+            Err(cairn_config::fleet::PUBLISH_KINDS_NEED_PUBLISH_ONLY.to_string())
+        );
+        assert!(with(Some(MachineRole::PublishOnly), Some(Vec::new())).is_err());
+
+        let held = RemoteExecutorDeclaration {
+            role: MachineRole::PublishOnly,
+            publish_kinds: vec![DesktopRelease],
+            ..defaults.clone()
+        };
+        assert_eq!(
+            resolve_role_and_publish_kinds(&request("fedora"), &held),
+            Ok((MachineRole::PublishOnly, vec![DesktopRelease])),
+            "a re-enrolment that names nothing keeps the kinds held"
+        );
     }
 
     /// Enrolling a machine again keeps the role it holds unless the request

@@ -76,7 +76,6 @@ use crate::mcp::handlers::run::{ResolvedRunBatch, RunSpec};
 use crate::orchestrator::Orchestrator;
 use cairn_common::executor_protocol::needs_build_volume;
 use cairn_common::executor_protocol::MachineSample;
-pub(crate) use cairn_common::executor_protocol::PublicationCustody;
 use cairn_common::executor_protocol::SandboxCapabilityEvidence;
 use cairn_common::executor_protocol::{
     executor_names_match, AdmissionHoldEvidence, MachineModelResident,
@@ -102,6 +101,7 @@ use cairn_common::executor_protocol::{
     CellCommandClass, ObservationReuse, PlacementReason, PlacementSelection, PlacementSyncCost,
 };
 use cairn_common::executor_protocol::{HomeAffinity, ScratchSyncEstimate};
+pub(crate) use cairn_common::executor_protocol::{PublicationCustody, PublicationKind};
 use cairn_common::executor_protocol::{
     PublishIsolationEvidence, PublishIsolationVerdict, PUBLISH_ISOLATION_STALE_AFTER_MS,
 };
@@ -853,6 +853,8 @@ pub(crate) struct KnownMachinePlatform {
     pub role: MachineRole,
     /// Its publisher isolation verdict, once attached and advertising one.
     pub publish_isolation: Option<PublishIsolationEvidence>,
+    /// The publication kinds a publisher was enrolled for.
+    pub publish_kinds: Vec<cairn_common::executor_protocol::PublicationKind>,
 }
 
 /// The operating system and architecture a machine advertises, in the
@@ -1389,6 +1391,14 @@ pub struct Fleet {
     /// settings file does not. Attach stamps from it; the machine is never
     /// told.
     machine_roles: Arc<Mutex<HashMap<String, MachineRole>>>,
+    /// Each publisher's publication kinds, by executor identity; absent means
+    /// [`PublicationKind::PUBLISHER_DEFAULT`]. A cache of
+    /// [`FleetConfig::publish_kinds`], replaced whole by
+    /// [`Fleet::hydrate_publish_kinds`] for the reason the roles are.
+    ///
+    /// [`PublicationKind::PUBLISHER_DEFAULT`]: cairn_common::executor_protocol::PublicationKind::PUBLISHER_DEFAULT
+    publish_kinds:
+        Arc<Mutex<HashMap<String, Vec<cairn_common::executor_protocol::PublicationKind>>>>,
     /// Each publisher that shares its machine with an ordinary executor,
     /// publisher executor ID to host executor ID: a cache of
     /// [`FleetConfig::publisher_hosts`], replaced whole beside the roles. Read
@@ -2031,6 +2041,10 @@ struct ExecutorConnectionState {
     /// [`Fleet::machine_roles`] on attach and whenever the roles are
     /// re-adopted, for the same reason `drained` is.
     machine_role: MachineRole,
+    /// The publication kinds a publisher was enrolled for, stamped from
+    /// [`Fleet::publish_kinds`] on attach and on every adoption, as the role
+    /// is. Read by placement only for a `publishOnly` machine.
+    publish_kinds: Vec<cairn_common::executor_protocol::PublicationKind>,
     /// The models placement holds resident on this machine, stamped from
     /// [`Fleet::model_residents`] on attach and by every model pass that
     /// changes them, so placement weighs their room under the table lock.

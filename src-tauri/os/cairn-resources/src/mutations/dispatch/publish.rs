@@ -3,16 +3,21 @@
 //! `append {action:"start", kind?, commit?, force?, tool?}` asks for a
 //! publication. The verified desktop operator or an agent run in the
 //! same project may start one; a page or a service may not, because a
-//! publication places release builds on the fleet.
+//! publication places release builds on the fleet. A desktop release is never
+//! started here: it publishes to every installed copy, so it starts only from
+//! the operator's accepted `bump` (its `then`) or declared `release` act.
 
 use super::super::{build_failure, payload_str};
 use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
-use cairn_core::publications::{self, StartRequest};
+use cairn_core::publications::{self, StartRequest, DESKTOP_RELEASE};
 use cairn_uri::{build_project_publication_uri, CairnResource};
 
 const KEYS: &[&str] = &["action", "kind", "commit", "force", "tool"];
+
+const DESKTOP_RELEASE_REFUSAL: &str =
+    "a desktop release starts only from the operator's accepted bump or release";
 
 fn start_request(payload: &serde_json::Value) -> Result<StartRequest, String> {
     let object = payload.as_object().ok_or(
@@ -49,13 +54,18 @@ fn start_request(payload: &serde_json::Value) -> Result<StartRequest, String> {
             .collect::<Result<_, _>>()?,
         Some(_) => return Err("payload.force must be an array of target triples".into()),
     };
+    let kind = text("kind")?;
+    if kind.as_deref() == Some(DESKTOP_RELEASE) {
+        return Err(DESKTOP_RELEASE_REFUSAL.into());
+    }
     let request = StartRequest {
-        kind: text("kind")?,
+        kind,
         commit: text("commit")?,
         force,
         tool: text("tool")?,
         requested_by: None,
         trigger: "manual".into(),
+        ..Default::default()
     };
     publications::validate(&request)?;
     Ok(request)
@@ -206,6 +216,19 @@ mod tests {
             (json!({"action": "start", "kind": "toolPin"}), "tool"),
         ] {
             start_request(&payload).unwrap_err();
+        }
+    }
+
+    #[test]
+    fn a_desktop_release_is_never_started_from_the_publish_action() {
+        for payload in [
+            json!({"action": "start", "kind": "desktopRelease"}),
+            json!({"action": "start", "kind": "desktopRelease", "commit": "a".repeat(40)}),
+        ] {
+            assert_eq!(
+                start_request(&payload).unwrap_err(),
+                "a desktop release starts only from the operator's accepted bump or release"
+            );
         }
     }
 }

@@ -1102,6 +1102,44 @@ impl Fleet {
         }
     }
 
+    /// The publication kinds a publisher was enrolled for.
+    pub fn publish_kinds(
+        &self,
+        executor_id: &str,
+    ) -> Vec<cairn_common::executor_protocol::PublicationKind> {
+        self.publish_kinds
+            .lock()
+            .unwrap()
+            .get(executor_id)
+            .cloned()
+            .unwrap_or_else(|| {
+                cairn_common::executor_protocol::PublicationKind::PUBLISHER_DEFAULT.to_vec()
+            })
+    }
+
+    /// Adopt the durable publication kinds, replacing the whole cache and
+    /// restamping every live connection, as [`Self::hydrate_machine_roles`]
+    /// does for roles. Callers pass [`FleetConfig::publish_kind_executor_ids`]
+    /// of a config just loaded or just persisted.
+    pub fn hydrate_publish_kinds(
+        &self,
+        kinds: impl IntoIterator<
+            Item = (
+                String,
+                Vec<cairn_common::executor_protocol::PublicationKind>,
+            ),
+        >,
+    ) {
+        let adopted: HashMap<String, Vec<_>> = kinds.into_iter().collect();
+        let mut connections = self.lock_connections();
+        *self.publish_kinds.lock().unwrap() = adopted.clone();
+        for (executor_id, entry) in connections.iter_mut() {
+            entry.publish_kinds = adopted.get(executor_id).cloned().unwrap_or_else(|| {
+                cairn_common::executor_protocol::PublicationKind::PUBLISHER_DEFAULT.to_vec()
+            });
+        }
+    }
+
     pub fn set_desired_executor_runtime_policy(
         &self,
         executor_id: &str,
@@ -1560,6 +1598,11 @@ pub(super) fn executor_health_snapshot(
         // about a drain is still drained, so the surfaces read the union.
         drain_mode: entry.drained || entry.health.drain_mode,
         role: entry.machine_role,
+        publish_kinds: if entry.machine_role == MachineRole::PublishOnly {
+            entry.publish_kinds.clone()
+        } else {
+            Vec::new()
+        },
         // Live usage is joined here, from this connection's own current host
         // health, and never cached on the residents placement compares.
         model_residents: entry

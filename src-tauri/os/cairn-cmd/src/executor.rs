@@ -43,6 +43,17 @@ pub(crate) enum ExecutorCommand {
             )
         )]
         role: Option<String>,
+        /// What a publishOnly machine publishes, comma-separated. Omitted
+        /// means executor,toolPin; fixed at enrolment like the role.
+        #[arg(
+            long,
+            value_delimiter = ',',
+            value_parser = clap::builder::PossibleValuesParser::new(
+                cairn_common::executor_protocol::PublicationKind::ALL
+                    .map(cairn_common::executor_protocol::PublicationKind::as_str)
+            )
+        )]
+        publish_kinds: Vec<String>,
     },
     /// Tear down an executor and revoke its enrollment, by public name.
     Remove {
@@ -335,6 +346,8 @@ struct AddRequest {
     extra_ssh_args: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publish_kinds: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -495,11 +508,18 @@ fn add_request(command: ExecutorCommand) -> Result<AddRequest, String> {
         projects,
         extra_ssh_args,
         role,
+        publish_kinds,
     } = command
     else {
         unreachable!()
     };
     let (ssh_user, host) = parse_target(&target)?;
+    let publisher = cairn_common::executor_protocol::MachineRole::PublishOnly.as_str();
+    if !publish_kinds.is_empty() && role.as_deref() != Some(publisher) {
+        return Err(format!(
+            "--publish-kinds is only for a publisher: add --role {publisher}"
+        ));
+    }
     Ok(AddRequest {
         host,
         ssh_user,
@@ -511,6 +531,7 @@ fn add_request(command: ExecutorCommand) -> Result<AddRequest, String> {
         project_keys: projects,
         extra_ssh_args,
         role,
+        publish_kinds: (!publish_kinds.is_empty()).then_some(publish_kinds),
     })
 }
 
@@ -671,6 +692,7 @@ mod tests {
             projects: vec![],
             extra_ssh_args: vec![],
             role: None,
+            publish_kinds: vec![],
         })
         .unwrap();
         assert_eq!(request.host, "builder.local");
@@ -731,6 +753,56 @@ mod tests {
     }
 
     #[test]
+    fn publish_kinds_need_a_publisher_and_name_known_kinds() {
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            command: ExecutorCommand,
+        }
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["cairn", "add", "cairn-publish@fedora"].iter().chain(args))
+        };
+        let cli = parse(&[
+            "--role",
+            "publishOnly",
+            "--publish-kinds",
+            "desktopRelease,toolPin",
+        ])
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(add_request(cli.command).unwrap())
+                .unwrap()
+                .get("publishKinds"),
+            Some(&json!(["desktopRelease", "toolPin"]))
+        );
+        let cli = parse(&["--role", "publishOnly"]).unwrap();
+        assert!(
+            serde_json::to_value(add_request(cli.command).unwrap())
+                .unwrap()
+                .get("publishKinds")
+                .is_none(),
+            "omitted kinds are left to the runner"
+        );
+        let refused = parse(&["--role", "publishOnly", "--publish-kinds", "docs"])
+            .err()
+            .expect("an unknown kind is refused")
+            .to_string();
+        for kind in cairn_common::executor_protocol::PublicationKind::ALL {
+            assert!(refused.contains(kind.as_str()), "{refused}");
+        }
+        for args in [
+            &["--publish-kinds", "desktopRelease"][..],
+            &["--role", "general", "--publish-kinds", "desktopRelease"],
+        ] {
+            let cli = parse(args).unwrap();
+            assert!(add_request(cli.command)
+                .unwrap_err()
+                .contains("--role publishOnly"));
+        }
+    }
+
+    #[test]
     fn preserves_spaced_ssh_username_as_one_target_component() {
         let request = add_request(ExecutorCommand::Add {
             target: "dell workstation@192.168.1.18".into(),
@@ -742,6 +814,7 @@ mod tests {
             projects: vec![],
             extra_ssh_args: vec!["-4".into()],
             role: None,
+            publish_kinds: vec![],
         })
         .unwrap();
         assert_eq!(request.ssh_user, "dell workstation");
@@ -875,6 +948,7 @@ mod tests {
             projects: vec![],
             extra_ssh_args: vec![],
             role: None,
+            publish_kinds: vec![],
         })
         .unwrap();
         assert_eq!(ssh_copy_id_guidance(&request), "SSH key authentication is not ready for dev@builder.local. Run `ssh-copy-id dev@builder.local`, then re-run `cairn executor add dev@builder.local`. Verify the SSH username if the copy command rejects it.");
@@ -892,6 +966,7 @@ mod tests {
             projects: vec![],
             extra_ssh_args: vec!["-p".into(), "2222".into(), "-J".into(), "jump host".into()],
             role: None,
+            publish_kinds: vec![],
         })
         .unwrap();
         assert_eq!(

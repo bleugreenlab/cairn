@@ -47,6 +47,7 @@
 //! target, and lays out rows for its live targets alone, so a merge adds no
 //! shadow release-compile load on the hosts GitHub Actions' builds need.
 //! Windows stays refused: its signing is GitHub's (cairn/7055).
+mod desktop;
 pub mod plan;
 mod progress;
 
@@ -101,14 +102,27 @@ const PINNED_TOOLS: &[&str] = &["codex", "claude"];
 /// What a start asks for.
 #[derive(Debug, Clone, Default)]
 pub struct StartRequest {
-    /// `executor` (the default) or `toolPin`.
+    /// `executor` (the default), `toolPin` or `desktopRelease`.
     pub kind: Option<String>,
     pub commit: Option<String>,
     pub force: Vec<String>,
     pub tool: Option<String>,
     pub requested_by: Option<String>,
-    /// `manual`, `heartbeat` or `merge`.
+    /// `manual`, `heartbeat`, `merge`, or `accepted` (a desktop release the
+    /// operator accepted).
     pub trigger: String,
+    /// The release version (`X.Y.Z`) a desktop release publishes.
+    pub version: Option<String>,
+    /// The accepted operator request attempt that started a desktop release:
+    /// its human approval, bound to `commit`.
+    pub act_id: Option<String>,
+    /// A desktop release rehearsal: every leg runs in shadow mode on the real
+    /// publishers and touches nothing public.
+    pub rehearsal: bool,
+    /// The accepted effect starting a desktop release (a request attempt's
+    /// chain slot or declared action). A start whose key already started a
+    /// publication returns that one and starts nothing (`started_by`).
+    pub start_key: Option<String>,
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -126,12 +140,25 @@ fn new_id() -> String {
 
 /// Validate what a start asks for, before anything is written.
 pub fn validate(request: &StartRequest) -> Result<(), String> {
-    match request.kind.as_deref().unwrap_or("executor") {
+    let kind = request.kind.as_deref().unwrap_or("executor");
+    if kind != DESKTOP_RELEASE
+        && (request.version.is_some()
+            || request.act_id.is_some()
+            || request.rehearsal
+            || request.start_key.is_some())
+    {
+        return Err(
+            "`version`, `act_id`, `rehearsal` and `start_key` apply only to kind desktopRelease"
+                .into(),
+        );
+    }
+    match kind {
         "executor" => {
             if request.tool.is_some() {
                 return Err("`tool` applies only to kind toolPin".into());
             }
         }
+        DESKTOP_RELEASE => validate_desktop_release(request)?,
         "toolPin" => {
             let tool = request.tool.as_deref().ok_or("kind toolPin needs `tool`")?;
             if !PINNED_TOOLS.contains(&tool) {
@@ -144,7 +171,11 @@ pub fn validate(request: &StartRequest) -> Result<(), String> {
                 return Err("`force` applies only to kind executor".into());
             }
         }
-        other => return Err(format!("`kind` must be executor or toolPin, not `{other}`")),
+        other => {
+            return Err(format!(
+                "`kind` must be executor, toolPin or desktopRelease, not `{other}`"
+            ))
+        }
     }
     if let Some(commit) = &request.commit {
         if commit.len() != 40
@@ -168,6 +199,50 @@ pub fn validate(request: &StartRequest) -> Result<(), String> {
     Ok(())
 }
 
+/// The `desktopRelease` publication kind.
+pub const DESKTOP_RELEASE: &str = "desktopRelease";
+
+/// A desktop release is bound to the one commit and version a person
+/// accepted: it never resolves a branch tip, and never starts without the
+/// acceptance that approved it.
+fn validate_desktop_release(request: &StartRequest) -> Result<(), String> {
+    if request.trigger != "accepted" {
+        return Err(
+            "a desktop release starts only from the operator's accepted bump or release".into(),
+        );
+    }
+    if request.commit.is_none() {
+        return Err("a desktop release needs the accepted `commit`".into());
+    }
+    if request.act_id.is_none() {
+        return Err("a desktop release needs the accepting `act_id`".into());
+    }
+    let version = request
+        .version
+        .as_deref()
+        .ok_or("a desktop release needs `version`")?;
+    if !is_release_version(version) {
+        return Err(format!(
+            "`version` must be X.Y.Z (digits only), not `{version}`"
+        ));
+    }
+    if request.tool.is_some() || !request.force.is_empty() {
+        return Err("`tool` and `force` do not apply to kind desktopRelease".into());
+    }
+    Ok(())
+}
+
+/// `X.Y.Z`, each part decimal digits with no leading zero unless it is `0`.
+pub fn is_release_version(version: &str) -> bool {
+    let parts: Vec<&str> = version.split('.').collect();
+    parts.len() == 3
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && (part.len() == 1 || !part.starts_with('0'))
+        })
+}
+
 /// Record a start and wake the project's driver. One pending publication per
 /// project and kind (tenet 653): a start replaces one of its kind still
 /// queued, carrying that one's forced targets into its own, and queues behind
@@ -183,6 +258,11 @@ pub async fn start(
     request: StartRequest,
 ) -> Result<Started, String> {
     validate(&request)?;
+    if let Some(key) = &request.start_key {
+        if let Some(started) = started_by(orch, key).await? {
+            return Ok(started);
+        }
+    }
     let (commit, live_targets) = resolve_start(orch, project_id, &request).await?;
     record_start(orch, project_id, request, commit, live_targets).await
 }
@@ -195,15 +275,30 @@ async fn resolve_start(
 ) -> Result<(String, Vec<String>), String> {
     let context = project_context(orch, project_id).await?;
     let commit = resolve_commit(&context, request.commit.as_deref()).await?;
-    let live_targets = if request.kind.as_deref().unwrap_or("executor") == "executor" {
-        live_targets_at(
-            config_source(orch, project_id).await?,
-            &context.store_dir,
-            &commit,
-        )
-        .await?
-    } else {
-        Vec::new()
+    let live_targets = match request.kind.as_deref().unwrap_or("executor") {
+        "executor" => {
+            live_targets_at(
+                config_source(orch, project_id).await?,
+                &context.store_dir,
+                &commit,
+            )
+            .await?
+        }
+        // A rehearsal builds the fleet targets alone and publishes nothing, so
+        // it runs before `publish.desktop` is declared: that is when it is
+        // needed, to prove the publishers before the cutover.
+        DESKTOP_RELEASE if request.rehearsal => Vec::new(),
+        DESKTOP_RELEASE => {
+            let publish = publish_settings_at(
+                config_source(orch, project_id).await?,
+                &context.store_dir,
+                &commit,
+            )
+            .await?;
+            desktop::validate_settings(publish.and_then(|publish| publish.desktop).as_ref())?;
+            Vec::new()
+        }
+        _ => Vec::new(),
     };
     Ok((commit, live_targets))
 }
@@ -214,24 +309,42 @@ fn new_publication(
     commit: String,
     live_targets: Vec<String>,
 ) -> NewPublication {
-    let mode = if live_targets.is_empty() {
-        "shadow"
+    let kind = request.kind.clone().unwrap_or_else(|| "executor".into());
+    // A desktop release is live unless it is a rehearsal; the other kinds are
+    // live once their commit lists a live target.
+    let live = if kind == DESKTOP_RELEASE {
+        !request.rehearsal
     } else {
-        "live"
+        !live_targets.is_empty()
     };
     NewPublication {
         id: new_id(),
         project_id: project_id.to_string(),
-        kind: request.kind.clone().unwrap_or_else(|| "executor".into()),
+        kind,
         commit: Some(commit),
         trigger: request.trigger.clone(),
         requested_by: request.requested_by.clone(),
         force_targets: request.force.clone(),
         tool: request.tool.clone(),
-        mode: mode.into(),
+        mode: if live { "live" } else { "shadow" }.into(),
         live_targets,
         created_at: now_ms(),
+        act_id: request.act_id.clone(),
+        version: request.version.clone(),
+        start_key: request.start_key.clone(),
     }
+}
+
+/// The publication the accepted effect `start_key` started, if it started
+/// one: a replayed chain or action reports this rather than starting again.
+pub async fn started_by(orch: &Orchestrator, start_key: &str) -> Result<Option<Started>, String> {
+    Ok(ledger::by_start_key(&orch.db.local, start_key)
+        .await
+        .map_err(|error| error.to_string())?
+        .map(|publication| Started {
+            publication,
+            replaced: None,
+        }))
 }
 
 async fn record_start(
@@ -248,14 +361,29 @@ async fn record_start(
     )
     .await
     .map_err(|error| format!("could not record the publication: {error}"))?;
-    spawn_drive(orch, project_id);
+    if started.replaced.is_some() {
+        announce_settled(&started.publication.kind, project_id);
+    }
+    spawn_drive(orch, project_id, &started.publication.kind);
     Ok(started)
 }
 
+/// A desktop release settled: the operator's notifications derive from the
+/// ledger on read, so the mounted view is told to read again.
+fn announce_settled(kind: &str, project_id: &str) {
+    if kind == DESKTOP_RELEASE {
+        crate::orchestrator::stored_status_announcements::announce(
+            crate::notifications::PROJECTION,
+            project_id,
+        );
+    }
+}
+
 /// Re-queue a publication a runner stop or restart interrupted: the same
-/// kind, tool, forced targets, trigger and requester, started afresh at the
-/// default branch's tip, settling the interrupted row with the new id in one
-/// transaction. `None` when the row was no longer running.
+/// kind, tool, forced targets, trigger and requester, started afresh (at the
+/// default branch's tip, except a desktop release, which keeps its accepted
+/// commit), settling the interrupted row with the new id in one transaction.
+/// `None` when the row was no longer running.
 async fn requeue(orch: &Orchestrator, row: &Publication) -> Result<Option<Started>, String> {
     let request = requeue_request(row);
     let (commit, live_targets) = resolve_start(orch, &row.project_id, &request).await?;
@@ -270,15 +398,29 @@ async fn requeue(orch: &Orchestrator, row: &Publication) -> Result<Option<Starte
 }
 
 /// What an interrupted publication asked for, as a start with no commit, so
-/// it builds the default branch's tip like any other start.
+/// it builds the default branch's tip like any other start. A desktop release
+/// is the exception: a person accepted one commit and version, so its
+/// re-queue keeps that commit, act, version and rehearsal mode, and never
+/// moves to a newer tip.
 fn requeue_request(row: &Publication) -> StartRequest {
-    StartRequest {
+    let request = StartRequest {
         kind: Some(row.kind.clone()),
         commit: None,
         force: row.force_targets.clone(),
         tool: row.tool.clone(),
         requested_by: row.requested_by.clone(),
         trigger: row.trigger.clone(),
+        ..StartRequest::default()
+    };
+    if row.kind != DESKTOP_RELEASE {
+        return request;
+    }
+    StartRequest {
+        commit: row.commit.clone(),
+        act_id: row.act_id.clone(),
+        version: row.version.clone(),
+        rehearsal: row.mode == "shadow",
+        ..request
     }
 }
 
@@ -352,6 +494,21 @@ async fn live_targets_at(
     store_dir: &std::path::Path,
     commit: &str,
 ) -> Result<Vec<String>, String> {
+    plan::validate_live_targets(
+        &publish_settings_at(config, store_dir, commit)
+            .await?
+            .map(|publish| publish.live_targets)
+            .unwrap_or_default(),
+    )
+}
+
+/// The `publish` section `config` governs for `commit`, as
+/// [`live_targets_at`] reads it. No config, or no section, is `None`.
+async fn publish_settings_at(
+    config: crate::config::project_source_context::ProjectSourceContext,
+    store_dir: &std::path::Path,
+    commit: &str,
+) -> Result<Option<crate::config::project_settings::PublishSettings>, String> {
     let (store_dir, commit) = (store_dir.to_path_buf(), commit.to_string());
     let bytes = tokio::task::spawn_blocking(move || {
         crate::config::project_source::resolve(
@@ -369,18 +526,13 @@ async fn live_targets_at(
     .await
     .map_err(|error| format!("reading the commit's config failed: {error}"))??;
     let Some(bytes) = bytes else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let content = String::from_utf8(bytes)
         .map_err(|error| format!("the commit's .cairn/config.yaml is not UTF-8: {error}"))?;
     let (settings, _) = crate::config::project_settings::parse_project_settings(&content)
         .map_err(|error| format!("the commit's .cairn/config.yaml does not load: {error}"))?;
-    plan::validate_live_targets(
-        &settings
-            .publish
-            .map(|publish| publish.live_targets)
-            .unwrap_or_default(),
-    )
+    Ok(settings.publish)
 }
 
 /// A merge advanced the project's default branch. Live mode brings the merge
@@ -432,24 +584,30 @@ fn merge_starts_a_publication(live_targets: &[String]) -> bool {
     !live_targets.is_empty()
 }
 
-/// Run the project's queued publications one at a time until none is left.
-/// Safe to call whenever: the ledger's claim admits one driver per project.
-pub(crate) fn spawn_drive(orch: &Orchestrator, project_id: &str) {
+/// Run one lane's queued publications (`kind`'s lane, `ledger::lane_of`) one
+/// at a time until none is left. Safe to call whenever: the ledger's claim
+/// admits one running publication per lane, so a second driver of a busy lane
+/// claims nothing and ends. Executor publications and tool pins share a lane;
+/// desktop releases have their own, which drives beside it, so an hours-long
+/// release never holds back the other two.
+pub(crate) fn spawn_drive(orch: &Orchestrator, project_id: &str, kind: &str) {
     let orch = orch.clone();
-    let project_id = project_id.to_string();
+    let (project_id, kind) = (project_id.to_string(), kind.to_string());
     cairn_common::task::spawn(async move {
         loop {
-            let claimed = match ledger::claim_next(&orch.db.local, &project_id).await {
+            let claimed = match ledger::claim_next(&orch.db.local, &project_id, &kind).await {
                 Ok(Some(publication)) => publication,
                 Ok(None) => return,
                 Err(error) => {
-                    log::warn!("publications for project {project_id}: claim failed: {error}");
+                    log::warn!(
+                        "publications for project {project_id} ({kind}): claim failed: {error}"
+                    );
                     return;
                 }
             };
             let id = claimed.id.clone();
             // Supervised, so a panicking run still settles its publication
-            // rather than holding the project's one running slot forever.
+            // rather than holding its lane's one running slot forever.
             let run = cairn_common::task::spawn({
                 let orch = orch.clone();
                 async move { run_publication(&orch, &claimed).await }
@@ -466,6 +624,7 @@ pub(crate) fn spawn_drive(orch: &Orchestrator, project_id: &str) {
                     log::warn!("publication {id}: could not settle after `{fault}`: {error}");
                 }
             }
+            announce_settled(&kind, &project_id);
         }
     });
 }
@@ -501,16 +660,76 @@ pub(crate) async fn boot(orch: &Orchestrator) {
                 }
             }
         }
+        announce_settled(&row.kind, &row.project_id);
     }
-    match ledger::projects_with_queued(&orch.db.local).await {
-        Ok(projects) => {
-            for project_id in projects {
-                spawn_drive(orch, &project_id);
+    match ledger::queued_lanes(&orch.db.local).await {
+        Ok(lanes) => {
+            for (project_id, kind) in lanes {
+                spawn_drive(orch, &project_id, &kind);
             }
         }
         Err(error) => log::warn!("publications: could not read queued publications: {error}"),
     }
     spawn_heartbeat(orch);
+    spawn_release_lag_watch(orch);
+}
+
+/// Every hour, for every project whose default branch declares
+/// `publish.desktop`: tell its notify thread, once per version, when main's
+/// version has gone unreleased for [`desktop::RELEASE_LAG`] after its bump.
+fn spawn_release_lag_watch(orch: &Orchestrator) {
+    let orch = orch.clone();
+    cairn_common::task::spawn(async move {
+        let mut ticks = tokio::time::interval(Duration::from_secs(60 * 60));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            for project_id in publishing_projects(&orch).await {
+                if let Err(error) = watch_release_lag(&orch, &project_id).await {
+                    log::warn!("desktop release lag for project {project_id}: {error}");
+                }
+            }
+        }
+    });
+}
+
+async fn watch_release_lag(orch: &Orchestrator, project_id: &str) -> Result<(), String> {
+    let context = project_context(orch, project_id).await?;
+    let tip = resolve_commit(&context, None).await?;
+    let Some(desktop) = publish_settings_at(
+        config_source(orch, project_id).await?,
+        &context.store_dir,
+        &tip,
+    )
+    .await?
+    .and_then(|publish| publish.desktop) else {
+        return Ok(());
+    };
+    let (version, landed_ms) =
+        crate::operator_requests::fenced_command::declared::default_version_landed(
+            orch, project_id,
+        )
+        .await?;
+    let (released, in_flight) = ledger::version_release_state(&orch.db.local, project_id, &version)
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(notice) = desktop::release_lag(&version, landed_ms, released, in_flight, now_ms())
+    else {
+        return Ok(());
+    };
+    let Some(thread) = desktop.notify else {
+        log::warn!("desktop release lag (no publish.desktop.notify thread): {notice}");
+        return Ok(());
+    };
+    desktop::deliver_notice(
+        orch,
+        project_id,
+        &thread,
+        &notice,
+        crate::messages::queued::DeliveryUrgency::Queue,
+        &format!("desktop-release-lag:{project_id}:{version}"),
+    )
+    .await
 }
 
 /// Start a publication for every project that publishes an executor, every
@@ -776,6 +995,13 @@ struct LegSpec {
     /// Set for the publisher's build-and-publish batch: the row it opens when
     /// its build settles.
     then: Option<&'static str>,
+    /// The rows after `leg` a desktop release batch also settles, in order,
+    /// each from its own result line once the batch ends.
+    phases: &'static [&'static str],
+    /// One probe of a fact the caller polls for: a probe that ran and
+    /// reported it is still waiting leaves the row running, because a settled
+    /// row is final and the caller probes again. The caller settles it.
+    poll: bool,
 }
 
 /// What one placed leg came back with. For a build-and-publish batch,
@@ -783,6 +1009,8 @@ struct LegSpec {
 struct LegEnding {
     verdict: LegVerdict,
     build: Option<LegVerdict>,
+    /// With [`LegSpec::phases`]: every row's verdict, `leg` first.
+    phases: Vec<LegVerdict>,
 }
 
 async fn run_publication(orch: &Orchestrator, publication: &Publication) -> Result<(), String> {
@@ -795,10 +1023,38 @@ async fn run_publication(orch: &Orchestrator, publication: &Publication) -> Resu
         .await
         .map_err(|error| error.to_string())?;
     let actor = Actor::of(orch, publication).await;
-    let summary = if publication.kind == "toolPin" {
-        run_tool_pin(&actor, &context, publication, &commit).await?
-    } else {
-        run_executor(&actor, &context, publication, &commit).await?
+    let summary = match publication.kind.as_str() {
+        "toolPin" => run_tool_pin(&actor, &context, publication, &commit).await?,
+        DESKTOP_RELEASE => {
+            let desktop = publish_settings_at(
+                config_source(orch, &publication.project_id).await?,
+                &context.store_dir,
+                &commit,
+            )
+            .await?
+            .and_then(|publish| publish.desktop);
+            if publication.mode != "shadow" {
+                desktop::validate_settings(desktop.as_ref())?;
+            }
+            let effects = desktop::FleetEffects {
+                orch: orch.clone(),
+                project_id: publication.project_id.clone(),
+                store: context.store_dir.clone(),
+                notify: desktop::notify_of(desktop.as_ref()),
+            };
+            desktop::Release {
+                actor: &actor,
+                context: &context,
+                publication,
+                commit: &commit,
+                effects: &effects,
+                windows_poll: desktop::WINDOWS_POLL,
+                windows_bound: desktop::WINDOWS_BOUND,
+            }
+            .run()
+            .await?
+        }
+        _ => run_executor(&actor, &context, publication, &commit).await?,
     };
     finish(&actor, publication, &summary).await
 }
@@ -849,7 +1105,10 @@ async fn run_tool_pin(
         os: "linux",
         builder_arch: "x86_64",
     };
-    let custody = plan::custody_for(false);
+    let custody = PublicationCustody {
+        publisher_required: false,
+        kind: cairn_common::executor_protocol::PublicationKind::ToolPin,
+    };
     let builders = plan::builders_for(spec, &actor.machines, custody, now_unix_ms());
     if builders.eligible.is_empty() {
         settle_leg(
@@ -878,6 +1137,8 @@ async fn run_tool_pin(
             timeout_ms: SHORT_TIMEOUT_MS,
             custody: Some(custody),
             then: None,
+            phases: &[],
+            poll: false,
         },
     )
     .await?;
@@ -926,6 +1187,8 @@ async fn run_executor(
             timeout_ms: SHORT_TIMEOUT_MS,
             custody: Some(plan::custody_for(false)),
             then: None,
+            phases: &[],
+            poll: false,
         },
     )
     .await?;
@@ -1089,6 +1352,8 @@ async fn run_target(
         timeout_ms: BUILD_TIMEOUT_MS,
         custody: Some(custody),
         then: live.then_some("publish"),
+        phases: &[],
+        poll: false,
     };
     let verify_spec = LegSpec {
         target: triple.into(),
@@ -1101,6 +1366,8 @@ async fn run_target(
         timeout_ms: SHORT_TIMEOUT_MS,
         custody: Some(plan::custody_for(false)),
         then: None,
+        phases: &[],
+        poll: false,
     };
     if !live {
         let build = match unplaced {
@@ -1193,6 +1460,8 @@ async fn run_combine(
                 timeout_ms: SHORT_TIMEOUT_MS,
                 custody: Some(custody),
                 then: None,
+                phases: &[],
+                poll: false,
             },
         )
         .await?;
@@ -1224,6 +1493,8 @@ async fn run_combine(
                 timeout_ms: SHORT_TIMEOUT_MS,
                 custody: Some(plan::custody_for(false)),
                 then: None,
+                phases: &[],
+                poll: false,
             },
         )
         .await?
@@ -1515,7 +1786,19 @@ async fn place_leg(
         ),
         Err(_) => (Vec::new(), None, String::new()),
     };
+    let phase_legs: Vec<&'static str> = std::iter::once(spec.leg)
+        .chain(spec.phases.iter().copied())
+        .collect();
+    let phase_verdicts = (!spec.phases.is_empty())
+        .then(|| desktop::phase_verdicts(&result, &spec.target, &documents, &phase_legs));
     let (build, verdict) = match spec.then {
+        _ if phase_verdicts.is_some() => (
+            None,
+            phase_verdicts
+                .as_ref()
+                .and_then(|verdicts| verdicts.last().cloned())
+                .unwrap_or(LegVerdict::Succeeded),
+        ),
         Some(_) => {
             let (build, publish) = split_verdicts(
                 &result,
@@ -1553,7 +1836,14 @@ async fn place_leg(
     if let Some(build) = &build {
         text.push_str(&ending_line("build", build));
     }
-    text.push_str(&ending_line(spec.then.unwrap_or(spec.leg), &verdict));
+    match &phase_verdicts {
+        Some(verdicts) => {
+            for (leg, verdict) in phase_legs.iter().zip(verdicts) {
+                text.push_str(&ending_line(leg, verdict));
+            }
+        }
+        None => text.push_str(&ending_line(spec.then.unwrap_or(spec.leg), &verdict)),
+    }
     if let Err(error) = tokio::fs::write(&log_path, text).await {
         log::warn!(
             "publication {}: could not write the {} {} log at {}: {error}",
@@ -1565,6 +1855,45 @@ async fn place_leg(
     }
     let ended_at = now_ms();
     match (spec.then, &build) {
+        _ if phase_verdicts.is_some() => {
+            let verdicts = phase_verdicts.as_deref().unwrap_or_default();
+            let mut ran = true;
+            for (leg, verdict) in phase_legs.iter().zip(verdicts) {
+                let first = *leg == spec.leg;
+                let succeeded = *verdict == LegVerdict::Succeeded;
+                let leg_documents = documents
+                    .iter()
+                    .filter(|document| {
+                        document["leg"] == *leg && document["target"] == spec.target.as_str()
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                ledger::update_leg(
+                    &actor.db,
+                    &publication.id,
+                    &spec.target,
+                    leg,
+                    LegUpdate {
+                        state: Some(verdict.state().into()),
+                        reason: verdict.reason().map(str::to_string),
+                        builder: builder.clone().filter(|_| ran),
+                        started_at: (!first && ran).then_some(started_at),
+                        ended_at: Some(ended_at),
+                        assets: assets_of(&leg_documents).filter(|_| succeeded),
+                        artifact_location: last_field(&leg_documents, "artifactLocation")
+                            .and_then(|value| value.as_str().map(str::to_string))
+                            .filter(|_| succeeded && publication.mode == "live"),
+                        verifier: last_field(&leg_documents, "verifier"),
+                        log_ref: Some(log_ref.clone()),
+                        request_id: request_id.clone().filter(|_| first),
+                        ..LegUpdate::default()
+                    },
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+                ran = succeeded;
+            }
+        }
         (Some(next_leg), Some(build)) => {
             let build_documents = documents_of(&documents, &["build", "manifest"]);
             let publish_documents = documents_of(&documents, &[next_leg]);
@@ -1616,6 +1945,7 @@ async fn place_leg(
             .await
             .map_err(|error| error.to_string())?;
         }
+        _ if spec.poll && matches!(verdict, LegVerdict::Deferred(_)) && !documents.is_empty() => {}
         _ => {
             let verifier = last_field(&documents, "verifier").filter(|_| spec.leg != "plan");
             ledger::update_leg(
@@ -1638,7 +1968,14 @@ async fn place_leg(
             .map_err(|error| error.to_string())?;
         }
     }
-    Ok((LegEnding { verdict, build }, documents))
+    Ok((
+        LegEnding {
+            verdict,
+            build,
+            phases: phase_verdicts.unwrap_or_default(),
+        },
+        documents,
+    ))
 }
 
 fn ending_line(leg: &str, verdict: &LegVerdict) -> String {
@@ -1823,6 +2160,7 @@ mod tests {
             name: String,
             command: String,
             custody: Option<PublicationCustody>,
+            env: Vec<(String, String)>,
         }
 
         type Script = Box<dyn Fn(&str) -> (i32, String) + Send + Sync>;
@@ -1847,6 +2185,7 @@ mod tests {
                     name: item.name.clone(),
                     command: item.command.clone(),
                     custody: request.publication,
+                    env: item.env.clone(),
                 });
                 if self.stopped.lock().unwrap().contains(&item.name) {
                     return Box::pin(async move {
@@ -1900,6 +2239,8 @@ mod tests {
                         lines: Vec::new(),
                     }
                 }),
+                publish_kinds: cairn_common::executor_protocol::PublicationKind::PUBLISHER_DEFAULT
+                    .to_vec(),
             }
         }
 
@@ -2036,12 +2377,18 @@ mod tests {
                         .into(),
                         live_targets: live_targets.iter().map(|t| t.to_string()).collect(),
                         created_at: 1,
+                        act_id: None,
+                        version: None,
+                        start_key: None,
                     },
                     "",
                 )
                 .await
                 .unwrap();
-                ledger::claim_next(&self.db, "p").await.unwrap().unwrap()
+                ledger::claim_next(&self.db, "p", "executor")
+                    .await
+                    .unwrap()
+                    .unwrap()
             }
 
             fn placed(&self) -> Vec<Placed> {
@@ -2449,10 +2796,734 @@ mod tests {
             require_on_default_branch(&sha, "main", Err("unknown commit".into())).unwrap_err();
         }
 
+        /// An interrupted desktop release re-queues the commit, act and
+        /// version a person accepted (and its rehearsal mode), never the
+        /// default branch's newer tip.
+        #[test]
+        fn a_requeued_desktop_release_keeps_its_accepted_commit_act_and_version() {
+            let accepted = "a".repeat(40);
+            let row = |mode: &str| Publication {
+                id: "pub-d".into(),
+                project_id: "p".into(),
+                kind: DESKTOP_RELEASE.into(),
+                commit: Some(accepted.clone()),
+                protocol: None,
+                trigger: "accepted".into(),
+                requested_by: Some("operator".into()),
+                force_targets: vec![],
+                tool: None,
+                plan: None,
+                mode: mode.into(),
+                state: "running".into(),
+                summary: None,
+                created_at: 1,
+                ended_at: None,
+                live_targets: vec![],
+                act_id: Some("act-1".into()),
+                version: Some("1.2.3".into()),
+                start_key: None,
+            };
+            let request = requeue_request(&row("live"));
+            assert_eq!(
+                (
+                    request.kind.as_deref(),
+                    request.commit.as_deref(),
+                    request.act_id.as_deref(),
+                    request.version.as_deref(),
+                    request.trigger.as_str(),
+                    request.rehearsal,
+                ),
+                (
+                    Some(DESKTOP_RELEASE),
+                    Some(accepted.as_str()),
+                    Some("act-1"),
+                    Some("1.2.3"),
+                    "accepted",
+                    false
+                )
+            );
+            validate(&request).unwrap();
+            let again = new_publication("p", &request, accepted.clone(), vec![]);
+            assert_eq!(
+                (
+                    again.mode.as_str(),
+                    again.act_id.as_deref(),
+                    again.version.as_deref()
+                ),
+                ("live", Some("act-1"), Some("1.2.3"))
+            );
+            let rehearsal = requeue_request(&row("shadow"));
+            assert!(rehearsal.rehearsal);
+            assert_eq!(
+                new_publication("p", &rehearsal, accepted, vec![]).mode,
+                "shadow"
+            );
+        }
+
         #[test]
         fn a_merge_starts_a_publication_only_when_its_commit_lists_live_targets() {
             assert!(!merge_starts_a_publication(&[]));
             assert!(merge_starts_a_publication(&[LINUX.to_string()]));
+        }
+
+        mod desktop_release {
+            use super::*;
+            use crate::jj::ReleaseTag;
+            use crate::messages::queued::DeliveryUrgency;
+            use cairn_common::executor_protocol::PublicationKind;
+            use std::sync::atomic::AtomicUsize;
+
+            const WIN: &str = desktop::WINDOWS;
+
+            /// Records what the release told its thread and how often it tagged.
+            struct FakeEffects {
+                tag: Result<ReleaseTag, String>,
+                tags: AtomicUsize,
+                notes: Mutex<Vec<(String, DeliveryUrgency)>>,
+            }
+
+            impl FakeEffects {
+                fn tagging(tag: Result<ReleaseTag, String>) -> Self {
+                    Self {
+                        tag,
+                        tags: AtomicUsize::new(0),
+                        notes: Mutex::new(Vec::new()),
+                    }
+                }
+
+                fn notes(&self) -> Vec<(String, DeliveryUrgency)> {
+                    self.notes.lock().unwrap().clone()
+                }
+            }
+
+            impl desktop::ReleaseEffects for FakeEffects {
+                fn tag(
+                    &self,
+                    _tag: String,
+                    _commit: String,
+                ) -> futures_util::future::BoxFuture<'_, Result<ReleaseTag, String>>
+                {
+                    self.tags.fetch_add(1, Ordering::SeqCst);
+                    let tag = self.tag.clone();
+                    Box::pin(async move { tag })
+                }
+
+                fn notify(
+                    &self,
+                    content: String,
+                    urgency: DeliveryUrgency,
+                    key: String,
+                ) -> futures_util::future::BoxFuture<'_, ()> {
+                    assert!(key.starts_with("desktop-release:act-1:"), "{key}");
+                    self.notes.lock().unwrap().push((content, urgency));
+                    Box::pin(async {})
+                }
+            }
+
+            fn release_fleet() -> Vec<KnownMachinePlatform> {
+                use crate::fleet::MachineRole;
+                let publisher = |name: &str, os: &str| {
+                    let mut machine = machine(name, os, MachineRole::PublishOnly);
+                    machine.publish_kinds = vec![PublicationKind::DesktopRelease];
+                    machine
+                };
+                vec![
+                    publisher("cairn-release", "linux"),
+                    publisher("cairn-release-mac", "macos"),
+                    // The executor publisher never takes a desktop leg.
+                    machine("cairn-publish", "linux", MachineRole::PublishOnly),
+                ]
+            }
+
+            fn assets(name: &str) -> Value {
+                json!([{"name": name, "sha256": "d".repeat(64), "size": 7}])
+            }
+
+            fn ok(leg: &str, target: &str, with: Option<Value>) -> String {
+                let mut document = json!({"leg": leg, "target": target});
+                if let Some(assets) = with {
+                    document["assets"] = assets;
+                }
+                result(document)
+            }
+
+            /// Every leg succeeds; the Windows job's assets show up on the
+            /// second probe.
+            fn releasing(probes: Arc<AtomicUsize>) -> Script {
+                Box::new(move |name: &str| match name {
+                    "publish all plan" => (
+                        0,
+                        format!(
+                            "{}{}\n",
+                            plan::PLAN_RESULT_MARKER,
+                            json!({"version": "1.2.3"})
+                        ),
+                    ),
+                    "publish aarch64-apple-darwin build" => (
+                        0,
+                        [
+                            ok("build", MAC, None),
+                            ok("sign", MAC, None),
+                            ok("publish", MAC, Some(assets("cairn_1.2.3_aarch64.dmg"))),
+                        ]
+                        .concat(),
+                    ),
+                    "publish x86_64-unknown-linux-gnu build" => (
+                        0,
+                        [
+                            ok("build", LINUX, None),
+                            ok("publish", LINUX, Some(assets("cairn_1.2.3_amd64.deb"))),
+                        ]
+                        .concat(),
+                    ),
+                    "publish x86_64-pc-windows-msvc build" => {
+                        if probes.fetch_add(1, Ordering::SeqCst) == 0 {
+                            (
+                                plan::EXIT_DEFERRED,
+                                result(
+                                    json!({"leg": "build", "target": WIN, "deferred": "waiting for cairn_1.2.3_x64_en-US.msi"}),
+                                ),
+                            )
+                        } else {
+                            (
+                                0,
+                                ok("build", WIN, Some(assets("cairn_1.2.3_x64_en-US.msi"))),
+                            )
+                        }
+                    }
+                    "publish all combine" => (
+                        0,
+                        [
+                            ok("combine", "all", Some(assets("latest.json"))),
+                            ok("publish", "all", None),
+                        ]
+                        .concat(),
+                    ),
+                    "publish all mirror" => (0, ok("mirror", "all", None)),
+                    "publish all verify" => (0, ok("verify", "all", None)),
+                    other => panic!("unexpected leg {other}"),
+                })
+            }
+
+            async fn claim(h: &Harness, id: &str, mode: &str) -> Publication {
+                ledger::start(
+                    &h.db,
+                    NewPublication {
+                        id: id.into(),
+                        project_id: "p".into(),
+                        kind: DESKTOP_RELEASE.into(),
+                        commit: Some("c".repeat(40)),
+                        trigger: "accepted".into(),
+                        requested_by: Some("operator".into()),
+                        force_targets: Vec::new(),
+                        tool: None,
+                        mode: mode.into(),
+                        live_targets: Vec::new(),
+                        created_at: now_ms(),
+                        act_id: Some("act-1".into()),
+                        version: Some("1.2.3".into()),
+                        start_key: Some(format!("chain:{id}:1")),
+                    },
+                    "",
+                )
+                .await
+                .unwrap();
+                ledger::claim_next(&h.db, "p", DESKTOP_RELEASE)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+
+            async fn release(
+                h: &Harness,
+                publication: &Publication,
+                effects: &FakeEffects,
+                windows_bound: Duration,
+            ) -> (String, Vec<PublicationLeg>) {
+                let commit = "c".repeat(40);
+                let summary = desktop::Release {
+                    actor: &h.actor,
+                    context: &h.context,
+                    publication,
+                    commit: &commit,
+                    effects,
+                    windows_poll: Duration::ZERO,
+                    windows_bound,
+                }
+                .run()
+                .await
+                .unwrap();
+                (summary, ledger::legs(&h.db, &publication.id).await.unwrap())
+            }
+
+            fn names(h: &Harness) -> Vec<String> {
+                h.placed().into_iter().map(|placed| placed.name).collect()
+            }
+
+            /// Plan, tag, every target's phases, then mirror, combine and
+            /// publish, and verify last, each on a desktopRelease publisher;
+            /// combine is told every target's published assets, and the thread
+            /// hears one passive message.
+            #[tokio::test]
+            async fn a_release_runs_every_leg_in_order_once_every_target_published() {
+                let probes = Arc::new(AtomicUsize::new(0));
+                let h = harness(release_fleet(), releasing(probes.clone())).await;
+                let publication = claim(&h, "rel-1", "live").await;
+                let effects = FakeEffects::tagging(Ok(ReleaseTag::Pushed));
+                let (summary, legs) =
+                    release(&h, &publication, &effects, Duration::from_secs(60)).await;
+                assert!(summary.contains("succeeded"), "{summary}");
+                assert!(
+                    legs.iter()
+                        .all(|row| row.state == "succeeded" && row.mode == "live"),
+                    "{:#?}",
+                    states(&legs)
+                );
+                let order: Vec<(String, String)> = legs
+                    .iter()
+                    .map(|row| (row.target.clone(), row.leg.clone()))
+                    .collect();
+                let expected: Vec<(String, String)> = [
+                    ("all", "plan"),
+                    ("all", "tag"),
+                    (MAC, "build"),
+                    (MAC, "sign"),
+                    (MAC, "publish"),
+                    (LINUX, "build"),
+                    (LINUX, "publish"),
+                    (WIN, "build"),
+                    ("all", "mirror"),
+                    ("all", "combine"),
+                    ("all", "publish"),
+                    ("all", "verify"),
+                ]
+                .into_iter()
+                .map(|(target, leg)| (target.to_string(), leg.to_string()))
+                .collect();
+                assert_eq!(order, expected);
+                assert_eq!(
+                    row(&legs, MAC, "publish").assets[0].name,
+                    "cairn_1.2.3_aarch64.dmg"
+                );
+                assert_eq!(probes.load(Ordering::SeqCst), 2);
+                assert_eq!(effects.tags.load(Ordering::SeqCst), 1);
+                let placed = h.placed();
+                assert!(placed.iter().all(|placed| placed.custody
+                    == Some(PublicationCustody {
+                        publisher_required: true,
+                        kind: PublicationKind::DesktopRelease,
+                    })));
+                let names = names(&h);
+                let at = |name: &str| names.iter().position(|placed| placed == name).unwrap();
+                assert_eq!(names[0], "publish all plan");
+                assert!(at("publish all mirror") > at("publish aarch64-apple-darwin build"));
+                assert!(at("publish all mirror") > at("publish x86_64-unknown-linux-gnu build"));
+                assert!(at("publish all combine") > at("publish all mirror"));
+                assert_eq!(names.last().unwrap(), "publish all verify");
+                let combine = placed
+                    .iter()
+                    .find(|placed| placed.name == "publish all combine")
+                    .unwrap();
+                let expect: Value = serde_json::from_str(
+                    &combine
+                        .env
+                        .iter()
+                        .find(|(key, _)| key == "CAIRN_DESKTOP_EXPECT")
+                        .unwrap()
+                        .1,
+                )
+                .unwrap();
+                for target in desktop::DESKTOP_TARGETS {
+                    assert_eq!(expect[target].as_array().unwrap().len(), 1, "{expect}");
+                }
+                let notes = effects.notes();
+                assert_eq!(notes.len(), 1, "{notes:?}");
+                assert_eq!(notes[0].1, DeliveryUrgency::Passive);
+                assert!(notes[0].0.contains("Cairn 1.2.3 is published"));
+            }
+
+            /// A target that does not sign defers its own publish and every
+            /// leg after the targets: nothing is mirrored, combined or
+            /// published. The thread hears about the one leg that failed.
+            #[tokio::test]
+            async fn a_target_that_does_not_sign_stops_the_release_before_anything_public() {
+                let probes = Arc::new(AtomicUsize::new(0));
+                let releasing = releasing(probes);
+                let h = harness(
+                    release_fleet(),
+                    Box::new(move |name: &str| match name {
+                        "publish aarch64-apple-darwin build" => (
+                            1,
+                            [
+                                ok("build", MAC, None),
+                                result(json!({"leg": "sign", "target": MAC, "error": "codesign: the leaf authority is not the signing identity"})),
+                            ]
+                            .concat(),
+                        ),
+                        other => releasing(other),
+                    }),
+                )
+                .await;
+                let publication = claim(&h, "rel-1", "live").await;
+                let effects = FakeEffects::tagging(Ok(ReleaseTag::AlreadyThere));
+                let (summary, legs) =
+                    release(&h, &publication, &effects, Duration::from_secs(60)).await;
+                assert!(summary.contains("a target did not publish"), "{summary}");
+                assert_eq!(row(&legs, MAC, "build").state, "succeeded");
+                assert_eq!(row(&legs, MAC, "sign").state, "failed");
+                let publish = row(&legs, MAC, "publish");
+                assert_eq!(publish.state, "deferred");
+                assert!(publish
+                    .reason
+                    .as_deref()
+                    .unwrap()
+                    .contains("sign did not succeed"));
+                assert_eq!(row(&legs, LINUX, "publish").state, "succeeded");
+                for leg in ["mirror", "combine", "publish", "verify"] {
+                    let row = row(&legs, "all", leg);
+                    assert_eq!(row.state, "deferred", "{leg}");
+                    assert!(row
+                        .reason
+                        .as_deref()
+                        .unwrap()
+                        .contains("a target did not publish"));
+                }
+                let names = names(&h);
+                assert!(!names.iter().any(|name| name.ends_with("mirror")
+                    || name.ends_with("combine")
+                    || name.ends_with("verify")));
+                let notes = effects.notes();
+                assert_eq!(notes.len(), 1, "{notes:?}");
+                assert_eq!(notes[0].1, DeliveryUrgency::Queue);
+                assert!(
+                    notes[0].0.contains("aarch64-apple-darwin sign failed"),
+                    "{}",
+                    notes[0].0
+                );
+                assert!(notes[0].0.contains("/legs/") || notes[0].0.contains("Log: cairn://"));
+            }
+
+            /// A retry at the same version and commit carries the target an
+            /// earlier attempt published, and builds only the others.
+            #[tokio::test]
+            async fn a_retry_carries_the_targets_an_earlier_attempt_published() {
+                let probes = Arc::new(AtomicUsize::new(1));
+                let h = harness(release_fleet(), releasing(probes)).await;
+                let earlier = claim(&h, "rel-0", "live").await;
+                ledger::add_leg(&h.db, &earlier.id, MAC, "publish", 4, "live")
+                    .await
+                    .unwrap();
+                let carried: Vec<LegAsset> =
+                    serde_json::from_value(assets("cairn_1.2.3_aarch64.dmg")).unwrap();
+                ledger::update_leg(
+                    &h.db,
+                    &earlier.id,
+                    MAC,
+                    "publish",
+                    LegUpdate {
+                        state: Some("succeeded".into()),
+                        ended_at: Some(1),
+                        assets: Some(carried.clone()),
+                        ..LegUpdate::default()
+                    },
+                )
+                .await
+                .unwrap();
+                ledger::settle(&h.db, &earlier.id, "a target did not publish", 2)
+                    .await
+                    .unwrap();
+                let publication = claim(&h, "rel-1", "live").await;
+                let effects = FakeEffects::tagging(Ok(ReleaseTag::AlreadyThere));
+                let (summary, legs) =
+                    release(&h, &publication, &effects, Duration::from_secs(60)).await;
+                assert!(summary.contains("succeeded"), "{summary}");
+                assert!(!names(&h).contains(&"publish aarch64-apple-darwin build".to_string()));
+                assert!(!legs
+                    .iter()
+                    .any(|row| row.target == MAC && row.leg != "publish"));
+                let publish = row(&legs, MAC, "publish");
+                assert_eq!(
+                    (publish.state.as_str(), &publish.assets),
+                    ("succeeded", &carried)
+                );
+            }
+
+            /// A tag origin holds at another commit stops the release before
+            /// any target builds.
+            #[tokio::test]
+            async fn a_tag_at_another_commit_stops_the_release() {
+                let h = harness(release_fleet(), releasing(Arc::new(AtomicUsize::new(0)))).await;
+                let publication = claim(&h, "rel-1", "live").await;
+                let effects = FakeEffects::tagging(Err(
+                    "origin's v1.2.3 names dddd, not cccc: a release tag never moves".into(),
+                ));
+                let (summary, legs) =
+                    release(&h, &publication, &effects, Duration::from_secs(60)).await;
+                assert!(summary.contains("the tag was not pushed"), "{summary}");
+                assert_eq!(row(&legs, "all", "tag").state, "failed");
+                assert_eq!(names(&h), ["publish all plan"]);
+                assert!(legs
+                    .iter()
+                    .filter(|row| row.leg != "plan" && row.leg != "tag")
+                    .all(|row| row.state == "deferred"));
+                assert_eq!(effects.notes().len(), 1);
+            }
+
+            /// A Windows job that never finishes is deferred at the bound, by
+            /// name, and the release stops.
+            #[tokio::test]
+            async fn windows_that_never_finishes_is_deferred_at_the_bound() {
+                let probes = Arc::new(AtomicUsize::new(0));
+                let releasing = releasing(Arc::new(AtomicUsize::new(0)));
+                let counted = probes.clone();
+                let h = harness(
+                    release_fleet(),
+                    Box::new(move |name: &str| {
+                        if name == "publish x86_64-pc-windows-msvc build" {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                        }
+                        releasing(name)
+                    }),
+                )
+                .await;
+                let publication = claim(&h, "rel-1", "live").await;
+                let effects = FakeEffects::tagging(Ok(ReleaseTag::Pushed));
+                let (summary, legs) = release(&h, &publication, &effects, Duration::ZERO).await;
+                assert_eq!(probes.load(Ordering::SeqCst), 1);
+                assert!(summary.contains("a target did not publish"), "{summary}");
+                let windows = row(&legs, WIN, "build");
+                assert_eq!(windows.state, "deferred");
+                assert!(windows
+                    .reason
+                    .as_deref()
+                    .unwrap()
+                    .contains("did not finish within"));
+            }
+
+            /// A version this pipeline already published at this commit, whose
+            /// verify never finished, is not rebuilt or re-uploaded: plan finds
+            /// it, the tag is confirmed, and only verify runs again.
+            #[tokio::test]
+            async fn a_release_already_published_by_this_pipeline_resumes_at_verify() {
+                let releasing = releasing(Arc::new(AtomicUsize::new(1)));
+                let h = harness(
+                    release_fleet(),
+                    Box::new(move |name: &str| match name {
+                        "publish all plan" => (
+                            0,
+                            format!(
+                                "{}{}\n",
+                                plan::PLAN_RESULT_MARKER,
+                                json!({"version": "1.2.3", "published": true, "releaseUrl": "https://github.com/bleugreenlab/cairn/releases/tag/v1.2.3"})
+                            ),
+                        ),
+                        other => releasing(other),
+                    }),
+                )
+                .await;
+                let publication = claim(&h, "rel-1", "live").await;
+                let effects = FakeEffects::tagging(Ok(ReleaseTag::AlreadyThere));
+                let (summary, legs) =
+                    release(&h, &publication, &effects, Duration::from_secs(60)).await;
+                assert!(summary.contains("succeeded"), "{summary}");
+                let rows: Vec<(String, String, String)> = legs
+                    .iter()
+                    .map(|row| (row.target.clone(), row.leg.clone(), row.state.clone()))
+                    .collect();
+                let succeeded =
+                    |leg: &str| ("all".to_string(), leg.to_string(), "succeeded".to_string());
+                assert_eq!(
+                    rows,
+                    [succeeded("plan"), succeeded("tag"), succeeded("verify")]
+                );
+                assert_eq!(names(&h), ["publish all plan", "publish all verify"]);
+                assert_eq!(effects.tags.load(Ordering::SeqCst), 1);
+            }
+
+            /// A verify that fails after the publish stops the release and
+            /// tells the thread: the release is public but not proven.
+            #[tokio::test]
+            async fn a_verify_that_fails_after_the_publish_is_news() {
+                let releasing = releasing(Arc::new(AtomicUsize::new(1)));
+                let h = harness(
+                    release_fleet(),
+                    Box::new(move |name: &str| match name {
+                        "publish all verify" => (
+                            1,
+                            result(json!({"leg": "verify", "target": "all", "error": "releases/latest is v1.2.2"})),
+                        ),
+                        other => releasing(other),
+                    }),
+                )
+                .await;
+                let publication = claim(&h, "rel-1", "live").await;
+                let effects = FakeEffects::tagging(Ok(ReleaseTag::Pushed));
+                let (summary, legs) =
+                    release(&h, &publication, &effects, Duration::from_secs(60)).await;
+                assert!(summary.contains("did not verify"), "{summary}");
+                assert_eq!(row(&legs, "all", "publish").state, "succeeded");
+                assert_eq!(row(&legs, "all", "verify").state, "failed");
+                let notes = effects.notes();
+                assert_eq!(notes.len(), 1, "{notes:?}");
+                assert!(notes[0].0.contains("all verify failed"), "{}", notes[0].0);
+            }
+
+            /// Each accepted desktop release is its own effect: with one
+            /// running, later versions and a rehearsal all queue, in order,
+            /// and none replaces another. Executor publications keep the
+            /// one-pending rule.
+            #[tokio::test]
+            async fn accepted_desktop_releases_queue_and_never_replace_each_other() {
+                let h = harness(release_fleet(), releasing(Arc::new(AtomicUsize::new(0)))).await;
+                let running = claim(&h, "rel-a", "live").await;
+                assert_eq!(running.state, "running");
+                let accepted = |id: &str, mode: &str, key: &str| NewPublication {
+                    id: id.into(),
+                    project_id: "p".into(),
+                    kind: DESKTOP_RELEASE.into(),
+                    commit: Some("c".repeat(40)),
+                    trigger: "accepted".into(),
+                    requested_by: None,
+                    force_targets: Vec::new(),
+                    tool: None,
+                    mode: mode.into(),
+                    live_targets: Vec::new(),
+                    created_at: now_ms(),
+                    act_id: Some(format!("act-{key}")),
+                    version: Some("1.2.4".into()),
+                    start_key: Some(format!("action:{key}")),
+                };
+                for (id, mode) in [
+                    ("rel-b", "live"),
+                    ("rel-c", "live"),
+                    ("rel-shadow", "shadow"),
+                ] {
+                    let started =
+                        ledger::start(&h.db, accepted(id, mode, id), "a newer accepted start")
+                            .await
+                            .unwrap();
+                    assert_eq!(started.replaced, None, "{id}");
+                }
+                let all = ledger::list(&h.db, "p", None, 0).await.unwrap();
+                let states: BTreeMap<&str, &str> = all
+                    .iter()
+                    .map(|row| (row.id.as_str(), row.state.as_str()))
+                    .collect();
+                assert_eq!(
+                    states,
+                    BTreeMap::from([
+                        ("rel-a", "running"),
+                        ("rel-b", "queued"),
+                        ("rel-c", "queued"),
+                        ("rel-shadow", "queued"),
+                    ])
+                );
+                // A replayed start key finds its row and inserts nothing.
+                let replayed = ledger::start(&h.db, accepted("rel-b-again", "live", "rel-b"), "")
+                    .await
+                    .unwrap();
+                assert_eq!(replayed.publication.id, "rel-b");
+                assert_eq!(ledger::list(&h.db, "p", None, 0).await.unwrap().len(), 4);
+            }
+
+            /// The lag backstop is the clock's: it fires once 48 hours pass
+            /// after the bump with no new commit, and never while a release
+            /// of the version is in flight or verified.
+            #[test]
+            fn the_release_lag_fires_when_the_clock_crosses_48_hours() {
+                let hour = 60 * 60 * 1000;
+                let landed = Some(1_000 * hour);
+                let at = |hours: i64| 1_000 * hour + hours * hour;
+                assert_eq!(
+                    desktop::release_lag("1.2.3", landed, false, false, at(47)),
+                    None
+                );
+                let notice = desktop::release_lag("1.2.3", landed, false, false, at(49)).unwrap();
+                assert!(notice.contains("Cairn 1.2.3 for 49 hours"), "{notice}");
+                assert_eq!(
+                    desktop::release_lag("1.2.3", landed, true, false, at(49)),
+                    None
+                );
+                assert_eq!(
+                    desktop::release_lag("1.2.3", landed, false, true, at(49)),
+                    None
+                );
+                assert_eq!(
+                    desktop::release_lag("1.2.3", None, false, false, at(500)),
+                    None
+                );
+            }
+
+            /// A rehearsal that fails tells the notify thread, as a release
+            /// would: the pre-cutover failure drill has a recipient.
+            #[tokio::test]
+            async fn a_failed_rehearsal_is_news() {
+                let releasing = releasing(Arc::new(AtomicUsize::new(0)));
+                let h = harness(
+                    release_fleet(),
+                    Box::new(move |name: &str| match name {
+                        "publish aarch64-apple-darwin build" => (
+                            plan::EXIT_REFUSED,
+                            result(json!({"leg": "build", "target": MAC, "refused": "APPLE_API_KEY_ID is not provisioned; nothing is built unsigned"})),
+                        ),
+                        other => releasing(other),
+                    }),
+                )
+                .await;
+                let publication = claim(&h, "rel-1", "shadow").await;
+                let effects = FakeEffects::tagging(Ok(ReleaseTag::Pushed));
+                let (summary, legs) =
+                    release(&h, &publication, &effects, Duration::from_secs(60)).await;
+                assert!(summary.contains("rehearsal stopped"), "{summary}");
+                assert_eq!(row(&legs, MAC, "build").state, "refused");
+                assert_eq!(row(&legs, MAC, "sign").state, "deferred");
+                let notes = effects.notes();
+                assert_eq!(notes.len(), 1, "{notes:?}");
+                assert!(
+                    notes[0]
+                        .0
+                        .contains("rehearsal: aarch64-apple-darwin build refused"),
+                    "{}",
+                    notes[0].0
+                );
+                assert_eq!(effects.tags.load(Ordering::SeqCst), 0);
+            }
+
+            /// A rehearsal builds and signs every fleet target with --shadow,
+            /// and never tags, polls Windows, or publishes.
+            #[tokio::test]
+            async fn a_rehearsal_builds_and_signs_and_touches_nothing_public() {
+                let h = harness(release_fleet(), releasing(Arc::new(AtomicUsize::new(0)))).await;
+                let publication = claim(&h, "rel-1", "shadow").await;
+                let effects = FakeEffects::tagging(Ok(ReleaseTag::Pushed));
+                let (summary, legs) =
+                    release(&h, &publication, &effects, Duration::from_secs(60)).await;
+                assert!(summary.contains("rehearsal succeeded"), "{summary}");
+                let mut got = states(&legs);
+                got.sort();
+                let shadow = |target: &str, leg: &str| {
+                    (
+                        target.into(),
+                        leg.into(),
+                        "shadow".into(),
+                        "succeeded".into(),
+                    )
+                };
+                let mut expected = vec![
+                    shadow("all", "plan"),
+                    shadow(MAC, "build"),
+                    shadow(MAC, "sign"),
+                    shadow(LINUX, "build"),
+                ];
+                expected.sort();
+                assert_eq!(got, expected);
+                assert!(h
+                    .placed()
+                    .iter()
+                    .all(|placed| placed.command.ends_with(" --shadow")));
+                assert_eq!(effects.tags.load(Ordering::SeqCst), 0);
+                assert!(effects.notes().is_empty());
+            }
         }
     }
 }

@@ -11266,6 +11266,13 @@ pub struct LearnedResourceEstimate {
 /// against one per-volume summary per pass. Stops, floors, reservations and
 /// the reported guard state are computed as before, so no frame, field or
 /// obligation changes and a runner gets nothing wrong from an older executor.
+///
+/// cairn/8846 does not move the number. [`PublicationCustody`] gains a
+/// [`PublicationKind`], and placement refuses a publication leg to a
+/// `publishOnly` executor enrolled for other kinds. Custody is runner-side
+/// placement input that is never serialized into a frame, and the kinds a
+/// publisher was enrolled for live in the runner's fleet settings, so no
+/// executor sees either; an older executor gets nothing wrong.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 197;
 
 /// The version `build.rs` derived from the paragraphs above
@@ -14585,12 +14592,47 @@ pub struct CellRequest {
 }
 
 /// What placement must know about a publication leg (cairn/7074): it is one,
-/// and whether it carries the release secret. A secret-bearing leg goes only
-/// to a `publishOnly` executor whose isolation measured PASS within
-/// [`PUBLISH_ISOLATION_STALE_AFTER_MS`].
+/// of which kind, and whether it carries the release secret. A secret-bearing
+/// leg goes only to a `publishOnly` executor whose isolation measured PASS
+/// within [`PUBLISH_ISOLATION_STALE_AFTER_MS`], and any publication leg that
+/// lands on a publisher must be of a kind that publisher was enrolled for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PublicationCustody {
     pub publisher_required: bool,
+    pub kind: PublicationKind,
+}
+
+/// What a publication publishes. A `publishOnly` executor is enrolled for a
+/// fixed set of these, so the account that holds the desktop release keys is
+/// never offered an executor publication's legs, and the reverse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PublicationKind {
+    /// The executor distribution (`executor-protocol-v<N>`).
+    Executor,
+    /// An upstream tool pin's verify.
+    ToolPin,
+    /// The desktop app release (`vX.Y.Z`).
+    DesktopRelease,
+}
+
+impl PublicationKind {
+    pub const ALL: [Self; 3] = [Self::Executor, Self::ToolPin, Self::DesktopRelease];
+    /// What a publisher enrolled without `--publish-kinds` publishes: what
+    /// every publisher published before kinds existed.
+    pub const PUBLISHER_DEFAULT: [Self; 2] = [Self::Executor, Self::ToolPin];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Executor => "executor",
+            Self::ToolPin => "toolPin",
+            Self::DesktopRelease => "desktopRelease",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == text)
+    }
 }
 
 /// How often a publisher executor re-measures its isolation: the tool
@@ -25324,6 +25366,10 @@ pub struct ExecutorHealthSnapshot {
     /// one witness: the runner fills it in, and no executor reports it.
     #[serde(default)]
     pub role: MachineRole,
+    /// What a `publishOnly` machine was enrolled to publish; empty for any
+    /// other role. Like the role, the runner is its only witness.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub publish_kinds: Vec<PublicationKind>,
     /// The models placement holds resident on this machine. Like the role,
     /// the runner is its only witness.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -35946,6 +35992,7 @@ mod tests {
                 drain_state: Default::default(),
                 build_volume: None,
                 model_residents: Vec::new(),
+                publish_kinds: Vec::new(),
                 identity: sample_advertisement().identity,
                 public_name: "local".into(),
                 colocated: true,

@@ -459,6 +459,7 @@ impl Fleet {
             update_hold,
             // Stamped below, under the table lock.
             machine_role: MachineRole::General,
+            publish_kinds: Vec::new(),
             model_residents: Vec::new(),
             preparation_refusals: HashMap::new(),
             link_clock: Arc::default(),
@@ -506,6 +507,7 @@ impl Fleet {
             // restore the role it replaced. Unlike a drain, the machine is not
             // told: only this runner's placement reads it.
             connection.machine_role = self.machine_role(&executor_id);
+            connection.publish_kinds = self.publish_kinds(&executor_id);
             // Under the same lock the model pass takes first when it
             // publishes the residents, for the same reason as the role.
             connection.model_residents =

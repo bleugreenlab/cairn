@@ -242,6 +242,36 @@ pub struct PublishSettings {
     /// executor. Every other target stays a shadow leg, or GitHub's.
     #[serde(default)]
     pub live_targets: Vec<String>,
+    /// The desktop release (`desktopRelease` publications): every desktop
+    /// target and who builds it. Never read by a merge, which starts executor
+    /// publications only. Absent, a desktop release refuses to start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<DesktopPublishSettings>,
+}
+
+/// The `publish.desktop` section of `.cairn/config.yaml`. The triples and
+/// their builders are checked by the publication actor, which owns the list
+/// of desktop targets: every one is required on every release.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DesktopPublishSettings {
+    /// Each desktop target and the system that builds and signs it.
+    #[serde(default)]
+    pub targets: BTreeMap<String, DesktopBuilder>,
+    /// The thread a failed, refused, deferred or stalled release leg wakes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<String>,
+}
+
+/// Who builds one desktop target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DesktopBuilder {
+    /// A `desktopRelease` publisher executor in Cairn's fleet.
+    Fleet,
+    /// GitHub Actions, uploading to the release's draft, which the actor
+    /// polls. Windows only, until its signing credential moves (cairn/7055).
+    GithubActions,
 }
 
 /// The `checkBudgets` section of `.cairn/config.yaml`.
@@ -362,6 +392,8 @@ pub struct ApprovedCommandSpec {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, ApprovedCommandParam>,
     /// The shell command, its `{name}` placeholders filled from `params`.
+    /// Blank exactly when the declaration names an `action` instead.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub command: String,
     /// Where the command may run: the toolchains it needs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -373,9 +405,15 @@ pub struct ApprovedCommandSpec {
     /// default branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lands: Option<ApprovedCommandLands>,
-    /// What follows the landing under the same approval.
+    /// What follows the landing under the same approval: one element or a
+    /// list, each started independently.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub then: Option<ApprovedCommandThen>,
+    pub then: Option<ThenList<ApprovedCommandThen>>,
+    /// A project action the approval starts directly, in place of a command:
+    /// no machine runs anything. Mutually exclusive with `command`, `lands`
+    /// and `executor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<ApprovedCommandAction>,
 }
 
 /// Where an approved command may run.
@@ -416,13 +454,105 @@ pub struct ApprovedCommandLands {
     pub message: String,
 }
 
-/// What an approved command chains into once its commit has landed.
+/// One thing an approved command chains into once its commit has landed:
+/// `rebuild`, or `{publish: {kind, version}}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(try_from = "ThenRepr", into = "ThenRepr")]
 pub enum ApprovedCommandThen {
     /// Rebuild and reinstall the desktop app at exactly the landed commit.
     Rebuild,
+    /// Start the project's publication of `kind` at exactly the landed commit.
+    Publish(ApprovedCommandPublish),
 }
+
+/// A project action an approved command names as its whole body:
+/// `{publish: {kind, version}}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "PublishEntry", into = "PublishEntry")]
+pub enum ApprovedCommandAction {
+    /// Start the project's publication of `kind`.
+    Publish(ApprovedCommandPublish),
+}
+
+/// `{publish: {...}}` as a plain map. serde_yaml reads an externally tagged
+/// enum only from a `!publish` tag, and the declaration is written as a map;
+/// as JSON this is the same `{"publish":{...}}` an external tag encodes, so
+/// the declaration digest is unaffected.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublishEntry {
+    publish: ApprovedCommandPublish,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum ThenRepr {
+    Word(String),
+    Publish(PublishEntry),
+}
+
+impl TryFrom<ThenRepr> for ApprovedCommandThen {
+    type Error = String;
+    fn try_from(repr: ThenRepr) -> Result<Self, String> {
+        match repr {
+            ThenRepr::Word(word) if word == "rebuild" => Ok(Self::Rebuild),
+            ThenRepr::Word(word) => Err(format!(
+                "`then` names `{word}`; it chains `rebuild` or `{{publish: {{kind, version}}}}`"
+            )),
+            ThenRepr::Publish(entry) => Ok(Self::Publish(entry.publish)),
+        }
+    }
+}
+
+impl From<ApprovedCommandThen> for ThenRepr {
+    fn from(then: ApprovedCommandThen) -> Self {
+        match then {
+            ApprovedCommandThen::Rebuild => Self::Word("rebuild".into()),
+            ApprovedCommandThen::Publish(publish) => Self::Publish(PublishEntry { publish }),
+        }
+    }
+}
+
+impl From<PublishEntry> for ApprovedCommandAction {
+    fn from(entry: PublishEntry) -> Self {
+        Self::Publish(entry.publish)
+    }
+}
+
+impl From<ApprovedCommandAction> for PublishEntry {
+    fn from(action: ApprovedCommandAction) -> Self {
+        match action {
+            ApprovedCommandAction::Publish(publish) => Self { publish },
+        }
+    }
+}
+
+/// A publication an approval starts: its kind, and its version as a template
+/// over the declared params (`"{version}"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApprovedCommandPublish {
+    pub kind: String,
+    pub version: String,
+    /// `rehearsal: true` starts the release in shadow mode: every leg runs on
+    /// the publishers and nothing public is touched. Omitted when false, so a
+    /// declaration without it keeps the digest it always had.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rehearsal: bool,
+}
+
+/// The publication kinds an approval may start. A desktop release is the only
+/// one a person must approve; executor and tool-pin publications start from
+/// merges and the publish action.
+pub const APPROVED_PUBLISH_KINDS: &[&str] = &["desktopRelease"];
+
+/// The `version` a rehearsal `action` declares to rehearse the approved main
+/// snapshot: the act's `defined_by_commit`, at the version that commit's
+/// `package.json` names. A live release and a `then` element always name an
+/// X.Y.Z, which selects its tag or accepted bump.
+pub const REHEARSE_MAIN: &str = "main";
+
+pub use cairn_common::requests::ThenList;
 
 impl ApprovedCommandSpec {
     /// The names inside `{...}` in `text`, in order of first appearance and
@@ -449,8 +579,32 @@ impl ApprovedCommandSpec {
                 .validate()
                 .map_err(|error| format!("params.{name}: {error}"))?;
         }
+        if let Some(ApprovedCommandAction::Publish(publish)) = &self.action {
+            let present: Vec<&str> = [
+                (!self.command.is_empty(), "`command`"),
+                (self.lands.is_some(), "`lands`"),
+                (self.executor.is_some(), "`executor`"),
+            ]
+            .into_iter()
+            .filter_map(|(present, key)| present.then_some(key))
+            .collect();
+            if !present.is_empty() {
+                return Err(format!(
+                    "`action` runs no command on a machine, so it takes no {}",
+                    present.join(", ")
+                ));
+            }
+            self.check_publish("action.publish", publish, true)?;
+            self.check_placeholders("consequence", &self.consequence)?;
+            if self.then.is_some() {
+                return Err(
+                    "`then` follows a landing, and this command declares no `lands`".into(),
+                );
+            }
+            return Ok(());
+        }
         if self.command.trim().is_empty() {
-            return Err("`command` is blank".into());
+            return Err("`command` is blank; declare a `command` or an `action`".into());
         }
         if self.command.len() > APPROVED_COMMAND_MAX_BYTES {
             return Err(format!(
@@ -489,7 +643,64 @@ impl ApprovedCommandSpec {
         } else if self.then.is_some() {
             return Err("`then` follows a landing, and this command declares no `lands`".into());
         }
+        if let Some(then) = &self.then {
+            if then.0.is_empty() {
+                return Err("`then` is an empty list; omit it to chain nothing".into());
+            }
+            let mut rebuilds = 0;
+            let mut kinds: Vec<&str> = Vec::new();
+            for (index, next) in then.0.iter().enumerate() {
+                match next {
+                    ApprovedCommandThen::Rebuild => rebuilds += 1,
+                    ApprovedCommandThen::Publish(publish) => {
+                        self.check_publish(&format!("then[{index}].publish"), publish, false)?;
+                        if kinds.contains(&publish.kind.as_str()) {
+                            return Err(format!("`then` publishes {} twice", publish.kind));
+                        }
+                        kinds.push(&publish.kind);
+                    }
+                }
+            }
+            if rebuilds > 1 {
+                return Err("`then` names `rebuild` twice".into());
+            }
+        }
         Ok(())
+    }
+
+    /// A publication the approval starts: a kind an approval may start, and a
+    /// version template over declared params, or [`REHEARSE_MAIN`] on a
+    /// rehearsal `action`.
+    fn check_publish(
+        &self,
+        field: &str,
+        publish: &ApprovedCommandPublish,
+        is_action: bool,
+    ) -> Result<(), String> {
+        if !APPROVED_PUBLISH_KINDS.contains(&publish.kind.as_str()) {
+            return Err(format!(
+                "`{field}.kind` must be {}, not `{}`",
+                APPROVED_PUBLISH_KINDS.join(" or "),
+                publish.kind
+            ));
+        }
+        if publish.version.trim().is_empty() {
+            return Err(format!("`{field}.version` is blank"));
+        }
+        if publish.version == REHEARSE_MAIN {
+            if !is_action {
+                return Err(format!(
+                    "`{field}.version` is `{REHEARSE_MAIN}`, which only a rehearsal `action` takes; a `then` publishes the commit it landed, so it names X.Y.Z"
+                ));
+            }
+            if !publish.rehearsal {
+                return Err(format!(
+                    "`{field}.version` is `{REHEARSE_MAIN}`, which rehearses the approved main snapshot and so requires `rehearsal: true`; a release names X.Y.Z"
+                ));
+            }
+            return Ok(());
+        }
+        self.check_placeholders(&format!("{field}.version"), &publish.version)
     }
 
     /// Every placeholder in `text` is closed and names a declared param.
@@ -2848,7 +3059,8 @@ approvedCommands:
                     paths: vec!["package.json".into(), "changelog/**".into()],
                     message: "Bump version to {version}".into(),
                 }),
-                then: Some(ApprovedCommandThen::Rebuild),
+                then: Some(ThenList(vec![ApprovedCommandThen::Rebuild])),
+                action: None,
             })
         );
         let serialized = serde_yaml::to_string(&settings).unwrap();
@@ -2933,6 +3145,218 @@ approvedCommands:
         parse_project_settings(&good_choice).unwrap();
     }
 
+    const PUBLISH_THEN: &str =
+        "    then: [rebuild, {publish: {kind: desktopRelease, version: \"{version}\"}}]\n";
+
+    #[test]
+    fn then_takes_one_value_or_a_list_and_a_single_rebuild_encodes_as_before() {
+        let bump = |yaml: &str| {
+            parse_project_settings(yaml)
+                .unwrap()
+                .0
+                .approved_commands
+                .unwrap()
+                .remove("bump")
+                .unwrap()
+        };
+        let single = bump(APPROVED_BUMP);
+        // The declaration digest is taken over this encoding, so a `then`
+        // that stays `rebuild` keeps every digest already on the default
+        // branch.
+        let encoded = serde_json::to_value(&single).unwrap();
+        assert_eq!(encoded["then"], serde_json::json!("rebuild"));
+        assert!(encoded.get("action").is_none(), "{encoded}");
+
+        let listed = bump(&APPROVED_BUMP.replacen("    then: rebuild\n", PUBLISH_THEN, 1));
+        assert_eq!(
+            listed.then,
+            Some(ThenList(vec![
+                ApprovedCommandThen::Rebuild,
+                ApprovedCommandThen::Publish(ApprovedCommandPublish {
+                    kind: "desktopRelease".into(),
+                    version: "{version}".into(),
+                    rehearsal: false,
+                }),
+            ]))
+        );
+        let serialized = serde_yaml::to_string(&listed).unwrap();
+        let reparsed: ApprovedCommandSpec = serde_yaml::from_str(&serialized).unwrap();
+        assert_eq!(reparsed, listed);
+        assert_eq!(
+            bump(&APPROVED_BUMP.replacen("    then: rebuild\n", "    then: [rebuild]\n", 1)).then,
+            single.then
+        );
+
+        for (then, expected) in [
+            ("    then: []\n", "empty list"),
+            ("    then: [rebuild, rebuild]\n", "`rebuild` twice"),
+            ("    then: deploy\n", "`then` is `rebuild`"),
+            (
+                "    then: [{publish: {kind: executor, version: \"{version}\"}}]\n",
+                "then[0].publish.kind` must be desktopRelease",
+            ),
+            (
+                "    then: [{publish: {kind: desktopRelease, version: \"{tag}\"}}]\n",
+                "`{tag}`, which is not a declared param",
+            ),
+            (
+                "    then: [{publish: {kind: desktopRelease, version: \"{version}\"}}, {publish: {kind: desktopRelease, version: \"{version}\"}}]\n",
+                "publishes desktopRelease twice",
+            ),
+        ] {
+            let error = parse_project_settings(&APPROVED_BUMP.replacen("    then: rebuild\n", then, 1))
+                .unwrap_err();
+            assert!(error.contains("approvedCommands.bump"), "{then}: {error}");
+            assert!(error.contains(expected), "{then}: {error}");
+        }
+    }
+
+    const APPROVED_RELEASE: &str = r#"
+approvedCommands:
+  release:
+    label: Publish Cairn's release
+    consequence: Publishes Cairn {version} publicly.
+    params:
+      version:
+        type: choice
+        values: ["0.14.1"]
+    action: {publish: {kind: desktopRelease, version: "{version}"}}
+"#;
+
+    #[test]
+    fn an_action_runs_no_command_and_refuses_what_only_a_command_takes() {
+        let (settings, _) = parse_project_settings(APPROVED_RELEASE).unwrap();
+        let release = settings
+            .approved_commands
+            .unwrap()
+            .remove("release")
+            .unwrap();
+        assert_eq!(
+            release.action,
+            Some(ApprovedCommandAction::Publish(ApprovedCommandPublish {
+                kind: "desktopRelease".into(),
+                version: "{version}".into(),
+                rehearsal: false,
+            }))
+        );
+        assert!(release.command.is_empty());
+        let encoded = serde_json::to_value(&release).unwrap();
+        assert!(encoded.get("command").is_none());
+        // Absent, the flag is absent from the encoding the declaration
+        // digest is taken over, so every digest already declared still holds.
+        assert_eq!(
+            encoded["action"],
+            serde_json::json!({"publish": {"kind": "desktopRelease", "version": "{version}"}})
+        );
+
+        let rehearsal = parse_project_settings(&APPROVED_RELEASE.replacen(
+            "version: \"{version}\"",
+            "version: \"{version}\", rehearsal: true",
+            1,
+        ))
+        .unwrap()
+        .0
+        .approved_commands
+        .unwrap()
+        .remove("release")
+        .unwrap();
+        let Some(ApprovedCommandAction::Publish(publish)) = &rehearsal.action else {
+            panic!("{rehearsal:?}");
+        };
+        assert!(publish.rehearsal);
+        assert_eq!(
+            serde_json::to_value(&rehearsal).unwrap()["action"]["publish"]["rehearsal"],
+            true
+        );
+
+        let with = |extra: &str| {
+            APPROVED_RELEASE.replacen("    action:", &format!("{extra}    action:"), 1)
+        };
+        for (yaml, expected) in [
+            (with("    command: bun run release\n"), "takes no `command`"),
+            (
+                with("    lands: {paths: [package.json], message: x}\n"),
+                "takes no `lands`",
+            ),
+            (
+                with("    executor: {requiredToolchains: [bun]}\n"),
+                "takes no `executor`",
+            ),
+            (
+                with("    command: x\n    executor: {requiredToolchains: [bun]}\n"),
+                "takes no `command`, `executor`",
+            ),
+            (with("    then: rebuild\n"), "`then` follows a landing"),
+            (
+                APPROVED_RELEASE.replacen("kind: desktopRelease", "kind: toolPin", 1),
+                "`action.publish.kind` must be desktopRelease",
+            ),
+            (
+                APPROVED_RELEASE.replacen(
+                    "    action: {publish: {kind: desktopRelease, version: \"{version}\"}}\n",
+                    "",
+                    1,
+                ),
+                "declare a `command` or an `action`",
+            ),
+        ] {
+            let error = parse_project_settings(&yaml).unwrap_err();
+            assert!(
+                error.contains("approvedCommands.release"),
+                "{yaml}: {error}"
+            );
+            assert!(error.contains(expected), "{yaml}: {error}");
+        }
+    }
+
+    /// `version: main` rehearses the approved main snapshot, so only a
+    /// rehearsal `action` may declare it.
+    #[test]
+    fn only_a_rehearsal_action_may_rehearse_main() {
+        let main_rehearsal = APPROVED_RELEASE.replacen(
+            "version: \"{version}\"",
+            "version: main, rehearsal: true",
+            1,
+        );
+        let release = parse_project_settings(&main_rehearsal)
+            .unwrap()
+            .0
+            .approved_commands
+            .unwrap()
+            .remove("release")
+            .unwrap();
+        assert_eq!(
+            release.action,
+            Some(ApprovedCommandAction::Publish(ApprovedCommandPublish {
+                kind: "desktopRelease".into(),
+                version: REHEARSE_MAIN.into(),
+                rehearsal: true,
+            }))
+        );
+
+        let live_main = APPROVED_RELEASE.replacen("version: \"{version}\"", "version: main", 1);
+        let error = parse_project_settings(&live_main).unwrap_err();
+        assert!(
+            error.contains("`action.publish.version` is `main`")
+                && error.contains("requires `rehearsal: true`"),
+            "{error}"
+        );
+
+        for then in [
+            "    then: [{publish: {kind: desktopRelease, version: main, rehearsal: true}}]\n",
+            "    then: [{publish: {kind: desktopRelease, version: main}}]\n",
+        ] {
+            let error =
+                parse_project_settings(&APPROVED_BUMP.replacen("    then: rebuild\n", then, 1))
+                    .unwrap_err();
+            assert!(
+                error.contains("`then[0].publish.version` is `main`")
+                    && error.contains("only a rehearsal `action` takes"),
+                "{then}: {error}"
+            );
+        }
+    }
+
     /// Cairn's own `bump` declaration parses and chains into a rebuild. Read
     /// at runtime and skipped when absent: the public mirror carries no
     /// `.cairn/`.
@@ -2948,7 +3372,10 @@ approvedCommands:
             .as_ref()
             .and_then(|commands| commands.get("bump"))
             .expect("the repository config declares approvedCommands.bump");
-        assert_eq!(bump.then, Some(ApprovedCommandThen::Rebuild));
+        assert!(bump
+            .then
+            .as_ref()
+            .is_some_and(|then| then.0.contains(&ApprovedCommandThen::Rebuild)));
         assert!(bump.lands.is_some());
         assert!(matches!(
             bump.params.get("version"),

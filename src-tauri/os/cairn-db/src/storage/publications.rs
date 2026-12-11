@@ -21,11 +21,12 @@ pub struct LegAsset {
 pub struct Publication {
     pub id: String,
     pub project_id: String,
-    /// `executor` or `toolPin`.
+    /// `executor`, `toolPin` or `desktopRelease`.
     pub kind: String,
     pub commit: Option<String>,
     pub protocol: Option<i64>,
-    /// `merge`, `heartbeat` or `manual`.
+    /// `merge`, `heartbeat`, `manual`, or `accepted` (a desktop release the
+    /// operator accepted; the only trigger a desktop release has).
     pub trigger: String,
     pub requested_by: Option<String>,
     pub force_targets: Vec<String>,
@@ -40,6 +41,15 @@ pub struct Publication {
     pub ended_at: Option<i64>,
     /// The targets whose legs run live, as the commit declared at start.
     pub live_targets: Vec<String>,
+    /// A desktop release's accepting operator request attempt; set exactly
+    /// for kind `desktopRelease`.
+    pub act_id: Option<String>,
+    /// The `X.Y.Z` a desktop release publishes; set exactly for kind
+    /// `desktopRelease`.
+    pub version: Option<String>,
+    /// The accepted effect that started it, unique: replaying that effect
+    /// finds this row instead of starting another. A re-queue's row has none.
+    pub start_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -47,7 +57,8 @@ pub struct Publication {
 pub struct PublicationLeg {
     pub publication_id: String,
     pub target: String,
-    /// `plan`, `build`, `sign`, `publish`, `combine` or `verify`.
+    /// `plan`, `tag`, `build`, `sign`, `publish`, `mirror`, `combine` or
+    /// `verify`.
     pub leg: String,
     /// The order legs were laid out in, for display.
     pub seq: i64,
@@ -94,6 +105,9 @@ pub struct NewPublication {
     pub mode: String,
     pub live_targets: Vec<String>,
     pub created_at: i64,
+    pub act_id: Option<String>,
+    pub version: Option<String>,
+    pub start_key: Option<String>,
 }
 
 /// A start's effect: the new publication, and the queued one it replaced.
@@ -150,7 +164,7 @@ fn to_json(value: &impl Serialize) -> DbResult<String> {
     serde_json::to_string(value).map_err(json_err)
 }
 
-const PUBLICATION_COLUMNS: &str = "id,project_id,kind,\"commit\",protocol,trigger,requested_by,force_targets_json,tool,plan_json,mode,state,summary,created_at,ended_at,live_targets_json";
+const PUBLICATION_COLUMNS: &str = "id,project_id,kind,\"commit\",protocol,trigger,requested_by,force_targets_json,tool,plan_json,mode,state,summary,created_at,ended_at,live_targets_json,act_id,version,start_key";
 
 fn decode_publication(row: &crate::turso::Row) -> DbResult<Publication> {
     Ok(Publication {
@@ -170,6 +184,9 @@ fn decode_publication(row: &crate::turso::Row) -> DbResult<Publication> {
         created_at: row.i64(13)?,
         ended_at: row.opt_i64(14)?,
         live_targets: serde_json::from_str(&row.text(15)?).map_err(json_err)?,
+        act_id: row.opt_text(16)?,
+        version: row.opt_text(17)?,
+        start_key: row.opt_text(18)?,
     })
 }
 
@@ -232,8 +249,8 @@ pub fn union_forced<'a>(lists: impl IntoIterator<Item = &'a [String]>) -> Vec<St
 /// Record a start. One pending publication per project and kind (tenet 653):
 /// a start replaces the still-queued ones of its own kind (and, for `toolPin`,
 /// its own tool), settling each with the reason, and never touches a running
-/// one, behind which the new one queues. A queued publication of another kind
-/// is different work, so it stays queued beside the new one.
+/// one, behind which the new one queues. A publication of another kind is never
+/// replaced; whether it is waited on is its lane's question (`claim_next`).
 ///
 /// Replacing never loses a forced rebuild: the new row forces the union of its
 /// own targets and every replaced row's, and each replaced row's summary names
@@ -255,10 +272,22 @@ async fn start_in(
     new: &NewPublication,
     why_replaced: &str,
 ) -> DbResult<Started> {
+    if let Some(key) = &new.start_key {
+        if let Some(existing) = load_by_start_key(conn, key).await? {
+            return Ok(Started {
+                publication: existing,
+                replaced: None,
+            });
+        }
+    }
+    // Each desktop release is its own accepted effect (a version, or a
+    // rehearsal), never a newer copy of a queued one: they queue in order and
+    // none replaces another.
     let mut rows = conn
         .query(
             "SELECT id, force_targets_json FROM publications
-             WHERE project_id=?1 AND state='queued' AND kind=?2 AND COALESCE(tool,'')=COALESCE(?3,'')
+             WHERE project_id=?1 AND state='queued' AND kind=?2 AND kind<>'desktopRelease'
+               AND COALESCE(tool,'')=COALESCE(?3,'')
              ORDER BY created_at, id",
             params![new.project_id.clone(), new.kind.clone(), new.tool.clone()],
         )
@@ -299,7 +328,7 @@ async fn start_in(
         .await?;
     }
     conn.execute(
-        "INSERT INTO publications (id,project_id,kind,\"commit\",trigger,requested_by,force_targets_json,tool,mode,state,created_at,live_targets_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'queued',?10,?11)",
+        "INSERT INTO publications (id,project_id,kind,\"commit\",trigger,requested_by,force_targets_json,tool,mode,state,created_at,live_targets_json,act_id,version,start_key) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'queued',?10,?11,?12,?13,?14)",
         params![
             new.id.clone(),
             new.project_id.clone(),
@@ -311,7 +340,10 @@ async fn start_in(
             new.tool.clone(),
             new.mode.clone(),
             new.created_at,
-            to_json(&new.live_targets)?
+            to_json(&new.live_targets)?,
+            new.act_id.clone(),
+            new.version.clone(),
+            new.start_key.clone()
         ],
     )
     .await?;
@@ -324,22 +356,42 @@ async fn start_in(
     })
 }
 
-/// Claim the oldest queued publication of a project for running, unless one is
-/// already running there. Returns the claimed row.
+/// The lane a publication kind runs in. Executor publications and tool pins
+/// share one: a tool pin attaches its tool to the executor-protocol release
+/// (tenet 1349), so the two must never write that release at once. A desktop
+/// release is its own lane, so an hours-long release holds back neither.
+pub fn lane_of(kind: &str) -> &'static str {
+    if kind == "desktopRelease" {
+        "desktopRelease"
+    } else {
+        "shared"
+    }
+}
+
+/// [`lane_of`] in SQL, over a row's `kind`.
+const LANE_SQL: &str =
+    "(CASE WHEN kind = 'desktopRelease' THEN 'desktopRelease' ELSE 'shared' END)";
+
+/// Claim the oldest queued publication of `kind`'s lane ([`lane_of`]) for
+/// running, unless one of that lane is already running there. Returns the
+/// claimed row, which may be of another kind in the same lane.
 ///
-/// A project runs one publication at a time whatever its kind, so queued rows
-/// of different kinds (an executor publication and a `toolPin` one) run one
-/// after another, oldest first: neither kind starves the other, and a newer
-/// start of one kind never jumps an older start of another.
-pub async fn claim_next(db: &LocalDb, project_id: &str) -> DbResult<Option<Publication>> {
-    let project_id = project_id.to_string();
+/// A lane runs one publication at a time, oldest first: executor publications
+/// and tool pins one after the other, desktop releases one after the other,
+/// and a desktop release beside either.
+pub async fn claim_next(
+    db: &LocalDb,
+    project_id: &str,
+    kind: &str,
+) -> DbResult<Option<Publication>> {
+    let (project_id, lane) = (project_id.to_string(), lane_of(kind).to_string());
     db.write(move |conn| {
-        let project_id = project_id.clone();
+        let (project_id, lane) = (project_id.clone(), lane.clone());
         Box::pin(async move {
             let mut rows = conn
                 .query(
-                    "SELECT COUNT(*) FROM publications WHERE project_id=?1 AND state='running'",
-                    (project_id.clone(),),
+                    &format!("SELECT COUNT(*) FROM publications WHERE project_id=?1 AND {LANE_SQL}=?2 AND state='running'"),
+                    (project_id.clone(), lane.clone()),
                 )
                 .await?;
             let running = match rows.next().await? {
@@ -352,8 +404,8 @@ pub async fn claim_next(db: &LocalDb, project_id: &str) -> DbResult<Option<Publi
             }
             let mut rows = conn
                 .query(
-                    "SELECT id FROM publications WHERE project_id=?1 AND state='queued' ORDER BY created_at, id LIMIT 1",
-                    (project_id.clone(),),
+                    &format!("SELECT id FROM publications WHERE project_id=?1 AND {LANE_SQL}=?2 AND state='queued' ORDER BY created_at, id LIMIT 1"),
+                    (project_id.clone(), lane.clone()),
                 )
                 .await?;
             let Some(row) = rows.next().await? else {
@@ -372,12 +424,25 @@ pub async fn claim_next(db: &LocalDb, project_id: &str) -> DbResult<Option<Publi
     .await
 }
 
-/// Projects with a queued publication and none running.
-pub async fn projects_with_queued(db: &LocalDb) -> DbResult<Vec<String>> {
+/// The lanes with a queued publication and none of their lane running, as
+/// `(project_id, kind)` with the oldest queued row's kind: what `claim_next`
+/// would claim from, one entry per project and lane.
+pub async fn queued_lanes(db: &LocalDb) -> DbResult<Vec<(String, String)>> {
+    let lane = |table: &str| LANE_SQL.replace("kind", &format!("{table}.kind"));
+    let (p, r, q) = (lane("p"), lane("r"), lane("q"));
     db.query_all(
-        "SELECT DISTINCT project_id FROM publications p WHERE state='queued' AND NOT EXISTS (SELECT 1 FROM publications r WHERE r.project_id=p.project_id AND r.state='running')",
+        format!(
+            "SELECT p.project_id, p.kind FROM publications p
+              WHERE p.state='queued'
+                AND NOT EXISTS (SELECT 1 FROM publications r
+                                 WHERE r.project_id=p.project_id AND {r}={p} AND r.state='running')
+                AND NOT EXISTS (SELECT 1 FROM publications q
+                                 WHERE q.project_id=p.project_id AND {q}={p} AND q.state='queued'
+                                   AND (q.created_at < p.created_at OR (q.created_at = p.created_at AND q.id < p.id)))
+              ORDER BY p.project_id, p.kind"
+        ),
         (),
-        |row| row.text(0),
+        |row| Ok((row.text(0)?, row.text(1)?)),
     )
     .await
 }
@@ -522,6 +587,118 @@ pub async fn legs(db: &LocalDb, publication_id: &str) -> DbResult<Vec<Publicatio
         decode_leg,
     )
     .await
+}
+
+async fn load_by_start_key(conn: &TrackedConnection, key: &str) -> DbResult<Option<Publication>> {
+    let mut rows = conn
+        .query(
+            &format!("SELECT {PUBLICATION_COLUMNS} FROM publications WHERE start_key=?1"),
+            (key.to_string(),),
+        )
+        .await?;
+    match rows.next().await? {
+        Some(row) => Ok(Some(decode_publication(&row)?)),
+        None => Ok(None),
+    }
+}
+
+/// The publication an accepted effect started, by its start key: how a
+/// replayed effect recovers what it already did.
+pub async fn by_start_key(db: &LocalDb, key: &str) -> DbResult<Option<Publication>> {
+    db.query_opt(
+        format!("SELECT {PUBLICATION_COLUMNS} FROM publications WHERE start_key=?1"),
+        (key.to_string(),),
+        decode_publication,
+    )
+    .await
+}
+
+/// When the first publication of an accepted desktop release act was
+/// created: its re-queues keep the act, so a deadline measured from here
+/// survives a runner restart.
+pub async fn act_started_at(db: &LocalDb, act_id: &str) -> DbResult<Option<i64>> {
+    db.query_opt(
+        "SELECT MIN(created_at) FROM publications WHERE kind='desktopRelease' AND act_id=?1",
+        (act_id.to_string(),),
+        |row| row.opt_i64(0),
+    )
+    .await
+    .map(Option::flatten)
+}
+
+/// Whether a live desktop release of `version` in `project_id` was verified
+/// public (a succeeded `verify` on `all`), and whether one is queued or
+/// running.
+pub async fn version_release_state(
+    db: &LocalDb,
+    project_id: &str,
+    version: &str,
+) -> DbResult<(bool, bool)> {
+    db.query_opt(
+        "SELECT
+           EXISTS (SELECT 1 FROM publications p JOIN publication_legs l ON l.publication_id = p.id
+                    WHERE p.project_id = ?1 AND p.kind = 'desktopRelease' AND p.mode = 'live'
+                      AND p.version = ?2 AND l.target = 'all' AND l.leg = 'verify'
+                      AND l.state = 'succeeded'),
+           EXISTS (SELECT 1 FROM publications
+                    WHERE project_id = ?1 AND kind = 'desktopRelease' AND mode = 'live'
+                      AND version = ?2 AND state IN ('queued', 'running'))",
+        (project_id.to_string(), version.to_string()),
+        |row| Ok((row.i64(0)? != 0, row.i64(1)? != 0)),
+    )
+    .await
+    .map(Option::unwrap_or_default)
+}
+
+/// One target an earlier desktop release already published.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CarriedPublish {
+    pub target: String,
+    pub publication_id: String,
+    pub assets: Vec<LegAsset>,
+    pub artifact_location: Option<String>,
+}
+
+/// The targets earlier live desktop releases of `version` at `commit`
+/// published (a succeeded per-target `publish` row), newest first, one per
+/// target, excluding `publication_id` itself. A retry of the release builds
+/// only the targets this does not name: their assets are already on the draft.
+pub async fn earlier_desktop_publishes(
+    db: &LocalDb,
+    project_id: &str,
+    version: &str,
+    commit: &str,
+    publication_id: &str,
+) -> DbResult<Vec<CarriedPublish>> {
+    let rows = db
+        .query_all(
+            "SELECT l.target, l.publication_id, l.assets_json, l.artifact_location
+             FROM publication_legs l JOIN publications p ON p.id = l.publication_id
+             WHERE p.project_id = ?1 AND p.kind = 'desktopRelease' AND p.mode = 'live'
+               AND p.version = ?2 AND p.\"commit\" = ?3 AND p.id <> ?4
+               AND l.leg = 'publish' AND l.target <> 'all' AND l.state = 'succeeded'
+             ORDER BY p.created_at DESC, p.id DESC",
+            (
+                project_id.to_string(),
+                version.to_string(),
+                commit.to_string(),
+                publication_id.to_string(),
+            ),
+            |row| {
+                Ok(CarriedPublish {
+                    target: row.text(0)?,
+                    publication_id: row.text(1)?,
+                    assets: serde_json::from_str(&row.text(2)?).map_err(json_err)?,
+                    artifact_location: row.opt_text(3)?,
+                })
+            },
+        )
+        .await?;
+    let mut seen = std::collections::BTreeSet::new();
+    Ok(rows
+        .into_iter()
+        .filter(|carried| !carried.assets.is_empty() && seen.insert(carried.target.clone()))
+        .collect())
 }
 
 async fn abandon_in(
@@ -730,6 +907,22 @@ mod tests {
                 vec![]
             },
             created_at: at,
+            act_id: None,
+            version: None,
+            start_key: None,
+        }
+    }
+
+    const DESKTOP: &str = "desktopRelease";
+
+    fn desktop(id: &str, at: i64, version: &str) -> NewPublication {
+        NewPublication {
+            kind: DESKTOP.into(),
+            trigger: "accepted".into(),
+            act_id: Some(format!("act-{id}")),
+            version: Some(version.into()),
+            live_targets: vec![],
+            ..new(id, at, "live")
         }
     }
 
@@ -743,7 +936,7 @@ mod tests {
         assert_eq!(second.replaced.as_deref(), Some("one"));
         let one = get(&db, "one").await.unwrap().unwrap();
         assert_eq!(one.state, "settled");
-        let claimed = claim_next(&db, "p").await.unwrap().unwrap();
+        let claimed = claim_next(&db, "p", "executor").await.unwrap().unwrap();
         assert_eq!(
             (claimed.id.as_str(), claimed.state.as_str()),
             ("two", "running")
@@ -754,14 +947,17 @@ mod tests {
             "a running publication is never replaced"
         );
         assert_eq!(get(&db, "two").await.unwrap().unwrap().state, "running");
-        assert!(claim_next(&db, "p").await.unwrap().is_none());
-        assert!(projects_with_queued(&db).await.unwrap().is_empty());
+        assert!(claim_next(&db, "p", "executor").await.unwrap().is_none());
+        assert!(queued_lanes(&db).await.unwrap().is_empty());
         settle(&db, "two", "done", 4).await.unwrap();
         assert_eq!(
-            projects_with_queued(&db).await.unwrap(),
-            vec!["p".to_string()]
+            queued_lanes(&db).await.unwrap(),
+            vec![("p".to_string(), "executor".to_string())]
         );
-        assert_eq!(claim_next(&db, "p").await.unwrap().unwrap().id, "three");
+        assert_eq!(
+            claim_next(&db, "p", "executor").await.unwrap().unwrap().id,
+            "three"
+        );
         let recent: Vec<String> = list_recent(&db, 2)
             .await
             .unwrap()
@@ -913,13 +1109,14 @@ mod tests {
     }
 
     /// A start replaces only its own kind (and tool): a queued tool pin and a
-    /// queued executor publication stand side by side and run oldest first;
-    /// a running row is never touched and its force is not carried.
+    /// queued executor publication stand side by side, each in its own lane,
+    /// so a running executor publication holds back no tool pin; a running
+    /// row is never touched and its force is not carried.
     #[tokio::test]
     async fn a_start_replaces_only_its_own_kind_and_tool() {
         let db = migrated_test_db("publications-kind").await;
         start(&db, forced("running", 1, &[X86]), "").await.unwrap();
-        claim_next(&db, "p").await.unwrap().unwrap();
+        claim_next(&db, "p", "executor").await.unwrap().unwrap();
         start(&db, tool_pin("codex", 2, "codex"), "").await.unwrap();
         let executor = start(&db, new("exec", 3, "shadow"), "").await.unwrap();
         assert!(executor.replaced.is_none(), "a tool pin is other work");
@@ -938,13 +1135,241 @@ mod tests {
         let exec2 = start(&db, new("exec2", 6, "shadow"), "").await.unwrap();
         assert_eq!(exec2.replaced.as_deref(), Some("exec"));
         assert_eq!(get(&db, "running").await.unwrap().unwrap().state, "running");
+        // Executor publications and tool pins share one lane: nothing of
+        // either kind runs beside the running executor publication.
+        assert!(claim_next(&db, "p", "executor").await.unwrap().is_none());
+        assert!(claim_next(&db, "p", "toolPin").await.unwrap().is_none());
         settle(&db, "running", "done", 7).await.unwrap();
         let mut order = Vec::new();
-        while let Some(row) = claim_next(&db, "p").await.unwrap() {
+        while let Some(row) = claim_next(&db, "p", "toolPin").await.unwrap() {
+            assert!(
+                claim_next(&db, "p", "executor").await.unwrap().is_none(),
+                "one running in the shared lane"
+            );
             order.push(row.id.clone());
             settle(&db, &row.id, "done", 8).await.unwrap();
         }
-        assert_eq!(order, ["claude", "codex2", "exec2"], "oldest first");
+        assert_eq!(
+            order,
+            ["claude", "codex2", "exec2"],
+            "oldest first across the shared lane"
+        );
+    }
+
+    /// A queued tool pin waits behind a running executor publication, the
+    /// two sharing a lane, while a desktop release runs beside both.
+    #[tokio::test]
+    async fn a_tool_pin_waits_behind_an_executor_publication_while_a_desktop_release_runs() {
+        let db = migrated_test_db("publications-shared-lane").await;
+        start(&db, new("exec", 1, "shadow"), "").await.unwrap();
+        assert_eq!(
+            claim_next(&db, "p", "executor").await.unwrap().unwrap().id,
+            "exec"
+        );
+        start(&db, tool_pin("pin", 2, "codex"), "").await.unwrap();
+        start(&db, desktop("d1", 3, "1.2.3"), "").await.unwrap();
+        assert_eq!(
+            queued_lanes(&db).await.unwrap(),
+            vec![("p".to_string(), DESKTOP.to_string())],
+            "the shared lane is busy; the desktop lane is free"
+        );
+        assert!(claim_next(&db, "p", "toolPin").await.unwrap().is_none());
+        assert_eq!(
+            claim_next(&db, "p", DESKTOP).await.unwrap().unwrap().id,
+            "d1",
+            "a desktop release runs beside the executor publication"
+        );
+        settle(&db, "exec", "done", 4).await.unwrap();
+        assert_eq!(
+            queued_lanes(&db).await.unwrap(),
+            vec![("p".to_string(), "toolPin".to_string())]
+        );
+        assert_eq!(
+            claim_next(&db, "p", "toolPin").await.unwrap().unwrap().id,
+            "pin"
+        );
+        assert_eq!(get(&db, "d1").await.unwrap().unwrap().state, "running");
+    }
+
+    /// A merge-started executor publication neither replaces nor queues
+    /// behind a running desktop release, which runs in its own lane, while a
+    /// second desktop release queues behind the first.
+    #[tokio::test]
+    async fn a_running_desktop_release_holds_back_only_desktop_releases() {
+        let db = migrated_test_db("publications-desktop-lane").await;
+        start(&db, desktop("d1", 1, "1.2.3"), "").await.unwrap();
+        assert_eq!(
+            claim_next(&db, "p", DESKTOP).await.unwrap().unwrap().id,
+            "d1"
+        );
+        let merge = start(
+            &db,
+            NewPublication {
+                trigger: "merge".into(),
+                ..new("merge", 2, "live")
+            },
+            "a newer merge start",
+        )
+        .await
+        .unwrap();
+        assert!(merge.replaced.is_none(), "a desktop release is other work");
+        assert_eq!(
+            queued_lanes(&db).await.unwrap(),
+            vec![("p".to_string(), "executor".to_string())]
+        );
+        assert_eq!(
+            claim_next(&db, "p", "executor").await.unwrap().unwrap().id,
+            "merge",
+            "an executor publication does not queue behind a desktop release"
+        );
+        let second = start(&db, desktop("d2", 3, "1.2.4"), "").await.unwrap();
+        assert!(
+            second.replaced.is_none(),
+            "a running release is never replaced"
+        );
+        assert!(claim_next(&db, "p", DESKTOP).await.unwrap().is_none());
+        assert!(queued_lanes(&db).await.unwrap().is_empty());
+        let first = get(&db, "d1").await.unwrap().unwrap();
+        assert_eq!(
+            (
+                first.state.as_str(),
+                first.act_id.as_deref(),
+                first.version.as_deref()
+            ),
+            ("running", Some("act-d1"), Some("1.2.3"))
+        );
+        settle(&db, "d1", "released", 4).await.unwrap();
+        assert_eq!(
+            queued_lanes(&db).await.unwrap(),
+            vec![("p".to_string(), DESKTOP.to_string())]
+        );
+        let next = claim_next(&db, "p", DESKTOP).await.unwrap().unwrap();
+        assert_eq!(
+            (next.id.as_str(), next.version.as_deref()),
+            ("d2", Some("1.2.4"))
+        );
+        assert_eq!(get(&db, "merge").await.unwrap().unwrap().state, "running");
+    }
+
+    /// A desktop release is bound to an accepting act and a version, and
+    /// starts only from an acceptance; the schema refuses one without them.
+    #[tokio::test]
+    async fn a_desktop_release_without_its_act_version_or_acceptance_is_refused() {
+        let db = migrated_test_db("publications-desktop-check").await;
+        let refusals = [
+            NewPublication {
+                act_id: None,
+                ..desktop("no-act", 1, "1.2.3")
+            },
+            NewPublication {
+                version: None,
+                ..desktop("no-version", 2, "1.2.3")
+            },
+            NewPublication {
+                trigger: "manual".into(),
+                ..desktop("manual", 3, "1.2.3")
+            },
+        ];
+        for refused in refusals {
+            let id = refused.id.clone();
+            let error = start(&db, refused, "").await.unwrap_err();
+            assert!(error.to_string().contains("CHECK"), "{id}: {error}");
+            assert!(get(&db, &id).await.unwrap().is_none());
+        }
+        let ok = start(&db, desktop("ok", 4, "1.2.3"), "").await.unwrap();
+        assert_eq!(ok.publication.trigger, "accepted");
+        add_leg(&db, "ok", "all", "tag", 1, "live").await.unwrap();
+        add_leg(&db, "ok", "all", "mirror", 2, "live")
+            .await
+            .unwrap();
+        let raw = db
+            .execute("UPDATE publications SET version='9.9.9' WHERE id='ok'", ())
+            .await;
+        assert!(raw.unwrap_err().to_string().contains("immutable"));
+    }
+
+    /// The rebuild carries every publication and leg across unchanged, with
+    /// no act or version, and keeps the triggers that guard them.
+    #[tokio::test]
+    async fn the_desktop_release_rebuild_keeps_every_row_and_trigger() {
+        use crate::storage::{MigrationRunner, TURSO_MIGRATIONS};
+        let temp = tempfile::tempdir().unwrap();
+        let db = LocalDb::open(temp.path().join("migration.db"))
+            .await
+            .unwrap();
+        let migration = *TURSO_MIGRATIONS
+            .iter()
+            .find(|m| m.name() == "publications_desktop_release")
+            .unwrap();
+        let prior = TURSO_MIGRATIONS
+            .iter()
+            .filter(|m| m.version() < migration.version())
+            .copied()
+            .collect::<Vec<_>>();
+        MigrationRunner::new(prior).run(&db).await.unwrap();
+        db.execute_batch(
+            "INSERT INTO publications (id,project_id,kind,\"commit\",protocol,trigger,requested_by,force_targets_json,tool,plan_json,mode,state,summary,created_at,ended_at,live_targets_json)
+               VALUES ('old','p','executor','c',171,'merge','op','[\"x\"]',NULL,'{\"protocolVersion\":171}','live','settled','done',1,2,'[\"x\"]');
+             INSERT INTO publications (id,project_id,kind,trigger,tool,mode,state,created_at)
+               VALUES ('pin','p','toolPin','manual','codex','shadow','running',3);
+             INSERT INTO publication_legs (publication_id,target,leg,seq,builder,builder_kind,state,reason,started_at,ended_at,assets_json,artifact_location,log_ref,request_id,mode)
+               VALUES ('old','x','publish',2,'cairn-publish','fleet','succeeded',NULL,1,2,'[]','https://example.invalid/x','log','req','live');
+             INSERT INTO publication_legs (publication_id,target,leg,seq,builder_kind,state,mode)
+               VALUES ('pin','codex','verify',0,'fleet','running','shadow');",
+        )
+        .await
+        .unwrap();
+        // The columns the rows had before the rebuild, read raw: the ledger's
+        // own reads name act_id and version, which do not exist yet.
+        const OLD_COLUMNS: &str = "id,project_id,kind,\"commit\",protocol,trigger,requested_by,force_targets_json,tool,plan_json,mode,state,summary,created_at,ended_at,live_targets_json";
+        async fn raw(db: &LocalDb) -> DbResult<Vec<Vec<String>>> {
+            db.query_all(
+                format!("SELECT {OLD_COLUMNS} FROM publications ORDER BY id"),
+                (),
+                |row| {
+                    (0..16)
+                        .map(|i| Ok(format!("{:?}", row.get_value(i)?)))
+                        .collect::<DbResult<Vec<_>>>()
+                },
+            )
+            .await
+        }
+        let before = (
+            raw(&db).await.unwrap(),
+            legs(&db, "old").await.unwrap(),
+            legs(&db, "pin").await.unwrap(),
+        );
+        MigrationRunner::new(vec![migration])
+            .run(&db)
+            .await
+            .unwrap();
+        let after = (
+            raw(&db).await.unwrap(),
+            legs(&db, "old").await.unwrap(),
+            legs(&db, "pin").await.unwrap(),
+        );
+        assert_eq!(before, after);
+        assert_eq!(after.0.len(), 2);
+        let rows = list(&db, "p", None, 0).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows
+            .iter()
+            .all(|row| row.act_id.is_none() && row.version.is_none()));
+        for (sql, refusal) in [
+            ("UPDATE publications SET summary='x' WHERE id='old'", "immutable"),
+            ("UPDATE publications SET tool='claude' WHERE id='pin'", "immutable"),
+            (
+                "UPDATE publication_legs SET state='queued' WHERE publication_id='old'",
+                "immutable",
+            ),
+            (
+                "UPDATE publication_legs SET artifact_location='https://example.invalid/y' WHERE publication_id='pin'",
+                "never uploads",
+            ),
+        ] {
+            let error = db.execute(sql, ()).await.unwrap_err();
+            assert!(error.to_string().contains(refusal), "{sql}: {error}");
+        }
     }
 
     /// A publication interrupted mid-run is settled naming its re-queue, which
@@ -954,12 +1379,12 @@ mod tests {
     async fn an_interrupted_publication_is_requeued_with_its_force_and_kind() {
         let db = migrated_test_db("publications-requeue").await;
         start(&db, forced("done", 1, &[X86]), "").await.unwrap();
-        claim_next(&db, "p").await.unwrap().unwrap();
+        claim_next(&db, "p", "executor").await.unwrap().unwrap();
         settle(&db, "done", "live publication of 1 target(s)", 2)
             .await
             .unwrap();
         start(&db, forced("cut", 3, &[X86, ARM]), "").await.unwrap();
-        claim_next(&db, "p").await.unwrap().unwrap();
+        claim_next(&db, "p", "executor").await.unwrap().unwrap();
         add_leg(&db, "cut", X86, "build", 1, "shadow")
             .await
             .unwrap();
@@ -1014,7 +1439,10 @@ mod tests {
         );
         assert!(get(&db, "twice").await.unwrap().is_none());
         start(&db, tool_pin("pin", 11, "codex"), "").await.unwrap();
-        assert_eq!(claim_next(&db, "p").await.unwrap().unwrap().id, "again");
+        assert_eq!(
+            claim_next(&db, "p", "executor").await.unwrap().unwrap().id,
+            "again"
+        );
         let pin = requeue_interrupted(&db, "again", tool_pin("pin2", 12, "codex"), 12)
             .await
             .unwrap()
@@ -1027,7 +1455,7 @@ mod tests {
     async fn boot_fails_a_running_leg_and_settles_its_publication() {
         let db = migrated_test_db("publications-boot").await;
         start(&db, new("r", 1, "shadow"), "").await.unwrap();
-        claim_next(&db, "p").await.unwrap();
+        claim_next(&db, "p", "executor").await.unwrap();
         add_leg(&db, "r", "all", "plan", 0, "shadow").await.unwrap();
         add_leg(&db, "r", "t", "build", 1, "shadow").await.unwrap();
         update_leg(

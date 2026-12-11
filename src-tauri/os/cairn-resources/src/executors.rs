@@ -578,6 +578,10 @@ pub(crate) fn render_fleet(
             "- GitHub: {}\n",
             github_credential_summary(capabilities, executor.captured_at_unix_ms)
         ));
+        out.push_str(&publishes_line(
+            executor.health.role,
+            &executor.health.publish_kinds,
+        ));
         if let Some(summary) = publish_isolation_summary(
             executor.health.role,
             capabilities,
@@ -1957,6 +1961,7 @@ pub(crate) fn render_executor_with_kills(
             ));
         }
     }
+    out.push_str(&publishes_line(health.role, &health.publish_kinds));
     if let Some(summary) =
         publish_isolation_summary(health.role, capabilities, executor.captured_at_unix_ms)
     {
@@ -8431,6 +8436,25 @@ fn github_credential_summary(
 /// `release.env`; the account does, and that is what the verdict measures.
 const PUBLISH_CUSTODY_LINE: &str = "  - Custody: the release secret lives in this account's home (~/.config/cairn-publish/release.env). A publication leg runs in an ordinary cell whose fence restricts writes, not reads, so the account boundary measured here, not the fence, is what keeps the secret\n";
 
+/// The publication kinds a publisher was enrolled for, as a page line; empty
+/// for a machine that is no publisher. An empty list is the default set.
+fn publishes_line(
+    role: MachineRole,
+    kinds: &[cairn_common::executor_protocol::PublicationKind],
+) -> String {
+    use cairn_common::executor_protocol::PublicationKind;
+    if role != MachineRole::PublishOnly {
+        return String::new();
+    }
+    let kinds = if kinds.is_empty() {
+        &PublicationKind::PUBLISHER_DEFAULT[..]
+    } else {
+        kinds
+    };
+    let names: Vec<&str> = kinds.iter().map(|kind| kind.as_str()).collect();
+    format!("- Publishes: {}\n", names.join(", "))
+}
+
 /// A publisher's isolation verdict, in one line: `PASS (measured 4m ago)`,
 /// `FAIL: <reason> (…)` or `unmeasured: <reason> (…)`, with why placement
 /// refuses it anyway when it does. `None` for a machine that is neither
@@ -10864,6 +10888,16 @@ pub(crate) mod tests {
             60_000,
         );
         assert!(fail.contains("- Publish isolation: FAIL: home /home/cairn-publish is open"));
+        assert!(
+            pass.contains("- Publishes: executor, toolPin\n"),
+            "a publisher enrolled without kinds publishes the default set"
+        );
+        let mut desktop = inspection("cairn-release", false);
+        desktop.health.role = MachineRole::PublishOnly;
+        desktop.health.publish_kinds =
+            vec![cairn_common::executor_protocol::PublicationKind::DesktopRelease];
+        assert!(render_executor(&desktop).contains("- Publishes: desktopRelease\n"));
+        assert!(!render_executor(&inspection("dev", false)).contains("- Publishes:"));
     }
 
     /// cairn/5873: each machine says whether it can authenticate to GitHub, in

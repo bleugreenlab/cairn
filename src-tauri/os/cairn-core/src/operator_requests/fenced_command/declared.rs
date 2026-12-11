@@ -24,15 +24,16 @@ use std::path::{Path, PathBuf};
 use cairn_common::executor_protocol::ExecutorInspection;
 use cairn_common::protocol::CallbackRequest;
 use cairn_common::requests::{
-    DeclaredAct, DeclaredCommandTarget, DeclaredLands, DeclaredParam, DeclaredVersionRead,
-    FencedCommandAct, RequestKind,
+    DeclaredAct, DeclaredCommandTarget, DeclaredLands, DeclaredParam, DeclaredPublish,
+    DeclaredThen, DeclaredVersionRead, FencedCommandAct, ThenList,
 };
 use cairn_common::run_contract::RUN_BATCH_CEILING_MS;
 use cairn_db::turso::params;
 
 use super::ExecutorFloor;
 use crate::config::project_settings::{
-    parse_project_settings, ApprovedCommandParam, ApprovedCommandSpec, ApprovedCommandThen,
+    parse_project_settings, ApprovedCommandAction, ApprovedCommandParam, ApprovedCommandPublish,
+    ApprovedCommandSpec, ApprovedCommandThen, REHEARSE_MAIN,
 };
 use crate::orchestrator::Orchestrator;
 use crate::storage::RowExt;
@@ -354,6 +355,47 @@ pub(crate) fn resolve(
         .map_or(u64::from(RUN_BATCH_CEILING_MS), |seconds| {
             seconds.saturating_mul(1_000)
         });
+    let publish = |field: &str, declared: &ApprovedCommandPublish| {
+        // A rehearsal of main keeps `main`: its version is the one the
+        // approved snapshot names, read when the action starts.
+        if field == "action" && declared.rehearsal && declared.version == REHEARSE_MAIN {
+            return Ok(DeclaredPublish {
+                kind: declared.kind.clone(),
+                version: REHEARSE_MAIN.to_string(),
+                rehearsal: true,
+            });
+        }
+        let version = expand(&declared.version, &values);
+        ReleaseVersion::parse(&version).map_err(|_| {
+            format!("`{name}`'s {field} version resolves to `{version}`, not X.Y.Z")
+        })?;
+        Ok::<_, String>(DeclaredPublish {
+            kind: declared.kind.clone(),
+            version,
+            rehearsal: declared.rehearsal,
+        })
+    };
+    let then = spec
+        .then
+        .as_ref()
+        .map(|then| {
+            then.0
+                .iter()
+                .map(|next| match next {
+                    ApprovedCommandThen::Rebuild => Ok(DeclaredThen::Rebuild),
+                    ApprovedCommandThen::Publish(declared) => {
+                        publish("then", declared).map(DeclaredThen::Publish)
+                    }
+                })
+                .collect::<Result<Vec<_>, String>>()
+                .map(ThenList)
+        })
+        .transpose()?;
+    let action = spec
+        .action
+        .as_ref()
+        .map(|ApprovedCommandAction::Publish(declared)| publish("action", declared))
+        .transpose()?;
     Ok(Resolved {
         command: expand(&spec.command, &values),
         timeout_ms,
@@ -368,9 +410,8 @@ pub(crate) fn resolve(
                 paths: lands.paths.clone(),
                 message: expand(&lands.message, &values),
             }),
-            then: spec.then.as_ref().map(|then| match then {
-                ApprovedCommandThen::Rebuild => RequestKind::Rebuild,
-            }),
+            then,
+            action,
         },
     })
 }
@@ -478,17 +519,30 @@ pub(crate) async fn freeze(
         &tip.tip,
         &|path, key| json_key_at(&jj, &tip.store, &tip.tip, path, key),
     )?;
-    let toolchains = spec
-        .executor
-        .as_ref()
-        .map(|executor| executor.required_toolchains.clone())
-        .unwrap_or_default();
-    let floor = choose_executor(
-        orch,
-        &target.declared,
-        target.executor.as_deref(),
-        &toolchains,
-    )?;
+    // An action runs no cell, so no machine is chosen for it: the act binds
+    // the operator's own desktop, whose floor the card and acceptance carry
+    // as every fenced_command's does.
+    let floor = if resolved.declaration.action.is_some() {
+        if target.executor.is_some() {
+            return Err(format!(
+                "`{}` starts a project action and runs on no executor; file it without `executor`",
+                target.declared
+            ));
+        }
+        super::executor_floor(orch, crate::fleet::desktop_executor())?
+    } else {
+        let toolchains = spec
+            .executor
+            .as_ref()
+            .map(|executor| executor.required_toolchains.clone())
+            .unwrap_or_default();
+        choose_executor(
+            orch,
+            &target.declared,
+            target.executor.as_deref(),
+            &toolchains,
+        )?
+    };
     if resolved.declaration.lands.is_some() {
         landing_policy(orch, &project_id, &target.declared).await?;
     }
@@ -507,6 +561,12 @@ pub(crate) async fn freeze(
     })
 }
 
+/// Whether a declared action rehearses the approved main snapshot rather than
+/// a released version.
+pub(crate) fn rehearses_main(action: &DeclaredPublish) -> bool {
+    action.rehearsal && action.version == REHEARSE_MAIN
+}
+
 /// What the declared act's card says it does, beside the command.
 ///
 /// This sentence uses only the frozen act/declaration and the executor's
@@ -518,6 +578,34 @@ pub(crate) fn card_consequence(
     declared: &DeclaredAct,
     executor: &str,
 ) -> String {
+    if let Some(action) = &declared.action {
+        if rehearses_main(action) {
+            let snapshot = format!("{}@{}", act.branch, short(&declared.defined_by_commit));
+            return format!(
+                "{} Starts a rehearsal of {}'s {} at {snapshot}, at the version that commit's package.json names, when you accept, as {}'s `{}` declares at {snapshot}. It builds on Cairn's publisher machines in shadow mode and publishes nothing; no shell command runs on acceptance.",
+                declared.consequence, act.project_id, action.kind, act.branch, declared.name,
+            );
+        }
+        let (what, effect) = if action.rehearsal {
+            (
+                "a rehearsal of ",
+                "It builds on Cairn's publisher machines in shadow mode and publishes nothing",
+            )
+        } else {
+            ("", "The release builds on Cairn's publisher machines")
+        };
+        return format!(
+            "{} Starts {what}{}'s {} {} when you accept, as {}'s `{}` declares at {}@{}. {effect}; no shell command runs on acceptance.",
+            declared.consequence,
+            act.project_id,
+            action.kind,
+            action.version,
+            act.branch,
+            declared.name,
+            act.branch,
+            short(&declared.defined_by_commit)
+        );
+    }
     let at = if declared.lands.is_some() {
         format!(
             "at {}'s tip when it is claimed (declared at {}@{})",
@@ -744,11 +832,7 @@ pub(crate) async fn recheck(
         }
     }
     let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    let spec = declaration_at(&config, &jj, &tip.store, &tip.tip, &declared.name)
-        .map_err(|error| format!("{DECLARATION_CHANGED}: {error}"))?;
-    if declaration_digest(&spec)? != declared.declaration_digest {
-        return Err(DECLARATION_CHANGED.to_string());
-    }
+    digest_unchanged(&config, &jj, &tip, declared)?;
     if declared.lands.is_some() {
         current_unchanged(declared, &|path, key| {
             json_key_at(&jj, &tip.store, &tip.tip, path, key)
@@ -756,6 +840,219 @@ pub(crate) async fn recheck(
         landing_policy(orch, &act.project_id, &declared.name).await?;
     }
     Ok(Standing::Current(tip))
+}
+
+/// The declaration at `tip` is still the one `declared` bound.
+fn digest_unchanged(
+    config: &ProjectSourceContext,
+    jj: &crate::jj::JjEnv,
+    tip: &DefaultTip,
+    declared: &DeclaredAct,
+) -> Result<(), String> {
+    let spec = declaration_at(config, jj, &tip.store, &tip.tip, &declared.name)
+        .map_err(|error| format!("{DECLARATION_CHANGED}: {error}"))?;
+    if declaration_digest(&spec)? != declared.declaration_digest {
+        return Err(DECLARATION_CHANGED.to_string());
+    }
+    Ok(())
+}
+
+/// The declaration half of a chain's recheck: what follows a landing acts
+/// under the declaration the operator accepted, so a declaration changed on
+/// the default branch since then refuses the chain. Unlike [`recheck`], a
+/// landed act is not adopted here: its landing is the chain's premise.
+pub(crate) async fn declaration_unchanged(
+    orch: &Orchestrator,
+    act: &FencedCommandAct,
+    declared: &DeclaredAct,
+) -> Result<(), String> {
+    let config = config_source(orch, &act.project_id).await?;
+    let tip = default_tip_in(orch, &config).await?;
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    digest_unchanged(&config, &jj, &tip, declared)
+}
+
+/// The subject of the commit a declared `bump` lands for `version`.
+pub(crate) fn bump_subject(version: &str) -> String {
+    format!("Bump version to {version}")
+}
+
+/// What resolving a release's commit reads of the project's history.
+pub(crate) trait ReleaseHistory {
+    /// The commit tag `tag` names, if the tag exists.
+    fn tag_commit(&self, tag: &str) -> Result<Option<String>, String>;
+    /// Whether `commit` is on the default branch.
+    fn on_default(&self, commit: &str) -> Result<bool, String>;
+    /// The default branch's first-parent commits whose subject is `subject`,
+    /// newest first, each with its whole message.
+    fn landed_with_subject(&self, subject: &str) -> Result<Vec<(String, String)>, String>;
+}
+
+/// The commit a declared `release` of `version` publishes: the tag
+/// `v{version}` when it exists and is on the default branch, else the one
+/// default-branch commit an accepted `bump` landed for that version (its
+/// subject is the bump's and it carries the act trailer). Anything else is
+/// refused: a release never publishes a commit no acceptance landed.
+pub(crate) fn release_commit(
+    history: &dyn ReleaseHistory,
+    version: &str,
+) -> Result<String, String> {
+    ReleaseVersion::parse(version)?;
+    let tag = format!("v{version}");
+    if let Some(commit) = history.tag_commit(&tag)? {
+        if history.on_default(&commit)? {
+            return Ok(commit);
+        }
+        return Err(format!(
+            "tag {tag} names {}, which is not on the default branch; nothing was started",
+            short(&commit)
+        ));
+    }
+    let subject = bump_subject(version);
+    let trailer = format!("{REQUEST_ACT_TRAILER}: ");
+    let landed: Vec<String> = history
+        .landed_with_subject(&subject)?
+        .into_iter()
+        .filter(|(_, message)| {
+            message.lines().next().map(str::trim) == Some(subject.as_str())
+                && message
+                    .lines()
+                    .any(|line| line.trim().starts_with(&trailer))
+        })
+        .map(|(commit, _)| commit)
+        .collect();
+    match landed.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => Err(format!(
+            "there is no tag {tag} and no `{subject}` an accepted request landed on the default branch; accept the bump first"
+        )),
+        several => Err(format!(
+            "{} commits on the default branch landed `{subject}` ({}); tag the one to release as {tag}",
+            several.len(),
+            several.iter().map(|commit| short(commit)).collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
+
+/// [`ReleaseHistory`] over the project's store at the default branch's tip.
+struct StoreHistory<'a> {
+    tip: &'a DefaultTip,
+}
+
+impl ReleaseHistory for StoreHistory<'_> {
+    fn tag_commit(&self, tag: &str) -> Result<Option<String>, String> {
+        let output = store_git(
+            &self.tip.store,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/tags/{tag}^{{commit}}"),
+            ],
+        )?;
+        Ok(output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            .filter(|commit| !commit.is_empty()))
+    }
+
+    fn on_default(&self, commit: &str) -> Result<bool, String> {
+        Ok(store_git(
+            &self.tip.store,
+            &["merge-base", "--is-ancestor", commit, &self.tip.tip],
+        )?
+        .status
+        .success())
+    }
+
+    fn landed_with_subject(&self, subject: &str) -> Result<Vec<(String, String)>, String> {
+        let log = store_git_text(
+            &self.tip.store,
+            &[
+                "log",
+                "--first-parent",
+                "--fixed-strings",
+                &format!("--grep={subject}"),
+                "--format=%H%x00%B%x1e",
+                &self.tip.tip,
+            ],
+        )?;
+        Ok(log
+            .split('\x1e')
+            .filter_map(|entry| {
+                let (commit, message) = entry.trim_start().split_once('\0')?;
+                Some((commit.trim().to_string(), message.to_string()))
+            })
+            .filter(|(commit, _)| !commit.is_empty())
+            .collect())
+    }
+}
+
+/// `package.json`'s `version` at `commit` in the project's store.
+fn manifest_version_at(store: &Path, commit: &str) -> Result<String, String> {
+    let manifest = store_git_text(store, &["show", &format!("{commit}:package.json")])?;
+    serde_json::from_str::<serde_json::Value>(&manifest)
+        .map_err(|error| format!("package.json at {}: {error}", short(commit)))?["version"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| format!("package.json at {} names no version", short(commit)))
+}
+
+/// The release version `package.json` names at `commit`: what a rehearsal of
+/// the approved main snapshot rehearses.
+pub(crate) async fn version_at(
+    orch: &Orchestrator,
+    project_id: &str,
+    commit: &str,
+) -> Result<String, String> {
+    let tip = default_tip(orch, project_id).await?;
+    let commit = commit.to_string();
+    tokio::task::spawn_blocking(move || {
+        let version = manifest_version_at(&tip.store, &commit)?;
+        ReleaseVersion::parse(&version).map_err(|error| {
+            format!(
+                "package.json at {} names `{version}`: {error}",
+                short(&commit)
+            )
+        })?;
+        Ok(version)
+    })
+    .await
+    .map_err(|error| format!("reading the snapshot's version panicked: {error}"))?
+}
+
+/// The default branch's version (`package.json`'s `version` at its tip) and,
+/// once a commit for it landed (its tag, else the accepted bump
+/// [`release_commit`] finds), that commit's time in Unix milliseconds.
+pub(crate) async fn default_version_landed(
+    orch: &Orchestrator,
+    project_id: &str,
+) -> Result<(String, Option<i64>), String> {
+    let tip = default_tip(orch, project_id).await?;
+    tokio::task::spawn_blocking(move || {
+        let version = manifest_version_at(&tip.store, &tip.tip)?;
+        let Ok(commit) = release_commit(&StoreHistory { tip: &tip }, &version) else {
+            return Ok((version, None));
+        };
+        let seconds = store_git_text(&tip.store, &["show", "-s", "--format=%ct", &commit])?
+            .trim()
+            .parse::<i64>()
+            .map_err(|error| format!("the time of {commit}: {error}"))?;
+        Ok((version, Some(seconds * 1000)))
+    })
+    .await
+    .map_err(|error| format!("reading the default branch's version panicked: {error}"))?
+}
+
+/// [`release_commit`] for `project_id`'s default branch as its store holds it.
+pub(crate) async fn resolve_release_commit(
+    orch: &Orchestrator,
+    project_id: &str,
+    version: &str,
+) -> Result<String, String> {
+    let tip = default_tip(orch, project_id).await?;
+    release_commit(&StoreHistory { tip: &tip }, version)
 }
 
 #[cfg(test)]
@@ -871,7 +1168,10 @@ mod tests {
             assert!(!declared.consequence.contains("{version}"));
             let lands = declared.lands.as_ref().unwrap();
             assert_eq!(lands.message, format!("Bump version to {expected}"));
-            assert_eq!(declared.then, Some(RequestKind::Rebuild));
+            assert!(declared
+                .then
+                .as_ref()
+                .is_some_and(|then| then.0.contains(&DeclaredThen::Rebuild)));
             assert_eq!(
                 declared.declaration_digest,
                 declaration_digest(&spec).unwrap()
@@ -943,6 +1243,247 @@ mod tests {
                 && stale.contains("no implicit extra bump is authorized"),
             "{stale}"
         );
+    }
+
+    fn publish(version: &str) -> ApprovedCommandPublish {
+        ApprovedCommandPublish {
+            kind: "desktopRelease".into(),
+            version: version.into(),
+            rehearsal: false,
+        }
+    }
+
+    #[test]
+    fn a_then_list_and_an_action_resolve_their_version_from_the_params() {
+        let mut spec = cairn_bump();
+        spec.then = Some(ThenList(vec![
+            ApprovedCommandThen::Rebuild,
+            ApprovedCommandThen::Publish(publish("{version}")),
+        ]));
+        let declared = resolve("bump", &spec, &asked("sm"), "c", &at("0.13.8"))
+            .unwrap()
+            .declaration;
+        assert_eq!(
+            declared.then,
+            Some(ThenList(vec![
+                DeclaredThen::Rebuild,
+                DeclaredThen::Publish(DeclaredPublish {
+                    kind: "desktopRelease".into(),
+                    version: "0.13.9".into(),
+                    rehearsal: false,
+                }),
+            ]))
+        );
+        // A list changes the declaration, so its digest differs from the
+        // single rebuild's.
+        assert_ne!(
+            declared.declaration_digest,
+            declaration_digest(&cairn_bump()).unwrap()
+        );
+
+        let release = ApprovedCommandSpec {
+            label: "Publish the release".into(),
+            consequence: "Publishes {version}.".into(),
+            params: BTreeMap::from([(
+                "version".to_string(),
+                ApprovedCommandParam::Choice {
+                    values: vec!["0.14.1".into(), "latest".into()],
+                },
+            )]),
+            command: String::new(),
+            executor: None,
+            timeout: None,
+            lands: None,
+            then: None,
+            action: Some(ApprovedCommandAction::Publish(publish("{version}"))),
+        };
+        let none = |_: &str, _: &str| -> Result<String, String> { unreachable!() };
+        let resolved = resolve("release", &release, &asked("0.14.1"), "c", &none).unwrap();
+        assert_eq!(resolved.command, "");
+        assert_eq!(
+            resolved.declaration.action,
+            Some(DeclaredPublish {
+                kind: "desktopRelease".into(),
+                version: "0.14.1".into(),
+                rehearsal: false,
+            })
+        );
+        let error = resolve("release", &release, &asked("latest"), "c", &none).unwrap_err();
+        assert!(error.contains("resolves to `latest`, not X.Y.Z"), "{error}");
+
+        // A rehearsal is carried into the act it binds, and is part of the
+        // declaration's digest only when it is set.
+        let mut rehearsal = release.clone();
+        rehearsal.action = Some(ApprovedCommandAction::Publish(ApprovedCommandPublish {
+            rehearsal: true,
+            ..publish("{version}")
+        }));
+        let rehearsed = resolve("release", &rehearsal, &asked("0.14.1"), "c", &none).unwrap();
+        assert!(rehearsed.declaration.action.unwrap().rehearsal);
+        assert_ne!(
+            rehearsed.declaration.declaration_digest,
+            resolved.declaration.declaration_digest
+        );
+
+        // A rehearsal of main keeps `main`, never parsing it as X.Y.Z; the
+        // version is the snapshot's, read when the action starts.
+        let mut main = rehearsal.clone();
+        main.params = BTreeMap::new();
+        main.consequence = "Rehearses main.".into();
+        main.action = Some(ApprovedCommandAction::Publish(ApprovedCommandPublish {
+            rehearsal: true,
+            ..publish(REHEARSE_MAIN)
+        }));
+        let action = resolve("rehearse", &main, &BTreeMap::new(), "c", &none)
+            .unwrap()
+            .declaration
+            .action
+            .unwrap();
+        assert_eq!(action.version, REHEARSE_MAIN);
+        assert!(rehearses_main(&action));
+        // A live release of `main` is still refused.
+        main.action = Some(ApprovedCommandAction::Publish(publish(REHEARSE_MAIN)));
+        let error = resolve("rehearse", &main, &BTreeMap::new(), "c", &none).unwrap_err();
+        assert!(error.contains("resolves to `main`, not X.Y.Z"), "{error}");
+    }
+
+    fn git(repo: &Path, args: &[&str]) -> String {
+        let output = crate::env::git()
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// A rehearsal of main reads the version at the approved snapshot, never
+    /// at the tip that moved on since, through the project's real store.
+    #[test]
+    fn the_snapshot_version_is_read_at_the_given_commit_not_the_tip() {
+        let Some(bin) = crate::jj::tests::jj_bin() else {
+            return;
+        };
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let repo = project.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        git(repo, &["config", "user.email", "p@e.com"]);
+        git(repo, &["config", "user.name", "P"]);
+        let commit_version = |version: &str| {
+            std::fs::write(
+                repo.join("package.json"),
+                format!("{{\"name\": \"cairn\", \"version\": \"{version}\"}}\n"),
+            )
+            .unwrap();
+            git(repo, &["add", "-A"]);
+            git(repo, &["commit", "-q", "-m", version]);
+            git(repo, &["rev-parse", "HEAD"])
+        };
+        let snapshot = commit_version("0.14.0");
+        let tip = commit_version("0.14.1");
+
+        let jj = crate::jj::environment(&bin, home.path());
+        let store = crate::jj::project_store_dir(home.path(), repo);
+        crate::jj::ensure_project_store(&jj, &store, repo).unwrap();
+
+        assert_eq!(manifest_version_at(&store, &snapshot).unwrap(), "0.14.0");
+        assert_eq!(manifest_version_at(&store, &tip).unwrap(), "0.14.1");
+        let missing = manifest_version_at(&store, &"f".repeat(40)).unwrap_err();
+        assert!(missing.contains("package.json"), "{missing}");
+    }
+
+    #[derive(Default)]
+    struct FakeHistory {
+        tags: BTreeMap<String, String>,
+        on_default: Vec<String>,
+        landed: Vec<(String, String)>,
+    }
+
+    impl ReleaseHistory for FakeHistory {
+        fn tag_commit(&self, tag: &str) -> Result<Option<String>, String> {
+            Ok(self.tags.get(tag).cloned())
+        }
+        fn on_default(&self, commit: &str) -> Result<bool, String> {
+            Ok(self.on_default.iter().any(|c| c == commit))
+        }
+        fn landed_with_subject(&self, subject: &str) -> Result<Vec<(String, String)>, String> {
+            Ok(self
+                .landed
+                .iter()
+                .filter(|(_, message)| message.contains(subject))
+                .cloned()
+                .collect())
+        }
+    }
+
+    fn bump_commit(commit: &str, version: &str, trailer: bool) -> (String, String) {
+        let message = if trailer {
+            sealed_message(&bump_subject(version), "abc", "att-1")
+        } else {
+            format!("{}\n", bump_subject(version))
+        };
+        (commit.to_string(), message)
+    }
+
+    #[test]
+    fn a_release_publishes_its_tag_on_main_or_else_the_accepted_bump_and_nothing_else() {
+        let tagged = FakeHistory {
+            tags: BTreeMap::from([("v0.14.1".into(), "t".repeat(40))]),
+            on_default: vec!["t".repeat(40)],
+            landed: vec![bump_commit(&"b".repeat(40), "0.14.1", true)],
+        };
+        assert_eq!(release_commit(&tagged, "0.14.1").unwrap(), "t".repeat(40));
+
+        let off_main = FakeHistory {
+            on_default: vec![],
+            ..tagged
+        };
+        let error = release_commit(&off_main, "0.14.1").unwrap_err();
+        assert!(error.contains("not on the default branch"), "{error}");
+
+        let bumped = FakeHistory {
+            landed: vec![
+                bump_commit(&"b".repeat(40), "0.14.1", true),
+                bump_commit(&"h".repeat(40), "0.14.1", false),
+                (
+                    "r".repeat(40),
+                    format!(
+                        "Revert \"{}\"\n\nCairn-Request-Act: x\n",
+                        bump_subject("0.14.1")
+                    ),
+                ),
+            ],
+            ..FakeHistory::default()
+        };
+        assert_eq!(release_commit(&bumped, "0.14.1").unwrap(), "b".repeat(40));
+
+        for (history, version, refusal) in [
+            (FakeHistory::default(), "0.14.1", "accept the bump first"),
+            (
+                FakeHistory {
+                    landed: vec![bump_commit(&"h".repeat(40), "0.14.1", false)],
+                    ..FakeHistory::default()
+                },
+                "0.14.1",
+                "accept the bump first",
+            ),
+            (
+                FakeHistory {
+                    landed: vec![
+                        bump_commit(&"b".repeat(40), "0.14.1", true),
+                        bump_commit(&"c".repeat(40), "0.14.1", true),
+                    ],
+                    ..FakeHistory::default()
+                },
+                "0.14.1",
+                "tag the one to release",
+            ),
+            (FakeHistory::default(), "v0.14.1", "Invalid release version"),
+        ] {
+            let error = release_commit(&history, version).unwrap_err();
+            assert!(error.contains(refusal), "{version}: {error}");
+        }
     }
 
     #[test]

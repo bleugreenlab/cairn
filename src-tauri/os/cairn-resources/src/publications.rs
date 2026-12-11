@@ -10,7 +10,7 @@ use cairn_uri::{
     build_project_publication_leg_log_uri, build_project_publication_uri, build_project_publish_uri,
 };
 
-const NOTICE: &str = "Private to this install. A target its commit lists in publish.liveTargets is live: built and uploaded in one batch on a publishOnly executor whose isolation measured PASS, then verified. Every other target is a shadow: its build leg leaves evidence (asset hashes, a manifest-shape comparison with the live release) and never uploads. Each leg says which it is. Append {action:\"start\"} to start one.";
+const NOTICE: &str = "Private to this install. Desktop releases start from an accepted operator request. For executor publications, a target its commit lists in publish.liveTargets is live: built and uploaded in one batch on a publishOnly executor whose isolation measured PASS, then verified. Every other target is a shadow: its build leg leaves evidence (asset hashes, a manifest-shape comparison with the live release) and never uploads. Each leg says which it is. Append {action:\"start\"} to start one.";
 
 fn page_bounds(
     params: &[QueryParam],
@@ -76,8 +76,12 @@ fn short(commit: Option<&str>) -> String {
 }
 
 fn headline(project: &str, row: &Publication) -> String {
+    let version = row
+        .version
+        .as_deref()
+        .map_or_else(String::new, |version| format!(" {}", cell(version)));
     format!(
-        "[{}]({}) · {} {} · {} · {} · commit {} · protocol {} · {} · {}",
+        "[{}]({}) · {} {}{version} · {} · {} · commit {} · protocol {} · {} · {}",
         row.id,
         build_project_publication_uri(project, &row.id),
         row.mode,
@@ -183,7 +187,7 @@ pub(crate) fn render_publication(
     legs: &[PublicationLeg],
 ) -> String {
     let mut out = format!(
-        "# Publication {}\n\n{NOTICE}\n\n- kind: {}\n- mode: {}\n- live targets: {}\n- trigger: {}\n- requested by: {}\n- state: {}\n- commit: {}\n- protocol: {}\n- forced targets (its own and any carried from a publication it replaced): {}\n- started: {}\n- ended: {}\n- summary: {}\n\n",
+        "# Publication {}\n\n{NOTICE}\n\n- kind: {}\n- mode: {}\n- live targets: {}\n- trigger: {}\n- requested by: {}\n- state: {}\n- commit: {}\n- protocol: {}\n- forced targets (its own and any carried from a publication it replaced): {}\n- started: {}\n- ended: {}\n- summary: {}\n",
         row.id,
         row.kind,
         row.mode,
@@ -198,9 +202,39 @@ pub(crate) fn render_publication(
         when(row.ended_at),
         row.summary.as_deref().unwrap_or("-"),
     );
+    if let Some(version) = &row.version {
+        out.push_str(&format!("- version: {}\n", cell(version)));
+    }
+    if let Some(act_id) = &row.act_id {
+        out.push_str(&format!("- accepting request attempt: {}\n", cell(act_id)));
+    }
+    out.push('\n');
+
+    let mut legs: Vec<_> = legs.iter().collect();
+    if row.kind == "desktopRelease" {
+        legs.sort_by_key(|&leg| {
+            let stage = match (leg.leg.as_str(), leg.target.as_str()) {
+                ("plan", _) => 0,
+                ("tag", _) => 1,
+                ("build" | "sign", _) => 2,
+                ("publish", "all") => 5,
+                ("publish", _) => 2,
+                ("mirror", _) => 3,
+                ("combine", _) => 4,
+                ("verify", _) => 6,
+                _ => 7,
+            };
+            let target_stage = match leg.leg.as_str() {
+                "build" => 0,
+                "sign" => 1,
+                _ => 2,
+            };
+            (stage, leg.target.as_str(), target_stage, leg.seq)
+        });
+    }
     out.push_str("| target | leg | mode | builder | builder kind | state | reason | started | ended | assets (sha256) | location | signer | verifier | build jobs | log |\n");
     out.push_str("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
-    for leg in legs {
+    for &leg in &legs {
         let log = leg.log_ref.clone().unwrap_or_else(|| {
             build_project_publication_leg_log_uri(project, &row.id, &leg.target, &leg.leg)
         });
@@ -414,6 +448,9 @@ mod tests {
             created_at: 1_794_493_559_000,
             ended_at: Some(1_794_493_659_000),
             live_targets: vec![],
+            act_id: None,
+            version: None,
+            start_key: None,
         };
         let leg = PublicationLeg {
             publication_id: "pub-1".into(),
@@ -439,7 +476,7 @@ mod tests {
             log_ref: None,
             request_id: None,
         };
-        let rendered = render_publication("cairn", &row, &[leg]);
+        let rendered = render_publication("cairn", &row, std::slice::from_ref(&leg));
         assert!(
             rendered.contains(": x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu\n"),
             "{rendered}"
@@ -458,5 +495,50 @@ mod tests {
         ] {
             assert!(table_row.contains(expected), "{expected}: {table_row}");
         }
+
+        let desktop = Publication {
+            kind: "desktopRelease".into(),
+            trigger: "accepted".into(),
+            act_id: Some("act-123".into()),
+            version: Some("0.14.1".into()),
+            ..row
+        };
+        let stages = [
+            ("all", "plan"),
+            ("all", "tag"),
+            ("mac", "build"),
+            ("mac", "sign"),
+            ("mac", "publish"),
+            ("all", "mirror"),
+            ("all", "combine"),
+            ("all", "publish"),
+            ("all", "verify"),
+        ];
+        let legs: Vec<_> = stages
+            .iter()
+            .rev()
+            .map(|&(target, stage)| PublicationLeg {
+                target: target.into(),
+                leg: stage.into(),
+                ..leg.clone()
+            })
+            .collect();
+        let rendered = render_publication("cairn", &desktop, &legs);
+        assert!(headline("cairn", &desktop).contains("desktopRelease 0.14.1"));
+        assert!(rendered.contains("- version: 0.14.1\n"));
+        assert!(rendered.contains("- accepting request attempt: act-123\n"));
+        let actual: Vec<_> = rendered
+            .lines()
+            .filter(|line| line.starts_with("| "))
+            .skip(1)
+            .map(|line| {
+                let mut columns = line.split(" | ");
+                (
+                    columns.next().unwrap().trim_start_matches("| "),
+                    columns.next().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(actual, stages);
     }
 }

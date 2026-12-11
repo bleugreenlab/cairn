@@ -17,12 +17,13 @@ use super::{
     Path, PipeFloorWork, PlacementCounterfactualWinner, PlacementDecision, PlacementMobility,
     PlacementOutcome, PlacementPolicyEvidence, PlacementReadings, PlacementRejection,
     PlacementRejectionReason, PlacementWorkClass, ProcessBatch, ProjectPlacementRequirements,
-    PublicationCustody, PublishIsolationEvidence, PublishIsolationVerdict, QueuedCellRequest,
-    QueuedPlacementEvidence, QueuedPlacementRejection, QueuedPlacementTarget, RemoteLinkState,
-    RepositoryLocator, RequestIdentity, ReservationFallback, ReservationRationale, ResidencyHolder,
-    ResourceReservation, ResourceReservationSource, SandboxCapabilityEvidence, SelectorShortfall,
-    WarmthUnknownReason, ENVIRONMENT_LEASE_GRACE_MS, EXECUTOR_PROGRESS_FRESHNESS_MS,
-    EXECUTOR_TELEMETRY_STALE_AFTER_MS, LOCAL_EXECUTOR_NAME, PUBLISH_ISOLATION_STALE_AFTER_MS,
+    PublicationCustody, PublicationKind, PublishIsolationEvidence, PublishIsolationVerdict,
+    QueuedCellRequest, QueuedPlacementEvidence, QueuedPlacementRejection, QueuedPlacementTarget,
+    RemoteLinkState, RepositoryLocator, RequestIdentity, ReservationFallback, ReservationRationale,
+    ResidencyHolder, ResourceReservation, ResourceReservationSource, SandboxCapabilityEvidence,
+    SelectorShortfall, WarmthUnknownReason, ENVIRONMENT_LEASE_GRACE_MS,
+    EXECUTOR_PROGRESS_FRESHNESS_MS, EXECUTOR_TELEMETRY_STALE_AFTER_MS, LOCAL_EXECUTOR_NAME,
+    PUBLISH_ISOLATION_STALE_AFTER_MS,
 };
 use super::{
     drain_projection, link_clock, models, occupancy, profile_reads, queue, reliability,
@@ -384,6 +385,7 @@ impl Fleet {
             .into_iter()
             .map(|machine| KnownMachinePlatform {
                 role: self.machine_role(&machine.executor_id),
+                publish_kinds: self.publish_kinds(&machine.executor_id),
                 executor_id: machine.executor_id,
                 name: machine.name,
                 os: machine.os.to_ascii_lowercase(),
@@ -403,6 +405,7 @@ impl Fleet {
                 toolchains: Some(capabilities.toolchains.clone()),
                 role: entry.machine_role,
                 publish_isolation: capabilities.publish_isolation.clone(),
+                publish_kinds: entry.publish_kinds.clone(),
             });
         }
         machines
@@ -1649,6 +1652,7 @@ pub(super) fn role_rejection(
     publication_role_rejection(
         entry.machine_role,
         entry.advertisement.capabilities.publish_isolation.as_ref(),
+        &entry.publish_kinds,
         scope.publication,
         scope.work_class,
         pinned_here,
@@ -1662,6 +1666,7 @@ pub(super) fn role_rejection(
 pub(crate) fn publication_role_rejection(
     role: MachineRole,
     publish_isolation: Option<&PublishIsolationEvidence>,
+    publish_kinds: &[PublicationKind],
     publication: Option<PublicationCustody>,
     work_class: PlacementWorkClass,
     pinned_here: bool,
@@ -1684,7 +1689,9 @@ pub(crate) fn publication_role_rejection(
             },
         ),
         Some(custody) => {
-            if custody.publisher_required {
+            if let Some(why) = publish_kind_refusal(role, publish_kinds, custody.kind) {
+                Some(PlacementRejectionReason::NotPublishEligible { why })
+            } else if custody.publisher_required {
                 publisher_ineligibility(role, publish_isolation, now_unix_ms)
                     .map(|why| PlacementRejectionReason::NotPublishEligible { why })
             } else if !role.takes_publication_legs() && !pinned_here {
@@ -1698,6 +1705,27 @@ pub(crate) fn publication_role_rejection(
             }
         }
     }
+}
+
+/// Why a publisher may not take a leg of `kind`: it was enrolled to publish
+/// other kinds. Only a `publishOnly` machine has kinds; every other role is
+/// judged by the role clause alone.
+pub fn publish_kind_refusal(
+    role: MachineRole,
+    publish_kinds: &[PublicationKind],
+    kind: PublicationKind,
+) -> Option<String> {
+    (role == MachineRole::PublishOnly && !publish_kinds.contains(&kind)).then(|| {
+        format!(
+            "publishes {}, not {}",
+            publish_kinds
+                .iter()
+                .map(|kind| kind.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            kind.as_str()
+        )
+    })
 }
 
 /// Why a machine may not hold the release secret, or `None` when it may: it

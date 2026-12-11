@@ -5,6 +5,7 @@ use crate::execution::checks::CheckExecutionFailure;
 use crate::execution::checks::SubstrateFailureShape;
 use crate::fleet::{KnownMachinePlatform, PlacementWorkClass, PublicationCustody};
 use crate::mcp::handlers::run::CheckExecResult;
+use cairn_common::executor_protocol::PublicationKind;
 use serde_json::Value;
 
 /// The prefix `scripts/publish-leg.ts` writes its result line with.
@@ -146,6 +147,7 @@ pub(crate) fn builders_for(
         match crate::fleet::publication_role_rejection(
             machine.role,
             machine.publish_isolation.as_ref(),
+            &machine.publish_kinds,
             Some(custody),
             PlacementWorkClass::ReviewChecks,
             false,
@@ -202,11 +204,12 @@ pub(crate) fn no_builder_reason(spec: TargetSpec, builders: &Builders) -> String
     deferred_no_builder(spec.triple, &format!("{wanted}; {have}"))
 }
 
-/// What a target's legs need of placement: a live target's build carries the
-/// release secret, a shadow target's carries nothing.
+/// What an executor target's legs need of placement: a live target's build
+/// carries the release secret, a shadow target's carries nothing.
 pub(crate) fn custody_for(live: bool) -> PublicationCustody {
     PublicationCustody {
         publisher_required: live,
+        kind: PublicationKind::Executor,
     }
 }
 
@@ -517,6 +520,7 @@ mod tests {
             toolchains: toolchains.map(|t| t.iter().map(|s| s.to_string()).collect()),
             role: crate::fleet::MachineRole::General,
             publish_isolation: None,
+            publish_kinds: PublicationKind::PUBLISHER_DEFAULT.to_vec(),
         }
     }
 

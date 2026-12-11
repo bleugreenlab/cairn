@@ -58,7 +58,7 @@ pub(crate) const PROJECT_PUBLICATION_CONTRACT: ResourceContract = ResourceContra
     kind: ResourceKind::ProjectPublication,
     uri_template: "cairn://p/{project}/publish/{id}",
     name: "Publication",
-    description: "One publication: its commit, protocol, trigger, mode and state, and a row per target and leg with builder, builder kind, state and reason, times, asset hashes, artifact location, signer, verifier and log",
+    description: "One publication: its commit, protocol, trigger, mode and state; for a desktopRelease, its version and accepting request attempt; and a row per target and leg with builder, builder kind, state and reason, times, asset hashes, artifact location, signer, verifier and log",
     read_projections: NO_PROJECTIONS,
     related: PUBLICATION_RELATED,
     cross_actions: NO_CROSS_ACTIONS,

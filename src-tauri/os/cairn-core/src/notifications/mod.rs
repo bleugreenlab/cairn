@@ -114,6 +114,7 @@ pub enum NotificationKind {
     Tenet,
     PrReady,
     AgentFailed,
+    ReleaseFailed,
     AwaitingReview,
     Hold,
     /// A thread's message to the operator that states a default, open until
@@ -290,6 +291,7 @@ pub async fn read_project(
     let mut entries = derive::operator_messages(local, &project, since).await?;
     entries.extend(derive::stored(db, &project, view, since, now).await?);
     entries.extend(derive::holds(holds, &project));
+    entries.extend(derive::release_failures(local, &project, view, since).await?);
     derive::attach_headlines(db, &project, &mut entries).await;
     Ok(finish(entries, dismissals, since))
 }
@@ -303,7 +305,7 @@ pub(crate) fn finish(
     for entry in &mut entries {
         // A resolved entry stays resolved: that it was handled says more than
         // that the operator also closed it.
-        if entry.is_open() {
+        if entry.is_open() && entry.kind != NotificationKind::ReleaseFailed {
             if let Some(&at) = dismissals.get(&entry.key) {
                 entry.state = NotificationState::Dismissed;
                 entry.state_at = Some(at);

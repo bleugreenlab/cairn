@@ -62,6 +62,18 @@ fn candidate(orch: &Orchestrator, attempt: &RequestAttempt) -> Result<(), String
     if accepted.kind == RequestKind::SecretSlot {
         return Err("a secret_slot supply is its own effect; there is nothing to carry".into());
     }
+    // A claimed action may already have started its publication under this
+    // attempt's key; a carry's new attempt would start another.
+    let action = accepted
+        .fenced_command
+        .as_ref()
+        .and_then(|fenced| fenced.act.declaration.as_ref())
+        .is_some_and(|declared| declared.action.is_some());
+    if action && attempt.claim_id.is_some() {
+        return Err(
+            "a claimed declared action is recovered by its start key, never carried".into(),
+        );
+    }
     Ok(())
 }
 

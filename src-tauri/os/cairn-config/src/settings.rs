@@ -222,6 +222,7 @@ pub fn set_fleet(
         };
         let mut next = config.clone();
         next.carry_machine_roles(held_roles);
+        next.carry_publish_kinds(held.publish_kinds);
         next.colocated_build_root = held_build_root;
         next.host_memory_groups = held.host_memory_groups;
         next.machine_services = held.machine_services;

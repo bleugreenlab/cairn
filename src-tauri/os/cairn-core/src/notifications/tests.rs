@@ -9,6 +9,114 @@
 
 use super::*;
 
+#[tokio::test]
+async fn desktop_release_failure_stays_open_until_the_same_version_is_verified_public() {
+    let db = crate::storage::migrated_test_db("notif-release-failure").await;
+    db.execute_script(
+        "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+           VALUES ('p', 'default', 'Cairn', 'cairn', '/tmp/prj', 1, 1);
+         INSERT INTO publications (id, project_id, kind, trigger, mode, state, created_at, ended_at, act_id, version)
+           VALUES ('earlier', 'p', 'desktopRelease', 'accepted', 'live', 'settled', 1000, 2000, 'a1', '0.14.1'),
+                  ('failed', 'p', 'desktopRelease', 'accepted', 'live', 'settled', 3000, 4000, 'a2', '0.14.1'),
+                  ('shadow', 'p', 'desktopRelease', 'accepted', 'shadow', 'settled', 5000, 6000, 'a3', '0.14.1'),
+                  ('other', 'p', 'desktopRelease', 'accepted', 'live', 'settled', 7000, 8000, 'a4', '0.14.0'),
+                  ('retry', 'p', 'desktopRelease', 'accepted', 'live', 'running', 9000, NULL, 'a5', '0.14.1'),
+                  ('other-project', 'q', 'desktopRelease', 'accepted', 'live', 'settled', 9000, 10500, 'a6', '0.14.1'),
+                  ('executor', 'p', 'executor', 'manual', 'live', 'settled', 9000, 10500, NULL, NULL);
+         INSERT INTO publication_legs (publication_id, target, leg, seq, builder_kind, state, reason, ended_at)
+           VALUES ('earlier', 'all', 'verify', 2, 'fleet', 'succeeded', NULL, 2000),
+                  -- Published, then never read back: still not released.
+                  ('failed', 'all', 'publish', 1, 'fleet', 'succeeded', NULL, 3500),
+                  ('failed', 'all', 'verify', 2, 'fleet', 'failed', 'releases/latest is v0.14.0', 3600),
+                  ('shadow', 'aarch64-apple-darwin', 'build', 1, 'fleet', 'succeeded', NULL, 6000),
+                  ('other', 'all', 'verify', 2, 'fleet', 'succeeded', NULL, 8000),
+                  ('other-project', 'all', 'verify', 2, 'fleet', 'succeeded', NULL, 10500),
+                  ('retry', 'all', 'verify', 2, 'fleet', 'succeeded', NULL, 10000);",
+    )
+    .await
+    .unwrap();
+
+    let holds = HoldRegistry::default();
+    let now = RECENT_WINDOW_SECS + 10;
+    let dismissals = HashMap::from([("release_failed:failed".into(), now - 1)]);
+    let read = |view| read_project(&db, &db, &holds, "p", view, now, &dismissals);
+    let open = read(NotificationView::Open).await.unwrap();
+    let [failure] = open.as_slice() else {
+        panic!("expected only the failed live attempt, got {open:?}");
+    };
+    assert_eq!(failure.kind, NotificationKind::ReleaseFailed);
+    assert_eq!(failure.key, "release_failed:failed");
+    assert_eq!(failure.at, 4);
+    assert_eq!(failure.source_uri, "cairn://p/cairn/publish/failed");
+    assert_eq!(failure.state, NotificationState::Open);
+
+    db.execute(
+        "UPDATE publications SET state = 'settled', ended_at = 11000 WHERE id = 'retry'",
+        (),
+    )
+    .await
+    .unwrap();
+    assert!(read(NotificationView::Open).await.unwrap().is_empty());
+    let all = read(NotificationView::All).await.unwrap();
+    let [resolved] = all.as_slice() else {
+        panic!("expected only the resolved attempt, got {all:?}");
+    };
+    assert_eq!(resolved.key, failure.key);
+    assert_eq!(resolved.state, NotificationState::Resolved);
+    assert_eq!(resolved.state_at, Some(11));
+}
+
+#[test]
+fn release_failures_resolve_when_verified_or_superseded() {
+    use super::derive::{release_resolutions, ReleaseAttempt};
+    let attempt =
+        |id: &str, version: &str, rehearsal: bool, ended_at: i64, succeeded: bool| ReleaseAttempt {
+            id: id.into(),
+            version: version.into(),
+            rehearsal,
+            ended_at,
+            succeeded,
+        };
+    let resolved = |attempts: &[ReleaseAttempt], id: &str| {
+        release_resolutions(attempts)
+            .into_iter()
+            .find(|(failed, _)| failed.id == id)
+            .map(|(_, at)| at)
+            .expect("a failed attempt")
+    };
+    // A fails as a draft, then B (newer) is verified: A is superseded at B's
+    // verification, and a later retry of A (refused, superseded) changes nothing.
+    let superseded = [
+        attempt("a", "0.14.1", false, 1_000, false),
+        attempt("b", "0.14.2", false, 2_000, true),
+        attempt("a-retry", "0.14.1", false, 3_000, false),
+    ];
+    assert_eq!(resolved(&superseded, "a"), Some(2_000));
+    assert_eq!(resolved(&superseded, "a-retry"), Some(3_000));
+    // An older version verified later does not resolve a newer failure, nor
+    // does a successful rehearsal resolve a failed release.
+    let older = [
+        attempt("a", "0.14.2", false, 1_000, false),
+        attempt("b", "0.14.1", false, 2_000, true),
+        attempt("r", "0.14.2", true, 3_000, true),
+    ];
+    assert_eq!(resolved(&older, "a"), None);
+    // Versions compare by number, not text.
+    let numeric = [
+        attempt("a", "0.9.0", false, 1_000, false),
+        attempt("b", "0.10.0", false, 2_000, true),
+    ];
+    assert_eq!(resolved(&numeric, "a"), Some(2_000));
+    // A failed rehearsal stays open until a later rehearsal succeeds.
+    let rehearsals = [
+        attempt("r1", "0.14.1", true, 1_000, false),
+        attempt("r0", "0.14.1", true, 500, true),
+        attempt("r2", "0.14.1", true, 4_000, true),
+    ];
+    assert_eq!(resolved(&rehearsals, "r1"), Some(4_000));
+    assert_eq!(resolved(&rehearsals[..2], "r1"), None);
+}
+
 /// The frontend reads these names; a rename here is a contract break there.
 #[test]
 fn the_wire_shape_is_camel_case_with_snake_case_kinds() {

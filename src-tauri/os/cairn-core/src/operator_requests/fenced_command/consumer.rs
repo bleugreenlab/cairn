@@ -22,6 +22,11 @@
 //! while landing recovery still owns an unsettled publication, and otherwise
 //! discards the sealed branch.
 //!
+//! A declared `action` ([`perform_action`]) runs no cell at all: the primitive
+//! has rechecked the claim, including the declaration's digest, so dispatch
+//! resolves the commit the action names and starts it directly, and the start
+//! (or its refusal) is the attempt's one report.
+//!
 //! Every other act runs through [`perform_raw`]: once under the confinement it
 //! was filed with, and, when it was floored and its output shows a refusal of
 //! a tool that will not run inside any sandbox profile, once more from the
@@ -41,7 +46,7 @@ use cairn_common::executor_protocol::{
     ScratchWriteBackOutcome,
 };
 use cairn_common::requests::{
-    FencedCommandAcceptance, FencedCommandAct, FencedCommandExecutorReport,
+    DeclaredPublish, FencedCommandAcceptance, FencedCommandAct, FencedCommandExecutorReport,
     FencedCommandRefusedAttempt, FencedCommandReport, RequestAcceptance, RequestAttemptOutcome,
     RequestKind,
 };
@@ -121,6 +126,184 @@ fn lands(act: &FencedCommandAct) -> bool {
     act.declaration
         .as_ref()
         .is_some_and(|declared| declared.lands.is_some())
+}
+
+/// The project action a declared act starts in place of a command.
+fn action(act: &FencedCommandAct) -> Option<&DeclaredPublish> {
+    act.declaration.as_ref()?.action.as_ref()
+}
+
+/// What starting a declared action reaches beyond the report: the commit it
+/// publishes, and the publication actor.
+#[async_trait]
+pub(crate) trait ActionEffects: Send + Sync {
+    async fn release_commit(
+        &self,
+        orch: &Orchestrator,
+        project_id: &str,
+        version: &str,
+    ) -> Result<String, String>;
+    /// The release version `commit`'s `package.json` names: what a rehearsal
+    /// of the approved main snapshot rehearses.
+    async fn version_at(
+        &self,
+        orch: &Orchestrator,
+        project_id: &str,
+        commit: &str,
+    ) -> Result<String, String>;
+    /// Starts the publication and answers its address.
+    async fn start(
+        &self,
+        orch: &Orchestrator,
+        project_id: &str,
+        request: crate::publications::StartRequest,
+    ) -> Result<String, String>;
+    /// The address of the publication `start_key` already started, if any.
+    async fn started_by(
+        &self,
+        orch: &Orchestrator,
+        start_key: &str,
+    ) -> Result<Option<String>, String>;
+}
+
+/// The replay identity of a declared action: one per accepted attempt, so a
+/// restart that re-runs the action finds the publication it already started.
+pub(crate) fn action_start_key(attempt_id: &str) -> String {
+    format!("action:{attempt_id}")
+}
+
+struct LiveAction;
+
+#[async_trait]
+impl ActionEffects for LiveAction {
+    async fn release_commit(
+        &self,
+        orch: &Orchestrator,
+        project_id: &str,
+        version: &str,
+    ) -> Result<String, String> {
+        declared::resolve_release_commit(orch, project_id, version).await
+    }
+
+    async fn version_at(
+        &self,
+        orch: &Orchestrator,
+        project_id: &str,
+        commit: &str,
+    ) -> Result<String, String> {
+        declared::version_at(orch, project_id, commit).await
+    }
+
+    async fn start(
+        &self,
+        orch: &Orchestrator,
+        project_id: &str,
+        request: crate::publications::StartRequest,
+    ) -> Result<String, String> {
+        operator_requests::chain::start_publication(orch, project_id, request).await
+    }
+
+    async fn started_by(
+        &self,
+        orch: &Orchestrator,
+        start_key: &str,
+    ) -> Result<Option<String>, String> {
+        operator_requests::chain::started_by(orch, start_key).await
+    }
+}
+
+/// What one pass of a declared action found or did.
+enum ActionStart {
+    Started(String),
+    NotStarted(String),
+    /// Whether the start happened could not be read.
+    Unknown(String),
+}
+
+/// Start a declared action once, under this attempt, and report what
+/// happened: `Done` with the publication's address when it started, `Failed`
+/// with the reason when nothing was started, `Inconclusive` when the start's
+/// record could not be read. It first asks whether this attempt's key already
+/// started one, so a dispatch and a restart's recovery both run it, and a
+/// replay reports the publication the first pass started.
+pub(crate) async fn perform_action(
+    orch: &Orchestrator,
+    accepted: &FencedCommandAcceptance,
+    attempt_id: &str,
+    effects: &dyn ActionEffects,
+) -> ConsumerReport {
+    let act = &accepted.act;
+    let key = action_start_key(attempt_id);
+    let mut report = empty_report(attempt_id);
+    let start = async {
+        let action = action(act).ok_or("the act declares no action")?;
+        // A rehearsal of main builds the snapshot the card was approved at,
+        // at the version it names; a release builds its tag or accepted bump.
+        let (commit, version) = if declared::rehearses_main(action) {
+            let snapshot = act
+                .declaration
+                .as_ref()
+                .map(|declared| declared.defined_by_commit.clone())
+                .ok_or("the act declares no action")?;
+            let version = effects.version_at(orch, &act.project_id, &snapshot).await?;
+            (snapshot, version)
+        } else {
+            let commit = effects
+                .release_commit(orch, &act.project_id, &action.version)
+                .await?;
+            (commit, action.version.clone())
+        };
+        let request = crate::publications::StartRequest {
+            kind: Some(action.kind.clone()),
+            commit: Some(commit),
+            version: Some(version),
+            act_id: Some(attempt_id.to_string()),
+            trigger: "accepted".into(),
+            requested_by: Some("operator".into()),
+            rehearsal: action.rehearsal,
+            start_key: Some(key.clone()),
+            ..Default::default()
+        };
+        effects.start(orch, &act.project_id, request).await
+    };
+    let started = match effects.started_by(orch, &key).await {
+        Err(error) => ActionStart::Unknown(error),
+        Ok(Some(uri)) => ActionStart::Started(uri),
+        Ok(None) => match start.await {
+            Ok(uri) => ActionStart::Started(uri),
+            // A start that inserted its row and then failed still started.
+            Err(reason) => match effects.started_by(orch, &key).await {
+                Ok(Some(uri)) => ActionStart::Started(uri),
+                Ok(None) => ActionStart::NotStarted(reason),
+                Err(error) => ActionStart::Unknown(format!(
+                    "{reason}; whether it started could not be read: {error}"
+                )),
+            },
+        },
+    };
+    let outcome = match started {
+        ActionStart::Started(uri) => {
+            report.ran = true;
+            report.output = format!("started {uri}");
+            RequestAttemptOutcome::Done
+        }
+        ActionStart::NotStarted(reason) => {
+            report.detail = Some(format!("nothing was started: {reason}"));
+            RequestAttemptOutcome::Failed
+        }
+        ActionStart::Unknown(error) => {
+            report.detail = Some(format!(
+                "could not tell whether the publication started: {error}"
+            ));
+            RequestAttemptOutcome::Inconclusive
+        }
+    };
+    ConsumerReport {
+        outcome,
+        document: serde_json::to_value(&report).unwrap_or_default(),
+        settled: true,
+        built_commit: None,
+    }
 }
 
 /// What a cell outcome says about the command, reduced to what the report
@@ -1391,6 +1574,21 @@ impl FencedCommandConsumer {
             if self.running.lock().unwrap().contains(&attempt_id) {
                 continue;
             }
+            // A declared action is never sent to a machine, so it never has a
+            // cell to follow nor a grant mark; carrying it would mint a new
+            // attempt, and with it a new start key. Its own key answers
+            // whether it started: recovery reports that start, or runs it.
+            if attempt
+                .acceptance
+                .fenced_command
+                .as_ref()
+                .is_some_and(|fenced| action(&fenced.act).is_some())
+            {
+                if let Err(error) = self.recover_action(orch, &attempt).await {
+                    first_error.get_or_insert(format!("attempt {attempt_id}: {error}"));
+                }
+                continue;
+            }
             // An attempt no machine was ever sent has no cell to follow and
             // no account to wait for: it is carried or reopened, never made
             // inconclusive by an account that does not list it.
@@ -1474,6 +1672,31 @@ impl FencedCommandConsumer {
             }
         }
         first_error.map_or(Ok(()), Err)
+    }
+
+    /// A claimed declared action whose report never landed: run it again
+    /// under the same attempt, which reports the publication its key already
+    /// started or, when the first pass stopped before inserting, starts it.
+    async fn recover_action(
+        &self,
+        orch: &Orchestrator,
+        attempt: &cairn_common::requests::RequestAttempt,
+    ) -> Result<(), String> {
+        let attempt_id = attempt.acceptance.attempt_id.clone();
+        let adapter = orch.operator_requests.consumer(KIND)?;
+        let context = operator_requests::recover_claimed_request(
+            orch,
+            &attempt.authorization_event_id,
+            &attempt.acceptance,
+            adapter,
+        )
+        .await?;
+        let accepted = accepted(&attempt.acceptance)?;
+        self.running.lock().unwrap().insert(attempt_id.clone());
+        let report = perform_action(orch, accepted, &attempt_id, &LiveAction).await;
+        let reported = context.report(orch, &receipt_id(&attempt_id), report).await;
+        self.running.lock().unwrap().remove(&attempt_id);
+        reported
     }
 }
 
@@ -1615,6 +1838,23 @@ impl RequestConsumer for FencedCommandConsumer {
         let acceptance = context.acceptance().clone();
         let attempt_id = acceptance.attempt_id.clone();
         let accepted = accepted(&acceptance)?.clone();
+        if action(&accepted.act).is_some() {
+            self.running.lock().unwrap().insert(attempt_id.clone());
+            let running = self.running.clone();
+            let orch = orch.clone();
+            let context = context.clone();
+            cairn_common::task::spawn(async move {
+                let report = perform_action(&orch, &accepted, &attempt_id, &LiveAction).await;
+                if let Err(error) = context
+                    .report(&orch, &receipt_id(&attempt_id), report)
+                    .await
+                {
+                    tracing::warn!(attempt = %attempt_id, %error, "fenced_command action outcome could not be reported");
+                }
+                running.lock().unwrap().remove(&attempt_id);
+            });
+            return Ok(());
+        }
         let name = crate::fleet::management::public_name(orch, &accepted.act.executor_id);
         let prepared = async {
             let repository = crate::mcp::handlers::branch::project_repository_path(

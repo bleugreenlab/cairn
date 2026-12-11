@@ -7664,6 +7664,7 @@ pub(super) fn fleet_entry_at(
             drain_state: Default::default(),
             update_hold: false,
             machine_role: MachineRole::General,
+            publish_kinds: PublicationKind::PUBLISHER_DEFAULT.to_vec(),
             model_residents: Vec::new(),
             identity: identity.clone(),
             advertisement: Arc::new(ExecutorAdvertisement {
@@ -10452,7 +10453,10 @@ fn isolation(verdict: PublishIsolationVerdict, age_ms: u64) -> PublishIsolationE
 fn publication_leg(publisher_required: bool) -> CellRequest {
     let mut request = spillable_request();
     request.placement_work_class = PlacementWorkClass::ReviewChecks;
-    request.publication = Some(PublicationCustody { publisher_required });
+    request.publication = Some(PublicationCustody {
+        publisher_required,
+        kind: PublicationKind::Executor,
+    });
     request
 }
 
@@ -10525,6 +10529,73 @@ fn a_secret_bearing_leg_goes_only_to_a_freshly_measured_publisher() {
             }
         }
     }
+}
+
+/// A publisher takes only the publication kinds it was enrolled for, a pin
+/// included: the desktop release account is never offered an executor leg,
+/// nor a default publisher a desktop release. The right kind still needs a
+/// fresh PASS.
+#[test]
+fn a_publisher_takes_only_the_publication_kinds_it_was_enrolled_for() {
+    let stale = PUBLISH_ISOLATION_STALE_AFTER_MS + 60_000;
+    let leg = |kind: PublicationKind, pinned: bool| {
+        let mut request = publication_leg(true);
+        request.publication = Some(PublicationCustody {
+            publisher_required: true,
+            kind,
+        });
+        if pinned {
+            request.pinned_executor_id = Some("sp1".into());
+        }
+        request
+    };
+    let publisher = |kinds: Vec<PublicationKind>, age_ms: u64| {
+        let mut connections = busy_home_and_idle_remote(MachineRole::PublishOnly);
+        let entry = connections.get_mut("sp1").unwrap();
+        entry.publish_kinds = kinds;
+        Arc::make_mut(&mut entry.advertisement)
+            .capabilities
+            .publish_isolation = Some(isolation(PublishIsolationVerdict::Pass, age_ms));
+        connections
+    };
+    let rejection = |connections: &HashMap<String, ExecutorConnectionState>,
+                     request: &CellRequest| {
+        candidate_rejection(&connections["sp1"], PlacementScope::of(request), NOW)
+    };
+    let cases = [
+        (
+            vec![PublicationKind::DesktopRelease],
+            PublicationKind::Executor,
+            "publishes desktopRelease, not executor",
+        ),
+        (
+            PublicationKind::PUBLISHER_DEFAULT.to_vec(),
+            PublicationKind::DesktopRelease,
+            "publishes executor, toolPin, not desktopRelease",
+        ),
+    ];
+    for (kinds, kind, why) in cases {
+        let connections = publisher(kinds.clone(), 4 * 60_000);
+        for pinned in [false, true] {
+            let reason = rejection(&connections, &leg(kind, pinned));
+            assert!(
+                matches!(&reason, Some(PlacementRejectionReason::NotPublishEligible { why: got }) if got == why),
+                "{kinds:?} {kind:?} pinned={pinned}: {reason:?}"
+            );
+        }
+    }
+
+    let desktop = vec![PublicationKind::DesktopRelease];
+    let fresh = publisher(desktop.clone(), 4 * 60_000);
+    assert_eq!(
+        rejection(&fresh, &leg(PublicationKind::DesktopRelease, false)),
+        None
+    );
+    let stale = publisher(desktop, stale);
+    assert!(matches!(
+        rejection(&stale, &leg(PublicationKind::DesktopRelease, false)),
+        Some(PlacementRejectionReason::NotPublishEligible { why }) if why.contains("stale")
+    ));
 }
 
 /// An executor started as a publisher (it advertises a verdict) under any

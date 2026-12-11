@@ -132,7 +132,18 @@ async fn deliver(orch: &Orchestrator, intent: &RequestOutbox) -> Result<(), Stri
                 )),
             }
         }
-        "chain" => super::chain::process(orch, payload_str(intent, "parent_attempt_id")?).await,
+        "chain" => {
+            // A wake written before `then` became a list names no ordinal:
+            // its parent's only chain.
+            let ordinal = match intent.payload.get("ordinal") {
+                None => 0,
+                Some(ordinal) => ordinal
+                    .as_u64()
+                    .and_then(|ordinal| u32::try_from(ordinal).ok())
+                    .ok_or("request outbox chain intent has a malformed ordinal")?,
+            };
+            super::chain::process(orch, payload_str(intent, "parent_attempt_id")?, ordinal).await
+        }
         other => Err(format!("unknown request outbox kind '{other}'")),
     }
 }

@@ -249,8 +249,83 @@ pub struct DeclaredAct {
     pub declaration_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lands: Option<DeclaredLands>,
+    /// What follows the landing under the same acceptance, in order. Each
+    /// element is its own chain, independent of the others.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub then: Option<RequestKind>,
+    pub then: Option<ThenList<DeclaredThen>>,
+    /// A declaration whose body is a project action rather than a command:
+    /// nothing runs on a machine, and acceptance calls the action directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<DeclaredPublish>,
+}
+
+/// One element of a declared act's `then`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DeclaredThen {
+    /// Rebuild and reinstall the desktop app at exactly the landed commit.
+    Rebuild,
+    /// Start the project's publication of this kind at the landed commit.
+    Publish(DeclaredPublish),
+}
+
+impl DeclaredThen {
+    pub fn chain_kind(&self) -> ChainKind {
+        match self {
+            Self::Rebuild => ChainKind::Rebuild,
+            Self::Publish(_) => ChainKind::Publication,
+        }
+    }
+}
+
+/// A project publication a declared act starts, its version resolved from the
+/// act's params (`0.14.1`, never `{version}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeclaredPublish {
+    /// The publication kind; only `desktopRelease` is declared today.
+    pub kind: String,
+    pub version: String,
+    /// A shadow-mode rehearsal that publishes nothing. Omitted when false, so
+    /// acts frozen before the flag existed encode as they did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rehearsal: bool,
+}
+
+/// A `then` as configuration and frozen acts write it: one value or a list.
+/// A single element encodes as the bare value, so an act that chains only a
+/// rebuild encodes byte-for-byte as it did before `then` became a list, and
+/// the declaration digests and act trailers already on the default branch
+/// still match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThenList<T>(pub Vec<T>);
+
+impl<T: Serialize> Serialize for ThenList<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0.as_slice() {
+            [one] => one.serialize(serializer),
+            many => many.serialize(serializer),
+        }
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for ThenList<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr<T> {
+            Many(Vec<T>),
+            One(T),
+        }
+        match Repr::deserialize(deserializer).map_err(|_| {
+            serde::de::Error::custom(
+                "`then` is `rebuild` or `{publish: {kind, version}}`, or a list of them",
+            )
+        })? {
+            Repr::Many(many) => Ok(Self(many)),
+            Repr::One(one) => Ok(Self(vec![one])),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -646,19 +721,54 @@ pub enum ChainState {
     Refused,
 }
 
+/// What one element of a parent's `then` chains into: a request of that kind,
+/// or a project publication the chain starts itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChainKind {
+    Rebuild,
+    Publication,
+}
+
+impl ChainKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rebuild => "rebuild",
+            Self::Publication => "publication",
+        }
+    }
+
+    /// The request kind a chain of this kind files and accepts, if it files
+    /// one; a publication chain files no request.
+    pub fn request_kind(self) -> Option<RequestKind> {
+        match self {
+            Self::Rebuild => Some(RequestKind::Rebuild),
+            Self::Publication => None,
+        }
+    }
+}
+
 /// What a request's read shows of a chain one of its attempts started: the
-/// request it filed and how the chain ended. A read projection only; the
-/// authority stays with the chain row and the chained acceptance.
+/// request it filed or the publication it started, and how the chain ended. A
+/// read projection only; the authority stays with the chain row and the
+/// chained acceptance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestChainLink {
     pub parent_attempt_id: String,
-    pub kind: RequestKind,
+    /// The element of the parent's `then` this chain follows.
+    #[serde(default)]
+    pub ordinal: u32,
+    pub kind: ChainKind,
     /// The commit the parent's verified report landed.
     pub commit: String,
     pub state: ChainState,
     pub deadline_unix_ms: i64,
     /// The chained request's `cairn://requests/{n}`, once it is filed.
     pub child_request_uri: Option<String>,
+    /// The publication a publication chain started
+    /// (`cairn://p/<project>/publish/<id>`).
+    #[serde(default)]
+    pub child_uri: Option<String>,
     pub refusal: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

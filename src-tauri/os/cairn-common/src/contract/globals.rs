@@ -259,6 +259,7 @@ pub(crate) const EXECUTORS_CONTRACT: ResourceContract =
                     EXECUTOR_DISPLAY_NAME,
                     EXECUTOR_EXTRA_SSH_ARGS,
                     EXECUTOR_ROLE,
+                    EXECUTOR_PUBLISH_KINDS,
                 ],
                 label: "enroll a machine",
                 example: r#"write({changes:[{target:"cairn://executors",mode:"create",payload:{host:"bglab-ub.local",sshUser:"mitch"}}]})"#,

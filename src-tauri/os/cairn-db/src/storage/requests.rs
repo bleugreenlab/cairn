@@ -203,22 +203,23 @@ async fn get_conn(conn: &TrackedConnection, request: &str) -> DbResult<Option<Op
     }
     drop(rows);
     for attempt in &out.attempts {
-        let Some(chain) = chain_conn(conn, &attempt.id).await? else {
-            continue;
-        };
-        let child_request_uri = match &chain.child_request_id {
-            Some(child) => Some(request_uri_conn(conn, child).await?),
-            None => None,
-        };
-        out.chains.push(RequestChainLink {
-            parent_attempt_id: chain.parent_attempt_id,
-            kind: chain.kind,
-            commit: chain.commit,
-            state: chain.state,
-            deadline_unix_ms: chain.deadline_unix_ms,
-            child_request_uri,
-            refusal: chain.refusal,
-        });
+        for chain in chains_conn(conn, &attempt.id).await? {
+            let child_request_uri = match &chain.child_request_id {
+                Some(child) => Some(request_uri_conn(conn, child).await?),
+                None => None,
+            };
+            out.chains.push(RequestChainLink {
+                parent_attempt_id: chain.parent_attempt_id,
+                ordinal: chain.ordinal,
+                kind: chain.kind,
+                commit: chain.commit,
+                state: chain.state,
+                deadline_unix_ms: chain.deadline_unix_ms,
+                child_request_uri,
+                child_uri: chain.child_uri,
+                refusal: chain.refusal,
+            });
+        }
     }
     Ok(Some(out))
 }
@@ -1767,11 +1768,10 @@ async fn chained_provenance(conn: &TrackedConnection, a: &RequestAcceptance) -> 
         return Ok(());
     };
     parent_provenance(conn, a, from).await?;
-    let chain = chain_conn(conn, &from.parent_attempt_id).await?;
+    let chain = request_chain_conn(conn, &from.parent_attempt_id, a.kind).await?;
     if chain.as_ref().is_none_or(|chain| {
         chain.state != ChainState::Accepted
             || chain.child_attempt_id.as_deref() != Some(a.attempt_id.as_str())
-            || chain.kind != a.kind
             || a.candidate_commit.as_deref() != Some(chain.commit.as_str())
     }) {
         return Err(error(
@@ -2563,19 +2563,24 @@ pub async fn done_attempts_since(
 /// the chained acceptance. Past it, the chained request is an ordinary card.
 pub const CHAIN_WINDOW_MS: i64 = 30 * 60 * 1000;
 
-pub use cairn_common::requests::ChainState;
+pub use cairn_common::requests::{ChainKind, ChainState};
 
-/// One parent attempt's chain into the request its bound act names as `then`.
+/// One element of a parent attempt's `then`: a chain into the request of that
+/// kind, or into the publication it starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestChain {
     pub parent_attempt_id: String,
-    pub kind: RequestKind,
+    /// The element's index in the parent's `then`.
+    pub ordinal: u32,
+    pub kind: ChainKind,
     /// The commit the parent's verified report landed.
     pub commit: String,
     pub deadline_unix_ms: i64,
     pub state: ChainState,
     pub child_request_id: Option<String>,
     pub child_attempt_id: Option<String>,
+    /// The publication a publication chain started.
+    pub child_uri: Option<String>,
     pub refusal: Option<String>,
     /// The parent requesters' wake destinations, one chained contribution each.
     pub wake_destinations: Vec<String>,
@@ -2591,50 +2596,106 @@ pub enum ChainSettlement {
     Satisfied {
         attempt_id: String,
     },
+    /// A publication chain started its publication, at this address.
+    Started {
+        child_uri: String,
+    },
 }
 
-const CHAIN_COLUMNS: &str = "parent_attempt_id,kind,commit_id,deadline_unix_ms,state,child_request_id,child_attempt_id,refusal,wake_destinations_json,created_at";
+const CHAIN_COLUMNS: &str = "parent_attempt_id,ordinal,kind,commit_id,deadline_unix_ms,state,child_request_id,child_attempt_id,child_uri,refusal,wake_destinations_json,created_at";
 
 fn chain_row(r: &crate::turso::Row) -> DbResult<RequestChain> {
     Ok(RequestChain {
         parent_attempt_id: r.text(0)?,
-        kind: word(&r.text(1)?)?,
-        commit: r.text(2)?,
-        deadline_unix_ms: r.i64(3)?,
-        state: word(&r.text(4)?)?,
-        child_request_id: r.opt_text(5)?,
-        child_attempt_id: r.opt_text(6)?,
-        refusal: r.opt_text(7)?,
-        wake_destinations: decode(&r.text(8)?)?,
-        created_at: r.i64(9)?,
+        ordinal: u32::try_from(r.i64(1)?).map_err(|_| error("a chain ordinal is negative"))?,
+        kind: word(&r.text(2)?)?,
+        commit: r.text(3)?,
+        deadline_unix_ms: r.i64(4)?,
+        state: word(&r.text(5)?)?,
+        child_request_id: r.opt_text(6)?,
+        child_attempt_id: r.opt_text(7)?,
+        child_uri: r.opt_text(8)?,
+        refusal: r.opt_text(9)?,
+        wake_destinations: decode(&r.text(10)?)?,
+        created_at: r.i64(11)?,
     })
 }
 
-async fn chain_conn(conn: &TrackedConnection, parent: &str) -> DbResult<Option<RequestChain>> {
+async fn chain_conn(
+    conn: &TrackedConnection,
+    parent: &str,
+    ordinal: u32,
+) -> DbResult<Option<RequestChain>> {
     let mut rows = conn
         .query(
-            format!("SELECT {CHAIN_COLUMNS} FROM request_chains WHERE parent_attempt_id=?1"),
-            params![parent],
+            format!("SELECT {CHAIN_COLUMNS} FROM request_chains WHERE parent_attempt_id=?1 AND ordinal=?2"),
+            params![parent, i64::from(ordinal)],
         )
         .await?;
     rows.next().await?.as_ref().map(chain_row).transpose()
 }
 
-pub async fn get_chain(db: &LocalDb, parent: &str) -> DbResult<Option<RequestChain>> {
+/// Every chain one parent attempt started, in its `then` order.
+async fn chains_conn(conn: &TrackedConnection, parent: &str) -> DbResult<Vec<RequestChain>> {
+    let mut rows = conn
+        .query(
+            format!("SELECT {CHAIN_COLUMNS} FROM request_chains WHERE parent_attempt_id=?1 ORDER BY ordinal"),
+            params![parent],
+        )
+        .await?;
+    let mut out = vec![];
+    while let Some(r) = rows.next().await? {
+        out.push(chain_row(&r)?);
+    }
+    Ok(out)
+}
+
+/// The parent's chain that files and accepts requests of `kind`. A `then`
+/// names each kind at most once (config validation), so there is one.
+async fn request_chain_conn(
+    conn: &TrackedConnection,
+    parent: &str,
+    kind: RequestKind,
+) -> DbResult<Option<RequestChain>> {
+    Ok(chains_conn(conn, parent)
+        .await?
+        .into_iter()
+        .find(|chain| chain.kind.request_kind() == Some(kind)))
+}
+
+pub async fn get_chain(db: &LocalDb, parent: &str, ordinal: u32) -> DbResult<Option<RequestChain>> {
     let parent = parent.to_string();
     db.read(move |conn| {
         let parent = parent.clone();
-        Box::pin(async move { chain_conn(conn, &parent).await })
+        Box::pin(async move { chain_conn(conn, &parent, ordinal).await })
     })
     .await
 }
 
-/// The kind an acceptance's bound act chains into, when it names one.
-fn chained_kind(a: &RequestAcceptance) -> Option<RequestKind> {
+pub async fn get_chains(db: &LocalDb, parent: &str) -> DbResult<Vec<RequestChain>> {
+    let parent = parent.to_string();
+    db.read(move |conn| {
+        let parent = parent.clone();
+        Box::pin(async move { chains_conn(conn, &parent).await })
+    })
+    .await
+}
+
+/// What an acceptance's bound act chains into, in its `then` order.
+fn chained_kinds(a: &RequestAcceptance) -> Vec<ChainKind> {
     if a.kind != RequestKind::FencedCommand {
-        return None;
+        return vec![];
     }
-    a.fenced_command.as_ref()?.act.declaration.as_ref()?.then
+    a.fenced_command
+        .as_ref()
+        .and_then(|fenced| fenced.act.declaration.as_ref())
+        .and_then(|declared| declared.then.as_ref())
+        .map(|then| then.0.iter().map(DeclaredThen::chain_kind).collect())
+        .unwrap_or_default()
+}
+
+fn chain_wake(parent: &str, ordinal: u32) -> Value {
+    json!({"parent_attempt_id": parent, "ordinal": ordinal})
 }
 
 /// The commit an attempt's settled `Done` receipt names as built.
@@ -2697,7 +2758,10 @@ async fn parent_provenance(
     if parent.binding.digest != from.parent_binding_digest {
         return Err(refuse("the parent's binding digest differs"));
     }
-    if chained_kind(&parent) != Some(a.kind) {
+    if !chained_kinds(&parent)
+        .iter()
+        .any(|kind| kind.request_kind() == Some(a.kind))
+    {
         return Err(refuse(&format!(
             "the parent's bound act does not name {} as its then",
             a.kind.as_str()
@@ -2736,20 +2800,22 @@ async fn parent_provenance(
     Ok(())
 }
 
-/// A parent act whose bound declaration names `then` yields its chain here,
-/// inside the transaction that stores its verified `Done` report. The table
-/// holds one row per parent attempt and one per (kind, commit), so a second
-/// `Done` on a commit that already chained writes nothing: the retry of a
-/// chain is its ordinary card, never a second chain.
+/// A parent act whose bound declaration names `then` yields one chain per
+/// element here, inside the transaction that stores its verified `Done`
+/// report. The table holds one row per (parent attempt, element) and one per
+/// (kind, commit), so a second `Done` on a commit that already chained writes
+/// nothing: the retry of a chain is its ordinary card or declared act, never
+/// a second chain.
 async fn record_chain(
     conn: &TrackedConnection,
     a: &RequestAttempt,
     report: &Value,
     now: i64,
 ) -> DbResult<()> {
-    let Some(kind) = chained_kind(&a.acceptance) else {
+    let kinds = chained_kinds(&a.acceptance);
+    if kinds.is_empty() {
         return Ok(());
-    };
+    }
     let Some(commit) = report
         .get("builtCommit")
         .and_then(Value::as_str)
@@ -2763,30 +2829,33 @@ async fn record_chain(
             destinations.insert(c.wake_destination);
         }
     }
-    let destinations: Vec<String> = destinations.into_iter().collect();
-    let inserted = conn
-        .execute(
-            "INSERT OR IGNORE INTO request_chains(parent_attempt_id,kind,commit_id,deadline_unix_ms,state,wake_destinations_json,created_at,updated_at) VALUES(?1,?2,?3,?4,'pending',?5,?6,?6)",
-            params![
-                a.id.clone(),
-                kind.as_str(),
-                commit,
-                now.saturating_mul(1000).saturating_add(CHAIN_WINDOW_MS),
-                encode(&destinations)?,
-                now
-            ],
-        )
-        .await?;
-    if inserted > 0 {
-        enqueue(
-            conn,
-            &a.acceptance.request_ids[0],
-            "chain",
-            None,
-            json!({"parent_attempt_id":a.id}),
-            now,
-        )
-        .await?;
+    let destinations = encode(&destinations.into_iter().collect::<Vec<String>>())?;
+    for (ordinal, kind) in (0u32..).zip(kinds) {
+        let inserted = conn
+            .execute(
+                "INSERT OR IGNORE INTO request_chains(parent_attempt_id,ordinal,kind,commit_id,deadline_unix_ms,state,wake_destinations_json,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,'pending',?6,?7,?7)",
+                params![
+                    a.id.clone(),
+                    i64::from(ordinal),
+                    kind.as_str(),
+                    commit,
+                    now.saturating_mul(1000).saturating_add(CHAIN_WINDOW_MS),
+                    destinations.clone(),
+                    now
+                ],
+            )
+            .await?;
+        if inserted > 0 {
+            enqueue(
+                conn,
+                &a.acceptance.request_ids[0],
+                "chain",
+                None,
+                chain_wake(&a.id, ordinal),
+                now,
+            )
+            .await?;
+        }
     }
     Ok(())
 }
@@ -2800,22 +2869,23 @@ async fn wake_pending_chains(
 ) -> DbResult<()> {
     let mut rows = conn
         .query(
-            "SELECT c.parent_attempt_id,(SELECT MIN(m.request_id) FROM request_attempt_members m WHERE m.attempt_id=c.parent_attempt_id) FROM request_chains c WHERE c.state='pending' AND c.kind=?1 ORDER BY c.parent_attempt_id",
+            "SELECT c.parent_attempt_id,(SELECT MIN(m.request_id) FROM request_attempt_members m WHERE m.attempt_id=c.parent_attempt_id),c.ordinal FROM request_chains c WHERE c.state='pending' AND c.kind=?1 ORDER BY c.parent_attempt_id,c.ordinal",
             params![kind.as_str()],
         )
         .await?;
     let mut pending = vec![];
     while let Some(r) = rows.next().await? {
-        pending.push((r.text(0)?, r.text(1)?));
+        pending.push((r.text(0)?, r.text(1)?, r.i64(2)?));
     }
     drop(rows);
-    for (parent, request) in pending {
+    for (parent, request, ordinal) in pending {
+        let ordinal = u32::try_from(ordinal).map_err(|_| error("a chain ordinal is negative"))?;
         enqueue(
             conn,
             &request,
             "chain",
             None,
-            json!({"parent_attempt_id":parent}),
+            chain_wake(&parent, ordinal),
             now,
         )
         .await?;
@@ -2832,25 +2902,19 @@ pub async fn wake_expired_chains(db: &LocalDb, now_ms: i64, now: i64) -> DbResul
         Box::pin(async move {
             let mut rows = conn
                 .query(
-                    "SELECT c.parent_attempt_id,(SELECT MIN(m.request_id) FROM request_attempt_members m WHERE m.attempt_id=c.parent_attempt_id) FROM request_chains c WHERE c.state='pending' AND c.deadline_unix_ms<=?1 AND NOT EXISTS(SELECT 1 FROM request_outbox o WHERE o.kind='chain' AND o.delivered_at IS NULL AND json_extract(o.payload_json,'$.parent_attempt_id')=c.parent_attempt_id) ORDER BY c.parent_attempt_id LIMIT 64",
+                    "SELECT c.parent_attempt_id,(SELECT MIN(m.request_id) FROM request_attempt_members m WHERE m.attempt_id=c.parent_attempt_id),c.ordinal FROM request_chains c WHERE c.state='pending' AND c.deadline_unix_ms<=?1 AND NOT EXISTS(SELECT 1 FROM request_outbox o WHERE o.kind='chain' AND o.delivered_at IS NULL AND json_extract(o.payload_json,'$.parent_attempt_id')=c.parent_attempt_id AND COALESCE(json_extract(o.payload_json,'$.ordinal'),0)=c.ordinal) ORDER BY c.parent_attempt_id,c.ordinal LIMIT 64",
                     params![now_ms],
                 )
                 .await?;
             let mut due = vec![];
             while let Some(r) = rows.next().await? {
-                due.push((r.text(0)?, r.text(1)?));
+                due.push((r.text(0)?, r.text(1)?, r.i64(2)?));
             }
             drop(rows);
-            for (parent, request) in &due {
-                enqueue(
-                    conn,
-                    request,
-                    "chain",
-                    None,
-                    json!({"parent_attempt_id":parent}),
-                    now,
-                )
-                .await?;
+            for (parent, request, ordinal) in &due {
+                let ordinal =
+                    u32::try_from(*ordinal).map_err(|_| error("a chain ordinal is negative"))?;
+                enqueue(conn, request, "chain", None, chain_wake(parent, ordinal), now).await?;
             }
             Ok(due.len())
         })
@@ -2868,6 +2932,7 @@ pub async fn wake_expired_chains(db: &LocalDb, now_ms: i64, now: i64) -> DbResul
 pub async fn file_chained_request(
     db: &LocalDb,
     parent: &str,
+    ordinal: u32,
     input: &NormalizedRequest,
     now: i64,
 ) -> DbResult<String> {
@@ -2876,7 +2941,7 @@ pub async fn file_chained_request(
     db.exclusive(move |conn| {
         let (parent, input) = (parent.clone(), input.clone());
         Box::pin(async move {
-            let chain = chain_conn(conn, &parent)
+            let chain = chain_conn(conn, &parent, ordinal)
                 .await?
                 .ok_or_else(|| error("no chain exists for this attempt"))?;
             if let Some(child) = chain.child_request_id {
@@ -2885,7 +2950,7 @@ pub async fn file_chained_request(
             if chain.state != ChainState::Pending {
                 return Err(error("a settled chain files nothing"));
             }
-            if input.kind != chain.kind {
+            if chain.kind.request_kind() != Some(input.kind) {
                 return Err(error("the chained filing names another kind than its chain"));
             }
             let event = text(
@@ -2947,8 +3012,8 @@ pub async fn file_chained_request(
             }
             let child = child.ok_or_else(|| error("the parent has no requester to chain for"))?;
             conn.execute(
-                "UPDATE request_chains SET child_request_id=?2,updated_at=?3 WHERE parent_attempt_id=?1 AND child_request_id IS NULL",
-                params![parent, child.clone(), now],
+                "UPDATE request_chains SET child_request_id=?2,updated_at=?3 WHERE parent_attempt_id=?1 AND ordinal=?4 AND child_request_id IS NULL",
+                params![parent, child.clone(), now, i64::from(ordinal)],
             )
             .await?;
             Ok(child)
@@ -2960,10 +3025,12 @@ pub async fn file_chained_request(
 /// Ends a pending chain without a chained acceptance, and wakes whoever its
 /// end concerns: the chained request's askers, or the parent's when nothing
 /// was filed. A satisfied chain marks its own contributions satisfied by the
-/// attempt that built the commit, so its card closes rather than asking again.
+/// attempt that built the commit, so its card closes rather than asking again;
+/// a started publication chain records the publication's address.
 pub async fn settle_chain(
     db: &LocalDb,
     parent: &str,
+    ordinal: u32,
     settlement: ChainSettlement,
     now: i64,
 ) -> DbResult<RequestChain> {
@@ -2971,7 +3038,8 @@ pub async fn settle_chain(
     db.exclusive(move |conn| {
         let (parent, settlement) = (parent.clone(), settlement.clone());
         Box::pin(async move {
-            let chain = chain_conn(conn, &parent)
+            let ordinal_key = i64::from(ordinal);
+            let chain = chain_conn(conn, &parent, ordinal)
                 .await?
                 .ok_or_else(|| error("no chain exists for this attempt"))?;
             if chain.state != ChainState::Pending {
@@ -2990,8 +3058,21 @@ pub async fn settle_chain(
                         return Err(error("a refused chain names its reason"));
                     }
                     conn.execute(
-                        "UPDATE request_chains SET state='refused',refusal=?2,updated_at=?3 WHERE parent_attempt_id=?1 AND state='pending'",
-                        params![parent.clone(), reason, now],
+                        "UPDATE request_chains SET state='refused',refusal=?2,updated_at=?3 WHERE parent_attempt_id=?1 AND ordinal=?4 AND state='pending'",
+                        params![parent.clone(), reason, now, ordinal_key],
+                    )
+                    .await?;
+                }
+                ChainSettlement::Started { child_uri } => {
+                    if chain.kind != ChainKind::Publication {
+                        return Err(error("only a publication chain starts a publication"));
+                    }
+                    if !nonblank(&child_uri) {
+                        return Err(error("a started publication chain names its publication"));
+                    }
+                    conn.execute(
+                        "UPDATE request_chains SET state='satisfied',child_uri=?2,updated_at=?3 WHERE parent_attempt_id=?1 AND ordinal=?4 AND state='pending'",
+                        params![parent.clone(), child_uri, now, ordinal_key],
                     )
                     .await?;
                 }
@@ -3006,7 +3087,7 @@ pub async fn settle_chain(
                     let by = attempt_conn(conn, &by)
                         .await?
                         .ok_or_else(|| error("the satisfying attempt is missing"))?;
-                    if by.acceptance.kind != chain.kind {
+                    if chain.kind.request_kind() != Some(by.acceptance.kind) {
                         return Err(error("the satisfying attempt is another kind than the chain's"));
                     }
                     if let Some(child) = &chain.child_request_id {
@@ -3043,15 +3124,15 @@ pub async fn settle_chain(
                         }
                     }
                     conn.execute(
-                        "UPDATE request_chains SET state='satisfied',updated_at=?2 WHERE parent_attempt_id=?1 AND state='pending'",
-                        params![parent.clone(), now],
+                        "UPDATE request_chains SET state='satisfied',updated_at=?2 WHERE parent_attempt_id=?1 AND ordinal=?3 AND state='pending'",
+                        params![parent.clone(), now, ordinal_key],
                     )
                     .await?;
                 }
             }
             let woken = chain.child_request_id.clone().unwrap_or(parent_request);
             changed(conn, &woken, Told::Settled, now).await?;
-            chain_conn(conn, &parent)
+            chain_conn(conn, &parent, ordinal)
                 .await?
                 .ok_or_else(|| error("the chain disappeared"))
         })
@@ -3081,9 +3162,9 @@ pub async fn accept_chained_request(
     db.exclusive(move |conn| {
         let (a, from) = (a.clone(), from.clone());
         Box::pin(async move {
-            let chain = chain_conn(conn, &from.parent_attempt_id)
+            let chain = request_chain_conn(conn, &from.parent_attempt_id, a.kind)
                 .await?
-                .ok_or_else(|| error("chained acceptance refused: its parent has no chain"))?;
+                .ok_or_else(|| error("chained acceptance refused: its parent has no chain of this kind"))?;
             if chain.state != ChainState::Pending {
                 return Err(error("chained acceptance refused: the chain is not pending"));
             }
@@ -3092,7 +3173,7 @@ pub async fn accept_chained_request(
                     "chained acceptance refused: the acceptance's chain window closed",
                 ));
             }
-            if chain.kind != a.kind
+            if chain.kind.request_kind() != Some(a.kind)
                 || a.candidate_commit.as_deref() != Some(chain.commit.as_str())
                 || chain
                     .child_request_id
@@ -3107,8 +3188,8 @@ pub async fn accept_chained_request(
             let attempt = accept_conn(conn, &a).await?;
             let n = conn
                 .execute(
-                    "UPDATE request_chains SET state='accepted',child_attempt_id=?2,updated_at=?3 WHERE parent_attempt_id=?1 AND state='pending'",
-                    params![from.parent_attempt_id.clone(), a.attempt_id.clone(), a.accepted_at],
+                    "UPDATE request_chains SET state='accepted',child_attempt_id=?2,updated_at=?3 WHERE parent_attempt_id=?1 AND ordinal=?4 AND state='pending'",
+                    params![from.parent_attempt_id.clone(), a.attempt_id.clone(), a.accepted_at, i64::from(chain.ordinal)],
                 )
                 .await?;
             if n != 1 {
@@ -4809,6 +4890,17 @@ mod tests {
         }
 
         fn declared(then: Option<RequestKind>) -> FencedCommandAct {
+            declared_then(then.map(|kind| {
+                assert_eq!(
+                    kind,
+                    RequestKind::Rebuild,
+                    "a `then` request kind is a rebuild"
+                );
+                ThenList(vec![DeclaredThen::Rebuild])
+            }))
+        }
+
+        pub(super) fn declared_then(then: Option<ThenList<DeclaredThen>>) -> FencedCommandAct {
             FencedCommandAct {
                 executor_id: "exec".into(),
                 device_id: "device".into(),
@@ -4832,6 +4924,7 @@ mod tests {
                         message: "bump 1.2.4".into(),
                     }),
                     then,
+                    action: None,
                 }),
             }
         }
@@ -4844,7 +4937,16 @@ mod tests {
             then: Option<RequestKind>,
             commit: &str,
         ) -> RequestAcceptance {
-            let a = declared_parent(db, origin, then).await;
+            landed_act(db, origin, declared(then), commit).await
+        }
+
+        pub(super) async fn landed_act(
+            db: &LocalDb,
+            origin: &str,
+            act: FencedCommandAct,
+            commit: &str,
+        ) -> RequestAcceptance {
+            let a = act_parent(db, origin, act).await;
             let attempt = accept_request(db, &a).await.unwrap();
             land(db, &a, &attempt, commit).await;
             a
@@ -4857,7 +4959,14 @@ mod tests {
             origin: &str,
             then: Option<RequestKind>,
         ) -> RequestAcceptance {
-            let act = declared(then);
+            act_parent(db, origin, declared(then)).await
+        }
+
+        async fn act_parent(
+            db: &LocalDb,
+            origin: &str,
+            act: FencedCommandAct,
+        ) -> RequestAcceptance {
             let encoded = serde_json::to_string(&act).unwrap();
             let mut filing = input(RequestKind::FencedCommand, origin, None);
             filing.target = Some(encoded.clone());
@@ -4956,12 +5065,122 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_then_list_writes_one_independent_chain_per_element() {
+            let db = db().await;
+            let act = declared_then(Some(ThenList(vec![
+                DeclaredThen::Rebuild,
+                DeclaredThen::Publish(DeclaredPublish {
+                    kind: "desktopRelease".into(),
+                    version: "1.2.4".into(),
+                    rehearsal: false,
+                }),
+            ])));
+            let parent = landed_act(&db, "a", act, &landed()).await;
+            let chains = get_chains(&db, &parent.attempt_id).await.unwrap();
+            assert_eq!(
+                chains
+                    .iter()
+                    .map(|chain| (chain.ordinal, chain.kind, chain.state))
+                    .collect::<Vec<_>>(),
+                [
+                    (0, ChainKind::Rebuild, ChainState::Pending),
+                    (1, ChainKind::Publication, ChainState::Pending)
+                ]
+            );
+            let mut wakes: Vec<Value> = pending_outbox(&db, 200)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|o| o.kind == "chain")
+                .map(|o| o.payload)
+                .collect();
+            wakes.sort_by_key(|wake| wake["ordinal"].as_u64());
+            assert_eq!(
+                wakes,
+                [
+                    chain_wake(&parent.attempt_id, 0),
+                    chain_wake(&parent.attempt_id, 1)
+                ]
+            );
+
+            // A publication chain files no request and is never satisfied by
+            // an attempt; it settles with the publication it started.
+            assert!(
+                file_chained_request(&db, &parent.attempt_id, 1, &rebuild_input(), 6)
+                    .await
+                    .is_err()
+            );
+            assert!(settle_chain(
+                &db,
+                &parent.attempt_id,
+                0,
+                ChainSettlement::Started {
+                    child_uri: "cairn://p/cairn/publish/x".into()
+                },
+                6
+            )
+            .await
+            .is_err());
+            let started = settle_chain(
+                &db,
+                &parent.attempt_id,
+                1,
+                ChainSettlement::Started {
+                    child_uri: "cairn://p/cairn/publish/pub-1".into(),
+                },
+                6,
+            )
+            .await
+            .unwrap();
+            assert_eq!(started.state, ChainState::Satisfied);
+            assert_eq!(
+                started.child_uri.as_deref(),
+                Some("cairn://p/cairn/publish/pub-1")
+            );
+            // The rebuild is independent: it is still pending, and files its
+            // card under its own ordinal.
+            let rebuild = get_chain(&db, &parent.attempt_id, 0)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(rebuild.state, ChainState::Pending);
+            file_chained_request(&db, &parent.attempt_id, 0, &rebuild_input(), 6)
+                .await
+                .unwrap();
+            let card = get_request(&db, &parent.request_ids[0])
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                card.chains
+                    .iter()
+                    .map(|link| (
+                        link.kind,
+                        link.child_uri.clone(),
+                        link.child_request_uri.is_some()
+                    ))
+                    .collect::<Vec<_>>(),
+                [
+                    (ChainKind::Rebuild, None, true),
+                    (
+                        ChainKind::Publication,
+                        Some("cairn://p/cairn/publish/pub-1".into()),
+                        false
+                    )
+                ]
+            );
+        }
+
+        #[tokio::test]
         async fn a_done_report_writes_one_chain_row_per_parent_and_per_landed_commit() {
             let db = db().await;
             let parent = landed_parent(&db, "a", Some(RequestKind::Rebuild), &landed()).await;
-            let chain = get_chain(&db, &parent.attempt_id).await.unwrap().unwrap();
+            let chain = get_chain(&db, &parent.attempt_id, 0)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(chain.state, ChainState::Pending);
-            assert_eq!(chain.kind, RequestKind::Rebuild);
+            assert_eq!(chain.kind, ChainKind::Rebuild);
             assert_eq!(chain.commit, landed());
             assert_eq!(chain.deadline_unix_ms, 5_000 + CHAIN_WINDOW_MS);
             assert_eq!(chain.wake_destinations, [DESTINATION]);
@@ -4973,10 +5192,7 @@ mod tests {
                 .filter(|o| o.kind == "chain")
                 .collect();
             assert_eq!(wakes.len(), 1);
-            assert_eq!(
-                wakes[0].payload,
-                json!({"parent_attempt_id":parent.attempt_id})
-            );
+            assert_eq!(wakes[0].payload, chain_wake(&parent.attempt_id, 0));
 
             let attempt = parent.attempt_id.clone();
             let duplicate = db
@@ -4993,10 +5209,16 @@ mod tests {
             // A re-accept after Inconclusive, or recovery's adoption, reports
             // Done on the same landed commit under another attempt: no row.
             let again = landed_parent(&db, "b", Some(RequestKind::Rebuild), &landed()).await;
-            assert!(get_chain(&db, &again.attempt_id).await.unwrap().is_none());
+            assert!(get_chain(&db, &again.attempt_id, 0)
+                .await
+                .unwrap()
+                .is_none());
             // An act that names no `then` chains nothing.
             let plain = landed_parent(&db, "c", None, &"9".repeat(40)).await;
-            assert!(get_chain(&db, &plain.attempt_id).await.unwrap().is_none());
+            assert!(get_chain(&db, &plain.attempt_id, 0)
+                .await
+                .unwrap()
+                .is_none());
             assert_eq!(count(&db, "request_chains").await, 1);
             let wakes = pending_outbox(&db, 200)
                 .await
@@ -5013,11 +5235,11 @@ mod tests {
             let parent = landed_parent(&db, "a", Some(RequestKind::Rebuild), &landed()).await;
             let parent_uri =
                 cairn_uri::build_request_uri(request_number(&db, &parent.request_ids[0]).await);
-            let child = file_chained_request(&db, &parent.attempt_id, &rebuild_input(), 6)
+            let child = file_chained_request(&db, &parent.attempt_id, 0, &rebuild_input(), 6)
                 .await
                 .unwrap();
             // A crash between filing and acceptance replays from the row.
-            let replay = file_chained_request(&db, &parent.attempt_id, &rebuild_input(), 6)
+            let replay = file_chained_request(&db, &parent.attempt_id, 0, &rebuild_input(), 6)
                 .await
                 .unwrap();
             assert_eq!(replay, child);
@@ -5039,13 +5261,15 @@ mod tests {
                 parent_card.chains,
                 [RequestChainLink {
                     parent_attempt_id: parent.attempt_id.clone(),
-                    kind: RequestKind::Rebuild,
+                    ordinal: 0,
+                    kind: ChainKind::Rebuild,
                     commit: landed(),
                     state: ChainState::Pending,
                     deadline_unix_ms: 5_000 + CHAIN_WINDOW_MS,
                     child_request_uri: Some(cairn_uri::build_request_uri(
                         request_number(&db, &child).await
                     )),
+                    child_uri: None,
                     refusal: None,
                 }]
             );
@@ -5125,7 +5349,10 @@ mod tests {
                 Some(format!("cairn://requests/{child}"))
             );
             assert!(journal[0].grant_id.is_none());
-            let chain = get_chain(&db, &parent.attempt_id).await.unwrap().unwrap();
+            let chain = get_chain(&db, &parent.attempt_id, 0)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(chain.state, ChainState::Accepted);
             assert_eq!(
                 chain.child_attempt_id.as_deref(),
@@ -5172,7 +5399,7 @@ mod tests {
         async fn a_failed_chained_attempt_returns_the_child_request_to_open() {
             let db = db().await;
             let parent = landed_parent(&db, "a", Some(RequestKind::Rebuild), &landed()).await;
-            let child = file_chained_request(&db, &parent.attempt_id, &rebuild_input(), 6)
+            let child = file_chained_request(&db, &parent.attempt_id, 0, &rebuild_input(), 6)
                 .await
                 .unwrap();
             let good = chained(&db, &parent, &child).await;
@@ -5195,7 +5422,7 @@ mod tests {
             let card = get_request(&db, &child).await.unwrap().unwrap();
             assert_eq!(card.state, RequestState::Open);
             assert_eq!(
-                get_chain(&db, &parent.attempt_id)
+                get_chain(&db, &parent.attempt_id, 0)
                     .await
                     .unwrap()
                     .unwrap()
@@ -5213,7 +5440,7 @@ mod tests {
         ) -> (String, RequestAcceptance) {
             let parent = landed_parent(db, "a", Some(RequestKind::Rebuild), &landed()).await;
             let other = landed_parent(db, "b", None, &"9".repeat(40)).await;
-            let child = file_chained_request(db, &parent.attempt_id, &rebuild_input(), 6)
+            let child = file_chained_request(db, &parent.attempt_id, 0, &rebuild_input(), 6)
                 .await
                 .unwrap();
             let mut a = chained(db, &parent, &child).await;
@@ -5287,14 +5514,15 @@ mod tests {
             .find(|m| m.name() == "drop_bump_version_requests")
             .unwrap();
         // The store this drives reads the columns later migrations added to
-        // request_requesters and request_facts; 0511 only deletes rows, so
-        // they survive it.
+        // request_requesters, request_facts and request_chains; 0511 only
+        // deletes rows, so they survive it.
         let prior = TURSO_MIGRATIONS
             .iter()
             .filter(|m| {
                 m.version() < migration.version()
                     || m.name() == "request_outcome_reaches_its_filer"
                     || m.name() == "request_facts_unavailable"
+                    || m.name().ends_with("request_chains_publication")
             })
             .copied()
             .collect::<Vec<_>>();
@@ -5927,7 +6155,7 @@ mod tests {
             db: &LocalDb,
             parent: &RequestAcceptance,
         ) -> (RequestAcceptance, RequestAttempt) {
-            let child = file_chained_request(db, &parent.attempt_id, &chain::rebuild_input(), 6)
+            let child = file_chained_request(db, &parent.attempt_id, 0, &chain::rebuild_input(), 6)
                 .await
                 .unwrap();
             let mut good = chain::chained(db, parent, &child).await;
@@ -5995,9 +6223,10 @@ mod tests {
             let (parent, attempt, ceremony) =
                 tapped_parent(&db, &key, Some(RequestKind::Rebuild), [0x51; 32]).await;
             chain::land(&db, &parent, &attempt, &chain::landed()).await;
-            let child = file_chained_request(&db, &parent.attempt_id, &chain::rebuild_input(), 6)
-                .await
-                .unwrap();
+            let child =
+                file_chained_request(&db, &parent.attempt_id, 0, &chain::rebuild_input(), 6)
+                    .await
+                    .unwrap();
             let mut good = chain::chained(&db, &parent, &child).await;
             good.install_id = parent.install_id.clone();
             let (_, settlement) = tapped(good.clone(), &ceremony, &key, [0x51; 32], 0);

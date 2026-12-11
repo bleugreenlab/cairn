@@ -4076,6 +4076,52 @@ mod restart_carry {
         }
     }
 
+    /// A claimed declared action may already have started its publication
+    /// under its attempt's key; a carry would mint a new attempt, and a new
+    /// key, so the consumer's recovery re-runs it under the same one instead.
+    #[tokio::test]
+    async fn a_claimed_declared_action_is_never_carried() {
+        let orch = fixture().await;
+        let mut release = act();
+        release.declaration = Some(cairn_common::requests::DeclaredAct {
+            name: "release".into(),
+            label: "Publish the release".into(),
+            consequence: "Publishes 1.2.4.".into(),
+            params: vec![],
+            defined_by_commit: commit('a'),
+            declaration_digest: "e".repeat(64),
+            lands: None,
+            then: None,
+            action: Some(cairn_common::requests::DeclaredPublish {
+                kind: "desktopRelease".into(),
+                version: "1.2.4".into(),
+                rehearsal: false,
+            }),
+        });
+        let (card, _) = filed_with(&orch, release).await;
+        let accepted = accept_as(
+            &orch,
+            &card,
+            device_owner(chrono::Utc::now().timestamp_millis()),
+        )
+        .await
+        .unwrap();
+        dispatch_accepted(&orch, &accepted.attempts[0].authorization_event_id)
+            .await
+            .unwrap();
+        let (orch, consumer) = restart(orch, RequestKind::FencedCommand).await;
+        remeasured(&consumer, None);
+        let _executor = machine_back(&orch);
+        carry::sweep(&orch).await.unwrap();
+        let request = get(&orch, &card.id).await.unwrap().unwrap();
+        assert_eq!(request.state, RequestState::Acting);
+        assert_eq!(request.attempts.len(), 1);
+        let refused = carry::evaluate(&orch, &request.attempts[0])
+            .await
+            .unwrap_err();
+        assert!(refused.contains("recovered by its start key"), "{refused}");
+    }
+
     #[tokio::test]
     async fn a_sent_act_is_never_carried_and_a_mark_taken_back_is() {
         let (orch, card, parent) = interrupted().await;
@@ -4271,9 +4317,74 @@ mod restart_carry {
 mod chain_processor {
     use super::fenced_command_acceptance::{accept_as, act, device_owner, filed_with};
     use super::*;
-    use cairn_common::requests::{DeclaredAct, DeclaredLands, FencedCommandAct};
+    use crate::publications::StartRequest;
+    use cairn_common::requests::{
+        DeclaredAct, DeclaredLands, DeclaredPublish, DeclaredThen, FencedCommandAct, ThenList,
+    };
 
     fn bump() -> FencedCommandAct {
+        bump_then(ThenList(vec![DeclaredThen::Rebuild]))
+    }
+
+    fn release(version: &str) -> DeclaredThen {
+        DeclaredThen::Publish(DeclaredPublish {
+            kind: "desktopRelease".into(),
+            version: version.into(),
+            rehearsal: false,
+        })
+    }
+
+    fn rehearsal(version: &str) -> DeclaredThen {
+        DeclaredThen::Publish(DeclaredPublish {
+            kind: "desktopRelease".into(),
+            version: version.into(),
+            rehearsal: true,
+        })
+    }
+
+    /// What the publication ledger answers for start keys: a start whose key
+    /// already started a publication returns that one and starts nothing.
+    #[derive(Default)]
+    struct Ledger {
+        keys: Mutex<std::collections::HashMap<String, String>>,
+        started: Mutex<Vec<StartRequest>>,
+        /// The start inserts its row, then fails anyway.
+        fails_after_insert: Option<String>,
+    }
+
+    impl Ledger {
+        /// A start that landed before the process stopped short of reporting.
+        fn already(key: &str) -> Self {
+            let ledger = Self::default();
+            ledger
+                .keys
+                .lock()
+                .unwrap()
+                .insert(key.into(), RELEASE_URI.into());
+            ledger
+        }
+
+        fn start(&self, request: StartRequest) -> Result<String, String> {
+            let key = request
+                .start_key
+                .clone()
+                .expect("every accepted start is keyed");
+            if let Some(uri) = self.keys.lock().unwrap().get(&key) {
+                return Ok(uri.clone());
+            }
+            self.started.lock().unwrap().push(request);
+            self.keys.lock().unwrap().insert(key, RELEASE_URI.into());
+            self.fails_after_insert
+                .clone()
+                .map_or(Ok(RELEASE_URI.into()), Err)
+        }
+
+        fn started_by(&self, key: &str) -> Option<String> {
+            self.keys.lock().unwrap().get(key).cloned()
+        }
+    }
+
+    fn bump_then(then: ThenList<DeclaredThen>) -> FencedCommandAct {
         FencedCommandAct {
             sandbox: None,
             declaration: Some(DeclaredAct {
@@ -4287,7 +4398,8 @@ mod chain_processor {
                     paths: vec!["package.json".into()],
                     message: "bump 1.2.4".into(),
                 }),
-                then: Some(RequestKind::Rebuild),
+                then: Some(then),
+                action: None,
             }),
             ..act()
         }
@@ -4295,7 +4407,11 @@ mod chain_processor {
 
     /// Returns the parent attempt id.
     async fn landed(orch: &Orchestrator) -> String {
-        let (card, fenced) = filed_with(orch, bump()).await;
+        landed_act(orch, bump()).await
+    }
+
+    async fn landed_act(orch: &Orchestrator, act: FencedCommandAct) -> String {
+        let (card, fenced) = filed_with(orch, act).await;
         let now_ms = chrono::Utc::now().timestamp_millis();
         let accepted = accept_as(orch, &card, device_owner(now_ms)).await.unwrap();
         let attempt = accepted.attempts[0].clone();
@@ -4315,10 +4431,412 @@ mod chain_processor {
     }
 
     async fn chain_of(orch: &Orchestrator, parent: &str) -> store::RequestChain {
-        store::get_chain(&orch.db.local, parent)
+        chain_at(orch, parent, 0).await
+    }
+
+    async fn chain_at(orch: &Orchestrator, parent: &str, ordinal: u32) -> store::RequestChain {
+        store::get_chain(&orch.db.local, parent, ordinal)
             .await
             .unwrap()
             .unwrap()
+    }
+
+    const RELEASE_URI: &str = "cairn://p/project/publish/pub-1";
+
+    /// Stands in for the project's store and publication actor.
+    #[derive(Default)]
+    struct Effects {
+        changed: Option<String>,
+        refused: Option<String>,
+        ledger: Ledger,
+    }
+
+    impl Effects {
+        fn started(&self) -> std::sync::MutexGuard<'_, Vec<StartRequest>> {
+            self.ledger.started.lock().unwrap()
+        }
+    }
+
+    #[async_trait]
+    impl chain::ChainEffects for Effects {
+        async fn declaration_unchanged(
+            &self,
+            _: &Orchestrator,
+            _: &FencedCommandAct,
+            _: &DeclaredAct,
+        ) -> Result<(), String> {
+            self.changed.clone().map_or(Ok(()), Err)
+        }
+
+        async fn start_publication(
+            &self,
+            _: &Orchestrator,
+            project_id: &str,
+            request: StartRequest,
+        ) -> Result<String, String> {
+            assert_eq!(project_id, "project");
+            if let Some(reason) = &self.refused {
+                return Err(reason.clone());
+            }
+            self.ledger.start(request)
+        }
+
+        async fn started_by(&self, _: &Orchestrator, key: &str) -> Result<Option<String>, String> {
+            Ok(self.ledger.started_by(key))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_then_list_files_the_rebuild_and_starts_the_release_at_the_landed_commit() {
+        let orch = fixture().await;
+        register(&orch, RequestKind::Rebuild);
+        let parent = landed_act(
+            &orch,
+            bump_then(ThenList(vec![DeclaredThen::Rebuild, release("1.2.4")])),
+        )
+        .await;
+        let effects = Effects::default();
+        chain::process_with(&orch, &parent, 1, &effects)
+            .await
+            .unwrap();
+        let publication = chain_at(&orch, &parent, 1).await;
+        assert_eq!(publication.state, store::ChainState::Satisfied);
+        assert_eq!(publication.child_uri.as_deref(), Some(RELEASE_URI));
+        {
+            let started = effects.started();
+            assert_eq!(started.len(), 1);
+            let start = &started[0];
+            assert_eq!(start.kind.as_deref(), Some("desktopRelease"));
+            assert_eq!(start.commit, Some(commit('b')));
+            assert_eq!(start.version.as_deref(), Some("1.2.4"));
+            assert_eq!(start.act_id.as_deref(), Some(parent.as_str()));
+            assert_eq!(start.trigger, "accepted");
+            assert!(!start.rehearsal);
+            assert_eq!(
+                start.start_key.as_deref(),
+                Some(format!("chain:{parent}:1").as_str())
+            );
+        }
+        // A replayed wake starts nothing more.
+        chain::process_with(&orch, &parent, 1, &effects)
+            .await
+            .unwrap();
+        assert_eq!(effects.started().len(), 1);
+        // The rebuild is its own chain: the release neither waits on it nor
+        // decides it.
+        assert_eq!(
+            chain_of(&orch, &parent).await.state,
+            store::ChainState::Pending
+        );
+        chain::process(&orch, &parent, 0).await.unwrap();
+        let rebuild = chain_of(&orch, &parent).await;
+        assert_eq!(rebuild.state, store::ChainState::Accepted);
+        assert!(rebuild.child_request_id.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_changed_declaration_or_a_refused_start_refuses_the_release_chain() {
+        for (effects, refusal) in [
+            (
+                Effects {
+                    changed: Some(fenced_command::declared::DECLARATION_CHANGED.into()),
+                    ..Effects::default()
+                },
+                "the declaration changed since this card was shown",
+            ),
+            (
+                Effects {
+                    refused: Some("no desktop targets declared".into()),
+                    ..Effects::default()
+                },
+                "no desktop targets declared",
+            ),
+        ] {
+            let orch = fixture().await;
+            let parent = landed_act(&orch, bump_then(ThenList(vec![release("1.2.4")]))).await;
+            chain::process_with(&orch, &parent, 0, &effects)
+                .await
+                .unwrap();
+            let chain = chain_at(&orch, &parent, 0).await;
+            assert_eq!(chain.state, store::ChainState::Refused);
+            assert!(
+                chain.refusal.as_deref().unwrap().contains(refusal),
+                "{:?}",
+                chain.refusal
+            );
+            assert!(chain.child_uri.is_none() && chain.child_request_id.is_none());
+            assert!(effects.started().is_empty());
+        }
+    }
+
+    /// A rehearsal element starts the release in shadow mode under its slot's
+    /// key: the start asks for nothing public.
+    #[tokio::test]
+    async fn a_rehearsal_element_starts_a_shadow_release_under_its_slot_key() {
+        let orch = fixture().await;
+        let parent = landed_act(&orch, bump_then(ThenList(vec![rehearsal("1.2.4")]))).await;
+        let effects = Effects::default();
+        chain::process_with(&orch, &parent, 0, &effects)
+            .await
+            .unwrap();
+        assert_eq!(
+            chain_at(&orch, &parent, 0).await.child_uri.as_deref(),
+            Some(RELEASE_URI)
+        );
+        let started = effects.started();
+        assert_eq!(started.len(), 1);
+        assert!(started[0].rehearsal);
+        assert_eq!(
+            started[0].start_key.as_deref(),
+            Some(format!("chain:{parent}:0").as_str())
+        );
+    }
+
+    /// A crash between the start and its settlement: the replay finds the
+    /// publication its slot started and settles with it, starting nothing,
+    /// even once the window has closed. Before the insertion, the replay
+    /// starts it.
+    #[tokio::test]
+    async fn a_replayed_publication_chain_reports_the_start_its_slot_made() {
+        let orch = fixture().await;
+        let parent = landed_act(&orch, bump_then(ThenList(vec![release("1.2.4")]))).await;
+        sql(&orch, "UPDATE request_chains SET deadline_unix_ms=1").await;
+        let after = Effects {
+            ledger: Ledger::already(&chain::start_key(&parent, 0)),
+            ..Effects::default()
+        };
+        chain::process_with(&orch, &parent, 0, &after)
+            .await
+            .unwrap();
+        let chain = chain_at(&orch, &parent, 0).await;
+        assert_eq!(chain.state, store::ChainState::Satisfied);
+        assert_eq!(chain.child_uri.as_deref(), Some(RELEASE_URI));
+        assert!(after.started().is_empty());
+
+        // Nothing was inserted before the crash: the replay starts it once.
+        let orch = fixture().await;
+        let parent = landed_act(&orch, bump_then(ThenList(vec![release("1.2.4")]))).await;
+        let before = Effects::default();
+        for _ in 0..2 {
+            chain::process_with(&orch, &parent, 0, &before)
+                .await
+                .unwrap();
+        }
+        assert_eq!(before.started().len(), 1);
+        assert_eq!(
+            chain_at(&orch, &parent, 0).await.child_uri.as_deref(),
+            Some(RELEASE_URI)
+        );
+
+        // A start that inserted and then failed still started: the chain
+        // reports it rather than refusing.
+        let orch = fixture().await;
+        let parent = landed_act(&orch, bump_then(ThenList(vec![release("1.2.4")]))).await;
+        let failed = Effects {
+            ledger: Ledger {
+                fails_after_insert: Some("the project's key is unreadable".into()),
+                ..Ledger::default()
+            },
+            ..Effects::default()
+        };
+        chain::process_with(&orch, &parent, 0, &failed)
+            .await
+            .unwrap();
+        let chain = chain_at(&orch, &parent, 0).await;
+        assert_eq!(chain.state, store::ChainState::Satisfied);
+        assert_eq!(chain.child_uri.as_deref(), Some(RELEASE_URI));
+    }
+
+    struct Action {
+        commit: Result<String, String>,
+        ledger: Ledger,
+    }
+
+    impl Action {
+        fn at(commit: Result<String, String>) -> Self {
+            Self {
+                commit,
+                ledger: Ledger::default(),
+            }
+        }
+    }
+
+    fn action_act(rehearsal: bool) -> FencedCommandAcceptance {
+        let mut act = bump();
+        if let Some(declared) = act.declaration.as_mut() {
+            declared.lands = None;
+            declared.then = None;
+            declared.action = Some(DeclaredPublish {
+                kind: "desktopRelease".into(),
+                version: "1.2.4".into(),
+                rehearsal,
+            });
+        }
+        FencedCommandAcceptance {
+            act,
+            witness: cairn_common::requests::ExecutorFloorWitness {
+                connection_generation: 1,
+                executor_build_id: "build".into(),
+                boot_generation: "boot".into(),
+                floor_fingerprint: "floor".into(),
+                floor_measured_at_unix_ms: 1,
+            },
+            scratch_head: None,
+        }
+    }
+
+    #[async_trait]
+    impl fenced_command::consumer::ActionEffects for Action {
+        async fn release_commit(
+            &self,
+            _: &Orchestrator,
+            _: &str,
+            version: &str,
+        ) -> Result<String, String> {
+            assert_eq!(version, "1.2.4");
+            self.commit.clone()
+        }
+
+        async fn version_at(
+            &self,
+            _: &Orchestrator,
+            _: &str,
+            snapshot: &str,
+        ) -> Result<String, String> {
+            // The snapshot the act was approved at: its `defined_by_commit`.
+            assert_eq!(snapshot, commit('a'));
+            Ok("1.2.3".into())
+        }
+
+        async fn start(
+            &self,
+            _: &Orchestrator,
+            _: &str,
+            request: StartRequest,
+        ) -> Result<String, String> {
+            self.ledger.start(request)
+        }
+
+        async fn started_by(&self, _: &Orchestrator, key: &str) -> Result<Option<String>, String> {
+            Ok(self.ledger.started_by(key))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_declared_action_starts_its_release_at_the_resolved_commit_and_runs_no_cell() {
+        let orch = fixture().await;
+        let accepted = action_act(false);
+        let effects = Action::at(Ok(commit('t')));
+        let report =
+            fenced_command::consumer::perform_action(&orch, &accepted, "att-1", &effects).await;
+        assert_eq!(report.outcome, RequestAttemptOutcome::Done);
+        assert!(report.settled && report.built_commit.is_none());
+        assert_eq!(report.document["ran"], true);
+        assert_eq!(report.document["cellAttemptId"], "att-1");
+        assert_eq!(report.document["output"], format!("started {RELEASE_URI}"));
+        let started = effects.ledger.started.lock().unwrap();
+        assert_eq!(started[0].commit, Some(commit('t')));
+        assert_eq!(started[0].act_id.as_deref(), Some("att-1"));
+        assert_eq!(started[0].trigger, "accepted");
+        assert_eq!(started[0].start_key.as_deref(), Some("action:att-1"));
+        assert!(!started[0].rehearsal);
+        drop(started);
+
+        let refused = Action::at(Err("there is no tag v1.2.4".into()));
+        let report =
+            fenced_command::consumer::perform_action(&orch, &accepted, "att-2", &refused).await;
+        assert_eq!(report.outcome, RequestAttemptOutcome::Failed);
+        assert_eq!(report.document["ran"], false);
+        assert!(report.document["detail"]
+            .as_str()
+            .unwrap()
+            .contains("nothing was started: there is no tag v1.2.4"));
+        assert!(refused.ledger.started.lock().unwrap().is_empty());
+    }
+
+    /// A declared rehearsal starts the release in shadow mode: nothing public.
+    #[tokio::test]
+    async fn a_declared_rehearsal_action_starts_a_shadow_release() {
+        let orch = fixture().await;
+        let effects = Action::at(Ok(commit('t')));
+        let report =
+            fenced_command::consumer::perform_action(&orch, &action_act(true), "att-1", &effects)
+                .await;
+        assert_eq!(report.outcome, RequestAttemptOutcome::Done);
+        assert!(effects.ledger.started.lock().unwrap()[0].rehearsal);
+    }
+
+    /// A rehearsal of main starts at the approved snapshot with the version
+    /// that snapshot names, never through the tag or accepted-bump resolver.
+    #[tokio::test]
+    async fn a_main_rehearsal_starts_at_the_approved_snapshot_with_its_version() {
+        let orch = fixture().await;
+        let mut accepted = action_act(true);
+        if let Some(action) = accepted
+            .act
+            .declaration
+            .as_mut()
+            .and_then(|declared| declared.action.as_mut())
+        {
+            action.version = "main".into();
+        }
+        // The release resolver would refuse: a rehearsal of main never asks it.
+        let effects = Action::at(Err("there is no tag v1.2.4".into()));
+        let report =
+            fenced_command::consumer::perform_action(&orch, &accepted, "att-1", &effects).await;
+        assert_eq!(
+            report.outcome,
+            RequestAttemptOutcome::Done,
+            "{}",
+            report.document
+        );
+        let started = effects.ledger.started.lock().unwrap();
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].commit, Some(commit('a')));
+        assert_eq!(started[0].version.as_deref(), Some("1.2.3"));
+        assert!(started[0].rehearsal);
+        assert_eq!(started[0].start_key.as_deref(), Some("action:att-1"));
+    }
+
+    /// A restart re-runs a claimed action under the same attempt. After the
+    /// first pass inserted its publication, the re-run reports that one and
+    /// neither resolves the commit again nor starts anything; before, it
+    /// starts it exactly once however often it replays.
+    #[tokio::test]
+    async fn a_restarted_action_reports_the_start_its_attempt_made() {
+        let orch = fixture().await;
+        let accepted = action_act(false);
+        let after = Action {
+            // The tag is gone now; the start it made still stands.
+            commit: Err("there is no tag v1.2.4".into()),
+            ledger: Ledger::already("action:att-1"),
+        };
+        let report =
+            fenced_command::consumer::perform_action(&orch, &accepted, "att-1", &after).await;
+        assert_eq!(report.outcome, RequestAttemptOutcome::Done);
+        assert_eq!(report.document["output"], format!("started {RELEASE_URI}"));
+        assert!(after.ledger.started.lock().unwrap().is_empty());
+
+        let before = Action::at(Ok(commit('t')));
+        for _ in 0..2 {
+            let report =
+                fenced_command::consumer::perform_action(&orch, &accepted, "att-1", &before).await;
+            assert_eq!(report.outcome, RequestAttemptOutcome::Done);
+        }
+        assert_eq!(before.ledger.started.lock().unwrap().len(), 1);
+
+        // Inserted, then failed: still started, so still `Done`.
+        let failed = Action {
+            commit: Ok(commit('t')),
+            ledger: Ledger {
+                fails_after_insert: Some("the project's key is unreadable".into()),
+                ..Ledger::default()
+            },
+        };
+        let report =
+            fenced_command::consumer::perform_action(&orch, &accepted, "att-1", &failed).await;
+        assert_eq!(report.outcome, RequestAttemptOutcome::Done);
+        assert_eq!(report.document["output"], format!("started {RELEASE_URI}"));
     }
 
     #[tokio::test]
@@ -4349,7 +4867,7 @@ mod chain_processor {
             parent
         );
         // A replayed wake writes nothing more.
-        chain::process(&orch, &parent).await.unwrap();
+        chain::process(&orch, &parent, 0).await.unwrap();
         let again = get(&orch, &child.id).await.unwrap().unwrap();
         assert_eq!(again.attempts.len(), 1);
         // The child takes the ordinary path: claim, then recheck_for in the
@@ -4370,7 +4888,7 @@ mod chain_processor {
             .await
             .unwrap();
         let parent = landed(&orch).await;
-        chain::process(&orch, &parent).await.unwrap();
+        chain::process(&orch, &parent, 0).await.unwrap();
         let chain = chain_of(&orch, &parent).await;
         assert_eq!(chain.state, store::ChainState::Pending);
         let child = chain.child_request_id.clone().unwrap();
@@ -4395,7 +4913,7 @@ mod chain_processor {
             .await
             .unwrap();
         assert_eq!(wakes(orch.clone()).await, before + 1, "settling wakes it");
-        chain::process(&orch, &parent).await.unwrap();
+        chain::process(&orch, &parent, 0).await.unwrap();
         assert_eq!(
             chain_of(&orch, &parent).await.state,
             store::ChainState::Satisfied
@@ -4411,7 +4929,7 @@ mod chain_processor {
         register(&orch, RequestKind::Rebuild);
         let parent = landed(&orch).await;
         sql(&orch, "UPDATE request_chains SET deadline_unix_ms=1").await;
-        chain::process(&orch, &parent).await.unwrap();
+        chain::process(&orch, &parent, 0).await.unwrap();
         let chain = chain_of(&orch, &parent).await;
         assert_eq!(chain.state, store::ChainState::Refused);
         assert_eq!(chain.refusal.as_deref(), Some(chain::WINDOW_CLOSED));
@@ -4426,7 +4944,7 @@ mod chain_processor {
     async fn an_unavailable_rebuild_consumer_refuses_the_chain_and_leaves_its_card() {
         let orch = fixture().await;
         let parent = landed(&orch).await;
-        chain::process(&orch, &parent).await.unwrap();
+        chain::process(&orch, &parent, 0).await.unwrap();
         let chain = chain_of(&orch, &parent).await;
         assert_eq!(chain.state, store::ChainState::Refused);
         assert!(

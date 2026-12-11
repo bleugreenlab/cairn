@@ -625,9 +625,10 @@ async fn the_open_view_skips_the_resolved_statements() {
     );
 }
 
-/// The open view's read, five statements: the project's key, the operator's
-/// messages, the open stored statement, and the headlines.
-const OPEN_VIEW_STATEMENTS: usize = 5;
+/// The open view's read, six statements: the project's key, the operator's
+/// messages, the open stored statement, the headlines, and the desktop release
+/// ledger's attempts (derived on read, so one statement in either view).
+const OPEN_VIEW_STATEMENTS: usize = 6;
 
 /// A fixed-seed walk over the real writers, checked after every step,
 /// including the transitions whose deltas are easiest to double-count.

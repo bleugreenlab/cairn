@@ -1,7 +1,7 @@
 //! Entries from what is stored: the notification rows
 //! (`operator_notifications`, written where each cause changes by
 //! `cairn_db::stored_status::notifications`), the operator's own messages, the
-//! registered holds, and the threads' headlines.
+//! registered holds, the private desktop release ledger, and the threads' headlines.
 //!
 //! A row says whether its cause is open and when it resolved; this module only
 //! renders it. Display is resolved by primary-key joins to the cause's own row
@@ -833,6 +833,122 @@ async fn resolve_nested_places<'a>(db: &LocalDb, places: impl Iterator<Item = &'
                 .flatten();
         }
     }
+}
+
+/// One settled desktop release attempt, as the failure rule reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ReleaseAttempt {
+    pub id: String,
+    pub version: String,
+    /// A rehearsal (`shadow`) or a release (`live`).
+    pub rehearsal: bool,
+    pub ended_at: i64,
+    /// A release: verified public (`verify` on `all` succeeded). A rehearsal:
+    /// every row it laid out succeeded.
+    pub succeeded: bool,
+}
+
+fn version_parts(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = version.split('.').map(|part| part.parse::<u64>().ok());
+    let parsed = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(parsed)
+}
+
+/// Every failed attempt and when it resolved (`None`: still open). A failed
+/// release resolves when a later attempt verifies the same version public, or
+/// once a newer version is verified public: it is superseded, and the actor
+/// refuses to publish it over the newer one. A failed rehearsal resolves at
+/// the next rehearsal that succeeded or release that verified.
+pub(super) fn release_resolutions(
+    attempts: &[ReleaseAttempt],
+) -> Vec<(&ReleaseAttempt, Option<i64>)> {
+    attempts
+        .iter()
+        .filter(|failed| !failed.succeeded)
+        .map(|failed| {
+            let resolved = attempts
+                .iter()
+                .filter(|later| later.succeeded)
+                .filter_map(|later| {
+                    if failed.rehearsal {
+                        return (later.ended_at > failed.ended_at).then_some(later.ended_at);
+                    }
+                    if later.rehearsal {
+                        return None;
+                    }
+                    let same = later.version == failed.version && later.ended_at > failed.ended_at;
+                    let newer = matches!(
+                        (version_parts(&later.version), version_parts(&failed.version)),
+                        (Some(later), Some(failed)) if later > failed
+                    );
+                    (same || newer).then_some(later.ended_at.max(failed.ended_at))
+                })
+                .min();
+            (failed, resolved)
+        })
+        .collect()
+}
+
+/// Failed desktop releases and rehearsals, open until [`release_resolutions`]
+/// resolves them. Ledger times are milliseconds; the notification center uses
+/// seconds.
+pub(super) async fn release_failures(
+    local: &LocalDb,
+    project: &ProjectRef,
+    view: NotificationView,
+    since: i64,
+) -> Result<Vec<OperatorNotification>, String> {
+    let attempts = local
+        .query_all(
+            "SELECT p.id, p.version, p.mode, p.ended_at,
+                    CASE WHEN p.mode = 'live' THEN EXISTS (
+                             SELECT 1 FROM publication_legs l
+                              WHERE l.publication_id = p.id AND l.target = 'all'
+                                AND l.leg = 'verify' AND l.state = 'succeeded')
+                         ELSE EXISTS (SELECT 1 FROM publication_legs l WHERE l.publication_id = p.id)
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM publication_legs l
+                                   WHERE l.publication_id = p.id AND l.state <> 'succeeded')
+                    END
+               FROM publications p
+              WHERE p.project_id = ?1 AND p.kind = 'desktopRelease'
+                AND p.ended_at IS NOT NULL AND p.version IS NOT NULL",
+            params![project.id.clone()],
+            |row| {
+                Ok(ReleaseAttempt {
+                    id: row.text(0)?,
+                    version: row.text(1)?,
+                    rehearsal: row.text(2)? == "shadow",
+                    ended_at: row.i64(3)?,
+                    succeeded: row.i64(4)? != 0,
+                })
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(release_resolutions(&attempts)
+        .into_iter()
+        .filter(|(_, resolved)| match resolved {
+            None => true,
+            Some(at) => view == NotificationView::All && *at >= since * 1_000,
+        })
+        .map(|(failed, resolved)| {
+            entry(
+                project,
+                format!("release_failed:{}", failed.id),
+                NotificationKind::ReleaseFailed,
+                failed.ended_at / 1_000,
+                if failed.rehearsal {
+                    format!("Rehearsal of Cairn {} failed", failed.version)
+                } else {
+                    format!("Cairn {} was not released and verified", failed.version)
+                },
+                uri::build_project_publication_uri(&project.key, &failed.id),
+                resolved.map(|at| at / 1_000),
+                None,
+            )
+        })
+        .collect())
 }
 
 /// What the registered hold sources report for the project.
