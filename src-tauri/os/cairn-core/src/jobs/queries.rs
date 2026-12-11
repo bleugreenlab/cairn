@@ -2682,6 +2682,265 @@ mod tests {
         }
     }
 
+    // ── Live-agent census ──────────────────────────────────────────────────
+
+    /// A thread with four live agents (a running session, a task under it, one
+    /// awaiting a question on a yielded turn, one awaiting a permission on a
+    /// complete turn) beside `history` finished jobs, each with resolved turns,
+    /// an answered prompt, a withdrawn prompt and a resolved permission.
+    async fn census_fixture(history: usize) -> LocalDb {
+        let db = test_db().await;
+        db.execute_script(
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES ('p', 'default', 'T', 'cairn', '/tmp/r', 1, 1);
+             INSERT INTO threads (id, project_id, name, status, attention, created_at, updated_at)
+               VALUES ('t', 'p', 'run', 'active', 'none', 1, 1);
+             INSERT INTO jobs (id, thread_id, project_id, node_name, status, created_at, updated_at, uri_segment, parent_job_id)
+               VALUES ('j-run', 't', 'p', 'thread', 'running', 1, 1, 'thread', NULL),
+                      ('j-task', 't', 'p', 'task', 'running', 1, 1, 'scout', 'j-run'),
+                      ('j-ask', 't', 'p', 'thread', 'running', 1, 1, 'thread', NULL),
+                      ('j-perm', 't', 'p', 'thread', 'running', 1, 1, 'thread', NULL);
+             INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at)
+               VALUES ('s-run', 'j-run', 'claude', 'open', 1, 1, 1),
+                      ('s-task', 'j-task', 'claude', 'open', 1, 1, 1),
+                      ('s-ask', 'j-ask', 'claude', 'open', 1, 1, 1),
+                      ('s-perm', 'j-perm', 'claude', 'open', 1, 1, 1);
+             INSERT INTO turns (id, session_id, job_id, sequence, state, start_reason, created_at, updated_at)
+               VALUES ('h-run', 's-run', 'j-run', 1, 'running', 'initial', 2, 2),
+                      ('h-task', 's-task', 'j-task', 1, 'pending', 'initial', 2, 2),
+                      ('h-ask', 's-ask', 'j-ask', 1, 'yielded', 'initial', 2, 2),
+                      ('h-perm', 's-perm', 'j-perm', 1, 'complete', 'initial', 2, 2);
+             UPDATE jobs SET current_turn_id = 'h' || substr(id, 2);
+             INSERT INTO runs (id, project_id, job_id, status, created_at, updated_at, start_mode)
+               VALUES ('r-ask', 'p', 'j-ask', 'live', 1, 1, 'resume'),
+                      ('r-perm', 'p', 'j-perm', 'live', 1, 1, 'resume');
+             INSERT INTO prompts (id, run_id, questions, created_at, turn_id, job_id)
+               VALUES ('q-ask', 'r-ask', '[]', 1, 'h-ask', 'j-ask');
+             INSERT INTO permission_requests (id, run_id, tool_use_id, tool_name, tool_input, status, created_at)
+               VALUES ('pr-perm', 'r-perm', 'u-perm', 'Bash', '{}', 'pending', 1);",
+        )
+        .await
+        .unwrap();
+        let rows =
+            |each: &dyn Fn(usize) -> String| (0..history).map(each).collect::<Vec<_>>().join(",");
+        if history > 0 {
+            db.execute_script(format!(
+                "INSERT INTO jobs (id, thread_id, project_id, node_name, status, created_at, updated_at, uri_segment)
+                   VALUES {};
+                 INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at)
+                   VALUES {};
+                 INSERT INTO turns (id, session_id, job_id, sequence, state, start_reason, created_at, updated_at)
+                   VALUES {};
+                 INSERT INTO runs (id, project_id, job_id, status, created_at, updated_at, start_mode)
+                   VALUES {};
+                 INSERT INTO prompts (id, run_id, questions, response, withdrawn_at, created_at, turn_id, job_id)
+                   VALUES {};
+                 INSERT INTO permission_requests (id, run_id, job_id, tool_use_id, tool_name, tool_input, status, created_at)
+                   VALUES {};",
+                rows(&|n| format!("('old{n}', 't', 'p', 'thread', 'complete', 1, 1, 'thread')")),
+                rows(&|n| format!("('so{n}', 'old{n}', 'claude', 'closed', 1, 1, 1)")),
+                (0..history)
+                    .flat_map(|n| {
+                        ["complete", "interrupted", "yielded", "failed", "cancelled"]
+                            .iter()
+                            .enumerate()
+                            .map(move |(k, state)| {
+                                format!("('to{n}-{k}', 'so{n}', 'old{n}', {k}, '{state}', 'initial', {k}, {k})")
+                            })
+                    })
+                    .collect::<Vec<_>>()
+                    .join(","),
+                rows(&|n| format!("('ro{n}', 'p', 'old{n}', 'complete', 1, 1, 'resume')")),
+                (0..history)
+                    .flat_map(|n| {
+                        [
+                            format!("('qa{n}', 'ro{n}', '[]', '{{}}', NULL, 1, 'to{n}-2', 'old{n}')"),
+                            format!("('qw{n}', 'ro{n}', '[]', NULL, 1, 1, 'to{n}-2', 'old{n}')"),
+                        ]
+                    })
+                    .collect::<Vec<_>>()
+                    .join(","),
+                rows(&|n| format!("('po{n}', 'ro{n}', 'old{n}', 'u{n}', 'Bash', '{{}}', 'allowed', 1)")),
+            ))
+            .await
+            .unwrap();
+        }
+        db
+    }
+
+    async fn census(db: &LocalDb) -> Vec<serde_json::Value> {
+        super::live_agent_census_db(db)
+            .await
+            .unwrap()
+            .iter()
+            .map(|entry| serde_json::to_value(entry).unwrap())
+            .collect()
+    }
+
+    /// Every table access is a seek bounded by the live set: live turns through
+    /// `idx_turns_live`, open prompts through `idx_prompts_open`, pending
+    /// permissions through the status index, and everything else by primary
+    /// key. The only scans left are of the materialized live-set CTEs and the
+    /// bound project list, so the census's cost does not grow with history.
+    #[tokio::test]
+    async fn the_census_seeks_only_the_live_set() {
+        let db = test_db().await;
+        let plan = db
+            .query_all(
+                format!("EXPLAIN QUERY PLAN {}", super::live_agent_census_sql()),
+                params!["[\"p\"]"],
+                |row| row.text(3),
+            )
+            .await
+            .unwrap();
+        let joined = plan.join("\n");
+        assert!(
+            joined.contains("SEARCH turns USING COVERING INDEX idx_turns_live"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("SCAN prompts USING INDEX idx_prompts_open"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("SEARCH pr USING INDEX idx_permission_requests_status"),
+            "{joined}"
+        );
+        let live_set_scans = [
+            "SCAN json_each",
+            "SCAN prompts USING INDEX idx_prompts_open",
+            "SCAN open_prompts",
+            "SCAN open_prompts AS op",
+            "SCAN pending_permissions",
+            "SCAN candidate_ids AS c",
+            "SCAN activity",
+            "SCAN homes",
+        ];
+        for step in &plan {
+            assert!(
+                !step.starts_with("SCAN ") || live_set_scans.contains(&step.as_str()),
+                "census scans beyond its live set: {step}\n{joined}"
+            );
+        }
+    }
+
+    /// A row that leaves the live set leaves its partial index too. The live-turn
+    /// branch reads `idx_turns_live` alone, so a stale entry would report a
+    /// finished agent as live with no table read to contradict it. Each update
+    /// is applied to an indexed and an index-free database, which must agree.
+    #[tokio::test]
+    async fn rows_leaving_and_reentering_the_live_set_move_the_census() {
+        let indexed = census_fixture(0).await;
+        let plain = census_fixture(0).await;
+        plain
+            .execute_batch("DROP INDEX idx_turns_live; DROP INDEX idx_prompts_open;")
+            .await
+            .unwrap();
+        async fn step(indexed: &LocalDb, plain: &LocalDb, sql: &str) -> Vec<String> {
+            for db in [indexed, plain] {
+                db.execute_script(sql.to_string()).await.unwrap();
+            }
+            let rows = census(indexed).await;
+            assert_eq!(rows, census(plain).await, "after {sql}");
+            rows.iter()
+                .map(|row| row["jobId"].as_str().unwrap().to_string())
+                .collect()
+        }
+
+        assert_eq!(
+            step(
+                &indexed,
+                &plain,
+                "UPDATE turns SET state = 'complete' WHERE id IN ('h-run', 'h-task')"
+            )
+            .await,
+            ["j-ask", "j-perm"]
+        );
+        assert_eq!(
+            step(
+                &indexed,
+                &plain,
+                "UPDATE prompts SET response = '{}' WHERE id = 'q-ask'"
+            )
+            .await,
+            ["j-perm"]
+        );
+        assert_eq!(
+            step(
+                &indexed,
+                &plain,
+                "INSERT INTO prompts (id, run_id, questions, created_at, turn_id, job_id)
+                   VALUES ('q-again', 'r-ask', '[]', 2, 'h-ask', 'j-ask')"
+            )
+            .await,
+            ["j-ask", "j-perm"]
+        );
+        assert_eq!(
+            step(
+                &indexed,
+                &plain,
+                "UPDATE prompts SET withdrawn_at = 3 WHERE id = 'q-again'"
+            )
+            .await,
+            ["j-perm"]
+        );
+        assert_eq!(
+            step(
+                &indexed,
+                &plain,
+                "UPDATE turns SET state = 'running' WHERE id IN ('h-ask', 'h-task')"
+            )
+            .await,
+            ["j-ask", "j-perm", "j-task"]
+        );
+        assert_eq!(
+            step(
+                &indexed,
+                &plain,
+                "UPDATE prompts SET withdrawn_at = NULL WHERE id = 'q-again'"
+            )
+            .await,
+            ["j-ask", "j-perm", "j-task"]
+        );
+        let activity = census(&indexed).await;
+        assert_eq!(activity[0]["activity"], "awaitingInput", "{activity:#?}");
+    }
+
+    /// Resolved history beside the live set changes no census row, and neither
+    /// does dropping the live-set indexes: the plan is the only thing they move.
+    #[tokio::test]
+    async fn resolved_history_and_the_live_indexes_leave_the_census_unchanged() {
+        let live_only = census(&census_fixture(0).await).await;
+        let uris: Vec<_> = live_only
+            .iter()
+            .map(|row| {
+                (
+                    row["uri"].as_str().unwrap(),
+                    row["activity"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            uris,
+            vec![
+                ("cairn://p/cairn/run", "awaitingInput"),
+                ("cairn://p/cairn/run", "awaitingInput"),
+                ("cairn://p/cairn/run", "running"),
+                ("cairn://p/cairn/run/task/scout", "running"),
+            ],
+            "{live_only:#?}"
+        );
+
+        let db = census_fixture(400).await;
+        let with_history = census(&db).await;
+        assert_eq!(with_history, live_only);
+
+        db.execute_batch("DROP INDEX idx_turns_live; DROP INDEX idx_prompts_open;")
+            .await
+            .unwrap();
+        assert_eq!(census(&db).await, with_history);
+    }
+
     /// Before/after issue wire encoding and SQL plans against an admitted clone.
     ///
     /// Never point `CAIRN_MEASURE_DB` at a live file or an unmonitored clone.

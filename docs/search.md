@@ -746,13 +746,19 @@ and grant-scoped resource reads do not expose these commands; no metadata or
 census resource URI was added. This distinction must remain explicit if either
 read is later exposed to a grant-scoped carrier.
 
-Neither statement's plan is pinned by a test. Both are scans by design: the
-metadata read walks each authorized project's issues and threads through their
-project indexes and matches substrings row by row, and the census scans
-`prompts` and `turns` once for its live candidates before seeking each
-candidate's job and ancestors by primary key. Their cost therefore grows with
-the workspace's issue, thread, prompt and turn counts, and no live deployment
-measurement of it is recorded here. Index ingestion as
+The metadata read's plan is not pinned and is a scan by design: it walks each
+authorized project's issues and threads through their project indexes and
+matches substrings row by row, so its cost grows with the workspace's issue and
+thread counts. The census's cost is bounded by the live set instead of by
+history. It finds its candidates through partial indexes holding only live
+rows: `idx_turns_live` (turns pending or running) and `idx_prompts_open`
+(prompts neither answered nor withdrawn), plus `idx_permission_requests_status`
+for pending permissions. It then seeks each candidate's job and ancestors by
+primary key. The census spells each predicate exactly as its index does,
+because Turso substitutes a partial index only when the query's terms imply
+it; `jobs::queries::tests::the_census_seeks_only_the_live_set` pins the plan.
+At about 238k turns with 20 live, the statement took 26 ms against the old full
+scans and under 1 ms with the indexes. Index ingestion as
 well as retrieval is scope-aware on the runner-wide path, so a retained private
 copy's outbox cannot replace or delete its owning team's indexed documents.
 
