@@ -165,6 +165,38 @@ pub(super) async fn retire_requester_wake(
     }
 }
 
+/// Give back the settle wake [`retire_requester_wake`] took when the cancel it
+/// made way for did not happen: the request is still open, and its requester
+/// is still owed its outcome.
+pub(super) async fn restore_requester_wake(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    row: &CheckRequestRow,
+) {
+    match db
+        .query_opt_text(
+            "SELECT key FROM projects WHERE id=?1",
+            (row.project_id.clone(),),
+        )
+        .await
+    {
+        Ok(Some(project_key)) => {
+            arm_requester_wake(
+                orch,
+                row.cadence.as_deref(),
+                row.requester_job_id.as_deref(),
+                &row.uri(&project_key),
+            )
+            .await
+        }
+        Ok(None) => {}
+        Err(error) => log::warn!(
+            "check request {}: requester's settle wake not restored, project key unreadable ({error})",
+            row.id
+        ),
+    }
+}
+
 /// The one-word outcome a notice leads with. Only a recorded run of the check
 /// is `passed` or `failed`; everything else says it has no verdict.
 fn outcome(answer: &CheckRequestAnswer) -> &'static str {

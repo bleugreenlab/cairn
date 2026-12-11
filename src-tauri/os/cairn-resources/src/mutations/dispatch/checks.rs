@@ -8,9 +8,12 @@
 //! the request judges when it names no revision.
 //!
 //! A cancel of a live request is the requester's, a node sharing the
-//! requester's branch, or the operator's to make. Anyone else is refused,
-//! naming who can. A cancel of a request that already finished changes
-//! nothing, so any caller is told how it ended.
+//! requester's branch, the operator's, or that of the thread the requester's
+//! issue is parented to as the edge stands now (its session, or a task it
+//! spawned): that thread could close the whole issue, which cancels every
+//! request its nodes filed, so one cancel gives it no further reach. Anyone
+//! else is refused, naming who can. A cancel of a request that already
+//! finished changes nothing, so any caller is told how it ended.
 
 use super::super::{build_failure, payload_non_empty_str};
 use super::Writer;
@@ -397,22 +400,34 @@ async fn cancel(
         )));
     }
     let writer = super::writer(orch, request).await.map_err(fail)?;
-    authorize(&request_db, &writer, &row, project)
+    let canceller = authorize(orch, request, &request_db, &writer, &row, project)
         .await
         .map_err(fail)?;
+    let by = match &canceller {
+        Canceller::Direct => writer.principal().to_string(),
+        // The thread is whose standing the cancel rests on; a task acting for
+        // it is still named as the one that made the call.
+        Canceller::ParentThread(thread) if thread == writer.principal() => thread.clone(),
+        Canceller::ParentThread(thread) => {
+            format!("{thread} (acting through {})", writer.principal())
+        }
+    };
     if dry_run {
         return Ok(Some(cairn_common::adjustment::with_summary(
             format!(
-                "Would cancel check request {} ({}) on behalf of {}",
-                row.number,
-                row.suite,
-                writer.principal()
+                "Would cancel check request {} ({}) on behalf of {by}",
+                row.number, row.suite
             ),
             &adjustments,
         )));
     }
-    requests::cancel_check_request(orch, &request_db, &row, writer.principal())
-        .await
+    let cancelled = match canceller {
+        Canceller::Direct => requests::cancel_check_request(orch, &request_db, &row, &by).await,
+        Canceller::ParentThread(_) => {
+            requests::cancel_check_request_for_parent_thread(orch, &request_db, &row, &by).await
+        }
+    };
+    cancelled
         .map(|summary| {
             Some(cairn_common::adjustment::with_summary(
                 summary,
@@ -422,15 +437,28 @@ async fn cancel(
         .map_err(fail)
 }
 
-/// The operator, the requester, or a live node on the requester's branch.
+/// Who may cancel an open request, and so how its requester hears of it.
+enum Canceller {
+    /// The operator, the requester, or a live node on the requester's branch,
+    /// cancelling in its own name.
+    Direct,
+    /// The thread the requester's issue is parented to, by its canonical URI.
+    ParentThread(String),
+}
+
+/// The operator, the requester, a live node on the requester's branch, or the
+/// thread the requester's issue is parented to (its session or a task it
+/// spawned), the edge read as it stands now.
 async fn authorize(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
     db: &LocalDb,
     writer: &Writer,
     row: &requests::CheckRequestRow,
     project: &str,
-) -> Result<(), String> {
+) -> Result<Canceller, String> {
     let Writer::Run { job_id, .. } = writer else {
-        return Ok(());
+        return Ok(Canceller::Direct);
     };
     if let Some(requester) = &row.requester_job_id {
         if job_id == requester
@@ -439,11 +467,21 @@ async fn authorize(
             )
             .await?
         {
-            return Ok(());
+            return Ok(Canceller::Direct);
         }
     }
+    let parent = requests::requester_parent_thread(db, row).await?;
+    if let Some((thread_id, thread_uri)) = &parent {
+        let caller_thread = super::threads::run_thread_id(orch, request).await;
+        if caller_thread.as_ref() == Some(thread_id) {
+            return Ok(Canceller::ParentThread(thread_uri.clone()));
+        }
+    }
+    let parent = parent
+        .map(|(_, uri)| format!(" the thread its issue is parented to ({uri}),"))
+        .unwrap_or_default();
     Err(format!(
-        "Refused: check request {} ({}) was filed by {}. Only that node, a node sharing its branch, or the operator may cancel it. Nothing was cancelled.",
+        "Refused: check request {} ({}) was filed by {}. Only that node, a node sharing its branch,{parent} or the operator may cancel it. Nothing was cancelled.",
         row.number,
         row.uri(project),
         row.requester_ref

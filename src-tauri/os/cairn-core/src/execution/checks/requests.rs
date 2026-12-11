@@ -1680,7 +1680,13 @@ pub async fn settle(
 }
 
 fn cancelled_answer(row: &CheckRequestRow, by: &str) -> CheckRequestAnswer {
-    let reason = match (row.state.as_str(), row.executor.as_deref()) {
+    CheckRequestAnswer::Cancelled {
+        reason: cancelled_reason(row, by),
+    }
+}
+
+fn cancelled_reason(row: &CheckRequestRow, by: &str) -> String {
+    match (row.state.as_str(), row.executor.as_deref()) {
         ("running" | "granted", Some(machine)) => format!(
             "cancelled by {by} while running on {machine}; incomplete, not a verdict and not reusable"
         ),
@@ -1688,8 +1694,7 @@ fn cancelled_answer(row: &CheckRequestRow, by: &str) -> CheckRequestAnswer {
             format!("cancelled by {by} while running; incomplete, not a verdict and not reusable")
         }
         _ => format!("cancelled by {by} before placement; no verdict"),
-    };
-    CheckRequestAnswer::Cancelled { reason }
+    }
 }
 
 // --- cancel ----------------------------------------------------------------
@@ -1753,6 +1758,105 @@ pub async fn cancel_check_request(
         "Cancelling check request `{}` ({}): its lane was withdrawn or told to stop, and it settles as cancelled, never as a verdict.",
         current.id, current.suite
     ))
+}
+
+/// The thread the requester's issue is parented to, as `(thread id, canonical
+/// URI)`. Besides the requester, a node on its branch and the operator, it is
+/// the one caller who may cancel the request: it could close the whole issue,
+/// which cancels every request its nodes filed. `None` for a request no node
+/// filed, or one whose node's issue hangs from no thread.
+pub async fn requester_parent_thread(
+    db: &LocalDb,
+    row: &CheckRequestRow,
+) -> Result<Option<(String, String)>, String> {
+    let Some(job_id) = row.requester_job_id.clone() else {
+        return Ok(None);
+    };
+    db.read(move |conn| {
+        let job_id = job_id.clone();
+        Box::pin(async move {
+            // A delegated task's job carries its issue through its parent node.
+            let mut rows = conn
+                .query(
+                    "SELECT i.parent_thread_id FROM jobs j
+                       LEFT JOIN jobs parent ON parent.id = j.parent_job_id
+                       LEFT JOIN executions e ON e.id = COALESCE(j.execution_id, parent.execution_id)
+                       JOIN issues i ON i.id = COALESCE(j.issue_id, parent.issue_id, e.issue_id)
+                      WHERE j.id = ?1",
+                    cairn_db::turso::params![job_id.as_str()],
+                )
+                .await?;
+            let thread_id = match rows.next().await? {
+                Some(row) => row.opt_text(0)?,
+                None => None,
+            };
+            drop(rows);
+            let Some(thread_id) = thread_id else {
+                return Ok(None);
+            };
+            let uri = cairn_db::lineage::home_for_thread_conn(conn, &thread_id)
+                .await?
+                .map(|(project, home)| cairn_uri::build_thread_uri(&project, &home));
+            Ok(uri.map(|uri| (thread_id, uri)))
+        })
+    })
+    .await
+    .map_err(|error| {
+        format!(
+            "read the thread check request {}'s requester answers to: {error}",
+            row.id
+        )
+    })
+}
+
+/// [`cancel_check_request`] on behalf of the thread the requester's issue is
+/// parented to, `thread` being its canonical URI. That requester has usually
+/// handed off, so the settle wake its filing armed is taken back and it is
+/// told once, passively, who cancelled the request and how far it got, rather
+/// than being resumed to hear it. A requester parked in a wait on the request
+/// is answered by that wait instead.
+pub async fn cancel_check_request_for_parent_thread(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    row: &CheckRequestRow,
+    thread: &str,
+) -> Result<String, String> {
+    let parked = delivery::requester_parked(orch, row).await;
+    delivery::retire_requester_wake(orch, db, row).await;
+    let summary = match cancel_check_request(orch, db, row, thread).await {
+        Ok(summary) => summary,
+        Err(error) => {
+            delivery::restore_requester_wake(orch, db, row).await;
+            return Err(error);
+        }
+    };
+    if let (false, Some(job_id)) = (parked, row.requester_job_id.as_deref()) {
+        let on = row
+            .commit_sha
+            .as_deref()
+            .map(|commit| &commit[..commit.len().min(12)])
+            .or(row.revision_spec.as_deref())
+            .unwrap_or("its node's head");
+        let line = format!(
+            "Check request {} ({} on {on}) was {}.",
+            row.number,
+            row.suite,
+            cancelled_reason(row, thread)
+        );
+        if let Err(error) = crate::messages::delivery::queue_system_direct_once_to_job(
+            orch,
+            job_id,
+            &line,
+            crate::models::DeliveryUrgency::Passive,
+            &format!("check-request-cancelled:{}", row.id),
+        ) {
+            log::warn!(
+                "check request {} cancelled by {thread}: its requester was not told ({error})",
+                row.id
+            );
+        }
+    }
+    Ok(summary)
 }
 
 fn withdraw_lane(orch: &Orchestrator, request_id: &str) {

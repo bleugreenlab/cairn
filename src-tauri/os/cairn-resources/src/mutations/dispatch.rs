@@ -69,6 +69,8 @@ mod wakes;
 #[cfg(test)]
 mod camp_mutation_tests;
 #[cfg(test)]
+mod check_request_cancel_tests;
+#[cfg(test)]
 mod child_thread_address_tests;
 #[cfg(test)]
 mod child_thread_reporting_tests;
