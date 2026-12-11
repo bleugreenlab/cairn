@@ -11357,6 +11357,12 @@ pub struct LearnedResourceEstimate {
 /// same evidence and admission decisions are reached, only sooner, and no
 /// frame, field or obligation changes, so a runner gets nothing wrong talking
 /// to an older executor.
+///
+/// cairn/9007 does not move the number. The executor's blocking guard, in
+/// test and debug builds only, names its async caller from symbol paths when
+/// a backtrace carries no source locations. That text goes to the executor's
+/// own stderr and never into a frame, so a runner gets nothing wrong talking
+/// to an older executor.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 198;
 
 /// The version `build.rs` derived from the paragraphs above
