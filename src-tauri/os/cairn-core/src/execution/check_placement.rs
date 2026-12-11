@@ -127,6 +127,61 @@ pub(crate) fn resolve_check_placement(
     }
 }
 
+/// Refuse an incompatible explicit pin and point to suites that can take it.
+pub(super) fn validate_requested_placement(
+    checks: &std::collections::HashMap<String, CheckCommand>,
+    suite: &str,
+    pin: &CheckPlacementOverride,
+    machine_os: impl Fn(&str) -> Option<String>,
+) -> Result<(), String> {
+    let Some(check) = checks.get(suite) else {
+        // A managed capture can inherit a suite introduced on its target.
+        return Ok(());
+    };
+    let Err(mut conflict) = resolve_check_placement(suite, check, Some(pin), &machine_os) else {
+        return Ok(());
+    };
+    let mut alternatives: Vec<_> = checks
+        .iter()
+        .filter(|(name, candidate)| {
+            name.as_str() != suite
+                && command_family(&candidate.command) == command_family(&check.command)
+                && resolve_check_placement(name, candidate, Some(pin), &machine_os).is_ok()
+        })
+        .map(|(name, _)| format!("`{name}`"))
+        .collect();
+    alternatives.sort();
+    if !alternatives.is_empty() {
+        conflict.push_str(&format!(
+            ". For this selector, request {} instead (same command family, separate verdict)",
+            alternatives.join(" or ")
+        ));
+    }
+    Err(format!("Nothing was filed: {conflict}"))
+}
+
+// Ignore only simple leading shell assignments when suggesting another suite.
+// This is discovery, not proof that two commands produce equivalent verdicts.
+fn command_family(mut command: &str) -> &str {
+    command = command.trim();
+    while let Some((word, rest)) = command.split_once(char::is_whitespace) {
+        let Some((key, value)) = word.split_once('=') else {
+            break;
+        };
+        if !key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            || !value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_.-/".contains(c))
+            || command.as_bytes()[word.len()] == b'\n'
+        {
+            break;
+        }
+        command = rest.trim_start();
+    }
+    command
+}
+
 fn narrow(
     check_name: &str,
     mut selector: ExecutorSelector,
@@ -460,6 +515,43 @@ mod tests {
             fleet,
         )
         .unwrap_err();
+    }
+
+    #[test]
+    fn an_incompatible_named_machine_points_to_a_suite_that_counts_its_platform() {
+        let checks = [
+            (
+                "rust-lint".into(),
+                check("command: bun run check:rust\nverdictPlatforms: [linux]"),
+            ),
+            (
+                "rust-lint-macos".into(),
+                check("command: CAIRN_CHECK_RAW=1 bun run check:rust\nverdictPlatforms: [macos]"),
+            ),
+            (
+                "unrelated".into(),
+                check("command: bun run test:rust\nverdictPlatforms: [macos]"),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let refusal = validate_requested_placement(
+            &checks,
+            "rust-lint",
+            &name("bgsrv-mac", CheckSelectorSource::Explicit),
+            fleet,
+        )
+        .unwrap_err();
+        assert!(
+            refusal.contains("executor bgsrv-mac runs macos"),
+            "{refusal}"
+        );
+        assert!(refusal.contains("verdictPlatforms [linux]"), "{refusal}");
+        assert!(
+            refusal.contains("request `rust-lint-macos` instead"),
+            "{refusal}"
+        );
+        assert!(!refusal.contains("unrelated"), "{refusal}");
     }
 
     #[test]

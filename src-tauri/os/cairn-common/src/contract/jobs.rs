@@ -57,7 +57,7 @@ const FILE_CHECK_REQUEST: MutationSpec = MutationSpec {
         KeySpec::new(
             "executor",
             KeyType::Object,
-            "{name} for one machine or {os} for a platform",
+            "{name} for one machine or {os} for a platform; explicit pins outside the suite's verdictPlatforms are refused at filing",
         ),
         KeySpec::new(
             "selectorSource",

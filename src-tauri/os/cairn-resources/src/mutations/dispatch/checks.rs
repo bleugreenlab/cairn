@@ -230,6 +230,7 @@ async fn file(
     }
     let mut settled = requests::subscribe_settlements();
     let mut filed = Vec::new();
+    let mut refused = Vec::new();
     for suite in suites {
         let spec = CheckRequestSpec {
             consumer: cairn_core::internal::execution::checks::CheckConsumer::Requested,
@@ -237,7 +238,7 @@ async fn file(
             priority: cairn_common::wire_vocabulary::CellPriority::ReviewCheck,
             project_id: project_id.clone(),
             project_key: project.clone(),
-            suite,
+            suite: suite.clone(),
             revision: revision.clone(),
             subject_job_id: subject.clone(),
             placement: placement.clone(),
@@ -246,11 +247,13 @@ async fn file(
             requester_job_id: requester_job_id.clone(),
             selection: payload.selection,
         };
-        filed.push(
-            requests::file_check_request(orch, spec)
-                .await
-                .map_err(fail)?,
-        );
+        match requests::file_check_request(orch, spec).await {
+            Ok(request) => filed.push(request),
+            Err(error) => refused.push(format!("{suite}: {error}")),
+        }
+    }
+    if filed.is_empty() {
+        return Err(fail(refused.join("\n")));
     }
     let request_db = requests::request_db(orch, &project_id)
         .await
@@ -296,7 +299,7 @@ async fn file(
             .unwrap_or_default();
         match &verdict {
             Some(verdict) => lines.push(format!(
-                "{} {}: {verdict}{joined}",
+                "{} {}: {verdict}{joined}{carry}",
                 request.suite, request.uri
             )),
             None => lines.push(format!(
@@ -315,7 +318,8 @@ async fn file(
             "waitFor": wait,
         }));
     }
-    *applied_data = Some(serde_json::json!({ "requests": data }));
+    lines.extend(refused.iter().map(|reason| format!("Refused: {reason}")));
+    *applied_data = Some(serde_json::json!({ "requests": data, "refused": refused }));
     Ok(Some(cairn_common::adjustment::with_summary(
         lines.join("\n"),
         &adjustments,

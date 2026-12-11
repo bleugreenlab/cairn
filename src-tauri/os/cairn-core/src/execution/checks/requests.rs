@@ -634,8 +634,9 @@ pub async fn file_check_request(
     }
     let (revision, coordinate) =
         accepted_revision(orch, &spec.subject_job_id, spec.revision.as_deref()).await?;
-    let carry = pending_carry(orch, &spec.subject_job_id, &revision).await;
     let db = request_db(orch, &spec.project_id).await?;
+    validate_filing_placement(orch, &db, &spec, &suite, &revision).await?;
+    let carry = pending_carry(orch, &spec.subject_job_id, &revision).await;
     let accepted = accept(&db, &spec, &suite, &coordinate).await?;
     let uri = request_uri(&spec.project_key, accepted.number);
     delivery::arm_requester_wake(orch, spec.cadence, spec.requester_job_id.as_deref(), &uri).await;
@@ -649,6 +650,119 @@ pub async fn file_check_request(
         joined: accepted.joined,
         carry,
     })
+}
+
+/// Check explicit pins against the definition visible at filing, without
+/// preparing (and possibly moving) a managed branch. The driver still checks
+/// placement against the definition at the commit it actually captures.
+async fn validate_filing_placement(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    spec: &CheckRequestSpec,
+    suite: &str,
+    revision: &ManualCheckRevision,
+) -> Result<(), String> {
+    use crate::mcp::handlers::branch::RevisionAuthority;
+    let Some(pin) = spec
+        .placement
+        .as_ref()
+        .filter(|pin| pin.source() == CheckSelectorSource::Explicit)
+    else {
+        return Ok(());
+    };
+    let (repository, commit) = match revision {
+        ManualCheckRevision::Captured(captured) => (
+            captured.revision.project_path.clone(),
+            captured.commit_id.clone(),
+        ),
+        ManualCheckRevision::Managed(typed) => {
+            let RevisionAuthority::Managed { branch, .. } = &typed.authority else {
+                return Err("expected a managed branch for check placement".into());
+            };
+            let store = crate::mcp::handlers::branch::run_revision_store(orch, &typed.project_path);
+            let commit = cairn_vcs::resolve_coordinate(&store, branch)
+                .await
+                .map_err(|error| error.to_string())?;
+            (typed.project_path.clone(), commit)
+        }
+        ManualCheckRevision::OwnHead | ManualCheckRevision::OwnHeadLiteral => {
+            let row = super::manual::load_manual_job_row(db, &spec.subject_job_id).await?;
+            let commit =
+                crate::execution::cache::resolve_job_logical_head(orch, &spec.subject_job_id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            (std::path::PathBuf::from(row.repository_path), commit)
+        }
+    };
+    let load = |commit: String| {
+        let repository = &repository;
+        async move {
+            let contract = super::load_checks_contract_at_commit_detailed(
+                db,
+                &orch.config_dir,
+                &spec.project_id,
+                repository,
+                &commit,
+            )
+            .await;
+            match contract {
+                Ok(contract) => Ok(Some(contract.contract.checks)),
+                Err(
+                    super::CommitChecksContractError::Missing
+                    | super::CommitChecksContractError::NoChecks,
+                ) => Ok(None),
+                Err(error) => Err(error.manual_diagnostic(&commit)),
+            }
+        }
+    };
+    let checks = load(commit.clone()).await?.unwrap_or_default();
+    let validate = |checks: &HashMap<String, super::CheckCommand>| {
+        crate::execution::check_placement::validate_requested_placement(
+            checks,
+            suite,
+            pin,
+            |name| orch.fleet.executor_os_named(name),
+        )
+    };
+    let Some(owner) = managed_owner(orch, &spec.subject_job_id, revision).await else {
+        return validate(&checks);
+    };
+    let row = super::manual::load_manual_job_row(db, &owner).await?;
+    let store = crate::mcp::handlers::branch::run_revision_store(orch, &repository);
+    let fork = cairn_vcs::merge_base(&store, &commit, &row.integration_target)
+        .await
+        .map_err(|error| error.to_string())?;
+    if fork.right == fork.base {
+        return validate(&checks);
+    }
+
+    let target = load(fork.right).await?.unwrap_or_default();
+    if checks == target {
+        return validate(&checks);
+    }
+    let ancestor = if fork.base == commit {
+        checks.clone()
+    } else {
+        load(fork.base).await?.unwrap_or_default()
+    };
+    if checks.get(suite) == ancestor.get(suite) {
+        // The target's definition is inherited when the branch has not
+        // changed this suite. Keep branch-only alternatives visible as well.
+        let mut carried = target;
+        for (name, check) in checks {
+            if name != suite && ancestor.get(&name) != Some(&check) {
+                carried.insert(name, check);
+            }
+        }
+        return validate(&carried);
+    }
+    validate(&checks)?;
+    if target.get(suite) != ancestor.get(suite) {
+        // Neither side alone describes the carried definition. Don't
+        // publish a request already ruled out by either changed definition.
+        validate(&target)?;
+    }
+    Ok(())
 }
 
 /// How many commits [`pending_carry`] counts, and how long it may read.
@@ -666,8 +780,20 @@ pub(crate) async fn pending_carry(
     subject_job_id: &str,
     revision: &ManualCheckRevision,
 ) -> Option<String> {
+    let owner = managed_owner(orch, subject_job_id, revision).await?;
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, &owner)
+        .await
+        .ok()?;
+    carry_clause(orch, &db, &owner).await
+}
+
+async fn managed_owner(
+    orch: &Orchestrator,
+    subject_job_id: &str,
+    revision: &ManualCheckRevision,
+) -> Option<String> {
     use crate::mcp::handlers::branch::RevisionAuthority;
-    let owner = match revision {
+    Some(match revision {
         ManualCheckRevision::OwnHead => subject_job_id.to_string(),
         ManualCheckRevision::Managed(typed) => match &typed.authority {
             RevisionAuthority::Managed {
@@ -692,11 +818,11 @@ pub(crate) async fn pending_carry(
             RevisionAuthority::Exact { .. } => return None,
         },
         ManualCheckRevision::Captured(_) | ManualCheckRevision::OwnHeadLiteral => return None,
-    };
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, &owner)
-        .await
-        .ok()?;
-    let row = super::manual::load_manual_job_row(&db, &owner).await.ok()?;
+    })
+}
+
+async fn carry_clause(orch: &Orchestrator, db: &LocalDb, owner: &str) -> Option<String> {
+    let row = super::manual::load_manual_job_row(db, owner).await.ok()?;
     let branch = row.branch?;
     let base = row.integration_target;
     let store =
@@ -708,17 +834,23 @@ pub(crate) async fn pending_carry(
             .await
             .ok()?
             .behind;
-    (behind.count > 0).then(|| {
-        let commits = if behind.count == 1 && !behind.capped {
-            "commit"
-        } else {
-            "commits"
-        };
-        format!(
-            "its branch `{branch}` is {behind} {commits} behind `{base}`, so the check judges it \
-             carried onto `{base}` and the branch head will move"
-        )
-    })
+    if behind.count == 0 {
+        return None;
+    }
+    let commits = if behind.count == 1 && !behind.capped {
+        "commit"
+    } else {
+        "commits"
+    };
+    let wave = match crate::execution::checks_turn_end::wave_active_at(db, owner, &head).await {
+        Ok(true) => "a review wave is active on this head. On an unchanged replay its unfinished lanes keep running against the original head; on a changed replay the wave is superseded and cancellation is requested. Those lanes do not directly answer for the new head",
+        Ok(false) => "no review wave is active on this head",
+        Err(_) => "could not tell whether a review wave is active on this head",
+    };
+    Some(format!(
+        "its branch `{branch}` is {behind} {commits} behind `{base}`, so the check judges it \
+         carried onto `{base}` and the branch head will move; {wave}"
+    ))
 }
 
 /// The revision a request judges, as acceptance fixes it, and the coordinate

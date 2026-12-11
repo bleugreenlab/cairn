@@ -349,12 +349,39 @@ async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
         "an own managed head is not a snapshot: {revision:?}"
     );
     assert_eq!(coordinate, Coordinate::FiledAt(fixture.agent.clone()));
+
+    let mut incompatible = spec("unit", None);
+    incompatible.placement = Some(
+        CheckPlacementOverride::new(
+            ExecutorSelector {
+                os: Some("macos".into()),
+                ..Default::default()
+            },
+            CheckSelectorSource::Explicit,
+        )
+        .unwrap(),
+    );
+    let refusal = file_check_request(orch, incompatible).await.unwrap_err();
+    assert!(refusal.contains("verdictPlatforms [linux]"), "{refusal}");
+    assert!(
+        refusal.contains("request `unit-macos` instead"),
+        "{refusal}"
+    );
+    assert_eq!(
+        fixture.tips().await,
+        vec![fixture.main.clone(), fixture.agent.clone()]
+    );
+    assert!(requests_of_requester(orch, SUBJECT_JOB, 10)
+        .await
+        .unwrap()
+        .is_empty());
+
     let clause = pending_carry(orch, SUBJECT_JOB, &revision).await;
     assert_eq!(
         clause.as_deref(),
         Some(
             "its branch `agent/proj-7-builder-0` is 1 commit behind `main`, so the check judges \
-             it carried onto `main` and the branch head will move"
+             it carried onto `main` and the branch head will move; no review wave is active on this head"
         ),
         "the filing reply says the head will move"
     );
@@ -452,7 +479,7 @@ async fn behind_base_fixture(bin: &str) -> BranchFixture {
             std::fs::create_dir_all(repo.join(".cairn")).unwrap();
             std::fs::write(
                 repo.join(".cairn/config.yaml"),
-                "checks:\n  unit:\n    command: echo ok\n    when: review\n",
+                "checks:\n  unit:\n    command: echo ok\n    when: review\n    verdictPlatforms: [linux]\n  unit-macos:\n    command: STRICT=1 echo ok\n    when: review\n    verdictPlatforms: [macos]\n",
             )
             .unwrap();
             git(repo, &["add", "."]);
@@ -502,6 +529,38 @@ async fn a_request_on_another_nodes_branch_tells_its_owner_and_its_requester() {
         .expect("a branch behind its base will move");
     assert!(clause.contains("1 commit behind `main`"), "{clause}");
     assert!(clause.contains("the branch head will move"), "{clause}");
+
+    orch.db.local.execute(
+        "INSERT INTO turn_end_check_attempts(id, job_id, state, created_at, updated_at, sealed_commit)
+         VALUES ('wave', 'j', 'submitted', 1, 1, ?1)",
+        (fixture.agent.clone(),),
+    ).await.unwrap();
+    orch.db
+        .local
+        .execute(
+            "UPDATE jobs SET turn_end_check_attempt_id = 'wave' WHERE id = 'j'",
+            (),
+        )
+        .await
+        .unwrap();
+    let clause = pending_carry(orch, SUBJECT_JOB, &revision).await.unwrap();
+    assert!(
+        clause.contains("a review wave is active on this head"),
+        "{clause}"
+    );
+    assert!(
+        clause.contains("keep running against the original head"),
+        "{clause}"
+    );
+    assert!(clause.contains("cancellation is requested"), "{clause}");
+    orch.db
+        .local
+        .execute(
+            "UPDATE jobs SET turn_end_check_attempt_id = NULL WHERE id = 'j'",
+            (),
+        )
+        .await
+        .unwrap();
 
     let mut filing = spec("unit", Some(NODE_URI));
     filing.requester_ref = REQUESTER.into();

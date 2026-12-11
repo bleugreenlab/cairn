@@ -593,12 +593,16 @@ fn check_request_filing(
     }
 }
 
+#[derive(Debug)]
+struct FiledChecks {
+    requests: Vec<serde_json::Value>,
+    refused: Vec<String>,
+}
+
 /// What a filing answered: the requests it filed, or why it filed none. The
 /// runner's refusal class is read first, so a refusal is never mistaken for a
 /// malformed report.
-fn filing_result(
-    outcome: &cairn_mcp_server::CallbackOutcome,
-) -> Result<Vec<serde_json::Value>, String> {
+fn filing_result(outcome: &cairn_mcp_server::CallbackOutcome) -> Result<FiledChecks, String> {
     match outcome.refusal {
         Some(class) => Err(refused_before_filing(&outcome.result, Some(class))),
         None => filed_requests(&outcome.result),
@@ -630,15 +634,26 @@ fn refused_read(text: &str, class: Option<cairn_common::protocol::RefusalClass>)
 }
 
 /// The requests a filing's change report names, or why it filed none.
-fn filed_requests(raw: &str) -> Result<Vec<serde_json::Value>, String> {
+fn filed_requests(raw: &str) -> Result<FiledChecks, String> {
     let report: serde_json::Value =
         serde_json::from_str(raw).map_err(|_| refused_before_filing(raw, None))?;
-    if let Some(requests) = report["applied"]
+    if let Some(data) = report["applied"]
         .as_array()
         .and_then(|applied| applied.first())
-        .and_then(|change| change["data"]["requests"].as_array())
     {
-        return Ok(requests.clone());
+        let data = &data["data"];
+        if let Some(requests) = data["requests"].as_array() {
+            let refused = data["refused"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|reason| reason.as_str().map(str::to_string))
+                .collect();
+            return Ok(FiledChecks {
+                requests: requests.clone(),
+                refused,
+            });
+        }
     }
     let failure = report["failures"].as_array().and_then(|f| f.first());
     Err(failure
@@ -666,7 +681,7 @@ fn filed_request_line(request: &serde_json::Value) -> String {
         .map(|carry| format!("; {carry}"))
         .unwrap_or_default();
     match request["verdict"].as_str() {
-        Some(verdict) => format!("{}: {uri}{joined}: {verdict}", text("suite")),
+        Some(verdict) => format!("{}: {uri}{joined}: {verdict}{carry}", text("suite")),
         None => format!(
             "{}: {uri} is {}{joined}{carry}; nothing is placed for you but the check, and it runs to its verdict whatever this shell does. End your turn and its outcome wakes you when it settles, or stay in the turn and\n  wait for it: {}",
             text("suite"),
@@ -994,11 +1009,18 @@ pub(crate) async fn run_cli_check(
         return 2;
     }
     match filing_result(&outcome) {
-        Ok(requests) => {
-            for request in &requests {
+        Ok(filing) => {
+            for request in &filing.requests {
                 println!("{}", filed_request_line(request));
             }
-            0
+            for reason in &filing.refused {
+                eprintln!("cairn check run: refused {reason}");
+            }
+            if filing.refused.is_empty() {
+                0
+            } else {
+                2
+            }
         }
         Err(error) => {
             eprintln!("cairn check run: {error}");
@@ -1560,10 +1582,15 @@ mod tests {
     fn check_run_prints_each_request_and_its_wait_line() {
         let report = serde_json::json!({"applied":[{"index":0,"data":{"requests":[
             {"id":"a","uri":"cairn://p/proj/check-requests/a","suite":"rust-lint","state":"queued","joined":false,"verdict":null},
-            {"id":"b","uri":"cairn://p/proj/check-requests/b","suite":"lint","state":"recorded","joined":false,"verdict":"recorded passed (cached), cairn://p/proj/check-observations/x"}
-        ]}}]})
+            {"id":"b","uri":"cairn://p/proj/check-requests/b","suite":"lint","state":"recorded","joined":false,"verdict":"recorded passed (cached), cairn://p/proj/check-observations/x","carry":"a review wave is active on this head"}
+        ], "refused":["rust-tests: cannot produce a verdict on macos"]}}]})
         .to_string();
-        let requests = filed_requests(&report).unwrap();
+        let filing = filed_requests(&report).unwrap();
+        assert_eq!(
+            filing.refused,
+            ["rust-tests: cannot produce a verdict on macos"]
+        );
+        let requests = filing.requests;
         let queued = filed_request_line(&requests[0]);
         assert!(
             queued.contains("cairn://p/proj/check-requests/a is queued"),
@@ -1578,6 +1605,10 @@ mod tests {
         let recorded = filed_request_line(&requests[1]);
         assert!(recorded.contains("recorded passed (cached)"), "{recorded}");
         assert!(!recorded.contains("waitFor"), "{recorded}");
+        assert!(
+            recorded.contains("a review wave is active on this head"),
+            "{recorded}"
+        );
 
         let refused = serde_json::json!({"applied":[],"failures":[{"index":0,"error":"configured suite name must not be empty"}]}).to_string();
         assert_eq!(
@@ -2005,7 +2036,7 @@ mod tests {
             transport_ok: true,
             ..Default::default()
         };
-        assert_eq!(filing_result(&filed).unwrap().len(), 1);
+        assert_eq!(filing_result(&filed).unwrap().requests.len(), 1);
     }
 
     /// A sink that answers every call with one refusal.

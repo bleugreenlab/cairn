@@ -559,6 +559,27 @@ pub(crate) struct SettledWaveHead {
     pub(crate) kept_across: Vec<String>,
 }
 
+fn wave_is_moving(state: &str) -> bool {
+    matches!(
+        state,
+        "requested" | "claimed" | "runtime_started" | "deferred" | "submitted"
+    )
+}
+
+/// Whether the current review wave has sealed this head and is still in flight.
+pub(crate) async fn wave_active_at(db: &LocalDb, job_id: &str, head: &str) -> Result<bool, String> {
+    let state = db
+        .query_opt_text(
+            "SELECT a.state
+               FROM jobs j JOIN turn_end_check_attempts a ON a.id = j.turn_end_check_attempt_id
+              WHERE j.id = ?1 AND a.sealed_commit = ?2",
+            (job_id.to_string(), head.to_string()),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(state.as_deref().is_some_and(wave_is_moving))
+}
+
 /// The head `job_id`'s current review wave checked, once that wave is over and
 /// answered for it. `None` while it is still moving, when it ended before
 /// planning a head (nothing applied, preparation refused), and when a restart
@@ -587,11 +608,7 @@ pub(crate) async fn settled_wave_head(
     let Some((state, reason, Some(head), advances)) = row else {
         return Ok(None);
     };
-    let moving = matches!(
-        state.as_str(),
-        "requested" | "claimed" | "runtime_started" | "deferred" | "submitted"
-    );
-    if moving || attempt_interrupted_by_restart(&state, reason.as_deref()) {
+    if wave_is_moving(&state) || attempt_interrupted_by_restart(&state, reason.as_deref()) {
         return Ok(None);
     }
     Ok(Some(SettledWaveHead {

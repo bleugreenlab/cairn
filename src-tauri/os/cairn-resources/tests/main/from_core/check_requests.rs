@@ -154,14 +154,12 @@ fn a_threads_request_records_a_verdict_in_the_ledger() {
     let project = tempfile::tempdir().unwrap();
     let repo = project.path().to_path_buf();
     init_project(&repo);
-    commit(
-        &repo,
-        &[(
-            ".cairn/config.yaml",
-            "checks:\n  unit:\n    command: echo ok\n    when: review\n",
-        )],
-        "declare unit",
+    let os = std::env::consts::OS;
+    let other = if os == "linux" { "macos" } else { "linux" };
+    let config = format!(
+        "checks:\n  unit:\n    command: echo ok\n    when: review\n  incompatible:\n    command: echo other\n    verdictPlatforms: [{other}]\n"
     );
+    commit(&repo, &[(".cairn/config.yaml", &config)], "declare unit");
     cairn_core::internal::stack_headroom::within_budget(
         "thread check request",
         move || async move {
@@ -249,9 +247,18 @@ fn a_threads_request_records_a_verdict_in_the_ledger() {
 
             let reply = write_as_thread(
                 &orch,
-                serde_json::json!({ "suite": "unit", "revision": "main" }),
+                serde_json::json!({
+                    "suites": ["incompatible", "unit"],
+                    "revision": "main",
+                    "executor": { "os": os }
+                }),
             )
             .await;
+            assert!(reply.contains("Refused: incompatible"), "{reply}");
+            assert!(
+                reply.contains(&format!("verdictPlatforms [{other}]")),
+                "{reply}"
+            );
             let ids = local
                 .query_all("SELECT id FROM check_requests", (), |row| {
                     cairn_core::internal::storage::RowExt::text(row, 0)
