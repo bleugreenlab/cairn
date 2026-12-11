@@ -4848,7 +4848,6 @@ mod tests {
         ("private", "thread_eras", "job_id", "jobs", "cairn/8862"),
         ("private", "thread_services", "thread_id", "threads", "cairn/8862"),
         ("private", "threads", "parent_thread_id", "threads", "cairn/8862"),
-        ("private", "threads", "project_id", "projects", "cairn/8862"),
         ("private", "turn_end_check_attempts", "job_id", "jobs", "cairn/8862"),
         ("private", "turns", "predecessor_id", "turns", "cairn/8862"),
         ("private", "wake_subscriptions", "camp_id", "camps", "cairn/8862"),
