@@ -2400,13 +2400,9 @@ async fn build_runner(orch: &Orchestrator, context: BuildContext<'_>) -> Result<
             bound: context.bound.cloned(),
             header: "preview runner build",
             script: "cargo build --manifest-path src-tauri/Cargo.toml -p cairn-orch".into(),
-            env: vec![("CARGO_TARGET_DIR".into(), target.clone())],
+            env: vec![("CARGO_TARGET_DIR".into(), target)],
             sandbox_mode: ProcessSandboxMode::Preview,
-            preview: Some(PreviewSandbox {
-                writable: vec![target],
-                readable: Vec::new(),
-                ports: Vec::new(),
-            }),
+            preview: Some(runner_build_sandbox(context.target)),
             timeout_ms: BUILD_TIMEOUT_MS,
         },
     )
@@ -2432,6 +2428,28 @@ async fn build_runner(orch: &Orchestrator, context: BuildContext<'_>) -> Result<
     };
     let width = process_result(outcome, attribution, "preview runner build")?;
     Ok(Built { ms, width })
+}
+
+/// What the runner build may touch: it writes its target and serves nothing,
+/// so it names no port and reaches no socket. Its crates must already be in
+/// the machine's Cargo registry, which it reads and never fills.
+fn runner_build_sandbox(target: &Path) -> PreviewSandbox {
+    PreviewSandbox {
+        writable: vec![target.to_string_lossy().into_owned()],
+        readable: Vec::new(),
+        ports: Vec::new(),
+    }
+}
+
+/// What the confined dependency install may touch: bun's cache, which the
+/// unconfined fill already holds every tarball in. It serves nothing, so it
+/// names no port and reaches no socket.
+fn dependency_install_sandbox(cache: &Path) -> PreviewSandbox {
+    PreviewSandbox {
+        writable: vec![cache.to_string_lossy().into_owned()],
+        readable: Vec::new(),
+        ports: Vec::new(),
+    }
 }
 
 /// Dependencies for the preview's checkout, without its project setup
@@ -2521,11 +2539,7 @@ async fn install_dependencies(
                 .into(),
             env: vec![cache_env],
             sandbox_mode: ProcessSandboxMode::Preview,
-            preview: Some(PreviewSandbox {
-                writable: vec![cache.to_string_lossy().into_owned()],
-                readable: Vec::new(),
-                ports: Vec::new(),
-            }),
+            preview: Some(dependency_install_sandbox(&cache)),
             timeout_ms: INSTALL_TIMEOUT_MS,
         },
     )

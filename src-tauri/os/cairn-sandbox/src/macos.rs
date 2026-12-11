@@ -1967,6 +1967,36 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         assert!(profile.rfind("(allow file-read*").unwrap() < floor_at);
     }
 
+    /// A preview process that names no port (the dependency install, the
+    /// runner build) is refused every socket: the network deny stands with no
+    /// allow after it, loopback included.
+    #[test]
+    fn a_portless_preview_profile_allows_no_network_at_all() {
+        let policy = SandboxPolicy::for_preview_on(
+            &crate::PreviewScope {
+                own: vec![PathBuf::from("/b/previews/p1")],
+                readable: Vec::new(),
+                withheld: vec![PathBuf::from("/b")],
+                toolchain: Vec::new(),
+                ports: Vec::new(),
+            },
+            &test_floor(),
+        )
+        .unwrap();
+        let profile = sbpl_profile(&policy, &test_floor());
+        let report = format!("(with message \"{}\")", policy.violation_tag.as_str());
+        assert!(
+            profile.contains(&format!("(deny network* {report})")),
+            "{profile}"
+        );
+        let network_allows: Vec<&str> = profile
+            .lines()
+            .filter(|line| line.starts_with("(allow network"))
+            .collect();
+        assert!(network_allows.is_empty(), "{network_allows:?}");
+        assert!(profile.contains(&format!("(deny mach-lookup {report})")));
+    }
+
     #[test]
     fn profile_has_expected_structure() {
         let policy = SandboxPolicy {

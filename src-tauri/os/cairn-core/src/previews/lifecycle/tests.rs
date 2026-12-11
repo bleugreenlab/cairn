@@ -569,6 +569,55 @@ async fn a_branch_is_selected_by_what_it_changed_since_main() {
     assert_ne!(resolved.head, resolved.main_head);
 }
 
+/// Every process the preview service spawns gets a policy from the function
+/// the executor applies at spawn, and the two that serve nothing (the runner
+/// build and the dependency install) reach no loopback port.
+#[cfg(unix)]
+#[test]
+fn every_preview_step_is_confinable_and_the_portless_ones_reach_no_port() {
+    use cairn_exec::preview::{preview_confinement, PREVIEWS_DIR};
+    let build_root = Path::new("/b");
+    let previews = build_root.join(PREVIEWS_DIR);
+    let cell = build_root.join("build-slots/cairn/slot-1");
+    let tmp = previews.join("tmp/p1");
+    let home = previews.join("homes/p1");
+    let target = build::branch_target(&previews, "agent/cairn-8810-builder-0");
+    let confine = |step: &str, sandbox: &PreviewSandbox| {
+        preview_confinement(Some(sandbox), &cell, build_root, &[])
+            .unwrap_or_else(|error| panic!("the {step} was refused: {error}"))
+    };
+    for (step, sandbox) in [
+        ("runner build", runner_build_sandbox(&target)),
+        (
+            "dependency install",
+            dependency_install_sandbox(&previews.join("bun-cache")),
+        ),
+    ] {
+        let confinement = confine(step, &sandbox);
+        let policy = confinement.policy().expect("a preview step is fenced");
+        assert_eq!(
+            policy.reach.network,
+            cairn_sandbox::NetworkScope::Loopback { ports: Vec::new() },
+            "{step}"
+        );
+    }
+    for (step, spec) in [
+        ("vite", vite_spec(5390, 3990, "token", "label", 0, &tmp)),
+        (
+            "runner",
+            runner_spec(
+                &build::runner_binary(&target),
+                &home,
+                3990,
+                &BTreeSet::new(),
+                &tmp,
+            ),
+        ),
+    ] {
+        confine(step, spec.preview.as_ref().expect("a preview process"));
+    }
+}
+
 /// Failure attribution is a merge-authority boundary: branch output and exit
 /// status never acquire the authority of an admission refusal or main build.
 #[test]

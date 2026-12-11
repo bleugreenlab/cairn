@@ -17,7 +17,9 @@
 //!   too;
 //! - binds, accepts and dials loopback on its own ports and nothing else, and
 //!   looks up no Mach service, which is what keeps the keychain, DNS and every
-//!   other host daemon out of reach;
+//!   other host daemon out of reach. A process that serves nothing (the
+//!   dependency install, the runner build) names no port and reaches no
+//!   socket at all;
 //! - is closed by the operator credential floor, like every other fence.
 //!
 //! The profile is the one the executor applies at spawn, never one a preview
@@ -51,7 +53,8 @@ pub struct PreviewScope {
     /// Toolchain subtrees inside a withheld root that builds read
     /// ([`preview_toolchain_reads`]).
     pub toolchain: Vec<PathBuf>,
-    /// The loopback ports this process serves on and dials.
+    /// The loopback ports this process serves on and dials. Empty for a
+    /// process that serves nothing, which then binds and dials no port.
     pub ports: Vec<u16>,
 }
 
@@ -72,9 +75,6 @@ impl SandboxPolicy {
         let Some((working, rest)) = scope.own.split_first() else {
             return Err("a preview names at least one directory of its own".into());
         };
-        if scope.ports.is_empty() {
-            return Err("a preview names the loopback ports it serves on".into());
-        }
         if let Some(port) = scope.ports.iter().find(|port| **port == 0) {
             return Err(format!(
                 "a preview's port must be the one it binds, not {port}"
@@ -322,17 +322,31 @@ mod tests {
     }
 
     #[test]
-    fn a_preview_names_its_directories_and_its_real_ports() {
+    fn a_preview_names_its_directories_and_never_an_ephemeral_port() {
         let floor = floor_at(Path::new("/Users/op"));
         let mut empty = scope();
         empty.own.clear();
         assert!(SandboxPolicy::for_preview_on(&empty, &floor).is_err());
-        let mut portless = scope();
-        portless.ports.clear();
-        assert!(SandboxPolicy::for_preview_on(&portless, &floor).is_err());
         let mut ephemeral = scope();
         ephemeral.ports.push(0);
         assert!(SandboxPolicy::for_preview_on(&ephemeral, &floor).is_err());
+        let mut only_ephemeral = scope();
+        only_ephemeral.ports = vec![0];
+        assert!(SandboxPolicy::for_preview_on(&only_ephemeral, &floor).is_err());
+    }
+
+    /// The dependency install and the runner build serve nothing: they get a
+    /// policy, and it opens no loopback port.
+    #[test]
+    fn a_preview_that_serves_nothing_reaches_no_port() {
+        let mut portless = scope();
+        portless.ports.clear();
+        let policy =
+            SandboxPolicy::for_preview_on(&portless, &floor_at(Path::new("/Users/op"))).unwrap();
+        assert_eq!(
+            policy.reach.network,
+            NetworkScope::Loopback { ports: Vec::new() }
+        );
     }
 
     #[test]
