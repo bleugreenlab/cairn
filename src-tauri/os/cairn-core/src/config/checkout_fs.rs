@@ -318,14 +318,14 @@ mod imp {
             let mode = rustix::fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW)
                 .ok()
                 .filter(|stat| FileType::from_raw_mode(stat.st_mode as _) == FileType::RegularFile)
-                .map_or(0o644, |stat| u32::from(stat.st_mode) & 0o7777);
+                .map_or(Mode::from_bits_truncate(0o644), |stat| {
+                    Mode::from_raw_mode(stat.st_mode)
+                });
             let written = file
                 .write_all(bytes)
                 .and_then(|()| file.sync_all())
                 .map_err(|error| error.to_string())
-                .and_then(|()| {
-                    rustix::fs::fchmod(&file, Mode::from_bits_truncate(mode as _)).map_err(phrase)
-                })
+                .and_then(|()| rustix::fs::fchmod(&file, mode).map_err(phrase))
                 .and_then(|()| {
                     rustix::fs::renameat(&self.0, temporary.as_str(), &self.0, name).map_err(phrase)
                 });
