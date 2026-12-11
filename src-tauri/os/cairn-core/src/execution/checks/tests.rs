@@ -7181,9 +7181,11 @@ fn compact_json(json: &str) -> String {
         .to_string()
 }
 
+/// A clean whole-tree rust-lint result: it records its tree's (empty) finding
+/// set, which is what lets a clean lint verdict be reused.
 fn rust_lint_json(complete: bool) -> String {
     format!(
-        r#"{{"schemaVersion":1,"parser":"rust-lint","complete":{complete},"selection":"unknown","tests":[],"undeclaredSkips":0,"failures":[],"report":"✓ rustfmt: no formatting drift\n✓ clippy: no findings in files your diff changed"}}"#
+        r#"{{"schemaVersion":1,"parser":"rust-lint","complete":{complete},"selection":"unknown","tests":[],"undeclaredSkips":0,"failures":[],"report":"✓ clippy: no clippy findings in the tree\n✓ rustfmt: no formatting drift","lintFindings":{{"tree":[]}}}}"#
     )
 }
 
@@ -7304,9 +7306,7 @@ async fn a_rust_lint_red_stores_its_findings_ahead_of_the_compile_chatter() {
         observation.output_tail.as_str(),
     ] {
         assert!(
-            text.contains(
-                "❌ clippy: 1 finding(s) in files your diff changed (lint every file you touch)"
-            ),
+            text.contains("❌ clippy: adds 1 clippy finding(s) over main @ 6de7c4d4aa11"),
             "{text}"
         );
         assert!(
@@ -7335,9 +7335,7 @@ async fn a_rust_lint_red_stores_its_findings_ahead_of_the_compile_chatter() {
         &HashMap::new(),
     );
     assert!(
-        summary.contains(
-            "```\n❌ clippy: 1 finding(s) in files your diff changed (lint every file you touch)"
-        ),
+        summary.contains("```\n❌ clippy: adds 1 clippy finding(s) over main @ 6de7c4d4aa11"),
         "the excerpt is the lint's own report: {summary}"
     );
     assert!(
@@ -7684,7 +7682,7 @@ async fn a_parse_less_test_runner_exit_zero_stays_an_unverified_manual_pass() {
 async fn a_complete_rust_lint_pass_is_a_verified_manual_verdict() {
     let db = cache_db().await;
     let body = format!(
-        "✓ clippy: no findings in files your diff changed\n{RESULT_ARTIFACT_JSON_MARKER}{}",
+        "✓ clippy: no clippy findings in the tree\n{RESULT_ARTIFACT_JSON_MARKER}{}",
         rust_lint_json(true)
     );
     let outcome = run_rust_lint(db.clone(), "ih-lint-pass", 0, body).await;

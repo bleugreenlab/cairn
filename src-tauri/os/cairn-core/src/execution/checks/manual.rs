@@ -862,7 +862,7 @@ pub(crate) struct BaseRelativeChange {
     pub(super) base_entries: Option<Vec<(String, Option<String>)>>,
     /// The base finding set a base-subtracting check is shipped, read once so
     /// its key and its transport name the same set.
-    pub(super) base_findings: Option<crate::execution::lint_baseline::LintBaselineTransport>,
+    pub(super) base_findings: Option<crate::execution::lint_baseline::LintBaselines>,
 }
 
 impl std::fmt::Debug for BaseRelativeChange {

@@ -274,6 +274,148 @@ async fn stacked_child_is_measured_against_its_parent_branch() {
 
 const LINT_CONFIG: &str = "checks:\n  lint:\n    command: bun run check:lint\n    when: review\n    impact:\n    - src/**\n";
 
+/// One lane's entry in the shipped baseline document, which names each entry
+/// by the parser that lane's script writes.
+fn lint_entry(env: &[(String, String)], parser: &str) -> serde_json::Value {
+    let document: serde_json::Value = serde_json::from_str(
+        value(
+            env,
+            crate::execution::lint_baseline::LINT_BASELINE_CONTENT_ENV,
+        )
+        .expect("a branch lint lane carries its base"),
+    )
+    .unwrap();
+    document
+        .get(parser)
+        .unwrap_or_else(|| panic!("no {parser} entry in {document}"))
+        .clone()
+}
+
+/// A recorded lint row under `check`'s key at `baseline`'s base, written by
+/// `parser`. Rows of one key differ by environment, so each parser's row
+/// takes its own.
+fn lint_row(baseline: &serde_json::Value, check: &str, parser: &str, findings: &[&str]) -> String {
+    let document = serde_json::json!({
+        "schemaVersion": 1, "parser": parser, "complete": true, "selection": "unknown",
+        "passed": 0, "failed": findings.len(), "skipped": 0, "failures": [],
+        "lintFindings": { "tree": findings }
+    });
+    format!(
+        "INSERT INTO check_result_cache(project_id, tree_hash, input_hash, check_name, environment_fingerprint,
+                 exit_code, passed, output_tail, duration_ms, ran_at, target_results_json)
+             VALUES ('project-a', '{tree}', '{input}', '{check}', 'env-{parser}', 1, 0, '', 1, 1, '{document}');",
+        tree = baseline["tree"].as_str().unwrap(),
+        input = baseline["inputHash"].as_str().unwrap(),
+    )
+}
+
+const BOTH_LINTS_CONFIG: &str = "checks:\n  lint:\n    command: bun run check:lint\n    when: review\n    impact:\n    - src/**\n  rust-lint:\n    command: bun run check:rust\n    when: review\n    impact:\n    - src-tauri/**/*.rs\n";
+
+/// rust-lint is the second base-subtracting check (tenet 1515). A branch's
+/// rust-lint lane carries only its own entry, read from rows recorded under
+/// `rust-lint` by the `rust-lint` parser: neither eslint's row for the same
+/// base nor a row of another parser under rust-lint's own name stands as its
+/// baseline.
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn a_branch_rust_lint_lane_reads_rust_lint_rows_only() {
+    let Some(bin) = jj_bin() else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let repo = project.path();
+    init_project(repo);
+    crate::config::trust_for_test(repo, "PA");
+    commit(
+        repo,
+        &[
+            (".cairn/config.yaml", BOTH_LINTS_CONFIG),
+            ("src/Nav.tsx", "Date.now();\n"),
+            ("src-tauri/src/lib.rs", "fn main() {}\n"),
+        ],
+        "main with findings in both trees",
+    );
+    git(repo, &["checkout", "-q", "-b", "feature"]);
+    let head = commit(
+        repo,
+        &[("src-tauri/src/lib.rs", "fn main() { }\n")],
+        "branch",
+    );
+
+    let db = Arc::new(crate::storage::migrated_test_db("rust-lint-baseline.db").await);
+    db.execute_script(
+        "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+             VALUES ('project-a', 'default', 'Project A', 'PA', '/tmp/project-a', 1, 1);",
+    )
+    .await
+    .unwrap();
+    let transport = |check: &'static str| {
+        base_relative_transport(
+            &bin,
+            home.path(),
+            repo,
+            &head,
+            "main",
+            check,
+            Some((db.clone(), "project-a".to_string())),
+        )
+    };
+
+    let env = transport("rust-lint").await.unwrap();
+    let document: serde_json::Value = serde_json::from_str(
+        value(
+            &env,
+            crate::execution::lint_baseline::LINT_BASELINE_CONTENT_ENV,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        document.as_object().unwrap().keys().collect::<Vec<_>>(),
+        vec!["rust-lint"],
+        "a rust-lint run ships its own entry"
+    );
+    let unrecorded = lint_entry(&env, "rust-lint");
+    assert_eq!(unrecorded["fingerprints"], serde_json::Value::Null);
+
+    // eslint's row for the same base, and an eslint-written row filed under
+    // rust-lint's own key, are both someone else's set.
+    let eslint = lint_entry(&transport("lint").await.unwrap(), "eslint");
+    db.execute_script(lint_row(
+        &eslint,
+        "lint",
+        "eslint",
+        &["eslint|r|src/Nav.tsx|m"],
+    ))
+    .await
+    .unwrap();
+    db.execute_script(lint_row(
+        &unrecorded,
+        "rust-lint",
+        "eslint",
+        &["eslint|r|src/Nav.tsx|m"],
+    ))
+    .await
+    .unwrap();
+    let still = lint_entry(&transport("rust-lint").await.unwrap(), "rust-lint");
+    assert_eq!(still["fingerprints"], serde_json::Value::Null, "{still}");
+
+    let clippy = "clippy|clippy::needless_borrow|src-tauri/src/lib.rs|this expression creates a reference which is immediately dereferenced by the compiler";
+    db.execute_script(lint_row(&unrecorded, "rust-lint", "rust-lint", &[clippy]))
+        .await
+        .unwrap();
+    let found = lint_entry(&transport("rust-lint").await.unwrap(), "rust-lint");
+    assert_eq!(found["fingerprints"], serde_json::json!([clippy]));
+    assert!(found.get("missing").is_none());
+    assert_eq!(
+        lint_entry(&transport("lint").await.unwrap(), "eslint")["fingerprints"],
+        serde_json::json!(["eslint|r|src/Nav.tsx|m"]),
+        "and eslint's lookup is untouched by rust-lint's rows"
+    );
+}
+
 /// A branch's lint lane carries its fork point's recorded finding set, read
 /// back from the store under the input key the base's own row was recorded
 /// at. Before any row records one, it carries the named absence instead.
@@ -320,16 +462,7 @@ async fn a_branch_lint_lane_carries_its_fork_points_recorded_findings() {
             Some((db.clone(), "project-a".to_string())),
         )
     };
-    let baseline = |env: &[(String, String)]| -> serde_json::Value {
-        serde_json::from_str(
-            value(
-                env,
-                crate::execution::lint_baseline::LINT_BASELINE_CONTENT_ENV,
-            )
-            .expect("a branch lint lane carries its base"),
-        )
-        .unwrap()
-    };
+    let baseline = |env: &[(String, String)]| -> serde_json::Value { lint_entry(env, "eslint") };
 
     let missing = baseline(&transport().await.unwrap());
     assert_eq!(
@@ -438,30 +571,11 @@ async fn lint_lane(
         .await
         .unwrap()
         .unwrap();
-    let baseline = serde_json::from_str(
-        value(
-            &env,
-            crate::execution::lint_baseline::LINT_BASELINE_CONTENT_ENV,
-        )
-        .expect("a branch lint lane carries its base"),
-    )
-    .unwrap();
-    (key, baseline)
+    (key, lint_entry(&env, "eslint"))
 }
 
 fn record_lint_tree_findings(baseline: &serde_json::Value, findings: &[&str]) -> String {
-    let document = serde_json::json!({
-        "schemaVersion": 1, "parser": "eslint", "complete": true, "selection": "unknown",
-        "passed": 0, "failed": findings.len(), "skipped": 0, "failures": [],
-        "lintFindings": { "tree": findings }
-    });
-    format!(
-        "INSERT INTO check_result_cache(project_id, tree_hash, input_hash, check_name, exit_code, passed,
-                 output_tail, duration_ms, ran_at, target_results_json)
-             VALUES ('project-a', '{tree}', '{input}', 'lint', 1, 0, '', 1, 1, '{document}');",
-        tree = baseline["tree"].as_str().unwrap(),
-        input = baseline["inputHash"].as_str().unwrap(),
-    )
+    lint_row(baseline, "lint", "eslint", findings)
 }
 
 /// cairn/6374: one head tree, measured against two bases, is two lint

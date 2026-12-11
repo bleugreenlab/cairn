@@ -539,7 +539,7 @@ pub(super) fn wave_base_findings(
     planned: &[&str],
     db: Arc<LocalDb>,
     project_id: &str,
-) -> Option<crate::execution::lint_baseline::LintBaselineTransport> {
+) -> Option<crate::execution::lint_baseline::LintBaselines> {
     crate::execution::lint_baseline::lint_baseline_for(
         &crate::execution::lint_baseline::LintBaselineSource {
             governing: change.governing,
@@ -569,7 +569,7 @@ pub(super) fn wave_base_findings(
 pub(super) fn write_wave_transport(
     change: &WaveChange<'_>,
     planned: &[&str],
-    base_findings: Option<&crate::execution::lint_baseline::LintBaselineTransport>,
+    base_findings: Option<&crate::execution::lint_baseline::LintBaselines>,
 ) -> Result<Vec<(String, String)>, String> {
     let base_content = if planned.iter().any(|name| needs_executor_base_content(name)) {
         Some(executor_base_content_bundle(

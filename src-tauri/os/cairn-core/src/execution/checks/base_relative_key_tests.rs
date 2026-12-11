@@ -151,10 +151,10 @@ fn a_base_content_check_names_its_base_blobs() {
 /// whole-tree row does, which is the row the baseline lookup names.
 #[test]
 fn a_base_subtracting_key_names_the_finding_set_it_is_shipped() {
-    use crate::execution::lint_baseline::LintBaselineTransport;
+    use crate::execution::lint_baseline::{LintBaselineTransport, LintBaselines};
     let lint = check("command: bun run check:lint\nimpact: [src/**]\n");
     let changed = [change("src/Queue.tsx")];
-    let shipped = |fingerprints: Option<&[&str]>| LintBaselineTransport {
+    let entry = |fingerprints: Option<&[&str]>| LintBaselineTransport {
         base: "main".to_string(),
         commit: "base-a".to_string(),
         tree: "tree-a".to_string(),
@@ -168,7 +168,9 @@ fn a_base_subtracting_key_names_the_finding_set_it_is_shipped() {
             .is_none()
             .then(|| "no recorded lint result".to_string()),
     };
-    let key_shipping = |changed: &[GraphFileChange], set: Option<&LintBaselineTransport>| {
+    let shipped =
+        |fingerprints: Option<&[&str]>| LintBaselines::of([("lint", entry(fingerprints))]);
+    let key_shipping = |changed: &[GraphFileChange], set: Option<&LintBaselines>| {
         key(
             "lint",
             &lint,
@@ -197,13 +199,16 @@ fn a_base_subtracting_key_names_the_finding_set_it_is_shipped() {
 
     // The set decides the verdict; where it was read from only labels the
     // report, and lint does not read the change.
-    let relabeled = LintBaselineTransport {
-        base: "agent/parent".to_string(),
-        commit: "base-c".to_string(),
-        tree: "tree-c".to_string(),
-        input_hash: "input-c".to_string(),
-        ..shipped(Some(&["F"]))
-    };
+    let relabeled = LintBaselines::of([(
+        "lint",
+        LintBaselineTransport {
+            base: "agent/parent".to_string(),
+            commit: "base-c".to_string(),
+            tree: "tree-c".to_string(),
+            input_hash: "input-c".to_string(),
+            ..entry(Some(&["F"]))
+        },
+    )]);
     assert_eq!(
         key_shipping(&changed, Some(&base_a)),
         key_shipping(&[change("src/Other.tsx")], Some(&relabeled)),
@@ -232,5 +237,71 @@ fn a_base_subtracting_key_names_the_finding_set_it_is_shipped() {
             },
         ),
         key("fmt", &fmt, against(&changed)),
+    );
+}
+
+/// rust-lint is the second base-subtracting check (tenet 1515). One run ships
+/// both lanes' sets in one document, and each lane's key folds its own entry
+/// and never the other's: an eslint baseline arriving moves no rust-lint key.
+/// Like lint, rust-lint is not base-relative, so the change never enters it.
+#[test]
+fn a_rust_lint_key_folds_its_own_finding_set_and_never_eslints() {
+    use crate::execution::lint_baseline::{LintBaselineTransport, LintBaselines};
+    let rust_lint = check("command: bun run check:rust\nimpact: ['src-tauri/**/*.rs']\n");
+    let changed = [change("src-tauri/os/cairn-core/src/lib.rs")];
+    let entry = |fingerprints: Option<&[&str]>| LintBaselineTransport {
+        base: "main".to_string(),
+        commit: "base-a".to_string(),
+        tree: "tree-a".to_string(),
+        input_hash: "input-a".to_string(),
+        fingerprints: fingerprints.map(|set| set.iter().map(|print| print.to_string()).collect()),
+        missing: fingerprints.is_none().then(|| "unrecorded".to_string()),
+    };
+    let both = |eslint: Option<&[&str]>, clippy: Option<&[&str]>| {
+        LintBaselines::of([("lint", entry(eslint)), ("rust-lint", entry(clippy))])
+    };
+    let key_shipping = |changed: &[GraphFileChange], set: Option<&LintBaselines>| {
+        key(
+            "rust-lint",
+            &rust_lint,
+            ChangeBasis::Against {
+                changed,
+                base_entries: None,
+                base_findings: set,
+            },
+        )
+    };
+    let clippy = &["clippy|clippy::needless_borrow|src-tauri/a.rs|m"][..];
+
+    assert_eq!(
+        key_shipping(&changed, Some(&both(None, Some(clippy)))),
+        key_shipping(
+            &changed,
+            Some(&both(Some(&["eslint|r|src/a.tsx|m"]), Some(clippy)))
+        ),
+        "eslint's set is not rust-lint's question"
+    );
+    assert_ne!(
+        key_shipping(&changed, Some(&both(None, Some(clippy)))),
+        key_shipping(&changed, Some(&both(None, Some(&[])))),
+        "its own set is"
+    );
+    assert_ne!(
+        key_shipping(&changed, Some(&both(None, None))),
+        key_shipping(&changed, Some(&both(None, Some(&[])))),
+        "an unrecorded base is not a clean one"
+    );
+    assert_eq!(
+        key_shipping(&changed, Some(&both(None, Some(clippy)))),
+        key_shipping(
+            &[change("src-tauri/os/cairn-core/src/other.rs")],
+            Some(&both(None, Some(clippy)))
+        ),
+        "not base-relative: the change does not enter the key"
+    );
+    assert_eq!(
+        key_shipping(&changed, None),
+        key("rust-lint", &rust_lint, ChangeBasis::Unknown),
+        "shipping no set keys as the base's own whole-tree row, which the lookup names"
     );
 }

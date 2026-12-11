@@ -173,7 +173,7 @@ fn passing_row_sql() -> String {
     )
 }
 
-/// The newest recorded finding set an `eslint` lint result carries for one
+/// The newest recorded finding set a lint result `parser` wrote carries for one
 /// `(check, input hash)` lane, in any environment and of either verdict: the
 /// set describes the tree, not the verdict computed from it, so a branch run's
 /// red over its base and main's own whole-tree red record the same set for the
@@ -187,10 +187,11 @@ pub(crate) fn latest_lint_tree_findings(
     db: Arc<LocalDb>,
     project_id: &str,
     check_name: &str,
+    parser: &str,
     input_hash: &str,
     workspace_provenance: bool,
 ) -> Result<Option<Vec<String>>, String> {
-    use crate::execution::check_parsers::{ParsedCheckResult, ESLINT_PARSER};
+    use crate::execution::check_parsers::ParsedCheckResult;
     let keys = (
         project_id.to_string(),
         check_name.to_string(),
@@ -232,7 +233,7 @@ pub(crate) fn latest_lint_tree_findings(
     })?;
     Ok(documents.iter().find_map(|document| {
         let parsed: ParsedCheckResult = serde_json::from_str(document).ok()?;
-        (parsed.parser == ESLINT_PARSER && parsed.complete)
+        (parsed.parser == parser && parsed.complete)
             .then(|| parsed.lint_tree_findings().map(<[String]>::to_vec))
             .flatten()
     }))

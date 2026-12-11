@@ -734,6 +734,7 @@ checks:
     - scripts/lib/adapters/eslint.ts
     - scripts/lib/eslint-lint-result.ts
     - scripts/lib/findings.ts
+    - scripts/lib/lint-baseline.ts
     - scripts/lib/lint-report.ts
     - scripts/lib/structured-test-result.ts
     mainCadence:
@@ -760,20 +761,21 @@ checks:
     - packages/sdk/**
     - package.json
     - bun.lock
-  # Main cadence only (cairn/7557). clippy cannot share the review wave's test
-  # build (it writes check-mode metadata, not test binaries), and a warm pass
-  # averaged 804 s on 11-24, more than the whole review budget. Scoping it to
-  # the touched crates' cone is its own `-p` feature universe per cone, which
-  # cairn/7557 measured at about 1,400 s the first time a cell meets a
-  # cairn-core cone. On main the command is full-strict (`check:rust:full`,
-  # CAIRN_CHECK_RAW=1): main measured against itself has no diff to attribute
-  # findings to, so every finding gates. Its first rows are red on the 9
-  # findings main carried on 11-24 until they are fixed. A check request on a
-  # branch runs the same full-strict command.
+  # clippy over the whole workspace (tenet 1515). On a branch the verdict is
+  # what the branch adds over its merge base's recorded clippy findings, as
+  # `lint`'s is over eslint's, so main's own findings never turn a branch red;
+  # a compile error is red wherever it is. On main (the cadence, a check
+  # request for `main`) no base is shipped and the verdict is the whole tree,
+  # full-strict, rustfmt included; a branch's formatting is `rust-fmt`'s. Not
+  # base-relative: the base enters the result key only as the finding set it
+  # subtracts. It runs at review because agents were requesting it by hand on
+  # nearly every PR (148 runs on 12-08); clippy cannot share rust-tests' build,
+  # so this is the review wave's second Rust compile, run in parallel. So the
+  # impact names only what can change its verdict, like `lint`'s: the Rust
+  # sources and what they embed, and check-rust.ts's own import closure, not
+  # all of scripts/, which would buy a workspace compile for any script edit.
   rust-lint:
     command: bun run check:rust
-    fullCommand: bun run check:rust:full
-    baseRelative: true
     executor:
       requiredToolchains:
       - bun
@@ -781,7 +783,7 @@ checks:
     verdictPlatforms:
     - linux
     - macos
-    when: main
+    when: review
     mainCadence:
       platforms:
       - linux
@@ -796,9 +798,35 @@ checks:
     - src-tauri/turso_migrations/**
     - src-tauri/os/cairn-core/tests/fixtures/**
     - src-tauri/os/cairn-core/src/embeddings/vibe_axes.json
-    - recipes/**
-    - agents/thread.md
-    - scripts/**
+    - src-tauri/packs/**
+    # Scripts the crates embed with include_str!.
+    - scripts/cache-wrapper.sh
+    - scripts/check-runner-isolation.sh
+    - scripts/setup-self-hosted-runner-*
+    - scripts/lib/*.sudoers-command
+    # check-rust.ts and its import closure: the scripts that decide the verdict.
+    - scripts/check-rust.ts
+    - scripts/rust-cache-env.ts
+    - scripts/lib/adapters/clippy.ts
+    - scripts/lib/cache-home.ts
+    - scripts/lib/check-base.ts
+    - scripts/lib/extra-inputs.ts
+    - scripts/lib/findings.ts
+    - scripts/lib/lane-phases.ts
+    - scripts/lib/lint-baseline.ts
+    - scripts/lib/lint-report.ts
+    - scripts/lib/plan-audit.ts
+    - scripts/lib/rust-cfg-test.ts
+    - scripts/lib/rust-compile-report.ts
+    - scripts/lib/rust-lint-result.ts
+    - scripts/lib/rust-process-outcome.ts
+    - scripts/lib/rust-related.ts
+    - scripts/lib/skip-ledger.ts
+    - scripts/lib/source-scans.ts
+    - scripts/lib/static-reads.ts
+    - scripts/lib/structured-test-result.ts
+    - scripts/lib/vitest-failures.ts
+    - scripts/lib/workspace-hack.ts
     - package.json
     - bun.lock
   # The public mirror's private-path and subscription-content guards on the

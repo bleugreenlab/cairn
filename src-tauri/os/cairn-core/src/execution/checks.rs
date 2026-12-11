@@ -1465,7 +1465,7 @@ impl PlannedCheckBatchOutcome {
 
 use crate::execution::check_parsers::{
     extract_running_tests, format_failure_excerpt, format_failure_names, is_lint_parser,
-    parse_check_output, reported_test, stream_tail, ParsedCheckResult, ReportedTest, ESLINT_PARSER,
+    parse_check_output, reported_test, stream_tail, ParsedCheckResult, ReportedTest,
     MAX_FAILURE_NAMES, RESULT_ARTIFACT_JSON_MARKER, RUST_LINT_PARSER,
 };
 use crate::execution::lane_claims::{ClaimedElsewhere, LaneKey, WaveClaims};
@@ -2441,12 +2441,14 @@ fn check_reuse_decision(
     if parsed.is_incomplete_lint() {
         return reject("lint did not run to completion");
     }
-    // An eslint verdict over a tree with findings depends on the base it was
-    // read against: the same tree is red alone and green over a base holding
-    // the same errors. Served by input key, one would answer the other's
+    // A lint verdict over a tree with findings depends on the base it was read
+    // against: the same tree is red alone and green over a base holding the
+    // same findings. Served by input key, one would answer the other's
     // question, and main's whole-tree red would land on a branch that added
-    // nothing (cairn/5851). A clean tree is clean over every base.
-    if parsed.parser == ESLINT_PARSER
+    // nothing (cairn/5851). A clean tree is clean over every base. A result
+    // that recorded no set (a compile failure, a tree past the cap) cannot
+    // vouch for a clean tree, so it is not served either.
+    if is_lint_parser(&parsed.parser)
         && !parsed
             .lint_tree_findings()
             .is_some_and(|tree| tree.is_empty())
@@ -2831,10 +2833,11 @@ pub(crate) enum ChangeBasis<'a> {
         /// content to, selected by the same commit-owned policy as the bundle;
         /// `None` leaves such a check's key unformable.
         base_entries: Option<&'a [(String, Option<String>)]>,
-        /// The base finding set this evaluation ships a base-subtracting check
-        /// ([`crate::execution::lint_baseline::lint_baseline_for`]), which its
-        /// key folds; `None` exactly when none ships (the base is the head).
-        base_findings: Option<&'a crate::execution::lint_baseline::LintBaselineTransport>,
+        /// The base finding sets this evaluation ships its base-subtracting
+        /// checks ([`crate::execution::lint_baseline::lint_baseline_for`]), of
+        /// which each such check's key folds its own; `None` exactly when none
+        /// ships (the base is the head).
+        base_findings: Option<&'a crate::execution::lint_baseline::LintBaselines>,
     },
     /// No base was resolved, so there is no change to name.
     Unknown,
@@ -2918,19 +2921,18 @@ fn change_identity(
 ///
 /// The check is not base-relative: the change does not enter its key, and the
 /// base enters only as the finding set its command subtracts. So the key names
-/// that set and nothing else about the base, and a run with no base to
-/// subtract keys exactly as the base's own whole-tree run does.
+/// that set and nothing else about the base, not even another lint lane's set
+/// shipped beside it, and a run with no base to subtract keys exactly as the
+/// base's own whole-tree run does.
 fn base_findings_identity(change: CheckChange<'_>) -> Option<String> {
-    if !crate::execution::lint_baseline::subtracts_base_findings(change.name) {
-        return None;
-    }
     let ChangeBasis::Against {
-        base_findings: Some(transport),
+        base_findings: Some(baselines),
         ..
     } = change.basis
     else {
         return None;
     };
+    let transport = baselines.for_check(change.name)?;
     Some(crate::execution::check_identity::base_findings_fingerprint(
         transport.fingerprints.as_deref(),
     ))

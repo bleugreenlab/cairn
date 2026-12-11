@@ -90,7 +90,7 @@ pub(crate) fn is_lint_parser(parser: &str) -> bool {
 }
 
 /// The most fingerprints a lint result may record as its tree's finding set.
-/// Mirrors `MAX_RECORDED_FINDINGS` in scripts/lib/eslint-lint-result.ts; a set
+/// Mirrors `MAX_RECORDED_FINDINGS` in scripts/lib/lint-baseline.ts; a set
 /// past it is dropped rather than truncated, because a truncated baseline
 /// subtracts too little and charges a branch with its base's remainder.
 pub(crate) const MAX_LINT_TREE_FINDINGS: usize = 1_000;
@@ -183,9 +183,9 @@ pub struct ParsedCheckResult {
     /// unverified however complete the rest of the result is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) unverified: Option<String>,
-    /// The finding sets an `eslint` verdict was read from: the linted tree's own
-    /// set (what makes this row a baseline for a branch cut from its tree) and,
-    /// on a branch, the base it subtracted.
+    /// The finding sets a lint verdict (`eslint`, `rust-lint`) was read from:
+    /// the linted tree's own set (what makes this row a baseline for a branch
+    /// cut from its tree) and, on a branch, the base it subtracted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) lint_findings: Option<LintFindings>,
     /// The plan audit's one judgment of the lane (`scripts/lib/plan-audit.ts`).
@@ -327,7 +327,7 @@ pub(crate) fn plan_audit_status_gates(status: &str) -> bool {
     matches!(status, "failed" | "stale")
 }
 
-/// See [`ParsedCheckResult::lint_findings`] and `scripts/lib/eslint-lint-result.ts`.
+/// See [`ParsedCheckResult::lint_findings`] and `scripts/lib/lint-baseline.ts`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LintFindings {
@@ -1100,9 +1100,9 @@ fn parse_test_artifact(value: &serde_json::Value, parser: &str) -> Option<Parsed
 /// `complete` is taken from the file and read as `false` when missing, so a
 /// result that cannot vouch for a full lint never becomes a clean measurement.
 /// No test counts are invented: `failed` is the gating-site tally, as it is for
-/// tsc. An `eslint` result's finding sets are kept only when well formed and
-/// within [`MAX_LINT_TREE_FINDINGS`]; a set that is not is recorded as absent,
-/// never truncated.
+/// tsc. A result's finding sets are kept only when well formed and within
+/// [`MAX_LINT_TREE_FINDINGS`]; a set that is not is recorded as absent, never
+/// truncated.
 fn parse_lint_artifact(value: &serde_json::Value, parser: &str) -> Option<ParsedCheckResult> {
     #[derive(serde::Deserialize)]
     struct LintFailure {
@@ -1126,9 +1126,8 @@ fn parse_lint_artifact(value: &serde_json::Value, parser: &str) -> Option<Parsed
         .and_then(|v| v.as_str())
         .map(|report| head_chars(report.trim_end(), REPORT_CHARS))
         .filter(|report| !report.trim().is_empty());
-    let lint_findings = (parser == ESLINT_PARSER)
-        .then(|| value.get("lintFindings"))
-        .flatten()
+    let lint_findings = value
+        .get("lintFindings")
         .and_then(|findings| serde_json::from_value::<LintFindings>(findings.clone()).ok())
         .map(|mut findings| {
             findings.tree = findings
@@ -3305,23 +3304,31 @@ real work
         assert!(parsed.complete);
         assert!(!parsed.is_test_runner());
         assert!(!parsed.is_incomplete_lint());
-        assert_eq!((parsed.passed, parsed.failed, parsed.skipped), (0, 2, 0));
+        assert_eq!(
+            (parsed.passed, parsed.failed, parsed.skipped),
+            (0, 1, 0),
+            "only the site the branch added gates"
+        );
         let names: Vec<&str> = parsed.failures.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(
             names,
-            vec![
-                "src-tauri/os/cairn-core/src/execution/checks_turn_end.rs:2811 clippy::cloned_ref_to_slice_refs",
-                "src-tauri/os/cairn-core/src/execution/checks_turn_end.rs:2805 rustfmt",
-            ]
+            vec!["src-tauri/os/cairn-core/src/execution/checks_turn_end.rs:2811 clippy::cloned_ref_to_slice_refs"]
         );
         assert_eq!(
             parsed.failures[0].message.as_deref(),
             Some("this call to `clone` can be replaced with `std::slice::from_ref`")
         );
         let report = parsed.report.as_deref().unwrap();
-        assert!(report.starts_with(
-            "❌ clippy: 1 finding(s) in files your diff changed (lint every file you touch)"
-        ));
+        assert!(report.starts_with("❌ clippy: adds 1 clippy finding(s) over main @ 6de7c4d4aa11"));
+        // A rust-lint row is a baseline as an eslint row is: it keeps its
+        // tree's set and the base it subtracted.
+        assert_eq!(parsed.lint_tree_findings().map(<[String]>::len), Some(2));
+        let baseline = parsed
+            .lint_findings
+            .as_ref()
+            .and_then(|findings| findings.baseline.as_ref())
+            .expect("a branch verdict names the base it subtracted");
+        assert_eq!((baseline.inherited, baseline.resolved), (Some(1), Some(1)));
     }
 
     #[test]
@@ -3339,9 +3346,7 @@ real work
             parse_check_output("bun run check:rust", &result_line(RUST_LINT_FIXTURE)).unwrap();
         let excerpt = format_failure_excerpt(Some(&parsed), "chatter only");
         assert!(
-            excerpt.starts_with(
-                "❌ clippy: 1 finding(s) in files your diff changed (lint every file you touch)"
-            ),
+            excerpt.starts_with("❌ clippy: adds 1 clippy finding(s) over main @ 6de7c4d4aa11"),
             "{excerpt}"
         );
         parsed.report = None;

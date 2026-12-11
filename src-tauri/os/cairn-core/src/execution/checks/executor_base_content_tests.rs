@@ -208,16 +208,29 @@ fn a_failed_prerequisite_step_is_a_red_that_is_never_reused() {
 }
 
 /// A lint verdict over a tree with findings depends on its base, so it is
-/// never served to another request by input key; a clean tree's is.
+/// never served to another request by input key; a clean tree's is. Both lint
+/// lanes subtract a base, so the rule is both parsers'.
 #[test]
-fn only_a_clean_trees_eslint_verdict_is_reusable() {
-    let eslint = |tree: Option<Vec<String>>| ParsedCheckResult {
+fn only_a_clean_trees_lint_verdict_is_reusable() {
+    for (parser, command) in [
+        (
+            crate::execution::check_parsers::ESLINT_PARSER,
+            "bun run check:lint",
+        ),
+        (RUST_LINT_PARSER, "bun run check:rust"),
+    ] {
+        assert_only_a_clean_tree_is_reusable(parser, command);
+    }
+}
+
+fn assert_only_a_clean_tree_is_reusable(parser: &str, command: &str) {
+    let lint = |tree: Option<Vec<String>>| ParsedCheckResult {
         schema_version: 1,
         complete: true,
         selection: "unknown".to_string(),
         tests: Vec::new(),
         undeclared_skips: 0,
-        parser: ESLINT_PARSER.to_string(),
+        parser: parser.to_string(),
         passed: 0,
         failed: 0,
         suite_failures: 0,
@@ -235,19 +248,21 @@ fn only_a_clean_trees_eslint_verdict_is_reusable() {
         accounting: None,
         ingestion: None,
     };
-    let command = "bun run check:lint";
-    assert!(check_reuse_decision(command, None, Some(&eslint(Some(Vec::new())))).reusable);
+    assert!(
+        check_reuse_decision(command, None, Some(&lint(Some(Vec::new())))).reusable,
+        "{parser}"
+    );
     let red_base = check_reuse_decision(
         command,
         None,
-        Some(&eslint(Some(vec!["eslint|r|f|m".to_string()]))),
+        Some(&lint(Some(vec![format!("{parser}|r|f|m")]))),
     );
     assert!(
         !red_base.reusable,
-        "a green over a red base is relative to it"
+        "{parser}: a green over a red base is relative to it"
     );
     assert!(
-        !check_reuse_decision(command, None, Some(&eslint(None))).reusable,
-        "an unrecorded set cannot vouch for a clean tree"
+        !check_reuse_decision(command, None, Some(&lint(None))).reusable,
+        "{parser}: an unrecorded set cannot vouch for a clean tree"
     );
 }
