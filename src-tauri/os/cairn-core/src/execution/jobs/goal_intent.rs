@@ -518,7 +518,12 @@ mod tests {
         let goal = register_codex(&orch, "r", "active");
         orch.process_state.set_current_turn_id("r", Some("t"));
 
-        crate::orchestrator::lifecycle::operator_stop_job(&orch, "j").unwrap();
+        crate::orchestrator::lifecycle::operator_stop_job(
+            &orch,
+            "j",
+            crate::orchestrator::lifecycle::StopOrigin::StopButton,
+        )
+        .unwrap();
 
         assert_eq!(goal_intent_for_job(&orch, "j").unwrap(), GoalIntent::Off);
         assert_eq!(status(&goal), "paused");

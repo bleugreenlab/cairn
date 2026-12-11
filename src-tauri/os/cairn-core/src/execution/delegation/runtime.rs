@@ -1,6 +1,7 @@
 //! Delegated task runtime.
 
 mod common;
+pub mod operator_park;
 mod results;
 pub mod resume;
 mod return_followup;
@@ -11,6 +12,7 @@ pub mod spawner_stop;
 pub mod return_followup_tests;
 
 pub use common::lookup_caller_job_id;
+pub use operator_park::{latest_park, OperatorPark, ParkStanding};
 pub use resume::{
     is_call_child, resume_parked_parent_after_repair, resume_suspended_parent_after_task_completion,
 };

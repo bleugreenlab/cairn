@@ -1145,7 +1145,15 @@ fn is_workflow_child_run(orch: &Orchestrator, run_id: &str) -> bool {
 /// switch, closing an issue) go through [`stop_session`] and leave the
 /// operator's choice alone; an agent's escalated message never stops a session
 /// ([`interrupt_turn_for_message`]).
-pub fn operator_stop_run(orch: &Orchestrator, run_id: &str) -> Result<(), String> {
+///
+/// `origin` says who pressed it. Only [`StopOrigin::StopButton`] records a
+/// delegated task it leaves parked and tells the waiting parent the operator
+/// stopped it (`execution::delegation::runtime::operator_park`).
+pub fn operator_stop_run(
+    orch: &Orchestrator,
+    run_id: &str,
+    origin: StopOrigin,
+) -> Result<(), String> {
     let job_id = job_id_for_run(orch, run_id);
     if let Some(job_id) = &job_id {
         crate::execution::jobs::record_goal_intent(
@@ -1158,12 +1166,30 @@ pub fn operator_stop_run(orch: &Orchestrator, run_id: &str) -> Result<(), String
     if let Some(job_id) = &job_id {
         // The operator's stop also cancels a profile generation the job runs.
         crate::orchestrator::inference_generate::after_operator_stop(orch, job_id);
+        if stopped.is_ok() && origin == StopOrigin::StopButton {
+            crate::execution::delegation::runtime::operator_park::after_operator_stop(orch, job_id);
+        }
     }
     stopped
 }
 
+/// Who asked for an operator stop. A parent is told "stopped by the operator"
+/// only for a stop the operator pressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopOrigin {
+    /// The operator's Stop button: the `stop_job` and `stop_run` routes.
+    StopButton,
+    /// Cairn using the operator's stop path for its own ends: a spawner's stop
+    /// of its task, an inference generation's cancellation.
+    Cairn,
+}
+
 /// The operator pressed Stop on a job. See [`operator_stop_run`].
-pub fn operator_stop_job(orch: &Orchestrator, job_id: &str) -> Result<(), String> {
+pub fn operator_stop_job(
+    orch: &Orchestrator,
+    job_id: &str,
+    origin: StopOrigin,
+) -> Result<(), String> {
     if job_exists(orch, job_id)? {
         crate::execution::jobs::record_goal_intent(
             orch,
@@ -1173,6 +1199,9 @@ pub fn operator_stop_job(orch: &Orchestrator, job_id: &str) -> Result<(), String
     }
     let stopped = stop_job(orch, job_id);
     crate::orchestrator::inference_generate::after_operator_stop(orch, job_id);
+    if stopped.is_ok() && origin == StopOrigin::StopButton {
+        crate::execution::delegation::runtime::operator_park::after_operator_stop(orch, job_id);
+    }
     stopped
 }
 

@@ -16,6 +16,7 @@ pub use runtime::{
     is_spawner_lineage, stop_task, task_stop_record, TaskStopOutcome, TaskStopRecord,
     TaskStopReport, TaskStopRequest,
 };
+pub use runtime::{latest_park, OperatorPark, ParkStanding};
 pub(crate) use runtime::{latest_work_turn, system_direct_seen_by};
 
 use cairn_common::ids;

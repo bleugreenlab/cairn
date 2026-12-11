@@ -3034,7 +3034,11 @@ async fn a_held_claude_replacement_delivers_its_correction_once_through_the_actu
     {
         let orch = orch.clone();
         tokio::task::spawn_blocking(move || {
-            crate::orchestrator::lifecycle::operator_stop_job(&orch, "job-stop")
+            crate::orchestrator::lifecycle::operator_stop_job(
+                &orch,
+                "job-stop",
+                crate::orchestrator::lifecycle::StopOrigin::StopButton,
+            )
         })
         .await
         .unwrap()

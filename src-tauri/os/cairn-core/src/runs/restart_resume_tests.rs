@@ -2470,7 +2470,12 @@ async fn shutdown_abort_frames(operator_stop: bool) {
     if operator_stop {
         let stopping = orch.clone();
         tokio::task::spawn_blocking(move || {
-            crate::orchestrator::lifecycle::operator_stop_run(&stopping, "r-j").unwrap();
+            crate::orchestrator::lifecycle::operator_stop_run(
+                &stopping,
+                "r-j",
+                crate::orchestrator::lifecycle::StopOrigin::StopButton,
+            )
+            .unwrap();
         })
         .await
         .unwrap();

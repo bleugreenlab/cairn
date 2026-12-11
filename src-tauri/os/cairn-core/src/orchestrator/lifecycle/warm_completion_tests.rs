@@ -3828,7 +3828,8 @@ async fn owned_failure_guard_keeps_no_process_operator_stop_cancellation() {
         orch.process_state.has_process("run-no-process"),
         Some(false)
     );
-    super::stop::operator_stop_run(&orch, "run-no-process").unwrap();
+    super::stop::operator_stop_run(&orch, "run-no-process", super::stop::StopOrigin::StopButton)
+        .unwrap();
     assert_eq!(turn_state(&orch, "turn-no-process").await, "cancelled");
     assert_eq!(
         orch.db

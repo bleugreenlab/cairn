@@ -1204,6 +1204,20 @@ async fn wait_for_tasks_completion(
                     return superseded_wait_response(parent_ctx, &summary);
                 }
             }
+            // A task the operator's Stop parked answers this call as parked,
+            // and its eventual result is owed by notice. The report is claimed
+            // before the batch is owed: the notice path acts only on an owed
+            // batch, and then finds the parent already told.
+            let mut parked = false;
+            for task in &materialized {
+                if let Some(park) = super::operator_park::current_park(db, &task.job_id).await {
+                    super::operator_park::claim_park_report(db, &park.id).await;
+                    parked = true;
+                }
+            }
+            if parked {
+                owe_batch_by_notice(orch, &materialized);
+            }
             build_tasks_response(orch, parent_ctx, &materialized).await
         }
         _ => suspend_parent_for_tasks(orch, parent_ctx, &materialized).await,

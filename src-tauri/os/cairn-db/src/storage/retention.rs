@@ -543,6 +543,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("operator_deliveries", "jobs"),
     owned("artifact_reads", "jobs"),
     owned("task_stops", "jobs"),
+    owned("task_parks", "jobs"),
     owned("parent_wakes", "jobs"),
     owned("attention_pushes", "jobs"),
     owned("attention_read_cursors", "jobs"),

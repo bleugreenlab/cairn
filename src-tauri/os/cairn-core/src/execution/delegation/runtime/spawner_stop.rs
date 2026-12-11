@@ -122,7 +122,7 @@ pub async fn task_stop_record(db: &LocalDb, job_id: &str) -> Option<TaskStopReco
     .flatten()
 }
 
-fn is_terminal_status(status: &str) -> bool {
+pub(super) fn is_terminal_status(status: &str) -> bool {
     status
         .parse::<JobStatus>()
         .is_ok_and(|status| status.is_terminal())
@@ -268,8 +268,12 @@ pub async fn stop_task(
         let orch = orch.clone();
         let ending = ending.clone();
         tokio::task::spawn_blocking(move || {
-            let stopped =
-                crate::orchestrator::lifecycle::operator_stop_job(&orch, &ending[0]).err();
+            let stopped = crate::orchestrator::lifecycle::operator_stop_job(
+                &orch,
+                &ending[0],
+                crate::orchestrator::lifecycle::StopOrigin::Cairn,
+            )
+            .err();
             let closed = ending
                 .iter()
                 .map(|job| crate::orchestrator::lifecycle::finalize_job_terminals(&orch, job))

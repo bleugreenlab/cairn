@@ -129,6 +129,7 @@ const COPY: &[&str] = &[
     "skill_prompt_sharing_state",
     "skyline_vibe_mutations",
     "snapshot_skill_prompts",
+    "task_parks",
     "task_stops",
     "tenet_errata",
     "tenet_evidence",

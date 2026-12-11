@@ -838,7 +838,11 @@ pub async fn queue_operator_message(orch: &Orchestrator, job: &str, text: &str) 
 pub async fn operator_stop(orch: &Orchestrator, job: &str) {
     let (stopper, job_id) = (orch.clone(), job.to_string());
     tokio::task::spawn_blocking(move || {
-        crate::orchestrator::lifecycle::operator_stop_job(&stopper, &job_id)
+        crate::orchestrator::lifecycle::operator_stop_job(
+            &stopper,
+            &job_id,
+            crate::orchestrator::lifecycle::StopOrigin::StopButton,
+        )
     })
     .await
     .unwrap()

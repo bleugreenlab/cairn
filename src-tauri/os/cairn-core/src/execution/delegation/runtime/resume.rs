@@ -6,6 +6,7 @@ use crate::storage::{DbResult, LocalDb, RowExt};
 use cairn_common::ids;
 
 use super::common::{block_on, refresh_packet_state, select_optional_text, ParentRunContext};
+use super::operator_park::{any_park_reported, claim_park_report, current_park, OperatorPark};
 use super::results::{render_task_result, task_artifact_uri, task_result};
 use crate::orchestrator::attention_push::{
     latest_push_fingerprint, push_with_fingerprint, Boundary, Wake,
@@ -271,6 +272,89 @@ pub(super) fn schedule_deferred_parent_suspend_for_delegated_wait(
     );
 }
 
+/// Whether a packet's task has ended: completed, failed or cancelled.
+fn packet_ended(status: &DelegatedStatus) -> bool {
+    matches!(
+        status,
+        DelegatedStatus::Completed | DelegatedStatus::Failed | DelegatedStatus::Cancelled
+    )
+}
+
+/// The park a packet's unfinished task stands in, if the operator's Stop left
+/// it parked ([`super::operator_park`]).
+async fn packet_park(
+    db: &LocalDb,
+    packet: &crate::models::DelegatedWorkPacket,
+) -> Option<OperatorPark> {
+    if packet_ended(&packet.status) {
+        return None;
+    }
+    current_park(db, packet.result_artifact_job_id.as_deref()?).await
+}
+
+/// Whether a packet's parent can be answered about it now: its task ended, or
+/// the operator's Stop parked it and nothing will finish it until someone
+/// resumes it.
+async fn packet_reportable(db: &LocalDb, packet: &crate::models::DelegatedWorkPacket) -> bool {
+    packet_ended(&packet.status) || packet_park(db, packet).await.is_some()
+}
+
+/// Record that the parent was answered about these packets without their
+/// results, so each task's eventual result reaches it as a notice.
+async fn owe_packets_by_notice(db: &LocalDb, execution_id: &str, packet_ids: &[String]) {
+    for packet_id in packet_ids {
+        if let Err(error) = cairn_workflow::delegated_packets::update_db(
+            db,
+            execution_id,
+            packet_id,
+            &cairn_workflow::delegated_packets::PacketChange {
+                owed_by_notice: true,
+                ..Default::default()
+            },
+        )
+        .await
+        {
+            log::warn!(
+                "Could not record parked task packet {packet_id} as owed by notice: {error}"
+            );
+        }
+    }
+}
+
+/// The durable resume just won the `dependency_unblock` claim and will answer
+/// the parent: claim the report of each parked task it answers as parked, then
+/// owe those packets by notice so each eventual result still arrives.
+///
+/// The claims cannot be lost. The marker that claim committed is what every
+/// other path sees first: a notice path runs only after losing that same
+/// claim, and then either finds the marker with no park reported
+/// (`owed_batch_wake` stops it) or finds these parks already reported (it has
+/// nothing untold and stops). So the park claims must stay after the marker,
+/// and the owe after the claims: an owed packet with an untold park is what
+/// lets a notice path tell the parent. A lost claim here is therefore an
+/// anomaly, and logged as one.
+async fn claim_parks_answered_by_resume(
+    db: &LocalDb,
+    execution_id: &str,
+    packets: &[crate::models::DelegatedWorkPacket],
+) {
+    let mut parked = Vec::new();
+    for packet in packets {
+        if let Some(park) = packet_park(db, packet).await {
+            if !claim_park_report(db, &park.id).await {
+                log::error!(
+                    "Task park {} of packet {} was reported by another path after this resume \
+                     claimed its parent's dependency boundary; the parent may be told twice",
+                    park.id,
+                    packet.id
+                );
+            }
+            parked.push(packet.id.clone());
+        }
+    }
+    owe_packets_by_notice(db, execution_id, &parked).await;
+}
+
 /// A settled packet's result as its parent receives it, through the same
 /// renderer the inline wait uses.
 async fn delegated_result_text(
@@ -428,7 +512,12 @@ enum TaskCompletionOutcome {
 
 /// Push-based completion handler: notify the spawning node that one of its
 /// tasks settled, passively while the batch is still in flight and with a
-/// single push at `settled_wake` when the last sibling settles. It serves a
+/// single push at `settled_wake` when the last sibling settles. A sibling the
+/// operator's Stop parked counts as settled; that push is keyed apart from
+/// the batch's completion, so a parked task that is resumed and finishes
+/// pushes once more with its result. `parks_claimed` says the caller already
+/// won the report of the batch's untold parks; otherwise this claims them
+/// before pushing and pushes nothing if it wins none. It serves a
 /// background spawn, and a blocking batch whose spawning turn is no longer
 /// parked on it; it never touches a successor turn or `continue_job_impl`. A
 /// workflow spawner is told nothing: it is not an agent, and it already holds
@@ -439,20 +528,22 @@ async fn notify_spawner_of_task_completion(
     trigger: &crate::models::DelegatedWorkPacket,
     sibling_ids: &[String],
     settled_wake: Wake,
+    parks_claimed: bool,
 ) -> Result<Option<TaskCompletionOutcome>, String> {
     let total = sibling_ids.len();
-    let mut terminal_count = 0usize;
+    let mut ended = 0usize;
+    let mut parks = Vec::new();
     for packet_id in sibling_ids {
         let packet = refresh_packet_state(db, execution_id, packet_id)
             .await?
             .ok_or_else(|| format!("Delegated packet disappeared: {}", packet_id))?;
-        if matches!(
-            packet.status,
-            DelegatedStatus::Completed | DelegatedStatus::Failed | DelegatedStatus::Cancelled
-        ) {
-            terminal_count += 1;
+        if packet_ended(&packet.status) {
+            ended += 1;
+        } else if let Some(park) = packet_park(db, &packet).await {
+            parks.push(park.id);
         }
     }
+    let settled_count = ended + parks.len();
 
     let recipient = trigger.parent_job_id.clone();
     // A workflow script awaits each `agent()` child through the task artifact's
@@ -479,19 +570,23 @@ async fn notify_spawner_of_task_completion(
     } else {
         format!("tasks:{anchor}:wait")
     };
-    let settled = terminal_count >= total;
+    let settled = settled_count >= total;
 
     // content_ref: a single-task batch links straight to the task artifact; a
     // multi-task batch links to the spawning node's tasks collection, which
-    // lists each child's status and artifact URI. Fall back to the recipient job
-    // id when neither resolves.
+    // lists each child's status and artifact URI. A failed, cancelled or
+    // parked task has no result to link, so its address (whose summary says
+    // what happened) stands in. Fall back to the recipient job id when neither
+    // resolves.
     let content_ref = if total <= 1 {
+        let parked = !parks.is_empty();
         match trigger.result_artifact_job_id.as_deref() {
             Some(job_id)
-                if matches!(
-                    trigger.status,
-                    DelegatedStatus::Failed | DelegatedStatus::Cancelled
-                ) =>
+                if parked
+                    || matches!(
+                        trigger.status,
+                        DelegatedStatus::Failed | DelegatedStatus::Cancelled
+                    ) =>
             {
                 crate::messages::delivery::node_uri_for_job(db, job_id).await
             }
@@ -509,10 +604,30 @@ async fn notify_spawner_of_task_completion(
     // supersedes the prior undelivered row each completion); one Wake when the
     // last sibling settles. The fingerprint guard below makes a re-finalize
     // after delivery a no-op, so recovery never double-wakes.
-    let (wake, fingerprint) = if settled {
+    let (wake, fingerprint) = if ended >= total {
         (settled_wake, format!("complete:{total}"))
+    } else if settled {
+        // Settled only because a task is parked. The parent is told once: the
+        // caller that wins a park's report pushes, any other stops here. A
+        // parent the operator stopped too is told passively, on its next turn
+        // (mute governs how loudly, never whether).
+        if !parks_claimed {
+            let mut told = false;
+            for park in &parks {
+                told |= claim_park_report(db, park).await;
+            }
+            if !told {
+                return Ok(None);
+            }
+        }
+        let wake = if super::operator_park::parent_stopped_by_operator(db, &recipient).await {
+            Wake::Passive
+        } else {
+            settled_wake
+        };
+        (wake, format!("parked:{}", parks.join(",")))
     } else {
-        (Wake::Passive, format!("progress:{terminal_count}/{total}"))
+        (Wake::Passive, format!("progress:{settled_count}/{total}"))
     };
 
     if let Some(Some(prev)) = latest_push_fingerprint(db, &recipient, &key)
@@ -548,11 +663,16 @@ async fn notify_spawner_of_task_completion(
 ///
 /// Only an owed batch comes here, so a batch the spawning call answered inline
 /// is never pushed. A `dependency_unblock` marker after the anchor means a
-/// claim already resumed the parent with the result. Otherwise the parent
-/// moved on, or its turn ended without parking, and the push wakes it; an
-/// operator's stop on the anchor stays honoured, and the push then rides along
-/// passively on the parent's next turn.
-async fn owed_batch_wake(db: &LocalDb, anchor: &str) -> Result<Option<Wake>, String> {
+/// claim already resumed the parent with the result, unless `park_reported`:
+/// that claim resumed it with a park, and the result is still owed. Otherwise
+/// the parent moved on, or its turn ended without parking, and the push wakes
+/// it; an operator's stop on the anchor stays honoured, and the push then
+/// rides along passively on the parent's next turn.
+async fn owed_batch_wake(
+    db: &LocalDb,
+    anchor: &str,
+    park_reported: bool,
+) -> Result<Option<Wake>, String> {
     let row = db
         .query_opt(
             "SELECT t.end_reason,
@@ -566,7 +686,7 @@ async fn owed_batch_wake(db: &LocalDb, anchor: &str) -> Result<Option<Wake>, Str
         .await
         .map_err(|e| format!("Failed to read the delegated wait's anchor: {e}"))?;
     Ok(match row {
-        Some((_, true)) => None,
+        Some((_, true)) if !park_reported => None,
         Some((end_reason, false)) if end_reason.as_deref() == Some("user_stop") => {
             Some(Wake::Passive)
         }
@@ -1002,10 +1122,7 @@ fn resume_parent_after_task_settled(
             let refreshed_packet = refresh_packet_state(&db, &execution_id, &packet.id)
                 .await?
                 .ok_or_else(|| format!("Delegated packet disappeared: {}", packet.id))?;
-            if !matches!(
-                refreshed_packet.status,
-                DelegatedStatus::Completed | DelegatedStatus::Failed | DelegatedStatus::Cancelled
-            ) {
+            if !packet_reportable(&db, &refreshed_packet).await {
                 return Ok(None);
             }
 
@@ -1029,6 +1146,7 @@ fn resume_parent_after_task_settled(
                     &refreshed_packet,
                     &sibling_ids,
                     Wake::Wake,
+                    false,
                 )
                 .await;
             }
@@ -1038,12 +1156,7 @@ fn resume_parent_after_task_settled(
                 let packet = refresh_packet_state(&db, &execution_id, packet_id)
                     .await?
                     .ok_or_else(|| format!("Delegated packet disappeared: {}", packet_id))?;
-                if !matches!(
-                    packet.status,
-                    DelegatedStatus::Completed
-                        | DelegatedStatus::Failed
-                        | DelegatedStatus::Cancelled
-                ) {
+                if !packet_reportable(&db, &packet).await {
                     log::debug!(
                         "Resume gate: parent job {} still waiting on sibling task {} (status {:?})",
                         refreshed_packet.parent_job_id,
@@ -1077,20 +1190,48 @@ fn resume_parent_after_task_settled(
                 if mode == ResumeMode::Repair || !owed {
                     return Ok(None);
                 }
-                let Some(wake) = owed_batch_wake(&db, parent_turn_id).await? else {
+                let mut park_reported = false;
+                let mut untold_parks = Vec::new();
+                for packet in &grouped_packets {
+                    if let Some(job_id) = packet.result_artifact_job_id.as_deref() {
+                        park_reported |= any_park_reported(&db, job_id).await;
+                    }
+                    if let Some(park) = packet_park(&db, packet).await {
+                        if park.reported_at.is_none() {
+                            untold_parks.push(park.id);
+                        }
+                    }
+                }
+                let Some(wake) = owed_batch_wake(&db, parent_turn_id, park_reported).await? else {
                     return Ok(None);
                 };
+                if !grouped_packets
+                    .iter()
+                    .all(|packet| packet_ended(&packet.status))
+                {
+                    // Settled only because a task is parked: say so once. A
+                    // parent the operator stopped as well hears it passively.
+                    let mut told = false;
+                    for park in &untold_parks {
+                        told |= claim_park_report(&db, park).await;
+                    }
+                    if !told {
+                        return Ok(None);
+                    }
+                }
                 return notify_spawner_of_task_completion(
                     &db,
                     &execution_id,
                     &refreshed_packet,
                     &sibling_ids,
                     wake,
+                    true,
                 )
                 .await;
             };
 
             grouped_packets.sort_by_key(|packet| (packet.task_index, packet.created_at));
+            claim_parks_answered_by_resume(&db, &execution_id, &grouped_packets).await;
             let rendered_packets = render_delegated_results(&db, grouped_packets, mode).await?;
 
             let full_combined = format_delegated_resume_message(&rendered_packets);
@@ -2128,6 +2269,85 @@ pub(super) mod background_completion_tests {
         assert_eq!(pushes.len(), 1);
         assert_eq!(pushes[0].wake, Wake::Wake);
     }
+    async fn parked_reported_at(db: &LocalDb) -> Option<String> {
+        db.query_opt_text(
+            "SELECT CAST(reported_at AS TEXT) FROM task_parks WHERE id = 'park-1'",
+            (),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The durable resume and a notice path race to tell a parent about the
+    /// task the operator parked. The durable path claims the dependency
+    /// boundary, then the park, then owes the packet; the notice path runs at
+    /// either interleaving (the packet already owed, as a suspended wait leaves
+    /// it) and must push nothing, so the parent is told once, by the resume.
+    #[tokio::test]
+    async fn a_park_is_told_once_when_the_durable_resume_and_a_notice_race() {
+        let db = crate::storage::migrated_test_db("park-race.db").await;
+        seed(&db, &[("pkt-1", "j-c1", false, "running")]).await;
+        db.execute_script(
+            "INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at)
+               VALUES('session-parent','j-parent','codex','t-parent','open',1,1,1),
+                     ('session-c1','j-c1','codex','t-c1','open',1,1,1);
+             INSERT INTO turns(id,session_id,job_id,sequence,state,yield_reason,start_reason,created_at,updated_at)
+               VALUES('T1','session-parent','j-parent',1,'yielded','dependency_wait','initial',1,1);
+             INSERT INTO turns(id,session_id,job_id,sequence,state,end_reason,start_reason,created_at,updated_at)
+               VALUES('turn-c1','session-c1','j-c1',1,'interrupted','user_stop','initial',2,2);
+             UPDATE jobs SET current_session_id='session-parent', current_turn_id='T1' WHERE id='j-parent';
+             UPDATE jobs SET current_session_id='session-c1', current_turn_id='turn-c1', started_at=2
+              WHERE id='j-c1';
+             INSERT INTO task_parks(id,job_id,turn_id,parked_at) VALUES('park-1','j-c1','turn-c1',5);",
+        )
+        .await
+        .unwrap();
+        cairn_workflow::delegated_packets::update_db(
+            &db,
+            "e",
+            "pkt-1",
+            &cairn_workflow::delegated_packets::PacketChange {
+                owed_by_notice: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let orch = test_orchestrator(db);
+        let db = orch.db.local.clone();
+
+        // The durable path wins the boundary...
+        assert!(super::claim_dependency_unblock(&db, "j-parent", "T1")
+            .await
+            .unwrap()
+            .is_some());
+        // ...and a notice path runs before it claims the park.
+        resume_suspended_parent_after_task_completion(&orch, "j-c1").unwrap();
+        assert!(
+            parent_pushes(&orch).await.is_empty(),
+            "the notice stood back"
+        );
+        assert_eq!(
+            parked_reported_at(&db).await,
+            None,
+            "and left the park untold"
+        );
+
+        // The durable path claims and owes the park...
+        let packet = super::refresh_packet_state(&db, "e", "pkt-1")
+            .await
+            .unwrap()
+            .unwrap();
+        super::claim_parks_answered_by_resume(&db, "e", &[packet]).await;
+        assert!(parked_reported_at(&db).await.is_some());
+        // ...and a notice path runs after it.
+        resume_suspended_parent_after_task_completion(&orch, "j-c1").unwrap();
+        assert!(
+            parent_pushes(&orch).await.is_empty(),
+            "the park was already told"
+        );
+    }
+
     /// A child that settles `cancelled` likewise counts terminal and fires the
     /// wake — `refresh_packet_state` must map the cancelled job row to
     /// `DelegatedStatus::Cancelled`, or the batch never reaches terminal.

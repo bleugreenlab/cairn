@@ -59,7 +59,9 @@ fn classify_task_outcome(job_status: Option<&str>, run_status: Option<&str>) -> 
 ///
 /// This is what an inline wait keys on. It needs only the job, so a child that
 /// was created without a run, or failed or was cancelled before it ever had
-/// one, settles here exactly like one that ran.
+/// one, settles here exactly like one that ran. A child the operator's Stop
+/// parked ([`super::operator_park`]) answers the wait too: nothing will finish
+/// it until someone decides to resume it.
 pub(super) async fn task_has_settled(db: &LocalDb, job_id: &str) -> bool {
     let job_status = select_optional_text(db, "SELECT status FROM jobs WHERE id = ?1", job_id)
         .await
@@ -73,6 +75,9 @@ pub(super) async fn task_has_settled(db: &LocalDb, job_id: &str) -> bool {
         None => None,
     };
     classify_task_outcome(job_status.as_deref(), run_status.as_deref()) != TaskOutcome::Unsettled
+        || super::operator_park::current_park(db, job_id)
+            .await
+            .is_some()
 }
 
 /// What a delegated child's parent receives, read once from the child's job.
@@ -106,6 +111,14 @@ pub(super) enum TaskResult {
     /// last said are reported as exactly that.
     Stopped {
         stop: super::spawner_stop::TaskStopRecord,
+        partial: Option<String>,
+        last_message: Option<String>,
+    },
+    /// The operator's Stop interrupted it and parked it warm
+    /// (`task_parks`): not finished, no result, resumable by a message.
+    /// Neither a failure nor a result.
+    Parked {
+        park: super::operator_park::OperatorPark,
         partial: Option<String>,
         last_message: Option<String>,
     },
@@ -243,11 +256,20 @@ pub(super) async fn task_result(
                 None => TaskResult::Cancelled { partial },
             }
         }
-        (TaskOutcome::Unsettled, partial) => TaskResult::Unsettled {
-            job_status,
-            run_status,
-            partial,
-        },
+        (TaskOutcome::Unsettled, partial) => {
+            match super::operator_park::current_park(db, job_id).await {
+                Some(park) => TaskResult::Parked {
+                    park,
+                    partial,
+                    last_message: last_message().await?,
+                },
+                None => TaskResult::Unsettled {
+                    job_status,
+                    run_status,
+                    partial,
+                },
+            }
+        }
     })
 }
 
@@ -317,6 +339,30 @@ pub(super) fn render_task_result(
             if let Some(partial) = partial {
                 text.push_str(&format!("\n\nPartial result it had written:\n\n{partial}"));
             }
+            text
+        }
+        TaskResult::Parked {
+            park,
+            partial,
+            last_message,
+        } => {
+            let mut text = format!(
+                "Task '{title}' was stopped by the operator {}. It is parked, not finished, and \
+                 has returned no result, so nothing below is its answer.",
+                park.when()
+            );
+            if let Some(uri) = task_uri {
+                text.push_str(&format!("\n\nRead it at {uri}."));
+            }
+            text.push_str(&format!(
+                "\n\nIts last message was: {}",
+                last_message.as_deref().unwrap_or("none")
+            ));
+            if let Some(partial) = partial {
+                text.push_str(&format!("\n\nPartial result it had written:\n\n{partial}"));
+            }
+            text.push_str("\n\n");
+            text.push_str(&super::operator_park::parked_choices(task_uri));
             text
         }
         // Report what an unsettled child wrote — it is real — but never let it

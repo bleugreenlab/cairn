@@ -7315,7 +7315,12 @@ mod tests {
     #[tokio::test]
     async fn owned_park_after_operator_stop_stays_off() {
         let (orch, mut record, requests, goal_status) = owned_goal_env().await;
-        crate::orchestrator::lifecycle::operator_stop_run(&orch, &record.run_id).unwrap();
+        crate::orchestrator::lifecycle::operator_stop_run(
+            &orch,
+            &record.run_id,
+            crate::orchestrator::lifecycle::StopOrigin::StopButton,
+        )
+        .unwrap();
         // Ordinary delivery is admitted even though autonomous goal
         // continuation is off. Its tool may need to park in turn.
         deliver_owned_attention(&orch, false).await;
@@ -7510,7 +7515,12 @@ mod tests {
         let resolving = resolve(&orch, &orch.db.local, &record, "real timeout result", false);
         let stopping = async {
             entered.await.unwrap();
-            crate::orchestrator::lifecycle::operator_stop_run(&orch, &record.run_id).unwrap();
+            crate::orchestrator::lifecycle::operator_stop_run(
+                &orch,
+                &record.run_id,
+                crate::orchestrator::lifecycle::StopOrigin::StopButton,
+            )
+            .unwrap();
             release.send(()).unwrap();
         };
         let (resolved, ()) = tokio::join!(resolving, stopping);

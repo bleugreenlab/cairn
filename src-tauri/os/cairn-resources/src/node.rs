@@ -4455,6 +4455,17 @@ pub(super) async fn read_task(
             ));
         }
     }
+    // The operator's Stop parks a task rather than ending it; its latest park
+    // says whether it still stands, was resumed, or ended while parked.
+    if let Some(park) =
+        cairn_core::internal::execution::delegation::latest_park(db, &task_job.id).await
+    {
+        let home = cairn_core::jobs::queries::home_uri_for_job(db, &task_job.id)
+            .await
+            .ok()
+            .flatten();
+        output.push_str(&park.summary_line(home.as_deref()));
+    }
     push_placement_default(&mut output, db, &task_job.id).await;
     if let Some(wait) = admission_wait.as_ref() {
         output.push_str(&wait.describe());

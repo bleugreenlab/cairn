@@ -2303,7 +2303,12 @@ mod tests {
                     .unwrap();
                 *provider.lock().unwrap() = None;
                 let identity = orch.process_state.capture_process_identity("r").unwrap();
-                crate::orchestrator::lifecycle::operator_stop_run(&orch, "r").unwrap();
+                crate::orchestrator::lifecycle::operator_stop_run(
+                    &orch,
+                    "r",
+                    crate::orchestrator::lifecycle::StopOrigin::StopButton,
+                )
+                .unwrap();
                 assert_eq!(
                     text(&db, "SELECT status FROM runs WHERE id='r'")
                         .await
@@ -2402,8 +2407,11 @@ mod tests {
                                 },
                             ));
                         }
-                        let stopped =
-                            crate::orchestrator::lifecycle::operator_stop_run(&action, "r");
+                        let stopped = crate::orchestrator::lifecycle::operator_stop_run(
+                            &action,
+                            "r",
+                            crate::orchestrator::lifecycle::StopOrigin::StopButton,
+                        );
                         if stale_stop {
                             assert!(
                                 action_emitter.on_db_change.lock().unwrap().is_none(),

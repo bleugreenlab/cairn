@@ -3263,7 +3263,12 @@ mod tests {
         seed_open_run_call(&db).await;
         let mut frames = claim_a_batch_for_job(&orch);
 
-        crate::orchestrator::lifecycle::operator_stop_run(&orch, "run-1").unwrap();
+        crate::orchestrator::lifecycle::operator_stop_run(
+            &orch,
+            "run-1",
+            crate::orchestrator::lifecycle::StopOrigin::StopButton,
+        )
+        .unwrap();
 
         assert_eq!(cancelled_requests(&mut frames), vec!["req-1".to_string()]);
         assert_eq!(head_state(&db).await, "interrupted");

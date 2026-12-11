@@ -573,7 +573,11 @@ pub async fn cancel(orch: &Orchestrator, id: &str) -> Result<String, String> {
         if generation.mode == AGENT_MODE {
             let (stopper, job_id) = (orch.clone(), generation.job_id.clone());
             let stopped = tokio::task::spawn_blocking(move || {
-                crate::orchestrator::lifecycle::operator_stop_job(&stopper, &job_id)
+                crate::orchestrator::lifecycle::operator_stop_job(
+                    &stopper,
+                    &job_id,
+                    crate::orchestrator::lifecycle::StopOrigin::Cairn,
+                )
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -935,7 +939,11 @@ async fn retire_profileless(orch: &Orchestrator, generation: &GenerationRow) -> 
     ended_here(orch, &row).await;
     let (stopper, job_id) = (orch.clone(), generation.job_id.clone());
     let stopped = tokio::task::spawn_blocking(move || {
-        crate::orchestrator::lifecycle::operator_stop_job(&stopper, &job_id)
+        crate::orchestrator::lifecycle::operator_stop_job(
+            &stopper,
+            &job_id,
+            crate::orchestrator::lifecycle::StopOrigin::Cairn,
+        )
     })
     .await
     .map_err(|error| error.to_string())?;
