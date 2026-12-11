@@ -635,12 +635,11 @@ async fn issue_progress_attention(
     } else if issue_count(
         conn,
         issue_id,
-        "
-        SELECT COUNT(*)
-        FROM permission_requests pr
-        JOIN runs r ON pr.run_id = r.id
-        WHERE r.issue_id = ?1 AND pr.status = 'pending'
-        ",
+        concat!(
+            "SELECT COUNT(*) FROM permission_requests pr JOIN runs r ON pr.run_id = r.id
+             WHERE r.issue_id = ?1 AND ",
+            cairn_db::pending_permission_card_sql!()
+        ),
     )
     .await?
         > 0
@@ -1640,4 +1639,20 @@ mod tests {
             );
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn job_wait_readers_share_the_permission_predicate() {
+    let source = include_str!("outcome.rs")
+        .split("#[cfg(test)]\n#[test]\nfn job_wait_readers_share_the_permission_predicate")
+        .next()
+        .unwrap();
+    let (_, query) = source
+        .split_once("SELECT COUNT(*) FROM permission_requests pr")
+        .unwrap();
+    assert!(query
+        .lines()
+        .take(45)
+        .any(|line| line.contains("pending_permission_card_sql!()")));
 }

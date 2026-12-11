@@ -205,8 +205,8 @@ static SELF_SUSPENDED_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::ne
                    AND created_at > ?2 AND source_kind IN ({owed}))
        OR EXISTS (SELECT 1 FROM prompts p JOIN runs r ON r.id = p.run_id
                    WHERE r.job_id = ?1 AND p.response IS NULL AND p.withdrawn_at IS NULL)
-       OR EXISTS (SELECT 1 FROM permission_requests pr JOIN runs r ON r.id = pr.run_id
-                   WHERE r.job_id = ?1 AND pr.status = 'pending')
+       OR EXISTS (SELECT 1 FROM permission_requests pr LEFT JOIN runs r ON r.id = pr.run_id
+                   WHERE COALESCE(pr.job_id, r.job_id) = ?1 AND {pending_permission})
        OR EXISTS (SELECT 1 FROM jobs task
                    WHERE task.parent_job_id = ?1
                      AND task.status NOT IN ('failed', 'cancelled', 'complete')
@@ -215,6 +215,7 @@ static SELF_SUSPENDED_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::ne
                    WHERE requester_job_id = ?1 AND cadence = '{requested}'
                      AND state IN {open})
      LIMIT 1",
+        pending_permission = cairn_db::pending_permission_sql!(),
         requested = crate::execution::checks::requests::REQUESTED_CADENCE,
         open = crate::execution::checks::requests::OPEN_STATES,
     )

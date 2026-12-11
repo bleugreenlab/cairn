@@ -189,8 +189,8 @@ pub(super) async fn insert_grant_conn(
         "INSERT INTO authority_grants (id,scope_key,place_kind,action,scope_json,\
          constraints_json,principal_json,audience_json,workspace_id,lifetime_kind,\
          lifetime_anchor,provenance_json,created_at,expires_at,actor_principal_json,\
-         appearance_snapshot_json) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+         appearance_snapshot_json,consumed_at) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
         params![
             id,
             scope_key,
@@ -207,7 +207,8 @@ pub(super) async fn insert_grant_conn(
             created_at,
             expires_at,
             actor_principal_json,
-            appearance_snapshot_json
+            appearance_snapshot_json,
+            grant.consumed_at
         ],
     )
     .await?;

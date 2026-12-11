@@ -167,17 +167,19 @@ async fn assert_stored_is_derived(db: &LocalDb, step: &str) {
     }
     let counters = db
         .query_all(
-            "SELECT j.id, j.open_questions, j.open_permissions,
+            concat!("SELECT j.id, j.open_questions, j.open_permissions,
                     (SELECT COUNT(*) FROM operator_notifications n
                       WHERE n.job_id = j.id AND n.kind = 'question'
                         AND n.cause_open = 1 AND n.on_current_turn = 1),
                     (SELECT COUNT(*) FROM operator_notifications n
-                      WHERE n.job_id = j.id AND n.kind = 'permission' AND n.cause_open = 1),
+                      JOIN permission_requests pr ON pr.id=n.source_id
+                      WHERE n.job_id = j.id AND n.kind = 'permission' AND n.cause_open = 1
+                        AND ", cairn_db::permission_owns_wait_sql!(), "),
                     (SELECT COUNT(*) FROM prompts p WHERE p.job_id = j.id AND p.turn_id = j.current_turn_id
                         AND p.response IS NULL AND p.withdrawn_at IS NULL),
                     (SELECT COUNT(*) FROM permission_requests pr JOIN runs r ON r.id = pr.run_id
-                      WHERE COALESCE(pr.job_id, r.job_id) = j.id AND pr.status = 'pending')
-               FROM jobs j",
+                      WHERE COALESCE(pr.job_id, r.job_id) = j.id AND ", cairn_db::pending_permission_sql!(), ")
+               FROM jobs j"),
             (),
             |row| {
                 Ok((
@@ -400,6 +402,10 @@ async fn withdraw_tenet(orch: &Orchestrator, number: i64) {
 }
 
 async fn file_permission(db: &LocalDb, id: &str) {
+    file_permission_input(db, id, "{}").await;
+}
+
+async fn file_permission_input(db: &LocalDb, id: &str, input: &'static str) {
     let id = id.to_string();
     db.write(|conn| {
         let id = id.clone();
@@ -408,8 +414,8 @@ async fn file_permission(db: &LocalDb, id: &str) {
             conn.execute(
                 "INSERT INTO permission_requests (id, run_id, job_id, tool_use_id, tool_name,
                      tool_input, status, created_at)
-                 VALUES (?1, 'r', 'j', ?1, 'Bash', '{}', 'pending', ?2)",
-                (id.as_str(), now),
+                 VALUES (?1, 'r', 'j', ?1, 'Bash', ?3, 'pending', ?2)",
+                (id.as_str(), now, input),
             )
             .await?;
             stored::permission_filed(conn, &id, Some("j"), now)
@@ -419,6 +425,24 @@ async fn file_permission(db: &LocalDb, id: &str) {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn an_independent_queue_card_is_in_both_notification_snapshots() {
+    let (db, _) = seeded("notifications-independent-queue-card.db").await;
+    file_permission_input(
+        &db,
+        "queue-card",
+        r#"{"kind":"authority_request","queue_move_ask":true}"#,
+    )
+    .await;
+    assert_stored_is_derived(&db, "independent queue card filed").await;
+    assert_eq!(
+        db.query_opt_i64("SELECT open_permissions FROM jobs WHERE id='j'", ())
+            .await
+            .unwrap(),
+        Some(0)
+    );
 }
 
 async fn answer_permission(orch: &Orchestrator, id: &str) {

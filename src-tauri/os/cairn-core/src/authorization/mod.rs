@@ -858,6 +858,47 @@ pub struct GrantIssue {
 /// `Standing` one would hand the operator far more than they agreed to, and
 /// quietly turning it into `Once` would strand the run at the same prompt.
 pub async fn issue_grant(db: &LocalDb, issue: GrantIssue) -> Result<AuthorityGrant, String> {
+    let grant = build_grant(issue)?;
+    persist_grant(db, &grant).await?;
+    Ok(grant)
+}
+
+/// An independent card's single use belongs to its resolver, not to a future
+/// tool call. Record it already spent so even a crash before the move cannot
+/// leave authority another call could pick up.
+pub(crate) async fn spend_queue_move_approval(
+    actor: &AuthorityActor,
+    issue: GrantIssue,
+) -> Result<(), String> {
+    let request = issue.request.clone();
+    let AuthorityPolicy::RequiresApproval(reason) = policy::classify(&request.scope, false) else {
+        return Err("The stored move is not an approval-bound queue action.".into());
+    };
+    if !matches!(request.scope.place, AuthorityPlace::ExecutionQueue { .. })
+        || issue.lifetime != AuthorityLifetimeKind::Once
+        || actor.principal.instrument.is_some()
+    {
+        return Err("Expected an independent single-use queue approval.".into());
+    }
+    let mut grant = build_grant(issue)?;
+    grant
+        .check(&request, &actor.context, now())
+        .map_err(|mismatch| format!("Queue approval does not match: {}.", mismatch.as_str()))?;
+    grant.consumed_at = Some(now());
+    persist_grant(&actor.db, &grant).await?;
+    journal(
+        actor,
+        &request,
+        &AuthorityDecision::AllowedByGrant {
+            grant_id: grant.id,
+            reason,
+        },
+    )
+    .await;
+    Ok(())
+}
+
+fn build_grant(issue: GrantIssue) -> Result<AuthorityGrant, String> {
     if issue.request.requires_slot_binding() {
         return Err(
             "a secret slot is bound only by the operator storing it on a secret_slot card".into(),
@@ -883,7 +924,7 @@ pub async fn issue_grant(db: &LocalDb, issue: GrantIssue) -> Result<AuthorityGra
         AuthorityLifetimeKind::Standing => AuthorityLifetime::Standing,
     };
 
-    let grant = AuthorityGrant {
+    Ok(AuthorityGrant {
         id: uuid::Uuid::new_v4().to_string(),
         scope: issue.request.scope.clone(),
         principal: issue.principal,
@@ -895,11 +936,13 @@ pub async fn issue_grant(db: &LocalDb, issue: GrantIssue) -> Result<AuthorityGra
         expires_at: issue.expires_at,
         consumed_at: None,
         revoked_at: None,
-    };
-    store::insert_grant(db, &grant)
+    })
+}
+
+async fn persist_grant(db: &LocalDb, grant: &AuthorityGrant) -> Result<(), String> {
+    store::insert_grant(db, grant)
         .await
-        .map_err(|e| format!("could not record authority grant: {e}"))?;
-    Ok(grant)
+        .map_err(|e| format!("could not record authority grant: {e}"))
 }
 
 /// Revoke a grant. Takes effect on the next authorization check — there is no

@@ -173,12 +173,35 @@ macro_rules! pending_question_sql {
     };
 }
 
-/// True when permission request `pr` still waits on the operator. Expects a
-/// `permission_requests` row aliased `pr`.
+/// True when permission request `pr` owns a turn wait, regardless of status.
+/// Independent queue cards ask the operator without suspending the caller.
+/// Legacy tool inputs need not be JSON.
+#[macro_export]
+macro_rules! permission_owns_wait_sql {
+    () => {
+        "(CASE WHEN json_valid(pr.tool_input) THEN NOT (\
+            json_extract(pr.tool_input, '$.kind') IS 'authority_request' AND \
+            json_type(pr.tool_input, '$.queue_move_ask') IS 'true') ELSE 1 END)"
+    };
+}
+
+/// True when permission request `pr` is still a card the operator can decide.
+#[macro_export]
+macro_rules! pending_permission_card_sql {
+    () => {
+        "pr.status = 'pending'"
+    };
+}
+
+/// True when permission request `pr` still suspends its caller.
 #[macro_export]
 macro_rules! pending_permission_sql {
     () => {
-        "pr.status = 'pending'"
+        concat!(
+            $crate::pending_permission_card_sql!(),
+            " AND ",
+            $crate::permission_owns_wait_sql!()
+        )
     };
 }
 

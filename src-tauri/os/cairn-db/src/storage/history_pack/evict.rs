@@ -107,18 +107,22 @@ pub(crate) const UNRESOLVED_SQL: &str = concat!(
 /// Whether any job of the execution still has a run, wait, permission,
 /// question or batch publication open. Each probe is driven from `jobs` by
 /// execution, through the child table's job or run index.
-pub(crate) const OPEN_WORK_SQL: &str = "SELECT 1 FROM jobs j
+pub(crate) const OPEN_WORK_SQL: &str = concat!(
+    "SELECT 1 FROM jobs j
      WHERE j.execution_id = ?1 AND (
        EXISTS (SELECT 1 FROM runs r WHERE r.job_id = j.id AND r.status IN ('starting', 'live'))
        OR EXISTS (SELECT 1 FROM agent_waits w WHERE w.job_id = j.id
                   AND w.state IN ('pending', 'resolving'))
        OR EXISTS (SELECT 1 FROM run_batch_adopted_outcomes o WHERE o.job_id = j.id
                   AND o.state <> 'delivered')
-       OR EXISTS (SELECT 1 FROM runs r JOIN permission_requests p ON p.run_id = r.id
-                  WHERE r.job_id = j.id AND p.status = 'pending')
+       OR EXISTS (SELECT 1 FROM runs r JOIN permission_requests pr ON pr.run_id = r.id
+                  WHERE r.job_id = j.id AND ",
+    crate::pending_permission_card_sql!(),
+    ")
        OR EXISTS (SELECT 1 FROM runs r JOIN prompts q ON q.run_id = r.id
                   WHERE r.job_id = j.id AND q.response IS NULL))
-     LIMIT 1";
+     LIMIT 1"
+);
 
 /// Set `evicted_at`, re-stating what another writer could have changed since
 /// the proof: the catalog still names the verified pack, recorded as clean;
@@ -141,8 +145,10 @@ pub(crate) const MARK_SQL: &str = concat!(
                       AND w.state IN ('pending', 'resolving'))
            OR EXISTS (SELECT 1 FROM run_batch_adopted_outcomes o WHERE o.job_id = j.id
                       AND o.state <> 'delivered')
-           OR EXISTS (SELECT 1 FROM runs r JOIN permission_requests p ON p.run_id = r.id
-                      WHERE r.job_id = j.id AND p.status = 'pending')
+           OR EXISTS (SELECT 1 FROM runs r JOIN permission_requests pr ON pr.run_id = r.id
+                      WHERE r.job_id = j.id AND ",
+    crate::pending_permission_card_sql!(),
+    ")
            OR EXISTS (SELECT 1 FROM runs r JOIN prompts q ON q.run_id = r.id
                       WHERE r.job_id = j.id AND q.response IS NULL)))"
 );
@@ -756,3 +762,17 @@ async fn delete_events(
 #[cfg(test)]
 #[path = "evict_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn job_wait_readers_share_the_permission_predicate() {
+    let source = include_str!("evict.rs")
+        .split("#[cfg(test)]\n#[test]\nfn job_wait_readers_share_the_permission_predicate")
+        .next()
+        .unwrap();
+    let (_, query) = source.split_once("const OPEN_WORK_SQL").unwrap();
+    assert!(query
+        .lines()
+        .take(45)
+        .any(|line| line.contains("pending_permission_card_sql!()")));
+}

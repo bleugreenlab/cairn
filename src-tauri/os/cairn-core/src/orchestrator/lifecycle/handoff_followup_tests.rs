@@ -366,6 +366,151 @@ async fn a_self_suspended_node_is_untouched() {
     assert_eq!(settle_directly(&orch).await, MissingHandoff::NotOwed);
     assert!(steers(&orch).await.is_empty());
 }
+#[tokio::test(flavor = "multi_thread")]
+async fn independent_queue_ask_does_not_suspend_the_job() {
+    use crate::jobs::queries::{node_status_indicators, NodeStatusScope};
+
+    let orch = fixture("handoff-followup-independent-queue-ask.db").await;
+    let db = &orch.db.local;
+    complete_turn_without_ending(&orch).await;
+    for independent in [false, true] {
+        let input = serde_json::json!({
+            "kind": "authority_request",
+            "queue_move_ask": independent,
+        })
+        .to_string();
+        db.write(move |conn| {
+            let input = input.clone();
+            let id = if independent { "queue-ask" } else { "turn-wait" };
+            Box::pin(async move {
+                conn.execute(
+                    "INSERT INTO permission_requests(id, run_id, job_id, tool_use_id, tool_name, tool_input, status, created_at)
+                     VALUES (?2, 'run-b', 'j-builder', ?2, 'write', ?1, 'pending', 11)",
+                    params![input, id],
+                )
+                .await?;
+                let _ = cairn_db::stored_status::notifications::permission_filed(
+                    conn, id, Some(BUILDER), 11,
+                )
+                .await?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+        let nodes = node_status_indicators(db, NodeStatusScope::Execution("e"))
+            .await
+            .unwrap();
+        let builder = nodes.iter().find(|node| node.job_id() == BUILDER).unwrap();
+        assert_eq!(
+            matches!(
+                builder.activity(),
+                crate::jobs::queries::NodeActivity::AwaitingInput
+            ),
+            !independent
+        );
+        assert_eq!(
+            db.query_opt_i64(
+                "SELECT open_permissions FROM jobs WHERE id=?1",
+                params![BUILDER]
+            )
+            .await
+            .unwrap(),
+            Some(i64::from(!independent))
+        );
+        if independent {
+            assert_eq!(settle_directly(&orch).await, MissingHandoff::Asked);
+            assert_eq!(steers(&orch).await.len(), 1);
+        } else {
+            assert_eq!(settle_directly(&orch).await, MissingHandoff::NotOwed);
+            assert!(steers(&orch).await.is_empty());
+            db.write(|conn| {
+                Box::pin(async move {
+                    let _ = cairn_db::stored_status::notifications::permission_closed(
+                        conn,
+                        "turn-wait",
+                        12,
+                    )
+                    .await?;
+                    conn.execute("DELETE FROM permission_requests WHERE id='turn-wait'", ())
+                        .await?;
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+fn job_wait_readers_share_the_permission_predicate() {
+    for (source, reader, predicate) in [
+        (
+            include_str!("../../execution/handoff_followup.rs"),
+            "static SELF_SUSPENDED_SQL",
+            "cairn_db::pending_permission_sql!()",
+        ),
+        (
+            include_str!("../../execution/operator_compact.rs"),
+            "self.permissions.extend(",
+            "cairn_db::pending_permission_card_sql!()",
+        ),
+        (
+            include_str!("../../mcp/handlers/permission.rs"),
+            "async fn has_pending_permission_request",
+            "cairn_db::pending_permission_sql!()",
+        ),
+        (
+            include_str!("../../jobs/queries.rs"),
+            "macro_rules! job_pending_permission_sql",
+            "cairn_db::pending_permission_sql!()",
+        ),
+        (
+            include_str!("../../jobs/queries.rs"),
+            "pub(crate) fn live_agent_census_sql",
+            "cairn_db::pending_permission_sql!()",
+        ),
+        (
+            include_str!("../../jobs/queries.rs"),
+            "const THREAD_STATUS_ROWS_SQL",
+            "job_pending_permission_sql!()",
+        ),
+        (
+            include_str!("../../jobs/queries.rs"),
+            "const ISSUE_STATUS_JOB_ROWS_SQL",
+            "job_pending_permission_sql!()",
+        ),
+        (
+            include_str!("../../channels/state_card.rs"),
+            "pub async fn derive_agent_state",
+            "{JOB_PENDING_PERMISSION_SQL}",
+        ),
+        (
+            include_str!("../../companion_projection.rs"),
+            "fn nodes_sql",
+            "{JOB_PENDING_PERMISSION_SQL}",
+        ),
+        // The router lists cards, not suspended jobs.
+        (
+            include_str!("../../channels/router.rs"),
+            "const PERMISSION_GATES_SQL",
+            "cairn_db::pending_permission_card_sql!()",
+        ),
+        (
+            include_str!("../../notifications/oracle.rs"),
+            "FROM permission_requests pr",
+            "cairn_db::pending_permission_card_sql!()",
+        ),
+    ] {
+        let (_, body) = source
+            .split_once(reader)
+            .unwrap_or_else(|| panic!("Missing {reader}"));
+        let segment = body.split("\n}").next().unwrap();
+        assert!(segment.contains(predicate), "{reader} must use {predicate}");
+    }
+}
+
 /// A wake the agent armed itself, whose trigger is still to come, will resume
 /// the node: its turn end owes nothing yet (the cairn/8274 shape, a builder
 /// that subscribed to its own checks while its review wave ran).

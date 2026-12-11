@@ -702,11 +702,18 @@ pub(crate) const JOB_PENDING_PROMPT_SQL: &str = "EXISTS (
     SELECT 1 FROM prompts p WHERE p.turn_id = j.current_turn_id
     AND p.response IS NULL AND p.withdrawn_at IS NULL
 )";
-pub(crate) const JOB_PENDING_PERMISSION_SQL: &str = "EXISTS (
-    SELECT 1 FROM permission_requests pr
-    LEFT JOIN runs r ON pr.run_id = r.id
-    WHERE COALESCE(pr.job_id, r.job_id) = j.id AND pr.status = 'pending'
-)";
+macro_rules! job_pending_permission_sql {
+    () => {
+        concat!(
+            "EXISTS (SELECT 1 FROM permission_requests pr LEFT JOIN runs r ON pr.run_id = r.id
+             WHERE COALESCE(pr.job_id, r.job_id) = j.id AND ",
+            cairn_db::pending_permission_sql!(),
+            ")"
+        )
+    };
+}
+
+pub(crate) const JOB_PENDING_PERMISSION_SQL: &str = job_pending_permission_sql!();
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -768,7 +775,7 @@ pub(crate) fn live_agent_census_sql() -> String {
         pending_permissions AS MATERIALIZED (
             SELECT DISTINCT COALESCE(pr.job_id, r.job_id) AS job_id
               FROM permission_requests pr LEFT JOIN runs r ON r.id = pr.run_id
-             WHERE pr.status = 'pending'
+             WHERE {pending_permission}
         ),
         candidate_ids AS (
             SELECT job_id FROM turns WHERE state IN ('pending', 'running')
@@ -810,7 +817,8 @@ pub(crate) fn live_agent_census_sql() -> String {
           JOIN projects p ON p.id = COALESCE(i.project_id, t.project_id, j.project_id, root.project_id)
           LEFT JOIN executions e ON e.id = root.execution_id
          WHERE {root} AND p.id IN (SELECT value FROM json_each(?1))
-         ORDER BY p.id, j.id"
+         ORDER BY p.id, j.id",
+        pending_permission = cairn_db::pending_permission_sql!(),
     )
 }
 
@@ -1651,7 +1659,8 @@ pub(crate) mod sidebar_oracle {
 
     /// Every job of every thread, with the three facts the thread's activity
     /// used to be derived from at read time.
-    const THREAD_STATUS_ROWS_SQL: &str = "SELECT
+    const THREAD_STATUS_ROWS_SQL: &str = concat!(
+        "SELECT
             t.id,
             j.id AS job_id,
             COALESCE(
@@ -1668,15 +1677,13 @@ pub(crate) mod sidebar_oracle {
                    AND p.response IS NULL
                    AND p.withdrawn_at IS NULL
             ) AS has_pending_prompt,
-            EXISTS (
-                SELECT 1 FROM permission_requests pr
-                 LEFT JOIN runs r ON pr.run_id = r.id
-                 WHERE COALESCE(pr.job_id, r.job_id) = j.id
-                   AND pr.status = 'pending'
-            ) AS has_pending_permission
+            ",
+        job_pending_permission_sql!(),
+        " AS has_pending_permission
        FROM threads t
        LEFT JOIN jobs j ON j.thread_id = t.id
-      WHERE t.project_id = ?1";
+      WHERE t.project_id = ?1"
+    );
 
     /// `AwaitingInput > Running > Idle`.
     pub(crate) fn rollup(activities: impl IntoIterator<Item = NodeActivity>) -> NodeActivity {
@@ -1763,7 +1770,8 @@ pub(crate) mod sidebar_oracle {
 
     /// Every job of each live issue's highest-seq execution with the three
     /// facts its activity was derived from, and when its current turn moved.
-    const ISSUE_STATUS_JOB_ROWS_SQL: &str = "SELECT
+    const ISSUE_STATUS_JOB_ROWS_SQL: &str = concat!(
+        "SELECT
         i.id AS issue_id,
         j.id AS job_id,
         j.node_name,
@@ -1786,12 +1794,9 @@ pub(crate) mod sidebar_oracle {
                AND p.response IS NULL
                AND p.withdrawn_at IS NULL
         ) AS has_pending_prompt,
-        EXISTS (
-            SELECT 1 FROM permission_requests pr
-             LEFT JOIN runs r ON pr.run_id = r.id
-             WHERE COALESCE(pr.job_id, r.job_id) = j.id
-               AND pr.status = 'pending'
-        ) AS has_pending_permission,
+        ",
+        job_pending_permission_sql!(),
+        " AS has_pending_permission,
         j.turn_end_attempt_state
      FROM issues i
      JOIN jobs j ON j.issue_id = i.id
@@ -1802,7 +1807,8 @@ pub(crate) mod sidebar_oracle {
             WHERE e.issue_id = i.id
             ORDER BY e.seq DESC
             LIMIT 1
-       )";
+       )"
+    );
 
     /// The pull requests of each live issue's highest-seq execution, open
     /// first, then the most recently updated.

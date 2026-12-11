@@ -177,7 +177,7 @@ async fn permissions(
     let rows = open_and_recent(
         db,
         &sql,
-        cairn_db::pending_permission_sql!(),
+        cairn_db::pending_permission_card_sql!(),
         "pr.status <> 'pending' AND pr.responded_at >= ?2",
         &project.id,
         since,

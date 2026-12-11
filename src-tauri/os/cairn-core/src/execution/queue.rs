@@ -192,6 +192,14 @@ pub struct QueueState {
 }
 
 impl QueueState {
+    pub fn shown_position(&self, execution_id: &str) -> Option<usize> {
+        self.items
+            .iter()
+            .filter(|item| !item.parked)
+            .position(|item| item.execution_id == execution_id)
+            .map(|index| index + 1)
+    }
+
     /// Whether `execution_id` holds a seat.
     pub fn runs(&self, execution_id: &str) -> bool {
         self.items
@@ -1702,6 +1710,7 @@ pub(crate) async fn displacement_boundary(
 
 /// The move result reports lost seats from its own locked snapshot, never
 /// from a second queue read after another mutation could have intervened.
+#[derive(Debug)]
 pub struct QueueChange {
     pub state: QueueState,
     pub lost_seats: Vec<QueueItem>,
@@ -1709,6 +1718,8 @@ pub struct QueueChange {
     /// entry that fills a seat the moved entry gave up.
     pub gained_seats: Vec<QueueItem>,
     pub own_slice: bool,
+    pub from_position: Option<usize>,
+    pub ask_filed: bool,
 }
 
 impl std::ops::Deref for QueueChange {
@@ -1898,50 +1909,31 @@ pub async fn apply_override_with_delta(
     mutation: super::placement::protection::Mutation,
     target: Option<(&str, bool)>,
 ) -> Result<QueueChange, String> {
-    apply_override_scoped(orch, actor, mutation, None, target, true)
+    apply_override_scoped(orch, actor, mutation, OverrideMode::Full, target)
         .await?
         .ok_or_else(|| "Queue override was not applied.".into())
 }
 
-/// Move an entry to `position` as a rank change that claims no occupied seat:
-/// what a thread's move allowed by a turn, session or standing queue grant
-/// earns. Only the operator's own move or his approval of the exact act may
-/// claim. A seated entry moved below the line still gives its seat up.
-pub async fn apply_move_without_claim(
-    orch: &Orchestrator,
-    actor: super::placement::protection::Actor,
-    execution_id: String,
-    position: usize,
-) -> Result<QueueChange, String> {
-    apply_override_scoped(
-        orch,
-        actor,
-        super::placement::protection::Mutation::Move {
-            execution_id,
-            position,
-        },
-        None,
-        None,
-        false,
-    )
-    .await?
-    .ok_or_else(|| "Queue move was not applied.".into())
-}
-
-/// Reorder only the authenticated owner's unparked slots. Foreign entries keep
-/// their absolute positions. `position` is a shown place; when the entry shown
-/// there is not the owner's, it returns `None` without writing, or with
-/// fallback the entry takes the first own slot while approval is pending.
+/// Reorder only the authenticated owner's unparked slots. A target that is
+/// not an own slot in the shown list returns `None` unless an ask was supplied.
+/// In that case the fallback and card commit together.
 pub async fn move_within_slice(
     orch: &Orchestrator,
     actor: super::placement::protection::Actor,
     execution_id: String,
     position: usize,
-    allow_fallback: bool,
+    ask: Option<&crate::mcp::handlers::authority::AuthorityPromptDetail>,
 ) -> Result<Option<QueueChange>, String> {
     if actor.project_id.is_none() || actor.thread_id.is_none() {
         return Err("An own-slice move requires a project and thread.".into());
     }
+    let mode = if let Some(detail) = ask {
+        OverrideMode::OwnSliceWithAsk(Box::new(
+            crate::mcp::handlers::permission::QueueMoveAsk::new(detail)?,
+        ))
+    } else {
+        OverrideMode::OwnSlice
+    };
     apply_override_scoped(
         orch,
         actor,
@@ -1949,20 +1941,165 @@ pub async fn move_within_slice(
             execution_id,
             position,
         },
-        Some(allow_fallback),
+        mode,
         None,
-        true,
     )
     .await
+}
+
+pub async fn move_preview(
+    db: &LocalDb,
+    state: &QueueState,
+    execution_id: &str,
+    to: usize,
+) -> Result<cairn_common::authorization::QueueMovePreview, String> {
+    let subject = state
+        .item(execution_id)
+        .ok_or("Execution is not in the queue.")?;
+    let from = state
+        .shown_position(execution_id)
+        .ok_or("Execution is parked.")?;
+    let (issue_ref, issue_title, asking_thread) = db
+        .query_opt(
+            "SELECT p.key, i.number, i.title, COALESCE(t.name, i.parent_thread_id)
+             FROM issues i JOIN projects p ON p.id=i.project_id
+             LEFT JOIN threads t ON t.id=i.parent_thread_id WHERE i.id=?1",
+            [subject.issue_id.clone()],
+            |row| {
+                Ok((
+                    format!("{}/{}", row.text(0)?, row.i64(1)?),
+                    row.text(2)?,
+                    row.text(3)?,
+                ))
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or("The queue entry's issue is no longer available.")?;
+    let mut counts = std::collections::BTreeMap::new();
+    let mut unowned_entries = 0;
+    for (index, item) in state.items.iter().filter(|item| !item.parked).enumerate() {
+        let position = index + 1;
+        let displaced = (to <= position && position < from) || (from < position && position <= to);
+        if displaced && item.thread_id != subject.thread_id {
+            match item.thread_id.as_deref() {
+                Some(id) => {
+                    *counts.entry(id).or_insert(0) += 1;
+                }
+                None => unowned_entries += 1,
+            }
+        }
+    }
+    let mut displaced_threads = Vec::with_capacity(counts.len());
+    for (id, entries) in counts {
+        let name = db
+            .query_opt_text("SELECT name FROM threads WHERE id=?1", [id.to_owned()])
+            .await
+            .map_err(|error| error.to_string())?;
+        displaced_threads.push(cairn_common::authorization::QueueMoveImpact {
+            thread: name.unwrap_or_else(|| id.to_owned()),
+            entries,
+        });
+    }
+    Ok(cairn_common::authorization::QueueMovePreview {
+        asking_thread,
+        issue_ref,
+        issue_title,
+        from,
+        to,
+        displaced_threads,
+        unowned_entries,
+    })
+}
+
+pub fn move_digest(execution_id: &str, position: usize) -> cairn_common::authorization::ActDigest {
+    cairn_common::authorization::ActDigest::of("queue.move", |encoder| {
+        encoder.sequence("executions", &[execution_id.to_owned()]);
+        encoder.sequence("positions", &[position.to_string()]);
+    })
+}
+
+/// Apply an independent approval only while its target is still waiting for
+/// the move. Test and change the rank under the same queue lock.
+pub(crate) async fn move_on_approval(
+    orch: &Orchestrator,
+    actor: super::placement::protection::Actor,
+    execution_id: String,
+    position: usize,
+    project_db: Arc<LocalDb>,
+    filed_at: i64,
+) -> Result<usize, String> {
+    apply_override_scoped(
+        orch,
+        actor,
+        super::placement::protection::Mutation::Move {
+            execution_id: execution_id.clone(),
+            position,
+        },
+        OverrideMode::Approved {
+            project_db,
+            filed_at,
+        },
+        None,
+    )
+    .await?
+    .and_then(|change| change.shown_position(&execution_id))
+    .ok_or_else(|| "the execution is no longer in the queue.".into())
+}
+
+async fn approval_lifecycle_block(
+    conn: &TrackedConnection,
+    execution: &str,
+    filed_at: i64,
+) -> DbResult<Option<&'static str>> {
+    let sql = concat!(
+        "SELECT CASE
+            WHEN i.status IN (",
+        cairn_db::resolved_issue_statuses_sql!(),
+        ")
+                 OR NOT (",
+        cairn_db::live_execution_sql!(),
+        ") THEN 'closed'
+            WHEN e.status NOT IN ('running', 'paused') THEN 'finished'
+            WHEN EXISTS (
+                SELECT 1 FROM jobs j WHERE j.execution_id=e.id AND
+                (j.started_at >= ?2 OR EXISTS (
+                    SELECT 1 FROM turns t WHERE t.job_id=j.id AND
+                    (t.started_at >= ?2 OR (t.state='running' AND t.started_at IS NOT NULL))
+                ))
+            ) THEN 'started running'
+            END
+         FROM executions e JOIN issues i ON i.id=e.issue_id WHERE e.id=?1"
+    );
+    let mut rows = conn.query(sql, params![execution, filed_at]).await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(Some("closed or removed"));
+    };
+    let status = row.opt_text(0)?;
+    Ok(match status.as_deref() {
+        Some("closed") => Some("the issue was closed or resolved"),
+        Some("finished") => Some("the execution finished"),
+        Some("started running") => Some("the execution started running"),
+        _ => None,
+    })
+}
+
+enum OverrideMode {
+    Full,
+    Approved {
+        project_db: Arc<LocalDb>,
+        filed_at: i64,
+    },
+    OwnSlice,
+    OwnSliceWithAsk(Box<crate::mcp::handlers::permission::QueueMoveAsk>),
 }
 
 async fn apply_override_scoped(
     orch: &Orchestrator,
     actor: super::placement::protection::Actor,
     mut mutation: super::placement::protection::Mutation,
-    own_slice: Option<bool>,
+    mode: OverrideMode,
     target: Option<(&str, bool)>,
-    claim: bool,
 ) -> Result<Option<QueueChange>, String> {
     use super::placement::protection;
     let guard = QUEUE_LOCK.lock().await;
@@ -1970,6 +2107,44 @@ async fn apply_override_scoped(
         .await
         .map_err(|e| e.to_string())?;
     let (facts, known, located) = execution_facts(orch, &stored).await?;
+    let mut local_approval = None;
+    if let OverrideMode::Approved {
+        project_db,
+        filed_at,
+    } = &mode
+    {
+        let protection::Mutation::Move { execution_id, .. } = &mutation else {
+            return Err("An independent move approval can only move one entry.".into());
+        };
+        let id = execution_id.clone();
+        let since = *filed_at;
+        let block = project_db
+            .read(move |conn| {
+                let id = id.clone();
+                Box::pin(async move { approval_lifecycle_block(conn, &id, since).await })
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(block) = block {
+            return Err(format!("{block}."));
+        }
+        if stored
+            .iter()
+            .any(|row| row.execution_id == *execution_id && row.parked)
+        {
+            return Err("the execution was parked.".into());
+        }
+        let parked = orch.db.local.query_opt_i64(
+            "SELECT 1 FROM queue_overrides WHERE execution_id=?1 AND operation='park' AND created_at>=?2 LIMIT 1",
+            params![execution_id.as_str(), filed_at],
+        ).await.map_err(|e| e.to_string())?;
+        if parked.is_some() {
+            return Err("the execution was parked after the ask was filed.".into());
+        }
+        if Arc::ptr_eq(project_db, &orch.db.local) {
+            local_approval = Some((execution_id.clone(), since));
+        }
+    }
     let fleet_cap = cap(orch);
     bootstrap(&mut stored, &facts, fleet_cap);
     protection::validate(&actor, &mutation, &facts)?;
@@ -2021,7 +2196,7 @@ async fn apply_override_scoped(
     if target.is_some() && !matches!(mutation, protection::Mutation::Move { .. }) {
         return Err("A queue target applies only to a move.".into());
     }
-    let before = decide(&rows, &facts, fleet_cap);
+    let before = shown(&rows, &facts, fleet_cap);
     let lost_seats = before
         .items
         .iter()
@@ -2031,7 +2206,26 @@ async fn apply_override_scoped(
         })
         .cloned()
         .collect::<Vec<_>>();
-    if let Some(allow_fallback) = own_slice {
+    let mut own_slice = false;
+    let mut ask = None;
+    let mut asked_position = None;
+    let approved = matches!(mode, OverrideMode::Approved { .. });
+    let moved_id = match &mutation {
+        protection::Mutation::Move { execution_id, .. } => Some(execution_id.clone()),
+        _ => None,
+    };
+    let from_position = moved_id.as_deref().and_then(|id| before.shown_position(id));
+    if approved {
+        let protection::Mutation::Move { position, .. } = &mutation else {
+            return Err("Only a move can use an independent move approval.".into());
+        };
+        let current = from_position.ok_or("the execution is no longer in the queue.")?;
+        if current <= *position {
+            return Err(format!("the entry is already at position {current}, at or ahead of the approved position {position}."));
+        }
+    }
+
+    if !matches!(mode, OverrideMode::Full) {
         let protection::Mutation::Move {
             execution_id,
             position,
@@ -2039,17 +2233,45 @@ async fn apply_override_scoped(
         else {
             return Err("Only a move can reorder an own slice.".into());
         };
-        let Some(actual) = plan_slice_move(
+        let requested = *position;
+        let actual = plan_slice_move(
             &mut rows,
             &facts,
             fleet_cap,
             &actor,
             execution_id,
-            *position,
-            allow_fallback,
-        )?
-        else {
-            return Ok(None);
+            requested,
+            false,
+        )?;
+        own_slice = !approved || actual.is_some();
+        let actual = match (actual, mode) {
+            (Some(actual), _) => actual,
+            (None, OverrideMode::OwnSliceWithAsk(card)) => {
+                let actual = plan_slice_move(
+                    &mut rows,
+                    &facts,
+                    fleet_cap,
+                    &actor,
+                    execution_id,
+                    requested,
+                    true,
+                )?
+                .expect("the fallback takes an own slot");
+                if actual != requested {
+                    asked_position = Some((execution_id.clone(), requested));
+                    ask = Some(card);
+                }
+                actual
+            }
+            (None, OverrideMode::Approved { .. }) => plan_shown_move(
+                &mut rows,
+                &facts,
+                fleet_cap,
+                execution_id,
+                ShownTarget::Position(requested),
+                true,
+            )?,
+            (None, _) => return Ok(None),
         };
         *position = actual;
     } else if let protection::Mutation::Move {
@@ -2070,7 +2292,7 @@ async fn apply_override_scoped(
             fleet_cap,
             execution_id,
             shown_target,
-            claim,
+            true,
         )?;
     } else {
         protection::apply(&mut rows, &mutation)?;
@@ -2084,27 +2306,45 @@ async fn apply_override_scoped(
         }
     }
     let state = update_seats(&mut rows, &facts, fleet_cap);
+    if approved {
+        let from = from_position.expect("approval requires a current position");
+        let to = moved_id.as_deref().and_then(|id| state.shown_position(id));
+        if to.is_none_or(|position| position >= from) {
+            return Err(format!(
+                "the move would not advance the entry from position {from}."
+            ));
+        }
+    }
+    if let (Some(card), Some((execution, position))) = (&mut ask, asked_position) {
+        let preview = move_preview(&orch.db.local, &state, &execution, position).await?;
+        card.set_preview(&preview)?;
+    }
     let after = state.clone();
     let before_state = before.clone();
     let stamp = DecisionStamp {
         runner_id: orch.anon_device_manager.device_id(),
-        cause: if own_slice.is_some() {
+        cause: if own_slice {
             "slice_move"
         } else {
             mutation.operation()
         },
         state: state.clone(),
         moved: match &mutation {
-            protection::Mutation::Move { execution_id, .. } if own_slice.is_none() => {
+            protection::Mutation::Move { execution_id, .. } if !own_slice => {
                 Some(execution_id.clone())
             }
             _ => None,
         },
     };
     let now = orch.services.clock.now();
-    orch.db
+    let asked = ask.is_some();
+    let card = ask.clone();
+    let (segment, readback) = orch
+        .db
         .local
         .write(move |conn| {
+            let ask = ask.clone();
+            let local_approval = local_approval.clone();
             let (rows, dropped, actor, mutation, before, after) = (
                 rows.clone(),
                 dropped.clone(),
@@ -2117,15 +2357,38 @@ async fn apply_override_scoped(
             let inherited = inherited.clone();
             let stamp = stamp.clone();
             Box::pin(async move {
+                if let Some((execution, since)) = local_approval {
+                    if let Some(block) = approval_lifecycle_block(conn, &execution, since).await? {
+                        return Err(crate::storage::DbError::Row(format!("{block}.")));
+                    }
+                }
                 let previous = stored_state_conn(conn).await?;
                 write_rows_conn(conn, &rows, &dropped, &inherited, &facts, now).await?;
                 record_queue_decision_conn(conn, previous, &stamp, &facts, now).await?;
-                protection::record_conn(conn, &actor, &mutation, &before, &after, &facts, now).await
+                protection::record_conn(conn, &actor, &mutation, &before, &after, &facts, now)
+                    .await?;
+                let segment = match ask {
+                    Some(ask) => Some(ask.file_conn(conn, now).await?),
+                    None => None,
+                };
+                // A reported approval outcome is a read of the rows written
+                // in this transaction, not the target carried by the card.
+                let readback = if approved {
+                    let (written, _) = stored_state_conn(conn).await?;
+                    Some(shown(&written, &facts, fleet_cap))
+                } else {
+                    None
+                };
+                Ok((segment, readback))
             })
         })
         .await
         .map_err(|e| e.to_string())?;
     drop(guard);
+    if let (Some(card), Some(segment)) = (card, segment) {
+        card.announce(orch, &segment).await;
+    }
+    let state = readback.unwrap_or(state);
     act(orch, &state, &located).await;
     let gained_seats: Vec<QueueItem> = state
         .items
@@ -2144,7 +2407,9 @@ async fn apply_override_scoped(
         state,
         lost_seats,
         gained_seats,
-        own_slice: own_slice.is_some(),
+        own_slice,
+        from_position,
+        ask_filed: asked,
     }))
 }
 

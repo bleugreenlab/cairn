@@ -30,7 +30,7 @@ pub struct FilingSnapshot {
     pub queued: Option<usize>,
     pub owner_ordinal: Option<usize>,
     pub owner_queued: usize,
-    /// Highest one-based list position available by reordering this owner's entries.
+    /// First shown position occupied by one of this owner's entries.
     #[serde(default)]
     pub highest_without_approval: Option<usize>,
     pub owner: String,
@@ -106,9 +106,9 @@ impl FilingSnapshot {
     fn move_hint(&self) -> String {
         let position = self
             .highest_without_approval
-            .map(|position| format!("Highest list position without approval: {position}. "))
+            .map(|position| format!("Best position you can take without approval: {position}. "))
             .unwrap_or_default();
-        format!("{position}To move it: patch cairn://p/{}/queue {{move:{{execution:\"{}\",position:N}}}} (N is the list position). A thread moves its own entries among its own without approval; a position that passes another thread's entries is asked of the operator.", self.project_key, self.execution_uri)
+        format!("{position}To move it: patch cairn://p/{}/queue {{move:{{execution:\"{}\",position:N}}}} (N is the list position). A thread may permute its own entries among its own unparked slots without approval. A move to any other position requires operator approval for that exact move each time.", self.project_key, self.execution_uri)
     }
 
     pub fn line(&self) -> String {
@@ -945,9 +945,9 @@ fn from_queue(
         highest_without_approval: state
             .items
             .iter()
-            .filter(|entry| !entry.parked && peers.contains_key(&entry.issue_id))
-            .filter_map(|entry| entry.rank)
-            .min(),
+            .filter(|entry| !entry.parked)
+            .position(|entry| peers.contains_key(&entry.issue_id))
+            .map(|index| index + 1),
         owner,
         ahead_of: at
             .and_then(|i| owner_line.get(i + 1))
@@ -1159,10 +1159,11 @@ mod tests {
         let state = QueueState {
             global_cap: 1,
             items: vec![
-                item("seat", 1, Some(QueuePlace::Seat { place: 1, of: 1 })),
+                // The incumbent is shown first despite a lower stored priority.
+                item("seat", 4, Some(QueuePlace::Seat { place: 1, of: 1 })),
                 item("before", 2, Some(QueuePlace::Line { place: 1 })),
-                item("other", 3, Some(QueuePlace::Line { place: 2 })),
-                item("idle", 4, None),
+                item("other", 1, Some(QueuePlace::Line { place: 2 })),
+                item("idle", 3, None),
                 item("subject", 5, Some(QueuePlace::Line { place: 3 })),
                 item("after", 6, Some(QueuePlace::Line { place: 4 })),
                 parked,
@@ -1198,6 +1199,7 @@ mod tests {
         let line = snapshot.line();
         assert!(line.starts_with("Queued 3; 2nd of harness's 3 queued"));
         assert!(line.contains("ranking pending"));
+        assert!(line.contains("Best position you can take without approval: 1"));
         assert!(line.contains("execution:\"cairn://p/p/5/executions/1\",position:N"));
         assert!(line.contains("as of 42"));
         let seated = from_queue(

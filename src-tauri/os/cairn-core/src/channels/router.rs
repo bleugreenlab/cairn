@@ -5029,21 +5029,26 @@ async fn load_questions(db: &LocalDb) -> Result<Vec<Gate>, String> {
     .map_err(|e| e.to_string())
 }
 
-const PERMISSION_GATES_SQL: &str = "SELECT req.id, req.tool_name, req.tool_input,
-                     COALESCE(req.job_id, r.job_id),
-                     COALESCE(j.node_name, j.uri_segment, 'agent'), req.uri_segment,
-                     proj.key, i.number, COALESCE(e.seq, 1), j.uri_segment,
-                     parent.uri_segment
-                FROM permission_requests req
-                JOIN runs r ON r.id = req.run_id
-                LEFT JOIN jobs j ON j.id = COALESCE(req.job_id, r.job_id)
-                LEFT JOIN jobs parent ON parent.id = j.parent_job_id
-                LEFT JOIN issues i ON i.id = COALESCE(j.issue_id, r.issue_id)
-                LEFT JOIN projects proj ON proj.id = i.project_id
-                LEFT JOIN executions e ON e.id = j.execution_id
-               WHERE req.status = 'pending'
-                 AND COALESCE(i.status, 'open') NOT IN ('merged', 'closed', 'done', 'failed')
-               ORDER BY req.created_at DESC";
+// This lists cards the operator can answer, including independent queue asks,
+// not jobs whose turns are waiting on an answer.
+const PERMISSION_GATES_SQL: &str = concat!(
+    "SELECT pr.id, pr.tool_name, pr.tool_input,
+            COALESCE(pr.job_id, r.job_id),
+            COALESCE(j.node_name, j.uri_segment, 'agent'), pr.uri_segment,
+            proj.key, i.number, COALESCE(e.seq, 1), j.uri_segment,
+            parent.uri_segment
+       FROM permission_requests pr
+       JOIN runs r ON r.id = pr.run_id
+       LEFT JOIN jobs j ON j.id = COALESCE(pr.job_id, r.job_id)
+       LEFT JOIN jobs parent ON parent.id = j.parent_job_id
+       LEFT JOIN issues i ON i.id = COALESCE(j.issue_id, r.issue_id)
+       LEFT JOIN projects proj ON proj.id = i.project_id
+       LEFT JOIN executions e ON e.id = j.execution_id
+      WHERE ",
+    cairn_db::pending_permission_card_sql!(),
+    " AND COALESCE(i.status, 'open') NOT IN ('merged', 'closed', 'done', 'failed')
+      ORDER BY pr.created_at DESC"
+);
 
 async fn load_permissions(db: &LocalDb) -> Result<Vec<Gate>, String> {
     db.read(|conn| {

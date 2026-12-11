@@ -2730,13 +2730,14 @@ async fn reconcile_stale_runs_db(
                            )
                            AND NOT EXISTS (
                                SELECT 1 FROM permission_requests pr JOIN runs r ON pr.run_id = r.id
-                               WHERE r.job_id = j.id AND pr.status = 'pending'
+                               WHERE COALESCE(pr.job_id, r.job_id) = j.id AND {pending_card}
                            )
                            AND NOT EXISTS (
                                SELECT 1 FROM agent_waits w
                                WHERE w.job_id = j.id AND w.state IN ('pending', 'resolving')
                            )",
-                        cairn_db::lineage::SESSION_JOB_SHAPE
+                        cairn_db::lineage::SESSION_JOB_SHAPE,
+                        pending_card = cairn_db::pending_permission_card_sql!(),
                     ),
                     (),
                 )
@@ -4710,4 +4711,20 @@ mod tests {
             "the turn snap must seek idx_events_turn_id, got {turn_plan:?}"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn job_wait_readers_share_the_permission_predicate() {
+    let source = include_str!("queries.rs")
+        .split("#[cfg(test)]\n#[test]\nfn job_wait_readers_share_the_permission_predicate")
+        .next()
+        .unwrap();
+    let (_, query) = source
+        .split_once("SELECT 1 FROM permission_requests pr JOIN runs r ON pr.run_id = r.id")
+        .unwrap();
+    assert!(query
+        .lines()
+        .take(45)
+        .any(|line| line.contains("pending_permission_card_sql!()")));
 }

@@ -98,15 +98,14 @@ pub fn parse_authority_detail(tool_input: &str) -> Option<AuthorityPromptDetail>
     (detail.kind == AUTHORITY_KIND).then_some(detail)
 }
 
-/// File an already-adjudicated queue move without yielding its caller. The
-/// embedded request contains exactly one move, not the original write batch.
-pub async fn ask_queue_move(
-    orch: &Orchestrator,
+/// Prepare an already-adjudicated queue move without yielding its caller.
+/// The embedded request contains exactly one move, not the original batch.
+pub fn queue_move_ask(
     actor: &AuthorityActor,
     request: McpCallbackRequest,
     authority: &AuthorityRequest,
     reason: AuthorityReason,
-) -> Result<String, String> {
+) -> AuthorityPromptDetail {
     let mut detail = AuthorityPromptDetail::new(
         "write",
         authority,
@@ -116,7 +115,7 @@ pub async fn ask_queue_move(
         request,
     );
     detail.queue_move_ask = true;
-    super::permission::file_queue_move_ask(orch, &detail).await
+    detail
 }
 
 /// The outcome of raising an authority boundary.

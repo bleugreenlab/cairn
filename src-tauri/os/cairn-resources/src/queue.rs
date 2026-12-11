@@ -270,14 +270,9 @@ pub async fn move_message(
 ) -> String {
     // The position is the entry's place in the list as every surface shows
     // it, never its stored rank.
-    let shown = change
-        .items
-        .iter()
-        .filter(|item| !item.parked)
-        .position(|item| item.execution_id == execution_id);
+    let shown = change.shown_position(execution_id);
     let mut message = match (shown, change.item(execution_id)) {
-        (Some(at), Some(item)) => {
-            let position = at + 1;
+        (Some(position), Some(item)) => {
             let mut message = format!("Moved to position {position}");
             if let Some(queue::QueuePlace::Seat { place, of }) = item.place {
                 if place != position {

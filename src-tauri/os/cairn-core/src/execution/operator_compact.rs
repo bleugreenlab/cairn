@@ -161,10 +161,12 @@ impl LiveWork {
         );
         self.permissions.extend(
             db.query_all(
-                "SELECT pr.id, pr.run_id, pr.tool_use_id, pr.turn_id
-                   FROM permission_requests pr
-                   LEFT JOIN runs r ON r.id = pr.run_id
-                  WHERE COALESCE(pr.job_id, r.job_id) = ?1 AND pr.status = 'pending'",
+                concat!(
+                    "SELECT pr.id, pr.run_id, pr.tool_use_id, pr.turn_id
+                     FROM permission_requests pr LEFT JOIN runs r ON r.id = pr.run_id
+                     WHERE COALESCE(pr.job_id, r.job_id) = ?1 AND ",
+                    cairn_db::pending_permission_card_sql!()
+                ),
                 params![job.clone()],
                 |row| {
                     Ok(PendingPermission {
@@ -1044,6 +1046,47 @@ mod tests {
                 permissions: 1,
                 questions: 1,
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn compact_withdraws_an_independent_queue_card() {
+        let db = Arc::new(seeded(
+            "compact-independent-queue-card.db",
+            "INSERT INTO runs(id, job_id, session_id, status, created_at, updated_at)
+               VALUES ('r1', 'job', 's1', 'complete', 1, 1);
+             INSERT INTO permission_requests(id, run_id, job_id, tool_use_id, tool_name, tool_input, status, created_at)
+               VALUES ('queue-card','r1','job','queue-tool','write','{\"kind\":\"authority_request\",\"queue_move_ask\":true}','pending',1);",
+        ).await);
+        let root = tempfile::tempdir().unwrap();
+        let state = Arc::new(crate::db::DbState::new(
+            db.clone(),
+            Arc::new(
+                crate::storage::SearchIndex::open_or_create(root.path().join("search.db")).unwrap(),
+            ),
+        ));
+        let orch = Orchestrator::builder(
+            state,
+            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+            root.path().to_path_buf(),
+            crate::resource_support::testing::port(),
+        )
+        .build();
+        let live = LiveWork::for_job(&db, "job").await.unwrap();
+        assert!(live.turns.is_empty());
+        let lock = orch.job_launch_lock("job");
+        let _guard = lock.lock().unwrap();
+        let report = tear_down(&orch, &db, "job", live).unwrap();
+        assert_eq!(report.permissions_withdrawn, 1);
+        assert_eq!(
+            db_text(
+                &db,
+                "SELECT status FROM permission_requests WHERE id=?1",
+                "queue-card"
+            )
+            .unwrap()
+            .as_deref(),
+            Some("withdrawn")
         );
     }
 

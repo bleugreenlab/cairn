@@ -42,14 +42,15 @@ pub async fn derive_agent_state(
     DERIVED_JOBS.with(|jobs| jobs.borrow_mut().push(job_id.to_string()));
     let job_id = job_id.to_string();
     let checks_sql = format!("SELECT check_name, passed, {VERDICT_FACTS_SQL} FROM check_result_cache c WHERE job_id=?1 AND NOT EXISTS (SELECT 1 FROM check_result_cache n WHERE n.job_id=c.job_id AND n.check_name=c.check_name AND (n.ran_at>c.ran_at OR (n.ran_at=c.ran_at AND n.tree_hash>c.tree_hash) OR (n.ran_at=c.ran_at AND n.tree_hash=c.tree_hash AND n.input_hash>c.input_hash))) ORDER BY check_name");
+    use crate::jobs::queries::JOB_PENDING_PERMISSION_SQL;
     db.read(|conn| Box::pin(async move {
-        let Some(base) = conn.query("SELECT node_name, status, started_at, completed_at,
+        let Some(base) = conn.query(&format!("SELECT node_name, status, started_at, completed_at,
              (SELECT COUNT(*) FROM todos WHERE job_id=j.id),
              (SELECT COUNT(*) FROM todos WHERE job_id=j.id AND status='completed'),
              (SELECT active_form FROM todos WHERE job_id=j.id AND status='in_progress' ORDER BY position LIMIT 1),
              (EXISTS(SELECT 1 FROM prompts WHERE job_id=j.id AND response IS NULL AND withdrawn_at IS NULL)
-              OR EXISTS(SELECT 1 FROM permission_requests pr JOIN runs r ON r.id=pr.run_id WHERE r.job_id=j.id AND pr.status='pending'))
-             FROM jobs j WHERE j.id=?1 AND j.parent_job_id IS NULL AND j.status <> 'pending' AND j.uri_segment IS NOT NULL",
+              OR {JOB_PENDING_PERMISSION_SQL})
+             FROM jobs j WHERE j.id=?1 AND j.parent_job_id IS NULL AND j.status <> 'pending' AND j.uri_segment IS NOT NULL"),
              params![job_id.as_str()]).await?.next().await? else { return Ok(None); };
         let subject_uri = crate::jobs::queries::home_uri_for_job_conn(conn, &job_id).await?
             .ok_or_else(|| crate::storage::DbError::Row("cardable job has no home URI".into()))?;

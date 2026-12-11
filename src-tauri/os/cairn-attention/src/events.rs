@@ -365,15 +365,17 @@ async fn pending_permission_uri(
             Box::pin(async move {
                 let mut rows = conn
                     .query(
-                        "SELECT e.seq, j.uri_segment, parent.uri_segment, pr.uri_segment
+                        concat!(
+                            "SELECT e.seq, j.uri_segment, parent.uri_segment, pr.uri_segment
                          FROM permission_requests pr
                          JOIN runs r ON pr.run_id = r.id
                          JOIN jobs j ON COALESCE(pr.job_id, r.job_id) = j.id
                          JOIN executions e ON j.execution_id = e.id
                          LEFT JOIN jobs parent ON j.parent_job_id = parent.id
-                         WHERE j.issue_id = ?1 AND pr.status = 'pending'
-                           AND pr.uri_segment IS NOT NULL
-                         ORDER BY pr.created_at DESC LIMIT 1",
+                         WHERE j.issue_id = ?1 AND ",
+                            cairn_db::pending_permission_card_sql!(),
+                            " AND pr.uri_segment IS NOT NULL ORDER BY pr.created_at DESC LIMIT 1"
+                        ),
                         (issue_id.as_str(),),
                     )
                     .await?;
@@ -1141,4 +1143,18 @@ mod tests {
         );
         assert_eq!(json["fact"]["content"]["body"], "done");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn job_wait_readers_share_the_permission_predicate() {
+    let source = include_str!("events.rs")
+        .split("#[cfg(test)]\n#[test]\nfn job_wait_readers_share_the_permission_predicate")
+        .next()
+        .unwrap();
+    let (_, query) = source.split_once("FROM permission_requests pr").unwrap();
+    assert!(query
+        .lines()
+        .take(45)
+        .any(|line| line.contains("pending_permission_card_sql!()")));
 }

@@ -660,6 +660,9 @@ where
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AuthorityFacts {
+    /// A queue move requires one exact approval, never a lifetime grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_move: Option<QueueMovePreview>,
     /// The resultant MCP server configuration this request would leave behind
     /// (for a delete, the entry it would remove).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -724,7 +727,30 @@ pub struct AuthorityRequest {
     pub facts: AuthorityFacts,
 }
 
+/// The queue positions and other owners shown when a move is requested.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueMovePreview {
+    pub asking_thread: String,
+    pub issue_ref: String,
+    pub issue_title: String,
+    pub from: usize,
+    pub to: usize,
+    pub displaced_threads: Vec<QueueMoveImpact>,
+    pub unowned_entries: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueMoveImpact {
+    pub thread: String,
+    pub entries: usize,
+}
+
 impl AuthorityRequest {
+    pub fn is_queue_move(&self) -> bool {
+        matches!(self.scope.place, AuthorityPlace::ExecutionQueue { .. })
+            && self.facts.queue_move.is_some()
+    }
+
     pub fn new(scope: AuthorityScope, mutation: AuthorityMutation, summary: String) -> Self {
         Self {
             scope,
@@ -811,10 +837,11 @@ impl AuthorityRequest {
     /// "write executor X" says nothing about what would run, so no grant that
     /// does not name the act covers one.
     pub fn requires_act_binding(&self) -> bool {
-        matches!(
-            (&self.scope.place, self.scope.action),
-            (AuthorityPlace::Executor { .. }, AuthorityAction::Write)
-        )
+        self.is_queue_move()
+            || matches!(
+                (&self.scope.place, self.scope.action),
+                (AuthorityPlace::Executor { .. }, AuthorityAction::Write)
+            )
     }
 }
 
@@ -1391,7 +1418,9 @@ impl AuthorityGrant {
         if !self.principal_matches(context) {
             return Err(GrantMismatch::Principal);
         }
-        if !self.constraints.covers(request) {
+        if (request.is_queue_move() && !matches!(self.lifetime, AuthorityLifetime::Once { .. }))
+            || !self.constraints.covers(request)
+        {
             return Err(GrantMismatch::Constraints);
         }
         // A Once grant authorizes one exact act, structurally: one that does

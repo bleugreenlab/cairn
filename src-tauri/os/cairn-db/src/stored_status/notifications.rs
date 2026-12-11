@@ -565,6 +565,20 @@ pub async fn job_liveness(
 // Permissions
 // ---------------------------------------------------------------------------
 
+async fn permission_owns_wait(conn: &TrackedConnection, request_id: &str) -> DbResult<bool> {
+    let mut rows = conn
+        .query(
+            concat!(
+                "SELECT ",
+                crate::permission_owns_wait_sql!(),
+                " FROM permission_requests pr WHERE pr.id = ?1"
+            ),
+            params![request_id],
+        )
+        .await?;
+    Ok(rows.next().await?.map(|row| row.i64(0)).transpose()? == Some(1))
+}
+
 /// A permission request filed, pending. `cause.job_id` is the request's job,
 /// or its run's when the request names none.
 pub async fn permission_requested(
@@ -572,7 +586,7 @@ pub async fn permission_requested(
     cause: &Cause<'_>,
 ) -> DbResult<StatusWritten> {
     let written = insert(conn, KIND_PERMISSION, cause, false, false, None, "{}", None).await?;
-    if written.changed {
+    if written.changed && permission_owns_wait(conn, cause.source_id).await? {
         if let Some(job_id) = cause.job_id {
             move_counter(conn, "open_permissions", job_id, cause.project_id, 1).await?;
         }
@@ -619,7 +633,9 @@ pub async fn permission_closed(
         return Ok(StatusWritten::UNCHANGED);
     };
     if let Some(job_id) = job_id {
-        move_counter(conn, "open_permissions", &job_id, &project_id, -1).await?;
+        if permission_owns_wait(conn, request_id).await? {
+            move_counter(conn, "open_permissions", &job_id, &project_id, -1).await?;
+        }
     }
     Ok(StatusWritten { changed: true })
 }

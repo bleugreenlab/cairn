@@ -2,8 +2,8 @@
 //! authenticated asking thread's own slice.
 use super::super::{build_failure, target_resource_for_request};
 use cairn_common::authorization::{
-    ActDigest, AuthorityAction, AuthorityDecision, AuthorityLifetimeKind, AuthorityMutation,
-    AuthorityPlace, AuthorityRequest, AuthorityScope,
+    ActDigest, AuthorityAction, AuthorityDecision, AuthorityMutation, AuthorityPlace,
+    AuthorityRequest, AuthorityScope,
 };
 use cairn_core::authorization::prepare::Prepared;
 use cairn_core::internal::execution::queue;
@@ -410,7 +410,7 @@ async fn request_for(
         summary.push_str(&format!(" to position {position}"));
     }
     summary.push_str(&format!(" ({} asks)", asker.thread_name));
-    let authority = AuthorityRequest::new(
+    let mut authority = AuthorityRequest::new(
         AuthorityScope::new(
             AuthorityPlace::ExecutionQueue {
                 workspace_id: cairn_core::authorization::WORKSPACE_ID.into(),
@@ -421,15 +421,20 @@ async fn request_for(
         summary,
     )
     .with_acting_thread(&asker.thread_id)
-    .with_act(ActDigest::of(&format!("queue.{verb}"), |encoder| {
-        encoder.sequence("executions", &ids);
-        if let Act::Unpin(memberships) = &act {
-            encoder.sequence("memberships", memberships);
-        }
-        if let Act::Move(position) = act {
-            encoder.sequence("positions", &[position.to_string()]);
-        }
-    }));
+    .with_act(if let Act::Move(position) = act {
+        queue::move_digest(&ids[0], position)
+    } else {
+        ActDigest::of(&format!("queue.{verb}"), |encoder| {
+            encoder.sequence("executions", &ids);
+            if let Act::Unpin(memberships) = &act {
+                encoder.sequence("memberships", memberships);
+            }
+        })
+    });
+    if let Act::Move(position) = act {
+        authority.facts.queue_move =
+            Some(queue::move_preview(&db, &state, &ids[0], position).await?);
+    }
     Ok((authority, ids, act, adjusted))
 }
 
@@ -511,27 +516,6 @@ async fn authorize(
     }
 }
 
-/// Whether an admitted move may make a competitive claim on an occupied seat:
-/// only when the operator approved this exact act, which is a single-use grant
-/// (the matcher covers with a once grant only when it binds the act). A turn,
-/// session or standing grant lets a thread reorder across threads, never claim.
-/// `Direct` cannot reach here, since policy asks approval for every thread's
-/// queue write; the operator's own move goes through Settings → Queue.
-async fn approves_exact_act(
-    actor: &cairn_core::authorization::AuthorityActor,
-    decision: &AuthorityDecision,
-) -> Result<bool, String> {
-    let AuthorityDecision::AllowedByGrant { grant_id, .. } = decision else {
-        return Ok(false);
-    };
-    Ok(cairn_core::authorization::get_grant(&actor.db, grant_id)
-        .await?
-        .is_some_and(|grant| {
-            grant.lifetime.kind() == AuthorityLifetimeKind::Once
-                && grant.constraints.binds_exact_act()
-        }))
-}
-
 pub(super) async fn dispatch(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -576,42 +560,41 @@ pub(super) async fn dispatch(
         thread_id: Some(asker.thread_id),
     };
     if let Act::Move(position) = act {
+        let name = execution_name(orch, &ids[0]).await;
+        let own_move = async |change: &queue::QueueChange| {
+            let mut message = crate::queue::move_message(orch, &ids[0], change).await;
+            if let Some(from) = change.from_position {
+                message.push_str(&format!(" Previous position: {from}; no approval needed."));
+            }
+            reply(message)
+        };
         if let Some(change) =
-            queue::move_within_slice(orch, queue_actor.clone(), ids[0].clone(), position, false)
+            queue::move_within_slice(orch, queue_actor.clone(), ids[0].clone(), position, None)
                 .await
                 .map_err(fail)?
         {
-            return Ok(Some(reply(
-                crate::queue::move_message(orch, &ids[0], &change).await,
-            )));
+            return Ok(Some(own_move(&change).await));
         }
         let decision = cairn_core::authorization::gate(&actor, &authority)
             .await
             .map_err(fail)?;
         match decision {
             AuthorityDecision::Direct | AuthorityDecision::AllowedByGrant { .. } => {
-                let admitted = authorize(orch, request, &authority).await.map_err(fail)?;
-                let claims = approves_exact_act(&actor, &admitted).await.map_err(fail)?;
-                let change = if claims {
-                    queue::apply_override_with_delta(
-                        orch,
-                        queue_actor,
-                        Mutation::Move {
-                            execution_id: ids[0].clone(),
-                            position,
-                        },
-                        None,
-                    )
-                    .await
-                } else {
-                    queue::apply_move_without_claim(orch, queue_actor, ids[0].clone(), position)
-                        .await
-                }
+                let authorized = authorize(orch, request, &authority).await.map_err(fail)?;
+                let change = queue::apply_override_with_delta(
+                    orch,
+                    queue_actor,
+                    Mutation::Move {
+                        execution_id: ids[0].clone(),
+                        position,
+                    },
+                    None,
+                )
+                .await
                 .map_err(fail)?;
                 let mut moved = crate::queue::move_message(orch, &ids[0], &change).await;
-                let seats = change.items.iter().filter(|item| item.runs).count();
-                if !claims && position <= seats && !change.runs(&ids[0]) {
-                    moved.push_str(" The grant reorders but cannot take a seat; a seat needs the operator's own move or his single-use approval of this move.");
+                if let AuthorityDecision::AllowedByGrant { grant_id, .. } = authorized {
+                    moved.push_str(&format!(" Authorized under grant {grant_id}."));
                 }
                 return Ok(Some(reply(moved)));
             }
@@ -641,23 +624,6 @@ pub(super) async fn dispatch(
                     fence::RunFenceResolution::Ambient => return Err(fail("Queue approval requires an authenticated run.".into())),
                     fence::RunFenceResolution::Resolved(_, _) => {}
                 }
-                let state =
-                    queue::move_within_slice(orch, queue_actor, ids[0].clone(), position, true)
-                        .await
-                        .map_err(fail)?
-                        .ok_or_else(|| fail("Queue move could not be applied.".into()))?;
-                // Compared as a shown place, the meaning the request has.
-                let current = state
-                    .items
-                    .iter()
-                    .filter(|item| !item.parked)
-                    .position(|item| item.execution_id == ids[0])
-                    .map(|at| at + 1)
-                    .ok_or_else(|| fail("Execution left the queue.".into()))?;
-                let moved = crate::queue::move_message(orch, &ids[0], &state).await;
-                if current == position {
-                    return Ok(Some(reply(moved)));
-                }
                 let mut isolated = request.clone();
                 isolated.payload = serde_json::json!({"changes":[{
                     "target": item.target, "mode":"patch",
@@ -666,16 +632,24 @@ pub(super) async fn dispatch(
                 // Every ask owns a distinct tool identity, independent of the
                 // provider call whose result has already been delivered.
                 isolated.tool_use_id = Some(uuid::Uuid::new_v4().to_string());
-                if let Err(error) =
-                    authority::ask_queue_move(orch, &actor, isolated, &authority, reason).await
-                {
-                    return Ok(Some(reply(format!(
-                        "{moved} Position {position} was not asked of the operator: {error}. No approval outcome is pending."
-                    ))));
+                let ask = authority::queue_move_ask(&actor, isolated, &authority, reason);
+                let change = queue::move_within_slice(
+                    orch,
+                    queue_actor,
+                    ids[0].clone(),
+                    position,
+                    Some(&ask),
+                )
+                .await
+                .map_err(fail)?
+                .ok_or_else(|| fail("Queue move could not be applied.".into()))?;
+                if !change.ask_filed {
+                    return Ok(Some(own_move(&change).await));
                 }
+                let moved = crate::queue::move_message(orch, &ids[0], &change).await;
                 return Ok(Some(reply(format!(
-                    "{moved} Asked the operator to move {} to position {position}; it holds the earliest of {}'s own slots meanwhile. The outcome will arrive as a wake.",
-                    execution_name(orch, &ids[0]).await, asker.thread_name,
+                    "{moved} Asked the operator to move {name} to position {position}; it holds the earliest of {}'s own slots meanwhile. The outcome will arrive as a wake.",
+                    asker.thread_name,
                 ))));
             }
         }
@@ -801,18 +775,25 @@ mod runtime_tests {
     }
 
     async fn grant(orch: &Orchestrator, request: &McpCallbackRequest, payload: &Value) {
-        grant_for(orch, request, payload, AuthorityLifetimeKind::Standing).await;
+        let lifetime = if payload.get("move").is_some() {
+            AuthorityLifetimeKind::Once
+        } else {
+            AuthorityLifetimeKind::Standing
+        };
+        seed_grant(orch, request, payload, lifetime, false).await;
     }
 
-    /// An operator's approval of `payload` for `lifetime`, anchored to the
-    /// asking run's own turn or session as the answer path anchors it.
-    async fn grant_for(
+    async fn seed_grant(
         orch: &Orchestrator,
         request: &McpCallbackRequest,
         payload: &Value,
         lifetime: AuthorityLifetimeKind,
+        legacy: bool,
     ) {
-        let (authority, ..) = request_for(orch, request, "p", payload).await.unwrap();
+        let (mut authority, ..) = request_for(orch, request, "p", payload).await.unwrap();
+        if legacy {
+            authority.facts.queue_move = None;
+        }
         let actor = resolve_actor(orch, request).await.unwrap();
         let turn_id = actor.context.turn_id.clone();
         let session_id = actor.context.session_id.clone();
@@ -829,7 +810,7 @@ mod runtime_tests {
                 principal: actor.principal,
                 audience: actor.audience,
                 lifetime,
-                request_id: None,
+                request_id: Some(uuid::Uuid::new_v4().to_string()),
                 turn_id,
                 session_id,
                 expires_at: None,
@@ -864,10 +845,20 @@ mod runtime_tests {
     #[tokio::test(start_paused = true)]
     async fn queue_move_ask_returns_applies_other_items_and_resolves_once() {
         use cairn_core::internal::mcp::handlers::{permission, write};
-        for (approve, lifetime) in [
-            (false, AuthorityLifetimeKind::Once),
-            (true, AuthorityLifetimeKind::Once),
-            (true, AuthorityLifetimeKind::Turn),
+        for (scenario, approve, lifetime) in [
+            ("refused", false, AuthorityLifetimeKind::Once),
+            ("advance", true, AuthorityLifetimeKind::Once),
+            ("turn", true, AuthorityLifetimeKind::Turn),
+            ("ahead", true, AuthorityLifetimeKind::Once),
+            ("started", true, AuthorityLifetimeKind::Once),
+            ("finished", true, AuthorityLifetimeKind::Once),
+            ("parked", true, AuthorityLifetimeKind::Once),
+            ("closed", true, AuthorityLifetimeKind::Once),
+            ("own-slot", true, AuthorityLifetimeKind::Once),
+            ("expired", true, AuthorityLifetimeKind::Once),
+            ("beyond-end", true, AuthorityLifetimeKind::Once),
+            ("session", true, AuthorityLifetimeKind::Session),
+            ("standing", true, AuthorityLifetimeKind::Standing),
         ] {
             let orch = crate::test_support::test_orchestrator(
                 cairn_core::internal::storage::migrated_test_db("queue-nonblocking.db").await,
@@ -948,7 +939,9 @@ mod runtime_tests {
             let summary = result["applied"][0]["summary"].as_str().unwrap();
             assert!(
                 summary
-                    .contains("Moved to position 3, place 1 of your 2 entries; it holds no seat"),
+                    .contains("Moved to position 3, place 1 of your 2 entries; it holds no seat")
+                    && summary.contains("Previous position: 4; no approval needed")
+                    && !summary.contains("asks"),
                 "{summary}"
             );
             assert_eq!(
@@ -1003,11 +996,79 @@ mod runtime_tests {
             .await
             .unwrap();
 
+            if scenario == "refused" {
+                // Force filing to fail inside the transaction after planning a
+                // real fallback. No reorder or protection evidence may survive.
+                let authn = cairn_core::authorization::resolve_actor(&orch, &request)
+                    .await
+                    .unwrap();
+                let (authority, _, _, _) = request_for(
+                    &orch,
+                    &request,
+                    "p",
+                    &json!({"move":{"execution":"a","position":1}}),
+                )
+                .await
+                .unwrap();
+                let decision = cairn_core::authorization::gate(&authn, &authority)
+                    .await
+                    .unwrap();
+                let AuthorityDecision::ApprovalRequired(reason) = decision else {
+                    panic!("{decision:?}")
+                };
+                let mut missing = request.clone();
+                missing.run_id = Some("missing-run".into());
+                let ask = cairn_core::internal::mcp::handlers::authority::queue_move_ask(
+                    &authn, missing, &authority, reason,
+                );
+                let before = queue::stored_rows(db).await.unwrap();
+                let overrides = db
+                    .query_opt_i64("SELECT COUNT(*) FROM queue_overrides", ())
+                    .await
+                    .unwrap();
+                let error = queue::move_within_slice(
+                    &orch,
+                    cairn_core::internal::execution::placement::protection::Actor {
+                        project_id: Some("p".into()),
+                        thread_id: Some("queue-ask-own".into()),
+                        provenance: json!({}),
+                    },
+                    "a".into(),
+                    1,
+                    Some(&ask),
+                )
+                .await
+                .unwrap_err();
+                assert!(error.contains("Queue ask run not found"), "{error}");
+                assert_eq!(queue::stored_rows(db).await.unwrap(), before);
+                assert_eq!(
+                    db.query_opt_i64("SELECT COUNT(*) FROM queue_overrides", ())
+                        .await
+                        .unwrap(),
+                    overrides
+                );
+                assert_eq!(
+                    db.query_opt_i64("SELECT COUNT(*) FROM permission_requests", ())
+                        .await
+                        .unwrap(),
+                    Some(0)
+                );
+            }
+
             // A foreign target files an ask, but neither its own call nor the
             // unrelated second item is held. The fallback permutes only own slots.
             request.tool_use_id = Some("ask-and-edit".into());
+            let requested = match scenario {
+                "ahead" => 2,
+                "beyond-end" => 99,
+                _ => 1,
+            };
+            let move_payload = json!({"target":"cairn://p/p/queue","mode":"patch","payload":{"move":{"execution":"a","position":requested}}});
+            if matches!(scenario, "session" | "standing") {
+                seed_grant(&orch, &request, &move_payload["payload"], lifetime, true).await;
+            }
             request.payload = json!({"changes":[
-                {"target":"cairn://p/p/queue","mode":"patch","payload":{"move":{"execution":"a","position":1}}},
+                move_payload.clone(),
                 {"target":"cairn://p/p/2","mode":"patch","payload":{"title":"Applied immediately"}}
             ]});
             let result = write::handle_write(&orch, &request).await;
@@ -1019,7 +1080,7 @@ mod runtime_tests {
                 // The receipt names where the list shows it: below both
                 // foreign seats, though its stored rank is 2.
                 summary.contains("Moved to position 3, place 1 of your 2 entries")
-                    && summary.contains("to position 1"),
+                    && summary.contains(&format!("to position {requested}")),
                 "{summary}"
             );
             assert_eq!(
@@ -1058,6 +1119,15 @@ mod runtime_tests {
                 cairn_core::internal::mcp::handlers::authority::parse_authority_detail(&input)
                     .unwrap();
             assert!(detail.queue_move_ask);
+            if scenario == "advance" {
+                let preview = detail.authority.facts.queue_move.as_ref().unwrap();
+                assert_eq!((preview.from, preview.to), (3, 1));
+                assert_eq!(preview.asking_thread, "queue-ask-own");
+                assert_eq!(preview.issue_ref, "p/2");
+                assert_eq!(preview.displaced_threads.len(), 1);
+                assert_eq!(preview.displaced_threads[0].thread, "queue-ask-other");
+                assert_eq!(preview.displaced_threads[0].entries, 2);
+            }
             assert_eq!(
                 detail.request.payload["changes"].as_array().unwrap().len(),
                 1
@@ -1086,6 +1156,42 @@ mod runtime_tests {
                 .unwrap(),
                 Some(None)
             );
+            match scenario {
+                "ahead" => {
+                    queue::move_to(&orch, "a", 1).await.unwrap();
+                }
+                "started" => {
+                    db.execute("UPDATE turns SET started_at=(SELECT created_at FROM permission_requests WHERE id=?1) WHERE id='live-turn'", [ask_id.clone()])
+                        .await.unwrap();
+                }
+                "finished" => {
+                    db.execute("UPDATE executions SET status='complete' WHERE id='a'", ())
+                        .await
+                        .unwrap();
+                }
+                "parked" => {
+                    queue::set_parked(&orch, "a", true).await.unwrap();
+                }
+                "closed" => {
+                    db.execute(
+                        "UPDATE issues SET status='closed', closed_at=2 WHERE id='i-a'",
+                        (),
+                    )
+                    .await
+                    .unwrap();
+                }
+                "own-slot" => {
+                    seed_job(db, "b", "own-worker", "running").await;
+                    queue::testing::seed_stored_status(db).await;
+                    queue::move_to(&orch, "b", 1).await.unwrap();
+                    assert_eq!(
+                        queue::read(&orch).await.unwrap().shown_position("b"),
+                        Some(1)
+                    );
+                }
+                _ => {}
+            }
+            let rows_before = queue::stored_rows(db).await.unwrap();
             let before = db
                 .query_opt_i64("SELECT COUNT(*) FROM queue_overrides", ())
                 .await
@@ -1100,41 +1206,97 @@ mod runtime_tests {
                     permission::testing::desktop_approval(),
                 )
                 .with_lifetime(Some(lifetime))
+                .with_expiry((scenario == "expired").then_some(1))
             };
-            let outcome = permission::resolve_permission_request(&orch, &ask_id, answer())
-                .await
-                .unwrap();
-            assert!(!outcome.duplicate);
-            let after_answer = queue::read(&orch).await.unwrap();
-            assert!(after_answer.runs("foreign"));
-            assert_eq!(after_answer.runs("a"), approve);
-            assert_eq!(after_answer.runs("foreign-two"), !approve);
-            let loss = db
-                .query_opt_text(
-                    "SELECT execution_id FROM queue_seat_losses
-                     WHERE old_group='external' ORDER BY loss_decision_id DESC LIMIT 1",
-                    (),
+            if scenario == "advance" {
+                let (left, right) = tokio::join!(
+                    permission::resolve_permission_request(&orch, &ask_id, answer()),
+                    permission::resolve_permission_request(&orch, &ask_id, answer())
+                );
+                assert_ne!(left.unwrap().duplicate, right.unwrap().duplicate);
+            } else {
+                let outcome = permission::resolve_permission_request(&orch, &ask_id, answer())
+                    .await
+                    .unwrap();
+                assert!(!outcome.duplicate);
+            }
+            let rows = queue::stored_rows(db).await.unwrap();
+            let (moved, expected_notice) = match scenario {
+                "advance" | "turn" | "own-slot" | "session" | "standing" => {
+                    (true, "now at position 1")
+                }
+                "expired" => (false, "could not take effect"),
+                "beyond-end" => (false, "already at position 3"),
+                "refused" => (false, "now at position 3"),
+                "ahead" => (false, "already at position 1"),
+                "started" => (false, "started running"),
+                "finished" => (false, "execution finished"),
+                "parked" => (false, "execution was parked"),
+                "closed" => (false, "issue was closed"),
+                _ => unreachable!(),
+            };
+            if matches!(scenario, "advance" | "turn" | "session" | "standing") {
+                let after_answer = queue::read(&orch).await.unwrap();
+                assert!(after_answer.runs("foreign") && after_answer.runs("a"));
+                assert!(!after_answer.runs("foreign-two"));
+                assert_eq!(
+                    db.query_opt_text(
+                        "SELECT execution_id FROM queue_seat_losses
+                         WHERE old_group='external' ORDER BY loss_decision_id DESC LIMIT 1",
+                        (),
+                    )
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                    Some("foreign-two"),
+                );
+            }
+            if moved {
+                let expected = if scenario == "own-slot" {
+                    ["a", "foreign", "b", "foreign-two"]
+                } else {
+                    ["a", "foreign", "foreign-two", "b"]
+                };
+                assert_eq!(
+                    rows.iter()
+                        .map(|r| r.execution_id.as_str())
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            } else {
+                // A refusal's read may reconcile a closed member, but an
+                // approval skipped here must not perform any queue write.
+                assert_eq!(rows, rows_before, "{scenario}");
+            }
+            let response = db
+                .query_text(
+                    "SELECT response FROM permission_requests WHERE id=?1",
+                    [ask_id.clone()],
                 )
                 .await
+                .unwrap()
                 .unwrap();
-            assert_eq!(loss.as_deref(), approve.then_some("foreign-two"));
-            let rows = queue::stored_rows(db).await.unwrap();
-            let expected = if approve {
-                vec!["a", "foreign", "foreign-two", "b"]
-            } else {
-                vec!["foreign", "a", "foreign-two", "b"]
-            };
-            assert_eq!(
-                rows.iter()
-                    .map(|r| r.execution_id.as_str())
-                    .collect::<Vec<_>>(),
-                expected
-            );
+            assert!(response.contains(expected_notice), "{scenario}: {response}");
+            if approve && scenario != "expired" {
+                assert_eq!(
+                    db.query_opt_i64(
+                        "SELECT COUNT(*) FROM authority_grants WHERE lifetime_anchor=?1 AND lifetime_kind='once' AND consumed_at IS NOT NULL",
+                        [ask_id.clone()],
+                    ).await.unwrap(),
+                    Some(1),
+                );
+            }
+            if scenario == "expired" {
+                assert_eq!(db.query_opt_i64(
+                    "SELECT COUNT(*) FROM authority_grants WHERE json_extract(provenance_json,'$.request_uri')=?1",
+                    [ask_id.clone()],
+                ).await.unwrap(), Some(0));
+            }
             let after = db
                 .query_opt_i64("SELECT COUNT(*) FROM queue_overrides", ())
                 .await
                 .unwrap();
-            assert_eq!(after, before.map(|n| n + i64::from(approve)));
+            assert_eq!(after, before.map(|n| n + i64::from(moved)));
             assert_eq!(
                 db.query_opt_i64(
                     "SELECT COUNT(*) FROM queued_messages WHERE id=?1",
@@ -1186,7 +1348,7 @@ mod runtime_tests {
                     .unwrap(),
                 Some(1)
             );
-            if lifetime == AuthorityLifetimeKind::Turn {
+            if lifetime != AuthorityLifetimeKind::Once {
                 let response = db
                     .query_text(
                         "SELECT response FROM permission_requests WHERE id=?1",
@@ -1197,6 +1359,38 @@ mod runtime_tests {
                     .unwrap();
                 assert!(response.contains("approved this move once"), "{response}");
             }
+            if matches!(scenario, "own-slot" | "advance" | "session" | "standing") {
+                // Restore a foreign target and submit the identical act from
+                // the same run. A leftover Once grant would bypass the card.
+                queue::move_to(&orch, "foreign", 1).await.unwrap();
+                request.payload = json!({"changes":[move_payload]});
+                request.tool_use_id = Some("identical-cross-thread-retry".into());
+                let retried = write::handle_write(&orch, &request).await;
+                assert!(retried.contains("Asked the operator"), "{retried}");
+                assert_eq!(
+                    db.query_opt_i64(
+                        "SELECT COUNT(*) FROM permission_requests WHERE status='pending'",
+                        ()
+                    )
+                    .await
+                    .unwrap(),
+                    Some(1)
+                );
+            }
+            if scenario != "refused" {
+                continue;
+            }
+            let exact = json!({"move":{"execution":"a","position":1}});
+            grant(&orch, &request, &exact).await;
+            let granted_reply = apply(&orch, &request, exact).await.unwrap().unwrap();
+            assert!(
+                granted_reply.contains("Moved to position 1")
+                    && granted_reply.contains("Authorized under grant"),
+                "{granted_reply}"
+            );
+            assert!(!granted_reply.contains("asks"), "{granted_reply}");
+            queue::move_to(&orch, "foreign", 1).await.unwrap();
+
             // Exercise the same boundary with atomic:true: the ordinary
             // permission wait expires on the paused clock, without any fallback
             // move or unrelated second-item effect being committed.
@@ -1208,13 +1402,12 @@ mod runtime_tests {
                 .collect();
             request.tool_use_id = Some("atomic-cross-owner".into());
             request.payload = json!({"atomic":true,"changes":[
-                // Place 2 shows a foreign entry whether or not `a` was approved.
-                {"target":"cairn://p/p/queue","mode":"patch","payload":{"move":{"execution":"b","position":2}}},
+                {"target":"cairn://p/p/queue","mode":"patch","payload":{"move":{"execution":"b","position":1}}},
                 {"target":"cairn://p/p/2","mode":"patch","payload":{"title":"Must not apply"}}
             ]});
             let result = write::handle_write(&orch, &request).await;
             assert!(
-                result.contains("atomic:true") && result.contains("suspended"),
+                result.contains("Change suspended pending authority approval because atomic:true requires the whole batch to wait; nothing applies until approval is answered."),
                 "{result}"
             );
             assert_eq!(
@@ -1241,140 +1434,6 @@ mod runtime_tests {
                 .await
                 .unwrap(),
                 Some(1)
-            );
-        }
-    }
-
-    /// A turn, session or standing queue grant lets a thread reorder across
-    /// threads but never claim an occupied seat: on a full mixed line the
-    /// moved entry takes the top rank with no seat, and the foreign waiter
-    /// keeps its own. Only the once approval of the exact act claims, which
-    /// `queue_move_ask_returns_applies_other_items_and_resolves_once` covers.
-    #[tokio::test]
-    async fn a_queue_grant_that_is_not_once_reorders_without_claiming_a_seat() {
-        for lifetime in [
-            AuthorityLifetimeKind::Turn,
-            AuthorityLifetimeKind::Session,
-            AuthorityLifetimeKind::Standing,
-        ] {
-            let orch = crate::test_support::test_orchestrator(
-                cairn_core::internal::storage::migrated_test_db("queue-grant-no-claim.db").await,
-            );
-            let db = &orch.db.local;
-            seed_project(db).await;
-            for (number, id) in [(1, "foreign"), (2, "a"), (3, "foreign-two"), (4, "b")] {
-                seed_execution(db, number, id).await;
-            }
-            db.execute_script(
-                "INSERT INTO threads(id,project_id,name,created_at,updated_at)
-                 VALUES('grant-own','p','grant-own',1,1),('grant-other','p','grant-other',1,1);
-                 UPDATE issues SET parent_thread_id='grant-own' WHERE id IN ('i-a','i-b');
-                 UPDATE issues SET parent_thread_id='grant-other' WHERE id IN ('i-foreign','i-foreign-two');",
-            )
-            .await
-            .unwrap();
-            seed_job(db, "a", "asking", "running").await;
-            db.execute_script(
-                "UPDATE jobs SET thread_id='grant-own',agent_config_id='builder',node_name='Thread',uri_segment='thread',current_session_id='s-asking' WHERE id='asking';
-                 UPDATE runs SET issue_id='i-a',project_id='p' WHERE id='r-asking';
-                 INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)
-                 VALUES('live-turn','s-asking','r-asking','asking',1,'running','initial',1,1);
-                 UPDATE jobs SET current_turn_id='live-turn' WHERE id='asking';",
-            )
-            .await
-            .unwrap();
-            db.execute(
-                "UPDATE executions SET snapshot=?1 WHERE id='a'",
-                [crate::test_support::shipping_execution_snapshot_json(
-                    "i-a", "p",
-                )],
-            )
-            .await
-            .unwrap();
-            // A full line of two: a working foreign incumbent and a foreign
-            // PR waiter. The own entry `a` is ready and holds no seat.
-            seed_job(db, "foreign", "foreign-worker", "running").await;
-            seed_job(db, "foreign-two", "foreign-review", "complete").await;
-            db.execute_script(
-                "INSERT INTO merge_requests
-                   (id,job_id,project_id,issue_id,title,source_branch,target_branch,status,merge_method,opened_at,updated_at)
-                 VALUES('foreign-pr','foreign-review','p','i-foreign-two','PR','review','main','open','squash',1,1);
-                 INSERT INTO run_queue(execution_id,issue_id,rank,added_at,seat_place) VALUES
-                   ('foreign','i-foreign',1,1,1),('a','i-a',2,1,0),
-                   ('foreign-two','i-foreign-two',3,1,2),('b','i-b',4,1,0);",
-            )
-            .await
-            .unwrap();
-            cairn_core::internal::execution::queue::testing::seed_stored_status(db).await;
-            orch.update_settings(cairn_core::models::UpdateSettings {
-                max_concurrent_executions: Some(2),
-                ..Default::default()
-            })
-            .unwrap();
-            let request = McpCallbackRequest {
-                answer_bound_ms: None,
-                thread_id: None,
-                cwd: "/tmp".into(),
-                run_id: Some("r-asking".into()),
-                tool: "write".into(),
-                payload: json!({}),
-                tool_use_id: None,
-                origin: None,
-                callback_id: None,
-            };
-            let actor = resolve_actor(&orch, &request).await.unwrap();
-            assert!(
-                actor.context.turn_id.is_some() && actor.context.session_id.is_some(),
-                "the fixture anchors turn and session grants"
-            );
-            let before = queue::read(&orch).await.unwrap();
-            assert!(before.runs("foreign") && before.runs("foreign-two"));
-            assert!(!before.runs("a"));
-
-            let move_a = json!({"move":{"execution":"a","position":1}});
-            grant_for(&orch, &request, &move_a, lifetime).await;
-            let receipt = apply(&orch, &request, move_a)
-                .await
-                .unwrap_or_else(|failure| panic!("{lifetime:?}: {}", failure.error))
-                .unwrap();
-            assert!(
-                receipt.contains("The grant reorders but cannot take a seat; a seat needs the operator's own move or his single-use approval"),
-                "{lifetime:?}: {receipt}"
-            );
-
-            // The grant reordered across threads ...
-            assert_eq!(
-                queue::stored_rows(db)
-                    .await
-                    .unwrap()
-                    .iter()
-                    .map(|r| r.execution_id.as_str())
-                    .collect::<Vec<_>>(),
-                ["a", "foreign", "foreign-two", "b"],
-                "{lifetime:?}"
-            );
-            // ... but claimed nothing: no intent, no seat, no loss.
-            assert_eq!(
-                db.query_opt_i64(
-                    "SELECT move_intent FROM run_queue WHERE execution_id='a'",
-                    ()
-                )
-                .await
-                .unwrap(),
-                Some(0),
-                "{lifetime:?}"
-            );
-            let after = queue::read(&orch).await.unwrap();
-            assert!(
-                after.runs("foreign") && after.runs("foreign-two") && !after.runs("a"),
-                "{lifetime:?}: a non-once grant must not take the waiter's seat"
-            );
-            assert_eq!(
-                db.query_opt_i64("SELECT COUNT(*) FROM queue_seat_losses", ())
-                    .await
-                    .unwrap(),
-                Some(0),
-                "{lifetime:?}"
             );
         }
     }
@@ -1466,7 +1525,10 @@ mod runtime_tests {
             "{reply}"
         );
         // Waiting with nothing due, b shows below the working entry a.
-        assert!(reply.contains("Moved to position 2"), "{reply}");
+        assert!(
+            reply.contains("Moved to position 2") && reply.contains("no approval needed"),
+            "{reply}"
+        );
         assert!(rank("b").await < rank("a").await);
 
         // The issue's URI and its short reference, each its one queued execution.
@@ -1499,7 +1561,7 @@ mod runtime_tests {
         .unwrap();
         assert_eq!(
             reply,
-            "Moved to position 2, place 2 of your 2 entries; no seat changed hands."
+            "Moved to position 2, place 2 of your 2 entries; no seat changed hands. Previous position: 2; no approval needed."
         );
         assert!(rank("b").await < rank("a").await);
 
