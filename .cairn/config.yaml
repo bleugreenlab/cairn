@@ -1777,6 +1777,32 @@ landing:
     # The lane that proves the pair fresh at a head; its pass clears a failed
     # regeneration. A check whose impact merely includes the pair does not.
     lane: uri-wasm
+  # The generated cairn-workspace-hack manifest (scripts/workspace-hack.ts). Its
+  # inputs-fingerprint line conflicts whenever a branch and main both move a
+  # lockfile or a member manifest. generate also rewrites the hack's own entry
+  # in Cargo.lock, but that entry lists only the pinned crates' names, and the
+  # line-merged lock already carries each side's change to it, so regenerating
+  # leaves the lock as merged (measured on replays with a lock bump, and with a
+  # pinned crate's version bumped on main). A replay whose two sides together
+  # change the pin set does move the lock; the seal refuses that delta, which
+  # stays a named failed regeneration. Cargo.lock itself is never declared:
+  # taking the branch's side of it would drop main's lock changes.
+  # No `cargo fetch --locked` first: the taken manifest can pin versions main's
+  # lock moved past, which fails a locked fetch. generate drops every pin and
+  # resolves the lock itself, fetching what it needs, before it reads a graph.
+  # Declared before the notices: an install's rules run one after another in
+  # declaration order, and the notices' fingerprint digests this manifest and
+  # their cargo metadata --locked resolves it, so they must see it regenerated.
+  # generate took 115 s on a 36-core arm64 Mac with CARGO_BUILD_JOBS=8 (its
+  # unit-graph pool is 8 wide); check takes seconds.
+  - paths:
+    - src-tauri/os/cairn-workspace-hack/Cargo.toml
+    regenerate: bun run workspace-hack:generate
+    check: bun run check:workspace-hack
+    executor:
+      requiredToolchains: [bun, rust]
+    timeout: 900
+    lane: workspace-hack
   # The third-party notices and the docs inventory scripts/third-party-notices.ts
   # derives from both lockfiles and the Cargo manifests. The inventory's
   # fingerprint line conflicts whenever a branch and main both move a lockfile.

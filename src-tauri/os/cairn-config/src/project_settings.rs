@@ -3383,6 +3383,33 @@ approvedCommands:
         ));
     }
 
+    /// An install's regenerations run in declaration order, and the notices'
+    /// fingerprint digests the workspace-hack manifest, so the hack's rule
+    /// comes first. Skipped where the public mirror carries no `.cairn/`.
+    #[test]
+    fn the_repository_config_regenerates_the_workspace_hack_before_the_notices() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.cairn/config.yaml");
+        let Ok(repository) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let (settings, _) = parse_project_settings(&repository).unwrap();
+        let rules = landing_from(&settings).regenerate;
+        let position = |path: &str| {
+            rules
+                .iter()
+                .position(|rule| rule.paths.iter().any(|glob| glob == path))
+                .unwrap_or_else(|| panic!("landing.regenerate declares {path}"))
+        };
+        let hack = position("src-tauri/os/cairn-workspace-hack/Cargo.toml");
+        assert!(hack < position("web/src/pages/docs/third-party-inventory.json"));
+        assert!(
+            rules
+                .iter()
+                .all(|rule| rule.paths.iter().all(|glob| !glob.ends_with("Cargo.lock"))),
+            "a lockfile is an input main moves, never a regenerable output"
+        );
+    }
+
     #[test]
     fn test_check_timeout_parses_and_round_trips() {
         // A per-check `timeout` (seconds) parses, defaults to `None` when absent,
