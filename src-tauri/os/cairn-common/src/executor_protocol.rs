@@ -11251,6 +11251,14 @@ pub struct LearnedResourceEstimate {
 /// uses the same Hello and Ready exchange, and any early frames that were
 /// buffered go through the existing reader. No fields or peer obligations
 /// change, so older executors need no change to reconnect.
+///
+/// cairn/8813 does not move the number. The executor's storage guard now
+/// judges the mounted-volume inventory of an already admitted batch, in the
+/// refresh before each spawn inside it, at the runtime bound rather than the
+/// first-admission one, and its inventory stop detail names the inventory's
+/// age and bound. Both are executor-local judgements carried in the existing
+/// `StorageFailure` diagnostic text; no frame, field or obligation changes,
+/// so a runner talking to an older executor gets nothing wrong.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 197;
 
 /// The version `build.rs` derived from the paragraphs above
