@@ -1074,20 +1074,18 @@ async fn claude_post_tool_fixture(
     control: Box<dyn crate::agent_process::process::SessionControl>,
 ) -> (Orchestrator, WatchdogIdentity) {
     let db = migrated_test_db(name).await;
-    db.execute_batch(
-        "PRAGMA foreign_keys = OFF;
-         INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
-           VALUES('project','w','Cairn','cairn','/tmp',1,1);
-         INSERT INTO jobs (id, project_id, status, current_session_id, current_turn_id, created_at, updated_at)
-           VALUES ('job', 'project', 'running', 'session', 'turn', 1, 1);
+    db.execute_batch(&format!(
+        "{TEST_PROJECT_SQL}
+         INSERT INTO jobs (id, project_id, status, current_session_id, created_at, updated_at)
+           VALUES ('job', 'project', 'running', 'session', 1, 1);
          INSERT INTO sessions (id, job_id, backend, backend_id, status, sequence, created_at, updated_at)
            VALUES ('session', 'job', 'claude', 'claude-session', 'open', 1, 1, 1);
          INSERT INTO runs (id, job_id, session_id, status, created_at, updated_at)
            VALUES ('run', 'job', 'session', 'live', 1, 1);
          INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, start_reason, created_at, updated_at)
            VALUES ('turn', 'job', 'session', 'run', 1, 'running', 'initial', 1, 1);
-         PRAGMA foreign_keys = ON;",
-    )
+         UPDATE jobs SET current_turn_id = 'turn' WHERE id = 'job';"
+    ))
     .await
     .unwrap();
     let identity = WatchdogIdentity {
@@ -1604,7 +1602,7 @@ fn register_codex_process_aborting_on_interrupt(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_watchdog_kill_whose_abort_lands_first_is_not_mistaken_for_a_completion() {
     let db = migrated_test_db("watchdog-specimen-4634").await;
-    db.execute_batch(&format!(
+    db.execute_batch(
         "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
            VALUES('project','default','Cairn','cairn','/tmp',1,1);
          INSERT INTO jobs (id, project_id, status, current_session_id, created_at, updated_at)
@@ -1615,8 +1613,8 @@ async fn a_watchdog_kill_whose_abort_lands_first_is_not_mistaken_for_a_completio
            VALUES ('run', 'job', 'session', 'live', 1, 1);
          INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, start_reason, created_at, updated_at)
            VALUES ('turn', 'job', 'session', 'run', 1, 'running', 'initial', 1, 1);
-         UPDATE jobs SET current_turn_id = 'turn' WHERE id = 'job';"
-    ))
+         UPDATE jobs SET current_turn_id = 'turn' WHERE id = 'job';",
+    )
     .await
     .unwrap();
     let identity = WatchdogIdentity {
