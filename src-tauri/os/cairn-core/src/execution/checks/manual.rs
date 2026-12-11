@@ -345,28 +345,39 @@ pub(super) async fn capture_manual_check_coordinate(
     })
 }
 
-/// How the branch owner's carry note names the check request a capture
-/// serves: its address, its suite, and who filed it, because a request may name
-/// another node's branch and move that owner's head.
+/// The check request a capture serves, as the branch owner's notes name it.
+pub(super) struct CheckRequestNamed {
+    /// Its address, its suite, and who filed it, because a request may name
+    /// another node's branch and move that owner's head.
+    named: String,
+    /// The job that filed it, when a job did: an owner filing on its own
+    /// branch is not told what its own answer says.
+    requester_job_id: Option<String>,
+}
+
 async fn check_request_named(
     orch: &Orchestrator,
     row: &ManualRunRow,
     number: u64,
     check_name: &str,
-) -> String {
+) -> CheckRequestNamed {
     use super::requests::{load_request_by_segment, request_db, request_uri};
     let uri = request_uri(&row.project_key, number);
-    let requester = match request_db(orch, &row.project_id).await {
+    let request = match request_db(orch, &row.project_id).await {
         Ok(db) => load_request_by_segment(&db, &row.project_id, &number.to_string())
             .await
             .ok()
             .flatten()
-            .map(|(request, _)| request.requester_ref),
+            .map(|(request, _)| request),
         Err(_) => None,
     };
-    match requester {
-        Some(requester) => format!("{uri} (`{check_name}`, filed by {requester})"),
+    let named = match &request {
+        Some(request) => format!("{uri} (`{check_name}`, filed by {})", request.requester_ref),
         None => format!("{uri} (`{check_name}`)"),
+    };
+    CheckRequestNamed {
+        named,
+        requester_job_id: request.and_then(|request| request.requester_job_id),
     }
 }
 
@@ -396,12 +407,18 @@ pub(super) async fn own_logical_head(
 pub(super) async fn capture_managed_for_check(
     orch: &Orchestrator,
     revision: TypedRevision,
-    request_named: Option<String>,
+    request_named: Option<CheckRequestNamed>,
 ) -> Result<CapturedRevision, ManualCheckError> {
     use crate::mcp::handlers::branch::CapturePurpose;
     let store = manual_check_store(orch, &revision.project_path).await?;
     let purpose = match request_named {
-        Some(named) => CapturePurpose::CheckRequest { named },
+        Some(CheckRequestNamed {
+            named,
+            requester_job_id,
+        }) => CapturePurpose::CheckRequest {
+            named,
+            requester_job_id,
+        },
         None => CapturePurpose::Check,
     };
     crate::mcp::handlers::branch::capture_revision(orch, revision, store, purpose)

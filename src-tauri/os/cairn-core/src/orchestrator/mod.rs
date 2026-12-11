@@ -903,6 +903,7 @@ impl OrchestratorBuilder {
             jj_store_lock_metrics: Arc::new(Mutex::new(HashMap::new())),
             jj_store_lock_queued: Arc::default(),
             branch_reservations: Arc::default(),
+            check_request_preparations: Arc::default(),
             base_branch_sync: Arc::default(),
             build_service_children: Arc::new(Mutex::new(HashMap::new())),
             build_service_reconcile: Arc::new(Mutex::new(())),
@@ -1989,6 +1990,12 @@ pub struct Orchestrator {
     /// Bookmarks reserved across network I/O (`store_lock::BranchReservations`):
     /// taken before the store lock, held by every writer that moves them.
     branch_reservations: Arc<BranchReservations>,
+
+    /// The check-request preparations in flight, one per project, branch and
+    /// named owner, which overlapping captures share
+    /// (`base_advance::preparation::prepare_for_check_request`).
+    pub(crate) check_request_preparations:
+        Arc<crate::orchestrator::base_advance::preparation::SharedPreparations>,
 
     /// What this process knows about origin's copy of each project's base
     /// branches (the default branch and every tracked integration branch), the

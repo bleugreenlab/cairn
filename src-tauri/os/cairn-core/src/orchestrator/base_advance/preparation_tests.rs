@@ -1273,3 +1273,246 @@ async fn conflict_episode_cached_child_session_does_not_wake_through_parent_hold
     );
     assert_eq!(episode_state(&h).await, "pending");
 }
+
+const REQUESTER: &str = "job-requester";
+
+fn check_request(h: &Harness, named: &str, requester: &str) -> PreparationRequest {
+    PreparationRequest::for_check_request(
+        &h.orch,
+        "proj-1",
+        BRANCH,
+        Some(JOB.to_string()),
+        named.to_string(),
+        Some(requester.to_string()),
+    )
+}
+
+/// The detached computations a traced store ran, by their allowance.
+fn computed_allowances(h: &Harness) -> Vec<Option<Duration>> {
+    replay_trace(&h.store)
+        .into_iter()
+        .filter_map(|observation| match observation {
+            ReplayAdmissionObservation::Compute { allowance } => Some(allowance.duration()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every held-check notice the branch owner has been sent.
+async fn held_check_notes(h: &Harness) -> Vec<String> {
+    h.messages()
+        .await
+        .into_iter()
+        .map(|(content, _)| content)
+        .filter(|content| content.starts_with("[Check request without a verdict]"))
+        .collect()
+}
+
+/// A check request's carry computes under the background budget, not the
+/// automatic 10 s one an inline carry keeps, so a carry that needs longer than
+/// 10 s still produces a prepared head (and so a verdict). The budget clock
+/// starts inside the worker, so the test pins the allowance that decides the
+/// outcome rather than sleeping past it.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_check_requests_carry_computes_under_the_background_budget() {
+    let mut h = harness_or_skip!("prep_check_request_budget");
+    h.orch.automatic_compute_budget = crate::jj::BACKGROUND_RECONCILE_BUDGET;
+    h.commit(&h.branch_ws, BRANCH, "own.txt", "own\n");
+    let base = h.advance_main("base.txt", "base\n");
+    trace_replay(&h.store);
+    let prepared = prepare_for_check_request(&h.orch, check_request(&h, "request 1", REQUESTER))
+        .await
+        .expect("the check request carries the branch");
+    assert!(prepared.advanced);
+    assert!(h.is_ancestor(&base, &prepared.head_after));
+    assert_eq!(
+        computed_allowances(&h),
+        vec![Some(CHECK_REQUEST_COMPUTE_BUDGET)],
+        "the detached computation had the background budget"
+    );
+    assert!(CHECK_REQUEST_COMPUTE_BUDGET > crate::jj::BACKGROUND_RECONCILE_BUDGET);
+
+    // A plain check capture, the inline kind, keeps the automatic bound.
+    h.advance_main("base2.txt", "base\n");
+    trace_replay(&h.store);
+    h.prepare(PreparationPurpose::Check).await.unwrap();
+    assert_eq!(
+        computed_allowances(&h),
+        vec![Some(crate::jj::BACKGROUND_RECONCILE_BUDGET)]
+    );
+}
+
+/// A request inside the cooldown is answered with a time still ahead, and the
+/// owner is told once; one filed after it tries again and carries the branch.
+/// The owner filing on its own branch is not told what its own answer says.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_check_request_meets_a_future_cooldown_and_tries_again_once_it_ends() {
+    let h = harness_or_skip!("prep_check_request_cooldown");
+    h.commit(&h.branch_ws, BRANCH, "own.txt", "own\n");
+    let base = h.advance_main("base.txt", "base\n");
+    let head = h.tip(BRANCH);
+    crate::orchestrator::base_advance::record_reconcile_timeout(
+        &h.db,
+        "proj-1",
+        &h.store,
+        BRANCH,
+        &head,
+        &base,
+        "reconcile_timeout: injected",
+    )
+    .await
+    .unwrap();
+
+    let now = chrono::Utc::now().timestamp();
+    let refusal = prepare_for_check_request(&h.orch, check_request(&h, "request 1", REQUESTER))
+        .await
+        .unwrap_err();
+    let PreparationRefusal::OwnerTold {
+        owner,
+        refusal: held,
+    } = &refusal
+    else {
+        panic!("a non-owner's cooldown says the owner was told: {refusal}");
+    };
+    let PreparationRefusal::Cooldown { retry_at, .. } = **held else {
+        panic!("{held}");
+    };
+    assert!(
+        retry_at > now,
+        "the cooldown names a time ahead: {retry_at} <= {now}"
+    );
+    let text = refusal.to_string();
+    assert!(text.contains(&unix_rfc3339(retry_at)), "{text}");
+    assert!(text.contains(owner.as_str()), "{text}");
+    assert!(
+        !text.contains("The owner's `replay` action"),
+        "a non-owner is not pointed at the owner's action: {text}"
+    );
+    let notes = held_check_notes(&h).await;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("request 1"), "{}", notes[0]);
+    assert!(notes[0].contains(&unix_rfc3339(retry_at)), "{}", notes[0]);
+
+    // The owner's own request and a repeat tell nobody again.
+    let own = prepare_for_check_request(&h.orch, check_request(&h, "request 2", JOB))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(own, PreparationRefusal::Cooldown { .. }),
+        "the owner gets the cooldown itself: {own}"
+    );
+    prepare_for_check_request(&h.orch, check_request(&h, "request 3", REQUESTER))
+        .await
+        .unwrap_err();
+    assert_eq!(held_check_notes(&h).await.len(), 1);
+
+    h.db.execute(
+        "UPDATE jj_reconcile_quarantines SET updated_at = updated_at - 7200",
+        (),
+    )
+    .await
+    .unwrap();
+    let prepared = prepare_for_check_request(&h.orch, check_request(&h, "request 4", REQUESTER))
+        .await
+        .expect("after the cooldown the request tries again");
+    assert!(prepared.advanced);
+    assert!(h.is_ancestor(&base, &prepared.head_after));
+}
+
+/// The suites of one filing share one preparation: three requests on a
+/// behind branch run one detached computation, and when it times out every
+/// one is answered with that timeout and its budget, none with the cooldown
+/// the timeout armed.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn concurrent_check_requests_share_one_preparation() {
+    let h = harness_or_skip!("prep_check_request_shared");
+    h.commit(&h.branch_ws, BRANCH, "own.txt", "own\n");
+    h.advance_main("base.txt", "base\n");
+    trace_replay(&h.store);
+    starve_compute(&h.store, true);
+    // Keep the first preparation in flight while the others arrive.
+    on_compute(
+        &h.store,
+        Box::new(|_| std::thread::sleep(Duration::from_millis(1500))),
+    );
+    let requests = ["rust-tests", "rust-lint", "migrations"].map(|suite| {
+        let orch = h.orch.clone();
+        let request = check_request(&h, suite, REQUESTER);
+        cairn_common::task::spawn(async move { prepare_for_check_request(&orch, request).await })
+    });
+    let expected = CHECK_REQUEST_COMPUTE_BUDGET.max(h.orch.automatic_compute_budget);
+    for request in requests {
+        let refusal = request.await.unwrap().unwrap_err();
+        let PreparationRefusal::OwnerTold { refusal: held, .. } = &refusal else {
+            panic!("{refusal}");
+        };
+        let PreparationRefusal::TimedOut { budget, .. } = **held else {
+            panic!("every suite shares the one timeout, not its cooldown: {held}");
+        };
+        assert_eq!(
+            budget, expected,
+            "the timeout names the budget it ran under"
+        );
+        assert!(
+            refusal
+                .to_string()
+                .contains(&format!("exceeded its {}s budget", expected.as_secs())),
+            "{refusal}"
+        );
+    }
+    starve_compute(&h.store, false);
+    assert_eq!(computed_allowances(&h).len(), 1, "one preparation ran");
+    assert_eq!(
+        held_check_notes(&h).await.len(),
+        1,
+        "the owner is told once"
+    );
+}
+
+fn shared_key() -> SharedPreparationKey {
+    ("proj-1".into(), BRANCH.into(), Some(JOB.into()))
+}
+
+fn refused(why: &str) -> Result<PreparedBranch, PreparationRefusal> {
+    Err(PreparationRefusal::Repository(why.to_string()))
+}
+
+/// A shared preparation whose only waiter is cancelled before it settles
+/// leaves nothing behind for a later capture to join.
+#[tokio::test]
+async fn a_cancelled_sole_waiter_leaves_no_shared_preparation() {
+    let shared = Arc::new(SharedPreparations::default());
+    let waiter = {
+        let shared = shared.clone();
+        cairn_common::task::spawn(async move {
+            shared_preparation(&shared, shared_key(), std::future::pending).await
+        })
+    };
+    while shared.lock().unwrap().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    waiter.abort();
+    assert!(waiter.await.unwrap_err().is_cancelled());
+    assert!(
+        shared.lock().unwrap().is_empty(),
+        "the abandoned entry leaked"
+    );
+}
+
+/// A capture that arrives after the shared preparation settled runs its own
+/// preparation rather than reading the settled result.
+#[tokio::test]
+async fn an_arrival_after_settlement_prepares_again() {
+    let shared = SharedPreparations::default();
+    let first = shared_preparation(&shared, shared_key(), || async { refused("first") }).await;
+    assert!(shared.lock().unwrap().is_empty(), "a settled entry stayed");
+    let second = shared_preparation(&shared, shared_key(), || async { refused("second") }).await;
+    assert!(matches!(first, Err(PreparationRefusal::Repository(why)) if why == "first"));
+    assert!(
+        matches!(second, Err(PreparationRefusal::Repository(why)) if why == "second"),
+        "the later arrival prepared again"
+    );
+}

@@ -2240,9 +2240,13 @@ pub fn verdict_words(answer: &CheckRequestAnswer) -> String {
         A::Failed { error } => format!("failed without a verdict: {error}"),
         A::Cancelled { reason } => reason.clone(),
         A::Lost { evidence } => format!("lost, no verdict: {evidence}"),
-        A::ConflictsWithBase { branch, .. } => {
+        A::ConflictsWithBase { branch, paths, .. } if paths.is_empty() => {
             format!("no verdict: {branch} conflicts with its base")
         }
+        A::ConflictsWithBase { branch, paths, .. } => format!(
+            "no verdict: {branch} conflicts with its base in {}",
+            paths.join(", ")
+        ),
         A::RegenerationPending { branch, .. } => {
             format!("no verdict owed: {branch} awaits regeneration of conflicting paths")
         }

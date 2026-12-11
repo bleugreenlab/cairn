@@ -780,16 +780,18 @@ fn short(commit: &str) -> &str {
     &commit[..commit.len().min(12)]
 }
 
-/// The two fixed budgets, stated wherever a cost is.
+/// The fixed budgets, stated wherever a cost is.
 pub(crate) fn budgets_line() -> String {
     format!(
         "An explicit replay request has {} in total, shared by the proof, the carry plan, the \
          rebase, the ancestry heal, the install and the export; automatic preparation (a commit, \
-         a check, a landing) has {} per compute operation, not one cumulative request budget. \
-         A caller-supplied absolute deadline also bounds acquisition and cooperative operations. \
-         Neither is widened for a large branch.",
+         a check, a landing) has {} per compute operation, not one cumulative request budget. A \
+         check request's detached rebase, which holds no store lock, has {}; its phases under \
+         the lock keep the automatic bound. A caller-supplied absolute deadline also bounds \
+         acquisition and cooperative operations. None is widened for a large branch.",
         seconds(millis(super::replay_requests::EXPLICIT_REPLAY_BUDGET)),
         seconds(millis(crate::jj::BACKGROUND_RECONCILE_BUDGET)),
+        seconds(millis(super::preparation::CHECK_REQUEST_COMPUTE_BUDGET)),
     )
 }
 

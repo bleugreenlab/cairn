@@ -503,6 +503,8 @@ pub(crate) enum CapturePurpose {
     /// address, its suite, and who filed it.
     CheckRequest {
         named: String,
+        /// The job that filed it, when a job did.
+        requester_job_id: Option<String>,
     },
     /// The turn-end review wave of `job_id`, capturing its own head. A replay
     /// this capture installs must not withdraw the very wave capturing it.
@@ -704,7 +706,9 @@ pub(crate) async fn capture_revision(
     store: PathBuf,
     purpose: CapturePurpose,
 ) -> Result<CapturedRevision, RevisionCaptureError> {
-    use crate::orchestrator::base_advance::preparation::{prepare_branch, PreparationRequest};
+    use crate::orchestrator::base_advance::preparation::{
+        prepare_branch, prepare_for_check_request, PreparationRequest,
+    };
     let RevisionAuthority::Managed {
         branch,
         owner_job_id,
@@ -723,25 +727,43 @@ pub(crate) async fn capture_revision(
         });
     };
     let (project_id, owner) = (revision.project_id.clone(), owner_job_id.clone());
+    let check_request = matches!(purpose, CapturePurpose::CheckRequest { .. });
     let request = match purpose {
         CapturePurpose::Check => PreparationRequest::for_check(project_id, branch.clone(), owner),
-        CapturePurpose::CheckRequest { named } => PreparationRequest {
-            check_request: Some(named),
-            ..PreparationRequest::for_check(project_id, branch.clone(), owner)
-        },
+        CapturePurpose::CheckRequest {
+            named,
+            requester_job_id,
+        } => PreparationRequest::for_check_request(
+            orch,
+            project_id,
+            branch.clone(),
+            owner,
+            named,
+            requester_job_id,
+        ),
         CapturePurpose::ReviewWave { job_id } => PreparationRequest {
             capturing_review_of: Some(job_id),
             ..PreparationRequest::for_check(project_id, branch.clone(), owner)
         },
         CapturePurpose::Run => PreparationRequest::for_run(project_id, branch.clone(), owner),
     };
+    // A check request is a background act: concurrent requests on the branch
+    // share one preparation, under the background budget.
+    let preparation = async {
+        if check_request {
+            prepare_for_check_request(orch, request).await
+        } else {
+            prepare_branch(orch, request).await
+        }
+    };
     // Preparation's nested admission futures must not inflate the capture caller's stack.
-    let prepared = Box::pin(prepare_branch(orch, request))
-        .await
-        .map_err(|refusal| RevisionCaptureError::Preparation {
-            branch: branch.clone(),
-            refusal: Box::new(refusal),
-        })?;
+    let prepared =
+        Box::pin(preparation)
+            .await
+            .map_err(|refusal| RevisionCaptureError::Preparation {
+                branch: branch.clone(),
+                refusal: Box::new(refusal),
+            })?;
     use crate::orchestrator::base_advance::preparation::PreparedExport;
     let mut warnings = prepared.warnings.clone();
     if let PreparedExport::Failed { error, recorded } = &prepared.export {

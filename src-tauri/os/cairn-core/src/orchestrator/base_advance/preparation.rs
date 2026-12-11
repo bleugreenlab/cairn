@@ -107,6 +107,15 @@ pub(crate) const PREPARATION_ATTEMPTS: u32 = 3;
 /// How long one phase waits for the store writer lock before refusing as busy.
 pub(crate) const DEFAULT_LOCK_WAIT: Duration = crate::mcp::vcs::STORE_LOCK_TIMEOUT;
 
+/// The bound on a check request's detached computation: the owner's explicit
+/// replay budget. A check request is a background act (its requester ends its
+/// turn and is woken), so its carry has no reason to share the short bound of
+/// a carry that blocks an agent's own turn. Only the detached computation,
+/// which holds no store lock, takes it; every phase under the lock keeps the
+/// automatic bound.
+pub(crate) const CHECK_REQUEST_COMPUTE_BUDGET: Duration =
+    super::replay_requests::EXPLICIT_REPLAY_BUDGET;
+
 /// The bound on re-exporting an accepted install whose export failed. The jj
 /// side is already durable; this only brings the Git ref to it.
 const EXPORT_RECOVERY_BUDGET: Duration = Duration::from_secs(30);
@@ -195,6 +204,12 @@ pub(crate) struct PreparationRequest {
     /// replay's). `None` keeps the orchestrator's automatic bound
     /// ([`Orchestrator::automatic_compute_budget`]).
     pub(crate) compute_budget: Option<Duration>,
+    /// The bound on the detached computation alone, the one phase that holds
+    /// no store lock. `None` uses the compute budget. A check request sizes it
+    /// for a background act ([`CHECK_REQUEST_COMPUTE_BUDGET`]) while every
+    /// phase under the lock keeps the automatic bound, so a longer carry never
+    /// holds the lock longer.
+    pub(crate) detached_compute_budget: Option<Duration>,
     pub(crate) lock_wait: Duration,
     /// An already-authorized resolution carry for the captured head. This
     /// module never computes one.
@@ -207,6 +222,9 @@ pub(crate) struct PreparationRequest {
     /// owner's note names it: its `cairn://p/.../check-requests/N` address,
     /// suite and filer, since the filer need not be the branch's owner.
     pub(crate) check_request: Option<String>,
+    /// The job that filed `check_request`, when a job did. A refusal the
+    /// owner alone can act on is told to the owner unless this is the owner.
+    pub(crate) requester_job_id: Option<String>,
     /// The owner explicitly requested this replay (cairn/6197). An automatic
     /// timeout cooldown never blocks it, and its own timeout is reported to
     /// the requester instead of cooling the branch down. The caller sizes
@@ -279,10 +297,12 @@ impl PreparationRequest {
             sealed: None,
             purpose,
             compute_budget: None,
+            detached_compute_budget: None,
             lock_wait: DEFAULT_LOCK_WAIT,
             carry: None,
             capturing_review_of: None,
             check_request: None,
+            requester_job_id: None,
             explicit_replay: false,
             carry_base: None,
             exact_destination: None,
@@ -302,6 +322,28 @@ impl PreparationRequest {
         owner_job_id: Option<String>,
     ) -> Self {
         Self::new(project_id, branch, owner_job_id, PreparationPurpose::Check)
+    }
+
+    /// A durable check request's capture: `named` as the owner's notes name
+    /// it, filed by `requester_job_id`. Its detached computation runs under
+    /// [`CHECK_REQUEST_COMPUTE_BUDGET`], or the orchestrator's automatic bound
+    /// when that is larger (a fixture's).
+    pub(crate) fn for_check_request(
+        orch: &Orchestrator,
+        project_id: impl Into<String>,
+        branch: impl Into<String>,
+        owner_job_id: Option<String>,
+        named: String,
+        requester_job_id: Option<String>,
+    ) -> Self {
+        Self {
+            check_request: Some(named),
+            requester_job_id,
+            detached_compute_budget: Some(
+                CHECK_REQUEST_COMPUTE_BUDGET.max(orch.automatic_compute_budget),
+            ),
+            ..Self::for_check(project_id, branch, owner_job_id)
+        }
     }
 
     pub(crate) fn for_run(
@@ -680,6 +722,14 @@ pub enum PreparationRefusal {
         fingerprint: String,
         retry_at: i64,
     },
+    /// A check request's refusal that only the branch's owner can act on (a
+    /// timeout or cooldown), which the owner, `owner`, has been told with the
+    /// same detail. Only [`prepare_for_check_request`] makes one, for a
+    /// requester that is not the owner.
+    OwnerTold {
+        owner: String,
+        refusal: Box<PreparationRefusal>,
+    },
     /// The branch conflicts with its base. Boxed: it is by far the largest
     /// refusal, and every preparation result carries the refusal's size.
     Conflict(Box<BaseConflict>),
@@ -756,6 +806,7 @@ impl PreparationRefusal {
             Self::RelationshipAmbiguous { .. } => "relationship ambiguous",
             Self::Busy(_) => "busy",
             Self::Cooldown { .. } => "cooldown",
+            Self::OwnerTold { refusal, .. } => refusal.kind(),
             Self::Conflict(_) => "conflicts with base",
             Self::RegenerationPending(_) => "regeneration pending",
             Self::BaseConflicted { .. } => "base conflicted",
@@ -846,12 +897,23 @@ impl std::fmt::Display for PreparationRefusal {
                 retry_at,
             } => write!(
                 f,
-                "automatic preparation of this unchanged head timed out at {fingerprint} and is \
-                 cooling down until {} (Unix {retry_at}). The owner's `replay` action on its \
-                 rebase page (`cairn:~/rebase`) runs it now under its own budget, and the \
-                 owner's next commit, which this cooldown never holds, restarts automatic \
-                 preparation",
-                unix_rfc3339(*retry_at)
+                "{}. The owner's `replay` action on its rebase page (`cairn:~/rebase`) runs it \
+                 now under its own budget, and the owner's next commit, which this cooldown \
+                 never holds, restarts automatic preparation",
+                cooldown_clause(fingerprint, *retry_at)
+            ),
+            Self::OwnerTold { owner, refusal } => write!(
+                f,
+                "{}. The branch's owner, {owner}, has been told with the same detail: only its \
+                 `replay` action on its rebase page or its next commit carries the branch now. \
+                 File this request again once the branch has moved{}",
+                held_detail(refusal),
+                match &**refusal {
+                    Self::Cooldown { retry_at, .. } => {
+                        format!(" or after {}", unix_rfc3339(*retry_at))
+                    }
+                    _ => String::new(),
+                }
             ),
             Self::Conflict(conflict) => {
                 let BaseConflict {
@@ -1086,6 +1148,196 @@ pub(crate) async fn prepare_branch(
     result
 }
 
+/// The preparation a check request's capture is waiting on, shared by every
+/// concurrent capture of the same branch for the same owner.
+type SharedPreparation = Arc<tokio::sync::OnceCell<Result<PreparedBranch, PreparationRefusal>>>;
+
+/// Project, branch and named owner of a shared check-request preparation.
+type SharedPreparationKey = (String, String, Option<String>);
+
+/// The in-flight check-request preparations of one orchestrator
+/// ([`Orchestrator::check_request_preparations`]). An entry lives only while
+/// its preparation is in flight and some capture is attached to it.
+pub(crate) type SharedPreparations =
+    std::sync::Mutex<std::collections::HashMap<SharedPreparationKey, SharedPreparation>>;
+
+/// Remove `key`'s entry if it is still `cell`.
+fn forget_preparation(
+    shared: &SharedPreparations,
+    key: &SharedPreparationKey,
+    cell: &SharedPreparation,
+) {
+    let mut entries = shared.lock().unwrap();
+    if entries
+        .get(key)
+        .is_some_and(|current| Arc::ptr_eq(current, cell))
+    {
+        entries.remove(key);
+    }
+}
+
+/// One capture's attachment to a shared preparation. Dropping the last one
+/// (cancelled before the preparation settled) removes the entry, so a
+/// preparation every waiter abandoned never leaks or answers a later arrival.
+struct AttachedPreparation<'a> {
+    shared: &'a SharedPreparations,
+    key: &'a SharedPreparationKey,
+    cell: &'a SharedPreparation,
+}
+
+impl Drop for AttachedPreparation<'_> {
+    fn drop(&mut self) {
+        let mut entries = self.shared.lock().unwrap();
+        // Under the map's lock no capture can attach, so two references are
+        // exactly the map's and this capture's.
+        if entries
+            .get(self.key)
+            .is_some_and(|current| Arc::ptr_eq(current, self.cell))
+            && Arc::strong_count(self.cell) == 2
+        {
+            entries.remove(self.key);
+        }
+    }
+}
+
+/// Run `prepare` once for every overlapping caller with the same `key`.
+///
+/// The entry is removed inside the shared computation just before it
+/// returns, so callers already attached read the result through their own
+/// `Arc` and any later arrival starts a fresh preparation; a settled result is
+/// never served to a caller that arrived after it.
+async fn shared_preparation<F, Fut>(
+    shared: &SharedPreparations,
+    key: SharedPreparationKey,
+    prepare: F,
+) -> Result<PreparedBranch, PreparationRefusal>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<PreparedBranch, PreparationRefusal>>,
+{
+    let cell = shared
+        .lock()
+        .unwrap()
+        .entry(key.clone())
+        .or_default()
+        .clone();
+    let _attached = AttachedPreparation {
+        shared,
+        key: &key,
+        cell: &cell,
+    };
+    cell.get_or_init(|| async {
+        let result = prepare().await;
+        forget_preparation(shared, &key, &cell);
+        result
+    })
+    .await
+    .clone()
+}
+
+/// Prepare a branch for a check request's capture.
+///
+/// Captures of the same branch that overlap share one preparation: the suites
+/// of one filing ask for the same carry, and a second preparation would at
+/// best find the branch already carried and at worst meet the cooldown the
+/// first one's timeout armed. The first capture runs [`prepare_branch`]; the
+/// others await its result. Only the preparation is shared, so a capture that
+/// arrives after it settled prepares again.
+///
+/// A timeout or cooldown only the branch's owner can act on is told to the
+/// owner, once per head and base, and answered as
+/// [`PreparationRefusal::OwnerTold`], unless the requester is the owner.
+pub(crate) async fn prepare_for_check_request(
+    orch: &Orchestrator,
+    request: PreparationRequest,
+) -> Result<PreparedBranch, PreparationRefusal> {
+    let key = (
+        request.project_id.clone(),
+        request.branch.clone(),
+        request.owner_job_id.clone(),
+    );
+    let result = shared_preparation(&orch.check_request_preparations, key, || {
+        Box::pin(prepare_branch(orch, request.clone()))
+    })
+    .await;
+    match result {
+        Err(refusal) => Err(tell_owner_of_held_check(orch, &request, refusal).await),
+        prepared => prepared,
+    }
+}
+
+/// Tell the branch's owner that a check request filed by someone else could
+/// not carry its branch, when only the owner can change that (a timeout or a
+/// cooldown), and say so in the refusal. Any other refusal, a requester that
+/// owns the branch, or an owner that cannot be reached returns `refusal` as
+/// it was.
+async fn tell_owner_of_held_check(
+    orch: &Orchestrator,
+    request: &PreparationRequest,
+    refusal: PreparationRefusal,
+) -> PreparationRefusal {
+    let coordinate = match &refusal {
+        PreparationRefusal::TimedOut {
+            head, base_commit, ..
+        } => format!("{head}:{base_commit}"),
+        PreparationRefusal::Cooldown { fingerprint, .. } => fingerprint.clone(),
+        _ => return refusal,
+    };
+    let Some(named) = request.check_request.as_deref() else {
+        return refusal;
+    };
+    let db = match crate::execution::routing::owning_db_for_project(&orch.db, &request.project_id)
+        .await
+    {
+        Ok(db) => db,
+        Err(error) => {
+            log::warn!("tell the owner of `{}`: {error}", request.branch);
+            return refusal;
+        }
+    };
+    let owner = match &request.owner_job_id {
+        Some(owner) => Some(owner.clone()),
+        None => live_branch_owner(&db, &request.project_id, &request.branch)
+            .await
+            .ok()
+            .flatten(),
+    };
+    let Some(owner) = owner else {
+        return refusal;
+    };
+    if request.requester_job_id.as_deref() == Some(owner.as_str()) {
+        return refusal;
+    }
+    let Some(run_id) = crate::messages::delivery::latest_run_for_job_async(&db, &owner)
+        .await
+        .ok()
+        .flatten()
+    else {
+        return refusal;
+    };
+    let note = build_held_check_note(&request.branch, named, &refusal);
+    let key = format!(
+        "prepare-held-check:{}:{}:{owner}:{coordinate}",
+        request.project_id, request.branch
+    );
+    // Queued, not passive: the owner is the only party that can move the
+    // branch, and its requester is waiting on it.
+    if let Err(error) = queue_system_direct_once(orch, &run_id, &note, DeliveryUrgency::Queue, &key)
+    {
+        log::warn!("tell job {owner} its check request was held: {error}");
+        return refusal;
+    }
+    let owner = crate::jobs::queries::home_uri_for_job(&db, &owner)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| format!("job `{owner}`"));
+    PreparationRefusal::OwnerTold {
+        owner,
+        refusal: Box::new(refusal),
+    }
+}
+
 async fn prepare_branch_unobserved(
     orch: &Orchestrator,
     request: PreparationRequest,
@@ -1122,6 +1374,11 @@ async fn prepare_branch_unobserved(
         compute_budget: request
             .compute_budget
             .unwrap_or(orch.automatic_compute_budget),
+        detached_budget: request.detached_compute_budget.unwrap_or(
+            request
+                .compute_budget
+                .unwrap_or(orch.automatic_compute_budget),
+        ),
         owned: std::sync::Mutex::new(request.reservation.clone()),
         pinned: std::sync::Mutex::new(None),
         recorded: std::sync::atomic::AtomicBool::new(false),
@@ -2186,7 +2443,12 @@ struct Context<'a> {
     repo_path: String,
     request: &'a PreparationRequest,
     /// The request's own compute budget, or the orchestrator's automatic one.
+    /// It bounds every phase under the store lock.
     compute_budget: Duration,
+    /// The bound on the detached computation, which holds no lock: the
+    /// request's [`PreparationRequest::detached_compute_budget`], or
+    /// `compute_budget`.
+    detached_budget: Duration,
     /// The reservation this preparation holds: inherited, or taken by
     /// [`Context::ensure_reserved`]. Released when preparation returns.
     owned: std::sync::Mutex<Option<Arc<crate::orchestrator::BranchReservation>>>,
@@ -2303,7 +2565,7 @@ impl Context<'_> {
         self.request
             .explicit_cost
             .as_ref()
-            .map_or(self.compute_budget, |cost| cost.budget)
+            .map_or(self.detached_budget, |cost| cost.budget)
     }
 
     /// Record that an explicit replay's detached computation exhausted the
@@ -3074,7 +3336,7 @@ impl Context<'_> {
         // to completion; its deadline is cooperative and it publishes nothing.
         let jj = self.jj.clone();
         let carry = request.carry.clone();
-        let budget = self.compute_allowance(self.compute_budget);
+        let budget = self.compute_allowance(self.detached_budget);
         #[cfg(test)]
         let budget = match budget {
             crate::jj::ComputeBudget::Finite(allowance) => {
@@ -5109,7 +5371,13 @@ impl Context<'_> {
         if let Some(raced) = self.moved_since(relationship, coordinate).await? {
             return Ok(Attempt::Raced(raced));
         }
-        let budget = self.compute_budget;
+        // The budget of the phase that ran out: only the detached computation
+        // runs under the detached bound.
+        let budget = if phase == TimeoutPhase::Compute {
+            self.detached_budget
+        } else {
+            self.compute_budget
+        };
         let error = format!(
             "{}: detached preparation exceeded its {}s budget in {}",
             crate::jj::RECONCILE_TIMEOUT,
@@ -6554,6 +6822,41 @@ fn hold_clause_batch(clause: &str) -> &str {
     clause
         .split_once(super::HOLD_CLAUSE_RELEASE)
         .map_or(clause, |(batch, _)| batch)
+}
+
+/// What a cooldown refusal says before any guidance: the head and base that
+/// timed out and the future time automatic preparation tries again.
+fn cooldown_clause(fingerprint: &str, retry_at: i64) -> String {
+    format!(
+        "automatic preparation of this unchanged head timed out at {fingerprint} and is cooling \
+         down until {} (Unix {retry_at})",
+        unix_rfc3339(retry_at)
+    )
+}
+
+/// A held check request's refusal without guidance addressed to anyone.
+fn held_detail(refusal: &PreparationRefusal) -> String {
+    match refusal {
+        PreparationRefusal::Cooldown {
+            fingerprint,
+            retry_at,
+        } => cooldown_clause(fingerprint, *retry_at),
+        other => other.to_string(),
+    }
+}
+
+/// The owner's notice that a check request filed by someone else could not
+/// carry its branch.
+fn build_held_check_note(branch: &str, named: &str, refusal: &PreparationRefusal) -> String {
+    format!(
+        "[Check request without a verdict] {named} needed `{branch}` carried onto its current \
+         base, and the carry did not complete: {}. Nothing was installed and no check ran, so \
+         its requester has no verdict on your branch and has been told you were told. Your \
+         `replay` action on your rebase page (`cairn:~/rebase`) runs the carry now under the \
+         explicit replay budget, and your next commit restarts automatic preparation; if the \
+         replay cannot fit its budget either, the rebase page names the exit.",
+        held_detail(refusal)
+    )
 }
 
 fn unix_rfc3339(seconds: i64) -> String {
