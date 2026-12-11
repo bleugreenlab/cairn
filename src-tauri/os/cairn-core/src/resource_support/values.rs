@@ -286,10 +286,61 @@ pub enum ReplacementBoundary {
     ActiveTip { revision: i64 },
 }
 
+/// Which turns a seed carries verbatim, numbered as its `## Recent` section
+/// labels them: by position in the job's whole turn sequence, so a rebuilt
+/// agent reading "turns 40–42 of 42" knows the rest are behind addresses.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VerbatimTurns {
+    /// Zero-based indices of the kept turns, ascending.
+    pub kept: Vec<usize>,
+    /// How many turns the history held when the seed was composed.
+    pub total: usize,
+}
+
+impl VerbatimTurns {
+    /// `turns 12, 40–42 of 42`, as one-based ranges.
+    pub fn describe(&self) -> String {
+        if self.kept.is_empty() {
+            return format!("none of {} turns", self.total);
+        }
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for &index in &self.kept {
+            match ranges.last_mut() {
+                Some((_, end)) if *end + 1 == index => *end = index,
+                _ => ranges.push((index, index)),
+            }
+        }
+        let rendered: Vec<String> = ranges
+            .iter()
+            .map(|&(start, end)| {
+                if start == end {
+                    format!("{}", start + 1)
+                } else {
+                    format!("{}–{}", start + 1, end + 1)
+                }
+            })
+            .collect();
+        let noun = if self.kept.len() == 1 {
+            "turn"
+        } else {
+            "turns"
+        };
+        format!("{noun} {} of {}", rendered.join(", "), self.total)
+    }
+}
+
+/// A composed non-thread node seed and the turns it keeps verbatim.
+pub struct NodeSeed {
+    pub content: String,
+    pub verbatim: VerbatimTurns,
+}
+
 /// A composed thread seed, and the two measurements that price it.
 pub struct ThreadSeed {
     /// The seed body: record, table of contents, verbatim window.
     pub content: String,
+    /// The turns the `## Recent` section carries verbatim.
+    pub verbatim: VerbatimTurns,
     /// `P` — what the turns this composition would drop weigh verbatim.
     pub source_bytes: i64,
     /// `p` — what those same turns weigh as table-of-contents lines.

@@ -18,8 +18,9 @@ use super::blocking::{BlockingGroupOutcome, BlockingKind};
 use super::channels::ConversationRow;
 use super::port::ResourcePort;
 use super::values::{
-    PackMutationResult, ProjectCrossing, QuestionRef, RenderedResource, ResourceAppliedChange,
-    ResourceMutationFailure, ResourceMutationResult, ResourceTargetHash, SeedPolicy, ThreadSeed,
+    NodeSeed, PackMutationResult, ProjectCrossing, QuestionRef, RenderedResource,
+    ResourceAppliedChange, ResourceMutationFailure, ResourceMutationResult, ResourceTargetHash,
+    SeedPolicy, ThreadSeed,
 };
 use crate::authorization::prepare::Prepared;
 use crate::config::pack;
@@ -172,7 +173,7 @@ impl ResourcePort for Tripwire {
         _: &LocalDb,
         _: &DbJob,
         _: usize,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<NodeSeed>, String> {
         tripped("compose_node_seed")
     }
     async fn compose_thread_seed_with_policy(

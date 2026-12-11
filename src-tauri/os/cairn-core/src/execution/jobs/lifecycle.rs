@@ -1,13 +1,14 @@
 #![cfg_attr(not(test), allow(unused_imports, dead_code))]
 use super::*;
 
+use crate::resource_support::values::VerbatimTurns;
 use crate::sessions::queries::RotationReason;
 use crate::threads::compaction::CompactionTrigger;
 use crate::threads::ThreadCompaction;
 use cairn_models::continuation::{
-    decide_continue_action, prefix_cache_reading, price_cold_rebuild, reseed_step,
-    window_pressure_reached, CacheDecision, ColdRebuild, ContinueAction, PrefixCacheState,
-    PrefixReading, ReseedStep, ResumeBackend,
+    decide_continue_action, prefix_cache_reading, price_cold_rebuild, prompt_cache_horizon_secs,
+    reseed_step, window_pressure_reached, CacheDecision, ColdCause, ColdRebuild, ContinueAction,
+    PrefixCacheState, PrefixReading, ReseedStep, ResumeBackend,
 };
 
 /// Log target for the continuation's cache-reading diagnostics.
@@ -2413,7 +2414,7 @@ pub(crate) fn compose_replacement_seed_at(
         })?
     };
     if !thread {
-        return Ok(build_reseed_seed_content(&body));
+        return Ok(build_reseed_seed_content(&body, None));
     }
     let idle_secs = run_db(load_last_event_time_for_session(
         owning_db.clone(),
@@ -2422,7 +2423,7 @@ pub(crate) fn compose_replacement_seed_at(
     .ok()
     .flatten()
     .map(|last_event_at| now.saturating_sub(last_event_at));
-    Ok(build_thread_seed_content(&body, idle_secs))
+    Ok(build_thread_seed_content(&body, idle_secs, None))
 }
 
 pub fn resume_job_from_digest(
@@ -4335,7 +4336,7 @@ fn continue_job_launch_locked_inner(
                                     &session,
                                     now_secs,
                                     desired_backend.as_deref(),
-                                    prefix_cache,
+                                    prefix_reading,
                                 )
                             };
                             match reseed {
@@ -5874,29 +5875,227 @@ fn verbatim_prefix_bytes(
     })
 }
 
+/// Why an automatic rebuild happened. Rendered by [`rebuild_cause_line`] under
+/// the seed's header, so the rebuilt agent learns the rule from the instance of
+/// it that just happened to it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RebuildCause {
+    /// No model request for `idle_secs`, which passed the provider's prompt-cache
+    /// horizon, and resuming would have re-sent `prefix_bytes` uncached.
+    Idle {
+        idle_secs: Option<i64>,
+        horizon_secs: Option<i64>,
+        prefix_bytes: i64,
+    },
+    /// The launch authenticates as a different account than the last request
+    /// ran on, so the prefix is uncached whatever the clock says.
+    AccountChanged { prefix_bytes: i64 },
+    /// The last request filled `used` of `window` tokens, at or past
+    /// `threshold` of it.
+    Window {
+        used: i64,
+        window: i64,
+        threshold: f64,
+    },
+}
+
+fn kib(bytes: i64) -> String {
+    format!("{} KiB", ((bytes + 512) / 1024).max(1))
+}
+
+fn approx_tokens(tokens: i64) -> String {
+    if tokens < 1000 {
+        tokens.to_string()
+    } else {
+        format!("{}k", (tokens + 500) / 1000)
+    }
+}
+
+/// The one line naming why THIS rebuild happened, what it replaced, and which
+/// turns came through verbatim. `seed` is the seed as framed without this line;
+/// the line itself is a rounding error against the sizes it reports.
+fn rebuild_cause_line(cause: RebuildCause, seed: &str, verbatim: &VerbatimTurns) -> String {
+    let resent = |prefix_bytes: i64| {
+        format!(
+            "resuming would have re-sent the whole {} conversation uncached; this seed is {}",
+            kib(prefix_bytes),
+            kib(seed.len() as i64)
+        )
+    };
+    let why = match cause {
+        RebuildCause::Idle {
+            idle_secs,
+            horizon_secs,
+            prefix_bytes,
+        } => {
+            let horizon = horizon_secs.map_or(String::new(), |secs| {
+                format!("{} ", crate::clock::format_elapsed(secs))
+            });
+            let idle = match idle_secs {
+                Some(secs) => format!(
+                    "no model request for {}",
+                    crate::clock::format_elapsed(secs)
+                ),
+                None => "no model request".to_string(),
+            };
+            format!(
+                "{idle}, past the provider's {horizon}prompt-cache horizon, so {}",
+                resent(prefix_bytes)
+            )
+        }
+        RebuildCause::AccountChanged { prefix_bytes } => format!(
+            "this launch runs on a different provider account than the last request, and \
+             the prompt cache does not cross accounts, so {}",
+            resent(prefix_bytes)
+        ),
+        RebuildCause::Window {
+            used,
+            window,
+            threshold,
+        } => format!(
+            "the last request filled {}% of the {}-token context window, past the {:.0}% \
+             rebuild threshold, so the {}-token conversation was replaced by this seed of \
+             about {} tokens",
+            used * 100 / window.max(1),
+            approx_tokens(window),
+            threshold * 100.0,
+            approx_tokens(used),
+            approx_tokens(crate::resource_support::values::seed_tokens(seed) as i64),
+        ),
+    };
+    let kept = if verbatim.total > 0 && verbatim.kept.len() == verbatim.total {
+        format!("all {} turns", verbatim.total)
+    } else {
+        format!(
+            "{}; earlier turns are summarized with addresses that read them in full",
+            verbatim.describe()
+        )
+    };
+    format!("Why this rebuild: {why}. Verbatim below: {kept}.")
+}
+
+#[cfg(test)]
+mod rebuild_cause_tests {
+    use super::{rebuild_cause_line, RebuildCause};
+    use crate::resource_support::values::{seed_tokens, VerbatimTurns};
+
+    #[test]
+    fn an_idle_rebuild_names_the_horizon_the_sizes_and_the_verbatim_turns() {
+        let seed = "x".repeat(38 * 1024);
+        let line = rebuild_cause_line(
+            RebuildCause::Idle {
+                idle_secs: Some(2 * 3600 + 14 * 60),
+                horizon_secs: Some(3600),
+                prefix_bytes: 412 * 1024,
+            },
+            &seed,
+            &VerbatimTurns {
+                kept: vec![39, 40, 41],
+                total: 42,
+            },
+        );
+        assert_eq!(
+            line,
+            "Why this rebuild: no model request for 2h 14m, past the provider's 1h \
+             prompt-cache horizon, so resuming would have re-sent the whole 412 KiB \
+             conversation uncached; this seed is 38 KiB. Verbatim below: turns 40–42 of 42; \
+             earlier turns are summarized with addresses that read them in full."
+        );
+    }
+
+    #[test]
+    fn a_window_rebuild_names_the_occupancy_the_threshold_and_the_verbatim_turns() {
+        let seed = "a short seed";
+        let line = rebuild_cause_line(
+            RebuildCause::Window {
+                used: 164_000,
+                window: 200_000,
+                threshold: 0.8,
+            },
+            seed,
+            &VerbatimTurns {
+                kept: vec![11, 40, 41],
+                total: 42,
+            },
+        );
+        assert_eq!(
+            line,
+            format!(
+                "Why this rebuild: the last request filled 82% of the 200k-token context \
+                 window, past the 80% rebuild threshold, so the 164k-token conversation was \
+                 replaced by this seed of about {} tokens. Verbatim below: turns 12, 41–42 of \
+                 42; earlier turns are summarized with addresses that read them in full.",
+                seed_tokens(seed)
+            )
+        );
+    }
+}
+
+/// What an automatic rebuild of a cold prefix names as its cause. The idle time
+/// is measured from the last model request, the same reading the horizon is
+/// measured from, so the line never reports less idle than the horizon it
+/// claims was passed.
+fn cold_rebuild_cause(
+    orch: &Orchestrator,
+    owning_db: &Arc<LocalDb>,
+    session: &Session,
+    cold_cause: Option<ColdCause>,
+    prefix_bytes: i64,
+) -> RebuildCause {
+    if cold_cause == Some(ColdCause::AccountChanged) {
+        return RebuildCause::AccountChanged { prefix_bytes };
+    }
+    let idle_secs = run_db(load_last_provider_request_for_session(
+        owning_db.clone(),
+        session.id.clone(),
+    ))
+    .ok()
+    .flatten()
+    .map(|last| orch.services.clock.now().saturating_sub(last.at));
+    RebuildCause::Idle {
+        idle_secs,
+        horizon_secs: prompt_cache_horizon_secs(ResumeBackend::from_key(&session.backend)),
+        prefix_bytes,
+    }
+}
+
 /// The seed content delivered and stored on a non-thread reseed: the header,
-/// then the composed body (`header + body`). The trigger is appended separately
-/// at delivery and stored as its own verbatim `user` event.
-pub fn build_reseed_seed_content(composed: &str) -> String {
-    format!("{RESEED_SEED_HEADER}\n\n{composed}")
+/// the cause line when an automatic rebuild names one, then the composed body.
+/// The trigger is appended separately at delivery and stored as its own
+/// verbatim `user` event.
+pub fn build_reseed_seed_content(composed: &str, cause_line: Option<&str>) -> String {
+    match cause_line {
+        Some(line) => format!("{RESEED_SEED_HEADER}\n\n{line}\n\n{composed}"),
+        None => format!("{RESEED_SEED_HEADER}\n\n{composed}"),
+    }
 }
 
 /// The seed content delivered and stored when a thread compacts. Same shape as
 /// [`build_reseed_seed_content`] — header then body, trigger appended later —
 /// so a compacted thread seed remains an ordinary `user:seed` everywhere
 /// downstream.
-fn build_thread_seed_content(composed: &str, idle_secs: Option<i64>) -> String {
-    match idle_secs.filter(|seconds| *seconds >= 60) {
-        // A rebuilt session has no felt continuity with the one before it: every
-        // relative reference in the turns below ("just now", "still running")
-        // was written against a clock the resumed agent cannot see. Naming the
-        // gap once, at the top, is what lets it read them correctly.
-        Some(seconds) => format!(
-            "{THREAD_SEED_HEADER}\n\nYour last turn ended {} ago; everything below was written before that.\n\n{composed}",
-            crate::clock::format_elapsed(seconds)
-        ),
-        None => format!("{THREAD_SEED_HEADER}\n\n{composed}"),
+fn build_thread_seed_content(
+    composed: &str,
+    idle_secs: Option<i64>,
+    cause_line: Option<&str>,
+) -> String {
+    let mut framed = format!("{THREAD_SEED_HEADER}\n\n");
+    if let Some(line) = cause_line {
+        framed.push_str(line);
+        framed.push_str("\n\n");
     }
+    // A rebuilt session has no felt continuity with the one before it: every
+    // relative reference in the turns below ("just now", "still running") was
+    // written against a clock the resumed agent cannot see. Naming the gap once,
+    // at the top, is what lets it read them correctly.
+    if let Some(seconds) = idle_secs.filter(|seconds| *seconds >= 60) {
+        framed.push_str(&format!(
+            "Your last turn ended {} ago; everything below was written before that.\n\n",
+            crate::clock::format_elapsed(seconds)
+        ));
+    }
+    framed.push_str(composed);
+    framed
 }
 
 /// Prepend the reseed seed to the trigger prompt when this resume reseeded;
@@ -5938,6 +6137,8 @@ struct ContinuationReadings {
     idle_secs: Option<i64>,
     /// Whether the provider still holds this session's prefix.
     prefix_cache: PrefixCacheState,
+    /// Why the prefix reads cold, when it does; named in the rebuilt seed.
+    cold_cause: Option<ColdCause>,
 }
 
 pub enum ReseedDecision {
@@ -6028,8 +6229,9 @@ pub fn attempt_session_reseed(
     session: &Session,
     now: i64,
     target_backend: Option<&str>,
-    prefix_cache: PrefixCacheState,
+    prefix: PrefixReading,
 ) -> ReseedDecision {
+    let prefix_cache = prefix.state;
     let occupancy = session_occupancy(orch, &session.id);
     let readings = ContinuationReadings {
         occupancy,
@@ -6041,6 +6243,7 @@ pub fn attempt_session_reseed(
         .flatten()
         .map(|last_event_at| now.saturating_sub(last_event_at)),
         prefix_cache,
+        cold_cause: prefix.cold_cause,
     };
 
     // A thread is never finished, so it does not reseed from its whole
@@ -6062,7 +6265,11 @@ pub fn attempt_session_reseed(
             // rebuild always has one to report.
             let (used, window) = occupancy.unwrap_or_default();
             let composed = match compose_forced_reseed(orch, owning_db, job, session) {
-                Ok(composed) => composed,
+                Ok(composed) => composed.with_cause(RebuildCause::Window {
+                    used,
+                    window,
+                    threshold,
+                }),
                 Err(error) => {
                     log::warn!(
                         "Window-pressure seed composition failed for job {}; resuming natively: {error}",
@@ -6145,8 +6352,9 @@ pub fn attempt_session_reseed(
         }
     };
 
+    let cause = cold_rebuild_cause(orch, owning_db, session, prefix.cold_cause, prefix_bytes);
     let framed = match compose_forced_reseed(orch, owning_db, job, session) {
-        Ok(composed) => composed.framed().to_string(),
+        Ok(composed) => composed.with_cause(cause).framed().to_string(),
         Err(error) => {
             log::warn!(
                 "Cold-cache seed composition failed for job {}; resuming natively: {error}",
@@ -6284,10 +6492,14 @@ enum ComposedReseed {
     /// generation record needs, so applying it costs no second composition.
     Thread {
         seed: Box<crate::resource_support::values::ThreadSeed>,
+        idle_secs: Option<i64>,
         framed: String,
     },
     /// Any other node reseeds from its budgeted node seed.
-    Node { framed: String },
+    Node {
+        seed: crate::resource_support::values::NodeSeed,
+        framed: String,
+    },
 }
 
 impl ComposedReseed {
@@ -6295,7 +6507,32 @@ impl ComposedReseed {
     /// header first, then the composed body.
     fn framed(&self) -> &str {
         match self {
-            ComposedReseed::Thread { framed, .. } | ComposedReseed::Node { framed } => framed,
+            ComposedReseed::Thread { framed, .. } | ComposedReseed::Node { framed, .. } => framed,
+        }
+    }
+
+    /// The same seed reframed with the line naming why an automatic rebuild
+    /// happened, so what is priced and delivered is what the agent reads.
+    fn with_cause(self, cause: RebuildCause) -> Self {
+        match self {
+            ComposedReseed::Thread {
+                seed,
+                idle_secs,
+                framed,
+            } => {
+                let line = rebuild_cause_line(cause, &framed, &seed.verbatim);
+                let framed = build_thread_seed_content(&seed.content, idle_secs, Some(&line));
+                ComposedReseed::Thread {
+                    seed,
+                    idle_secs,
+                    framed,
+                }
+            }
+            ComposedReseed::Node { seed, framed } => {
+                let line = rebuild_cause_line(cause, &framed, &seed.verbatim);
+                let framed = build_reseed_seed_content(&seed.content, Some(&line));
+                ComposedReseed::Node { seed, framed }
+            }
         }
     }
 }
@@ -6350,9 +6587,10 @@ fn compose_forced_reseed(
         .ok()
         .flatten()
         .map(|last_event_at| orch.services.clock.now().saturating_sub(last_event_at));
-        let framed = build_thread_seed_content(&seed.content, idle_secs);
+        let framed = build_thread_seed_content(&seed.content, idle_secs, None);
         return Ok(ComposedReseed::Thread {
             seed: Box::new(seed),
+            idle_secs,
             framed,
         });
     }
@@ -6367,7 +6605,7 @@ fn compose_forced_reseed(
         run_db(async move { resources.compose_node_seed(&db, &job, budget).await })
             .map_err(ComposeRefusal::Failed)?
     };
-    let Some(composed) = composed.filter(|body| !body.trim().is_empty()) else {
+    let Some(seed) = composed.filter(|seed| !seed.content.trim().is_empty()) else {
         // A read error already refused above, but an empty digest is still not
         // evidence of an empty history: the loader skips run rows whose id does
         // not parse, and rows can render to nothing. Only a direct count of the
@@ -6378,7 +6616,8 @@ fn compose_forced_reseed(
         )));
     };
     Ok(ComposedReseed::Node {
-        framed: build_reseed_seed_content(&composed),
+        framed: build_reseed_seed_content(&seed.content, None),
+        seed,
     })
 }
 
@@ -6468,7 +6707,7 @@ fn apply_composed_reseed(
         _ => CompactionTrigger::Manual,
     };
     match composed {
-        ComposedReseed::Thread { seed, framed } => apply_thread_compaction(
+        ComposedReseed::Thread { seed, framed, .. } => apply_thread_compaction(
             orch,
             owning_db,
             job,
@@ -6482,7 +6721,7 @@ fn apply_composed_reseed(
             },
             rotation,
         ),
-        ComposedReseed::Node { framed } => {
+        ComposedReseed::Node { framed, .. } => {
             rotate_with_seed(orch, owning_db, job, session, framed, rotation)
         }
     }
@@ -6890,8 +7129,10 @@ fn attempt_thread_compaction(
         occupancy,
         idle_secs,
         prefix_cache,
+        cold_cause,
     } = readings;
-    let capacity = window_pressure_reached(occupancy, orch.get_settings().thread_compact_threshold);
+    let threshold = orch.get_settings().thread_compact_threshold;
+    let capacity = window_pressure_reached(occupancy, threshold);
     let cold = prefix_cache == PrefixCacheState::Cold;
     if !capacity && !cold {
         return ReseedDecision::NativeResume(None);
@@ -6910,8 +7151,7 @@ fn attempt_thread_compaction(
         }
     };
 
-    let framed = build_thread_seed_content(&seed.content, idle_secs);
-    let seed_bytes = framed.len() as i64;
+    let uncaused = build_thread_seed_content(&seed.content, idle_secs, None);
     // A rotation that replaces nothing folds no history and spends the thread's
     // continuity for it, so it is worse than doing nothing whatever triggered it.
     // A continuity guard, not an economic one: no saving buys past it.
@@ -6925,12 +7165,21 @@ fn attempt_thread_compaction(
 
     // Capacity carries no cache decision: the clock had no part in choosing it,
     // so its boundary payload stays exactly what it has always been.
-    let (trigger, rotation_reason, cache_decision, prefix_bytes) = if capacity {
+    let (trigger, rotation_reason, cache_decision, prefix_bytes, framed) = if capacity {
+        // `capacity` holds only on a reading.
+        let (used, window) = occupancy.unwrap_or_default();
+        let cause = RebuildCause::Window {
+            used,
+            window,
+            threshold,
+        };
+        let line = rebuild_cause_line(cause, &uncaused, &seed.verbatim);
         (
             CompactionTrigger::Capacity,
             RotationReason::Compaction,
             None,
             None,
+            build_thread_seed_content(&seed.content, idle_secs, Some(&line)),
         )
     } else {
         // The denominator is what native resume actually re-sends, measured the
@@ -6950,6 +7199,10 @@ fn attempt_thread_compaction(
                 return ReseedDecision::NativeResume(None);
             }
         };
+        let cause = cold_rebuild_cause(orch, owning_db, session, cold_cause, prefix_bytes);
+        let line = rebuild_cause_line(cause, &uncaused, &seed.verbatim);
+        let framed = build_thread_seed_content(&seed.content, idle_secs, Some(&line));
+        let seed_bytes = framed.len() as i64;
         let decision = match price_cold_rebuild(seed_bytes, prefix_bytes) {
             ColdRebuild::Pays(decision) => decision,
             ColdRebuild::Declined(decision) => {
@@ -6967,6 +7220,7 @@ fn attempt_thread_compaction(
             RotationReason::CacheExpiry,
             Some(decision),
             Some(prefix_bytes),
+            framed,
         )
     };
 
@@ -9644,7 +9898,7 @@ mod tests {
                     &session,
                     now,
                     Some("claude"),
-                    prefix,
+                    prefix.into(),
                 ),
                 ReseedDecision::NativeResume(None)
             ));
@@ -9940,7 +10194,7 @@ mod tests {
             &session,
             now,
             Some("claude"),
-            prefix_cache,
+            prefix_cache.into(),
         );
         assert!(
             matches!(decision, ReseedDecision::NativeResume(None)),
@@ -10094,7 +10348,7 @@ mod tests {
     fn reseed_seed_orders_header_digest_then_trigger() {
         // The seed content is HEADER + digest; applying it to the trigger yields
         // HEADER + digest + trigger, in that order (CAIRN-2534).
-        let seed_content = build_reseed_seed_content("DIGEST_BODY");
+        let seed_content = build_reseed_seed_content("DIGEST_BODY", None);
         assert!(seed_content.contains("DIGEST_BODY"));
 
         let outcome = ReseedOutcome {

@@ -465,7 +465,7 @@ async fn a_cold_thread_with_foldable_chapters_compacts() {
             &session,
             now,
             Some("claude"),
-            prefix_cache,
+            prefix_cache.into(),
         )
     else {
         panic!("a cold thread with settled history to fold must compact, and say why");
@@ -664,7 +664,7 @@ async fn a_standing_session_takes_thirty_continuations_without_rotating() {
                     &session,
                     now,
                     Some("claude"),
-                    prefix_cache
+                    prefix_cache.into()
                 ),
                 ReseedDecision::NativeResume(None)
             ),
@@ -720,7 +720,7 @@ async fn a_standing_session_takes_thirty_continuations_without_rotating() {
             &session,
             now,
             Some("claude"),
-            PrefixCacheState::Warm,
+            PrefixCacheState::Warm.into(),
         )
     else {
         panic!("a session at 95% of its window must give something up");
@@ -811,7 +811,7 @@ async fn a_cold_prefix_is_priced_before_it_replaces_a_conversation() {
             &session,
             now,
             Some("claude"),
-            prefix_cache,
+            prefix_cache.into(),
         )
     else {
         panic!("a rebuild that saves nothing must keep the conversation and say why");
@@ -983,7 +983,7 @@ async fn a_window_rotation_that_would_not_relieve_pressure_is_refused() {
             &session,
             0,
             Some("claude"),
-            PrefixCacheState::Warm,
+            PrefixCacheState::Warm.into(),
         ),
         ReseedDecision::NativeResume(None)
     ));
@@ -1051,7 +1051,7 @@ async fn a_thread_compacting_for_capacity_records_no_cache_decision() {
             &session,
             0,
             Some("claude"),
-            PrefixCacheState::Warm,
+            PrefixCacheState::Warm.into(),
         )
     else {
         panic!("a thread at 95% of its window must give something up");
@@ -1126,7 +1126,7 @@ async fn a_cold_thread_with_nothing_foldable_keeps_its_conversation() {
             &session,
             now,
             Some("claude"),
-            prefix_cache,
+            prefix_cache.into(),
         )
     else {
         panic!("a thread with nothing settled to fold must keep its conversation and say why");
@@ -1221,7 +1221,7 @@ async fn next_delivery_after_the_lifetime_sweep_takes_the_cold_reseed_path() {
             &session,
             now,
             Some("claude"),
-            prefix,
+            prefix.into(),
         )
     };
     let ReseedDecision::Rebuilt(outcome, Some(decision)) = reseed else {

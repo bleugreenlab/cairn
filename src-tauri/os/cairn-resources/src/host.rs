@@ -18,8 +18,9 @@ use cairn_core::internal::resource_support::blocking::{BlockingGroupOutcome, Blo
 use cairn_core::internal::resource_support::channels::ConversationRow;
 use cairn_core::internal::resource_support::port::ResourcePort;
 use cairn_core::internal::resource_support::values::{
-    PackMutationResult, ProjectCrossing, QuestionRef, RenderedResource, ResourceAppliedChange,
-    ResourceMutationFailure, ResourceMutationResult, ResourceTargetHash, SeedPolicy, ThreadSeed,
+    NodeSeed, PackMutationResult, ProjectCrossing, QuestionRef, RenderedResource,
+    ResourceAppliedChange, ResourceMutationFailure, ResourceMutationResult, ResourceTargetHash,
+    SeedPolicy, ThreadSeed,
 };
 use cairn_core::internal::storage::{AdHocRead, DbResult, LocalDb};
 
@@ -275,7 +276,7 @@ impl ResourcePort for ResourcesHost {
         db: &LocalDb,
         job: &DbJob,
         budget_tokens: usize,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<NodeSeed>, String> {
         crate::compose_node_seed(db, job, budget_tokens).await
     }
 

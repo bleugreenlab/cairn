@@ -23,7 +23,7 @@ use crate::models::{
     ThinkingDisplayMode, TranscriptDensity, TranscriptTextSize, UpdateSettings,
 };
 
-/// Where a warm thread rebuilds by default: four fifths of the model's context
+/// Where a session rebuilds by default: four fifths of the model's context
 /// window. High enough that an ordinary working session never reaches it, low
 /// enough to leave room for the turn that discovers it — the seed, the reply,
 /// and the tool results it pulls in all land after the reading that triggered.
@@ -463,7 +463,8 @@ pub struct SettingsFile {
     /// Seats in this runner's ordered queue; only active work holds one.
     #[serde(default)]
     max_concurrent_executions: Option<i32>,
-    /// Fraction of the model's context window at which a warm thread session rebuilds.
+    /// Fraction of the model's context window at which any session, thread or
+    /// node, rebuilds from a seed at its next turn.
     #[serde(default)]
     thread_compact_threshold: Option<f64>,
     /// Approximate token budget for thread seed context below its intent and

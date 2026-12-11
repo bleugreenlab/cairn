@@ -461,7 +461,8 @@ pub struct UpdateSettings {
     pub transcript_density: Option<TranscriptDensity>,
     /// Executions in progress across this runner's fleet before new starts hold.
     pub max_concurrent_executions: Option<i32>,
-    /// Fraction of the model's context window at which a warm thread session rebuilds.
+    /// Fraction of the model's context window at which any session, thread or
+    /// node, rebuilds from a seed at its next turn.
     pub thread_compact_threshold: Option<f64>,
     /// Approximate token budget for thread seed context below its intent and
     /// journal.

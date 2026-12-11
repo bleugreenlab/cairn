@@ -1165,7 +1165,7 @@ pub(crate) const SETTINGS_MAX_CONCURRENT_EXECUTIONS: KeySpec = KeySpec::new(
 pub(crate) const SETTINGS_THREAD_COMPACT_THRESHOLD: KeySpec = KeySpec::new(
     "threadCompactThreshold",
     KeyType::Float,
-    "fraction of the context window at which a warm thread session rebuilds",
+    "fraction of the context window at which any session, thread or node, rebuilds from a seed at its next turn",
 );
 pub(crate) const SETTINGS_SEED_BUDGET_TOKENS: KeySpec = KeySpec::new(
     "seedBudgetTokens",

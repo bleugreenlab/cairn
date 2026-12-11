@@ -219,6 +219,17 @@ pub struct PrefixReading {
     pub cold_cause: Option<ColdCause>,
 }
 
+/// A reading taken from the clock alone: a cold prefix is cold because its
+/// horizon passed, the only cause the clock can see.
+impl From<PrefixCacheState> for PrefixReading {
+    fn from(state: PrefixCacheState) -> Self {
+        PrefixReading {
+            state,
+            cold_cause: (state == PrefixCacheState::Cold).then_some(ColdCause::HorizonElapsed),
+        }
+    }
+}
+
 /// Read the prefix's cache state from the clock and from the accounts on both
 /// sides of the continuation: the one the last provider request ran on, and the
 /// one the next launch will authenticate as.

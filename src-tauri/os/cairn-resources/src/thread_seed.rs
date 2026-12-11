@@ -33,7 +33,9 @@
 //! replace their lifetime accumulation with generation-independent summaries.
 //! Nothing here decides *when* to rotate; that remains the lifecycle trigger's job.
 
-use cairn_core::internal::resource_support::values::{seed_tokens, SeedPolicy, ThreadSeed};
+use cairn_core::internal::resource_support::values::{
+    seed_tokens, NodeSeed, SeedPolicy, ThreadSeed, VerbatimTurns,
+};
 use cairn_db::turso::params;
 use cairn_tokenize::Family;
 
@@ -486,6 +488,10 @@ pub(crate) async fn compose_thread_seed_with_policy(
 
     Ok(ThreadSeed {
         content,
+        verbatim: VerbatimTurns {
+            kept: selected,
+            total: blocks.len(),
+        },
         source_bytes: dropped.len() as i64,
         candidate_bytes: era_text.len() as i64,
         new_entries: new_entries.len(),
@@ -676,7 +682,7 @@ pub(crate) async fn compose_replacement_thread_seed(
     let body = if conversation_is_empty(&prefix) {
         format!("{framing}{REPLACEMENT_EMPTY_PREFIX_NOTICE}")
     } else {
-        compose_node_body(budget, &framing, &prefix_blocks, &chat_uri, &meta)
+        compose_node_body(budget, &framing, &prefix_blocks, &chat_uri, &meta).content
     };
     Ok(format!(
         "## Replacement\n\n{}\n\n## Record\n\n{REPLACEMENT_RECORD_NOTICE}\n\n{body}",
@@ -735,6 +741,7 @@ pub(crate) async fn compose_replacement_node_seed(
             &format!("{home}/chat"),
             &meta,
         )
+        .content
     };
     Ok(format!("## Replacement\n\n{}\n\n{body}", cut.seed_notice()))
 }
@@ -3855,7 +3862,7 @@ pub(crate) async fn compose_node_seed(
     db: &LocalDb,
     job: &cairn_core::db_records::DbJob,
     budget_tokens: usize,
-) -> Result<Option<String>, String> {
+) -> Result<Option<NodeSeed>, String> {
     // As in the thread composer: no connection outlives the small reads.
     let events = load_job_events_ordered(db, &job.id)
         .await
@@ -3924,7 +3931,7 @@ fn compose_node_body(
     blocks: &[TurnBlock<'_>],
     chat_uri: &str,
     meta: &DigestMeta<'_>,
-) -> String {
+) -> NodeSeed {
     let available = budget.saturating_sub(seed_tokens(documents));
     // A history that fits whole needs no table of contents, and holding a share
     // open for one would drop turns to protect space nothing uses.
@@ -3947,9 +3954,16 @@ fn compose_node_body(
         );
         (recent, toc)
     };
+    let verbatim = VerbatimTurns {
+        kept: recent.selected.clone(),
+        total: blocks.len(),
+    };
     let body = format!("{documents}{toc}{}", recent.section);
     if seed_tokens(&body) <= budget {
-        return body;
+        return NodeSeed {
+            content: body,
+            verbatim,
+        };
     }
 
     // Sections measured apart do not quite sum to the whole, and pointers past
@@ -3961,7 +3975,10 @@ fn compose_node_body(
     if seed_tokens(&body) > budget {
         body.truncate(seed_cut(&body, budget));
     }
-    body
+    NodeSeed {
+        content: body,
+        verbatim,
+    }
 }
 
 fn recent_start(recent: &BoundedRecent, total: usize) -> usize {
@@ -6828,6 +6845,7 @@ mod tests {
             .await
             .unwrap()
             .expect("the node has a transcript")
+            .content
     }
 
     /// The whole history rendered at reseed fidelity, as the retired

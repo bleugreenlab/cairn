@@ -2029,7 +2029,7 @@ mod tests {
 
         // The recovered branch's composition: the recorded seed, framed as a
         // replacement seed is, leads the corrected message as one prompt.
-        let seed = crate::execution::jobs::lifecycle::build_reseed_seed_content(SAFE);
+        let seed = crate::execution::jobs::lifecycle::build_reseed_seed_content(SAFE, None);
         let prompt = crate::execution::jobs::lifecycle::apply_reseed_seed(
             CORRECTION.to_string(),
             Some(&crate::execution::jobs::lifecycle::ReseedOutcome {
