@@ -1118,7 +1118,7 @@ pub(crate) const SETTINGS_SERVED_API: KeySpec = KeySpec::new(
 pub(crate) const SETTINGS_MAX_THINKING_TOKENS: KeySpec = KeySpec::new(
     "maxThinkingTokens",
     KeyType::Int,
-    "thinking budget per turn; null restores the backend default",
+    "on the Anthropic API (API-key Claude) the per-turn thinking-token budget, null sending no thinking; on Claude CLI sessions any number means effort high unless the preset sets an effort, and null leaves effort to the CLI; other providers ignore it",
 );
 pub(crate) const SETTINGS_ORPHAN_CLEANUP_DAYS: KeySpec = KeySpec::new(
     "orphanCleanupDays",
