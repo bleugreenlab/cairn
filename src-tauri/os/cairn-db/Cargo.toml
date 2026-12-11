@@ -43,7 +43,7 @@ tantivy = "0.26.1"
 # root-map mutations until pager commit, clear pending reads on teardown;
 # CAIRN-3838) and the Rust binding's `Connection::set_query_timeout` and
 # `Connection::interrupt`, which LocalDb's pooled-read bound needs.
-turso = { git = "https://github.com/bleugreen/turso", rev = "1c3ccc2fd9a4ff51f1eb302aea0239f2c4ee8ced", default-features = false }
+turso = { git = "https://github.com/bleugreen/turso", rev = "57a84cb22132f1868dd5e0a4199249a000f2b2af", default-features = false }
 # Scratch dirs for `migrated_test_db` and the content store. A NORMAL dep (not
 # dev-only) because the `test-utils`-gated `migrated_test_db` helper is compiled
 # into cross-crate test-utils builds where dev-deps are absent (mirrors cairn-codec).
