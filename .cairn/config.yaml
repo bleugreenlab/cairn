@@ -869,6 +869,11 @@ checks:
   # impact names only what can change its verdict, like `lint`'s: the Rust
   # sources and what they embed, and check-rust.ts's own import closure, not
   # all of scripts/, which would buy a workspace compile for any script edit.
+  # Linux only (tenet 1525). Clippy's findings depend on cfg and on type widths
+  # (st_mode is u32 on Linux, u16 on macOS), so a branch verdict counts only
+  # from Linux, the platform whose main rows are its baseline; a macOS pass
+  # once stood in for a Linux red (cairn/9002). The baseline lookup admits only
+  # rows from verdictPlatforms. macOS is linted on main by rust-lint-macos.
   rust-lint:
     command: bun run check:rust
     executor:
@@ -877,7 +882,6 @@ checks:
       - rust
     verdictPlatforms:
     - linux
-    - macos
     when: review
     mainCadence:
       platforms:
@@ -901,6 +905,70 @@ checks:
     - scripts/lib/*.sudoers-command
     # check-rust.ts and its import closure: the scripts that decide the verdict,
     # held whole by input-reads.test.ts.
+    - scripts/check-rust.ts
+    - scripts/rust-cache-env.ts
+    - scripts/lib/adapters/clippy.ts
+    - scripts/lib/cache-home.ts
+    - scripts/lib/check-base.ts
+    - scripts/lib/extra-inputs.ts
+    - scripts/lib/findings.ts
+    - scripts/lib/lane-phases.ts
+    - scripts/lib/lint-baseline.ts
+    - scripts/lib/lint-report.ts
+    - scripts/lib/plan-audit.ts
+    - scripts/lib/rust-cfg-test.ts
+    - scripts/lib/rust-compile-report.ts
+    - scripts/lib/rust-lint-result.ts
+    - scripts/lib/rust-process-outcome.ts
+    - scripts/lib/rust-related.ts
+    - scripts/lib/skip-ledger.ts
+    - scripts/lib/source-scans.ts
+    - scripts/lib/static-reads.ts
+    - scripts/lib/structured-test-result.ts
+    - scripts/lib/vitest-failures.ts
+    - scripts/lib/workspace-hack.ts
+    - package.json
+    - bun.lock
+  # Main's strict clippy on macOS (tenet 1525), so code only macOS compiles
+  # (the security-key approval commands, for one) is linted somewhere; a
+  # macOS-only finding reds main after the merge and is attributed there, as
+  # executor-windows-check does for Windows. A check of its own, not a macOS
+  # lane of rust-lint: each mainCadence platform must be a verdict platform,
+  # and rust-lint's branch verdict is Linux-only. Its rows sit under this name,
+  # so they are never rust-lint's baseline. It subtracts no base
+  # (BASE_SUBTRACTING_CHECKS), so CAIRN_CHECK_RAW makes its whole-tree verdict
+  # explicit rather than resting on an absent transport. The impact is
+  # rust-lint's, held whole by input-reads.test.ts.
+  # `cairn check run rust-lint-macos --branch <ref>` answers a branch.
+  rust-lint-macos:
+    command: CAIRN_CHECK_RAW=1 bun run check:rust
+    executor:
+      os: macos
+      requiredToolchains:
+      - bun
+      - rust
+    verdictPlatforms:
+    - macos
+    when: main
+    mainCadence:
+      platforms:
+      - macos
+      notify: testing
+    impact:
+    - src-tauri/**/*.rs
+    - src-tauri/**/Cargo.toml
+    - src-tauri/Cargo.lock
+    - src-tauri/.cargo/**
+    - src-tauri/rust-toolchain*
+    - rust-toolchain*
+    - src-tauri/turso_migrations/**
+    - src-tauri/os/cairn-core/tests/fixtures/**
+    - src-tauri/os/cairn-core/src/embeddings/vibe_axes.json
+    - src-tauri/packs/**
+    - scripts/cache-wrapper.sh
+    - scripts/check-runner-isolation.sh
+    - scripts/setup-self-hosted-runner-*
+    - scripts/lib/*.sudoers-command
     - scripts/check-rust.ts
     - scripts/rust-cache-env.ts
     - scripts/lib/adapters/clippy.ts

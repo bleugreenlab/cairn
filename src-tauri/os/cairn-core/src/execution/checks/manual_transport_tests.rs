@@ -297,7 +297,8 @@ fn lint_entry(env: &[(String, String)], parser: &str) -> serde_json::Value {
 
 /// A recorded lint row under `check`'s key at `baseline`'s base, written by
 /// `parser`. Rows of one key differ by environment, so each parser's row
-/// takes its own.
+/// takes its own. It ran on the runner's platform, the verdict platform of a
+/// check that declares none.
 fn lint_row(baseline: &serde_json::Value, check: &str, parser: &str, findings: &[&str]) -> String {
     let document = serde_json::json!({
         "schemaVersion": 1, "parser": parser, "complete": true, "selection": "unknown",
@@ -306,10 +307,11 @@ fn lint_row(baseline: &serde_json::Value, check: &str, parser: &str, findings: &
     });
     format!(
         "INSERT INTO check_result_cache(project_id, tree_hash, input_hash, check_name, environment_fingerprint,
-                 exit_code, passed, output_tail, duration_ms, ran_at, target_results_json)
-             VALUES ('project-a', '{tree}', '{input}', '{check}', 'env-{parser}', 1, 0, '', 1, 1, '{document}');",
+                 exit_code, passed, output_tail, duration_ms, ran_at, target_results_json, verdict_platform)
+             VALUES ('project-a', '{tree}', '{input}', '{check}', 'env-{parser}', 1, 0, '', 1, 1, '{document}', '{platform}');",
         tree = baseline["tree"].as_str().unwrap(),
         input = baseline["inputHash"].as_str().unwrap(),
+        platform = crate::execution::check_identity::gating_platform(),
     )
 }
 
@@ -490,10 +492,11 @@ async fn a_branch_lint_lane_carries_its_fork_points_recorded_findings() {
     .to_string();
     let insert = format!(
         "INSERT INTO check_result_cache(project_id, tree_hash, input_hash, check_name, exit_code, passed,
-                 output_tail, duration_ms, ran_at, target_results_json)
-             VALUES ('project-a', '{tree}', '{input}', 'lint', 1, 0, '', 1, 1, '{document}');",
+                 output_tail, duration_ms, ran_at, target_results_json, verdict_platform)
+             VALUES ('project-a', '{tree}', '{input}', 'lint', 1, 0, '', 1, 1, '{document}', '{platform}');",
         tree = missing["tree"].as_str().unwrap(),
         input = missing["inputHash"].as_str().unwrap(),
+        platform = crate::execution::check_identity::gating_platform(),
     );
     db.execute_script(&insert).await.unwrap();
 

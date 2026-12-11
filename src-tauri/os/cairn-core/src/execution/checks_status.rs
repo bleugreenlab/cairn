@@ -7257,12 +7257,13 @@ mod moved_wave_projection_tests {
         });
         f.db.execute(
             "INSERT INTO check_result_cache(project_id, tree_hash, input_hash, check_name, exit_code, passed,
-                     output_tail, duration_ms, ran_at, target_results_json)
-                 VALUES ('project-a', ?1, ?2, 'lint', 1, 0, '', 1, 1, ?3)",
+                     output_tail, duration_ms, ran_at, target_results_json, verdict_platform)
+                 VALUES ('project-a', ?1, ?2, 'lint', 1, 0, '', 1, 1, ?3, ?4)",
             (
                 lint.tree.clone(),
                 lint.input_hash.clone(),
                 document.to_string(),
+                crate::execution::check_identity::gating_platform().to_string(),
             ),
         )
         .await

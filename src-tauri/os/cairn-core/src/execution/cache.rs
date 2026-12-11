@@ -174,11 +174,19 @@ fn passing_row_sql() -> String {
 }
 
 /// The newest recorded finding set a lint result `parser` wrote carries for one
-/// `(check, input hash)` lane, in any environment and of either verdict: the
-/// set describes the tree, not the verdict computed from it, so a branch run's
-/// red over its base and main's own whole-tree red record the same set for the
-/// same inputs. A row that recorded no set (written before sets were, or past
-/// the cap) is passed over rather than read as an empty one.
+/// `(check, input hash)` lane, of either verdict: the set describes the tree,
+/// not the verdict computed from it, so a branch run's red over its base and
+/// main's own whole-tree red record the same set for the same inputs. A row
+/// that recorded no set (written before sets were, or past the cap) is passed
+/// over rather than read as an empty one.
+///
+/// Only rows executed on one of `verdict_platforms` count, the platforms whose
+/// answer is the check's verdict (tenet 1525). The input hash names the
+/// orchestrator's platform, not the executor's, so a main lane on another
+/// platform shares the key, and a finding that compiles only there (a cfg, a
+/// type alias of a different width) would otherwise reach the subtraction. A
+/// row with no recorded platform is not a baseline; nor is anything when
+/// `verdict_platforms` is empty.
 ///
 /// `workspace_provenance` admits only rows whose known Workspace provenance
 /// names this project, so neither an InTree nor a legacy row of unknown
@@ -189,38 +197,45 @@ pub(crate) fn latest_lint_tree_findings(
     check_name: &str,
     parser: &str,
     input_hash: &str,
+    verdict_platforms: &[String],
     workspace_provenance: bool,
 ) -> Result<Option<Vec<String>>, String> {
     use crate::execution::check_parsers::ParsedCheckResult;
-    let keys = (
-        project_id.to_string(),
-        check_name.to_string(),
-        input_hash.to_string(),
+    if verdict_platforms.is_empty() {
+        return Ok(None);
+    }
+    let mut values: Vec<Value> = vec![
+        Value::Text(project_id.to_string()),
+        Value::Text(check_name.to_string()),
+        Value::Text(input_hash.to_string()),
+    ];
+    values.extend(
+        verdict_platforms
+            .iter()
+            .map(|platform| Value::Text(platform.clone())),
+    );
+    let sql = format!(
+        "SELECT target_results_json
+           FROM check_result_cache INDEXED BY {CHECK_RESULT_CACHE_KEY_INDEX}
+          WHERE project_id = ?1 AND check_name = ?2 AND input_hash = ?3
+            AND verdict_platform IN ({})
+            AND {} AND failure_kind IS NULL AND target_results_json IS NOT NULL
+            {}
+          ORDER BY ran_at DESC",
+        numbered_placeholders(4, verdict_platforms.len()),
+        RowFamily::Verdict.predicate("row_family"),
+        if workspace_provenance {
+            "AND config_source = 'workspace' AND config_project_id = ?1"
+        } else {
+            ""
+        },
     );
     let documents: Vec<String> = run_checkpoint_cache_db(async move {
         db.read(|conn| {
-            let keys = keys.clone();
+            let sql = sql.clone();
+            let values = values.clone();
             Box::pin(async move {
-                let sql = format!(
-                    "SELECT target_results_json
-                       FROM check_result_cache INDEXED BY {CHECK_RESULT_CACHE_KEY_INDEX}
-                      WHERE project_id = ?1 AND check_name = ?2 AND input_hash = ?3
-                        AND {} AND failure_kind IS NULL AND target_results_json IS NOT NULL
-                        {}
-                      ORDER BY ran_at DESC",
-                    RowFamily::Verdict.predicate("row_family"),
-                    if workspace_provenance {
-                        "AND config_source = 'workspace' AND config_project_id = ?1"
-                    } else {
-                        ""
-                    },
-                );
-                let mut rows = conn
-                    .query(
-                        &sql,
-                        params![keys.0.as_str(), keys.1.as_str(), keys.2.as_str()],
-                    )
-                    .await?;
+                let mut rows = conn.query(&sql, values).await?;
                 let mut out = Vec::new();
                 while let Some(row) = rows.next().await? {
                     out.push(row.text(0)?);

@@ -272,6 +272,10 @@ pub(crate) fn lint_baseline_for<'n>(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LintBaselineKeys {
     entries: LintBaselines,
+    /// Each entry's verdict platforms under the definition that governs the
+    /// base, keyed like `entries`: only a row executed on one of them is the
+    /// base's set (tenet 1525). An entry already naming an absence has none.
+    platforms: BTreeMap<&'static str, Vec<String>>,
     workspace: bool,
     /// Every read the keys took succeeded, so they are a fact about the base
     /// commit and its governing definition rather than about this attempt,
@@ -300,6 +304,7 @@ pub(crate) fn lint_baseline_keys<'n>(
         // Nothing was read, so nothing can have failed.
         return Some(LintBaselineKeys {
             entries: LintBaselines::OwnBase,
+            platforms: BTreeMap::new(),
             workspace,
             complete: true,
         });
@@ -312,6 +317,7 @@ pub(crate) fn lint_baseline_keys<'n>(
                 .filter_map(|name| Some((finding_set_parser(name)?, template.clone())))
                 .collect(),
         ),
+        platforms: BTreeMap::new(),
         workspace,
         complete: false,
     };
@@ -378,8 +384,20 @@ pub(crate) fn lint_baseline_keys<'n>(
             })
             .collect(),
     );
+    let platforms = subtracting
+        .iter()
+        .filter_map(|name| {
+            let parser = finding_set_parser(name)?;
+            let check = base.checks.get(*name)?;
+            Some((
+                parser,
+                crate::execution::check_identity::verdict_platforms(check),
+            ))
+        })
+        .collect();
     Some(LintBaselineKeys {
         entries: keyed,
+        platforms,
         workspace,
         complete: entries.is_some() && !blobs.any_failed(),
     })
@@ -413,6 +431,7 @@ pub(crate) fn with_recorded_findings(
                 project_id,
                 check_name,
                 parser,
+                keys.platforms.get(parser).map_or(&[][..], Vec::as_slice),
                 keys.workspace,
             );
         }
@@ -512,14 +531,16 @@ fn base_key(
 }
 
 /// Fill a keyed entry with the base's recorded finding set, read from rows
-/// `parser` wrote under `check_name`, or name in `missing` why there is none.
-/// Returns `false` when the store could not be read.
+/// `parser` wrote under `check_name` on one of `verdict_platforms`, or name in
+/// `missing` why there is none. Returns `false` when the store could not be
+/// read.
 fn record_set(
     transport: &mut LintBaselineTransport,
     db: Arc<LocalDb>,
     project_id: &str,
     check_name: &str,
     parser: &str,
+    verdict_platforms: &[String],
     workspace: bool,
 ) -> bool {
     if transport.missing.is_some() {
@@ -531,6 +552,7 @@ fn record_set(
         check_name,
         parser,
         &transport.input_hash,
+        verdict_platforms,
         workspace,
     ) {
         Ok(Some(fingerprints)) => {
@@ -539,7 +561,8 @@ fn record_set(
         }
         Ok(None) => {
             transport.missing = Some(format!(
-                "no recorded `{parser}` result carries a finding set for its inputs"
+                "no recorded `{parser}` result from a verdict platform ({}) carries a finding set for its inputs",
+                verdict_platforms.join(", ")
             ));
             true
         }
@@ -629,6 +652,115 @@ mod tests {
             );
         }
         assert_eq!(lint_baseline_for(&source, db, "p", ["rust-tests"]), None);
+    }
+
+    /// A recorded lint row for `check_name` at `input_hash`, executed on
+    /// `platform` (NULL when `None`) at `ran_at`.
+    async fn record_row(
+        db: &LocalDb,
+        (check_name, parser): (&str, &str),
+        input_hash: &str,
+        platform: Option<&str>,
+        ran_at: i64,
+        findings: &[&str],
+    ) {
+        let document = serde_json::json!({
+            "schemaVersion": 1, "parser": parser, "complete": true, "selection": "unknown",
+            "passed": 0, "failed": findings.len(), "skipped": 0, "failures": [],
+            "lintFindings": { "tree": findings }
+        });
+        db.execute(
+            "INSERT INTO check_result_cache(project_id, tree_hash, input_hash, check_name,
+                     environment_fingerprint, exit_code, passed, output_tail, duration_ms, ran_at,
+                     target_results_json, verdict_platform)
+                 VALUES ('project-a', 't', ?1, ?2, ?3, 1, 0, '', 1, ?4, ?5, ?6)",
+            (
+                input_hash.to_string(),
+                check_name.to_string(),
+                format!("env-{}", platform.unwrap_or("none")),
+                ran_at,
+                document.to_string(),
+                platform.map(str::to_string),
+            ),
+        )
+        .await
+        .unwrap();
+    }
+
+    fn keyed(input_hash: &str) -> LintBaselineTransport {
+        LintBaselineTransport {
+            missing: None,
+            ..entry(input_hash)
+        }
+    }
+
+    fn platforms(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    /// Tenet 1525: a base's set is read only from rows executed on the check's
+    /// verdict platforms. The input hash names the orchestrator's platform, so
+    /// main's macOS rust-lint row shares the Linux row's key; it is never the
+    /// Linux base even when newer, and without a Linux row the base is a named
+    /// absence, not the macOS set. eslint, trusting both platforms, still
+    /// takes the newest of them.
+    #[tokio::test]
+    async fn the_base_set_comes_only_from_the_checks_verdict_platforms() {
+        let db = crate::execution::cache::testing::cache_db().await;
+        let rust = ("rust-lint", RUST_LINT_PARSER);
+        let eslint = ("lint", ESLINT_PARSER);
+        record_row(&db, rust, "r", Some("linux"), 1, &["clippy|linux-only"]).await;
+        record_row(&db, rust, "r", Some("macos"), 2, &["clippy|macos-only"]).await;
+        record_row(&db, rust, "r", None, 3, &["clippy|unknown"]).await;
+        record_row(
+            &db,
+            rust,
+            "mac-only",
+            Some("macos"),
+            1,
+            &["clippy|macos-only"],
+        )
+        .await;
+        record_row(&db, eslint, "e", Some("linux"), 1, &["eslint|linux"]).await;
+        record_row(&db, eslint, "e", Some("macos"), 2, &["eslint|macos"]).await;
+
+        let read = |rust_input: &str| {
+            let keys = LintBaselineKeys {
+                entries: LintBaselines::of([
+                    ("rust-lint", keyed(rust_input)),
+                    ("lint", keyed("e")),
+                ]),
+                platforms: BTreeMap::from([
+                    (RUST_LINT_PARSER, platforms(&["linux"])),
+                    (ESLINT_PARSER, platforms(&["linux", "macos"])),
+                ]),
+                workspace: false,
+                complete: true,
+            };
+            with_recorded_findings(&keys, db.clone(), "project-a").unwrap()
+        };
+
+        let found = read("r");
+        assert_eq!(
+            found.for_check("rust-lint").unwrap().fingerprints,
+            Some(vec!["clippy|linux-only".to_string()]),
+            "the Linux row, not the newer macOS or platformless one"
+        );
+        assert_eq!(
+            found.for_check("lint").unwrap().fingerprints,
+            Some(vec!["eslint|macos".to_string()]),
+            "eslint trusts both platforms, so its newest row stands"
+        );
+
+        let absent = read("mac-only");
+        let rust_entry = absent.for_check("rust-lint").unwrap();
+        assert_eq!(rust_entry.fingerprints, None);
+        assert_eq!(
+            rust_entry.missing.as_deref(),
+            Some(
+                "no recorded `rust-lint` result from a verdict platform (linux) carries a finding set for its inputs"
+            )
+        );
     }
 
     /// Each entry is found by its parser, so no two subtracting checks may
