@@ -94,9 +94,17 @@ pub async fn update_with_lifecycle(
     {
         crate::node_scratch::lifecycle::close_for_thread(orch, &outcome.thread.id).await;
         crate::scratch::residences::end_thread(orch, db, &outcome.thread.id).await;
+        crate::mcp::handlers::planning::moot_forwards_of_closed_thread(
+            orch,
+            db,
+            &outcome.thread.id,
+        )
+        .await;
         for (_, child) in &outcome.closed_children {
             crate::node_scratch::lifecycle::close_for_thread(orch, &child.id).await;
             crate::scratch::residences::end_thread(orch, db, &child.id).await;
+            crate::mcp::handlers::planning::moot_forwards_of_closed_thread(orch, db, &child.id)
+                .await;
         }
     }
     // Reopening is the reversal a held delivery (a rebuild firing a closed
@@ -371,9 +379,12 @@ pub async fn create_with_admission(
         // A thread whose pin did not land would run its first turn on the
         // provider its model's name implies, so it is not left behind.
         if let Err(error) = seated {
+            // A thread created a moment ago has asked nothing, so no forward
+            // of its questions can be open.
             if let Err(cleanup) = delete(
                 db,
                 orch.services.emitter.as_ref(),
+                &orch.process_state,
                 &thread.id,
                 &orch.anon_device_manager.device_id(),
             )
@@ -768,24 +779,27 @@ pub async fn update(db: &LocalDb, input: UpdateThread) -> Result<ThreadUpdate, C
 /// runtime ON DELETE cascades.
 ///
 /// `emitter` announces the tenets the deletion removed; the caller announces
-/// the thread itself. Returns whether endorsements were released; the caller
-/// settles the queue after commit.
+/// the thread itself. Returns whether endorsements were released, for the
+/// caller to settle the queue after commit, and the parent's forwards of a
+/// deleted child's questions, closed as moot here, for the caller to deliver.
 pub async fn delete(
     db: &LocalDb,
     emitter: &dyn crate::services::EventEmitter,
+    process_state: &std::sync::Arc<crate::agent_process::process::AgentProcessState>,
     id: &str,
     device_id: &str,
-) -> Result<bool, CairnError> {
+) -> Result<(bool, crate::mcp::handlers::planning::MootedForwards), CairnError> {
     let id = id.to_string();
     let device_id = device_id.to_string();
     let now = chrono::Utc::now().timestamp();
     // A parent's child threads go with it, and the whole owned subtree is one
     // transaction: a refusal anywhere in it (a tenet carrying a verdict) leaves
     // every thread and record in place, and a child is never orphaned.
-    let (deleted, released_tenets, released_endorsements) = db
+    let (deleted, released_tenets, released_endorsements, forwards) = db
         .write(|conn| {
             let id = id.clone();
             let device_id = device_id.clone();
+            let process_state = process_state.clone();
             Box::pin(async move {
                 // The same structural write a child's create or close makes, so
                 // a child created concurrently conflicts with this delete rather
@@ -802,6 +816,19 @@ pub async fn delete(
                     .transpose()?
                     .flatten();
                 touch_hierarchy_conn(conn, parent.as_deref().unwrap_or(&id)).await?;
+                // Before its rows go, so each mooted forward can still name
+                // the question it forwarded.
+                let forwards = if parent.is_some() {
+                    crate::mcp::handlers::planning::moot_forwards_of_deleted_thread_conn(
+                        conn,
+                        &id,
+                        now,
+                        &process_state,
+                    )
+                    .await?
+                } else {
+                    crate::mcp::handlers::planning::MootedForwards::default()
+                };
                 let mut rows = conn
                     .query(
                         "SELECT id FROM threads WHERE parent_thread_id = ?1",
@@ -823,7 +850,7 @@ pub async fn delete(
                     released_tenets.push(tenets);
                     released_endorsements |= endorsements;
                 }
-                Ok((deleted, released_tenets, released_endorsements))
+                Ok((deleted, released_tenets, released_endorsements, forwards))
             })
         })
         .await
@@ -836,7 +863,7 @@ pub async fn delete(
             tracing::error!(thread_id = %thread, %error, "failed to remove deleted thread database");
         }
     }
-    Ok(released_endorsements)
+    Ok((released_endorsements, forwards))
 }
 
 /// Delete one thread's row and the rows it owns, inside the caller's
@@ -1257,9 +1284,10 @@ mod tests {
         update(&db, status(first.id.clone(), Active)).await.unwrap();
         assert_eq!(state(first.id.clone()).await, Active);
 
-        delete(
+        let _ = delete(
             &db,
             &crate::services::testing::CapturingEmitter::default(),
+            &std::sync::Arc::default(),
             &parent.id,
             "device",
         )
@@ -1301,6 +1329,7 @@ mod tests {
         let refused = delete(
             &db,
             &crate::services::testing::CapturingEmitter::default(),
+            &std::sync::Arc::default(),
             &parent.id,
             "device",
         )
@@ -1336,9 +1365,10 @@ mod tests {
                 .await
                 .unwrap();
             let emitter = crate::services::testing::CapturingEmitter::default();
+            let process_state = std::sync::Arc::default();
             let (created, deleted) = tokio::join!(
                 create(&db, child("project-a", &parent, "racer")),
-                delete(&db, &emitter, &parent.id, "device"),
+                delete(&db, &emitter, &process_state, &parent.id, "device"),
             );
             let orphans = db
                 .query_opt_text(
@@ -1515,9 +1545,10 @@ mod tests {
 
         let deleted = create(&db, unnamed("project-a")).await.unwrap();
         assert_eq!(deleted.name, "thread-3");
-        delete(
+        let _ = delete(
             &db,
             &crate::services::testing::CapturingEmitter::new(),
+            &std::sync::Arc::default(),
             &deleted.id,
             "test-device",
         )
@@ -1996,14 +2027,18 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(delete(
-            &db,
-            &crate::services::testing::CapturingEmitter::new(),
-            &thread.id,
-            "test-device",
-        )
-        .await
-        .unwrap());
+        assert!(
+            delete(
+                &db,
+                &crate::services::testing::CapturingEmitter::new(),
+                &std::sync::Arc::default(),
+                &thread.id,
+                "test-device",
+            )
+            .await
+            .unwrap()
+            .0
+        );
         assert_eq!(
             db.query_opt_text(
                 "SELECT ended_by FROM issue_endorsements WHERE issue_id='thread-deleted-work'",

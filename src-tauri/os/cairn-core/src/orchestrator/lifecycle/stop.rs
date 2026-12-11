@@ -1329,19 +1329,22 @@ pub fn stop_job_for_resolution_preserving_run(
 ) -> Result<(), String> {
     let reason = resolution_exit_reason(resolution);
     let (jobs, turns, runs) = run_db_blocking({
-        let dbs = orch.db.clone();
+        let orch = orch.clone();
         let job_id = job_id.to_string();
         move || async move {
-            let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
+            let db = crate::execution::routing::owning_db_for_job(&orch.db, &job_id)
                 .await
                 .map_err(|error| error.to_string())?;
-            db.write(|conn| {
+            let process_state = orch.process_state.clone();
+            let (jobs, turns, runs, forwards) = db.write(|conn| {
                 let job_id = job_id.clone();
+                let process_state = process_state.clone();
                 Box::pin(async move {
                     let mut jobs = find_descendant_job_ids(conn, &job_id).await?;
                     jobs.push(job_id);
                     let mut turns = Vec::new();
                     let mut runs = Vec::new();
+                    let mut forwards = crate::mcp::handlers::planning::MootedForwards::default();
                     let now = chrono::Utc::now().timestamp();
                     for job in &jobs {
                         let mut rows = conn.query(
@@ -1360,14 +1363,15 @@ pub fn stop_job_for_resolution_preserving_run(
                         ).await?;
                         while let Some(row) = rows.next().await? { runs.push(row.text(0)?); }
                         drop(rows);
-                        crate::mcp::handlers::planning::withdraw_job_prompts_conn(
+                        let (_, mooted) = crate::mcp::handlers::planning::withdraw_job_prompts_conn(
                             conn, job,
                             match resolution {
                                 crate::transitions::Resolution::Merged => crate::mcp::handlers::permission::WithdrawalCause::IssueMerged,
                                 crate::transitions::Resolution::Closed => crate::mcp::handlers::permission::WithdrawalCause::IssueClosed,
                                 crate::transitions::Resolution::Done => crate::mcp::handlers::permission::WithdrawalCause::IssueDone,
-                            }, now,
+                            }, now, &process_state,
                         ).await?;
+                        forwards.extend(mooted);
                         let mut rows = conn.query(
                             "UPDATE turns SET state = 'cancelled', end_reason = ?2, ended_at = ?3, updated_at = ?3
                              WHERE job_id = ?1 AND state IN ('pending', 'running', 'yielded')
@@ -1419,9 +1423,11 @@ pub fn stop_job_for_resolution_preserving_run(
                             .await?;
                     }
                     conn.on_commit(cairn_db::admission_hint::evidence_changed);
-                    Ok((jobs, turns, runs))
+                    Ok((jobs, turns, runs, forwards))
                 })
-            }).await.map_err(|error| error.to_string())
+            }).await.map_err(|error| error.to_string())?;
+            forwards.deliver(&orch, &db).await;
+            Ok((jobs, turns, runs))
         }
     })?;
     let mut errors = Vec::new();
@@ -1616,57 +1622,63 @@ pub(crate) fn cancel_open_input_and_live_turns_for_job(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let claimed_turns = serde_json::to_string(&orch.terminal_completion_turn_ids())
         .map_err(|error| error.to_string())?;
-    let dbs = orch.db.clone();
+    let orch = orch.clone();
     let job_id = job_id.to_string();
     run_db_blocking(move || async move {
-        let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
+        let db = crate::execution::routing::owning_db_for_job(&orch.db, &job_id)
             .await
             .map_err(|e| e.to_string())?;
-        db.write(|conn| {
-            let job_id = job_id.clone();
-            let claimed_turns = claimed_turns.clone();
-            Box::pin(async move {
-                let now = chrono::Utc::now().timestamp();
-                crate::mcp::handlers::planning::withdraw_job_prompts_conn(
-                    conn,
-                    &job_id,
-                    crate::mcp::handlers::permission::WithdrawalCause::OperatorStop,
-                    now,
-                )
-                .await?;
-                // A claimed terminal-completion turn is left running, so only
-                // the turns this cancels can stop heading the job as running.
-                let mut rows = conn
-                    .query(
-                        "UPDATE turns
+        let process_state = orch.process_state.clone();
+        let forwards = db
+            .write(|conn| {
+                let job_id = job_id.clone();
+                let claimed_turns = claimed_turns.clone();
+                let process_state = process_state.clone();
+                Box::pin(async move {
+                    let now = chrono::Utc::now().timestamp();
+                    let (_, forwards) = crate::mcp::handlers::planning::withdraw_job_prompts_conn(
+                        conn,
+                        &job_id,
+                        crate::mcp::handlers::permission::WithdrawalCause::OperatorStop,
+                        now,
+                        &process_state,
+                    )
+                    .await?;
+                    // A claimed terminal-completion turn is left running, so only
+                    // the turns this cancels can stop heading the job as running.
+                    let mut rows = conn
+                        .query(
+                            "UPDATE turns
                          SET state = 'cancelled', ended_at = ?1, updated_at = ?1
                          WHERE job_id = ?2 AND state IN ('pending', 'running', 'yielded')
                            AND id NOT IN (SELECT value FROM json_each(?3))
                          RETURNING id",
-                        (now, job_id.as_str(), claimed_turns.as_str()),
-                    )
-                    .await?;
-                let mut cancelled = Vec::new();
-                while let Some(row) = rows.next().await? {
-                    cancelled.push(row.text(0)?);
-                }
-                drop(rows);
-                cancelled_turns_written(conn, &cancelled).await?;
-                for turn_id in &cancelled {
-                    let _ = cairn_db::stored_status::jobs::set_head_turn_at(
-                        conn,
-                        turn_id,
-                        cairn_db::stored_status::jobs::HeadTurn::Idle,
-                        now,
-                    )
-                    .await?;
-                }
-                conn.on_commit(cairn_db::admission_hint::evidence_changed);
-                Ok(())
+                            (now, job_id.as_str(), claimed_turns.as_str()),
+                        )
+                        .await?;
+                    let mut cancelled = Vec::new();
+                    while let Some(row) = rows.next().await? {
+                        cancelled.push(row.text(0)?);
+                    }
+                    drop(rows);
+                    cancelled_turns_written(conn, &cancelled).await?;
+                    for turn_id in &cancelled {
+                        let _ = cairn_db::stored_status::jobs::set_head_turn_at(
+                            conn,
+                            turn_id,
+                            cairn_db::stored_status::jobs::HeadTurn::Idle,
+                            now,
+                        )
+                        .await?;
+                    }
+                    conn.on_commit(cairn_db::admission_hint::evidence_changed);
+                    Ok(forwards)
+                })
             })
-        })
-        .await
-        .map_err(|e| e.to_string())
+            .await
+            .map_err(|e| e.to_string())?;
+        forwards.deliver(&orch, &db).await;
+        Ok(())
     })
 }
 

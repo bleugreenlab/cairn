@@ -769,9 +769,11 @@ pub async fn withdraw_questions(orch: &Orchestrator, job_id: &str) {
     };
     let job_id = job_id.to_string();
     let now = chrono::Utc::now().timestamp();
+    let process_state = orch.process_state.clone();
     let result = db
         .write(move |conn| {
             let job_id = job_id.clone();
+            let process_state = process_state.clone();
             Box::pin(async move {
                 let mut rows = conn
                     .query(
@@ -785,21 +787,25 @@ pub async fn withdraw_questions(orch: &Orchestrator, job_id: &str) {
                     ids.push(row.text(0)?);
                 }
                 drop(rows);
+                let mut forwards = crate::mcp::handlers::planning::MootedForwards::default();
                 for id in &ids {
-                    crate::mcp::handlers::planning::withdraw_prompt_conn(
+                    let (_, mooted) = crate::mcp::handlers::planning::withdraw_prompt_conn(
                         conn,
                         id,
                         crate::mcp::handlers::permission::WithdrawalCause::OperatorStop,
                         now,
+                        &process_state,
                     )
                     .await?;
+                    forwards.extend(mooted);
                 }
-                Ok(ids)
+                Ok((ids, forwards))
             })
         })
         .await;
     match result {
-        Ok(ids) => {
+        Ok((ids, forwards)) => {
+            forwards.deliver(orch, &db).await;
             for id in ids {
                 let change = crate::notify::prompt_db_change_for_id(&db, &id, "update").await;
                 let _ = orch.services.emitter.emit("db-change", change);

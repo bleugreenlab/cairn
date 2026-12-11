@@ -569,3 +569,282 @@ async fn an_answer_to_the_forward_wakes_the_parent_and_leaves_the_child_waiting(
         "{told:?}"
     );
 }
+
+/// The child asks, its parent forwards the question to the operator, and the
+/// parent's turn holds the forward: the child's question URI and prompt id,
+/// then the forward's.
+async fn forwarded_question(tree: &Tree) -> (String, String, String, String) {
+    let orch = &tree.orch;
+    open_parent_turn(tree).await;
+    let child_q = asked_uri(
+        &ask(
+            orch,
+            "run-latency",
+            CHILD,
+            question("Which percentile?", None),
+        )
+        .await,
+    );
+    let child_prompt = prompt_of(orch, &tree.child_session, "q-1").await;
+    let forward_q = asked_uri(
+        &ask(
+            orch,
+            &tree.parent_run,
+            PARENT,
+            question(
+                "The latency child asks which percentile to drive.",
+                Some(&child_q),
+            ),
+        )
+        .await,
+    );
+    pin_parent_questions(tree).await;
+    let forward_prompt = prompt_of(orch, &tree.parent_session, "q-1").await;
+    assert_eq!(
+        operator_lists(orch, &forward_prompt).await,
+        1,
+        "the forward waits on the operator"
+    );
+    (child_q, child_prompt, forward_q, forward_prompt)
+}
+
+/// Whether the operator's open questions list `prompt`.
+async fn operator_lists(orch: &Orchestrator, prompt: &str) -> i64 {
+    int(
+        orch,
+        format!(
+            "SELECT COUNT(*) FROM operator_notifications \
+             WHERE kind = 'question' AND source_id = '{prompt}' AND cause_open = 1"
+        ),
+    )
+    .await
+    .unwrap()
+}
+
+/// What the parent was told about its forward `forward_q`.
+async fn told_of(tree: &Tree, forward_q: &str) -> Vec<String> {
+    told_parent(tree)
+        .await
+        .into_iter()
+        .filter(|message| message.contains(forward_q))
+        .collect()
+}
+
+/// The forward closed as moot with a note naming the child's question and how
+/// it ended, left the operator's open questions, and its parent was told once.
+async fn assert_forward_mooted(
+    tree: &Tree,
+    child_q: &str,
+    forward_q: &str,
+    forward_prompt: &str,
+    ending: &str,
+) {
+    let orch = &tree.orch;
+    let stored = text(
+        orch,
+        format!("SELECT response FROM prompts WHERE id = '{forward_prompt}'"),
+    )
+    .await
+    .unwrap();
+    assert!(stored.contains(r#""form":"moot""#), "{stored}");
+    assert_eq!(operator_lists(orch, forward_prompt).await, 0);
+    let told = told_of(tree, forward_q).await;
+    assert_eq!(told.len(), 1, "the parent is told once: {told:?}");
+    assert!(
+        told[0].contains("was closed as moot by Cairn")
+            && told[0].contains(&format!("it forwards {child_q}, {ending}"))
+            && !told[0].contains("which is still open"),
+        "{told:?}"
+    );
+}
+
+/// Deleting the child takes its questions with it and moots the parent's
+/// open forward, which still names the question it forwarded.
+#[tokio::test]
+async fn deleting_the_child_thread_moots_the_parents_forward() {
+    let tree = tree().await;
+    let (child_q, _, forward_q, forward_prompt) = forwarded_question(&tree).await;
+
+    apply(&tree.orch, &change_item(CHILD, ChangeMode::Delete, None))
+        .await
+        .unwrap();
+    assert_forward_mooted(
+        &tree,
+        &child_q,
+        &forward_q,
+        &forward_prompt,
+        "and the child thread that asked it was deleted with its questions",
+    )
+    .await;
+}
+
+/// The child withdrawing its question moots the parent's open forward, and the
+/// parent can no longer answer the child's question.
+#[tokio::test]
+async fn the_child_withdrawing_its_question_moots_the_parents_forward() {
+    let tree = tree().await;
+    let orch = &tree.orch;
+    let (child_q, _, forward_q, forward_prompt) = forwarded_question(&tree).await;
+
+    let withdrew = apply_as_run(
+        orch,
+        &change_item(
+            &child_q,
+            ChangeMode::Patch,
+            Some(serde_json::json!({"withdraw": true})),
+        ),
+        "run-latency",
+    )
+    .await
+    .unwrap();
+    assert!(
+        withdrew.contains("your parent's forward of it to the operator closed as moot"),
+        "{withdrew}"
+    );
+    assert_forward_mooted(
+        &tree,
+        &child_q,
+        &forward_q,
+        &forward_prompt,
+        "which was withdrawn before anyone answered it (its asker withdrew it)",
+    )
+    .await;
+
+    let late = apply_as_run(
+        orch,
+        &change_item(
+            &child_q,
+            ChangeMode::Patch,
+            Some(serde_json::json!({"answer": "Drive p95."})),
+        ),
+        &tree.parent_run,
+    )
+    .await;
+    assert!(
+        format!("{late:?}").contains("withdrawn before it was answered"),
+        "{late:?}"
+    );
+}
+
+/// Stopping the child withdraws its blocking question, which moots the
+/// parent's open forward of it.
+#[tokio::test]
+async fn stopping_the_child_moots_the_parents_forward() {
+    let tree = tree().await;
+    let orch = &tree.orch;
+    let (child_q, child_prompt, forward_q, forward_prompt) = forwarded_question(&tree).await;
+    let child = &tree.child_session;
+    for sql in [
+        format!("INSERT INTO sessions (id, job_id, created_at, updated_at) VALUES ('s-child', '{child}', 1, 1)"),
+        format!(
+            "INSERT INTO turns (id, session_id, run_id, job_id, sequence, state, start_reason, created_at, updated_at) \
+             VALUES ('t-child', 's-child', 'run-latency', '{child}', 1, 'yielded', 'initial', 1, 1)"
+        ),
+        format!("UPDATE prompts SET background = 0, turn_id = 't-child' WHERE id = '{child_prompt}'"),
+        "UPDATE runs SET status = 'complete' WHERE id = 'run-latency'".to_string(),
+    ] {
+        exec_sql(orch, sql).await;
+    }
+
+    cairn_core::internal::orchestrator::lifecycle::stop_job(orch, child).unwrap();
+    assert!(
+        text(
+            orch,
+            format!("SELECT withdrawn_cause FROM prompts WHERE id = '{child_prompt}'")
+        )
+        .await
+        .is_some(),
+        "the stop withdrew the child's question"
+    );
+    assert_forward_mooted(
+        &tree,
+        &child_q,
+        &forward_q,
+        &forward_prompt,
+        "which was withdrawn before anyone answered it (the operator stopped the work that raised it)",
+    )
+    .await;
+}
+
+/// Closing the child moots the parent's open forward; the child's question
+/// itself stays open with the parent, as a closed thread keeps it.
+#[tokio::test]
+async fn closing_the_child_thread_moots_the_parents_forward() {
+    let tree = tree().await;
+    let orch = &tree.orch;
+    let (child_q, child_prompt, forward_q, forward_prompt) = forwarded_question(&tree).await;
+
+    apply(
+        orch,
+        &change_item(
+            CHILD,
+            ChangeMode::Patch,
+            Some(serde_json::json!({"status": "closed"})),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_forward_mooted(
+        &tree,
+        &child_q,
+        &forward_q,
+        &forward_prompt,
+        "and the child thread that asked it was closed",
+    )
+    .await;
+    assert_eq!(
+        int(
+            orch,
+            format!(
+                "SELECT COUNT(*) FROM prompts WHERE id = '{child_prompt}' \
+                 AND response IS NULL AND withdrawn_at IS NULL"
+            )
+        )
+        .await,
+        Some(1),
+        "the closed child's question stays open with its parent"
+    );
+}
+
+/// A forward the operator answered before the child withdrew its question is
+/// left answered, and the parent hears of it only through that answer.
+#[tokio::test]
+async fn a_forward_answered_before_the_withdrawal_stays_answered() {
+    let tree = tree().await;
+    let orch = &tree.orch;
+    let (child_q, _, forward_q, forward_prompt) = forwarded_question(&tree).await;
+    cairn_core::internal::mcp::handlers::planning::answer_prompt_payload(
+        orch,
+        &forward_prompt,
+        &serde_json::json!({"answer": "Drive p95."}),
+        operator(),
+    )
+    .await
+    .unwrap();
+
+    let withdrew = apply_as_run(
+        orch,
+        &change_item(
+            &child_q,
+            ChangeMode::Patch,
+            Some(serde_json::json!({"withdraw": true})),
+        ),
+        "run-latency",
+    )
+    .await
+    .unwrap();
+    assert!(withdrew.contains("nobody is woken"), "{withdrew}");
+    let stored = text(
+        orch,
+        format!("SELECT response FROM prompts WHERE id = '{forward_prompt}'"),
+    )
+    .await
+    .unwrap();
+    assert!(
+        stored.contains("Drive p95.") && !stored.contains("moot"),
+        "{stored}"
+    );
+    let told = told_of(&tree, &forward_q).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("Drive p95."), "{told:?}");
+}

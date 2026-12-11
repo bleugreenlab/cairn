@@ -315,8 +315,10 @@ async fn withdraw(db: &LocalDb, prompt_id: &str) {
                 &prompt_id,
                 crate::mcp::handlers::permission::WithdrawalCause::OperatorStop,
                 chrono::Utc::now().timestamp(),
+                &crate::agent_process::process::AgentProcessState::default(),
             )
             .await
+            .map(|(withdrew, _)| withdrew)
         })
     })
     .await

@@ -1066,62 +1066,77 @@ async fn record_question_asked_conn(
     Ok(())
 }
 
-/// Withdraw a pending question: it stops being pending everywhere, and a later
-/// answer is refused with `cause` rather than recorded. Reports whether this
-/// call withdrew it (an answered or already-withdrawn row is left alone).
+/// Withdraw a pending question: it stops being pending everywhere, a later
+/// answer is refused with `cause` rather than recorded, and every open forward
+/// of it closes as moot ([`moot_open_forwards_conn`]). Reports whether this
+/// call withdrew it (an answered or already-withdrawn row is left alone) and
+/// the forwards it mooted, for the caller to deliver once this commits.
 pub(crate) async fn withdraw_prompt_conn(
     conn: &cairn_db::storage::TrackedConnection,
     prompt_id: &str,
     cause: WithdrawalCause,
     now: i64,
-) -> DbResult<bool> {
-    let cause = withdrawal_cause_text(cause)?;
+    process_state: &crate::agent_process::process::AgentProcessState,
+) -> DbResult<(bool, MootedForwards)> {
+    let stored_cause = withdrawal_cause_text(cause)?;
     let changed = conn
         .execute(
             "UPDATE prompts SET withdrawn_at = ?2, withdrawn_cause = ?3
               WHERE id = ?1 AND response IS NULL AND withdrawn_at IS NULL",
-            params![prompt_id, now, cause],
+            params![prompt_id, now, stored_cause],
         )
         .await?;
-    if changed > 0 {
-        let _ =
-            cairn_db::stored_status::notifications::question_closed(conn, prompt_id, now).await?;
-        let mut rows = conn
-            .query(
-                "SELECT r.job_id FROM prompts p JOIN runs r ON p.run_id = r.id WHERE p.id = ?1",
-                params![prompt_id],
-            )
-            .await?;
-        let job_id = match rows.next().await? {
-            Some(row) => row.opt_text(0)?,
-            None => None,
-        };
-        drop(rows);
-        if let Some(job_id) = job_id {
-            crate::transitions::outcome::recompute_job_thread_attention_conn(conn, &job_id).await?;
-        }
+    if changed == 0 {
+        return Ok((false, MootedForwards::default()));
     }
-    Ok(changed > 0)
+    let _ = cairn_db::stored_status::notifications::question_closed(conn, prompt_id, now).await?;
+    let mut rows = conn
+        .query(
+            "SELECT r.job_id FROM prompts p JOIN runs r ON p.run_id = r.id WHERE p.id = ?1",
+            params![prompt_id],
+        )
+        .await?;
+    let job_id = match rows.next().await? {
+        Some(row) => row.opt_text(0)?,
+        None => None,
+    };
+    drop(rows);
+    if let Some(job_id) = job_id {
+        crate::transitions::outcome::recompute_job_thread_attention_conn(conn, &job_id).await?;
+    }
+    let forwards = moot_open_forwards_conn(
+        conn,
+        prompt_id,
+        SourceEnding::Withdrawn(cause),
+        ENDED_BY_CAIRN,
+        now,
+        process_state,
+    )
+    .await?;
+    Ok((true, forwards))
 }
 
 /// Withdraw every pending blocking question raised on one of `job_id`'s
-/// turns. A question owned by an MCP wait has no turn and is left to that
-/// wait; a non-blocking question belongs to the job rather than the turn, so
-/// stopping the work leaves it open for whoever continues the job.
+/// turns, mooting each one's open forwards as [`withdraw_prompt_conn`] does. A
+/// question owned by an MCP wait has no turn and is left to that wait; a
+/// non-blocking question belongs to the job rather than the turn, so stopping
+/// the work leaves it (and any forward of it) open for whoever continues the
+/// job. Reports how many it withdrew and the forwards to deliver.
 pub async fn withdraw_job_prompts_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
     cause: WithdrawalCause,
     now: i64,
-) -> DbResult<u64> {
-    let cause = withdrawal_cause_text(cause)?;
+    process_state: &crate::agent_process::process::AgentProcessState,
+) -> DbResult<(u64, MootedForwards)> {
+    let stored_cause = withdrawal_cause_text(cause)?;
     let mut rows = conn
         .query(
             "UPDATE prompts SET withdrawn_at = ?2, withdrawn_cause = ?3
               WHERE response IS NULL AND withdrawn_at IS NULL AND background = 0
                 AND turn_id IN (SELECT id FROM turns WHERE job_id = ?1)
              RETURNING id",
-            params![job_id, now, cause],
+            params![job_id, now, stored_cause],
         )
         .await?;
     let mut ids = Vec::new();
@@ -1129,14 +1144,26 @@ pub async fn withdraw_job_prompts_conn(
         ids.push(row.text(0)?);
     }
     drop(rows);
+    let mut forwards = MootedForwards::default();
     for id in &ids {
         let _ = cairn_db::stored_status::notifications::question_closed(conn, id, now).await?;
+        forwards.extend(
+            moot_open_forwards_conn(
+                conn,
+                id,
+                SourceEnding::Withdrawn(cause),
+                ENDED_BY_CAIRN,
+                now,
+                process_state,
+            )
+            .await?,
+        );
     }
     let withdrawn = ids.len() as u64;
     if withdrawn > 0 {
         crate::transitions::outcome::recompute_job_thread_attention_conn(conn, job_id).await?;
     }
-    Ok(withdrawn)
+    Ok((withdrawn, forwards))
 }
 
 fn withdrawal_cause_text(cause: WithdrawalCause) -> DbResult<String> {
@@ -1943,12 +1970,13 @@ async fn resolve_prompt_impl(
                         now,
                         &process_state,
                         &provenance,
+                        ForwardReminder::IfSourceOpen,
                     )
                     .await?
                     {
                         PromptRecord::Recorded(result) => result,
                         withdrawn @ PromptRecord::Withdrawn(_) => {
-                            return Ok((withdrawn, Vec::new()))
+                            return Ok((withdrawn, MootedForwards::default()))
                         }
                     };
                     // A condition's moot has no surface: its provenance is the
@@ -1964,14 +1992,15 @@ async fn resolve_prompt_impl(
                     // ask once it is resolved, so it closes with it, in this
                     // transaction (tenet 1510).
                     let forwards = if result.duplicate {
-                        Vec::new()
+                        MootedForwards::default()
                     } else {
                         moot_open_forwards_conn(
                             conn,
                             &prompt_id,
-                            result.question_uri.as_deref(),
-                            &resolution,
-                            &rendered,
+                            SourceEnding::Resolved {
+                                resolution: &resolution,
+                                rendered: &rendered,
+                            },
                             &closer,
                             now,
                             &process_state,
@@ -1999,24 +2028,33 @@ async fn resolve_prompt_impl(
         provenance.as_ref(),
     )
     .await;
-    for forward in forwards {
-        deliver_resolution(
-            orch,
-            &owning_db,
-            &forward.prompt_id,
-            forward.resolution,
-            forward.rendered,
-            &forward.questions,
-            &forward.resume,
-            None,
-        )
-        .await;
-    }
+    forwards.deliver(orch, &owning_db).await;
     Ok(outcome)
 }
 
-/// A parent's forward closed as moot because the question it forwards was
-/// resolved directly, committed and still to be delivered to the parent.
+/// Who a forward's parent is told closed it when the question it forwards
+/// ended without anyone resolving it.
+const ENDED_BY_CAIRN: &str = "Cairn";
+
+/// How a question a parent forwarded upward stopped needing the operator.
+#[derive(Clone, Copy)]
+pub(crate) enum SourceEnding<'a> {
+    /// Answered or closed directly; `rendered` is what its asker got.
+    Resolved {
+        resolution: &'a PromptResolution,
+        rendered: &'a str,
+    },
+    /// Withdrawn before anyone answered it.
+    Withdrawn(WithdrawalCause),
+    /// The child thread that asked it was closed. The question itself stays
+    /// open with the parent, which may answer it once the child reopens.
+    ThreadClosed,
+    /// The child thread that asked it was deleted, and the question with it.
+    ThreadDeleted,
+}
+
+/// A parent's forward closed as moot, committed and still to be delivered to
+/// the parent.
 struct MootedForward {
     prompt_id: String,
     resolution: PromptResolution,
@@ -2025,23 +2063,62 @@ struct MootedForward {
     resume: Box<PromptResume>,
 }
 
-/// Close as moot, in the transaction that resolves `source`, every open
-/// question that forwards it upward: the operator answered the child directly
-/// (or the parent did), so there is nothing left to ask him. Each is recorded
-/// through [`record_prompt_response_conn`] like any closure, so the parent is
-/// told of it as of any resolution of its own question, with the answer the
-/// child got.
-#[allow(clippy::too_many_arguments)]
+/// Forwards [`moot_open_forwards_conn`] closed in a transaction. Their parents
+/// are told only by [`MootedForwards::deliver`] after that transaction commits.
+#[must_use = "a mooted forward's parent is told only when it is delivered after the commit"]
+#[derive(Default)]
+pub struct MootedForwards(Vec<MootedForward>);
+
+impl std::fmt::Debug for MootedForwards {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|forward| &forward.prompt_id))
+            .finish()
+    }
+}
+
+impl MootedForwards {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn extend(&mut self, more: MootedForwards) {
+        self.0.extend(more.0);
+    }
+
+    /// Tell each forward's parent, through the path any closure of its own
+    /// question takes. The closures are committed, so nothing here fails them.
+    pub async fn deliver(self, orch: &Orchestrator, owning_db: &crate::storage::LocalDb) {
+        for forward in self.0 {
+            deliver_resolution(
+                orch,
+                owning_db,
+                &forward.prompt_id,
+                forward.resolution,
+                forward.rendered,
+                &forward.questions,
+                &forward.resume,
+                None,
+            )
+            .await;
+        }
+    }
+}
+
+/// The one place a question's ending reaches the forwards of it: close as
+/// moot, in the transaction that ends `source`, every open question that
+/// forwards it upward, with a note naming `source` and how it ended. Each is
+/// recorded through [`record_prompt_response_conn`] like any closure, so the
+/// parent is told of it as of any resolution of its own question, once; a
+/// forward already answered or withdrawn is left as it is.
 async fn moot_open_forwards_conn(
     conn: &cairn_db::storage::TrackedConnection,
     source: &str,
-    source_uri: Option<&str>,
-    resolution: &PromptResolution,
-    rendered: &str,
+    ending: SourceEnding<'_>,
     closer: &str,
     now: i64,
     process_state: &crate::agent_process::process::AgentProcessState,
-) -> DbResult<Vec<MootedForward>> {
+) -> DbResult<MootedForwards> {
     let mut rows = conn
         .query(
             "SELECT id FROM prompts
@@ -2056,16 +2133,33 @@ async fn moot_open_forwards_conn(
     }
     drop(rows);
     if open.is_empty() {
-        return Ok(Vec::new());
+        return Ok(MootedForwards::default());
     }
-    let named = source_uri.unwrap_or(source);
-    let note = match resolution {
-        PromptResolution::Answered(_) => format!(
+    let source_uri = prompt_uri_conn(conn, source).await?;
+    let named = source_uri.as_deref().unwrap_or(source);
+    let note = match ending {
+        SourceEnding::Resolved {
+            resolution: PromptResolution::Answered(_),
+            rendered,
+        } => format!(
             "it forwards {named}, which they answered directly, so nothing is left to ask. The child has the answer: {rendered}"
         ),
-        PromptResolution::Closed(closure) => format!(
+        SourceEnding::Resolved {
+            resolution: PromptResolution::Closed(closure),
+            ..
+        } => format!(
             "it forwards {named}, which they closed as {} directly, so nothing is left to ask.",
             closure.form()
+        ),
+        SourceEnding::Withdrawn(cause) => format!(
+            "it forwards {named}, which was withdrawn before anyone answered it ({}), so nothing is left to ask.",
+            cause.sentence()
+        ),
+        SourceEnding::ThreadClosed => format!(
+            "it forwards {named}, and the child thread that asked it was closed, so nothing is left to ask the operator. The child's question is still open with you: answer it there if the child is reopened, or forward it again."
+        ),
+        SourceEnding::ThreadDeleted => format!(
+            "it forwards {named}, and the child thread that asked it was deleted with its questions, so nothing is left to ask."
         ),
     };
     let mut mooted = Vec::new();
@@ -2086,6 +2180,9 @@ async fn moot_open_forwards_conn(
             now,
             process_state,
             &None,
+            // The note says what became of the source, including a closed
+            // child's question still waiting on the parent.
+            ForwardReminder::Never,
         )
         .await?;
         if let PromptRecord::Recorded(resume) = record {
@@ -2100,7 +2197,113 @@ async fn moot_open_forwards_conn(
             }
         }
     }
-    Ok(mooted)
+    Ok(MootedForwards(mooted))
+}
+
+/// Close as moot every open forward of a question `thread_id`'s session asked,
+/// because the thread was closed: the operator need not answer for a dormant
+/// child. The child's questions themselves stay open with its parent, as a
+/// closed thread keeps everything else, so reopening it restores them and the
+/// parent may forward one again. Tasks beneath a closed thread keep running,
+/// so their questions keep their forwards.
+pub(crate) async fn moot_forwards_of_closed_thread(
+    orch: &Orchestrator,
+    db: &crate::storage::LocalDb,
+    thread_id: &str,
+) {
+    let process_state = orch.process_state.clone();
+    let thread_id = thread_id.to_string();
+    let now = chrono::Utc::now().timestamp();
+    let result = db
+        .write(|conn| {
+            let process_state = process_state.clone();
+            let thread_id = thread_id.clone();
+            Box::pin(async move {
+                let session = format!(
+                    "{} AND EXISTS (SELECT 1 FROM threads t WHERE t.id = j.thread_id AND t.status = 'closed')",
+                    cairn_db::lineage::SESSION_JOB_SHAPE
+                );
+                moot_forwards_of_thread_jobs_conn(
+                    conn,
+                    &thread_id,
+                    &session,
+                    SourceEnding::ThreadClosed,
+                    now,
+                    &process_state,
+                )
+                .await
+            })
+        })
+        .await;
+    match result {
+        Ok(forwards) => forwards.deliver(orch, db).await,
+        Err(error) => log::warn!(
+            "closing thread {thread_id}: its questions' forwards were not closed: {error}"
+        ),
+    }
+}
+
+/// Close as moot, in the transaction that deletes child thread `thread_id`,
+/// every open forward of a question any of its jobs asked: the deletion takes
+/// the questions with it. The caller delivers what this returns once that
+/// transaction commits. A top-level thread's deletion takes its children and
+/// its own forwards of their questions with it, so there is nothing to moot.
+pub(crate) async fn moot_forwards_of_deleted_thread_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    thread_id: &str,
+    now: i64,
+    process_state: &crate::agent_process::process::AgentProcessState,
+) -> DbResult<MootedForwards> {
+    moot_forwards_of_thread_jobs_conn(
+        conn,
+        thread_id,
+        "1 = 1",
+        SourceEnding::ThreadDeleted,
+        now,
+        process_state,
+    )
+    .await
+}
+
+/// Moot the open forwards of every open question asked by a job of
+/// `thread_id` that `job_predicate` (over `jobs j`) admits.
+async fn moot_forwards_of_thread_jobs_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    thread_id: &str,
+    job_predicate: &str,
+    ending: SourceEnding<'_>,
+    now: i64,
+    process_state: &crate::agent_process::process::AgentProcessState,
+) -> DbResult<MootedForwards> {
+    let mut rows = conn
+        .query(
+            &format!(
+                "SELECT p.id FROM prompts p
+                   JOIN runs r ON r.id = p.run_id
+                   JOIN jobs j ON j.id = COALESCE(p.job_id, r.job_id)
+                  WHERE j.thread_id = ?1 AND ({job_predicate})
+                    AND p.response IS NULL AND p.withdrawn_at IS NULL
+                    AND EXISTS (SELECT 1 FROM prompts f
+                                 WHERE f.source_prompt_id = p.id
+                                   AND f.response IS NULL
+                                   AND f.withdrawn_at IS NULL)"
+            ),
+            params![thread_id],
+        )
+        .await?;
+    let mut sources = Vec::new();
+    while let Some(row) = rows.next().await? {
+        sources.push(row.text(0)?);
+    }
+    drop(rows);
+    let mut forwards = MootedForwards::default();
+    for source in sources {
+        forwards.extend(
+            moot_open_forwards_conn(conn, &source, ending, ENDED_BY_CAIRN, now, process_state)
+                .await?,
+        );
+    }
+    Ok(forwards)
 }
 
 /// Deliver a resolution [`record_prompt_response_conn`] committed: hand it to
@@ -2544,10 +2747,12 @@ pub async fn withdraw_node_question(
         .await
         .map_err(|error| error.to_string())?;
     let now = chrono::Utc::now().timestamp();
-    let outcome = db
+    let process_state = orch.process_state.clone();
+    let (withdrew, forwards) = db
         .write(|conn| {
             let prompt_id = prompt_id.clone();
             let caller_run = caller_run.clone();
+            let process_state = process_state.clone();
             Box::pin(async move {
                 let mut rows = conn
                     .query(
@@ -2579,13 +2784,14 @@ pub async fn withdraw_node_question(
                     ));
                 }
                 if withdrawn {
-                    return Ok(Ok(false));
+                    return Ok(Ok((false, MootedForwards::default())));
                 }
                 Ok(Ok(withdraw_prompt_conn(
                     conn,
                     &prompt_id,
                     WithdrawalCause::Retracted,
                     now,
+                    &process_state,
                 )
                 .await?))
             })
@@ -2593,15 +2799,23 @@ pub async fn withdraw_node_question(
         .await
         .map_err(|error| error.to_string())?
         .map_err(|refusal| format!("Question {prompt_segment}: {refusal}"))?;
-    if !outcome {
+    if !withdrew {
         return Ok(format!("Question {prompt_segment} was already withdrawn"));
     }
     let change = crate::notify::prompt_db_change_for_id(&db, &prompt_id, "update").await;
     let _ = orch.services.emitter.emit("db-change", change);
     crate::execution::gates::sweep::notify_gate_evidence_changed();
-    Ok(format!(
-        "Withdrew question {prompt_segment}; its entry resolves for the operator and nobody is woken"
-    ))
+    let forwarded = !forwards.is_empty();
+    forwards.deliver(orch, &db).await;
+    Ok(if forwarded {
+        format!(
+            "Withdrew question {prompt_segment}; its entry resolves, and your parent's forward of it to the operator closed as moot and your parent was told"
+        )
+    } else {
+        format!(
+            "Withdrew question {prompt_segment}; its entry resolves for the operator and nobody is woken"
+        )
+    })
 }
 
 async fn lookup_prompt_for_node_question(
@@ -2696,10 +2910,34 @@ async fn forward_reminder_conn(
 ) -> DbResult<Option<String>> {
     let mut rows = conn
         .query(
+            "SELECT 1 FROM prompts WHERE id = ?1 AND response IS NULL AND withdrawn_at IS NULL",
+            params![source],
+        )
+        .await?;
+    let open = rows.next().await?.is_some();
+    drop(rows);
+    if !open {
+        return Ok(None);
+    }
+    Ok(Some(match prompt_uri_conn(conn, source).await? {
+        Some(uri) => format!(
+            "\n\nThis question forwards {uri}, which is still open: the child has not been told. Answer it there in your own words."
+        ),
+        None => "\n\nThis question forwards a child thread's question that is still open: the child has not been told. Answer it in your own words.".to_string(),
+    }))
+}
+
+/// A question's canonical URI under its asker's home, when it has one.
+async fn prompt_uri_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    prompt_id: &str,
+) -> DbResult<Option<String>> {
+    let mut rows = conn
+        .query(
             "SELECT COALESCE(p.job_id, r.job_id), p.uri_segment
                FROM prompts p JOIN runs r ON r.id = p.run_id
-              WHERE p.id = ?1 AND p.response IS NULL AND p.withdrawn_at IS NULL",
-            params![source],
+              WHERE p.id = ?1",
+            params![prompt_id],
         )
         .await?;
     let Some(row) = rows.next().await? else {
@@ -2707,18 +2945,20 @@ async fn forward_reminder_conn(
     };
     let (job, segment) = (row.opt_text(0)?, row.opt_text(1)?);
     drop(rows);
-    let uri = match (job.as_deref(), segment.as_deref()) {
+    Ok(match (job.as_deref(), segment.as_deref()) {
         (Some(job), Some(segment)) => crate::jobs::queries::home_uri_for_job_conn(conn, job)
             .await?
             .and_then(|home| question_uri_under_home(&home, segment)),
         _ => None,
-    };
-    Ok(Some(match uri {
-        Some(uri) => format!(
-            "\n\nThis question forwards {uri}, which is still open: the child has not been told. Answer it there in your own words."
-        ),
-        None => "\n\nThis question forwards a child thread's question that is still open: the child has not been told. Answer it in your own words.".to_string(),
-    }))
+    })
+}
+
+/// Whether a forward's resolution reminds its parent that the child's question
+/// it forwards still waits on the parent's own answer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForwardReminder {
+    IfSourceOpen,
+    Never,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2732,6 +2972,7 @@ async fn record_prompt_response_conn(
     answered_at: i64,
     process_state: &crate::agent_process::process::AgentProcessState,
     provenance: &Option<crate::turns::queries::ResolutionProvenance>,
+    reminder: ForwardReminder,
 ) -> DbResult<PromptRecord> {
     // First, before an MCP continuation can claim the answer: a withdrawn
     // question takes no answer from any path.
@@ -2800,7 +3041,7 @@ async fn record_prompt_response_conn(
         rendered,
         closer,
     );
-    if let Some(source) = source_prompt_id.as_deref() {
+    if let (Some(source), ForwardReminder::IfSourceOpen) = (source_prompt_id.as_deref(), reminder) {
         if let Some(reminder) = forward_reminder_conn(conn, source).await? {
             framed.push_str(&reminder);
         }

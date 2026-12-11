@@ -667,10 +667,16 @@ async fn deleting_a_thread_keeps_decided_tenets_and_drops_unanswered_ones() {
         .await
         .unwrap();
     let emitter = CapturingEmitter::new();
-    crate::threads::crud::delete(&db, &emitter, DESIGN, "test-device")
-        .await
-        .unwrap_err()
-        .to_string();
+    crate::threads::crud::delete(
+        &db,
+        &emitter,
+        &std::sync::Arc::default(),
+        DESIGN,
+        "test-device",
+    )
+    .await
+    .unwrap_err()
+    .to_string();
     assert!(view(&db, decided.number)
         .await
         .proposing_thread_name
@@ -693,9 +699,16 @@ async fn deleting_a_thread_keeps_decided_tenets_and_drops_unanswered_ones() {
         emitter.captured().is_empty(),
         "a refused delete announces nothing"
     );
-    crate::threads::crud::delete(&db, &emitter, CHANNELS, "test-device")
-        .await
-        .unwrap();
+    let (_, forwards) = crate::threads::crud::delete(
+        &db,
+        &emitter,
+        &std::sync::Arc::default(),
+        CHANNELS,
+        "test-device",
+    )
+    .await
+    .unwrap();
+    assert!(forwards.is_empty());
     assert!(get(&db, PROJECT, pending.number).await.unwrap().is_none());
     assert!(get(&db, PROJECT, withdrawn.number).await.unwrap().is_none());
     assert_eq!(

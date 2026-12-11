@@ -643,30 +643,40 @@ fn settle_asks_and_turns(
     if !live.questions.is_empty() {
         let questions = live.questions.clone();
         let db_for_task = db.clone();
+        let orch_for_task = orch.clone();
         report.questions_withdrawn += run_db_blocking(move || async move {
             let now = chrono::Utc::now().timestamp();
-            db_for_task
+            let process_state = orch_for_task.process_state.clone();
+            let (withdrawn, forwards) = db_for_task
                 .write(|conn| {
                     let questions = questions.clone();
+                    let process_state = process_state.clone();
                     Box::pin(async move {
                         let mut withdrawn = 0;
+                        let mut forwards =
+                            crate::mcp::handlers::planning::MootedForwards::default();
                         for question in &questions {
-                            if crate::mcp::handlers::planning::withdraw_prompt_conn(
-                                conn,
-                                question,
-                                WithdrawalCause::OperatorCompact,
-                                now,
-                            )
-                            .await?
-                            {
+                            let (withdrew, mooted) =
+                                crate::mcp::handlers::planning::withdraw_prompt_conn(
+                                    conn,
+                                    question,
+                                    WithdrawalCause::OperatorCompact,
+                                    now,
+                                    &process_state,
+                                )
+                                .await?;
+                            if withdrew {
                                 withdrawn += 1;
                             }
+                            forwards.extend(mooted);
                         }
-                        Ok(withdrawn)
+                        Ok((withdrawn, forwards))
                     })
                 })
                 .await
-                .map_err(|error| format!("failed to withdraw pending questions: {error}"))
+                .map_err(|error| format!("failed to withdraw pending questions: {error}"))?;
+            forwards.deliver(&orch_for_task, &db_for_task).await;
+            Ok(withdrawn)
         })?;
         let changes = run_db_blocking({
             let db = db.clone();

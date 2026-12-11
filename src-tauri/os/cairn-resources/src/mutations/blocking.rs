@@ -2360,16 +2360,20 @@ mod non_blocking_question_tests {
         )
         .await
         .unwrap();
+        let process_state = orch.process_state.clone();
         let withdrawn = db
             .write(|conn| {
+                let process_state = process_state.clone();
                 Box::pin(async move {
                     cairn_core::internal::mcp::handlers::planning::withdraw_job_prompts_conn(
                         conn,
                         "j-th",
                         cairn_core::internal::mcp::handlers::permission::WithdrawalCause::OperatorStop,
                         9,
+                        &process_state,
                     )
                     .await
+                    .map(|(withdrawn, _)| withdrawn)
                 })
             })
             .await
