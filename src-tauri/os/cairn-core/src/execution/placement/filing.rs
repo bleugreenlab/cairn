@@ -605,14 +605,17 @@ async fn enrich_admitted(
         ))
     };
     if let Some(outcome) = &forecast {
+        // Awaited, so the stored forecast is the returned one and no write from
+        // this filing lands after it returns; a caller's deadline may stop
+        // waiting, but the write still runs to its end.
         let (persist_orch, persist_id, persist_outcome) =
             (orch.clone(), execution_id.to_owned(), outcome.clone());
-        cairn_common::task::spawn(async move {
-            if let Err(error) = persist_forecast(&persist_orch, &persist_id, &persist_outcome).await
-            {
-                log::error!("filing forecast persistence: {error}");
-            }
+        let persisted = cairn_common::task::to_completion(async move {
+            persist_forecast(&persist_orch, &persist_id, &persist_outcome).await
         });
+        if let Err(error) = persisted.await {
+            log::error!("filing forecast persistence: {error}");
+        }
     }
     let mut snapshot = capture(orch, execution_id, project_id, forecast).await?;
     if !overlap_enqueued {
@@ -1002,9 +1005,28 @@ async fn persist_snapshot(
 #[cfg(test)]
 pub(super) async fn assert_forecast_roundtrip(
     orch: &Orchestrator,
-    execution_id: &str,
+    filed: &FilingSnapshot,
     project_id: &str,
 ) {
+    let execution_id = filed.execution_id.as_str();
+    // The filing's own forecast is stored by the time its reply exists, so no
+    // write from it can overtake the fixtures injected below.
+    let stored = orch
+        .db
+        .local
+        .query_opt_text(
+            "SELECT payload FROM queue_placements WHERE execution_id=?1 AND membership_id=(SELECT membership_id FROM run_queue WHERE execution_id=?1)",
+            params![execution_id],
+        )
+        .await
+        .unwrap()
+        .expect("the filing has a current placement");
+    let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    assert!(filed.forecast.is_some(), "an unheld filing forecasts");
+    assert_eq!(
+        stored["forecast"],
+        serde_json::to_value(&filed.forecast).unwrap()
+    );
     let outcomes: Vec<ForecastOutcome> =
         serde_json::from_str(token_forecast::contract::VALID_OUTCOMES_FIXTURE).unwrap();
     for outcome in outcomes {

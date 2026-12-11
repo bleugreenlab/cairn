@@ -1511,7 +1511,7 @@ async fn an_inverted_scorer_places_a_filing_and_a_rescore_moves_all_but_the_pin(
         }
     }
     // The forecast half of the same filing reply, through all three outcomes.
-    super::filing::assert_forecast_roundtrip(&orch, "new", "p").await;
+    super::filing::assert_forecast_roundtrip(&orch, &filed, "p").await;
 
     pin_in_place(&orch, "a1").await;
     let open_rescores = || {
