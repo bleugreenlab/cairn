@@ -189,10 +189,26 @@ mod issue_filing_reply {
         let env = filed("filing-reply-started.db").await;
         let applied = file(
             &env,
-            json!({"title": TITLE, "description": "Body.", "execution": {"recipe": RECIPE}}),
+            json!({"title": TITLE, "description": "Body.", "execution": {"recipe": RECIPE}, "success": ["Keep the report short.", "Name the result."]}),
         )
         .await;
-        assert_reply(&applied, "running ", "running");
+        let summary = assert_reply(&applied, "running ", "running");
+        assert!(
+            summary.lines().nth(1).unwrap().starts_with("Adjusted:"),
+            "{summary}"
+        );
+        let description = env
+            .db
+            .query_opt_text(
+                "SELECT description FROM issues WHERE project_id = 'p' AND number = 100",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            description.as_deref(),
+            Some("Body.\n\n## Success criteria\n\nKeep the report short.\n\nName the result.")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

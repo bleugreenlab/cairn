@@ -4794,6 +4794,67 @@ async fn a_content_append_to_issue_comments_adds_the_comment() {
 async fn success_criteria_ride_the_issue_write_and_freeze_at_merge() {
     let orch = seeded_orch().await;
     let (_, _, run_id) = seed_running_node(&orch).await;
+    let project_id = issue_by_number(&orch, 1).await.project_id;
+    let (thread_id, _, _) = seed_thread_session_run(&orch, &project_id, "harness").await;
+    for name in ["harness.write-refused", "harness.write-refusals"] {
+        let metric = cairn_db::storage::metrics::NewMetric {
+            project_id: project_id.clone(),
+            name: name.into(),
+            owner_thread_id: thread_id.clone(),
+            owner_name: "harness".into(),
+            source: cairn_db::storage::metrics::SourceKind::Push,
+            sql: None,
+            cadence_seconds: None,
+            unit: None,
+            description: None,
+            validation_issue_uri: None,
+            validation: cairn_db::storage::metrics::Validation::Validated,
+            alert: None,
+            created_by: "test".into(),
+        };
+        orch.db
+            .local
+            .exclusive(move |conn| {
+                let metric = metric.clone();
+                Box::pin(async move {
+                    cairn_db::storage::metrics::insert_metric_conn(conn, &metric, 1).await
+                })
+            })
+            .await
+            .expect("write metric fixture")
+            .expect("insert metric fixture");
+    }
+
+    let unknown = apply_as_run(
+        &orch,
+        &change_item(
+            "cairn://p/cairn/issues",
+            ChangeMode::Append,
+            Some(serde_json::json!({
+                "title": "Unfiled",
+                "success": {"metric": "harness.write-refusd", "comparison": "<=", "threshold": 0, "within": "14d"},
+            })),
+        ),
+        &run_id,
+    ).await.unwrap_err();
+    let error = format!("{unknown:?}");
+    assert!(
+        error.contains("success.metric") && error.contains("harness.write-refusd"),
+        "{error}"
+    );
+    assert!(
+        error.contains("nearest metric names: `harness.write-refused`"),
+        "{error}"
+    );
+    assert_eq!(
+        orch.db
+            .local
+            .query_opt_i64("SELECT COUNT(*) FROM issues", ())
+            .await
+            .unwrap(),
+        Some(1)
+    );
+
     let summary = apply_as_run(
         &orch,
         &change_item(
@@ -4801,7 +4862,11 @@ async fn success_criteria_ride_the_issue_write_and_freeze_at_merge() {
             ChangeMode::Append,
             Some(serde_json::json!({
                 "title": "Refusals go to zero",
-                "criteria": {"metric": "harness.write-refused", "op": "<=", "threshold": 0, "within": "14d"},
+                "criteria": [
+                    "Check that refusals go to zero.",
+                    {"metric": "harness.write-refused", "op": "<=", "threshold": 0, "within": "14d"},
+                    "Record the observation."
+                ],
             })),
         ),
         &run_id,
@@ -4809,18 +4874,25 @@ async fn success_criteria_ride_the_issue_write_and_freeze_at_merge() {
     .await
     .unwrap();
     assert!(
-        summary.contains(
-            "Adjusted: criteria → success; success {…} → [{…}]; success[0].op → success[0].comparison"
-        ),
+        summary.contains("Adjusted: criteria → success; success[1].op → success[1].comparison"),
         "{summary}"
     );
     assert!(
         summary.contains("Filed the criterion: harness.write-refused <= 0 within 14d from live"),
         "{summary}"
     );
-    assert!(
-        summary.contains("metric harness.write-refused is not defined yet"),
-        "{summary}"
+    assert!(summary.contains("kept in the description"), "{summary}");
+    assert_eq!(
+        issue_by_number(&orch, 2).await.description,
+        "## Success criteria\n\nCheck that refusals go to zero.\n\nRecord the observation."
+    );
+    assert_eq!(
+        orch.db
+            .local
+            .query_opt_i64("SELECT COUNT(*) FROM issue_criteria", ())
+            .await
+            .unwrap(),
+        Some(1)
     );
     let rendered = crate::issue::read_issue(
         &orch.db.local,
@@ -4873,7 +4945,6 @@ async fn success_criteria_ride_the_issue_write_and_freeze_at_merge() {
     .await
     .unwrap_err();
     assert!(format!("{late:?}").contains("froze at merge"), "{late:?}");
-    // Never defined before the merge: dropped, and the read says why.
     let rendered = crate::issue::read_issue(
         &orch.db.local,
         &orch.db.local,
@@ -4884,7 +4955,66 @@ async fn success_criteria_ride_the_issue_write_and_freeze_at_merge() {
     .await
     .unwrap();
     assert!(
-        rendered.contains("dropped: metric harness.write-refused was never defined before merge"),
+        rendered.contains("harness.write-refused <= 0 within 14d from live"),
         "{rendered}"
+    );
+}
+
+#[tokio::test]
+async fn success_prose_is_filed_and_patched_without_criterion_rows() {
+    const PROSE: &str = "No orch code path spawns a toolchain probe to plan checks; the expected runtime used for verdict reuse comes from the executor that will answer.";
+    let orch = seeded_orch().await;
+    let (_, _, run_id) = seed_running_node(&orch).await;
+    let summary = apply_as_run(
+        &orch,
+        &change_item(
+            "cairn://p/cairn/issues",
+            ChangeMode::Append,
+            Some(serde_json::json!({
+                "title": "Plan checks without probing",
+                "description": "The current plan can probe a toolchain.",
+                "success_criteria": PROSE,
+            })),
+        ),
+        &run_id,
+    )
+    .await
+    .unwrap();
+    let notes: Vec<_> = summary
+        .lines()
+        .filter(|line| line.starts_with("Adjusted:"))
+        .collect();
+    assert_eq!(notes.len(), 1, "{summary}");
+    for part in [
+        "kept in the description",
+        "does not judge prose",
+        "success:[{metric, comparison, threshold, within}]",
+        "cairn://p/cairn/metrics",
+    ] {
+        assert!(notes[0].contains(part), "{summary}");
+    }
+    let description =
+        format!("The current plan can probe a toolchain.\n\n## Success criteria\n\n{PROSE}");
+    assert_eq!(issue_by_number(&orch, 2).await.description, description);
+    let patch = change_item(
+        "cairn://p/cairn/2",
+        ChangeMode::Patch,
+        Some(serde_json::json!({"success": "Keep the reply actionable."})),
+    );
+    for _ in 0..2 {
+        let summary = apply(&orch, &patch).await.unwrap();
+        assert!(summary.contains("kept in the description"), "{summary}");
+        assert_eq!(
+            issue_by_number(&orch, 2).await.description,
+            format!("{description}\n\n## Success criteria\n\nKeep the reply actionable.")
+        );
+    }
+    assert_eq!(
+        orch.db
+            .local
+            .query_opt_i64("SELECT COUNT(*) FROM issue_criteria", ())
+            .await
+            .unwrap(),
+        Some(0)
     );
 }

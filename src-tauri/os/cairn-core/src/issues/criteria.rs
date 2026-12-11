@@ -291,6 +291,75 @@ fn baseline_phrase(criterion: &Criterion) -> String {
     }
 }
 
+/// Validate names at the issue write boundary; never substitute a suggestion.
+pub async fn check_metric_names(
+    orch: &Orchestrator,
+    project_key: &str,
+    edits: &[CriterionEdit],
+) -> Result<(), String> {
+    if !edits
+        .iter()
+        .any(|edit| matches!(edit, CriterionEdit::Upsert(_)))
+    {
+        return Ok(());
+    }
+    let db = orch.db.for_project(project_key).await;
+    let project_id = crate::mcp::handlers::run_context::project_id_by_key(&db, project_key).await?;
+    let names = db
+        .read(move |conn| {
+            let project_id = project_id.clone();
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        "SELECT name FROM metrics WHERE project_id = ?1 ORDER BY name",
+                        params![project_id.as_str()],
+                    )
+                    .await?;
+                let mut names = Vec::new();
+                while let Some(row) = rows.next().await? {
+                    names.push(row.text(0)?);
+                }
+                Ok(names)
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    for edit in edits {
+        let CriterionEdit::Upsert(input) = edit else {
+            continue;
+        };
+        if names.contains(&input.metric) {
+            continue;
+        }
+        let mut close: Vec<_> = names
+            .iter()
+            .map(|name| {
+                (
+                    cairn_common::adjustment::edit_distance(&input.metric, name),
+                    name.as_str(),
+                )
+            })
+            .collect();
+        close.sort_unstable();
+        let suggestions: Vec<_> = close
+            .into_iter()
+            .take(3)
+            .map(|(_, name)| format!("`{name}`"))
+            .collect();
+        let nearby = if suggestions.is_empty() {
+            String::new()
+        } else {
+            format!("; nearest metric names: {}", suggestions.join(", "))
+        };
+        return Err(format!(
+            "success.metric: unknown metric {:?}{nearby}; see cairn://p/{}/metrics",
+            input.metric,
+            cairn_uri::canonical_project(project_key),
+        ));
+    }
+    Ok(())
+}
+
 const REQUIRED_ON_NEW: &str =
     "a new criterion needs comparison, threshold and within (e.g. {metric:\"m\", comparison:\"<=\", threshold:0, within:\"14d\"})";
 

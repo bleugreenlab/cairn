@@ -4,11 +4,13 @@ use super::super::{
     build_failure, payload_non_empty_str, payload_str, payload_trimmed_non_empty_str, payload_value,
 };
 use super::append_payload;
+use cairn_common::adjustment::{self, Adjustment};
 use cairn_core::internal::mcp::handlers::{comments_artifacts, issues};
 use cairn_core::internal::mcp::text_replacement::TextReplacement;
 use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_core::issues::criteria::{self, payload::ParsedSuccess};
 use cairn_uri::CairnResource;
 
 /// The `success` key (or a spelling with only its meaning) of an issue
@@ -17,18 +19,33 @@ fn parse_success(
     index: usize,
     item: &ChangeItem,
     payload: &serde_json::Value,
-) -> ResourceMutationResult<
-    Option<
-        cairn_core::issues::criteria::payload::Parsed<
-            Vec<cairn_core::issues::criteria::CriterionEdit>,
-        >,
-    >,
-> {
+) -> ResourceMutationResult<Option<ParsedSuccess>> {
     let Some(map) = payload.as_object() else {
         return Ok(None);
     };
     cairn_core::issues::criteria::payload::take_success(map)
         .map_err(|error| build_failure(index, item, error))
+}
+
+fn prose_section(
+    success: Option<&ParsedSuccess>,
+    project: &str,
+    adjustments: &mut Vec<Adjustment>,
+) -> Option<String> {
+    let prose = &success?.prose;
+    if prose.is_empty() {
+        return None;
+    }
+    adjustments.push(Adjustment::new(
+        "payload.success",
+        "prose",
+        format!(
+            "kept in the description under `## Success criteria`; metric names: cairn://p/{}/metrics",
+            cairn_uri::canonical_project(project)
+        ),
+        "Cairn does not judge prose; use `success:[{metric, comparison, threshold, within}]` for a judged criterion",
+    ));
+    Some(format!("## Success criteria\n\n{}", prose.join("\n\n")))
 }
 
 fn with_criteria_adjustments(summary: String, adjusted: &[String]) -> String {
@@ -94,8 +111,11 @@ pub(super) async fn dispatch(
                 parse_create_execution_spec(index, item, payload, &mut adjustments)?;
             let labels = parse_string_array_field(index, item, payload, "labels", &[])?;
             let success = parse_success(index, item, payload)?;
-            if let Some(success) = &success {
-                cairn_core::issues::criteria::precheck_create(orch, project, &success.value)
+            if let Some(success) = success.as_ref().filter(|success| !success.value.is_empty()) {
+                criteria::check_metric_names(orch, project, &success.value)
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?;
+                criteria::precheck_create(orch, project, &success.value)
                     .await
                     .map_err(|error| build_failure(index, item, error))?;
             }
@@ -119,6 +139,12 @@ pub(super) async fn dispatch(
                 )
                 .await;
             }
+            let section = prose_section(success.as_ref(), project, &mut adjustments);
+            let description = payload_str(payload, "description", &[]);
+            let extended = section.as_deref().and_then(|section| {
+                issues::append_description_section(description.unwrap_or_default(), section)
+            });
+            let description = extended.as_deref().or(description);
             let summary = if dry_run {
                 match &execution {
                     Some(spec) => {
@@ -126,7 +152,7 @@ pub(super) async fn dispatch(
                             orch,
                             project,
                             title,
-                            payload_str(payload, "description", &[]),
+                            description,
                             labels.as_deref(),
                             parent.as_deref(),
                             spec.recipe.as_deref(),
@@ -152,7 +178,7 @@ pub(super) async fn dispatch(
                     .map_err(|error| build_failure(index, item, error))?;
                 let authorship = cairn_core::issues::crud::IssueAuthorship::new(author, appearance)
                     .map_err(|error| build_failure(index, item, error.to_string()))?;
-                let description = match payload_str(payload, "description", &[]) {
+                let description = match description {
                     Some(description) => Some(
                         cairn_core::internal::durable_content::normalize_text(
                             orch,
@@ -211,7 +237,7 @@ pub(super) async fn dispatch(
             };
             // Checked before the create, so what is left to fail here is the
             // database; the issue stands either way and the reply says so.
-            let summary = match success {
+            let summary = match success.filter(|success| !success.value.is_empty()) {
                 None => summary,
                 Some(success) => {
                     let number = applied_data
@@ -243,7 +269,7 @@ pub(super) async fn dispatch(
                     with_criteria_adjustments(format!("{summary}\n{lines}"), &success.adjusted)
                 }
             };
-            cairn_common::adjustment::with_summary(summary, &adjustments)
+            adjustment::with_summary(summary, &adjustments)
         }
         (
             CairnResource::IssueComment {
@@ -324,6 +350,14 @@ pub(super) async fn dispatch(
             };
             let mut text_edit = parse_issue_text_edit(index, item, payload)?;
             let success = parse_success(index, item, payload)?;
+            let mut adjustments = Vec::new();
+            let section = prose_section(success.as_ref(), project, &mut adjustments);
+            let success = success.filter(|success| !success.value.is_empty());
+            if let Some(success) = &success {
+                criteria::check_metric_names(orch, project, &success.value)
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?;
+            }
             // `status` is the resolution the UI's IssueMenu sets. Only the two
             // settable resolutions are accepted here: `backlog` is a derived
             // state, not a value a user sets, so it is rejected like any other.
@@ -393,7 +427,6 @@ pub(super) async fn dispatch(
             });
             if dry_run {
                 let mut details = Vec::new();
-                let mut adjustments = Vec::new();
                 if let Some(edit) = &text_edit {
                     let edited = issues::check_issue_text_edit(orch, project, *number, edit)
                         .await
@@ -438,7 +471,7 @@ pub(super) async fn dispatch(
                         &success.adjusted,
                     );
                 }
-                cairn_common::adjustment::with_summary(summary, &adjustments)
+                adjustment::with_summary(summary, &adjustments)
             } else {
                 // Criteria first: a patch that also resolves the issue freezes
                 // what it just filed, never the other way round.
@@ -489,7 +522,18 @@ pub(super) async fn dispatch(
                     .await
                     .map_err(|error| build_failure(index, item, error))?;
                 }
+                let description_section = match section {
+                    Some(section) => Some(
+                        cairn_core::internal::durable_content::normalize_text(
+                            orch, request, project, &section,
+                        )
+                        .await
+                        .map_err(|error| build_failure(index, item, error))?,
+                    ),
+                    None => None,
+                };
                 let has_fields = title.is_some()
+                    || description_section.is_some()
                     || description.is_some()
                     || labels.is_some()
                     || status.is_some()
@@ -506,6 +550,7 @@ pub(super) async fn dispatch(
                         issues::IssuePatchFields {
                             title,
                             description,
+                            description_section,
                             labels,
                             status,
                             parent,
@@ -548,10 +593,11 @@ pub(super) async fn dispatch(
                         "\n`confirm` is no longer needed: a resolution stops live work on the first call. It was ignored.",
                     );
                 }
-                match confirmed_report {
+                let summary = match confirmed_report {
                     Some(line) => format!("{line}\n{reply}"),
                     None => reply,
-                }
+                };
+                adjustment::with_summary(summary, &adjustments)
             }
         }
         (CairnResource::Issue { project, number }, ChangeMode::Delete) => {

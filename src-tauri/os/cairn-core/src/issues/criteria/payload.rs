@@ -53,16 +53,15 @@ impl CriterionEdit {
 
 /// A parse and the spellings it mapped, each an `Adjusted:` entry.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Parsed<T> {
-    pub value: T,
+pub struct ParsedSuccess {
+    pub value: Vec<CriterionEdit>,
+    pub prose: Vec<String>,
     pub adjusted: Vec<String>,
 }
 
 /// Take the `success` value out of an issue payload, under its own key or a
 /// spelling with only its meaning. `None` when the payload names none.
-pub fn take_success(
-    payload: &Map<String, Value>,
-) -> Result<Option<Parsed<Vec<CriterionEdit>>>, String> {
+pub fn take_success(payload: &Map<String, Value>) -> Result<Option<ParsedSuccess>, String> {
     let mut found: Vec<&str> = std::iter::once(SUCCESS_KEY)
         .chain(SUCCESS_ALIASES.iter().copied())
         .filter(|key| payload.contains_key(*key))
@@ -76,17 +75,18 @@ pub fn take_success(
         ));
     }
     let mut parsed = parse_success(&payload[key])?;
-    if key != SUCCESS_KEY {
+    if key != SUCCESS_KEY && !parsed.value.is_empty() {
         parsed.adjusted.insert(0, format!("{key} → {SUCCESS_KEY}"));
     }
     Ok(Some(parsed))
 }
 
-/// `success`: a list of criteria, or one criterion object (a list of one).
-pub fn parse_success(value: &Value) -> Result<Parsed<Vec<CriterionEdit>>, String> {
+/// Separate prose acceptance text from executable criteria.
+pub fn parse_success(value: &Value) -> Result<ParsedSuccess, String> {
     let mut adjusted = Vec::new();
     let entries: Vec<&Value> = match value {
         Value::Array(list) => list.iter().collect(),
+        Value::String(_) => vec![value],
         Value::Object(_) => {
             adjusted.push("success {…} → [{…}]".to_string());
             vec![value]
@@ -105,7 +105,12 @@ pub fn parse_success(value: &Value) -> Result<Parsed<Vec<CriterionEdit>>, String
         );
     }
     let mut edits: Vec<CriterionEdit> = Vec::new();
+    let mut prose = Vec::new();
     for (index, entry) in entries.into_iter().enumerate() {
+        if let Some(text) = entry.as_str() {
+            prose.push(text.to_owned());
+            continue;
+        }
         let where_ = format!("success[{index}]");
         let edit = parse_criterion(entry, &where_, &mut adjusted)?;
         if edits.iter().any(|seen| seen.metric() == edit.metric()) {
@@ -116,8 +121,9 @@ pub fn parse_success(value: &Value) -> Result<Parsed<Vec<CriterionEdit>>, String
         }
         edits.push(edit);
     }
-    Ok(Parsed {
+    Ok(ParsedSuccess {
         value: edits,
+        prose,
         adjusted,
     })
 }
@@ -129,7 +135,7 @@ fn parse_criterion(
 ) -> Result<CriterionEdit, String> {
     let mut map = value
         .as_object()
-        .ok_or_else(|| format!("{where_} is a criterion object"))?
+        .ok_or_else(|| format!("{where_} must be a criterion object or prose string, got {value}"))?
         .clone();
     for (alias, canonical) in CRITERION_ALIASES {
         if let Some(found) = map.remove(*alias) {
@@ -147,13 +153,19 @@ fn parse_criterion(
         .find(|key| !CRITERION_KEYS.contains(&key.as_str()))
     {
         return Err(format!(
-            "{where_} does not take `{key}`; a criterion's keys are {}",
+            "{where_} does not take `{key}` (got {}); a criterion's keys are {}",
+            map[key],
             CRITERION_KEYS.join(", ")
         ));
     }
     let metric = match map.get("metric") {
         Some(Value::String(name)) => name.trim().to_string(),
-        _ => return Err(format!("{where_} needs metric: a project metric's name")),
+        Some(value) => {
+            return Err(format!(
+                "{where_}.metric must be a project metric name, got {value}"
+            ))
+        }
+        None => return Err(format!("{where_} needs metric: a project metric's name")),
     };
     if let Some(refusal) = metric_name_refusal(&metric) {
         return Err(format!("{where_}.metric: {refusal}"));
@@ -168,7 +180,7 @@ fn parse_criterion(
             }
             return Ok(CriterionEdit::Withdraw { metric });
         }
-        Some(_) => return Err(format!("{where_}.withdraw is true or absent")),
+        Some(value) => return Err(format!("{where_}.withdraw must be a boolean, got {value}")),
     }
     let comparison = match map.get("comparison") {
         None => None,
@@ -176,7 +188,11 @@ fn parse_criterion(
             AlertOp::parse(op.trim())
                 .map_err(|_| format!("{where_}.comparison `{op}` is not one of <, <=, >, >=, ="))?,
         ),
-        Some(_) => return Err(format!("{where_}.comparison is one of <, <=, >, >=, =")),
+        Some(value) => {
+            return Err(format!(
+                "{where_}.comparison must be one of <, <=, >, >=, =, got {value}"
+            ))
+        }
     };
     let threshold = match map.get("threshold") {
         None => None,
@@ -184,7 +200,9 @@ fn parse_criterion(
             value
                 .as_f64()
                 .filter(|threshold| threshold.is_finite())
-                .ok_or_else(|| format!("{where_}.threshold is a finite number"))?,
+                .ok_or_else(|| {
+                    format!("{where_}.threshold must be a finite number, got {value}")
+                })?,
         ),
     };
     let within_seconds = match map.get("within") {
@@ -192,9 +210,9 @@ fn parse_criterion(
         Some(Value::String(raw)) => {
             Some(parse_within(raw).map_err(|why| format!("{where_}.{why}"))?)
         }
-        Some(_) => {
+        Some(value) => {
             return Err(format!(
-                "{where_}.within is a duration such as \"14d\" or \"36h\""
+                "{where_}.within must be a duration such as \"14d\" or \"36h\", got {value}"
             ))
         }
     };
@@ -204,16 +222,18 @@ fn parse_criterion(
             Some(Value::String(raw)) => Some(Starts::parse(raw.trim()).map_err(|_| {
                 format!("{where_}.starts `{raw}` is not one of live, merge, revision")
             })?),
-            Some(_) => return Err(format!("{where_}.starts is one of live, merge, revision")),
+            Some(value) => {
+                return Err(format!(
+                    "{where_}.starts must be one of live, merge, revision, got {value}"
+                ))
+            }
         };
     let min_n = match map.get("min_n") {
         None => None,
         Some(Value::Null) => Some(None),
-        Some(value) => {
-            Some(Some(value.as_i64().filter(|n| *n >= 1).ok_or_else(
-                || format!("{where_}.min_n is a whole number of at least 1"),
-            )?))
-        }
+        Some(value) => Some(Some(value.as_i64().filter(|n| *n >= 1).ok_or_else(
+            || format!("{where_}.min_n must be a whole number of at least 1, got {value}"),
+        )?)),
     };
     let confidence = match map.get("confidence") {
         None => None,
@@ -222,7 +242,9 @@ fn parse_criterion(
             value
                 .as_f64()
                 .filter(|c| (0.0..=1.0).contains(c))
-                .ok_or_else(|| format!("{where_}.confidence is a number from 0 to 1"))?,
+                .ok_or_else(|| {
+                    format!("{where_}.confidence must be a number from 0 to 1, got {value}")
+                })?,
         )),
     };
     Ok(CriterionEdit::Upsert(CriterionInput {
@@ -241,11 +263,10 @@ pub fn parse_within(raw: &str) -> Result<i64, String> {
     let ms = crate::duration::parse_duration_ms(raw.trim()).map_err(|error| {
         format!("within \"{raw}\" is not a duration: {error}; write e.g. \"14d\" or \"36h\"")
     })?;
-    let seconds = i64::try_from(ms / 1_000).map_err(|_| "within is too long".to_string())?;
+    let seconds = i64::try_from(ms / 1_000).map_err(|_| format!("within {raw:?} is too long"))?;
     if !(MIN_WITHIN_SECONDS..=MAX_WITHIN_SECONDS).contains(&seconds) {
         return Err(format!(
-            "within is {}; a criterion is judged over an hour at least and 180 days at most",
-            describe_within(seconds)
+            "within {raw:?} is out of range; a criterion is judged over an hour at least and 180 days at most"
         ));
     }
     Ok(seconds)
@@ -266,7 +287,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn take(payload: Value) -> Result<Option<Parsed<Vec<CriterionEdit>>>, String> {
+    fn take(payload: Value) -> Result<Option<ParsedSuccess>, String> {
         take_success(payload.as_object().unwrap())
     }
 
@@ -337,7 +358,7 @@ mod tests {
     fn criteria_that_cannot_be_judged_are_refused() {
         for (value, why) in [
             (json!([]), "at least one"),
-            (json!("m <= 0"), "a list of criteria"),
+            (json!(false), "a list of criteria"),
             (json!([{"comparison": "<"}]), "needs metric"),
             (json!([{"metric": "Bad Name"}]), "not a metric name"),
             (json!([{"metric": "m", "comparison": "!="}]), "not one of"),

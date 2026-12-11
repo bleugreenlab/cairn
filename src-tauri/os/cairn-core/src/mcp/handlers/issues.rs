@@ -541,10 +541,30 @@ pub fn canonicalize_parent_uri(value: &str) -> Result<String, String> {
     }
 }
 
+/// Append a section without duplicating an identical trailing section.
+pub fn append_description_section(description: &str, section: &str) -> Option<String> {
+    if description == section
+        || description
+            .strip_suffix(section)
+            .is_some_and(|prefix| prefix.ends_with("\n\n"))
+    {
+        return None;
+    }
+    let separator = if description.is_empty() || description.ends_with("\n\n") {
+        ""
+    } else if description.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    Some(format!("{description}{separator}{section}"))
+}
+
 pub struct IssuePatchFields {
     pub title: Option<String>,
     pub description: Option<String>,
     pub labels: Option<Vec<String>>,
+    pub description_section: Option<String>,
     /// Resolution to apply via [`crate::issues::status::update_status`]. Only
     /// `merged`/`closed` are accepted at the URI layer; callers validate before
     /// setting this. `None` leaves the resolution untouched.
@@ -685,6 +705,7 @@ enum IssueRowUpdate {
         issue: Box<Issue>,
         created_labels: Vec<Label>,
         text_edited: Option<IssueTextEdited>,
+        section_appended: bool,
     },
     NotFound,
     /// The in-place text edit did not apply; nothing was written.
@@ -705,6 +726,8 @@ async fn update_issue_row(
         let labels = patch.labels.clone();
         let parent = patch.parent.clone();
         let text_edit = patch.text_edit.clone();
+        let description_section = patch.description_section.clone();
+        let append_requested = description_section.is_some();
         Box::pin(async move {
             let mut rows = conn
                 .query(
@@ -731,24 +754,34 @@ async fn update_issue_row(
                 },
                 None => None,
             };
+            let mut section_appended = false;
+            if let Some(section) = description_section {
+                let stored = row.text(2)?;
+                if let Some(extended) = append_description_section(description.as_deref().unwrap_or(&stored), &section) {
+                    description = Some(extended);
+                    section_appended = true;
+                }
+            }
             let now = chrono::Utc::now().timestamp() as i32;
 
-            conn.execute(
-                "
-                UPDATE issues
-                SET title = COALESCE(?1, title),
-                    description = CASE WHEN ?2 IS NULL THEN description ELSE ?2 END,
-                    updated_at = ?3
-                WHERE id = ?4
-                ",
-                params![
-                    title.as_deref(),
-                    description.as_deref(),
-                    now,
-                    issue_id.as_str()
-                ],
-            )
-            .await?;
+            if title.is_some() || description.is_some() || labels.is_some() || !append_requested {
+                conn.execute(
+                    "
+                    UPDATE issues
+                    SET title = COALESCE(?1, title),
+                        description = CASE WHEN ?2 IS NULL THEN description ELSE ?2 END,
+                        updated_at = ?3
+                    WHERE id = ?4
+                    ",
+                    params![
+                        title.as_deref(),
+                        description.as_deref(),
+                        now,
+                        issue_id.as_str()
+                    ],
+                )
+                .await?;
+            }
 
             let created_labels = match labels {
                 Some(labels) => attach::replace_issue_labels(conn, &issue_id, &labels, now as i64)
@@ -826,6 +859,7 @@ async fn update_issue_row(
                     issue: Box::new(issue),
                     created_labels,
                     text_edited,
+                    section_appended,
                 })
         })
     })
@@ -841,6 +875,7 @@ pub async fn update_issue_by_project_number(
 ) -> Result<String, String> {
     if patch.title.is_none()
         && patch.description.is_none()
+        && patch.description_section.is_none()
         && patch.labels.is_none()
         && patch.status.is_none()
         && patch.parent.is_none()
@@ -900,7 +935,7 @@ pub async fn update_issue_by_project_number(
         .await
         .map_err(|refusal| refusal.to_string())?;
     }
-    let (issue, created_labels, text_edited) =
+    let (issue, created_labels, text_edited, section_appended) =
         match update_issue_row(&owning_db, &ctx.project_id, issue_num, patch)
             .await
             .map_err(|e| format!("Failed to update issue: {e}"))?
@@ -909,7 +944,8 @@ pub async fn update_issue_by_project_number(
                 issue,
                 created_labels,
                 text_edited,
-            } => (*issue, created_labels, text_edited),
+                section_appended,
+            } => (*issue, created_labels, text_edited, section_appended),
             IssueRowUpdate::NotFound => {
                 return Err(format!("Issue {}/{} not found", ctx.project_key, issue_num))
             }
@@ -919,6 +955,7 @@ pub async fn update_issue_by_project_number(
     // Both prose fields contribute to the shared issue vector.
     let issue_uri = cairn_uri::build_issue_uri(&ctx.project_key, issue.number);
     let description_changed = description_set
+        || section_appended
         || text_edited
             .as_ref()
             .is_some_and(|edited| edited.edited(IssueTextField::Description));
@@ -1149,6 +1186,7 @@ mod tests {
                 status: None,
                 parent: Some(Some("cairn://p/proj/1".to_string())),
                 text_edit: None,
+                description_section: None,
             },
         )
         .await
@@ -1182,6 +1220,7 @@ mod tests {
                 status: None,
                 parent: Some(None),
                 text_edit: None,
+                description_section: None,
             },
         )
         .await
