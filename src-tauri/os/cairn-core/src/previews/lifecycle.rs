@@ -138,6 +138,8 @@ pub struct PreviewView {
     pub url: Option<String>,
     pub routes: Vec<Route>,
     pub seed_built_at: Option<u64>,
+    /// The installed runner's seed refresh, when this runner owes the seed.
+    pub seed_refresh: Option<super::refresh::SeedRefreshStatus>,
     pub started_at: u64,
     pub ready_at: Option<u64>,
     pub stopped_at: Option<u64>,
@@ -357,6 +359,7 @@ pub fn newest_seed(previews_root: &Path) -> Option<(PathBuf, SeedManifest)> {
     std::fs::read_dir(previews_root.join("seeds"))
         .ok()?
         .flatten()
+        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
         .map(|entry| entry.path())
         .filter(|dir| dir.join(SEED_DB).is_file())
         .filter_map(|dir| SeedManifest::read(&dir).map(|manifest| (dir, manifest)))
@@ -965,6 +968,7 @@ async fn view(orch: &Orchestrator, record: PreviewRecord) -> PreviewView {
         url: record.url,
         routes: record.routes,
         seed_built_at: record.seed_built_at,
+        seed_refresh: orch.seed_refresh.status(),
         started_at: record.started_at,
         ready_at: record.ready_at,
         stopped_at: record.stopped_at,
@@ -1293,6 +1297,35 @@ fn previews_root(orch: &Orchestrator) -> Result<PathBuf, Failure> {
     .map_err(cairn_failure)
 }
 
+/// The previews root, or why there is none.
+pub(crate) fn previews_root_of(orch: &Orchestrator) -> Result<PathBuf, String> {
+    previews_root(orch).map_err(|failure| failure.message)
+}
+
+/// What a launch with no seed says about where one will come from.
+fn no_seed_failure(orch: &Orchestrator, seeds: &Path) -> Failure {
+    let source = match orch.seed_refresh.status() {
+        Some(status) => {
+            let state = match (&status.postponed, &status.last_attempt) {
+                (Some(reason), _) => format!("postponed: {reason}"),
+                (None, Some(attempt)) => format!("last attempt: {}", attempt.detail),
+                (None, None) => "not yet checked".to_string(),
+            };
+            format!(
+                "the runner owes a refresh and makes one when the host's load and free space allow ({state}; checked every {} min)",
+                status.check_every_secs.max(60) / 60
+            )
+        }
+        None => format!(
+            "this runner is not the installed service that refreshes it; the operator can make one with the census window: {SEED_COMMAND}"
+        ),
+    };
+    cairn_failure(format!(
+        "no sanitized seed exists under {}; {source}",
+        seeds.display()
+    ))
+}
+
 struct Resolved {
     repo: PathBuf,
     head: String,
@@ -1454,12 +1487,8 @@ async fn launch(orch: &Orchestrator, id: &str) -> Result<(), Failure> {
     .await;
     let executor_id = preview_peer(orch)?;
     let root = previews_root(orch)?;
-    let (seed_dir, seed) = newest_seed(&root).ok_or_else(|| {
-        cairn_failure(format!(
-            "no sanitized seed exists under {}; the next verified rebuild produces one, or the operator can make one sooner with the census window: {SEED_COMMAND}",
-            root.join("seeds").display()
-        ))
-    })?;
+    let (seed_dir, seed) =
+        newest_seed(&root).ok_or_else(|| no_seed_failure(orch, &root.join("seeds")))?;
     transition(orch, id, |record| {
         record.seed_built_at = Some(seed.built_at_unix_ms);
     })

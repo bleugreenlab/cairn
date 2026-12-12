@@ -1577,11 +1577,13 @@ pub(super) async fn unsettled_attempts(db: &LocalDb) -> Result<Vec<UnsettledAtte
                                              WHERE p.attempt_id = e.attempt_id
                                                AND p.state = 'executing'
                                                AND p.detail LIKE '{"publication":%')
-                            -- An operator request never takes the approval
-                            -- path, and its attempt id matches no job.
+                            -- An operator request or an upstream sync never
+                            -- takes the approval path, and its attempt id
+                            -- matches no job.
                             AND NOT EXISTS (SELECT 1 FROM merge_attempt_events r
                                              WHERE r.attempt_id = e.attempt_id
-                                               AND r.detail LIKE '%"subject":{"operatorRequest":%')"#,
+                                               AND (r.detail LIKE '%"subject":{"operatorRequest":%'
+                                                    OR r.detail LIKE '%"subject":{"upstreamSync":%'))"#,
                         (),
                     )
                     .await?;

@@ -320,6 +320,9 @@ pub enum IgnoredRunnerEvent {
     MemoryEvidence,
     Retention,
     OperatorAction,
+    /// The installed runner's preview seed refreshes: host maintenance, not
+    /// placement.
+    PreviewSeed,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -360,6 +363,7 @@ pub(in crate::fleet) const fn runner_event_class(kind: RunnerEventKind) -> Runne
         K::OperatorRequestAcceptChanged | K::OperatorRequestAcceptRefused => {
             Ignored(I::OperatorAction)
         }
+        K::PreviewSeedRefreshed | K::PreviewSeedFailed => Ignored(I::PreviewSeed),
     }
 }
 /// Which `runner_events` rows a split's coverage counts.

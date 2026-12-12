@@ -532,6 +532,7 @@ const NAMED_WRITERS: &[&str] = &[
     "collapse_divergent_bookmark(",
     "install_branch_advance_local(",
     "install_default_landing(",
+    "create_bookmark_at_commit(",
     // Moves only its branch: the local bookmark, its tracked remote and git
     // ref by compare-and-swap, and exports that branch alone. It never imports.
     "fast_forward_branch_from_origin(",
@@ -622,6 +623,18 @@ const ADMITTED_ELSEWHERE: &[(&str, &str, &str)] = &[
         "retire_bookmark_expecting(",
         "retire_request_branch's closure runs inside end_request_branch, after it reserves the \
          request branch, takes the store lock and mints its write permit",
+    ),
+    (
+        "pr_data/actions/default_landing.rs",
+        "retire_bookmark_expecting(",
+        "discard_sync_branch's closure runs inside end_request_branch, after it reserves the \
+         upstream sync's request branch, takes the store lock and mints its write permit",
+    ),
+    (
+        "pr_data/actions/default_landing.rs",
+        "create_bookmark_at_commit(",
+        "seal_request_head's closure runs inside sealing, after it reserves the fresh request \
+         branch, takes the store lock and mints its write permit",
     ),
     (
         "jj/request_branch.rs",

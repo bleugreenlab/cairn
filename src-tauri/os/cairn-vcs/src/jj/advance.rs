@@ -1813,6 +1813,19 @@ pub struct DetachedLanding {
     pub operation: String,
 }
 
+/// What a detached default landing makes of its source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetachedShape<'a> {
+    /// One new commit on the target with the source's tree.
+    Squash,
+    /// The source head itself, or with edits a child of it carrying them.
+    Head,
+    /// One new commit whose parents are the target and `second`, in that
+    /// order, with the source's tree: the merge of upstream's commit `second`,
+    /// which the source must contain.
+    MergeWith(&'a str),
+}
+
 /// Compute a landing using the canonical squash factory, without installing its
 /// source, target, descendants, working copies, or operation head. The caller
 /// retains its object lease through validation and publication.
@@ -1824,9 +1837,10 @@ pub fn compute_default_landing(
     expected_source: &str,
     target: &str,
     message: &str,
-    squash: bool,
+    shape: DetachedShape<'_>,
     edits: &[LandingTreeEdit],
 ) -> Result<DetachedLanding, String> {
+    let squash = shape == DetachedShape::Squash;
     let budget = jj
         .operation_deadline
         .map(|deadline| deadline.saturating_duration_since(Instant::now()))
@@ -1848,6 +1862,22 @@ pub fn compute_default_landing(
     {
         return Err("landing source does not contain its exact target".into());
     }
+    let second_parent = match shape {
+        DetachedShape::MergeWith(second) => {
+            let second = CommitId::try_from_hex(second)
+                .ok_or_else(|| "invalid landing merge parent".to_string())?;
+            if !snapshot
+                .repo
+                .index()
+                .checked_is_ancestor(&second, &source_id)
+                .map_err(|error| error.to_string())?
+            {
+                return Err("landing source does not contain its merge parent".into());
+            }
+            Some(second)
+        }
+        DetachedShape::Squash | DetachedShape::Head => None,
+    };
     let (repo, head) = if squash && (expected_source != target || !edits.is_empty()) {
         let (candidate, _) = compute_branch_squash(jj, snapshot, message, budget)
             .map_err(|error| error.to_string())?;
@@ -1870,7 +1900,15 @@ pub fn compute_default_landing(
         })
         .await?;
         let mut tx = repo.start_transaction();
-        let head = if edits.is_empty() {
+        let head = if let Some(second) = second_parent {
+            tx.repo_mut()
+                .new_commit(vec![target_id.clone(), second], tree)
+                .set_description(message)
+                .detach()
+                .write_hidden()
+                .await
+                .map_err(|error| error.to_string())?
+        } else if edits.is_empty() {
             head
         } else if squash {
             // Preserve the squash factory's exact predecessors and one-parent
@@ -2032,6 +2070,43 @@ pub fn commit_edits_on_new_bookmark(
             .await
             .map_err(|error| error.to_string())?;
         Ok(commit.id().hex())
+    })
+}
+
+/// Create the local bookmark `branch` at the existing commit `commit`, in one
+/// operation, indexing the commit first when only the backing repository holds
+/// it (one `git commit-tree` wrote, such as [`super::plan_upstream_merge`]'s,
+/// which [`super::create_bookmark_at`]'s revset cannot name). Refuses a
+/// `branch` that already exists. The caller holds the store's writer guard.
+pub fn create_bookmark_at_commit(store: &Path, branch: &str, commit: &str) -> Result<(), String> {
+    futures::executor::block_on(async {
+        let repo = crate::load_repo_at_head(store)
+            .await
+            .map_err(|error| error.to_string())?;
+        if repo
+            .view()
+            .get_local_bookmark(RefName::new(branch))
+            .is_present()
+        {
+            return Err(format!("bookmark `{branch}` already exists"));
+        }
+        let id = CommitId::try_from_hex(commit)
+            .ok_or_else(|| format!("`{commit}` is not a commit id"))?;
+        let commit = repo
+            .store()
+            .get_commit(&id)
+            .map_err(|error| error.to_string())?;
+        let mut tx = repo.start_transaction();
+        tx.repo_mut()
+            .add_head(&commit)
+            .await
+            .map_err(|error| error.to_string())?;
+        tx.repo_mut()
+            .set_local_bookmark_target(RefName::new(branch), RefTarget::normal(id));
+        tx.commit("create bookmark at commit")
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(())
     })
 }
 

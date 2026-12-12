@@ -6,6 +6,8 @@
 //! - [`build`]: where preview runner builds live, seeding, locks and eviction.
 //! - [`lifecycle`]: main's preview service, which starts, follows and stops
 //!   previews, and the hooks that stop them.
+//! - [`refresh`]: the installed runner's owed seed refresh, admitted by host
+//!   load.
 //! - [`relevance`]: whether a diff changes what a preview shows.
 //! - [`runner`]: what a preview runner (`cairn-orch --preview`) is, and what
 //!   it refuses.
@@ -17,6 +19,7 @@ pub mod build;
 pub mod capture;
 pub mod card;
 pub mod lifecycle;
+pub mod refresh;
 pub mod relevance;
 pub mod runner;
 pub mod seed;

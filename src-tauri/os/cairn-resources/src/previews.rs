@@ -12,6 +12,7 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::query::find_query_value;
 use cairn_core::internal::storage::RowExt;
 use cairn_core::previews::lifecycle::{self, PreviewError, PreviewView};
+use cairn_core::previews::refresh::SeedRefreshStatus;
 use cairn_uri::CairnResource;
 use std::fmt::Write as _;
 
@@ -189,7 +190,64 @@ pub(crate) async fn read_project_previews(
     if json {
         return serde_json::to_string_pretty(&views).map_err(|error| error.to_string());
     }
-    Ok(render_previews(project, &views))
+    let mut out = render_previews(project, &views);
+    if let Some(refresh) = orch.seed_refresh.status().as_ref().and_then(refresh_phrase) {
+        let _ = writeln!(out, "\nSeed: {refresh}.");
+    }
+    Ok(out)
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+/// `2d 3h`, `5h 12m`, `40m`.
+fn age(ms: u64) -> String {
+    let minutes = ms / 60_000;
+    let (days, hours, minutes) = (minutes / 1440, minutes / 60 % 24, minutes % 60);
+    match (days, hours) {
+        (0, 0) => format!("{minutes}m"),
+        (0, _) => format!("{hours}h {minutes}m"),
+        _ => format!("{days}d {hours}h"),
+    }
+}
+
+/// The installed runner's refresh as one phrase, while it owes one.
+fn refresh_phrase(status: &SeedRefreshStatus) -> Option<String> {
+    let because = status.owed_because?;
+    let mut phrase = match status.owed_since_unix_ms {
+        Some(since) => format!("refresh owed since {} ({})", when(since), because.phrase()),
+        None => format!("refresh owed ({})", because.phrase()),
+    };
+    if let Some(reason) = &status.postponed {
+        let _ = write!(phrase, "; postponed: {reason}");
+    }
+    if status.check_every_secs > 0 {
+        let _ = write!(
+            phrase,
+            "; checked every {} min",
+            (status.check_every_secs / 60).max(1)
+        );
+    }
+    Some(phrase)
+}
+
+/// The seed a preview runs over: when it was built, how old it is now, and
+/// the refresh the installed runner owes, if any.
+fn seed_line(
+    built_at: Option<u64>,
+    refresh: Option<&SeedRefreshStatus>,
+    now: u64,
+) -> Option<String> {
+    let built =
+        built_at.map(|at| format!("built {} (age {})", when(at), age(now.saturating_sub(at))));
+    let refresh = refresh.and_then(refresh_phrase);
+    match (built, refresh) {
+        (Some(built), Some(refresh)) => Some(format!("{built}; {refresh}")),
+        (built, refresh) => built.or(refresh),
+    }
 }
 
 fn when(unix_ms: u64) -> String {
@@ -235,8 +293,8 @@ pub(crate) fn render_preview(view: &PreviewView) -> String {
     if let Some(commit) = &view.commit_id {
         let _ = writeln!(out, "- **Branch commit:** `{}`", short(commit));
     }
-    if let Some(at) = view.seed_built_at {
-        let _ = writeln!(out, "- **Seed:** built {}", when(at));
+    if let Some(line) = seed_line(view.seed_built_at, view.seed_refresh.as_ref(), now_ms()) {
+        let _ = writeln!(out, "- **Seed:** {line}");
     }
     let _ = writeln!(out, "- **Started:** {}", when(view.started_at));
     if let Some(at) = view.ready_at {

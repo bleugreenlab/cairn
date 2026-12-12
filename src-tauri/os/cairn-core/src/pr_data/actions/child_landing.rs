@@ -481,6 +481,7 @@ async fn land_if_unchanged(
                 source_before: head.to_string(),
                 source_after: head.to_string(),
                 shape: PublicationShape::FastForward,
+                merge_parent: None,
             },
             true,
             preview_relevant,
@@ -532,6 +533,7 @@ async fn land_if_unchanged(
         source_before: head.to_string(),
         source_after: head.to_string(),
         shape: PublicationShape::FastForward,
+        merge_parent: None,
     };
     publish_pinned(
         orch,
@@ -546,6 +548,7 @@ async fn land_if_unchanged(
             source_origin,
             remote_rewrite,
         },
+        None,
     )
     .await
 }

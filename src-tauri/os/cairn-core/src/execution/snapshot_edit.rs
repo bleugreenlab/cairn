@@ -36,6 +36,7 @@ pub async fn update_execution_agent(
     agent_id: &str,
     agent_patch: serde_json::Value,
     actor: Option<&str>,
+    operator_authorized: bool,
 ) -> Result<(), String> {
     let owning = crate::execution::routing::owning_db_for_execution(&orch.db, execution_id).await?;
     let db: &LocalDb = owning.as_ref();
@@ -57,8 +58,13 @@ pub async fn update_execution_agent(
     let patch = agent_patch
         .as_object()
         .ok_or("Agent patch must be an object")?;
-    let mut normalized_snapshot =
-        crate::models::merge_agent_patch(snapshot.agents.get(agent_id), patch)?;
+    let mut normalized_snapshot = merge_agent_edit(snapshot.agents.get(agent_id), patch)?;
+
+    authorize_fence_edit(
+        snapshot.agents.get(agent_id),
+        &normalized_snapshot,
+        operator_authorized,
+    )?;
 
     // A pin the edit changes is stored as the catalog spells it, which is what
     // its jobs will be launched with. One the edit keeps is not a model edit,
@@ -145,6 +151,36 @@ pub async fn update_execution_agent(
     let change = crate::notify::execution_db_change_for_id(db, execution_id, "update").await;
     let _ = orch.services.emitter.emit("db-change", change);
 
+    Ok(())
+}
+
+pub(crate) fn merge_agent_edit(
+    stored: Option<&AgentSnapshot>,
+    patch: &serde_json::Map<String, serde_json::Value>,
+) -> Result<AgentSnapshot, String> {
+    let mut edited = crate::models::merge_agent_patch(stored, patch)?;
+    let explicit_fence = patch.get("fence").is_some_and(|value| !value.is_null());
+    if !explicit_fence && (edited.sandbox.is_some() || edited.on_escape.is_some()) {
+        edited.fence = Some(crate::models::Fence::from_legacy(
+            edited.sandbox.take(),
+            edited.on_escape.take(),
+        ));
+    }
+    Ok(edited)
+}
+
+pub(crate) fn authorize_fence_edit(
+    stored: Option<&AgentSnapshot>,
+    edited: &AgentSnapshot,
+    operator_authorized: bool,
+) -> Result<(), String> {
+    use crate::models::Fence;
+
+    let previous = stored.and_then(|agent| agent.fence).unwrap_or_default();
+    let next = edited.fence.unwrap_or_default();
+    if !operator_authorized && next.widens(previous) {
+        return Err(Fence::WIDENING_REFUSAL.into());
+    }
     Ok(())
 }
 

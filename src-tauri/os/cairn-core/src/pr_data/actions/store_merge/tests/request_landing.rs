@@ -430,6 +430,7 @@ async fn an_unknown_request_publication_settles_through_the_request_arm() {
         source_before: sealed.commit.clone(),
         source_after: sealed.commit.clone(),
         shape: crate::pr_data::actions::landing_record::PublicationShape::FastForward,
+        merge_parent: None,
     };
     let db = fx.orch.db.local.clone();
     drop(

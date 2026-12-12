@@ -69,6 +69,24 @@ pub(crate) enum LandingJournal {
     /// An accepted operator request's sealed commit. Nothing else owns it: no
     /// job and no merge request.
     OperatorRequest { attempt_id: String },
+    /// An upstream sync's sealed head (`crate::orchestrator::upstream_merge`):
+    /// the merge of upstream's tip into the default branch, or that tip itself
+    /// when the default branch is only behind it. Like an operator request it
+    /// has no job and no merge request.
+    UpstreamSync(UpstreamSyncLanding),
+}
+
+/// What an upstream sync's landing is bound to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UpstreamSyncLanding {
+    pub(crate) attempt_id: String,
+    pub(crate) upstream_tip: String,
+    /// The exact commit the driver sealed: the landing refuses any other head
+    /// on the sync branch.
+    pub(crate) sealed: String,
+    /// The project's upstream generation when the pair was read: a switch
+    /// change since refuses the publication at its final admission.
+    pub(crate) generation: u64,
 }
 
 /// What the landing core reads of the change it lands, and nothing more: the
@@ -99,16 +117,18 @@ impl LandingSubject {
     pub(crate) fn merge_request_id(&self) -> Option<&str> {
         match &self.journal {
             LandingJournal::MergeRequest { mr_id, .. } => Some(mr_id),
-            LandingJournal::OperatorRequest { .. } => None,
+            LandingJournal::OperatorRequest { .. } | LandingJournal::UpstreamSync(_) => None,
         }
     }
 
     /// The id the journal's `job_id` column carries: the owning job, or the
-    /// operator request's attempt (migration 0019's owner convention).
+    /// operator request's or upstream sync's attempt (migration 0019's owner
+    /// convention).
     pub(crate) fn owner_id(&self) -> &str {
         match &self.journal {
             LandingJournal::MergeRequest { job_id, .. } => job_id,
             LandingJournal::OperatorRequest { attempt_id } => attempt_id,
+            LandingJournal::UpstreamSync(sync) => &sync.attempt_id,
         }
     }
 
@@ -117,12 +137,26 @@ impl LandingSubject {
         match &self.journal {
             LandingJournal::MergeRequest { mr_id, .. } => mr_id,
             LandingJournal::OperatorRequest { attempt_id } => attempt_id,
+            LandingJournal::UpstreamSync(sync) => &sync.attempt_id,
         }
     }
 
     /// Whether an operator request, rather than a pull request, is landing.
     pub(crate) fn is_operator_request(&self) -> bool {
         matches!(self.journal, LandingJournal::OperatorRequest { .. })
+    }
+
+    /// The upstream sync landing, when one is.
+    pub(crate) fn upstream_sync(&self) -> Option<&UpstreamSyncLanding> {
+        match &self.journal {
+            LandingJournal::UpstreamSync(sync) => Some(sync),
+            _ => None,
+        }
+    }
+
+    /// The upstream commit an upstream sync takes in, when one is landing.
+    pub(crate) fn upstream_sync_tip(&self) -> Option<&str> {
+        self.upstream_sync().map(|sync| sync.upstream_tip.as_str())
     }
 }
 

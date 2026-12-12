@@ -35,6 +35,7 @@ pub mod complete;
 pub mod embed;
 pub(crate) mod stranded_checkout;
 pub(crate) mod unlanded_default;
+pub mod upstream_merge;
 pub mod upstream_sync;
 pub use decide::DecisionDiagnostic;
 pub mod docs;
@@ -818,6 +819,7 @@ impl OrchestratorBuilder {
             approval_keys: Arc::default(),
             page_renders: Arc::default(),
             host_scratch: Arc::default(),
+            seed_refresh: Arc::default(),
             relay: Arc::default(),
             private_lanes,
             admission_renewal,
@@ -1552,6 +1554,9 @@ pub struct Orchestrator {
     /// The runner's scratch root: one maintenance pass at a time, and what the
     /// last one found and removed.
     pub host_scratch: Arc<crate::scratch::residences::ResidenceState>,
+    /// The preview seed refresh: whether this runner owes the seed (only the
+    /// installed production runner does), and what it last found.
+    pub seed_refresh: Arc<crate::previews::refresh::SeedRefreshState>,
     /// This install's relay coordination: the operation lock and the signals
     /// its sync loop and doorbell wait on.
     pub relay: Arc<crate::ingress::channel::RelaySignals>,
@@ -3516,6 +3521,17 @@ impl Orchestrator {
     pub fn spawn_integrity_sweep(&self, shutdown: tokio::sync::watch::Receiver<bool>) {
         let db = self.db.local.clone();
         cairn_common::task::spawn(async move { integrity_sweep::run(&db, shutdown).await });
+    }
+
+    /// Refresh the preview seed whenever it is owed and the host's load admits
+    /// it, for the life of the process (`previews::refresh`). Nothing runs on
+    /// a runner that was not enabled as the installed production service.
+    pub fn spawn_preview_seed_refresh(&self, shutdown: tokio::sync::watch::Receiver<bool>) {
+        if self.seed_refresh.host().is_none() {
+            return;
+        }
+        let orch = self.clone();
+        cairn_common::task::spawn(crate::previews::refresh::run(orch, shutdown));
     }
 
     /// Retire the attention queue's historical backlog once, in the background.

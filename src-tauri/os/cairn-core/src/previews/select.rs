@@ -28,6 +28,8 @@ pub const BACKEND_OWNED: BackendOwnedPaths = BackendOwnedPaths {
         "packages/runtime-files.json",
         "scripts/cache-wrapper.sh",
         "scripts/check-runner-isolation.sh",
+        "scripts/db-census-clone.c",
+        "scripts/db-census-window.ts",
         "scripts/setup-self-hosted-runner-linux.sh",
         "scripts/setup-self-hosted-runner-macos.sh",
         "scripts/setup-self-hosted-runner-windows.ps1",

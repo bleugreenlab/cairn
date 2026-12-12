@@ -226,15 +226,20 @@ pub(super) struct JournalEntry {
     pub verification_json: Option<String>,
 }
 
-/// The `subject` key every row of an operator request's attempt carries, built
-/// from the attempt's own identity: no merge request, and the request
-/// attempt's id in `job_id`. `None` for a merge request's attempt.
-pub(super) fn operator_request_subject(
-    attempt: &MergeAttemptJournal<'_>,
-) -> Option<serde_json::Value> {
+/// The `subject` key every row of an ownerless attempt carries, built from the
+/// attempt's own identity: no merge request, and the attempt's id in `job_id`.
+/// An upstream sync's attempt (`crate::jj::is_upstream_sync_attempt`) is
+/// `upstreamSync`, every other one an operator request's `operatorRequest`.
+/// `None` for a merge request's attempt.
+pub(super) fn ownerless_subject(attempt: &MergeAttemptJournal<'_>) -> Option<serde_json::Value> {
     attempt.merge_request_id.is_none().then(|| {
+        let kind = if crate::jj::is_upstream_sync_attempt(attempt.job_id) {
+            "upstreamSync"
+        } else {
+            "operatorRequest"
+        };
         serde_json::json!({
-            "operatorRequest": {
+            kind: {
                 "attemptId": attempt.job_id,
                 "projectId": attempt.project_id,
                 "source": attempt.source_ref,
@@ -245,7 +250,7 @@ pub(super) fn operator_request_subject(
 }
 
 /// A row's `detail` as the journal stores it. A merge request's is unchanged.
-/// An operator request's always carries `subject` ([`operator_request_subject`])
+/// An ownerless attempt's always carries `subject` ([`ownerless_subject`])
 /// as its last key, so every reader tells a request row by what it says rather
 /// than by a job lookup that comes back empty. An object detail keeps its own
 /// keys first, so a publication intent still begins `{"publication":`; plain
@@ -254,7 +259,7 @@ pub(super) fn journal_detail(
     attempt: &MergeAttemptJournal<'_>,
     detail: Option<&str>,
 ) -> Option<String> {
-    let Some(subject) = operator_request_subject(attempt) else {
+    let Some(subject) = ownerless_subject(attempt) else {
         return detail.map(str::to_string);
     };
     let subject_json = subject.to_string();
@@ -718,30 +723,49 @@ fn effective_merge_method(merge_context: &MergeMrContext, merge_method: Option<S
 /// The merge method a DEFAULT-BRANCH landing uses. Only meaningful when the
 /// target IS the default branch.
 ///
-/// A remote pull request's landing is published as ONE commit whose only parent
-/// is origin's expected old target, by a leased fast-forward, and is journaled
-/// and recovered as that shape (`default_landing`, `PublicationShape::Squash`).
-/// It therefore takes only `squash`: any other requested method is refused by
-/// name, never silently squashed or published under a shape the journal does
-/// not describe. A local fold applies the workspace forcing
+/// A remote pull request's landing is published by a leased fast-forward of
+/// origin's target, and is journaled and recovered by the shape it publishes
+/// (`default_landing`, `PublicationShape`). An ordinary pull request lands as
+/// ONE commit whose only parent is origin's expected old target
+/// (`PublicationShape::Squash`), so it takes only `squash`. The pull request of
+/// the project's Sync with upstream issue (`sync_issue`) lands as one commit
+/// whose second parent is the upstream commit its branch merged
+/// (`default_landing::UPSTREAM_MERGE_METHOD`, `PublicationShape::Merge`),
+/// whatever was requested short of another method. Any other requested method
+/// is refused by name, never silently squashed or published under a shape the
+/// journal does not describe. A local fold applies the workspace forcing
 /// (`effective_merge_method`).
 fn default_landing_method(
     ctx: &MergeMrContext,
     resolved_default: &str,
     merge_method: Option<String>,
+    sync_issue: bool,
 ) -> Result<String, String> {
+    use super::default_landing::UPSTREAM_MERGE_METHOD;
     if !is_remote_default_landing(ctx, resolved_default) {
         return Ok(effective_merge_method(ctx, merge_method));
     }
+    let (source, target) = (&ctx.source_branch, &ctx.target_branch);
     match merge_method.as_deref() {
+        None | Some("squash") | Some(UPSTREAM_MERGE_METHOD) if sync_issue => {
+            Ok(UPSTREAM_MERGE_METHOD.to_string())
+        }
         None | Some("squash") => Ok("squash".to_string()),
+        Some(UPSTREAM_MERGE_METHOD) => Err(format!(
+            "Refusing to merge `{source}` into `{target}` with method `{UPSTREAM_MERGE_METHOD}`: \
+             it is only for the project's Sync with upstream issue. `{target}` was not \
+             advanced."
+        )),
+        Some(other) if sync_issue => Err(format!(
+            "Refusing to merge `{source}` into `{target}` with method `{other}`: this is the \
+             project's Sync with upstream issue, whose pull request lands as one merge with \
+             upstream. `{target}` was not advanced."
+        )),
         Some(other) => Err(format!(
             "Refusing to merge `{source}` into `{target}` with method `{other}`: a pull \
              request lands on the default branch as one squash commit, published by a \
              fast-forward of origin's `{target}`, so only `squash` is available. \
-             `{target}` was not advanced.",
-            source = ctx.source_branch,
-            target = ctx.target_branch,
+             `{target}` was not advanced."
         )),
     }
 }
@@ -1243,8 +1267,23 @@ async fn merge_pr_for_job_past_barrier(
         // target and the relationship are unchanged since (`default_landing`).
         // It lands by the store fold, published to origin (when there is one)
         // by a leased fast-forward of the target alone.
-        let method =
-            default_landing_method(&merge_context, &resolved_default, merge_method.clone())?;
+        let sync_issue = match merge_context.issue_id.as_deref() {
+            Some(issue) => {
+                crate::orchestrator::upstream_merge::is_sync_issue(
+                    &db,
+                    &merge_context.project_id,
+                    issue,
+                )
+                .await?
+            }
+            None => false,
+        };
+        let method = default_landing_method(
+            &merge_context,
+            &resolved_default,
+            merge_method.clone(),
+            sync_issue,
+        )?;
         // Each landing is built off-frame: held inline, the larger of the two
         // made this block's poll frame the deepest on the merge path.
         let landed = match approval_enrollment.as_deref() {
@@ -1764,6 +1803,7 @@ mod tests {
             source_before: "h".repeat(40),
             source_after: landing.to_string(),
             shape: super::super::landing_record::PublicationShape::Squash,
+            merge_parent: None,
         };
         let publication_id = format!("{attempt_id}-publication-1");
         super::super::landing_record::journal_publication_intent(
@@ -2056,26 +2096,38 @@ mod tests {
         let mut remote = merge_context(false);
         remote.mr.github_pr_number = Some(7);
         assert_eq!(
-            default_landing_method(&remote, "main", None).unwrap(),
+            default_landing_method(&remote, "main", None, false).unwrap(),
             "squash"
         );
-        for method in ["merge"] {
-            default_landing_method(&remote, "main", Some(method.to_string()))
+        for method in ["merge", "upstream-merge"] {
+            let refused = default_landing_method(&remote, "main", Some(method.to_string()), false)
                 .expect_err("a non-squash remote default landing is refused");
+            assert!(refused.contains(method), "{refused}");
         }
+
+        // The Sync with upstream issue's pull request lands merge-shaped,
+        // whether squash was asked or nothing was; any other method is refused.
+        for asked in [None, Some("squash"), Some("upstream-merge")] {
+            assert_eq!(
+                default_landing_method(&remote, "main", asked.map(str::to_string), true).unwrap(),
+                "upstream-merge"
+            );
+        }
+        default_landing_method(&remote, "main", Some("merge".to_string()), true)
+            .expect_err("the sync issue's pull request takes no other method");
 
         // Local-only default PR (a local fold): a normal PR defaults to squash,
         // a workspace PR is forced to merge (preserve).
         let mut local = merge_context(false);
         local.mr.is_local = true;
         assert_eq!(
-            default_landing_method(&local, "main", None).unwrap(),
+            default_landing_method(&local, "main", None, false).unwrap(),
             "squash"
         );
         let mut local_ws = merge_context(true);
         local_ws.mr.is_local = true;
         assert_eq!(
-            default_landing_method(&local_ws, "main", Some("squash".to_string())).unwrap(),
+            default_landing_method(&local_ws, "main", Some("squash".to_string()), false).unwrap(),
             "merge",
             "a workspace PR forces a preserve landing even when squash is requested"
         );

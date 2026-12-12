@@ -922,7 +922,16 @@ struct Prospect {
     /// every declared rule when the landing binds or touches an identifier.
     judged: Vec<(String, IdentifierRule)>,
     plan: bind::BindPlan,
+    /// An `upstream-merge` landing's second parent: the upstream commit it
+    /// merges, which the publication journals as `merge_parent`.
+    upstream_parent: Option<String>,
 }
+
+/// The landing method of a merge-shaped landing on the default branch: one
+/// commit whose parents are the target's tip and upstream's commit. Only an
+/// upstream sync, or the pull request of the project's Sync with upstream
+/// issue, lands this way.
+pub(crate) const UPSTREAM_MERGE_METHOD: &str = "upstream-merge";
 
 /// A prospect, or why the prepared coordinate stopped holding before one
 /// could be built on it.
@@ -1040,6 +1049,21 @@ pub(super) async fn land_on_default(
         drop(preflight);
 
         let landed = {
+            // An upstream sync publishes only while its consent, its
+            // generation and the policy still hold, re-read now and held until
+            // the publication's intent is journaled. Taken before the store
+            // lock, the order every holder of the upstream gate takes them in.
+            let admission = match merge_context.upstream_sync() {
+                Some(sync) => Some(
+                    crate::orchestrator::upstream_merge::admit_publication(
+                        orch,
+                        &merge_context.project_id,
+                        sync,
+                    )
+                    .await?,
+                ),
+                None => None,
+            };
             let wait = super::merge_metrics::time(super::merge_metrics::Phase::LockWait);
             let guard = orch
                 .acquire_jj_store_lock(
@@ -1064,6 +1088,7 @@ pub(super) async fn land_on_default(
                 guard,
                 &reservation,
                 &publication_journal,
+                admission,
             )
             .await?
         };
@@ -1182,17 +1207,138 @@ pub(crate) async fn land_request_commit(
     title: &str,
     checkout: RequestCheckout,
 ) -> Result<RequestLanding, RequestLandingError> {
+    if crate::jj::request_attempt_of(source_branch) != Some(attempt_id) {
+        return Err(RequestLandingError::Failed(format!(
+            "`{source_branch}` is not request attempt {attempt_id}'s branch"
+        )));
+    }
+    land_ownerless(
+        orch,
+        Ownerless {
+            project_id,
+            attempt_id,
+            source_branch,
+            title,
+            journal: super::context::LandingJournal::OperatorRequest {
+                attempt_id: attempt_id.to_string(),
+            },
+            method: "merge",
+            checkout,
+            label: format!("operator request {attempt_id}"),
+            policy_refusal: "Refusing to land: the project requires provably-human approval to \
+                             merge into its base branch, and an operator request never takes \
+                             that ceremony. Disable the policy to land approved commands.",
+        },
+    )
+    .await
+}
+
+/// How an upstream sync's sealed head relates to the default branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SyncShape {
+    /// The head is upstream's tip itself, and the default branch's tip is a
+    /// proper ancestor of it: the default branch fast-forwards to it.
+    FastForward,
+    /// The head is the merge of the default branch's tip and upstream's tip.
+    Merge,
+}
+
+/// Land an upstream sync's sealed head, the one head of `source_branch`
+/// (`crate::jj::request_branch(attempt_id)`, `attempt_id` an upstream sync's),
+/// onto the project's default branch, through the one landing core and its
+/// exact admission (`store_merge::exact_sync_source`), as an operator request
+/// lands. `shape` says what was sealed: upstream's tip itself, published as a
+/// fast-forward, or the merge with it, published as
+/// [`PublicationShape::Merge`]. Only the `disabled` base-merge policy lands; any
+/// other is [`RequestLandingError::PolicyRefused`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn land_upstream_sync(
+    orch: &Orchestrator,
+    project_id: &str,
+    attempt_id: &str,
+    source_branch: &str,
+    upstream_tip: &str,
+    sealed: &str,
+    generation: u64,
+    shape: SyncShape,
+    title: &str,
+) -> Result<RequestLanding, RequestLandingError> {
+    if !crate::jj::is_upstream_sync_attempt(attempt_id)
+        || crate::jj::request_attempt_of(source_branch) != Some(attempt_id)
+    {
+        return Err(RequestLandingError::Failed(format!(
+            "`{source_branch}` is not upstream sync attempt {attempt_id}'s branch"
+        )));
+    }
+    land_ownerless(
+        orch,
+        Ownerless {
+            project_id,
+            attempt_id,
+            source_branch,
+            title,
+            journal: super::context::LandingJournal::UpstreamSync(
+                super::context::UpstreamSyncLanding {
+                    attempt_id: attempt_id.to_string(),
+                    upstream_tip: upstream_tip.to_string(),
+                    sealed: sealed.to_string(),
+                    generation,
+                },
+            ),
+            method: match shape {
+                SyncShape::FastForward => "merge",
+                SyncShape::Merge => UPSTREAM_MERGE_METHOD,
+            },
+            // The same rule a pull request's default landing applies.
+            checkout: RequestCheckout::WholeCheckoutClean,
+            label: format!("upstream sync {attempt_id}"),
+            policy_refusal: "the project requires provably-human approval to merge into its \
+                             base branch, and an automatic upstream sync never takes that \
+                             ceremony",
+        },
+    )
+    .await
+}
+
+/// A landing no merge request owns, as [`land_ownerless`] takes it.
+struct Ownerless<'a> {
+    project_id: &'a str,
+    attempt_id: &'a str,
+    source_branch: &'a str,
+    title: &'a str,
+    journal: super::context::LandingJournal,
+    method: &'a str,
+    checkout: RequestCheckout,
+    /// Names the landing in the base-advance follow-ups' log lines.
+    label: String,
+    /// The refusal when the base-merge policy requires the approval ceremony.
+    policy_refusal: &'static str,
+}
+
+/// The one body of every ownerless landing: the base-merge policy gate, the
+/// checkout rule, the landing core, the publication outcome, and the
+/// follow-ups every default-branch landing owes.
+async fn land_ownerless(
+    orch: &Orchestrator,
+    landing: Ownerless<'_>,
+) -> Result<RequestLanding, RequestLandingError> {
     use super::merge::{
         enforce_human_base_merge_policy, journal_merge_attempt_terminal, journal_policy_gate_event,
         BaseMergeGate,
     };
     use cairn_db::models::HumanBaseMergePolicyReadState;
     let failed = RequestLandingError::Failed;
-    if crate::jj::request_attempt_of(source_branch) != Some(attempt_id) {
-        return Err(failed(format!(
-            "`{source_branch}` is not request attempt {attempt_id}'s branch"
-        )));
-    }
+    let Ownerless {
+        project_id,
+        attempt_id,
+        source_branch,
+        title,
+        journal: landing_journal,
+        method,
+        checkout,
+        label,
+        policy_refusal,
+    } = landing;
     let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| failed(format!("the project's database is unavailable: {error}")))?;
@@ -1226,9 +1372,7 @@ pub(crate) async fn land_request_commit(
         default_branch: default_branch.clone(),
         issue_id: None,
         title: title.to_string(),
-        journal: super::context::LandingJournal::OperatorRequest {
-            attempt_id: attempt_id.to_string(),
-        },
+        journal: landing_journal,
     };
     let gate = enforce_human_base_merge_policy(
         &HumanBaseMergePolicyReadState::from_stored(&stored_policy),
@@ -1261,12 +1405,7 @@ pub(crate) async fn land_request_commit(
     let refused = match gate {
         BaseMergeGate::Disabled => None,
         BaseMergeGate::Unavailable(refusal) => Some(refusal),
-        BaseMergeGate::RequiresHumanApproval { .. } => Some(
-            "Refusing to land: the project requires provably-human approval to merge into its \
-             base branch, and an operator request never takes that ceremony. Disable the policy \
-             to land approved commands."
-                .to_string(),
-        ),
+        BaseMergeGate::RequiresHumanApproval { .. } => Some(policy_refusal.to_string()),
         BaseMergeGate::NotApplicable => Some("a request always lands on the base".to_string()),
     };
     if let Some(refusal) = refused {
@@ -1284,7 +1423,7 @@ pub(crate) async fn land_request_commit(
         }
     }
     let mut landing =
-        match land_on_default(orch, attempt_id, &subject, "merge", None, &journal).await {
+        match land_on_default(orch, attempt_id, &subject, method, None, &journal).await {
             Ok(landing) => landing,
             Err(LandingError::BaseMoved(why)) => {
                 terminal("failed", why.clone()).await;
@@ -1333,15 +1472,7 @@ pub(crate) async fn land_request_commit(
     )
     .await;
     landing.reservation = None;
-    after_default_landing(
-        orch,
-        &db,
-        &subject,
-        &stored_default,
-        &format!("operator request {attempt_id}"),
-        checkout,
-    )
-    .await;
+    after_default_landing(orch, &db, &subject, &stored_default, &label, checkout).await;
     Ok(RequestLanding { landed_commit })
 }
 
@@ -1444,6 +1575,60 @@ pub(crate) async fn discard_request_branch(
     .await
 }
 
+/// Discard an upstream sync's branch that did not land, while it is still
+/// exactly `expected_head`. A merge the sync sealed carries the attempt's
+/// trailer and is discarded as a request branch is ([`discard_request_branch`]).
+/// A behind-only sync's head is upstream's own commit, which carries no
+/// trailer: it is discarded only while the store's `<upstream_branch>@upstream`
+/// still contains it, so the bookmark's removal loses nothing.
+pub(crate) async fn discard_sync_branch(
+    orch: &Orchestrator,
+    project_id: &str,
+    branch: &str,
+    expected_head: &str,
+    upstream_branch: Option<&str>,
+) -> Result<(), String> {
+    if !crate::jj::request_attempt_of(branch).is_some_and(crate::jj::is_upstream_sync_attempt) {
+        return Err(format!("`{branch}` is not an upstream sync's branch"));
+    }
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let (name, head) = (branch.to_string(), expected_head.to_string());
+    let kept_by = upstream_branch.map(|upstream| {
+        format!(
+            "remote_bookmarks(exact:{upstream:?}, exact:{:?})",
+            crate::orchestrator::upstream_sync::UPSTREAM_REMOTE
+        )
+    });
+    end_request_branch(
+        orch,
+        project_id,
+        branch,
+        "discard an unlanded upstream sync branch",
+        move |store| {
+            let upstreams = kept_by.is_some_and(|kept_by| {
+                crate::jj::revset_commit(&jj, store, &format!("{head} & ::({kept_by})")).is_some()
+            });
+            if !upstreams {
+                return crate::jj::discard_unlanded_bookmark_expecting(store, &name, &head);
+            }
+            let state = crate::jj::read_local_branch_state(store, &name)?;
+            if state.bookmark.as_deref() != Some(head.as_str())
+                || state
+                    .git_ref
+                    .as_deref()
+                    .is_some_and(|git_ref| git_ref != head)
+            {
+                return Ok(crate::jj::Retirement::Refused(format!(
+                    "`{name}` is not at {head} (bookmark {:?}, git ref {:?})",
+                    state.bookmark, state.git_ref
+                )));
+            }
+            crate::jj::retire_bookmark_expecting(store, &name, &state)
+        },
+    )
+    .await
+}
+
 /// The project's database and its jj store.
 async fn project_store(
     orch: &Orchestrator,
@@ -1491,13 +1676,81 @@ pub(crate) async fn seal_request_edits<T>(
     target: &str,
     plan: impl FnOnce(&crate::jj::JjEnv, &Path, &str) -> Result<PlannedEdits<T>, String>,
 ) -> Result<Option<SealedEdits<T>>, String> {
+    sealing(
+        orch,
+        project_id,
+        branch,
+        "seal a request commit",
+        |jj, store| {
+            let base = crate::jj::bookmark_commit(jj, store, target)
+                .ok_or_else(|| format!("the store has no `{target}`"))?;
+            let Some((message, edits, planned)) = plan(jj, store, &base)? else {
+                return Ok(None);
+            };
+            let commit =
+                crate::jj::commit_edits_on_new_bookmark(store, branch, &base, &message, &edits)?;
+            Ok(Some(SealedEdits {
+                commit,
+                base,
+                planned,
+            }))
+        },
+    )
+    .await
+}
+
+/// Seal an upstream sync's head on the fresh request branch `branch`: `plan`
+/// reads `target`'s tip and answers with the existing commit to point the
+/// branch at, or with why there is none (`Err(T)`, and then no branch is
+/// made). The plan and the seal happen under one hold of the store lock and
+/// the branch's write permit, so no landing moves `target` between them.
+pub(crate) async fn seal_request_head<T>(
+    orch: &Orchestrator,
+    project_id: &str,
+    branch: &str,
+    target: &str,
+    plan: impl FnOnce(&crate::jj::JjEnv, &Path, &str) -> Result<Result<String, T>, String>,
+) -> Result<Result<SealedEdits<()>, T>, String> {
+    sealing(
+        orch,
+        project_id,
+        branch,
+        "seal an upstream sync",
+        |jj, store| {
+            let base = crate::jj::bookmark_commit(jj, store, target)
+                .ok_or_else(|| format!("the store has no `{target}`"))?;
+            match plan(jj, store, &base)? {
+                Ok(commit) => {
+                    crate::jj::create_bookmark_at_commit(store, branch, &commit)?;
+                    Ok(Ok(SealedEdits {
+                        commit,
+                        base,
+                        planned: (),
+                    }))
+                }
+                Err(why) => Ok(Err(why)),
+            }
+        },
+    )
+    .await
+}
+
+/// Run `seal` on the project's store under the fresh request branch's
+/// reservation, the store lock, the store's object lease and the branch's
+/// write permit.
+async fn sealing<R>(
+    orch: &Orchestrator,
+    project_id: &str,
+    branch: &str,
+    what: &str,
+    seal: impl FnOnce(&crate::jj::JjEnv, &Path) -> Result<R, String>,
+) -> Result<R, String> {
     if !crate::jj::is_request_branch(branch) {
         return Err(format!(
             "refusing to seal `{branch}`: it is not a request branch"
         ));
     }
     let (db, store) = project_store(orch, project_id).await?;
-    let what = "seal a request commit";
     let reservation = orch
         .reserve_branches(&store, &[branch], what, LANDING_RESERVATION_WAIT)
         .await?;
@@ -1520,20 +1773,7 @@ pub(crate) async fn seal_request_edits<T>(
         .await
         .map_err(|refusal| refusal.to_string())?;
     let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    guard.blocking_phase(what, || {
-        let base = crate::jj::bookmark_commit(&jj, &store, target)
-            .ok_or_else(|| format!("the store has no `{target}`"))?;
-        let Some((message, edits, planned)) = plan(&jj, &store, &base)? else {
-            return Ok(None);
-        };
-        let commit =
-            crate::jj::commit_edits_on_new_bookmark(&store, branch, &base, &message, &edits)?;
-        Ok(Some(SealedEdits {
-            commit,
-            base,
-            planned,
-        }))
-    })
+    guard.blocking_phase(what, || seal(&jj, &store))
 }
 
 /// End a request branch's life with `end`, under the branch's reservation, the
@@ -2054,11 +2294,24 @@ async fn build_prospect(
         .iter()
         .map(bind::FileEdit::landing_tree_edit)
         .collect::<Vec<_>>();
-    let message = if method == "squash" {
+    let message = if method == "squash" || method == UPSTREAM_MERGE_METHOD {
         merge_context.title.clone()
     } else {
         plan.commit_message()
     };
+    // An exact sync source already is the merge, sealed on the target's tip;
+    // a pull request's merge is built here from its prepared tree.
+    let upstream_parent = match (
+        method == UPSTREAM_MERGE_METHOD,
+        merge_context.upstream_sync_tip(),
+    ) {
+        (false, _) => None,
+        (true, Some(tip)) => Some(tip.to_string()),
+        (true, None) => {
+            Some(upstream_merge_parent(orch, store, merge_context, &source_tip, &target_tip).await?)
+        }
+    };
+    let builds_merge = upstream_parent.as_deref().filter(|_| !exact);
     let merge = prospective_default_landing(
         orch,
         merge_context,
@@ -2069,6 +2322,7 @@ async fn build_prospect(
         reservation,
         &edits,
         &message,
+        builds_merge,
     )
     .await?;
     if merge.source_tip != source_tip || merge.target_tip != target_tip {
@@ -2082,19 +2336,92 @@ async fn build_prospect(
         binds,
         judged,
         plan,
+        upstream_parent,
     })))
 }
 
+/// The upstream commit a Sync with upstream pull request merges: the one head
+/// of what its prepared head holds of the store's `<branch>@upstream` beyond
+/// the target's tip. A branch that took nothing of upstream, or several
+/// unrelated upstream heads, is refused with what to do. The caller holds the
+/// store lock.
+async fn upstream_merge_parent(
+    orch: &Orchestrator,
+    store: &Store,
+    merge_context: &LandingSubject,
+    source_tip: &str,
+    target_tip: &str,
+) -> Result<String, String> {
+    let (source, target) = (
+        merge_context.source_branch.as_str(),
+        merge_context.target_branch.as_str(),
+    );
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
+        .await
+        .map_err(|error| format!("the project's database is unavailable: {error}"))?;
+    let branch = crate::projects::crud::get_db(&db, &merge_context.project_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .filter(|project| project.upstream_full_name.is_some())
+        .and_then(|project| project.upstream_default_branch)
+        .ok_or_else(|| {
+            format!(
+                "Refusing to merge `{source}` into `{target}` as a merge with upstream: the \
+                 project records no upstream. `{target}` was not advanced."
+            )
+        })?;
+    let remote = crate::orchestrator::upstream_sync::UPSTREAM_REMOTE;
+    let upstream_tip = crate::jj::remote_bookmark_target(&store.path, remote, &branch)?;
+    let Some(upstream_tip) = upstream_tip else {
+        return Err(format!(
+            "Refusing to merge `{source}` into `{target}` as a merge with upstream: the store \
+             holds no `{branch}@{remote}` (is upstream tracking on?). `{target}` was not \
+             advanced."
+        ));
+    };
+    let revset = format!("heads((::{source_tip} & ::{upstream_tip}) ~ ::{target_tip})");
+    let heads: Vec<String> = jj_log(
+        store,
+        &revset,
+        "commit_id ++ \"\\n\"",
+        "upstream merge parent",
+    )?
+    .lines()
+    .map(str::trim)
+    .filter(|line| !line.is_empty())
+    .map(str::to_string)
+    .collect();
+    match heads.as_slice() {
+        [parent] => Ok(parent.clone()),
+        [] => Err(format!(
+            "Refusing to merge `{source}` into `{target}`: this is the project's Sync with \
+             upstream issue, so it lands as a merge with upstream, but the branch does not \
+             merge upstream's `{branch}`. In the branch run `jj new @ {upstream_tip}`, resolve \
+             the conflicts, and merge again. `{target}` was not advanced."
+        )),
+        several => Err(format!(
+            "Refusing to merge `{source}` into `{target}`: the branch takes in {} separate \
+             upstream heads ({}), so no one two-parent merge records it. Merge upstream's \
+             `{branch}` at {upstream_tip} once (`jj new @ {upstream_tip}`) and merge again. \
+             `{target}` was not advanced.",
+            several.len(),
+            several.join(", ")
+        )),
+    }
+}
+
 /// The shape a default landing publishes, as its fold produces it: `squash`
-/// mints one commit on the target; any other method (a workspace pull
-/// request's forced `merge`) fast-forwards the target to the prepared head,
-/// keeping the owner's commits. Recovery and refresh judge origin's history by
-/// the journaled shape, so it must name what was actually published.
+/// mints one commit on the target; [`UPSTREAM_MERGE_METHOD`] publishes one
+/// commit whose second parent is upstream's; any other method (a workspace
+/// pull request's forced `merge`, an operator request's or a behind-only
+/// upstream sync's exact head) fast-forwards the target to the prepared head,
+/// keeping its commits. Recovery and refresh judge origin's history by the
+/// journaled shape, so it must name what was actually published.
 fn publication_shape(method: &str) -> PublicationShape {
-    if method == "squash" {
-        PublicationShape::Squash
-    } else {
-        PublicationShape::FastForward
+    match method {
+        "squash" => PublicationShape::Squash,
+        UPSTREAM_MERGE_METHOD => PublicationShape::Merge,
+        _ => PublicationShape::FastForward,
     }
 }
 
@@ -2111,6 +2438,7 @@ async fn land_if_unchanged(
     guard: JjStoreGuard,
     reservation: &BranchReservation,
     journal: &MergeAttemptJournal<'_>,
+    sync_admission: Option<crate::orchestrator::upstream_merge::SyncAdmission>,
 ) -> Result<Attempt, String> {
     // The admission below is timed as its own phase, nested in this one.
     let recheck = super::merge_metrics::time(super::merge_metrics::Phase::Recheck);
@@ -2146,11 +2474,13 @@ async fn land_if_unchanged(
                 source_before: prospect.prepared.head_after.clone(),
                 source_after: commit.clone(),
                 shape: publication_shape(method),
+                merge_parent: prospect.upstream_parent.clone(),
             },
             true,
             preview_relevant,
         )
         .await?;
+        drop(sync_admission);
         let install = super::merge_metrics::time(super::merge_metrics::Phase::Install);
         let moves = [
             (
@@ -2201,6 +2531,7 @@ async fn land_if_unchanged(
         source_before: prospect.prepared.head_after.clone(),
         source_after: commit,
         shape: publication_shape(method),
+        merge_parent: prospect.upstream_parent.clone(),
     };
     publish_pinned(
         orch,
@@ -2212,6 +2543,7 @@ async fn land_if_unchanged(
         publication,
         preview_relevant,
         PublishRefs::Target,
+        sync_admission,
     )
     .await
 }
@@ -2226,7 +2558,9 @@ async fn land_if_unchanged(
 /// [`Attempt::OriginMoved`] when origin's target was no longer the leased one,
 /// which restarts the landing from preparation with origin read first. Only
 /// that refusal (`LeasedPushError::TargetMoved`) restarts it: every other
-/// refusal, and an unknown outcome, is the landing's error.
+/// refusal, and an unknown outcome, is the landing's error. An upstream sync's
+/// `sync_admission` is released once the intent is journaled: from there the
+/// push has begun, and a switch turned afterwards no longer stops it.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn publish_pinned(
     orch: &Orchestrator,
@@ -2238,6 +2572,7 @@ pub(super) async fn publish_pinned(
     publication: Publication,
     preview_relevant: Option<bool>,
     refs: PublishRefs,
+    sync_admission: Option<crate::orchestrator::upstream_merge::SyncAdmission>,
 ) -> Result<Attempt, String> {
     let source = merge_context.source_branch.as_str();
     let repo_path = merge_context.repo_path.as_str();
@@ -2265,6 +2600,7 @@ pub(super) async fn publish_pinned(
                  recorded ({error}). Nothing was pushed."
             )
         })?;
+    drop(sync_admission);
     let outcome = |outcome: PublicationOutcome| {
         let (db, publication) = (db.clone(), publication.clone());
         async move {
@@ -2437,6 +2773,15 @@ impl<'a> GatedLanding<'a> {
         method: &'a str,
         attempt_id: &'a str,
     ) -> Result<Self, String> {
+        if method == UPSTREAM_MERGE_METHOD {
+            return Err(format!(
+                "Refusing to merge `{}` into the project base branch: it is the project's Sync \
+                 with upstream pull request, which lands as a two-parent merge with upstream, \
+                 and the approval ceremony does not yet support merge-shaped landings. Nothing \
+                 was asked or landed.",
+                merge_context.source_branch
+            ));
+        }
         let (owner, repo) = get_owner_repo(&merge_context.mr.repo_path).map_err(|error| {
             format!(
                 "Refusing to merge into the project base branch: approval needs the project's \
@@ -2739,6 +3084,7 @@ impl LandingWorld for GatedLanding<'_> {
             source_before: prospect.prepared.head_after.clone(),
             source_after: commit.clone(),
             shape: publication_shape(self.method),
+            merge_parent: None,
         };
         let db = match crate::execution::routing::owning_db_for_project(
             &self.orch.db,

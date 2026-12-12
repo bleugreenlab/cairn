@@ -18,11 +18,11 @@
 //! distinguishable from the live installation's history.
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::storage::reclaim::{copy_selected, ReclaimLimits};
+use crate::storage::reclaim::{copy_selected, CopyProgress, ReclaimLimits};
 use crate::storage::retention::table_names;
 use crate::storage::LocalDb;
 
@@ -387,6 +387,7 @@ const OPERATIONAL: &[&str] = &[
     "token_forecast_spend",
     "turn_embeddings",
     "turn_end_check_attempts",
+    "upstream_sync_episodes",
     "usage_window_readings",
     "vibe_axis_samples",
     "wake_conditions",
@@ -427,7 +428,53 @@ pub struct SeedManifest {
     pub dest_bytes: u64,
     pub copy_ms: u64,
     pub peak_resident_bytes: u64,
+    /// The content identity of the `cairn-orch` that made the seed. A runner
+    /// owes a refresh while the newest seed names another build, so a seed
+    /// made before this field existed is owed one too.
+    #[serde(default)]
+    pub build_id: Option<String>,
+    /// The commit that build was made from, when the build was stamped.
+    #[serde(default)]
+    pub source_commit: Option<String>,
+    /// The host's 1-, 5- and 15-minute load averages as the copy started and
+    /// ended: the census window checks load only to admit a seed, so these
+    /// say what the copy actually ran under.
+    #[serde(default)]
+    pub load_start: Option<[f64; 3]>,
+    #[serde(default)]
+    pub load_end: Option<[f64; 3]>,
 }
+
+/// Which build is making a seed; [`build_seed`] records it in the manifest.
+#[derive(Debug, Clone, Default)]
+pub struct SeedProvenance {
+    pub build_id: Option<String>,
+    pub source_commit: Option<String>,
+}
+
+/// How far a copy has got, written beside its output while it runs
+/// ([`progress_path`]). It sits outside the staging directory, so it outlives
+/// a copy the census window kills at its deadline, and says how much of the
+/// seed that copy had made.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SeedProgress {
+    pub tables_done: u64,
+    pub rows: u64,
+    pub bytes: u64,
+    pub elapsed_ms: u64,
+}
+
+/// `<out>.progress.json`, beside the seed directory `out`.
+pub fn progress_path(out: &Path) -> PathBuf {
+    let name = out
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    out.with_file_name(format!("{name}.progress.json"))
+}
+
+/// The least time between two progress writes.
+const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 
 impl SeedManifest {
     /// The manifest of the seed in `dir`, if `dir` holds a finished seed.
@@ -457,7 +504,11 @@ pub enum SeedError {
 /// into place only once its manifest is written, so a seed directory is
 /// either whole or absent. `source` must be a clone nothing else has open:
 /// the copy folds its log, a write to its files though not to its rows.
-pub async fn build_seed(source: &Path, out: &Path) -> Result<SeedManifest, SeedError> {
+pub async fn build_seed(
+    source: &Path,
+    out: &Path,
+    provenance: &SeedProvenance,
+) -> Result<SeedManifest, SeedError> {
     if out.exists() {
         return Err(SeedError::Refused(format!(
             "{} already exists; a seed is written once",
@@ -471,7 +522,7 @@ pub async fn build_seed(source: &Path, out: &Path) -> Result<SeedManifest, SeedE
     let staging = staging_dir(out)?;
     std::fs::create_dir_all(&staging)
         .map_err(|error| SeedError::Refused(format!("creating {}: {error}", staging.display())))?;
-    let built = copy_into_staging(source, &staging).await;
+    let built = copy_into_staging(source, &staging, &progress_path(out), provenance).await;
     let published = built.and_then(|manifest| {
         std::fs::rename(&staging, out).map_err(|error| {
             SeedError::Refused(format!("publishing {}: {error}", out.display()))
@@ -509,17 +560,71 @@ fn staging_dir(out: &Path) -> Result<PathBuf, SeedError> {
     )))
 }
 
-async fn copy_into_staging(source: &Path, staging: &Path) -> Result<SeedManifest, SeedError> {
+/// Writes [`SeedProgress`] atomically, at most once per [`PROGRESS_EVERY`].
+struct ProgressWriter {
+    path: PathBuf,
+    started: Instant,
+    last: Option<Instant>,
+    progress: SeedProgress,
+}
+
+impl ProgressWriter {
+    fn observe(&mut self, event: CopyProgress<'_>) {
+        match event {
+            CopyProgress::Table(table) => {
+                self.progress.tables_done += 1;
+                self.progress.rows += table.rows;
+                self.progress.bytes += table.bytes;
+            }
+            // A fold inside a large table counts the bytes copied so far.
+            CopyProgress::Fold(fold) => {
+                self.progress.bytes = self.progress.bytes.max(fold.after_bytes);
+            }
+        }
+        let now = Instant::now();
+        if self
+            .last
+            .is_some_and(|at| now.duration_since(at) < PROGRESS_EVERY)
+        {
+            return;
+        }
+        self.last = Some(now);
+        self.progress.elapsed_ms = now.duration_since(self.started).as_millis() as u64;
+        let Ok(json) = serde_json::to_vec(&self.progress) else {
+            return;
+        };
+        let tmp = self.path.with_extension("json.tmp");
+        // Progress is evidence, never a condition on the copy.
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &self.path);
+        }
+    }
+}
+
+async fn copy_into_staging(
+    source: &Path,
+    staging: &Path,
+    progress: &Path,
+    provenance: &SeedProvenance,
+) -> Result<SeedManifest, SeedError> {
     let carries = |table: &str| seed_class(table) == Some(SeedClass::Copy);
+    let load_start = crate::pressure::platform::host_load_average();
+    let mut writer = ProgressWriter {
+        path: progress.to_path_buf(),
+        started: Instant::now(),
+        last: None,
+        progress: SeedProgress::default(),
+    };
     let report = copy_selected(
         source,
         &staging.join(SEED_DB),
         ReclaimLimits::with_cap(MEMORY_CAP_BYTES),
         &carries,
-        |_| {},
+        |event| writer.observe(event),
     )
     .await
     .map_err(|error| SeedError::Copy(error.to_string()))?;
+    let load_end = crate::pressure::platform::host_load_average();
     let manifest = SeedManifest {
         built_at_unix_ms: SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -535,6 +640,10 @@ async fn copy_into_staging(source: &Path, staging: &Path) -> Result<SeedManifest
         dest_bytes: report.dest_set_bytes,
         copy_ms: report.phases.total_ms,
         peak_resident_bytes: report.peak_resident_bytes,
+        build_id: provenance.build_id.clone(),
+        source_commit: provenance.source_commit.clone(),
+        load_start,
+        load_end,
     };
     let json = serde_json::to_vec_pretty(&manifest)
         .map_err(|error| SeedError::Refused(format!("encoding the manifest: {error}")))?;
@@ -643,8 +752,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let source = migrated_source(dir.path()).await;
         let out = dir.path().join("seed");
-        let manifest = build_seed(&source, &out).await.unwrap();
-        assert_eq!(SeedManifest::read(&out).unwrap().rows, manifest.rows);
+        let provenance = SeedProvenance {
+            build_id: Some("build-a".into()),
+            source_commit: Some("c0ffee".into()),
+        };
+        let manifest = build_seed(&source, &out, &provenance).await.unwrap();
+        let read = SeedManifest::read(&out).unwrap();
+        assert_eq!(read.rows, manifest.rows);
+        assert_eq!(read.build_id.as_deref(), Some("build-a"));
+        assert_eq!(read.source_commit.as_deref(), Some("c0ffee"));
+        if cfg!(unix) {
+            assert!(read.load_start.is_some() && read.load_end.is_some());
+        }
+        // The progress file sits beside the seed, outside its staging.
+        let progress: SeedProgress =
+            serde_json::from_slice(&std::fs::read(progress_path(&out)).unwrap()).unwrap();
+        assert!(progress.tables_done > 0);
+        assert_eq!(progress_path(&out), dir.path().join("seed.progress.json"));
 
         let seed = LocalDb::open(out.join(SEED_DB)).await.unwrap();
         assert_eq!(count(&seed, "vibe_axes").await, 1);
@@ -668,7 +792,9 @@ mod tests {
             .unwrap();
         drop(db);
         let out = dir.path().join("seed");
-        let error = build_seed(&source, &out).await.unwrap_err();
+        let error = build_seed(&source, &out, &SeedProvenance::default())
+            .await
+            .unwrap_err();
         assert!(
             matches!(&error, SeedError::Unclassified(tables) if tables == &["operator_tokens".to_string()]),
             "{error}"

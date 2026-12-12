@@ -239,7 +239,11 @@ fn agent(id: &str, source: Option<&str>, payload: &Value) -> Result<String, Stri
     if let Some(name) = payload_trimmed_non_empty_str(payload, "name", &[]) {
         agent.name = name.to_string();
     }
+    let stored_fence = agent.fence.unwrap_or_default();
     super::super::agents::apply_fields(&mut agent, payload)?;
+    if agent.fence.unwrap_or_default().widens(stored_fence) {
+        return Err(cairn_core::models::Fence::WIDENING_REFUSAL.into());
+    }
     let markdown = agent_to_markdown(AgentExportData {
         id: &agent.id,
         name: &agent.name,

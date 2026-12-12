@@ -3470,6 +3470,110 @@ async fn advertised_aliases_are_honored_by_dispatch() {
     }
 }
 
+#[tokio::test]
+async fn agent_resource_writes_preserve_or_narrow_the_stored_fence() {
+    use serde_json::json;
+
+    let orch = seeded_orch().await;
+    let (_, _, run_id) = seed_running_node(&orch).await;
+    let create = |payload| change_item("cairn://agents", ChangeMode::Create, Some(payload));
+    let patch = |payload| {
+        change_item(
+            "cairn://agents/fence-fixture",
+            ChangeMode::Patch,
+            Some(payload),
+        )
+    };
+    let stored_path = orch.config_dir.join("agents/fence-fixture.md");
+    apply_as_run(
+        &orch,
+        &create(json!({"name": "Fence Fixture", "description": "Fixture", "prompt": "Fixture"})),
+        &run_id,
+    )
+    .await
+    .unwrap();
+    let before = std::fs::read_to_string(&stored_path).unwrap();
+
+    for payload in [
+        json!({"fence": "allow"}),
+        json!({"sandbox": "full"}),
+        json!({"onEscape": "allow"}),
+    ] {
+        let mut new_agent = payload.clone();
+        new_agent["name"] = json!("Rejected Fence");
+        new_agent["description"] = json!("Fixture");
+        new_agent["prompt"] = json!("Fixture");
+        for item in [create(new_agent), patch(payload)] {
+            let error = apply_as_run(&orch, &item, &run_id).await.unwrap_err();
+            assert!(error.error.contains("in Settings"), "{error:?}");
+        }
+        assert!(!orch.config_dir.join("agents/rejected-fence.md").exists());
+        assert_eq!(std::fs::read_to_string(&stored_path).unwrap(), before);
+    }
+
+    apply_as_run(&orch, &patch(json!({"fence": "deny"})), &run_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        cairn_core::agents::parse_agent_markdown(&std::fs::read_to_string(stored_path).unwrap())
+            .unwrap()
+            .fence,
+        Some(cairn_core::models::Fence::Deny),
+    );
+}
+
+fn write_fence_agent_pack(orch: &Orchestrator, fence: &str) {
+    use cairn_config::library::{test_support::*, LibraryKind};
+
+    install_pack_lock(&orch.config_dir, "fixture", &[]);
+    write_item(
+        &pack_root(&orch.config_dir, "fixture"),
+        LibraryKind::Agent,
+        "fence-fixture",
+        &format!("---\nname: Fence Fixture\ndescription: Fixture\nfence: {fence}\n---\n\nFixture"),
+    );
+}
+
+#[tokio::test]
+async fn agent_resource_create_cannot_shadow_a_narrower_fence() {
+    let orch = seeded_orch().await;
+    let (_, _, run_id) = seed_running_node(&orch).await;
+    write_fence_agent_pack(&orch, "deny");
+
+    let item = change_item(
+        "cairn://agents",
+        ChangeMode::Create,
+        Some(serde_json::json!({
+            "name": "Fence Fixture", "description": "Fixture", "prompt": "Fixture", "fence": "ask"
+        })),
+    );
+    let error = apply_as_run(&orch, &item, &run_id).await.unwrap_err();
+    assert!(error.error.contains("in Settings"), "{error:?}");
+    assert!(!orch.config_dir.join("agents/fence-fixture.md").exists());
+}
+
+#[tokio::test]
+async fn agent_resource_delete_cannot_expose_a_wider_fence() {
+    let orch = seeded_orch().await;
+    let (_, _, run_id) = seed_running_node(&orch).await;
+    write_fence_agent_pack(&orch, "ask");
+    let create = change_item(
+        "cairn://agents",
+        ChangeMode::Create,
+        Some(serde_json::json!({
+            "name": "Fence Fixture", "description": "Fixture", "prompt": "Fixture", "fence": "deny"
+        })),
+    );
+    apply_as_run(&orch, &create, &run_id).await.unwrap();
+    let path = orch.config_dir.join("agents/fence-fixture.md");
+    let before = std::fs::read(&path).unwrap();
+
+    let delete = change_item("cairn://agents/fence-fixture", ChangeMode::Delete, None);
+    let error = apply_as_run(&orch, &delete, &run_id).await.unwrap_err();
+    assert!(error.error.contains("in Settings"), "{error:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
 /// Launch overrides are refused at the write, not after the jobs exist. The
 /// preview path never reaches the start, so a refusal that shows up here is one
 /// that lands before an execution row could be created — which is the whole

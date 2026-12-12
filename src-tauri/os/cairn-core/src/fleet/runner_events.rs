@@ -111,10 +111,18 @@ pub enum RunnerEventKind {
     /// An operator's press on a request card was refused; the cause is the
     /// refusal shown.
     OperatorRequestAcceptRefused,
+    /// The installed runner made a new preview seed (`previews::refresh`):
+    /// rows, bytes, copy time against its budget, and the load at the copy's
+    /// start and end.
+    PreviewSeedRefreshed,
+    /// A preview seed refresh failed for a reason other than a gate; the
+    /// detail names the cause (`budget` or `window`), the report, and how much
+    /// of the previous seed's bytes the copy had made.
+    PreviewSeedFailed,
 }
 
 impl RunnerEventKind {
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 27] = [
         Self::RunnerStarted,
         Self::RunnerHandoff,
         Self::RuntimeStall,
@@ -140,6 +148,8 @@ impl RunnerEventKind {
         Self::RetentionPass,
         Self::OperatorRequestAcceptChanged,
         Self::OperatorRequestAcceptRefused,
+        Self::PreviewSeedRefreshed,
+        Self::PreviewSeedFailed,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -169,6 +179,8 @@ impl RunnerEventKind {
             Self::RetentionPass => "retention_pass",
             Self::OperatorRequestAcceptChanged => "operator_request_accept_changed",
             Self::OperatorRequestAcceptRefused => "operator_request_accept_refused",
+            Self::PreviewSeedRefreshed => "preview_seed_refreshed",
+            Self::PreviewSeedFailed => "preview_seed_failed",
         }
     }
 }
@@ -2168,7 +2180,7 @@ mod tests {
         assert_eq!(after, before);
         assert_eq!(after.len(), 2);
 
-        assert_eq!(RunnerEventKind::ALL.len(), 25);
+        assert_eq!(RunnerEventKind::ALL.len(), 27);
         assert!(RunnerEventKind::ALL.contains(&RunnerEventKind::DatabaseWriteStalled));
         assert!(RunnerEventKind::ALL.contains(&RunnerEventKind::DatabaseWriteRecovered));
     }

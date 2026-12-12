@@ -503,47 +503,18 @@ pub fn plan_divergence_merge(
             versions: heads.iter().map(|head| head.to_string()).collect(),
         });
     };
-    let output = jj.command_output(
-        cairn_platform::env::git()
-            .args([
-                "merge-tree",
-                "--write-tree",
-                "--no-messages",
-                "-z",
-                store_side,
-                origin,
-            ])
-            .current_dir(&repo),
-        JJ_DEFAULT_TIMEOUT,
-        "git merge-tree (origin divergence)",
-    )?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut sections = stdout.split('\0');
-    let tree = sections.next().unwrap_or_default().trim().to_string();
-    match output.status.code() {
-        Some(0) if !tree.is_empty() => {}
-        // Conflicted stages follow the tree, one `<mode> <object> <stage>\t<path>`
-        // record each, so one path appears up to three times.
-        Some(1) => {
-            let mut paths: Vec<String> = sections
-                .filter_map(|entry| entry.split_once('\t'))
-                .map(|(_, path)| path.to_string())
-                .collect();
-            paths.sort();
-            paths.dedup();
+    let tree = match git_merge_tree(jj, &repo, store_side, origin, "origin divergence").map_err(
+        |error| format!("merge `{branch}`'s {store_side} with origin's {origin}: {error}"),
+    )? {
+        MergeTree::Clean(tree) => tree,
+        MergeTree::Conflicted(paths) => {
             return Ok(DivergenceMerge::Conflicted {
                 store: store_side.clone(),
                 origin: origin.to_string(),
                 paths,
-            });
+            })
         }
-        _ => {
-            return Err(format!(
-                "merge `{branch}`'s {store_side} with origin's {origin}: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ))
-        }
-    }
+    };
     let message = format!(
         "Merge origin's `{branch}` into the store's\n\nThe store's {store_side} and origin's \
          {origin} each held commits the other lacked. This merge keeps both and rewrites \
@@ -580,6 +551,137 @@ pub fn plan_divergence_merge(
         store: store_side.clone(),
         origin: origin.to_string(),
         sides,
+    })
+}
+
+/// What `git merge-tree --write-tree` made of two commits.
+enum MergeTree {
+    Clean(String),
+    /// The conflicted paths, sorted and each named once.
+    Conflicted(Vec<String>),
+}
+
+/// Merge `ours` and `theirs` in the backing repository `repo` without a
+/// working tree, index or ref: `git merge-tree`, which resolves a criss-cross
+/// history by merging its merge bases. A clean merge's tree is written as an
+/// object and nothing else.
+fn git_merge_tree(
+    jj: &JjEnv,
+    repo: &Path,
+    ours: &str,
+    theirs: &str,
+    label: &str,
+) -> Result<MergeTree, String> {
+    let output = jj.command_output(
+        cairn_platform::env::git()
+            .args([
+                "merge-tree",
+                "--write-tree",
+                "--no-messages",
+                "-z",
+                ours,
+                theirs,
+            ])
+            .current_dir(repo),
+        JJ_DEFAULT_TIMEOUT,
+        &format!("git merge-tree ({label})"),
+    )?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut sections = stdout.split('\0');
+    let tree = sections.next().unwrap_or_default().trim().to_string();
+    match output.status.code() {
+        Some(0) if !tree.is_empty() => Ok(MergeTree::Clean(tree)),
+        // Conflicted stages follow the tree, one `<mode> <object> <stage>\t<path>`
+        // record each, so one path appears up to three times.
+        Some(1) => {
+            let mut paths: Vec<String> = sections
+                .filter_map(|entry| entry.split_once('\t'))
+                .map(|(_, path)| path.to_string())
+                .collect();
+            paths.sort();
+            paths.dedup();
+            Ok(MergeTree::Conflicted(paths))
+        }
+        _ => Err(String::from_utf8_lossy(&output.stderr).trim().to_string()),
+    }
+}
+
+/// The tree `git merge-tree` makes of merging upstream's `upstream` into the
+/// fork's `fork`: `Ok(tree)` when clean, `Err(paths)` naming the conflicted
+/// paths. Deterministic for the same two commits, so it is also how a sealed
+/// merge is proven to be exactly that merge.
+pub fn upstream_merge_tree(
+    jj: &JjEnv,
+    store: &Path,
+    fork: &str,
+    upstream: &str,
+) -> Result<Result<String, Vec<String>>, String> {
+    let repo = backing_checkout(store)?;
+    match git_merge_tree(jj, &repo, fork, upstream, "upstream sync")
+        .map_err(|error| format!("merge upstream's {upstream} into {fork}: {error}"))?
+    {
+        MergeTree::Clean(tree) => Ok(Ok(tree)),
+        MergeTree::Conflicted(paths) => Ok(Err(paths)),
+    }
+}
+
+/// How a fork's default branch and upstream's tip combine, judged by
+/// [`plan_upstream_merge`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpstreamMerge {
+    /// `commit` merges the fork's tip (first parent) with upstream's tip
+    /// (second parent). It is an object in the backing repository only; no
+    /// ref, bookmark or jj operation names it.
+    Clean { commit: String },
+    /// The two sides change the same lines. Nothing was written.
+    Conflicted { paths: Vec<String> },
+}
+
+/// Merge upstream's `upstream` into the fork's `fork` with `git merge-tree`
+/// and, when clean, write the two-parent commit `fork`, `upstream` with
+/// `message` under the managed identity. Writes no ref. The caller holds the
+/// store lock and has judged that neither commit contains the other and that
+/// they share a merge base.
+pub fn plan_upstream_merge(
+    jj: &JjEnv,
+    store: &Path,
+    fork: &str,
+    upstream: &str,
+    message: &str,
+) -> Result<UpstreamMerge, String> {
+    let repo = backing_checkout(store)?;
+    let tree = match upstream_merge_tree(jj, store, fork, upstream)? {
+        Ok(tree) => tree,
+        Err(paths) => return Ok(UpstreamMerge::Conflicted { paths }),
+    };
+    let commit = jj.command_output(
+        cairn_platform::env::git()
+            .args([
+                "commit-tree",
+                &tree,
+                "-p",
+                fork,
+                "-p",
+                upstream,
+                "-m",
+                message,
+            ])
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", crate::MANAGED_IDENTITY_NAME)
+            .env("GIT_AUTHOR_EMAIL", crate::MANAGED_IDENTITY_EMAIL)
+            .env("GIT_COMMITTER_NAME", crate::MANAGED_IDENTITY_NAME)
+            .env("GIT_COMMITTER_EMAIL", crate::MANAGED_IDENTITY_EMAIL),
+        JJ_DEFAULT_TIMEOUT,
+        "git commit-tree (upstream sync)",
+    )?;
+    if !commit.status.success() {
+        return Err(format!(
+            "write the merge of {fork} and upstream's {upstream}: {}",
+            String::from_utf8_lossy(&commit.stderr).trim()
+        ));
+    }
+    Ok(UpstreamMerge::Clean {
+        commit: String::from_utf8_lossy(&commit.stdout).trim().to_string(),
     })
 }
 

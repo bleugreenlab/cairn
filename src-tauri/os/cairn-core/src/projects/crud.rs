@@ -854,7 +854,8 @@ fn projects_select(_db: &LocalDb, tail: &str) -> String {
                 default_branch, next_issue_number, created_at, updated_at,
                 ci_commands, setup_commands, terminal_commands, config,
                 hidden, is_workspace, human_base_merge_policy, config_source,
-                upstream_full_name, upstream_default_branch, upstream_tracking
+                upstream_full_name, upstream_default_branch, upstream_tracking,
+                upstream_auto_sync
          FROM projects {tail}"
     )
 }
@@ -1178,15 +1179,36 @@ pub async fn set_hidden_db(db: &LocalDb, id: &str, hidden: bool) -> Result<(), C
 
 /// Turn following the recorded upstream on or off. Only
 /// [`crate::orchestrator::upstream_sync::set_tracking`] calls this, because
-/// turning tracking off also forgets the store's copy of upstream.
+/// turning tracking off also forgets the store's copy of upstream. Off also
+/// withdraws the consent to sync automatically, in the same statement, so
+/// turning tracking back on never resumes merging.
 pub async fn set_upstream_tracking_db(
     db: &LocalDb,
     id: &str,
     tracking: bool,
 ) -> Result<(), CairnError> {
     db.execute(
-        "UPDATE projects SET upstream_tracking = ?1 WHERE id = ?2",
+        "UPDATE projects SET upstream_tracking = ?1,
+                upstream_auto_sync = CASE WHEN ?1 = 0 THEN 0 ELSE upstream_auto_sync END
+          WHERE id = ?2",
         (i64::from(tracking), id.to_string()),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Give or withdraw the operator's consent to syncing the default branch with
+/// upstream automatically. Only
+/// [`crate::orchestrator::upstream_sync::set_auto_sync`] calls this, under the
+/// project's upstream gate, and only while tracking is on.
+pub async fn set_upstream_auto_sync_db(
+    db: &LocalDb,
+    id: &str,
+    auto_sync: bool,
+) -> Result<(), CairnError> {
+    db.execute(
+        "UPDATE projects SET upstream_auto_sync = ?1 WHERE id = ?2 AND upstream_tracking = 1",
+        (i64::from(auto_sync), id.to_string()),
     )
     .await?;
     Ok(())
@@ -1255,6 +1277,7 @@ fn db_project_from_row(row: &cairn_db::turso::Row) -> Result<DbProject, DbError>
         upstream_full_name: row.opt_text(19)?,
         upstream_default_branch: row.opt_text(20)?,
         upstream_tracking: row.i64(21)? != 0,
+        upstream_auto_sync: row.i64(22)? != 0,
     })
 }
 

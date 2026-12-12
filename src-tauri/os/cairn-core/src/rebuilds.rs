@@ -327,6 +327,8 @@ const REBUILD_PHASES: &[&str] = &[
     "verify-runner",
     "desktop-adoption",
     "voice-handoff",
+    // No longer written: the installed runner owes the seed (previews::refresh).
+    // Kept so journals from rebuilds that ran it still ingest.
     "preview-seed",
     "prune-target",
     "rollback",

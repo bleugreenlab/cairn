@@ -108,26 +108,24 @@ pub(super) async fn dispatch(
         }
         (CairnResource::Project { project }, ChangeMode::Patch) => {
             let payload = payload()?;
-            // Following upstream decides what Cairn may later merge into the
-            // fork's default branch, so it is the operator's call. A request
-            // that carries a run is an agent's.
-            if payload.get("upstreamTracking").is_some() && request.run_id.is_some() {
-                return Err(build_failure(
-                    index,
-                    item,
-                    "Refused: only the operator turns upstream tracking on or off; ask them to \
-                     use the project's settings. Nothing changed.",
-                ));
+            if let Some(refusal) = operator_only_upstream_switch(payload, request.run_id.is_some())
+            {
+                return Err(build_failure(index, item, refusal));
             }
             apply_project_patch(orch, project, payload, dry_run)
                 .await
                 .map_err(|error| build_failure(index, item, error))?
         }
         (CairnResource::ProjectSettings { project }, ChangeMode::Patch) => {
+            let payload = payload()?;
+            if let Some(refusal) = operator_only_upstream_switch(payload, request.run_id.is_some())
+            {
+                return Err(build_failure(index, item, refusal));
+            }
             apply_project_settings_patch(
                 orch,
                 project,
-                payload()?,
+                payload,
                 dry_run,
                 held_store,
                 principal.as_ref(),
@@ -138,4 +136,27 @@ pub(super) async fn dispatch(
         _ => return Ok(None),
     };
     Ok(Some(summary))
+}
+
+/// Following upstream decides what Cairn may later merge into the fork's
+/// default branch, and syncing with it writes that branch, so both switches
+/// are the operator's call, on every patch path that could carry them. A
+/// request that carries a run is an agent's.
+fn operator_only_upstream_switch(payload: &serde_json::Value, agent: bool) -> Option<&'static str> {
+    if !agent {
+        return None;
+    }
+    if payload.get("upstreamTracking").is_some() {
+        return Some(
+            "Refused: only the operator turns upstream tracking on or off; ask them to use the \
+             project's settings. Nothing changed.",
+        );
+    }
+    if payload.get("upstreamAutoSync").is_some() {
+        return Some(
+            "Refused: only the operator turns automatic sync with upstream on or off; ask them \
+             to use the project's settings. Nothing changed.",
+        );
+    }
+    None
 }

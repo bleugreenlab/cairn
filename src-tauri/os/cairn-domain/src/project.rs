@@ -139,6 +139,9 @@ pub struct Project {
     /// Whether Cairn follows the recorded upstream.
     #[serde(default)]
     pub upstream_tracking: bool,
+    /// Whether Cairn merges upstream into the default branch on its own.
+    #[serde(default)]
+    pub upstream_auto_sync: bool,
     /// Checks `.cairn/config.yaml` declares that this build cannot run, keyed by
     /// check name. They are absent from `checks`, never planned, and kept in the
     /// file by every settings save.

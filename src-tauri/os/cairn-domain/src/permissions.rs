@@ -25,6 +25,17 @@ pub enum Fence {
 }
 
 impl Fence {
+    /// Whether this policy permits crossings the previous policy did not.
+    pub fn widens(self, previous: Self) -> bool {
+        matches!(
+            (previous, self),
+            (Self::Deny, Self::Ask | Self::Allow) | (Self::Ask, Self::Allow)
+        )
+    }
+
+    pub const WIDENING_REFUSAL: &'static str =
+        "Only the operator can widen an agent's fence. Set the fence in Settings.";
+
     /// Convert legacy `(sandbox, on_escape)` settings into the single fence mode.
     ///
     /// Legacy `full` disabled the boundary regardless of `onEscape`, so it maps

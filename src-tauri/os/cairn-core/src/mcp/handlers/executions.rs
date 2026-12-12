@@ -937,6 +937,7 @@ pub async fn edit_execution_agent(
         agent_id,
         snapshot_patch,
         actor.as_deref(),
+        false,
     )
     .await?;
 
@@ -1005,7 +1006,9 @@ async fn merge_agent_snapshot(
         _ => return Err("payload.snapshot must be an object".to_string()),
     };
     let base = load_agent_snapshot(db, execution_id, agent_id).await?;
-    crate::models::merge_agent_patch(base.as_ref(), &patch)
+    let edited = crate::execution::snapshot_edit::merge_agent_edit(base.as_ref(), &patch)?;
+    crate::execution::snapshot_edit::authorize_fence_edit(base.as_ref(), &edited, false)?;
+    Ok(edited)
 }
 
 /// Load the stored snapshot for one agent (current-form, after migrate-on-read),
@@ -1482,8 +1485,7 @@ mod snapshot_edit_guard_tests {
     async fn cross_execution_edit_is_allowed() {
         let orch = seeded_orch().await;
         seed(&orch).await;
-        // A caller in exec-2 editing builder's fence in exec-1 is a different
-        // execution — allowed.
+        // A caller in exec-2 may narrow the builder's fence in exec-1.
         edit_execution_agent(
             &orch,
             &request(Some("run-other")),
@@ -1491,21 +1493,20 @@ mod snapshot_edit_guard_tests {
             1,
             1,
             "builder",
-            agent("builder", "prompt for builder", Fence::Allow),
+            agent("builder", "prompt for builder", Fence::Deny),
             false,
         )
         .await
         .unwrap();
         let snap = load_snapshot(&orch.db.local, "exec-1").await;
-        assert_eq!(snap.agents["builder"].fence, Some(Fence::Allow));
+        assert_eq!(snap.agents["builder"].fence, Some(Fence::Deny));
     }
 
     #[tokio::test]
     async fn user_caller_without_run_is_allowed() {
         let orch = seeded_orch().await;
         seed(&orch).await;
-        // No resolvable run (user-driven / external caller): no self-execution to
-        // protect, so even a self-named fence change goes through.
+        // A caller without a run can narrow the fence without operator authority.
         edit_execution_agent(
             &orch,
             &request(None),
@@ -1513,13 +1514,13 @@ mod snapshot_edit_guard_tests {
             1,
             1,
             "builder",
-            agent("builder", "prompt for builder", Fence::Allow),
+            agent("builder", "prompt for builder", Fence::Deny),
             false,
         )
         .await
         .unwrap();
         let snap = load_snapshot(&orch.db.local, "exec-1").await;
-        assert_eq!(snap.agents["builder"].fence, Some(Fence::Allow));
+        assert_eq!(snap.agents["builder"].fence, Some(Fence::Deny));
     }
 
     #[tokio::test]
@@ -1533,7 +1534,7 @@ mod snapshot_edit_guard_tests {
             1,
             1,
             "builder",
-            agent("builder", "changed", Fence::Allow),
+            agent("builder", "changed", Fence::Deny),
             true,
         )
         .await

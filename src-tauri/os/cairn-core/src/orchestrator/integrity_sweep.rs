@@ -9,15 +9,17 @@
 //! signal never arrives on a working runner, so on its own it would start the
 //! sweep at the ten-minute deadline, in the middle of whatever the fleet is
 //! doing. The sweep therefore also waits for the host's own 1- and 5-minute
-//! load averages to fall under its core count, looking again every
-//! [`SWEEP_LOAD_CHECK`]. A postponement is never a skip: it records nothing,
-//! so the sweep stays due until it runs.
+//! load averages to fall under its core count
+//! ([`crate::pressure::load_admission`], shared with the preview seed
+//! refresh), looking again every [`SWEEP_LOAD_CHECK`]. A postponement is never
+//! a skip: it records nothing, so the sweep stays due until it runs.
 
 use std::time::Duration;
 
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use crate::pressure::load_admission::{host_load_admission, LoadAdmission, PostponedLine};
 use crate::storage::{
     integrity_sweep_due, integrity_sweep_since_last, run_integrity_sweep, DbResult,
     IntegritySweepOutcome, LocalDb,
@@ -26,47 +28,10 @@ use crate::storage::{
 /// How often a postponed sweep looks at the host's load again.
 pub(crate) const SWEEP_LOAD_CHECK: Duration = Duration::from_secs(5 * 60);
 
-/// How often a sweep that stays postponed says so.
-const POSTPONED_LINE_EVERY: Duration = Duration::from_secs(60 * 60);
-
 /// Past this since the last sweep, a postponement line is a WARN: two
 /// cadences without verification means the host has not cooled down for a
 /// week, and that should be visible rather than silent.
 const OVERDUE_AFTER: Duration = Duration::from_secs(14 * 24 * 60 * 60);
-
-/// Whether the host's load lets the sweep start.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum SweepAdmission {
-    Admit {
-        one: f64,
-        five: f64,
-        limit: usize,
-    },
-    /// The platform has no load average (Windows). Nothing else in the runtime
-    /// gates on load there, and inventing a value would be worse than
-    /// admitting.
-    AdmitNoLoadSignal,
-    Postpone {
-        one: f64,
-        five: f64,
-        limit: usize,
-    },
-}
-
-/// Admit when the 1- and 5-minute load averages are both under `cores`, the
-/// host's logical core count. On the 16-core production host that is the
-/// clone procedure's "both under 15" rule, scaled to whatever host this is.
-pub(crate) fn sweep_admission(load: Option<[f64; 3]>, cores: usize) -> SweepAdmission {
-    let Some([one, five, _]) = load else {
-        return SweepAdmission::AdmitNoLoadSignal;
-    };
-    let limit = cores.max(1);
-    if one < limit as f64 && five < limit as f64 {
-        SweepAdmission::Admit { one, five, limit }
-    } else {
-        SweepAdmission::Postpone { one, five, limit }
-    }
-}
 
 /// How one wait for the sweep ended.
 #[derive(Debug, PartialEq, Eq)]
@@ -82,29 +47,10 @@ pub(crate) enum SweepRun {
     },
 }
 
-/// When a postponement is worth a line: the first, then once an hour.
-#[derive(Debug, Default)]
-struct PostponedLine {
-    last: Option<Instant>,
-}
-
-impl PostponedLine {
-    fn due(&mut self, now: Instant) -> bool {
-        if self
-            .last
-            .is_some_and(|at| now.saturating_duration_since(at) < POSTPONED_LINE_EVERY)
-        {
-            return false;
-        }
-        self.last = Some(now);
-        true
-    }
-}
-
 /// Wait out the host's load, then sweep. The production entry point for both
 /// startup schedules.
 pub(crate) async fn run(db: &LocalDb, mut shutdown: watch::Receiver<bool>) {
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let cores = crate::pressure::load_admission::logical_cores();
     if let Err(error) = sweep_when_host_allows(
         db,
         &mut shutdown,
@@ -138,19 +84,19 @@ pub(crate) async fn sweep_when_host_allows(
         if !integrity_sweep_due(db).await? {
             return Ok(SweepRun::NotDue);
         }
-        match sweep_admission(load(), cores) {
-            SweepAdmission::Admit { one, five, limit } => {
+        match host_load_admission(load(), cores) {
+            LoadAdmission::Admit { one, five, limit } => {
                 log::info!(
                     "integrity sweep started: load 1m={one:.1} 5m={five:.1} under {limit} cores \
                      after {postponed_checks} postponed checks"
                 );
                 break;
             }
-            SweepAdmission::AdmitNoLoadSignal => {
+            LoadAdmission::AdmitNoLoadSignal => {
                 log::info!("integrity sweep started: host load unavailable");
                 break;
             }
-            SweepAdmission::Postpone { one, five, limit } => {
+            LoadAdmission::Postpone { one, five, limit } => {
                 postponed_checks += 1;
                 if line.due(Instant::now()) {
                     log_postponed(db, postponed_checks == 1, one, five, limit, check_every).await;
@@ -210,36 +156,6 @@ mod tests {
 
     const HIGH: Option<[f64; 3]> = Some([20.0, 18.0, 12.0]);
     const LOW: Option<[f64; 3]> = Some([3.0, 4.0, 6.0]);
-
-    #[test]
-    fn the_sweep_is_admitted_only_with_both_averages_under_the_core_count() {
-        assert_eq!(
-            sweep_admission(Some([15.9, 15.9, 40.0]), 16),
-            SweepAdmission::Admit {
-                one: 15.9,
-                five: 15.9,
-                limit: 16
-            },
-            "the 15-minute average does not count"
-        );
-        for load in [[16.0, 2.0, 2.0], [2.0, 16.0, 2.0], [30.0, 30.0, 30.0]] {
-            assert!(
-                matches!(
-                    sweep_admission(Some(load), 16),
-                    SweepAdmission::Postpone { limit: 16, .. }
-                ),
-                "{load:?}"
-            );
-        }
-        assert_eq!(sweep_admission(None, 16), SweepAdmission::AdmitNoLoadSignal);
-        assert!(
-            matches!(
-                sweep_admission(Some([0.5, 0.5, 0.5]), 0),
-                SweepAdmission::Admit { limit: 1, .. }
-            ),
-            "a core count of zero is treated as one"
-        );
-    }
 
     async fn due_db() -> LocalDb {
         let db =

@@ -425,6 +425,17 @@ pub(super) async fn apply_project_patch(
             "stop tracking upstream"
         });
     }
+    if let Some(auto_sync) = payload_bool_value(payload, "upstreamAutoSync")? {
+        if !dry_run {
+            cairn_core::internal::orchestrator::upstream_sync::set_auto_sync(orch, &id, auto_sync)
+                .await?;
+        }
+        ops.push(if auto_sync {
+            "sync with upstream automatically"
+        } else {
+            "stop syncing with upstream automatically"
+        });
+    }
     if let Some(remote_url) = opt_trimmed(payload, &["remoteUrl", "remote_url"]) {
         let branch = default_branch.clone().unwrap_or_else(|| "main".to_string());
         if !dry_run {
@@ -467,8 +478,8 @@ pub(super) async fn apply_project_patch(
 
     if ops.is_empty() {
         return Err(
-            "payload must set at least one of: name, hidden, upstreamTracking, remoteUrl, \
-             refStorePrune"
+            "payload must set at least one of: name, hidden, upstreamTracking, \
+             upstreamAutoSync, remoteUrl, refStorePrune"
                 .to_string(),
         );
     }

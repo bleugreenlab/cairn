@@ -97,6 +97,11 @@ pub(crate) struct Publication {
     /// journaled before this field existed are squashes.
     #[serde(default)]
     pub shape: PublicationShape,
+    /// A [`PublicationShape::Merge`]'s second parent: the upstream commit the
+    /// merge takes in. Every other shape has none, and a merge intent without
+    /// it is never recognised as landed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_parent: Option<String>,
 }
 
 /// A journaled publication as written. Intents journaled before
@@ -117,6 +122,8 @@ struct PublicationWire {
     source_after: String,
     #[serde(default)]
     shape: PublicationShape,
+    #[serde(default)]
+    merge_parent: Option<String>,
 }
 
 impl From<PublicationWire> for Publication {
@@ -133,6 +140,7 @@ impl From<PublicationWire> for Publication {
             source_before: wire.source_before,
             source_after: wire.source_after,
             shape: wire.shape,
+            merge_parent: wire.merge_parent,
         }
     }
 }
@@ -147,8 +155,14 @@ pub(crate) enum PublicationShape {
     #[default]
     Squash,
     /// The prepared head itself: the owner's own commits above the expected
-    /// old target, preserved (an integration-branch child landing).
+    /// old target, preserved (an integration-branch child landing, or a fork
+    /// that is only behind upstream taking upstream's tip).
     FastForward,
+    /// One commit whose first parent is the expected old target and whose
+    /// second is [`Publication::merge_parent`], upstream's commit, with the
+    /// validated tree: a fork's default branch taking upstream in. Only an
+    /// upstream sync lands this shape.
+    Merge,
 }
 
 /// The `executing` event's detail. `publication` must stay its first and only
@@ -180,15 +194,19 @@ struct PublicationDetail {
     subject: Option<JournalSubject>,
 }
 
-/// The `subject` key of an operator request's journal rows.
+/// The `subject` key of the journal rows of a landing no merge request owns:
+/// an operator request's, or an upstream sync's (`merge::ownerless_subject`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct JournalSubject {
     #[serde(default)]
     operator_request: Option<OperatorRequestSubject>,
+    #[serde(default)]
+    upstream_sync: Option<OperatorRequestSubject>,
 }
 
-/// The operator request attempt a journal row belongs to.
+/// The ownerless attempt a journal row belongs to: an operator request's, or
+/// an upstream sync's, each by the same four facts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct OperatorRequestSubject {
@@ -669,17 +687,65 @@ async fn remote_publication_evidence(
             )
             .await
         }
-        PublicationShape::FastForward => {
+        PublicationShape::FastForward | PublicationShape::Merge => {
             remote_history_evidence(
                 orch,
                 repo_path,
                 &publication.target_branch,
                 &publication.expected_old,
-                |commit, shape| fast_forward_step(commit, shape, publication),
+                |commit, shape| publication_step(commit, shape, publication),
             )
             .await
         }
     }
+}
+
+/// One first-parent step of the walk that proves `publication` from the
+/// target's history, by its shape. The store's own walk judges a squash the
+/// way a fast-forward is judged: it knows the exact landing commit.
+fn publication_step(commit: String, shape: LandedShape, publication: &Publication) -> HistoryStep {
+    match publication.shape {
+        PublicationShape::Merge => merge_step(commit, shape, publication),
+        PublicationShape::Squash | PublicationShape::FastForward => {
+            fast_forward_step(commit, shape, publication)
+        }
+    }
+}
+
+/// One first-parent step down the target's history for a merge publication.
+/// The first commit whose first parent is the expected old target decides:
+/// it is the landing exactly when its parents are the expected old target and
+/// upstream's commit, in that order, and its tree is the validated one.
+/// Anything else there landed instead, and the atomic publication did not. A
+/// two-parent commit is never proven as a squash (`history_step`), and a
+/// one-parent commit is never proven as this merge.
+fn merge_step(commit: String, shape: LandedShape, publication: &Publication) -> HistoryStep {
+    let Some(first) = shape.parents.first().cloned() else {
+        return HistoryStep::Done(LandingEvidence::DefinitelyNotLanded(
+            "the target's history no longer passes through the expected base".into(),
+        ));
+    };
+    if first != publication.expected_old {
+        return HistoryStep::Next(first);
+    }
+    let Some(upstream) = publication.merge_parent.as_deref() else {
+        return HistoryStep::Done(LandingEvidence::Unknown(
+            "the merge intent names no second parent, so its landing cannot be recognised".into(),
+        ));
+    };
+    let ours = shape.parents.len() == 2
+        && shape.parents[1] == upstream
+        && shape.tree == publication.landing_tree;
+    HistoryStep::Done(if ours {
+        LandingEvidence::Landed { commit, shape }
+    } else {
+        LandingEvidence::DefinitelyNotLanded(format!(
+            "{} landed on {} instead of the merge with {}",
+            short(&commit),
+            short(&publication.expected_old),
+            short(upstream)
+        ))
+    })
 }
 
 /// Store-only installations have the same immutable intent as origin pushes.
@@ -723,7 +789,7 @@ async fn local_publication_evidence(
             Ok(shape) => shape,
             Err(error) => return LandingEvidence::Unknown(error),
         };
-        match fast_forward_step(commit, shape, publication) {
+        match publication_step(commit, shape, publication) {
             HistoryStep::Next(parent) => commit = parent,
             HistoryStep::Done(evidence) => return evidence,
         }
@@ -814,6 +880,8 @@ struct PendingPublication {
     /// The operator request a publication with no merge request belongs to,
     /// as its intent says.
     request: Option<OperatorRequestSubject>,
+    /// The upstream sync a publication with no merge request belongs to.
+    sync: Option<OperatorRequestSubject>,
     job_id: String,
     target_ref: String,
     source_ref: String,
@@ -831,10 +899,22 @@ pub(crate) async fn request_publication_pending(
     db: &LocalDb,
     attempt_id: &str,
 ) -> Result<bool, String> {
+    Ok(pending_publications(db, None).await?.iter().any(|pending| {
+        pending.merge_request_id.is_none() && pending.sync.is_none() && pending.job_id == attempt_id
+    }))
+}
+
+/// Whether upstream sync attempt `attempt_id` has a publication whose outcome
+/// is not yet settled. Until landing recovery settles it, its sync branch is
+/// the recovery's to end, never the driver's.
+pub(crate) async fn sync_publication_pending(
+    db: &LocalDb,
+    attempt_id: &str,
+) -> Result<bool, String> {
     Ok(pending_publications(db, None)
         .await?
         .iter()
-        .any(|pending| pending.merge_request_id.is_none() && pending.job_id == attempt_id))
+        .any(|pending| pending.sync.is_some() && pending.job_id == attempt_id))
 }
 
 async fn pending_publications(
@@ -902,13 +982,16 @@ async fn pending_publications(
                     .and_then(|value| value.local)
                     .unwrap_or(false);
                 let generation = metadata.as_ref().and_then(|value| value.issue_generation);
-                let request = metadata
-                    .and_then(|value| value.subject)
-                    .and_then(|subject| subject.operator_request);
+                let subject = metadata.and_then(|value| value.subject);
+                let (request, sync) = match subject {
+                    Some(subject) => (subject.operator_request, subject.upstream_sync),
+                    None => (None, None),
+                };
                 Some(PendingPublication {
                     local,
                     generation,
                     request,
+                    sync,
                     attempt_id,
                     project_id,
                     merge_request_id: mr,
@@ -1137,6 +1220,71 @@ async fn settle_request_publication(
     let Some(_driving) = InFlight::try_enter(&pending.attempt_id) else {
         return Ok(LandingRecovery::Busy);
     };
+    settle_ownerless_publication(orch, db, pending, request).await
+}
+
+/// Settle an upstream sync's publication as an operator request's is settled
+/// ([`settle_request_publication`]), then end what the sync left: a landed
+/// sync's branch is retired and its blocked episode closed; one that did not
+/// land has its branch discarded.
+async fn settle_sync_publication(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    pending: &PendingPublication,
+    sync: &OperatorRequestSubject,
+) -> Result<LandingRecovery, String> {
+    let Some(driving) = InFlight::try_enter(&pending.attempt_id) else {
+        return Ok(LandingRecovery::Busy);
+    };
+    let outcome = settle_ownerless_publication(orch, db, pending, sync).await?;
+    drop(driving);
+    let publication = &pending.publication;
+    match &outcome {
+        LandingRecovery::Recorded(commit) => {
+            if let Err(error) = super::default_landing::retire_request_branch(
+                orch,
+                &pending.project_id,
+                &publication.source_branch,
+                &publication.target_branch,
+                commit,
+            )
+            .await
+            {
+                log::warn!("landing recovery: sync {}: {error}", sync.attempt_id);
+            }
+            crate::orchestrator::upstream_merge::after_recovered_landing(
+                orch,
+                db,
+                &pending.project_id,
+                commit,
+            )
+            .await;
+        }
+        LandingRecovery::NotLanded(_) => {
+            if let Err(error) = crate::orchestrator::upstream_merge::discard_sync_branch(
+                orch,
+                &pending.project_id,
+                &publication.source_branch,
+                &publication.source_before,
+            )
+            .await
+            {
+                log::warn!("landing recovery: sync {}: {error}", sync.attempt_id);
+            }
+        }
+        LandingRecovery::Undetermined(_) | LandingRecovery::Busy => {}
+    }
+    Ok(outcome)
+}
+
+/// The settlement shared by every publication no merge request owns, from
+/// the publication evidence alone. The caller drives the attempt.
+async fn settle_ownerless_publication(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    pending: &PendingPublication,
+    request: &OperatorRequestSubject,
+) -> Result<LandingRecovery, String> {
     if pending.merge_request_id.is_some()
         || request.attempt_id != pending.job_id
         || request.project_id != pending.project_id
@@ -1589,9 +1737,10 @@ async fn reconcile(
     for pending in pending_publications(db, mr_id).await? {
         // Which arm settles a publication is what its intent says it is, never
         // what a job or merge-request lookup fails to find.
-        let outcome = match &pending.request {
-            Some(request) => settle_request_publication(orch, db, &pending, request).await,
-            None => settle_publication(orch, db, &pending).await,
+        let outcome = match (&pending.request, &pending.sync) {
+            (Some(request), _) => settle_request_publication(orch, db, &pending, request).await,
+            (None, Some(sync)) => settle_sync_publication(orch, db, &pending, sync).await,
+            (None, None) => settle_publication(orch, db, &pending).await,
         };
         match &outcome {
             Ok(outcome) => log::info!(
@@ -3058,6 +3207,7 @@ mod tests {
             source_before: "h".repeat(40),
             source_after: "l".repeat(40),
             shape: PublicationShape::Squash,
+            merge_parent: None,
         }
     }
 
@@ -3284,5 +3434,74 @@ FROM (
             fast_forward_step(sha('l'), shape(&[sha('c')], &sha('x')), &ff),
             HistoryStep::Done(LandingEvidence::DefinitelyNotLanded(_))
         ));
+    }
+
+    /// A merge publication is recognised by its exact parents and tree on the
+    /// expected base: a one-parent commit with the same tree is a squash, not
+    /// this merge, and a merge of some other upstream commit is not it either.
+    #[test]
+    fn a_merge_is_recognised_by_both_parents_and_its_tree() {
+        let merge = Publication {
+            shape: PublicationShape::Merge,
+            landing_tree: sha('e'),
+            expected_old: sha('t'),
+            merge_parent: Some(sha('u')),
+            ..publication()
+        };
+        let shape = |parents: &[String], tree: &str| LandedShape {
+            parents: parents.to_vec(),
+            tree: tree.to_string(),
+        };
+        assert!(matches!(
+            publication_step(sha('n'), shape(&[sha('m')], &sha('f')), &merge),
+            HistoryStep::Next(next) if next == sha('m')
+        ));
+        assert!(matches!(
+            publication_step(sha('m'), shape(&[sha('t'), sha('u')], &sha('e')), &merge),
+            HistoryStep::Done(LandingEvidence::Landed { commit, .. }) if commit == sha('m')
+        ));
+        for (parents, tree) in [
+            (vec![sha('t')], sha('e')),
+            (vec![sha('t'), sha('w')], sha('e')),
+            (vec![sha('t'), sha('u')], sha('x')),
+        ] {
+            assert!(
+                matches!(
+                    publication_step(sha('m'), shape(&parents, &tree), &merge),
+                    HistoryStep::Done(LandingEvidence::DefinitelyNotLanded(_))
+                ),
+                "{parents:?} {tree}"
+            );
+        }
+        // A two-parent commit is never proven as a squash.
+        assert!(matches!(
+            history_step(
+                sha('m'),
+                shape(&[sha('t'), sha('u')], &sha('e')),
+                &sha('t'),
+                Some(&sha('e'))
+            ),
+            HistoryStep::Done(LandingEvidence::DefinitelyNotLanded(_))
+        ));
+        // A merge intent that lost its second parent is never proven landed.
+        let unreadable = Publication {
+            merge_parent: None,
+            ..merge.clone()
+        };
+        assert!(matches!(
+            publication_step(
+                sha('m'),
+                shape(&[sha('t'), sha('u')], &sha('e')),
+                &unreadable
+            ),
+            HistoryStep::Done(LandingEvidence::Unknown(_))
+        ));
+        // The second parent survives the journal; an old intent has none.
+        let parsed = parse_intent(&intent_detail(&merge).unwrap()).unwrap();
+        assert_eq!(parsed.shape, PublicationShape::Merge);
+        assert_eq!(parsed.merge_parent, Some(sha('u')));
+        let legacy = intent_detail(&publication()).unwrap();
+        assert!(!legacy.contains("mergeParent"), "{legacy}");
+        assert_eq!(parse_intent(&legacy).unwrap().merge_parent, None);
     }
 }

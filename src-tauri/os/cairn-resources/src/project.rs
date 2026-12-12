@@ -1941,9 +1941,30 @@ fn render_upstream_status(
 ) -> String {
     use cairn_core::internal::orchestrator::upstream_sync::UpstreamState;
     if !status.tracking {
-        return "- upstream tracking: off\n".to_string();
+        return "- upstream tracking: off\n- upstream auto-sync: off\n".to_string();
     }
     let mut out = "- upstream tracking: on\n".to_string();
+    out.push_str(&match &status.sync {
+        None => "- upstream auto-sync: off\n".to_string(),
+        Some(sync) => {
+            let detail = match (sync.state, sync.reason.as_deref()) {
+                ("blocked", Some(reason)) => format!(
+                    "blocked: {reason}{}",
+                    sync.issue_uri
+                        .as_deref()
+                        .map(|uri| format!(" ({uri})"))
+                        .unwrap_or_default()
+                ),
+                (state, _) => state.to_string(),
+            };
+            let policy = if status.sync_can_land {
+                ""
+            } else {
+                " (the base-merge approval policy keeps it from landing)"
+            };
+            format!("- upstream auto-sync: on, {detail}{policy}\n")
+        }
+    });
     let checked = status
         .checked_at
         .map(|at| format!(", checked {}", at.to_rfc3339()))

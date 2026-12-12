@@ -998,6 +998,22 @@ pub fn remote_bookmark_names(
     snapshot_remote(store, remote).map(|snapshot| snapshot.names())
 }
 
+/// The commit `remote`'s bookmark for `branch` names at the store's head,
+/// tracked or not; `None` when the store holds no such bookmark, or a
+/// conflicted one. A read: no lock, no operation, nothing tracked.
+pub fn remote_bookmark_target(
+    store: &Path,
+    remote: &str,
+    branch: &str,
+) -> Result<Option<String>, String> {
+    use jj_lib::object_id::ObjectId as _;
+    Ok(snapshot_remote(store, remote)?
+        .bookmarks
+        .iter()
+        .find(|(symbol, _)| symbol.name.as_str() == branch)
+        .and_then(|(_, remote_ref)| remote_ref.target.as_normal().map(|id| id.hex())))
+}
+
 /// Take [`RemoteSnapshot`] of `remote` at the store's head.
 pub(crate) fn snapshot_remote(store: &Path, remote: &str) -> Result<RemoteSnapshot, String> {
     futures::executor::block_on(async {

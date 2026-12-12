@@ -58,6 +58,14 @@ pub(crate) const TOOL_CALLBACK_WATCHDOG: Reporter = Reporter {
     urgency_reason: "An owner's intervention may be needed to unblock the node.",
 };
 
+pub(crate) const UPSTREAM_SYNC: Reporter = Reporter {
+    name: "upstream sync",
+    uri: "cairn://reporters/upstream-sync",
+    reports: "A fork's automatic sync with its upstream blocked (a conflict, unrelated histories, or a landing that failed), told to the project's general thread once per blocked episode, naming upstream's tip, the conflicted paths and the Sync with upstream issue.",
+    urgency: DeliveryUrgency::Queue,
+    urgency_reason: "The fork's default branch is untouched and the issue already started a build, so it can wait for the thread's next turn.",
+};
+
 pub const ALL: &[Reporter] = &[
     MAIN_CADENCE,
     JJ_BRANCH_RECOVERY,
@@ -65,4 +73,5 @@ pub const ALL: &[Reporter] = &[
     CHILD_THREADS,
     THREAD_MOVES,
     TOOL_CALLBACK_WATCHDOG,
+    UPSTREAM_SYNC,
 ];

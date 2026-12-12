@@ -633,6 +633,7 @@ async fn cross_provider_thread_model_edits_rotate_at_edit_time() {
                 "thread",
                 serde_json::json!({"selection": agent.selection}),
                 None,
+                false,
             )
             .await
             .unwrap();

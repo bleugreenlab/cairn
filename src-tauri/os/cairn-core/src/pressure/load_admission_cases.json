@@ -1,0 +1,16 @@
+[
+  { "why": "both averages under the cores admit", "load": [3, 4, 6], "cores": 16, "admits": true },
+  { "why": "just under the bar admits", "load": [15.9, 15.9, 1], "cores": 16, "admits": true },
+  { "why": "the 15-minute average does not count", "load": [15.9, 15.9, 40], "cores": 16, "admits": true },
+  { "why": "the 1-minute average at the bar refuses", "load": [16, 1, 1], "cores": 16, "admits": false },
+  { "why": "the 5-minute average at the bar refuses", "load": [1, 16, 1], "cores": 16, "admits": false },
+  { "why": "both over refuses", "load": [30, 30, 30], "cores": 16, "admits": false },
+  { "why": "the bar scales with the host", "load": [7.9, 7.9, 7.9], "cores": 8, "admits": true },
+  { "why": "the bar scales with the host", "load": [8, 2, 2], "cores": 8, "admits": false },
+  { "why": "zero cores is treated as one", "load": [0.5, 0.5, 0.5], "cores": 0, "admits": true },
+  { "why": "zero cores is treated as one", "load": [1, 0.5, 0.5], "cores": 0, "admits": false },
+  { "why": "an idle host admits", "load": [0, 0, 0], "cores": 16, "admits": true },
+  { "why": "a negative average is not a reading", "load": [-1, 1, 1], "cores": 16, "admits": false },
+  { "why": "a non-finite average is not a reading", "load": ["NaN", 1, 1], "cores": 16, "admits": false },
+  { "why": "a non-finite average is not a reading", "load": [1, "Infinity", 1], "cores": 16, "admits": false }
+]

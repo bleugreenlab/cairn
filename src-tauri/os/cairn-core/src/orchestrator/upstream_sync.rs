@@ -127,6 +127,8 @@ pub(crate) struct UpstreamSyncRegistry {
     gates: Mutex<HashMap<String, Arc<TokioMutex<()>>>>,
     /// Projects whose settle is running.
     settling: Mutex<HashSet<String>>,
+    /// The automatic sync's state (`orchestrator::upstream_merge`).
+    pub(crate) sync: crate::orchestrator::upstream_merge::SyncRegistry,
 }
 
 impl UpstreamSyncRegistry {
@@ -173,7 +175,7 @@ impl UpstreamSyncRegistry {
         false
     }
 
-    fn gate(&self, project_id: &str) -> Arc<TokioMutex<()>> {
+    pub(super) fn gate(&self, project_id: &str) -> Arc<TokioMutex<()>> {
         self.gates
             .lock()
             .unwrap()
@@ -182,7 +184,46 @@ impl UpstreamSyncRegistry {
             .clone()
     }
 
-    fn generation(&self, project_id: &str) -> u64 {
+    /// Upstream's tip as the last successful check imported it, while that
+    /// check's answer stands: `None` before the first one, after a failure, and
+    /// when upstream has no such branch. Only this tip may be synced, never a
+    /// bookmark a failed or overtaken check left in the store.
+    pub(super) fn observed_tip(&self, project_id: &str) -> Option<String> {
+        self.entries
+            .lock()
+            .unwrap()
+            .get(project_id)
+            .filter(|entry| entry.state == UpstreamState::Current)
+            .and_then(|entry| entry.imported_tip.clone())
+    }
+
+    /// Change the project's generation, as a switch change does.
+    #[cfg(test)]
+    pub(crate) fn bump_generation_for_test(&self, project_id: &str) {
+        self.bump_generation(project_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn generation_for_test(&self, project_id: &str) -> u64 {
+        self.generation(project_id)
+    }
+
+    /// Record a failed check, as `check` does when upstream cannot be read.
+    #[cfg(test)]
+    pub(crate) fn fail_for_test(&self, project_id: &str) {
+        self.fail(project_id, UpstreamPhase::Check, "no upstream remote");
+    }
+
+    /// Record `tip` as a successful check's import, as `check` does.
+    #[cfg(test)]
+    pub(crate) fn observe_for_test(&self, project_id: &str, tip: &str) {
+        self.with_entry(project_id, |entry| {
+            entry.imported_tip = Some(tip.to_string());
+            entry.state = UpstreamState::Current;
+        });
+    }
+
+    pub(super) fn generation(&self, project_id: &str) -> u64 {
         self.generations
             .lock()
             .unwrap()
@@ -304,6 +345,9 @@ fn run_claimed(orch: &Orchestrator, db: &Arc<LocalDb>, project_id: &str) {
         let mut checking = Checking(orch.upstream_sync.clone(), project_id.clone(), false);
         loop {
             check(&orch, &db, &project_id).await;
+            // Every pass ends with the automatic sync's look at the pair it
+            // left, which does nothing without the operator's consent.
+            crate::orchestrator::upstream_merge::spawn_attempt(&orch, &db, &project_id);
             if !orch.upstream_sync.rerun_or_end(&project_id) {
                 checking.2 = true;
                 break;
@@ -476,6 +520,13 @@ pub(crate) async fn check(orch: &Orchestrator, db: &LocalDb, project_id: &str) {
             Ok(Some(heads)) => heads,
             Ok(None) => {
                 registry.fail(project_id, UpstreamPhase::Check, "no upstream remote");
+                crate::orchestrator::upstream_merge::upstream_gone(
+                    orch,
+                    db,
+                    project_id,
+                    "the checkout no longer has an `upstream` remote",
+                )
+                .await;
                 return;
             }
             Err(error) => {
@@ -540,6 +591,13 @@ pub(crate) async fn check(orch: &Orchestrator, db: &LocalDb, project_id: &str) {
                 }
             }
             registry.no_branch(project_id, now);
+            crate::orchestrator::upstream_merge::upstream_gone(
+                orch,
+                db,
+                project_id,
+                "upstream no longer has the branch it was synced with",
+            )
+            .await;
             return;
         };
         let (held, backing_off) = registry.with_entry(project_id, |entry| {
@@ -610,6 +668,13 @@ pub(crate) async fn check(orch: &Orchestrator, db: &LocalDb, project_id: &str) {
                     registry.fail(project_id, UpstreamPhase::Fetch, &error);
                 } else {
                     registry.no_branch(project_id, now);
+                    crate::orchestrator::upstream_merge::upstream_gone(
+                        orch,
+                        db,
+                        project_id,
+                        "upstream no longer has the branch it was synced with",
+                    )
+                    .await;
                 }
                 return;
             }
@@ -781,6 +846,13 @@ pub struct UpstreamStatus {
     pub full_name: String,
     pub branch: String,
     pub tracking: bool,
+    /// The operator's consent to syncing the default branch automatically.
+    pub auto_sync: bool,
+    /// The automatic sync's state; `None` while it is off.
+    pub sync: Option<crate::orchestrator::upstream_merge::SyncStatus>,
+    /// Whether the project's base-merge policy lets an automatic sync land:
+    /// only `disabled` does, which the switch says before it is turned on.
+    pub sync_can_land: bool,
     pub state: UpstreamState,
     pub ahead: Option<usize>,
     pub behind: Option<usize>,
@@ -824,6 +896,12 @@ pub async fn status(
             refresh_counts(orch, project_id, &store, &default_branch).await;
         }
     }
+    let auto_sync = project.upstream_tracking && project.upstream_auto_sync;
+    let sync =
+        crate::orchestrator::upstream_merge::sync_status(orch, &db, project_id, auto_sync).await;
+    let sync_can_land = crate::orchestrator::upstream_merge::policy_lets_sync_land(
+        &project.human_base_merge_policy,
+    );
     let entries = orch.upstream_sync.entries.lock().unwrap();
     let empty = Entry::default();
     let entry = entries.get(project_id).unwrap_or(&empty);
@@ -835,6 +913,9 @@ pub async fn status(
         full_name,
         branch: recorded,
         tracking: project.upstream_tracking,
+        auto_sync,
+        sync,
+        sync_can_land,
         state: if project.upstream_tracking {
             entry.state.clone()
         } else {
@@ -889,10 +970,18 @@ pub async fn set_tracking(
             }
             orch.upstream_sync.forget(project_id);
         }
+        // Off also withdraws the consent to sync automatically.
         crate::projects::crud::set_upstream_tracking_db(&db, project_id, tracking)
             .await
             .map_err(|error| error.to_string())?;
         if !tracking {
+            crate::orchestrator::upstream_merge::stand_down(
+                orch,
+                &db,
+                project_id,
+                "upstream tracking was turned off",
+            )
+            .await;
             return Ok(());
         }
     }
@@ -901,6 +990,60 @@ pub async fn set_tracking(
     if orch.upstream_sync.begin_or_rerun(project_id) {
         run_claimed(orch, &db, project_id);
     }
+    Ok(())
+}
+
+/// Give or withdraw the operator's consent to syncing the project's default
+/// branch with upstream automatically (`orchestrator::upstream_merge`).
+/// Refused for a project that records no upstream, and turning it on is
+/// refused while tracking is off: tracking is the read-only half, and syncing
+/// only ever follows it. On attempts the current pair at once, even one this
+/// process already tried. Off stops any attempt that has not begun landing
+/// (its generation changed) and closes the blocked episode.
+pub async fn set_auto_sync(
+    orch: &Orchestrator,
+    project_id: &str,
+    auto_sync: bool,
+) -> Result<(), String> {
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    {
+        let gate = orch.upstream_sync.gate(project_id);
+        let _gate = gate.lock().await;
+        let project = crate::projects::crud::get_db(&db, project_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("project {project_id} not found"))?;
+        if project.upstream_full_name.is_none() {
+            return Err(format!(
+                "project {} records no upstream repository, so there is nothing to sync with",
+                project.key
+            ));
+        }
+        if auto_sync && !project.upstream_tracking {
+            return Err(format!(
+                "project {} does not track its upstream; turn upstream tracking on before \
+                 syncing with it",
+                project.key
+            ));
+        }
+        orch.upstream_sync.bump_generation(project_id);
+        crate::projects::crud::set_upstream_auto_sync_db(&db, project_id, auto_sync)
+            .await
+            .map_err(|error| error.to_string())?;
+        if !auto_sync {
+            crate::orchestrator::upstream_merge::stand_down(
+                orch,
+                &db,
+                project_id,
+                "automatic sync with upstream was turned off",
+            )
+            .await;
+            return Ok(());
+        }
+    }
+    crate::orchestrator::upstream_merge::consent_given(orch, &db, project_id);
     Ok(())
 }
 

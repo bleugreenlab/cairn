@@ -54,6 +54,16 @@ pub(super) async fn prepare_landing_source(
     merge_context: &LandingSubject,
     reservation: &std::sync::Arc<crate::orchestrator::BranchReservation>,
 ) -> Result<PreparedBranch, SourceRefusal> {
+    if let Some(sync) = merge_context.upstream_sync() {
+        if !crate::jj::is_request_branch(&merge_context.source_branch) {
+            return Err(SourceRefusal::Refused(format!(
+                "Refusing to land `{}`: an upstream sync lands only its own `{}` branch.",
+                merge_context.source_branch,
+                crate::jj::REQUEST_BRANCH_PREFIX
+            )));
+        }
+        return exact_sync_source(orch, merge_context, sync).await;
+    }
     if crate::jj::is_request_branch(&merge_context.source_branch) {
         return exact_landing_source(orch, merge_context).await;
     }
@@ -80,7 +90,6 @@ async fn exact_landing_source(
     orch: &Orchestrator,
     merge_context: &LandingSubject,
 ) -> Result<PreparedBranch, SourceRefusal> {
-    use crate::orchestrator::base_advance::preparation::{PreparedExport, Provenance};
     let (source, target) = (
         merge_context.source_branch.as_str(),
         merge_context.target_branch.as_str(),
@@ -103,13 +112,136 @@ async fn exact_landing_source(
             shape.parents.join(", ")
         )));
     }
-    Ok(PreparedBranch {
+    Ok(exact_coordinate(
+        merge_context,
+        store.path,
+        head,
+        shape.tree,
+        tip,
+    ))
+}
+
+/// Admit an upstream sync's sealed head exactly as it stands, in one of the
+/// two shapes a sync seals: upstream's tip itself, when the target's tip is a
+/// proper ancestor of it (a fork only behind upstream, landed as a
+/// fast-forward), or a merge commit whose parents are exactly the target's tip
+/// and upstream's tip, in that order. The branch must still name exactly the
+/// commit the driver sealed; a merge must also carry the attempt's trailer and
+/// have exactly the tree `git merge-tree` makes of its two parents, so nothing
+/// that repointed the branch, or wrote a look-alike merge, can be published. A
+/// head that no longer sits on the target's tip is
+/// [`SourceRefusal::BaseMoved`], so the driver seals again for the new pair;
+/// anything else is refused.
+async fn exact_sync_source(
+    orch: &Orchestrator,
+    merge_context: &LandingSubject,
+    sync: &super::context::UpstreamSyncLanding,
+) -> Result<PreparedBranch, SourceRefusal> {
+    let upstream_tip = sync.upstream_tip.as_str();
+    let (source, target) = (
+        merge_context.source_branch.as_str(),
+        merge_context.target_branch.as_str(),
+    );
+    let refused = |why: String| {
+        SourceRefusal::Refused(format!(
+            "Refusing to land the upstream sync `{source}` on `{target}`: {why}. `{target}` was \
+             not advanced."
+        ))
+    };
+    let store = super::default_landing::store_of(orch, merge_context);
+    let head = crate::jj::bookmark_commit(&store.jj, &store.path, source)
+        .ok_or_else(|| refused(format!("the store has no `{source}`")))?;
+    let tip = crate::jj::bookmark_commit(&store.jj, &store.path, target)
+        .ok_or_else(|| refused(format!("the store has no `{target}`")))?;
+    if head != sync.sealed {
+        return Err(refused(format!(
+            "`{source}` names {head}, not the commit {} the sync sealed",
+            sync.sealed
+        )));
+    }
+    let shape = super::default_landing::store_commit_shape(&store, &head).map_err(refused)?;
+    let base_moved = |sits_on: String| {
+        SourceRefusal::BaseMoved(format!(
+            "the upstream sync `{source}` ({head}) sits on {sits_on}, but `{target}` is at \
+             {tip}: `{target}` moved after the seal. `{target}` was not advanced."
+        ))
+    };
+    if head == upstream_tip {
+        let behind = head != tip
+            && crate::jj::revset_commit(&store.jj, &store.path, &format!("{tip} & ::{head}"))
+                .is_some();
+        if !behind {
+            return Err(base_moved(format!("a history that does not contain {tip}")));
+        }
+    } else {
+        match shape.parents.as_slice() {
+            [first, _] if *first != tip => return Err(base_moved(first.clone())),
+            [_, second] if second == upstream_tip => {}
+            parents => {
+                return Err(refused(format!(
+                    "its commit {head} has parents {}, not `{target}`'s {tip} and upstream's \
+                     {upstream_tip}",
+                    parents.join(", ")
+                )))
+            }
+        }
+        let trailer =
+            crate::jj::commit_carries_attempt_trailer(&store.path, &head, &sync.attempt_id)
+                .map_err(refused)?;
+        if !trailer {
+            return Err(refused(format!(
+                "its commit {head} does not carry `{}`",
+                crate::jj::request_attempt_trailer(&sync.attempt_id)
+            )));
+        }
+        match crate::jj::upstream_merge_tree(&store.jj, &store.path, &tip, upstream_tip)
+            .map_err(refused)?
+        {
+            Ok(tree) if tree == shape.tree => {}
+            Ok(tree) => {
+                return Err(refused(format!(
+                    "its commit {head} has tree {}, not the merge's {tree}",
+                    shape.tree
+                )))
+            }
+            Err(_) => {
+                return Err(refused(format!(
+                    "`{target}`'s {tip} and upstream's {upstream_tip} conflict, so no sealed \
+                     merge of them can be clean"
+                )))
+            }
+        }
+    }
+    Ok(exact_coordinate(
+        merge_context,
+        store.path,
+        head,
+        shape.tree,
+        tip,
+    ))
+}
+
+/// The coordinate of an exact source: `head` on `target`'s `tip`, never
+/// carried or advanced.
+fn exact_coordinate(
+    merge_context: &LandingSubject,
+    store: std::path::PathBuf,
+    head: String,
+    tree: String,
+    tip: String,
+) -> PreparedBranch {
+    use crate::orchestrator::base_advance::preparation::{PreparedExport, Provenance};
+    let (source, target) = (
+        merge_context.source_branch.as_str(),
+        merge_context.target_branch.as_str(),
+    );
+    PreparedBranch {
         project_id: merge_context.project_id.clone(),
-        store: store.path,
+        store,
         branch: source.to_string(),
         head_before: head.clone(),
         head_after: head,
-        tree: shape.tree,
+        tree,
         provenance: Provenance::Exact {
             target: target.to_string(),
             tip: tip.clone(),
@@ -122,7 +254,7 @@ async fn exact_landing_source(
         session: None,
         warnings: Vec::new(),
         advance_pending: None,
-    })
+    }
 }
 
 /// The owner's-merge preparation of a landing's source onto the target it
@@ -280,6 +412,7 @@ pub(super) async fn prospective_default_landing(
     reservation: &crate::orchestrator::BranchReservation,
     edits: &[crate::jj::LandingTreeEdit],
     message: &str,
+    merge_parent: Option<&str>,
 ) -> Result<ProspectiveMerge, String> {
     super::default_landing::admit_landing_writers(orch, guard, reservation, merge_context).await?;
     let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
@@ -309,7 +442,11 @@ pub(super) async fn prospective_default_landing(
         source_tip,
         target_tip,
         message,
-        method == "squash",
+        match (method, merge_parent) {
+            ("squash", _) => crate::jj::DetachedShape::Squash,
+            (_, Some(second)) => crate::jj::DetachedShape::MergeWith(second),
+            (_, None) => crate::jj::DetachedShape::Head,
+        },
         edits,
     )?;
     let jj = jj.at_operation(&candidate.operation);

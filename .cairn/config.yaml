@@ -903,6 +903,8 @@ checks:
     - src-tauri/packs/**
     # Scripts the crates embed with include_str!.
     - scripts/cache-wrapper.sh
+    - scripts/db-census-clone.c
+    - scripts/db-census-window.ts
     - scripts/check-runner-isolation.sh
     - scripts/setup-self-hosted-runner-*
     - scripts/lib/*.sudoers-command
@@ -969,6 +971,8 @@ checks:
     - src-tauri/os/cairn-core/src/embeddings/vibe_axes.json
     - src-tauri/packs/**
     - scripts/cache-wrapper.sh
+    - scripts/db-census-clone.c
+    - scripts/db-census-window.ts
     - scripts/check-runner-isolation.sh
     - scripts/setup-self-hosted-runner-*
     - scripts/lib/*.sudoers-command
@@ -1025,6 +1029,8 @@ checks:
     - packages/ui/src/actions/definitions.ts
     - packages/ui/src/actions/types.ts
     - scripts/cache-wrapper.sh
+    - scripts/db-census-clone.c
+    - scripts/db-census-window.ts
     - scripts/lib/fence-violation-stream.sudoers-command
     - src-tauri/packs/axon/services/**
     - src-tauri/packs/core/recipes/**
@@ -1689,6 +1695,8 @@ extraInputs:
   - packages/ui/src/generated/query-keys.json
   # realPele.test.ts renders every docs page's mermaid blocks.
   - docs/**/*.md
+  # db-census-window.test.ts holds the window's load rule to cairn-core's.
+  - src-tauri/os/cairn-core/src/pressure/load_admission_cases.json
   ts:@cairn/page-kit:
   # The headless host runs the app's own page bridge.
   - src-tauri/os/cairn-core/src/pages/page_imports.js
@@ -1734,6 +1742,10 @@ extraInputs:
   - src-tauri/os/cairn-common/src/companion_protocol.rs
   # orchestrator/build_services.rs ships and installs the cache wrapper.
   - scripts/cache-wrapper.sh
+  # previews/refresh.rs writes the census window and its clone helper into
+  # the installed runner's seed kit.
+  - scripts/db-census-window.ts
+  - scripts/db-census-clone.c
   # search/catalog.rs tests hold the coverage registry to its document.
   - docs/search.md
   # runtime.rs embeds the Cairn runtime package file rule release staging reads,

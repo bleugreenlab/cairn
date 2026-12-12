@@ -39,6 +39,7 @@ pub use conflict::{
     conflict_recovery_hint, format_conflicted_commits, immutable_store_read,
     source_conflict_report, unknown_conflict_note, SourceConflicts, StoreView,
 };
+pub(crate) use context::UpstreamSyncLanding;
 pub use context::{
     query_mr_context_for_job, resolve_merge_mr_context_for_job, resolve_mr_context_for_job,
     try_resolve_mr_context_for_job, MergeMrContext, MrContext, PrNodeResolution,
@@ -52,13 +53,14 @@ pub use create_pr::{
 };
 pub use default_landing::reconcile_approved_merges;
 pub(crate) use default_landing::{
-    comment_on_issue, discard_request_branch, insert_allocations, land_request_commit,
-    retire_request_branch, seal_request_edits, RequestCheckout, RequestLandingError,
+    comment_on_issue, discard_request_branch, discard_sync_branch, insert_allocations,
+    land_request_commit, land_upstream_sync, retire_request_branch, seal_request_edits,
+    seal_request_head, RequestCheckout, RequestLandingError, SyncShape,
 };
-pub(crate) use landing_record::request_publication_pending;
 pub use landing_record::{
     reconcile_pending_landings, settle_github_after_landing, GitHubSettlement, LandingRecovery,
 };
+pub(crate) use landing_record::{request_publication_pending, sync_publication_pending};
 pub(crate) use merge::merge_response_run;
 pub use merge::{
     merge_pr_for_job, merge_pr_for_job_preserving_run, merge_pr_for_operator,

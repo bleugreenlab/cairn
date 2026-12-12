@@ -17,6 +17,7 @@
 //! `#[global_allocator]`; without it the allocation counters read zero.
 
 pub mod alloc;
+pub mod load_admission;
 pub mod platform;
 pub mod process_tree;
 pub mod runtime_metrics;

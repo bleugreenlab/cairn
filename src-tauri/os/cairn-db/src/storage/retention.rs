@@ -201,6 +201,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("message_replacements", "jobs"),
     owned("branch_conflict_clock", "projects"),
     owned("branch_conflict_episodes", "projects"),
+    owned("upstream_sync_episodes", "projects"),
     owned("pr_conflict_probes", "projects"),
     rule("resource_notices", Retention::Keep("authored standing notices, one row per project/resource/author; authors clear or replace")), 
     owned("main_incident_sources", "projects"),

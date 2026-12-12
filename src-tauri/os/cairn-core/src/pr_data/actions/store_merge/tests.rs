@@ -1183,6 +1183,7 @@ async fn detached_landing_keeps_live_coordinates_until_journaled_install() {
             &reservation,
             &edits,
             "bound landing",
+            None,
         )
         .await
         .unwrap();
@@ -1224,6 +1225,7 @@ async fn detached_landing_keeps_live_coordinates_until_journaled_install() {
                 source_before: prepared.head_after.clone(),
                 source_after: prospect.commit_id.clone(),
                 shape: PublicationShape::Squash,
+                merge_parent: None,
             };
             let published =
                 begin_landing_publication(&fx.orch.db.local, &JOURNAL, publication, true, None)
@@ -1441,3 +1443,4 @@ async fn a_ui_change_lands_on_its_integration_branch_whatever_its_preview_says()
 mod identifier_repair;
 mod operator_save_tests;
 mod request_landing;
+mod upstream_sync;
