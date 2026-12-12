@@ -47,78 +47,128 @@ pub fn median(values: &[u64]) -> Option<u64> {
     sorted.sort_unstable();
     Some(sorted[sorted.len() / 2])
 }
+/// When a collection pass has freed enough.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EvictionTarget {
+    /// Measured memory: stop once `available` plus what the retired runs
+    /// held reaches `needed` (the reserve plus any spawn room).
+    Bytes { available: u64, needed: u64 },
+    /// Unmeasurable memory: stop once this many runs are retired, trimming
+    /// the pool to the fallback count cap.
+    Count(usize),
+}
+
+/// One collection pass's choice: the unprotected candidates in the order
+/// they are given up, least relevant first, and the target that ends the
+/// pass. A candidate is credited toward the target only once it is actually
+/// retired, so a refused one yields to the next instead of counting as room.
+pub struct EvictionPlan {
+    /// Run id and the RSS credited when it is retired, lowest score first.
+    candidates: Vec<(String, u64)>,
+    target: EvictionTarget,
+    warm_count: usize,
+    available: Option<u64>,
+}
+
+impl EvictionPlan {
+    pub fn new(
+        mut candidates: Vec<ScoredCandidate>,
+        warm_count: usize,
+        system: Option<SystemMemory>,
+        spawn_room: SpawnRoom,
+        max_warm: usize,
+    ) -> Self {
+        // Impute unmeasured RSS from the median of measured siblings so an
+        // un-probeable process still counts toward the budget.
+        let measured: Vec<u64> = candidates.iter().filter_map(|c| c.rss).collect();
+        let imputed_rss = median(&measured).unwrap_or(DEFAULT_UNMEASURED_RSS);
+        candidates.sort_by_key(|candidate| candidate.score);
+        let target = match system {
+            Some(SystemMemory { total, available }) => {
+                let spawn_room = match spawn_room {
+                    SpawnRoom::None => 0,
+                    SpawnRoom::NextProcess => {
+                        measured.iter().copied().max().unwrap_or(DEFAULT_SPAWN_RSS)
+                    }
+                    SpawnRoom::Bytes(bytes) => bytes,
+                };
+                EvictionTarget::Bytes {
+                    available,
+                    needed: memory_reserve(total).saturating_add(spawn_room),
+                }
+            }
+            // The total warm count (protected included) is the pool's real
+            // size, but only unprotected candidates are given up.
+            None => EvictionTarget::Count(warm_count.saturating_sub(max_warm)),
+        };
+        Self {
+            candidates: candidates
+                .into_iter()
+                .map(|candidate| {
+                    let rss = candidate.rss.unwrap_or(imputed_rss);
+                    (candidate.run_id, rss)
+                })
+                .collect(),
+            target,
+            warm_count,
+            available: system.map(|system| system.available),
+        }
+    }
+
+    fn met(&self, reclaimed: u64, retired: usize) -> bool {
+        match self.target {
+            EvictionTarget::Bytes { available, needed } => {
+                available.saturating_add(reclaimed) >= needed
+            }
+            EvictionTarget::Count(count) => retired >= count,
+        }
+    }
+
+    /// Offer each candidate to `retire` in order, once, until the target is
+    /// met, crediting only those it retired (`true`). Returns the retired run
+    /// ids.
+    pub fn walk(self, mut retire: impl FnMut(&str) -> bool) -> Vec<String> {
+        let mut retired = Vec::new();
+        let mut refused = 0usize;
+        let mut reclaimed = 0u64;
+        for (run_id, rss) in &self.candidates {
+            if self.met(reclaimed, retired.len()) {
+                break;
+            }
+            if retire(run_id) {
+                reclaimed = reclaimed.saturating_add(*rss);
+                retired.push(run_id.clone());
+            } else {
+                refused += 1;
+            }
+        }
+        log::info!(
+            "GC: warm={} candidates={} agg_rss={}MiB available={}MiB measurable={} retired {} run(s), refused {}: {:?}",
+            self.warm_count,
+            self.candidates.len(),
+            self.candidates.iter().map(|(_, rss)| rss).sum::<u64>() / MIB,
+            self.available.unwrap_or(0) / MIB,
+            self.available.is_some(),
+            retired.len(),
+            refused,
+            retired
+                .iter()
+                .map(|r| r[..r.len().min(8)].to_string())
+                .collect::<Vec<_>>(),
+        );
+        retired
+    }
+}
+
+/// The runs a pass would give up if every one were retired.
 pub fn choose_evictions(
-    mut candidates: Vec<ScoredCandidate>,
+    candidates: Vec<ScoredCandidate>,
     warm_count: usize,
     system: Option<SystemMemory>,
     spawn_room: SpawnRoom,
     max_warm: usize,
 ) -> Vec<String> {
-    // Impute unmeasured RSS from the median of measured siblings so an
-    // un-probeable process still counts toward the budget.
-    let measured: Vec<u64> = candidates.iter().filter_map(|c| c.rss).collect();
-    let imputed_rss = median(&measured).unwrap_or(DEFAULT_UNMEASURED_RSS);
-    let effective_rss = |c: &ScoredCandidate| c.rss.unwrap_or(imputed_rss);
-
-    // Lowest score first — least relevant evicted first.
-    candidates.sort_by_key(|candidate| candidate.score);
-
-    let aggregate_rss: u64 = candidates.iter().map(effective_rss).sum();
-
-    let evicted: Vec<String> = match system {
-        Some(SystemMemory { total, available }) => {
-            let reserve = memory_reserve(total);
-            let spawn_room = match spawn_room {
-                SpawnRoom::None => 0,
-                SpawnRoom::NextProcess => {
-                    measured.iter().copied().max().unwrap_or(DEFAULT_SPAWN_RSS)
-                }
-                SpawnRoom::Bytes(bytes) => bytes,
-            };
-            let needed = reserve.saturating_add(spawn_room);
-            let mut reclaimed = 0u64;
-            let mut set = Vec::new();
-            for candidate in &candidates {
-                if available.saturating_add(reclaimed) >= needed {
-                    break;
-                }
-                reclaimed = reclaimed.saturating_add(effective_rss(candidate));
-                set.push(candidate.run_id.clone());
-            }
-            set
-        }
-        None => {
-            // Fallback: trim to the count cap in one pass. Uses total warm
-            // count (protected included) so the cap reflects real pool size,
-            // but only unprotected candidates are evicted.
-            if warm_count <= max_warm {
-                Vec::new()
-            } else {
-                let to_evict = warm_count - max_warm;
-                candidates
-                    .iter()
-                    .take(to_evict)
-                    .map(|c| c.run_id.clone())
-                    .collect()
-            }
-        }
-    };
-
-    log::info!(
-            "GC: warm={} candidates={} agg_rss={}MiB available={}MiB measurable={} evicting {} run(s): {:?}",
-            warm_count,
-            candidates.len(),
-            aggregate_rss / MIB,
-            system.map(|s| s.available / MIB).unwrap_or(0),
-            system.is_some(),
-            evicted.len(),
-            evicted
-                .iter()
-                .map(|r| r[..r.len().min(8)].to_string())
-                .collect::<Vec<_>>(),
-        );
-
-    evicted
+    EvictionPlan::new(candidates, warm_count, system, spawn_room, max_warm).walk(|_| true)
 }
 
 /// An unprotected idle process scored for retirement to the pipe budget, with
@@ -156,15 +206,17 @@ pub fn choose_pipe_budget_evictions(
     chosen
 }
 
-/// The single least relevant unprotected warm process: what a full explicit
-/// unit ceiling gives up so a queued session can take its place. One, not a
-/// set, because each eviction frees exactly one unit and its release
-/// re-triggers promotion. Callers pass only unprotected candidates.
-pub fn choose_unit_eviction(candidates: Vec<ScoredCandidate>) -> Option<String> {
+/// The order a full explicit unit ceiling gives up unprotected warm
+/// processes, least relevant first, so a queued session can take one's
+/// place. Each eviction frees exactly one unit and its release re-triggers
+/// promotion, so the caller stops at the first retired. Callers pass only
+/// unprotected candidates.
+pub fn unit_eviction_order(mut candidates: Vec<ScoredCandidate>) -> Vec<String> {
+    candidates.sort_by_key(|candidate| candidate.score);
     candidates
         .into_iter()
-        .min_by_key(|candidate| candidate.score)
         .map(|candidate| candidate.run_id)
+        .collect()
 }
 
 #[cfg(test)]
@@ -213,16 +265,16 @@ mod tests {
     }
 
     #[test]
-    fn unit_eviction_picks_the_single_lowest_score() {
+    fn unit_eviction_order_is_least_relevant_first() {
         assert_eq!(
-            choose_unit_eviction(vec![
+            unit_eviction_order(vec![
                 candidate("viewed", 50, None),
                 candidate("stale", -90, None),
                 candidate("recent", -10, None),
             ]),
-            Some("stale".to_string())
+            ["stale", "recent", "viewed"]
         );
-        assert_eq!(choose_unit_eviction(Vec::new()), None);
+        assert!(unit_eviction_order(Vec::new()).is_empty());
     }
 
     fn piped(run_id: &str, score: i32, pipe_bytes: u64) -> PipeScoredCandidate {
@@ -269,5 +321,57 @@ mod tests {
             choose_pipe_budget_evictions(vec![piped("only", 0, 100)], 1_000, 400),
             vec!["only".to_string()]
         );
+    }
+
+    /// 64 GiB keeps a 6.4 GiB reserve; 100 MiB short, so one 600 MiB
+    /// process meets it.
+    fn one_short() -> EvictionPlan {
+        EvictionPlan::new(
+            vec![
+                candidate("third", 50, Some(600 * MIB)),
+                candidate("first", -30, Some(600 * MIB)),
+                candidate("second", -10, Some(600 * MIB)),
+            ],
+            3,
+            Some(SystemMemory {
+                total: 64 * GIB,
+                available: memory_reserve(64 * GIB) - 100 * MIB,
+            }),
+            SpawnRoom::None,
+            6,
+        )
+    }
+
+    #[test]
+    fn the_walk_credits_only_retired_candidates_and_stops_at_the_target() {
+        let mut offered = Vec::new();
+        let retired = one_short().walk(|run_id| {
+            offered.push(run_id.to_string());
+            run_id != "first"
+        });
+        assert_eq!(retired, ["second"]);
+        assert_eq!(offered, ["first", "second"], "each offered once, in order");
+
+        let mut offered = 0;
+        let retired = one_short().walk(|_| {
+            offered += 1;
+            false
+        });
+        assert!(retired.is_empty());
+        assert_eq!(offered, 3, "every candidate is offered once");
+
+        // The count fallback counts only retired runs too.
+        let plan = EvictionPlan::new(
+            vec![
+                candidate("first", -30, None),
+                candidate("second", -10, None),
+                candidate("third", 0, None),
+            ],
+            3,
+            None,
+            SpawnRoom::None,
+            2,
+        );
+        assert_eq!(plan.walk(|run_id| run_id != "first"), ["second"]);
     }
 }

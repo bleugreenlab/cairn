@@ -135,6 +135,7 @@ mod artifact_present_tests {
             parent_id: None,
             trigger_config: None,
             agent_config: Some(AgentNodeConfig {
+                rounds: None,
                 models: None,
                 constraints: Default::default(),
                 agent_config_id: Some("builder".to_string()),
@@ -215,6 +216,7 @@ mod artifact_present_tests {
             parent_id: None,
             trigger_config: None,
             agent_config: Some(AgentNodeConfig {
+                rounds: None,
                 models: None,
                 constraints: Default::default(),
                 agent_config_id: Some("coordinator".to_string()),
@@ -755,6 +757,7 @@ mod port_gate_tests {
             parent_id: None,
             trigger_config: None,
             agent_config: Some(AgentNodeConfig {
+                rounds: None,
                 models: None,
                 constraints: Default::default(),
                 agent_config_id: Some(id.to_string()),

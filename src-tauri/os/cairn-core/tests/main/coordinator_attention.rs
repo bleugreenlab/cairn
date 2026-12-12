@@ -19,6 +19,7 @@ fn agent_node(id: &str) -> RecipeNode {
         parent_id: None,
         trigger_config: None,
         agent_config: Some(AgentNodeConfig {
+            rounds: None,
             agent_config_id: Some(id.to_string()),
             models: None,
             constraints: Default::default(),

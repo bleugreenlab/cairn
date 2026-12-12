@@ -4249,8 +4249,8 @@ impl Orchestrator {
         });
     }
 
-    /// Evict warm processes to satisfy the memory budget before a new spawn.
-    /// Returns the run ids evicted.
+    /// Retire warm processes to satisfy the memory budget before a new spawn.
+    /// Returns the run ids retired.
     pub(crate) fn collect_warm_if_needed(&self) -> Vec<String> {
         self.collect_warm(crate::agent_process::gc::SpawnRoom::NextProcess)
     }
@@ -4272,9 +4272,11 @@ impl Orchestrator {
     /// Shared warm-eviction pass. `spawn_room` additionally frees room for work
     /// about to start: one process of unknown size at a spawn, a queued
     /// admission's declared estimate when the private lane's head is blocked,
-    /// nothing on the periodic sweep. Kills *every* run in the computed eviction
-    /// set, so a parallel-spawn burst or an over-budget idle pool is trimmed in
-    /// one pass rather than one eviction per call (CAIRN-2543).
+    /// nothing on the periodic sweep. The collector plans the whole pass, so a
+    /// parallel-spawn burst or an over-budget idle pool is trimmed in one pass
+    /// rather than one eviction per call (CAIRN-2543). Each planned run is
+    /// stopped through [`Self::retire_for_memory`]; a refused one yields to the
+    /// next, and only retired runs count toward the budget or are returned.
     pub(crate) fn collect_warm(
         &self,
         spawn_room: crate::agent_process::gc::SpawnRoom,
@@ -4284,16 +4286,18 @@ impl Orchestrator {
         };
         let process_state = self.process_state.clone();
         let dbs = self.db.clone();
-        let eviction_set = Self::run_gc_lookup(move || async move {
-            gc.find_eviction_set(&process_state, &dbs, spawn_room).await
+        let Some(plan) = Self::run_gc_lookup(move || async move {
+            gc.plan_evictions(&process_state, &dbs, spawn_room).await
         })
-        .unwrap_or_default();
-        self.evict_warm(&eviction_set);
-        eviction_set
+        .flatten() else {
+            return Vec::new();
+        };
+        plan.walk(|run_id| self.retire_for_memory(run_id))
     }
 
-    /// Evict the single least relevant unprotected warm process among
-    /// `unit_holders`, for a queued admission an explicit unit ceiling blocks.
+    /// Retire the least relevant unprotected warm process among
+    /// `unit_holders` that its fences allow, for a queued admission an
+    /// explicit unit ceiling blocks.
     pub(crate) fn evict_one_warm_unit(
         &self,
         unit_holders: &std::collections::HashSet<String>,
@@ -4302,27 +4306,38 @@ impl Orchestrator {
         let process_state = self.process_state.clone();
         let dbs = self.db.clone();
         let holders = unit_holders.clone();
-        let evicted = Self::run_gc_lookup(move || async move {
-            gc.find_unit_eviction(&process_state, &dbs, &holders).await
-        })
-        .flatten()?;
-        self.evict_warm(std::slice::from_ref(&evicted));
-        Some(evicted)
+        let order = Self::run_gc_lookup(move || async move {
+            gc.unit_eviction_order(&process_state, &dbs, &holders).await
+        })?;
+        order
+            .into_iter()
+            .find(|run_id| self.retire_for_memory(run_id))
     }
 
-    fn evict_warm(&self, eviction_set: &[String]) {
-        for run_id in eviction_set {
-            log::info!(
-                "GC: evicting warm process {}",
-                &run_id[..run_id.len().min(8)]
-            );
-            if let Err(e) = lifecycle::kill_session_with_reason(
-                self,
-                run_id,
-                "warm_evict",
-                lifecycle::TerminalPolicy::Finalize,
-            ) {
-                log::error!("GC: failed to kill evicted process {}: {}", run_id, e);
+    /// Stop a run the warm collector chose from an earlier snapshot, through
+    /// the fenced idle retire: the launch lock taken without waiting, and
+    /// idleness, work in the process and the collector's protection re-read
+    /// under it. Whether the run was retired.
+    fn retire_for_memory(&self, run_id: &str) -> bool {
+        #[cfg(test)]
+        crate::agent_process::gc::test_hooks::before_warm_eviction_stop(&self.db.local, run_id);
+        let short = &run_id[..run_id.len().min(8)];
+        match lifecycle::retire_unowned_idle(self, run_id, lifecycle::RetireGrounds::MemoryPressure)
+        {
+            Ok(_) => {
+                log::info!("GC: retired warm process {short}");
+                true
+            }
+            Err(lifecycle::NotRetired::TeardownFailed(error)) => {
+                log::error!("GC: could not stop warm process {run_id}: {error}");
+                false
+            }
+            Err(refusal) => {
+                log::info!(
+                    "GC: left warm process {short} running: {}",
+                    refusal.describe()
+                );
+                false
             }
         }
     }
@@ -4343,9 +4358,9 @@ impl Orchestrator {
     ///
     /// Warm trimming is a no-op when warm retention is disabled. Once spawning
     /// stops, an over-budget idle pool would otherwise hold its memory forever
-    /// (CAIRN-2543); this re-measures every ~30s and converges (eviction kills
-    /// are async, so a tick can overshoot conservatively and the next tick
-    /// re-measures). It also prunes stale GC view records.
+    /// (CAIRN-2543); this re-measures every ~30s and converges (a run whose
+    /// stop was refused is retried on a later tick, and each tick re-measures).
+    /// It also prunes stale GC view records.
     ///
     /// Must be called from within a tokio runtime.
     pub fn spawn_process_sweep(&self) {

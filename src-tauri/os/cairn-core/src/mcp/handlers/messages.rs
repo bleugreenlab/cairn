@@ -1105,10 +1105,12 @@ async fn sender_job_id(orch: &Orchestrator, request: &McpCallbackRequest) -> Opt
     crate::messages::side_channel::job_id_for_run(&sender_db, run_id).await
 }
 
-/// A recipient ready to be written: resolved, and its own mute applied.
+/// A recipient ready to be written: resolved, its own mute applied, and then
+/// the review rounds rule.
 struct PlannedRecipient {
     recipient: ResolvedRecipient,
     wake: crate::orchestrator::attention_push::Wake,
+    rounds: crate::execution::review_rounds::Rounds,
 }
 
 /// A direct message to one recipient.
@@ -1599,10 +1601,7 @@ async fn deliver_to_issue_reader(
             .await
             {
                 Ok(delivered) => match delivered.outcomes.into_iter().next() {
-                    Some(outcome) => format!(
-                        "Delivered to {uri}, {role}. {}",
-                        recipient_outcome(outcome.wake)
-                    ),
+                    Some(outcome) => format!("Delivered to {uri}, {role}. {}", outcome.describe()),
                     None => format!("Delivered to {uri}, {role}."),
                 },
                 Err(error) => format!(
@@ -1701,10 +1700,8 @@ async fn deliver_resolved_message(
             .into_iter()
             .next()
             .expect("one recipient");
-        return Ok(with_logs(direct_message_reply(
-            &outcome.address.short_label(),
-            outcome.wake,
-        )));
+        let label = outcome.address.short_label();
+        return Ok(with_logs(direct_message_reply(&label, outcome.describe())));
     }
     let names = delivered
         .outcomes
@@ -1717,11 +1714,8 @@ async fn deliver_resolved_message(
         message_uri(&delivered.project_key, delivered.message_number)
     );
     for outcome in delivered.outcomes {
-        reply.push_str(&format!(
-            "\n- {}: {}",
-            outcome.addressed_uri,
-            recipient_outcome(outcome.wake)
-        ));
+        let uri = outcome.addressed_uri.clone();
+        reply.push_str(&format!("\n- {uri}: {}", outcome.describe()));
     }
     Ok(with_logs(reply))
 }
@@ -1738,6 +1732,20 @@ struct DeliveredTo {
     address: DirectAddress,
     addressed_uri: String,
     wake: RecipientWake,
+    /// What the review rounds rule adds for the sender, when it applied.
+    note: Option<String>,
+}
+
+impl DeliveredTo {
+    /// The sender's sentence about this recipient: what it does with the
+    /// message now, then anything the rounds rule adds.
+    fn describe(self) -> String {
+        let outcome = recipient_outcome(self.wake);
+        match self.note {
+            Some(note) => format!("{outcome} {note}"),
+            None => outcome,
+        }
+    }
 }
 
 /// The one delivery of a direct message, whatever address the sender used: a
@@ -1789,7 +1797,11 @@ async fn deliver_to_live(
             requested_wake,
         )
         .await?;
-        planned.push(PlannedRecipient { recipient, wake });
+        planned.push(PlannedRecipient {
+            recipient,
+            wake,
+            rounds: crate::execution::review_rounds::Rounds::Untouched,
+        });
     }
 
     let message_id = identity.message_id();
@@ -1822,11 +1834,45 @@ async fn deliver_to_live(
         })
         .collect();
     let idempotent = identity.idempotent();
-    owning_db
+    let sender_job = sender_job_id(orch, request).await;
+    // The review rounds rule settles each recipient's copy in the transaction
+    // that writes it, so a round is counted, and a stop recorded, exactly when
+    // the message that moved it is stored.
+    let settled = owning_db
         .write(|conn| {
-            let direct = direct.clone();
-            let pushes = pushes.clone();
+            let mut direct = direct.clone();
+            let mut pushes = pushes.clone();
+            let sender_job = sender_job.clone();
             Box::pin(async move {
+                // A re-driven write of a message already stored settles nothing again.
+                let stored = {
+                    let mut rows = conn
+                        .query(
+                            "SELECT 1 FROM messages WHERE id = ?1",
+                            cairn_db::turso::params![direct.id.as_str()],
+                        )
+                        .await?;
+                    rows.next().await?.is_some()
+                };
+                let mut settled = Vec::with_capacity(pushes.len());
+                for ((job_id, _, wake), recipient) in
+                    pushes.iter_mut().zip(direct.recipients.iter_mut())
+                {
+                    let rounds = if stored {
+                        crate::execution::review_rounds::Rounds::Untouched
+                    } else {
+                        crate::execution::review_rounds::settle_conn(
+                            conn,
+                            sender_job.as_deref(),
+                            job_id,
+                            *wake,
+                        )
+                        .await?
+                    };
+                    *wake = rounds.wake(*wake);
+                    recipient.wake = Some(*wake);
+                    settled.push(rounds);
+                }
                 cairn_attention::direct::insert_direct_message_conn(
                     conn,
                     &direct,
@@ -1863,17 +1909,42 @@ async fn deliver_to_live(
                     )
                     .await?;
                 }
-                Ok(())
+                Ok(settled)
             })
         })
         .await
         .map_err(|error| format!("Failed to send message: {error}"))?;
+    for (plan, rounds) in planned.iter_mut().zip(settled) {
+        plan.wake = rounds.wake(plan.wake);
+        plan.rounds = rounds;
+    }
 
     let _ = orch.services.emitter.emit(
         "db-change",
         serde_json::json!({"table": "messages", "action": "insert"}),
     );
     orch.notifier.emit_change("attention_pushes");
+
+    // A message that just stopped review wakes nothing itself, but the stop
+    // notice written beside it does: the reviewer owes the filer its hand-off.
+    for plan in &planned {
+        if matches!(
+            plan.rounds,
+            crate::execution::review_rounds::Rounds::Stopped { now: true, .. }
+        ) {
+            let orch = orch.clone();
+            let job_id = plan.recipient.job_id.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Err(error) = delivery::nudge_job_for_urgency(
+                    &orch,
+                    &job_id,
+                    crate::messages::queued::DeliveryUrgency::Steer,
+                ) {
+                    log::warn!("review stop notice wake for {job_id} failed: {error}");
+                }
+            });
+        }
+    }
     let message_number = cairn_db::storage::address_numbers::number_of(
         &owning_db,
         cairn_db::storage::address_numbers::Numbered::Message,
@@ -1976,7 +2047,16 @@ async fn deliver_to_live(
     let reply_due = tokio::time::Instant::now() + WAKE_REPLY_BOUND;
     let mut outcomes: Vec<DeliveredTo> = Vec::with_capacity(planned.len());
     for (plan, wake) in planned.iter().zip(wakes) {
+        let note = plan.rounds.sender_note();
         let wake = match wake {
+            // Stopped review, not a mute, kept it from waking; the note says so.
+            None if matches!(
+                plan.rounds,
+                crate::execution::review_rounds::Rounds::Stopped { .. }
+            ) =>
+            {
+                RecipientWake::ReviewStopped
+            }
             // A wake below the one asked for is a mute; a sender who asked
             // for a non-waking urgency was not muted by anyone.
             None if plan.wake >= requested_wake => {
@@ -2002,6 +2082,7 @@ async fn deliver_to_live(
             address: plan.recipient.address.clone(),
             addressed_uri: plan.recipient.addressed_uri.clone(),
             wake,
+            note,
         });
     }
     Ok(Delivered {
@@ -2021,6 +2102,8 @@ const WAKE_REPLY_BOUND: std::time::Duration = std::time::Duration::from_secs(3);
 enum RecipientWake {
     /// The recipient muted the sender, so nothing was woken.
     Muted,
+    /// Review rounds are spent, so nothing was woken; the rounds note says why.
+    ReviewStopped,
     Settled(Result<delivery::NudgeOutcome, String>),
     /// The wake was still running when the reply was due, and carries on.
     InProgress,
@@ -2028,11 +2111,8 @@ enum RecipientWake {
 
 /// What the sender of a direct message is told: that it was sent, and what the
 /// recipient does with it now.
-fn direct_message_reply(recipient_label: &str, wake: RecipientWake) -> String {
-    format!(
-        "Sent direct message to {recipient_label}. {}",
-        recipient_outcome(wake)
-    )
+fn direct_message_reply(recipient_label: &str, outcome: String) -> String {
+    format!("Sent direct message to {recipient_label}. {outcome}")
 }
 
 /// One recipient's half of the reply: what it does with the message now.
@@ -2041,6 +2121,9 @@ fn recipient_outcome(wake: RecipientWake) -> String {
     let wake = match wake {
         RecipientWake::Muted => {
             return "The recipient muted you; it will read this on its next turn.".to_string()
+        }
+        RecipientWake::ReviewStopped => {
+            return "It was stored without waking the reviewer.".to_string()
         }
         RecipientWake::InProgress => {
             return "It is being woken to read your message; the message is stored and stays \

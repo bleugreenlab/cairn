@@ -67,3 +67,17 @@ choice behind it.
 If everything looks good, append to the issue URI with `write` that the review
 passed, plus any residual observations worth keeping in mind. Don't broadcast to
 issue or project channels, and don't edit code.
+
+## When review stops
+
+Cairn counts your rounds and stops review at your recipe node's bound; when it
+does, it tells you, and you do the hand-off it describes instead of reviewing.
+
+Stop on your own when a round would only re-raise findings you already raised on
+code that has not changed since: tell the creator "nothing new" once, then hand off.
+
+A hand-off is one message to the issue's filer, the thread or node shown as the
+issue's parent: how many rounds you ran, which findings are still open, which the
+creator declined and its reason, and that you have stopped. That message ends
+review. The creator's later messages no longer wake you, and a reply from the
+filer starts exactly one more round.

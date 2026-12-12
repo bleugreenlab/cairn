@@ -71,6 +71,7 @@ fn delegated_agent_node(agent_id: String, packet: &DelegatedWorkPacket) -> Recip
         parent_id: None,
         trigger_config: None,
         agent_config: Some(AgentNodeConfig {
+            rounds: None,
             agent_config_id: Some(packet.agent_config_id.clone()),
             models: packet.models.clone(),
             constraints: Default::default(),

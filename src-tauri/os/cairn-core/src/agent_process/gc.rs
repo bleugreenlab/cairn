@@ -15,9 +15,12 @@
 //! them. Only when memory is unmeasurable does the fixed `max_warm` count cap
 //! act as a fallback, trimming the pool to the cap in one pass.
 //!
-//! Every collection returns the *set* of run ids to evict (not one), so a
-//! parallel-spawn burst or an over-budget idle pool is trimmed in a single pass
-//! rather than one eviction per admission.
+//! Every collection plans a whole pass (not one eviction), so a parallel-spawn
+//! burst or an over-budget idle pool is trimmed in a single pass rather than
+//! one eviction per admission. The plan is ordered, and a run counts toward
+//! the budget only once it is actually retired: the orchestrator stops each
+//! through `retire_unowned_idle`, which re-reads every fence, and a refused
+//! run yields to the next.
 //!
 //! ## Relevance Scoring
 //!
@@ -34,12 +37,12 @@ use crate::agent_process::process::{AgentProcessState, WarmProcess};
 use crate::db::DbState;
 use crate::execution::routing::routing_db_for_id;
 use crate::storage::{LocalDb, RowExt};
+pub use cairn_session::agent_process::gc::EvictionPlan;
 pub use cairn_session::agent_process::gc::SpawnRoom;
 #[cfg(test)]
 use cairn_session::agent_process::gc::*;
 use cairn_session::agent_process::gc::{
-    choose_evictions, choose_pipe_budget_evictions, choose_unit_eviction, PipeScoredCandidate,
-    ScoredCandidate,
+    choose_pipe_budget_evictions, unit_eviction_order, PipeScoredCandidate, ScoredCandidate,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -213,60 +216,60 @@ impl WarmProcessGC {
         .flatten()
     }
 
-    /// Compute the set of warm run ids to evict in one collection pass.
+    /// Plan one collection pass, or `None` when nothing is warm.
     ///
     /// Memory-aware when the probe can measure the system: keep `reserve` bytes
-    /// available (`max(2 GiB, 10% of RAM)`), plus room for one new process when
-    /// `headroom_for_spawn` is set (the largest measured warm RSS, default
-    /// 1 GiB); evict the lowest-scoring unprotected warm processes, crediting
-    /// each one's measured RSS, until the budget is satisfied. No count cap on
-    /// this path — a big idle machine keeps a big warm pool.
+    /// available (`max(2 GiB, 10% of RAM)`), plus `spawn_room`; give up the
+    /// lowest-scoring unprotected warm processes, crediting each one's
+    /// measured RSS, until the budget is satisfied. No count cap on this path:
+    /// a big idle machine keeps a big warm pool.
     ///
     /// Falls back to the `max_warm` count cap only when system memory is
     /// unmeasurable, trimming the pool to the cap in one pass. Protected
-    /// processes are never in the returned set, regardless of pressure.
+    /// processes are never candidates, regardless of pressure.
     ///
-    /// The caller is responsible for actually killing the returned runs.
-    pub(crate) async fn find_eviction_set(
+    /// The plan is a choice from this snapshot; the caller walks it, stopping
+    /// each run through a stop that re-reads every fence.
+    pub(crate) async fn plan_evictions(
         &self,
         process_state: &AgentProcessState,
         dbs: &DbState,
         spawn_room: SpawnRoom,
-    ) -> Vec<String> {
+    ) -> Option<EvictionPlan> {
         let warm = process_state.warm_processes();
         if warm.is_empty() {
-            return Vec::new();
+            return None;
         }
         let warm_count = warm.len();
         let candidates = self.scored_candidates(dbs, &warm).await;
-        choose_evictions(
+        Some(EvictionPlan::new(
             candidates,
             warm_count,
             self.probe.system_memory(),
             spawn_room,
             self.max_warm,
-        )
+        ))
     }
 
-    /// The least relevant unprotected warm process among `eligible` runs, for a
-    /// queued admission blocked by an explicit unit ceiling. Only processes that
-    /// hold a unit in the blocked lane are eligible, since evicting any other
-    /// would free nothing the head can use.
-    pub(crate) async fn find_unit_eviction(
+    /// The unprotected warm processes among `eligible` runs, least relevant
+    /// first, for a queued admission blocked by an explicit unit ceiling. Only
+    /// processes that hold a unit in the blocked lane are eligible, since
+    /// evicting any other would free nothing the head can use.
+    pub(crate) async fn unit_eviction_order(
         &self,
         process_state: &AgentProcessState,
         dbs: &DbState,
         eligible: &HashSet<String>,
-    ) -> Option<String> {
+    ) -> Vec<String> {
         let warm: Vec<WarmProcess> = process_state
             .warm_processes()
             .into_iter()
             .filter(|process| eligible.contains(&process.run_id))
             .collect();
         if warm.is_empty() {
-            return None;
+            return Vec::new();
         }
-        choose_unit_eviction(self.scored_candidates(dbs, &warm).await)
+        unit_eviction_order(self.scored_candidates(dbs, &warm).await)
     }
 
     /// The idle runs to retire so the idle pool's pipe buffers fit `budget`,
@@ -475,7 +478,7 @@ impl WarmProcessGC {
     }
 
     /// Clean up stale view records (older than VIEW_RELEVANCE_DURATION).
-    /// Called by the periodic warm sweep alongside `find_eviction_set`.
+    /// Called by the periodic warm sweep alongside `plan_evictions`.
     pub(crate) fn cleanup_stale_views(&self) {
         if let Ok(mut views) = self.last_viewed.lock() {
             let before = views.len();
@@ -606,6 +609,59 @@ pub(crate) struct PipeBudgetEvictions {
     pub idle_secs: HashMap<String, u64>,
 }
 
+/// A seam for tests that must order a memory eviction's stop against work
+/// that reaches the chosen run after the collector chose it. Tests share one
+/// process, so a hook is registered for one database and fires only for
+/// evictions acting on it.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use crate::storage::LocalDb;
+    use std::sync::{Arc, Mutex};
+
+    /// Receives the run id the collector is about to stop.
+    pub(crate) type Hook = Arc<dyn Fn(&str) + Send + Sync>;
+    static HOOKS: Mutex<Vec<(usize, Hook)>> = Mutex::new(Vec::new());
+
+    fn key(db: &Arc<LocalDb>) -> usize {
+        Arc::as_ptr(db) as usize
+    }
+
+    /// Unregisters its hook when dropped.
+    pub(crate) struct HookGuard(usize);
+
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            HOOKS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|(key, _)| *key != self.0);
+        }
+    }
+
+    /// Run `hook` before each memory-eviction stop of a run on `db`.
+    pub(crate) fn set(db: &Arc<LocalDb>, hook: Hook) -> HookGuard {
+        let key = key(db);
+        HOOKS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((key, hook));
+        HookGuard(key)
+    }
+
+    pub(crate) fn before_warm_eviction_stop(db: &Arc<LocalDb>, run_id: &str) {
+        let key = key(db);
+        let hook = HOOKS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|(registered, _)| *registered == key)
+            .map(|(_, hook)| hook.clone());
+        if let Some(hook) = hook {
+            hook(run_id);
+        }
+    }
+}
+
 /// Statistics about the GC state
 #[derive(Debug, Clone)]
 pub struct GCStats {
@@ -654,6 +710,21 @@ mod tests {
             db,
             Arc::new(SearchIndex::open_or_create(temp.path().join("search-index.db")).unwrap()),
         )
+    }
+
+    impl WarmProcessGC {
+        /// The runs a pass gives up when every stop succeeds.
+        async fn chosen(
+            &self,
+            state: &AgentProcessState,
+            dbs: &DbState,
+            spawn_room: SpawnRoom,
+        ) -> Vec<String> {
+            self.plan_evictions(state, dbs, spawn_room)
+                .await
+                .map(|plan| plan.walk(|_| true))
+                .unwrap_or_default()
+        }
     }
 
     /// A GC whose probe reports no measurable system memory, forcing the
@@ -774,7 +845,7 @@ mod tests {
 
         let dbs = test_db_state(&_temp, db.clone());
         assert_eq!(
-            gc.find_eviction_set(&state, &dbs, SpawnRoom::None).await,
+            gc.chosen(&state, &dbs, SpawnRoom::None).await,
             vec!["run-evict".to_string()]
         );
     }
@@ -806,7 +877,7 @@ mod tests {
         // The protected parent is skipped, so the sibling is evicted instead.
         let dbs = test_db_state(&_temp, db.clone());
         assert_eq!(
-            gc.find_eviction_set(&state, &dbs, SpawnRoom::None).await,
+            gc.chosen(&state, &dbs, SpawnRoom::None).await,
             vec!["run-other".to_string()]
         );
     }
@@ -832,7 +903,7 @@ mod tests {
 
         let dbs = test_db_state(&_temp, db.clone());
         assert_eq!(
-            gc.find_eviction_set(&state, &dbs, SpawnRoom::None).await,
+            gc.chosen(&state, &dbs, SpawnRoom::None).await,
             vec!["run-parent".to_string()]
         );
     }
@@ -856,10 +927,7 @@ mod tests {
         }
 
         let dbs = test_db_state(&_temp, db.clone());
-        assert!(gc
-            .find_eviction_set(&state, &dbs, SpawnRoom::None)
-            .await
-            .is_empty());
+        assert!(gc.chosen(&state, &dbs, SpawnRoom::None).await.is_empty());
     }
 
     #[tokio::test]
@@ -890,7 +958,7 @@ mod tests {
         }
 
         let dbs = test_db_state(&_temp, db.clone());
-        let mut evicted = gc.find_eviction_set(&state, &dbs, SpawnRoom::None).await;
+        let mut evicted = gc.chosen(&state, &dbs, SpawnRoom::None).await;
         evicted.sort();
         // The 3 oldest (lowest-scoring) are run-0, run-1, run-2.
         assert_eq!(
@@ -917,10 +985,7 @@ mod tests {
         }
 
         let dbs = test_db_state(&_temp, db.clone());
-        assert!(gc
-            .find_eviction_set(&state, &dbs, SpawnRoom::None)
-            .await
-            .is_empty());
+        assert!(gc.chosen(&state, &dbs, SpawnRoom::None).await.is_empty());
     }
 
     // === Memory-budget path ===
@@ -966,7 +1031,7 @@ mod tests {
         }
 
         let dbs = test_db_state(&_temp, db.clone());
-        let mut evicted = gc.find_eviction_set(&state, &dbs, SpawnRoom::None).await;
+        let mut evicted = gc.chosen(&state, &dbs, SpawnRoom::None).await;
         evicted.sort();
         assert_eq!(
             evicted,
@@ -1004,7 +1069,7 @@ mod tests {
         let gc = memory_gc(64 * GIB, 32 * GIB, StubMemoryProbe::default());
         let dbs = test_db_state(&_temp, db.clone());
         assert!(
-            gc.find_eviction_set(&state, &dbs, SpawnRoom::NextProcess)
+            gc.chosen(&state, &dbs, SpawnRoom::NextProcess)
                 .await
                 .is_empty(),
             "a big idle machine keeps a big warm pool"
@@ -1044,7 +1109,7 @@ mod tests {
         // evicted, but the protected parent never is.
         let gc = memory_gc(8 * GIB, 0, StubMemoryProbe::default());
         let dbs = test_db_state(&_temp, db.clone());
-        let mut evicted = gc.find_eviction_set(&state, &dbs, SpawnRoom::None).await;
+        let mut evicted = gc.chosen(&state, &dbs, SpawnRoom::None).await;
         evicted.sort();
         assert_eq!(evicted, vec!["run-a".to_string(), "run-b".to_string()]);
         assert!(
@@ -1088,13 +1153,13 @@ mod tests {
         let gc = memory_gc(64 * GIB, 32 * GIB, StubMemoryProbe::default());
         let dbs = test_db_state(&_temp, db.clone());
         assert_eq!(
-            gc.find_unit_eviction(&state, &dbs, &eligible).await,
-            Some("run-old".to_string())
+            gc.unit_eviction_order(&state, &dbs, &eligible).await,
+            ["run-old", "run-new"]
         );
-        assert_eq!(
-            gc.find_unit_eviction(&state, &dbs, &HashSet::new()).await,
-            None
-        );
+        assert!(gc
+            .unit_eviction_order(&state, &dbs, &HashSet::new())
+            .await
+            .is_empty());
     }
 
     #[tokio::test]

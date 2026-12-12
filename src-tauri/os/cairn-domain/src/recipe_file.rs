@@ -145,6 +145,10 @@ pub struct NodeFileConfig {
     /// What an agent node's selection reads from upstream agent nodes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub constraints: Option<NodeConstraints>,
+    /// How many rounds an agent node runs on its own before it stops and
+    /// hands off to the issue's filer (`AgentNodeConfig::rounds`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rounds: Option<u32>,
 
     // Action config
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -356,6 +360,7 @@ fn build_node_file_config(node: &RecipeNode) -> Option<NodeFileConfig> {
         config.agent = ac.agent_config_id.clone();
         config.models = ac.models.clone();
         config.constraints = (!ac.constraints.is_empty()).then(|| ac.constraints.clone());
+        config.rounds = ac.rounds;
         config.output_schema = ac.output_schema.clone();
         // Export branch_mode if non-default
         if let Some(ref gc) = ac.git_config {
@@ -852,6 +857,7 @@ impl RecipeFileNode {
             || config.branch_mode.is_some()
             || config.models.is_some()
             || config.constraints.is_some()
+            || config.rounds.is_some()
         {
             // Only create agent config for agent nodes
             if self.node_type == RecipeNodeType::Agent {
@@ -875,6 +881,7 @@ impl RecipeFileNode {
                     constraints,
                     output_schema: config.output_schema.clone(),
                     git_config,
+                    rounds: config.rounds,
                 })
             } else {
                 None
@@ -1128,6 +1135,19 @@ impl RecipeFile {
                     node.name
                 ));
             }
+            if let Some(rounds) = config.rounds {
+                if node.node_type != RecipeNodeType::Agent {
+                    errors.push(format!(
+                        "Node '{}': only an agent node takes `rounds`",
+                        node.name
+                    ));
+                } else if rounds == 0 {
+                    errors.push(format!(
+                        "Node '{}': `rounds` is 0; a node runs at least its first round, so give 1 or more, or omit the key for no bound",
+                        node.name
+                    ));
+                }
+            }
             let Some(constraints) = &config.constraints else {
                 continue;
             };
@@ -1261,6 +1281,7 @@ mod tests {
                     parent_id: None,
                     trigger_config: None,
                     agent_config: Some(AgentNodeConfig {
+                        rounds: None,
                         agent_config_id: Some("plan".to_string()),
                         models: None,
                         constraints: Default::default(),
@@ -1942,6 +1963,41 @@ edges: []
             .expect("report has an artifact node");
         assert_eq!(report.artifact_type.as_deref(), Some("report"));
         assert_eq!(report.confirm_policy, Some(ConfirmPolicy::User));
+    }
+
+    /// The `build` recipe's reviewer carries its round bound into the runtime
+    /// recipe an execution snapshots, and a bound of zero is refused.
+    #[test]
+    fn the_build_reviewer_is_bounded_at_six_rounds_and_zero_is_refused() {
+        let yaml = include_str!("../../../packs/core/recipes/build.yaml");
+        let recipe = RecipeFile::from_yaml(yaml)
+            .expect("build parses")
+            .into_recipe(None, None);
+        let bounds: Vec<(String, Option<u32>)> = recipe
+            .nodes
+            .iter()
+            .filter_map(|node| Some((node.name.clone(), node.agent_config.as_ref()?.rounds)))
+            .collect();
+        assert_eq!(
+            bounds,
+            [
+                ("Planner".to_string(), None),
+                ("Builder".to_string(), None),
+                ("Review".to_string(), Some(6)),
+            ]
+        );
+
+        let zero = RecipeFile::from_yaml(&yaml.replace("rounds: 6", "rounds: 0")).unwrap();
+        let validation = zero.validate();
+        assert!(!validation.valid);
+        assert!(
+            validation
+                .errors
+                .iter()
+                .any(|error| error.contains("Node 'Review': `rounds` is 0")),
+            "{:?}",
+            validation.errors
+        );
     }
 
     #[test]

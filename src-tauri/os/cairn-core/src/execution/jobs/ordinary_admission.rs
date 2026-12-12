@@ -2838,6 +2838,18 @@ mod tests {
             .unwrap();
     }
 
+    /// `cold` as an idle warm process: its turn finished and the process
+    /// parked. A pending turn would be a delivery awaiting this process, which
+    /// keeps it from any idle retire.
+    async fn park_cold_warm(orch: &Orchestrator) {
+        orch.db
+            .local
+            .execute("UPDATE turns SET state='complete' WHERE id='t'", ())
+            .await
+            .unwrap();
+        orch.process_state.transition_to_warm("cold");
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn saturation_queues_launches_past_the_grace_without_crashing_them() {
         let (orch, _, snapshot) = lifecycle_fixture("ordinary-saturation.db").await;
@@ -3462,7 +3474,7 @@ mod tests {
         );
         set_ceiling(&orch, 1);
         hold_cold_active(&orch).await;
-        orch.process_state.transition_to_warm("cold");
+        park_cold_warm(&orch).await;
         queue_launch(&orch, &snapshot, 2, "starting").await;
 
         // The ceiling is full, so the head is blocked; nothing is mid-spawn,
@@ -5172,7 +5184,7 @@ mod tests {
         );
         set_ceiling(&orch, 1);
         hold_cold_active(&orch).await;
-        orch.process_state.transition_to_warm("cold");
+        park_cold_warm(&orch).await;
         queue_launch(&orch, &snapshot, 2, "starting").await;
 
         promote_and_settle(&orch);

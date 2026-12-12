@@ -82,6 +82,7 @@ fn transform_for_target(
             continue;
         }
         let agent_config = node.agent_config.get_or_insert(AgentNodeConfig {
+            rounds: None,
             agent_config_id: None,
             models: None,
             constraints: Default::default(),

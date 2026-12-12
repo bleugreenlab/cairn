@@ -778,18 +778,29 @@ fn attach_answering_executor(
     });
     operations
 }
-/// cairn/6440: retiring an idle warm process under pipe pressure is a release,
-/// not a stop. The job's dev-server terminal, bound to a live process on an
-/// executor, receives no stop and keeps running; the next message is delivered
-/// through the ordinary continuation and resumes the same persisted session.
-/// An operator Stop of the same job is the control: it does send the
-/// terminal's process a stop, and the terminal ends.
+/// What retires the idle warm process in
+/// [`a_release_keeps_the_bound_terminal_and_the_next_message_resumes_the_session`].
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+enum IdleRelease {
+    /// A direct retire on these grounds, recorded as this cause.
+    Retire(
+        crate::orchestrator::lifecycle::RetireGrounds,
+        crate::orchestrator::lifecycle::RetireCause,
+    ),
+    /// The warm collector's memory eviction, forced by a host with no memory
+    /// available.
+    MemoryEviction,
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pipe_pressure_release_keeps_the_bound_terminal_and_the_next_message_resumes_the_session()
 {
-    release_keeps_the_terminal_and_resumes(
-        crate::orchestrator::lifecycle::RetireGrounds::PipePressure,
-        crate::orchestrator::lifecycle::RetireCause::PipePressure,
+    a_release_keeps_the_bound_terminal_and_the_next_message_resumes_the_session(
+        IdleRelease::Retire(
+            crate::orchestrator::lifecycle::RetireGrounds::PipePressure,
+            crate::orchestrator::lifecycle::RetireCause::PipePressure,
+        ),
         "pipe_pressure_release",
     )
     .await;
@@ -802,18 +813,34 @@ async fn a_pipe_pressure_release_keeps_the_bound_terminal_and_the_next_message_r
 /// next message resumes the persisted session cold.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pipe_budget_retire_is_invisible_and_the_next_message_resumes_the_session() {
-    release_keeps_the_terminal_and_resumes(
-        crate::orchestrator::lifecycle::RetireGrounds::PipeBudget,
-        crate::orchestrator::lifecycle::RetireCause::PipeBudget,
+    a_release_keeps_the_bound_terminal_and_the_next_message_resumes_the_session(
+        IdleRelease::Retire(
+            crate::orchestrator::lifecycle::RetireGrounds::PipeBudget,
+            crate::orchestrator::lifecycle::RetireCause::PipeBudget,
+        ),
         "pipe_budget_idle",
     )
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_memory_eviction_keeps_the_bound_terminal_and_the_next_message_resumes_the_session() {
+    a_release_keeps_the_bound_terminal_and_the_next_message_resumes_the_session(
+        IdleRelease::MemoryEviction,
+        "warm_evict",
+    )
+    .await;
+}
+
+/// Retiring an idle warm process, under pipe or memory pressure, is a release,
+/// not a stop. The job's dev-server terminal, bound to a live process on an
+/// executor, receives no stop and keeps running; the next message is delivered
+/// through the ordinary continuation and resumes the same persisted session.
+/// An operator Stop of the same job is the control: it does send the
+/// terminal's process a stop, and the terminal ends.
 #[cfg(test)]
-async fn release_keeps_the_terminal_and_resumes(
-    grounds: crate::orchestrator::lifecycle::RetireGrounds,
-    cause: crate::orchestrator::lifecycle::RetireCause,
+async fn a_release_keeps_the_bound_terminal_and_the_next_message_resumes_the_session(
+    release: IdleRelease,
     exit_reason: &str,
 ) {
     use crate::orchestrator::lifecycle::{
@@ -821,7 +848,18 @@ async fn release_keeps_the_terminal_and_resumes(
     };
     let (mut orch, db, prompts, starts, _backend) =
         host_recording(&format!("release-composed-{exit_reason}"), false).await;
-    orch.warm_gc = Some(Arc::new(crate::agent_process::gc::WarmProcessGC::new(6)));
+    orch.warm_gc = Some(Arc::new(match release {
+        IdleRelease::Retire(..) => crate::agent_process::gc::WarmProcessGC::new(6),
+        IdleRelease::MemoryEviction => crate::agent_process::gc::WarmProcessGC::with_probe(
+            6,
+            Arc::new(crate::agent_process::memory::StubMemoryProbe::new(Some(
+                crate::agent_process::memory::SystemMemory {
+                    total: 8 * cairn_session::agent_process::gc::GIB,
+                    available: 0,
+                },
+            ))),
+        ),
+    }));
     seed_node_job(&db, "j", 1, "active").await;
     seed_turn(
         &db,
@@ -889,12 +927,25 @@ async fn release_keeps_the_terminal_and_resumes(
     orch.process_state.transition_to_warm("r-j");
 
     let releasing = orch.clone();
-    let retired =
-        tokio::task::spawn_blocking(move || retire_unowned_idle(&releasing, "r-j", grounds))
+    match release {
+        IdleRelease::Retire(grounds, cause) => {
+            let retired = tokio::task::spawn_blocking(move || {
+                retire_unowned_idle(&releasing, "r-j", grounds)
+            })
             .await
             .unwrap()
             .expect("idle, unowned and unprotected");
-    assert_eq!(retired.cause, cause);
+            assert_eq!(retired.cause, cause);
+        }
+        IdleRelease::MemoryEviction => {
+            let evicted = tokio::task::spawn_blocking(move || {
+                releasing.collect_warm(crate::agent_process::gc::SpawnRoom::None)
+            })
+            .await
+            .unwrap();
+            assert_eq!(evicted, vec!["r-j".to_string()]);
+        }
+    }
     assert!(!orch.process_state.has_process("r-j").unwrap_or(false));
     assert_eq!(
         text(&db, "SELECT exit_reason FROM runs WHERE id = ?1", "r-j")

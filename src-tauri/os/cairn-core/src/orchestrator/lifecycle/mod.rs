@@ -37,6 +37,8 @@ mod unanswered_calls_tests;
 mod unowned_running;
 #[cfg(test)]
 mod unowned_running_tests;
+#[cfg(test)]
+mod warm_eviction_tests;
 mod watchdog_recovery;
 
 pub use backend_turn::{

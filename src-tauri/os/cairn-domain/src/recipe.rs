@@ -506,6 +506,8 @@ pub struct NodeConfig {
     models: Option<Vec<crate::allotment::AllotmentEntry>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     constraints: Option<crate::allotment::NodeConstraints>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rounds: Option<u32>,
 
     // Action config
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -736,6 +738,13 @@ pub struct AgentNodeConfig {
     /// Git/worktree configuration
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git_config: Option<AgentGitConfig>,
+    /// How many rounds this node runs on its own before it stops and hands its
+    /// work to the issue's filer. A round is a turn another agent of its
+    /// execution starts by messaging it, and its first turn is round 1.
+    /// `None` is unbounded. Delivery enforces it (`execution::review_rounds`
+    /// in cairn-core), not the node's prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rounds: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1014,6 +1023,7 @@ impl RecipeNode {
                 || cfg.git_config.is_some()
                 || cfg.models.is_some()
                 || cfg.constraints.is_some()
+                || cfg.rounds.is_some()
             {
                 // Only create agent config if we have agent-related data
                 if node_type == RecipeNodeType::Agent {
@@ -1023,6 +1033,7 @@ impl RecipeNode {
                         constraints: cfg.constraints.clone().unwrap_or_default(),
                         output_schema: cfg.output_schema.clone(),
                         git_config: cfg.git_config,
+                        rounds: cfg.rounds,
                     })
                 } else {
                     None

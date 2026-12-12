@@ -1557,6 +1557,42 @@ pub fn finish_resolution_run(
     )
 }
 
+/// [`finish_resolution_run`] for a caller that already holds the run's job
+/// launch lock (`launch`). The process is stopped under that lock, so no launch
+/// or resume of the job interleaves with the stop; the run is settled after
+/// the lock is released, because settlement can continue the job and the lock
+/// is not reentrant. An exit the teardown cannot confirm keeps the handle as
+/// retry evidence and returns the error, leaving the run live.
+pub(super) fn finish_resolution_run_launch_locked(
+    orch: &Orchestrator,
+    run_id: &str,
+    resolution: crate::transitions::Resolution,
+    launch: std::sync::MutexGuard<'_, ()>,
+) -> Result<(), String> {
+    let exit_reason = resolution_exit_reason(resolution);
+    orch.resolution_responses.lock().unwrap().remove(run_id);
+    orch.write_stops.raise(run_id);
+    // A terminal completion still draining owns durable disposition; only its
+    // transport ends here.
+    if orch.has_terminal_completion_claim(run_id) {
+        return teardown_process(orch, run_id, TerminalPolicy::Keep, exit_reason);
+    }
+    cleanup_inline_commands(orch, run_id);
+    set_exit_reason(orch, run_id, exit_reason)?;
+    teardown_process(orch, run_id, TerminalPolicy::Keep, exit_reason)?;
+    let completion_claimed = orch.has_terminal_completion_claim(run_id);
+    drop(launch);
+    if !completion_claimed {
+        super::finalize::finalize_killed_run(
+            orch,
+            run_id,
+            RunStatus::Exited,
+            kill_cut_off_reason(exit_reason),
+        );
+    }
+    Ok(())
+}
+
 /// Running (`starting`/`live`) run ids for every descendant job of `job_id`. The
 /// job-level analogue of [`child_run_ids_for_run`], resolved from a job id rather
 /// than a run id (a suspended job may have no run of its own).
@@ -2121,7 +2157,7 @@ fn cleanup_inline_commands(orch: &Orchestrator, run_id: &str) {
 /// Finalize background terminals associated with a run's job on a hard kill
 /// whose caller chose [`TerminalPolicy::Finalize`].
 ///
-/// This runs on user-stop / GC eviction: the run stops but the issue/job
+/// This runs on a user stop: the run stops but the issue/job
 /// persists and may resume, so terminals are marked `exited` (retained) rather
 /// than deleted — deletion is reserved for true job teardown
 /// (`execution/teardown.rs`). Each terminal converges on the single finalize
@@ -2157,8 +2193,8 @@ pub(crate) fn finalize_job_terminals(orch: &Orchestrator, job_id: &str) -> usize
 
 /// Forcefully kill a backend session and finalize.
 ///
-/// Use this when truly terminating a session (e.g., closing an issue,
-/// GC eviction, or cleanup). Unlike `stop_session`, this actually kills
+/// Use this when truly terminating a session (e.g., closing an issue or
+/// cleanup). Unlike `stop_session`, this actually kills
 /// the process and cannot be resumed.
 pub fn kill_session(orch: &Orchestrator, run_id: &str) -> Result<(), String> {
     kill_session_with_reason(orch, run_id, "user_stop", TerminalPolicy::Finalize)
@@ -2183,12 +2219,13 @@ pub(crate) const OPERATOR_COMPACT_EXIT_REASON: &str = "operator_compact";
 /// batch whose caller can no longer take its answer keeps running (tenet 1421).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalPolicy {
-    /// The job's work is being ended: an operator Stop, GC eviction, a reaped
-    /// one-shot call, a teardown. Inline commands and terminals end with it.
+    /// The job's work is being ended: an operator Stop, a reaped one-shot
+    /// call, a teardown. Inline commands and terminals end with it.
     Finalize,
     /// The job continues past this kill (watchdog recovery, a provider change,
-    /// a restarted call, retiring an idle warm process), so its inline commands
-    /// and terminals stay up for whatever turn runs next.
+    /// a restarted call, retiring an idle warm process on any grounds,
+    /// memory-pressure eviction included), so its inline commands and
+    /// terminals stay up for whatever turn runs next.
     Keep,
 }
 

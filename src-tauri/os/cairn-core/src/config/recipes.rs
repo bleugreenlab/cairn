@@ -171,8 +171,13 @@ impl LibraryItem for FileRecipe {
                     constraints,
                     output_schema,
                     git_config,
+                    rounds,
                 } = agent;
                 node_fields.insert("agentConfigId".into(), json!(agent_config_id));
+                // How long a node runs before a person decides whether it goes on.
+                if let Some(rounds) = rounds {
+                    node_fields.insert("rounds".into(), json!(rounds));
+                }
                 if let Some(models) = models {
                     node_fields.insert("models".into(), json!(models));
                 }

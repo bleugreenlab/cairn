@@ -55,6 +55,8 @@ pub enum RetireCause {
     /// The idle pool's pipe buffers exceeded their share of the kernel's
     /// pipe budget (cairn/9043).
     PipeBudget,
+    /// The warm collector chose it to keep the host's memory reserve free.
+    MemoryPressure,
 }
 
 impl RetireCause {
@@ -66,6 +68,7 @@ impl RetireCause {
             Self::CliReplaced => crate::orchestrator::models::MANAGED_CLI_SWAP_EXIT_REASON,
             Self::PipePressure => "pipe_pressure_release",
             Self::PipeBudget => "pipe_budget_idle",
+            Self::MemoryPressure => "warm_evict",
         }
     }
 }
@@ -88,6 +91,10 @@ pub enum RetireGrounds {
     /// The idle pipe budget's trim, on the same condition as
     /// [`Self::PipePressure`].
     PipeBudget,
+    /// The warm collector's memory eviction, carrying out a choice it made
+    /// from an earlier snapshot. Requires the same fresh protection check as
+    /// pipe pressure.
+    MemoryPressure,
 }
 
 /// Why a retire did not happen. None of these is an error: each is a fence
@@ -271,7 +278,10 @@ pub fn sweep_process_lifetimes(orch: &Orchestrator) {
                 RetireCause::SessionClosed => session_closed += 1,
                 RetireCause::JobCancelled => job_cancelled += 1,
                 RetireCause::IdlePastHorizon => cache_horizon_idle += 1,
-                RetireCause::CliReplaced | RetireCause::PipePressure | RetireCause::PipeBudget => {}
+                RetireCause::CliReplaced
+                | RetireCause::PipePressure
+                | RetireCause::PipeBudget
+                | RetireCause::MemoryPressure => {}
             },
             Err(NotRetired::TeardownFailed(error)) => log::warn!(
                 "Process lifetime sweep: could not stop run {} on session {}: {error}",
@@ -356,14 +366,14 @@ pub fn retire_unowned_idle(
             lifetime_verdict(&facts, idle_secs, now).ok_or(NotRetired::NoCause)?
         }
         RetireGrounds::CliReplaced => RetireCause::CliReplaced,
-        RetireGrounds::PipePressure | RetireGrounds::PipeBudget => {
+        RetireGrounds::PipePressure | RetireGrounds::PipeBudget | RetireGrounds::MemoryPressure => {
             if warm_collector_protects(orch, run_id, &job_id) {
                 return Err(NotRetired::Protected);
             }
-            if grounds == RetireGrounds::PipeBudget {
-                RetireCause::PipeBudget
-            } else {
-                RetireCause::PipePressure
+            match grounds {
+                RetireGrounds::PipeBudget => RetireCause::PipeBudget,
+                RetireGrounds::MemoryPressure => RetireCause::MemoryPressure,
+                _ => RetireCause::PipePressure,
             }
         }
     };
@@ -387,9 +397,9 @@ pub fn retire_unowned_idle(
     };
     if let Some(resolution) = resolution {
         // A resolution's retained handle is retry evidence, not an ordinary
-        // idle process. Only its verified teardown may release that evidence.
-        drop(guard);
-        super::finish_resolution_run(orch, run_id, resolution)
+        // idle process. Only its verified teardown may release that evidence,
+        // and it runs under the lock taken above, like any other retire.
+        super::stop::finish_resolution_run_launch_locked(orch, run_id, resolution, guard)
             .map_err(NotRetired::TeardownFailed)?;
         return Ok(Retired {
             cause,

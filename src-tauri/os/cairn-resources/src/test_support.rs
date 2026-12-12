@@ -34,6 +34,7 @@ pub fn shipping_execution_snapshot_json(issue_id: &str, project_id: &str) -> Str
         "Builder",
         RecipeNodeType::Agent,
         Some(AgentNodeConfig {
+            rounds: None,
             models: None,
             constraints: Default::default(),
             agent_config_id: Some("builder".to_string()),

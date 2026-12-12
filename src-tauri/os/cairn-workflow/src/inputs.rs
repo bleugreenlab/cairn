@@ -1073,6 +1073,7 @@ mod port_model_tests {
             parent_id: None,
             trigger_config: None,
             agent_config: Some(AgentNodeConfig {
+                rounds: None,
                 agent_config_id: Some(id.to_string()),
                 models: None,
                 constraints: Default::default(),
@@ -1406,6 +1407,7 @@ mod port_model_tests {
         // context-out edge to the builder (no ArtifactNode).
         let mut planner = agent("planner");
         planner.agent_config = Some(AgentNodeConfig {
+            rounds: None,
             agent_config_id: Some("planner".to_string()),
             models: None,
             constraints: Default::default(),

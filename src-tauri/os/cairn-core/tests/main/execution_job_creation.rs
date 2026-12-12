@@ -24,6 +24,7 @@ fn node(id: &str, node_type: RecipeNodeType, agent_config_id: Option<&str>) -> R
         parent_id: None,
         trigger_config: None,
         agent_config: agent_config_id.map(|id| AgentNodeConfig {
+            rounds: None,
             agent_config_id: Some(id.to_string()),
             models: None,
             constraints: Default::default(),
@@ -42,6 +43,7 @@ fn node(id: &str, node_type: RecipeNodeType, agent_config_id: Option<&str>) -> R
 fn inherited_agent(id: &str, agent_config_id: &str) -> RecipeNode {
     RecipeNode {
         agent_config: Some(AgentNodeConfig {
+            rounds: None,
             agent_config_id: Some(agent_config_id.to_string()),
             models: None,
             constraints: Default::default(),

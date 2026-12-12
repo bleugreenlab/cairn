@@ -2217,6 +2217,7 @@ mod tests {
             parent_id: None,
             trigger_config: None,
             agent_config: Some(AgentNodeConfig {
+                rounds: None,
                 agent_config_id: Some(agent_id.to_string()),
                 models: None,
                 constraints: NodeConstraints::default(),

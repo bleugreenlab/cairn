@@ -73,6 +73,7 @@ nodes:
   config:
     agent: pr-review
     branchMode: inherit
+    rounds: 6
     constraints:
       sameBandAs: builder-1
       differentMakerFrom: builder-1
