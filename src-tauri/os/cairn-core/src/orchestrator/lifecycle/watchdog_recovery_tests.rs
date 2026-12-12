@@ -1067,11 +1067,82 @@ impl crate::agent_process::process::SessionControl for NoExactInterrupt {
     }
 }
 
+/// What the job a watchdog-cut turn belongs to derives once that turn reads as
+/// settled.
+#[derive(Clone, Copy, Debug)]
+enum CutJob {
+    /// A standalone job, which rests `idle`.
+    Standalone,
+    /// A recipe node whose output contract the agent already satisfied (its
+    /// `plan` artifact is written), which completes, and with it the
+    /// execution.
+    ContractSatisfiedNode,
+}
+
+/// The one-node recipe [`CutJob::ContractSatisfiedNode`] runs: an agent node
+/// whose context-out feeds a `plan` artifact that confirms automatically.
+fn contract_satisfied_node_snapshot() -> String {
+    let node = |id: &str, node_type: &str, name: &str| {
+        serde_json::json!({
+            "id": id,
+            "nodeType": node_type,
+            "name": name,
+            "position": {"x": 0.0, "y": 0.0},
+            "parentId": null,
+            "triggerConfig": null,
+            "agentConfig": null,
+            "actionConfig": null,
+            "checkpointConfig": null,
+            "artifactConfig": null,
+            "conditionConfig": null,
+            "contextConfig": null
+        })
+    };
+    let mut plan = node("plan-node", "artifact", "Plan");
+    plan["artifactConfig"] = serde_json::to_value(crate::models::ArtifactNodeConfig {
+        name: "plan".into(),
+        schema: Some(serde_json::json!({"type": "object"})),
+        confirm_policy: crate::models::ConfirmPolicy::Auto,
+        content: None,
+    })
+    .unwrap();
+    let edge = serde_json::to_value(crate::models::RecipeEdge {
+        id: "builder-plan".into(),
+        edge_type: crate::models::RecipeEdgeType::Context,
+        source_node_id: "builder-node".into(),
+        source_handle: "context-out".into(),
+        target_node_id: "plan-node".into(),
+        target_handle: "context-in".into(),
+    })
+    .unwrap();
+    serde_json::json!({
+        "recipe": {
+            "id": "r", "name": "R", "description": null, "trigger": "manual",
+            "nodes": [node("builder-node", "agent", "Builder"), plan],
+            "edges": [edge]
+        },
+        "agents": {},
+        "skills": {},
+        "triggerContext": {"issueId": "issue", "projectId": "project", "triggerType": "manual"},
+        "delegatedPackets": [],
+        "createdAt": 0
+    })
+    .to_string()
+}
+
 /// A live Claude run whose lease expired in `PostToolContinuation`, served
 /// by `control`. A Claude lease names its turn by Cairn's turn id.
 async fn claude_post_tool_fixture(
     name: &str,
     control: Box<dyn crate::agent_process::process::SessionControl>,
+) -> (Orchestrator, WatchdogIdentity) {
+    claude_post_tool_fixture_for(name, control, CutJob::Standalone).await
+}
+
+async fn claude_post_tool_fixture_for(
+    name: &str,
+    control: Box<dyn crate::agent_process::process::SessionControl>,
+    shape: CutJob,
 ) -> (Orchestrator, WatchdogIdentity) {
     let db = migrated_test_db(name).await;
     db.execute_batch(&format!(
@@ -1088,6 +1159,31 @@ async fn claude_post_tool_fixture(
     ))
     .await
     .unwrap();
+    if let CutJob::ContractSatisfiedNode = shape {
+        db.execute(
+            "INSERT INTO issues (id, project_id, number, title, status, attention, created_at, updated_at)
+               VALUES ('issue', 'project', 1, 'T', 'active', 'none', 1, 1)",
+            (),
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot)
+               VALUES ('execution', 'r', 'issue', 'project', 'running', 1, 1, ?1)",
+            (contract_satisfied_node_snapshot(),),
+        )
+        .await
+        .unwrap();
+        db.execute_batch(
+            "UPDATE jobs SET execution_id = 'execution', recipe_node_id = 'builder-node',
+                    issue_id = 'issue'
+              WHERE id = 'job';
+             INSERT INTO artifacts (id, job_id, artifact_type, confirmed, data, version, output_name, created_at, updated_at)
+               VALUES ('plan', 'job', 'plan', 1, '{}', 1, 'plan', 1, 1);",
+        )
+        .await
+        .unwrap();
+    }
     let identity = WatchdogIdentity {
         run_id: "run".into(),
         session_id: "session".into(),
@@ -1193,7 +1289,187 @@ enum InterruptRace {
 /// `interrupt_is_acknowledged_and_session_survives`). Whatever the order, the
 /// turn reads as the watchdog's, the process is not killed, the job continues
 /// in a successor turn on the same run, and the provider is charged nothing.
-async fn assert_claude_post_tool_interrupt_continues_the_job(name: &str, race: InterruptRace) {
+async fn assert_claude_post_tool_interrupt_continues_the_job(
+    name: &str,
+    shape: CutJob,
+    race: InterruptRace,
+) {
+    assert_interrupt_continues_the_job_despite(name, shape, race, Obstacle::None).await;
+}
+
+async fn assert_interrupt_continues_the_job_despite(
+    name: &str,
+    shape: CutJob,
+    race: InterruptRace,
+    obstacle: Obstacle,
+) -> InterruptRun {
+    let run = run_claude_post_tool_interrupt(name, shape, race, obstacle).await;
+    let InterruptRun {
+        orch,
+        recovery,
+        job,
+        execution,
+        lifecycle,
+        state,
+        ..
+    } = &run;
+    run.assert_interrupted_warm();
+    let successor_turn = match recovery {
+        Ok(
+            ProviderWatchdogRecovery::Recovered {
+                reason,
+                successor: Some((run, turn)),
+            }
+            | ProviderWatchdogRecovery::Queued {
+                reason,
+                successor: (run, turn),
+            },
+        ) => {
+            assert_eq!(reason, "post_tool_interrupt_successor", "{state}");
+            assert_eq!(run, "run", "the successor turn runs on the warm process");
+            turn.clone()
+        }
+        _ => panic!("recovery must continue the job in a successor: {state}"),
+    };
+    // The job is the successor's, and live, whichever actor wrote its status
+    // last.
+    assert_eq!(
+        job,
+        &Some(("running".to_string(), Some(successor_turn))),
+        "{state}"
+    );
+    // Nothing ended: the cut turn neither completed the node nor its execution.
+    let expected_execution = match shape {
+        CutJob::Standalone => None,
+        CutJob::ContractSatisfiedNode => Some("running".to_string()),
+    };
+    assert_eq!(execution, &expected_execution, "{state}");
+    assert_eq!(
+        lifecycle
+            .iter()
+            .filter(|event| event.kind == WatchdogLifecycleKind::SuccessorReserved)
+            .count(),
+        1,
+        "a warm successor spends the job's recovery budget like any other"
+    );
+    assert_eq!(provider_limit_holds(orch).await, Some(0));
+    run
+}
+
+/// What else happens around recovery's decision after the interrupt.
+#[derive(Clone, Copy, Debug)]
+enum Obstacle {
+    None,
+    /// The job already spent its successor budget in the window.
+    BudgetSpent,
+    /// The reservation write fails.
+    ReservationRefused,
+    /// Between the reader's turn-end and recovery's check, the process
+    /// lifetime code tries to retire the warm process. Reader-first only.
+    RetireAttempted,
+    /// Between the reader's turn-end and recovery's check, the run's process
+    /// exits and the run is finalized. Reader-first only.
+    RunExited,
+}
+
+/// What one forced-order interrupt left behind.
+struct InterruptRun {
+    orch: Orchestrator,
+    identity: WatchdogIdentity,
+    recovery: Result<ProviderWatchdogRecovery, String>,
+    turns: Vec<(String, String, Option<String>)>,
+    job: Option<(String, Option<String>)>,
+    execution: Option<String>,
+    lifecycle: Vec<crate::runs::watchdog_ledger::WatchdogLifecycle>,
+    interrupts: usize,
+    /// What the [`Obstacle`] that acts between the reader's turn-end and
+    /// recovery's check did, and the job's status right after it.
+    interlude: Option<String>,
+    state: String,
+}
+
+impl InterruptRun {
+    /// The exact interrupt ended the turn as the watchdog's and parked the
+    /// process warm: one control request, the turn cut off, the run and
+    /// session intact.
+    fn assert_interrupted_warm(&self) {
+        let state = &self.state;
+        assert!(
+            self.lifecycle.iter().any(|event| {
+                event.kind == WatchdogLifecycleKind::TerminalizationSucceeded
+                    && event.reason.as_deref() == Some("post_tool_interrupt_acknowledged")
+                    && event
+                        .details_json
+                        .as_deref()
+                        .is_some_and(|details| details.contains("successor_turn"))
+            }),
+            "{state}"
+        );
+        assert_eq!(self.interrupts, 1, "one interrupt control request");
+        assert_eq!(
+            self.turns.first(),
+            Some(&(
+                "turn".to_string(),
+                "interrupted".to_string(),
+                Some("watchdog_recovery".to_string())
+            )),
+            "{state}"
+        );
+        assert_eq!(self.orch.process_state.has_process("run"), Some(true));
+    }
+}
+
+/// When recovery cannot reserve a successor after the interrupt, it releases
+/// its claim and the job settles on the cut turn as that turn's completion
+/// would settle it: this node, its output written, completes and ends its
+/// execution. The same in both orders, because the reader's recompute holds
+/// the job `running` while the claim does, and recovery recomputes it on
+/// release.
+async fn assert_released_interrupt_settles_the_node(
+    name: &str,
+    obstacle: Obstacle,
+    race: InterruptRace,
+) {
+    let run =
+        run_claude_post_tool_interrupt(name, CutJob::ContractSatisfiedNode, race, obstacle).await;
+    run.assert_interrupted_warm();
+    let state = &run.state;
+    let expected_error = match obstacle {
+        Obstacle::BudgetSpent => "watchdog recovery budget exhausted for job job",
+        Obstacle::ReservationRefused => "failed to reserve watchdog successor for job job",
+        _ => unreachable!(),
+    };
+    assert!(
+        run.recovery
+            .as_ref()
+            .is_err_and(|error| error.starts_with(expected_error)),
+        "{state}"
+    );
+    assert_eq!(
+        run.job,
+        Some(("complete".to_string(), Some("turn".to_string()))),
+        "{state}"
+    );
+    assert_eq!(run.execution.as_deref(), Some("complete"), "{state}");
+    assert_eq!(run.turns.len(), 1, "no successor turn: {state}");
+    let lease = get_watchdog_lease(
+        &run.orch.db.local,
+        &run.identity.run_id,
+        &run.identity.session_id,
+        &run.identity.provider_turn_id,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(lease.state, WatchdogLeaseState::RecoveryFailed, "{state}");
+}
+
+async fn run_claude_post_tool_interrupt(
+    name: &str,
+    shape: CutJob,
+    race: InterruptRace,
+    obstacle: Obstacle,
+) -> InterruptRun {
     use super::watchdog_recovery::test_hooks::{self, Seam};
     use crate::agent_process::completion::ClaudeTurnOutcome;
     use crate::orchestrator::lifecycle::{apply_claude_turn_completion, ClaudeTurnContext};
@@ -1239,19 +1515,55 @@ async fn assert_claude_post_tool_interrupt_continues_the_job(name: &str, race: I
         ..ClaudeStdin::default()
     };
     let lines = stdin.lines.clone();
-    let (orch, identity) = claude_post_tool_fixture(
+    let (orch, identity) = claude_post_tool_fixture_for(
         name,
         Box::new(cairn_models::session::claude::ClaudeControl::observed(
             Box::new(stdin),
             turn_ends,
         )),
+        shape,
     )
     .await;
     orch_slot.set(orch.clone()).ok().unwrap();
+    match obstacle {
+        Obstacle::None | Obstacle::RetireAttempted | Obstacle::RunExited => {}
+        Obstacle::BudgetSpent => {
+            for index in 0..3 {
+                append_watchdog_lifecycle(
+                    &orch.db.local,
+                    NewWatchdogLifecycle {
+                        id: format!("spent-reservation-{index}"),
+                        identity: identity.clone(),
+                        kind: WatchdogLifecycleKind::SuccessorReserved,
+                        phase: None,
+                        reason: None,
+                        details: None,
+                        successor_run_id: None,
+                        successor_turn_id: None,
+                        created_at: 200 + index,
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        }
+        Obstacle::ReservationRefused => orch
+            .db
+            .local
+            .execute_batch(
+                "CREATE TRIGGER reject_watchdog_reservation
+                 BEFORE INSERT ON codex_watchdog_lifecycle
+                 WHEN NEW.kind = 'successor_reserved'
+                 BEGIN SELECT RAISE(ABORT, 'injected reservation failure'); END;",
+            )
+            .await
+            .unwrap(),
+    }
 
     // A gate waits on a channel its counterpart always answers; the bound only
     // turns a broken ordering into a failure instead of a hang.
     let gate_bound = std::time::Duration::from_secs(60);
+    let interlude_slot: Arc<Mutex<Option<String>>> = Arc::default();
     let (recovery_done_tx, recovery_done_rx) = mpsc::channel::<()>();
     let _gate = match race {
         InterruptRace::RecoveryContinuesFirst => {
@@ -1270,6 +1582,8 @@ async fn assert_claude_post_tool_interrupt_continues_the_job(name: &str, race: I
         }
         InterruptRace::ReaderTurnEndFirst => {
             let reader_done_rx = Mutex::new(reader_done_rx);
+            let hook_orch = orch.clone();
+            let interlude = interlude_slot.clone();
             test_hooks::set(
                 &orch.db.local,
                 Seam::BeforeSuccessorOwnershipCheck,
@@ -1279,6 +1593,40 @@ async fn assert_claude_post_tool_interrupt_continues_the_job(name: &str, race: I
                         .unwrap()
                         .recv_timeout(gate_bound)
                         .expect("the reader's completion returns before recovery's check");
+                    let observed = match obstacle {
+                        Obstacle::RetireAttempted => {
+                            let retired = super::process_lifetime::retire_unowned_idle(
+                                &hook_orch,
+                                "run",
+                                super::process_lifetime::RetireGrounds::CliReplaced,
+                            );
+                            format!("retire={retired:?}")
+                        }
+                        Obstacle::RunExited => {
+                            hook_orch
+                                .process_state
+                                .processes
+                                .lock()
+                                .unwrap()
+                                .remove("run");
+                            super::finalize_run(
+                                &hook_orch,
+                                "run",
+                                crate::models::RunStatus::Exited,
+                            );
+                            "run exited".to_string()
+                        }
+                        _ => return,
+                    };
+                    let db = hook_orch.db.local.clone();
+                    let job = crate::storage::run_db_blocking(move || async move {
+                        db.query_opt("SELECT status FROM jobs WHERE id = 'job'", (), |row| {
+                            row.text(0)
+                        })
+                        .await
+                        .map_err(|error| error.to_string())
+                    });
+                    *interlude.lock().unwrap() = Some(format!("{observed}; job then={job:?}"));
                 }),
             )
         }
@@ -1315,109 +1663,272 @@ async fn assert_claude_post_tool_interrupt_continues_the_job(name: &str, race: I
         )
         .await
         .unwrap();
+    let execution = orch
+        .db
+        .local
+        .query_opt(
+            "SELECT status FROM executions WHERE id = 'execution'",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap();
+    let interlude = interlude_slot.lock().unwrap().clone();
     let state = format!(
-        "{race:?}: recovery={recovery:?}; turns={turns:?}; job={job:?}; lifecycle={:?}",
+        "{shape:?} {race:?} {obstacle:?}: interlude={interlude:?}; recovery={recovery:?}; turns={turns:?}; job={job:?}; execution={execution:?}; lifecycle={:?}",
         lifecycle
             .iter()
             .map(|event| (event.kind, event.reason.as_deref()))
             .collect::<Vec<_>>()
     );
-
-    assert!(
-        lifecycle.iter().any(|event| {
-            event.kind == WatchdogLifecycleKind::TerminalizationSucceeded
-                && event.reason.as_deref() == Some("post_tool_interrupt_acknowledged")
-                && event
-                    .details_json
-                    .as_deref()
-                    .is_some_and(|details| details.contains("successor_turn"))
-        }),
-        "{state}"
-    );
-    assert_eq!(
-        lines
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|line| line["request"]["subtype"] == "interrupt")
-            .count(),
-        1,
-        "one interrupt control request"
-    );
-    assert_eq!(
-        turns.first(),
-        Some(&(
-            "turn".to_string(),
-            "interrupted".to_string(),
-            Some("watchdog_recovery".to_string())
-        )),
-        "{state}"
-    );
-    // Warm: the process and its run survive, and the successor is this run's.
-    assert_eq!(orch.process_state.has_process("run"), Some(true));
-    assert_eq!(
-        orch.db
-            .local
-            .query_opt("SELECT status FROM runs WHERE id = 'run'", (), |row| row
-                .text(0))
-            .await
-            .unwrap()
-            .as_deref(),
-        Some("live")
-    );
-    assert_eq!(session_status(&orch).await, "open");
-    let successor_turn = match &recovery {
-        Ok(
-            ProviderWatchdogRecovery::Recovered {
-                reason,
-                successor: Some((run, turn)),
-            }
-            | ProviderWatchdogRecovery::Queued {
-                reason,
-                successor: (run, turn),
-            },
-        ) => {
-            assert_eq!(reason, "post_tool_interrupt_successor", "{state}");
-            assert_eq!(run, "run", "the successor turn runs on the warm process");
-            turn.clone()
-        }
-        _ => panic!("recovery must continue the job in a successor: {state}"),
-    };
-    // The job is the successor's, and live, whichever actor wrote its status
-    // last.
-    assert_eq!(
+    // Warm: the run survives the interrupt (unless the scenario ends it), and
+    // the session always does.
+    if !matches!(obstacle, Obstacle::RunExited) {
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt("SELECT status FROM runs WHERE id = 'run'", (), |row| row
+                    .text(0))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("live"),
+            "{state}"
+        );
+    }
+    assert_eq!(session_status(&orch).await, "open", "{state}");
+    let interrupts = lines
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| line["request"]["subtype"] == "interrupt")
+        .count();
+    InterruptRun {
+        orch,
+        identity,
+        recovery,
+        turns,
         job,
-        Some(("running".to_string(), Some(successor_turn))),
-        "{state}"
-    );
-    assert_eq!(
-        lifecycle
-            .iter()
-            .filter(|event| event.kind == WatchdogLifecycleKind::SuccessorReserved)
-            .count(),
-        1,
-        "a warm successor spends the job's recovery budget like any other"
-    );
-    assert_eq!(provider_limit_holds(&orch).await, Some(0));
+        execution,
+        lifecycle,
+        interrupts,
+        interlude,
+        state,
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn claude_post_tool_silence_is_interrupted_and_continued_on_the_warm_process() {
     assert_claude_post_tool_interrupt_continues_the_job(
         "watchdog-claude-post-tool-warm",
+        CutJob::Standalone,
         InterruptRace::RecoveryContinuesFirst,
     )
     .await;
 }
 
-/// The reader's turn-end recompute settles the watchdog-cut turn as a
-/// completion and rests this standalone job `idle` before recovery checks it
-/// still owns the job. Idle is resumable and nothing else resumes it, so
-/// recovery continues it rather than standing down.
+/// The reader's whole completion, its turn-end recompute included, runs
+/// before recovery checks it still owns the job. While recovery holds the
+/// claim on the cut turn that recompute holds the job `running` rather than
+/// resting it `idle` (which nothing but recovery would resume), so recovery
+/// continues it.
 #[tokio::test(flavor = "multi_thread")]
-async fn claude_post_tool_interrupt_continues_a_job_the_readers_turn_end_rested_idle() {
+async fn claude_post_tool_interrupt_continues_a_job_after_the_readers_turn_end() {
     assert_claude_post_tool_interrupt_continues_the_job(
         "watchdog-claude-post-tool-reader-first",
+        CutJob::Standalone,
+        InterruptRace::ReaderTurnEndFirst,
+    )
+    .await;
+}
+
+/// A node that already wrote its output artifact, cut off mid-revision, is
+/// continued by recovery when recovery acts first.
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_post_tool_interrupt_continues_a_contract_satisfied_node() {
+    assert_claude_post_tool_interrupt_continues_the_job(
+        "watchdog-claude-post-tool-node-recovery-first",
+        CutJob::ContractSatisfiedNode,
+        InterruptRace::RecoveryContinuesFirst,
+    )
+    .await;
+}
+
+/// The same node with the reader's turn-end first. A recompute that read the
+/// cut turn as settled would complete the node and its execution, and
+/// recovery would stand down on an ended job; while recovery holds the claim on
+/// the turn, the turn is not settled, so the outcome matches the other order.
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_post_tool_interrupt_does_not_complete_a_node_before_recovery_decides() {
+    assert_claude_post_tool_interrupt_continues_the_job(
+        "watchdog-claude-post-tool-node-reader-first",
+        CutJob::ContractSatisfiedNode,
+        InterruptRace::ReaderTurnEndFirst,
+    )
+    .await;
+}
+
+/// A warm process parked for the successor its recovery claimed is work in
+/// process: the process lifetime code, which takes the same launch lock
+/// without waiting, does not retire it between the reader's turn-end and
+/// recovery's check, and recovery continues the node on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovery_claim_keeps_its_warm_process_from_retirement() {
+    let run = assert_interrupt_continues_the_job_despite(
+        "watchdog-claude-post-tool-retire",
+        CutJob::ContractSatisfiedNode,
+        InterruptRace::ReaderTurnEndFirst,
+        Obstacle::RetireAttempted,
+    )
+    .await;
+    assert_eq!(
+        run.interlude.as_deref(),
+        Some("retire=Err(WorkInProcess); job then=Ok(Some(\"running\"))"),
+        "{}",
+        run.state
+    );
+}
+
+/// The run's process exits after the reader's turn-end and before recovery's
+/// check. The run's finalize recomputes the node while the claim is held, so
+/// it stays `running` (its output written, it would otherwise complete and
+/// end its execution on the cut turn), and recovery, finding no warm process,
+/// continues it in a successor that resumes the session in a new process.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_exits_while_recovery_holds_the_claim_does_not_settle_the_node() {
+    let run = run_claude_post_tool_interrupt(
+        "watchdog-claude-post-tool-run-exits",
+        CutJob::ContractSatisfiedNode,
+        InterruptRace::ReaderTurnEndFirst,
+        Obstacle::RunExited,
+    )
+    .await;
+    let state = &run.state;
+    assert_eq!(
+        run.interlude.as_deref(),
+        Some("run exited; job then=Ok(Some(\"running\"))"),
+        "{state}"
+    );
+    let successor_turn = match &run.recovery {
+        Ok(
+            ProviderWatchdogRecovery::Recovered {
+                reason,
+                successor: Some((_, turn)),
+            }
+            | ProviderWatchdogRecovery::Queued {
+                reason,
+                successor: (_, turn),
+            },
+        ) => {
+            assert_eq!(reason, "post_tool_interrupt_successor", "{state}");
+            turn.clone()
+        }
+        _ => panic!("recovery must continue the job in a successor: {state}"),
+    };
+    assert_eq!(
+        run.job,
+        Some(("running".to_string(), Some(successor_turn))),
+        "{state}"
+    );
+    assert_eq!(run.execution.as_deref(), Some("running"), "{state}");
+}
+
+/// A runner restart while a recovery holds its claim on a cut turn: the
+/// recovery died with the old runner, and boot finalized its run `exited`. The
+/// claim still holds the node `running` (the cut turn is not the end of its
+/// work), until the periodic watchdog reconciler, which re-runs recovery on
+/// every open lease, takes the claim again once it is 300 seconds old. That
+/// recovery finds no live run to continue on, releases the claim, and its
+/// exit settles the node on the cut turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_left_by_a_restart_holds_the_node_until_the_reconciler_releases_it() {
+    let (orch, identity) = claude_post_tool_fixture_for(
+        "watchdog-claim-across-restart",
+        Box::new(NoExactInterrupt),
+        CutJob::ContractSatisfiedNode,
+    )
+    .await;
+    // The dead recovery's claim, the reader's settlement, and boot's finalize.
+    assert!(claim_watchdog_recovery(&orch.db.local, &identity, 300)
+        .await
+        .unwrap());
+    orch.process_state.processes.lock().unwrap().remove("run");
+    orch.db
+        .local
+        .execute_batch(
+            "UPDATE turns SET state = 'interrupted', end_reason = 'watchdog_recovery', ended_at = 300
+              WHERE id = 'turn';
+             UPDATE runs SET status = 'exited', exit_reason = 'runner_shutdown' WHERE id = 'run';",
+        )
+        .await
+        .unwrap();
+    crate::execution::advancement::recompute_job(&orch, "job").unwrap();
+    let status = |orch: Orchestrator| async move {
+        orch.db
+            .local
+            .query_opt(
+                "SELECT j.status, e.status FROM jobs j JOIN executions e ON e.id = j.execution_id
+                  WHERE j.id = 'job'",
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?)),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(
+        status(orch.clone()).await,
+        ("running".into(), "running".into())
+    );
+
+    // Too young to take again: the claim, and the node, stand.
+    assert_eq!(
+        recover_provider_watchdog(&orch, &identity, 400),
+        Ok(ProviderWatchdogRecovery::LostClaim)
+    );
+    assert_eq!(
+        status(orch.clone()).await,
+        ("running".into(), "running".into())
+    );
+
+    assert_eq!(
+        recover_provider_watchdog(&orch, &identity, 700),
+        Ok(ProviderWatchdogRecovery::Recovered {
+            reason: "watchdog_target_no_longer_current".into(),
+            successor: None,
+        })
+    );
+    assert_eq!(
+        status(orch.clone()).await,
+        ("complete".into(), "complete".into())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exhausted_budget_settles_the_cut_node_when_recovery_goes_first() {
+    assert_released_interrupt_settles_the_node(
+        "watchdog-claude-post-tool-budget-recovery-first",
+        Obstacle::BudgetSpent,
+        InterruptRace::RecoveryContinuesFirst,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exhausted_budget_settles_the_cut_node_after_the_readers_turn_end() {
+    assert_released_interrupt_settles_the_node(
+        "watchdog-claude-post-tool-budget-reader-first",
+        Obstacle::BudgetSpent,
+        InterruptRace::ReaderTurnEndFirst,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_reservation_settles_the_cut_node_after_the_readers_turn_end() {
+    assert_released_interrupt_settles_the_node(
+        "watchdog-claude-post-tool-reservation-reader-first",
+        Obstacle::ReservationRefused,
         InterruptRace::ReaderTurnEndFirst,
     )
     .await;

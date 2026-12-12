@@ -299,6 +299,10 @@ pub struct TurnFacts {
     /// last moved if it never recorded an end. For a job blocked on a missing
     /// output this is the moment the turn that owed it stopped.
     pub work_ended_at: Option<i64>,
+    /// The latest work turn was cut off by the watchdog's exact interrupt,
+    /// and the recovery that sent it still holds its claim on that turn
+    /// ([`watchdog_recovery_holds_turn_conn`]).
+    pub awaiting_watchdog_recovery: bool,
 }
 
 impl TurnFacts {
@@ -315,11 +319,22 @@ impl TurnFacts {
 
     /// Whether the latest work turn is live (Running/Pending/Yielded). Host
     /// waits (Yielded) read live, so a job waiting on one stays Running.
+    ///
+    /// So does a turn the watchdog's interrupt cut off while its recovery
+    /// still holds the claim on it, whether or not its run is still up. That
+    /// recovery decides what follows: it continues the job in a successor
+    /// turn, whose own end settles the job, or it releases the claim and
+    /// recomputes the job then. Until it decides,
+    /// no recompute may read the cut turn as the end of the job's work: the
+    /// session reader's turn-end runs concurrently with the recovery, and one
+    /// that won the race used to complete a node whose output was already
+    /// written (advancing its DAG), or rest a session idle, on a turn cut off
+    /// mid-work.
     pub fn live(&self) -> bool {
         matches!(
             self.work_state,
             Some(TurnState::Running | TurnState::Pending | TurnState::Yielded)
-        )
+        ) || self.awaiting_watchdog_recovery
     }
 
     /// Whether the latest work turn ended in an authoritative outcome — the
@@ -397,13 +412,67 @@ pub async fn turn_facts(
     let provider_held = row.i64(1)? != 0;
     drop(rows);
     let work = cairn_db::job_head::work_head_turn_conn(conn, job_id).await?;
-    Ok(turn_facts_from(work, outcome, provider_held))
+    let watchdog_cut = work.as_ref().is_some_and(|head| {
+        head.state.parse::<TurnState>().ok() == Some(TurnState::Interrupted)
+            && head
+                .end_reason
+                .as_deref()
+                .and_then(|reason| reason.parse().ok())
+                == Some(crate::models::TurnEndReason::WatchdogRecovery)
+    });
+    let awaiting_watchdog_recovery = match work.as_ref() {
+        Some(head) if watchdog_cut && !provider_held => {
+            watchdog_recovery_holds_turn_conn(conn, &head.id).await?
+        }
+        _ => false,
+    };
+    Ok(turn_facts_from(
+        work,
+        outcome,
+        provider_held,
+        awaiting_watchdog_recovery,
+    ))
+}
+
+/// Whether a watchdog recovery holds its claim on Cairn turn `turn_id`.
+///
+/// A lease names the turn it watches by Cairn's turn id for a provider that
+/// Cairn continues with a successor turn after an exact interrupt (Claude,
+/// Antigravity). A Codex lease names the provider's own turn, which this never
+/// matches: Codex continues its own goal after the interrupt, and its
+/// recovery does not decide the job's next turn.
+///
+/// Whatever the run does meanwhile: a run that exits while the claim is held
+/// (a process that dies, or a runner restart) must not let its finalize
+/// settle the job before the recovery decides, which may be to resume the
+/// session in a new process. Every claim is released by a recovery
+/// (`recover_provider_watchdog` in cairn-core), whose every exit recomputes
+/// the job; a claim left by a recovery that died is taken again by the
+/// periodic watchdog reconciler once it is 300 seconds old, and that
+/// recovery's exit recomputes it.
+async fn watchdog_recovery_holds_turn_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    turn_id: &str,
+) -> DbResult<bool> {
+    let mut rows = conn
+        .query(
+            "SELECT 1 FROM turns t
+               JOIN codex_watchdog_leases w
+                 ON w.run_id = t.run_id AND w.session_id = t.session_id
+                AND w.provider_turn_id = t.id
+              WHERE t.id = ?1 AND w.state = 'recovery_claimed'
+              LIMIT 1",
+            (turn_id,),
+        )
+        .await?;
+    Ok(rows.next().await?.is_some())
 }
 
 fn turn_facts_from(
     work: Option<cairn_db::job_head::WorkHead>,
     outcome: Option<String>,
     provider_held: bool,
+    awaiting_watchdog_recovery: bool,
 ) -> TurnFacts {
     let state = |raw: Option<String>| raw.and_then(|s| s.parse::<TurnState>().ok());
     // A provider hold owns the job's head explicitly. Whatever turn rows came
@@ -425,6 +494,7 @@ fn turn_facts_from(
         outcome_state: state(outcome),
         work_end_reason,
         work_ended_at: work.and_then(|head| head.ended),
+        awaiting_watchdog_recovery,
     }
 }
 
@@ -2780,6 +2850,16 @@ mod gate_tests {
             assert!(!turn.work_live(true));
             assert!(turn.work_truncated());
         }
+        // Until the recovery that cut it off decides, the cut turn is the
+        // job's live work, whatever its run.
+        let claimed = TurnFacts {
+            work_state: Some(TurnState::Interrupted),
+            work_end_reason: Some(crate::models::TurnEndReason::WatchdogRecovery),
+            awaiting_watchdog_recovery: true,
+            ..Default::default()
+        };
+        assert!(claimed.live());
+        assert!(claimed.work_live(false));
         let stopped = TurnFacts {
             work_state: Some(TurnState::Interrupted),
             work_end_reason: Some(crate::models::TurnEndReason::UserStop),
@@ -3168,7 +3248,7 @@ mod turn_facts_tests {
                 })
             }
         };
-        Ok(turn_facts_from(work, outcome, held))
+        Ok(turn_facts_from(work, outcome, held, false))
     }
 
     async fn facts_db() -> LocalDb {

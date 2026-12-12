@@ -393,38 +393,63 @@ fn job_is_still_live(db: Arc<LocalDb>, job_id: &str) -> Result<bool, String> {
     })
 }
 
-/// Whether a job whose head turn `turn_id` an exact interrupt just ended is
-/// still this recovery's to continue: live, or resting `idle` on that turn.
+/// Recompute the job of the turn `identity`'s claim names, once no recovery
+/// holds that claim, when the watchdog's interrupt cut that turn off.
 ///
-/// The status projection settles a turn the watchdog cut off as the completion
-/// it used to be recorded as, so any recompute between the reader's settlement
-/// and this check (the reader's own turn-end runs one, concurrently with this
-/// recovery) rests a thread session, a standalone job or a long-running node
-/// `idle` on it. Idle is resumable, and nothing but this recovery resumes it: a
-/// recovery that stood down there left the job stopped mid-work. A job that
-/// ended (`complete`, `failed`, `cancelled`) or moved to another turn is not
-/// continued.
-fn job_awaits_interrupt_successor(
-    db: Arc<LocalDb>,
-    job_id: &str,
-    turn_id: &str,
-) -> Result<bool, String> {
-    let job_id = job_id.to_string();
-    let turn_id = turn_id.to_string();
-    run_db_blocking(move || async move {
-        db.query_opt(
-            "SELECT 1 FROM jobs j JOIN turns t ON t.id = j.current_turn_id
-             WHERE j.id = ?1 AND t.id = ?2
-               AND (j.status IN ('blocked', 'running')
-                    OR (j.status = 'idle' AND t.state = 'interrupted'
-                        AND t.end_reason = 'watchdog_recovery'))",
-            (job_id, turn_id),
-            |_| Ok(()),
-        )
-        .await
-        .map(|row| row.is_some())
-        .map_err(|error| error.to_string())
-    })
+/// While a recovery holds its claim on a watchdog-cut turn, the status
+/// projection reads the turn as live work (`TurnFacts::live` in
+/// cairn-workflow), so every recompute in that window, the session reader's
+/// turn-end among them, holds the job `running` for the recovery to decide.
+/// A recovery that launches a successor moves the job's head to it, and the
+/// successor's own end settles the job. Every other exit releases the claim and
+/// leaves the job resting on the cut turn, and this is the recompute that then
+/// settles it: `idle`, `blocked` or `complete`, as the turn's own completion
+/// would have.
+///
+/// A lease that names a provider's turn rather than a Cairn turn (Codex,
+/// which continues its own goal) never matches, so this never recomputes one.
+fn settle_job_released_by_recovery(orch: &Orchestrator, identity: &WatchdogIdentity) {
+    let job_id = owning_db_for_identity(orch, identity).and_then(|db| {
+        let identity = identity.clone();
+        run_db_blocking(move || async move {
+            // Not keyed on the job's head pointer: a successor launch that
+            // failed leaves it on the turn it refused, which the projection
+            // walks past to this one. Recomputing a job that did move on to a
+            // successor changes nothing.
+            db.query_opt(
+                "SELECT t.job_id FROM turns t
+                 WHERE t.id = ?1 AND t.run_id = ?2 AND t.session_id = ?3
+                   AND t.state = 'interrupted' AND t.end_reason = 'watchdog_recovery'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM codex_watchdog_leases w
+                     WHERE w.run_id = ?2 AND w.session_id = ?3 AND w.provider_turn_id = ?1
+                       AND w.state = 'recovery_claimed'
+                   )",
+                (
+                    identity.provider_turn_id,
+                    identity.run_id,
+                    identity.session_id,
+                ),
+                |row| row.text(0),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        })
+    });
+    match job_id {
+        Ok(Some(job_id)) => {
+            if let Err(error) = crate::execution::advancement::recompute_job(orch, &job_id) {
+                log::error!(
+                    "failed to recompute job {job_id} after watchdog recovery released its turn: {error}"
+                );
+            }
+        }
+        Ok(None) => {}
+        Err(error) => log::error!(
+            "failed to read the job watchdog recovery of run {} released: {error}",
+            identity.run_id
+        ),
+    }
 }
 
 fn record_successor_on_lease(
@@ -494,7 +519,20 @@ fn reserve_recovery_successor(
 /// reconciler. All destructive work happens only after that claim and a fresh
 /// check of the run, session, and Cairn head turn. A stale claimant therefore
 /// cannot kill a normally completed turn or a successor that already replaced it.
+///
+/// However it ends, a job left resting on a turn the watchdog cut off is
+/// recomputed once the claim is released ([`settle_job_released_by_recovery`]).
 pub fn recover_provider_watchdog(
+    orch: &Orchestrator,
+    identity: &WatchdogIdentity,
+    now: i64,
+) -> Result<ProviderWatchdogRecovery, String> {
+    let recovery = recover_claimed_watchdog_turn(orch, identity, now);
+    settle_job_released_by_recovery(orch, identity);
+    recovery
+}
+
+fn recover_claimed_watchdog_turn(
     orch: &Orchestrator,
     identity: &WatchdogIdentity,
     now: i64,
@@ -1047,13 +1085,17 @@ fn continue_after_exact_interrupt(
     #[cfg(test)]
     test_hooks::reach(&db, test_hooks::Seam::BeforeSuccessorOwnershipCheck);
     // Settlement parks the process warm under this same lock, so holding it
-    // here means the successor finds the warm process.
+    // here means the successor finds the warm process. While this claim holds,
+    // the projection reads the cut turn as live, so a recompute that ran since
+    // the settlement (the reader's turn-end runs one concurrently) left the job
+    // `running`; one that ended it (an operator cancel, a resolved issue) is
+    // not continued.
     let launch_lock = orch.job_launch_lock(&target.job_id);
     let launch_guard = launch_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if !still_owns_recovery_target(db.clone(), identity, target, claimed_at)?
-        || !job_awaits_interrupt_successor(db.clone(), &target.job_id, &target.cairn_turn_id)?
+        || !job_is_still_live(db.clone(), &target.job_id)?
     {
         drop(launch_guard);
         if !recovery_claim_is_owned(db.clone(), identity, claimed_at)? {

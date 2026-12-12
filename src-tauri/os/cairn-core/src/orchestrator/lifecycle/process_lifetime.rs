@@ -22,9 +22,11 @@ struct LifetimeFacts {
     job_id: String,
     job_status: String,
     /// Work is in this process or about to enter it: a pending turn (a
-    /// delivery stamped into it awaits launch), a running one, or a `run` call
+    /// delivery stamped into it awaits launch), a running one, a `run` call
     /// held open on its socket (`agent_waits.hold = 'inline'`), which a Codex
-    /// exec cell can keep past the provider turn that opened it. Stopping the
+    /// exec cell can keep past the provider turn that opened it, or a watchdog
+    /// recovery holding its claim on the job's head turn, which it cut off
+    /// and means to continue in a successor on this warm process. Stopping the
     /// process would cut that work, so nothing stops it.
     ///
     /// Nothing else owns the process. A `yielded` turn is terminal and stays
@@ -201,7 +203,11 @@ async fn load_lifetime_facts(dbs: &DbState, run_ids: &[String]) -> HashMap<Strin
                            AND t.state IN ('pending', 'running'))
                     OR EXISTS(SELECT 1 FROM agent_waits w WHERE w.job_id = j.id
                               AND w.state IN ('pending', 'resolving')
-                              AND w.hold = 'inline'),
+                              AND w.hold = 'inline')
+                    OR EXISTS(SELECT 1 FROM codex_watchdog_leases l
+                              WHERE l.run_id = r.id AND l.session_id = r.session_id
+                                AND l.provider_turn_id = j.current_turn_id
+                                AND l.state = 'recovery_claimed'),
                     p.requested_at
              FROM candidates r
              JOIN sessions s ON s.id = r.session_id
