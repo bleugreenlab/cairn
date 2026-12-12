@@ -131,7 +131,7 @@ use failure::{
 };
 pub(crate) use failure::{
     check_result_from_cell_outcome, compile_fingerprint, host_ended_compile,
-    reported_cargo_packages, CheckExecutionFailure, CompileFingerprint, HostEnding,
+    reported_cargo_packages, CheckExecutionFailure, CompileFingerprint, HostEnding, StopEnding,
     StoredCompileEvidence, SubstrateFailure, SubstrateFailureShape, MAIN_COMPILE_LANES,
     OUTPUT_TAIL_CHARS,
 };
@@ -2360,12 +2360,17 @@ pub struct CheckOutcome {
     /// evidence. This is producer-owned evidence; callers must not infer it from
     /// an empty environment fingerprint.
     pub(crate) not_recorded: Option<String>,
+    /// Why Cairn cancelled this check, when it did: the fleet's own cause, so
+    /// a reader that must tell the runner's stop from any other cancellation
+    /// never parses [`Self::not_recorded`].
+    pub(crate) cancelled: Option<crate::fleet::CancelCause>,
 }
 
 impl CheckOutcome {
     pub(crate) fn base_compile_held(name: String, line: String) -> Self {
         Self {
             consumer_guard: None,
+            cancelled: None,
             left_running: None,
             name,
             passed: false,

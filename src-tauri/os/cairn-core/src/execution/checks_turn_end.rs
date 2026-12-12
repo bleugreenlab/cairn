@@ -990,9 +990,31 @@ pub(crate) const RUNNER_STOP_CANCELLED_REASON: &str = "the runner stopped while 
 pub(crate) fn attempt_interrupted_by_restart(state: &str, reason: Option<&str>) -> bool {
     state == "failed"
         && reason.is_some_and(|reason| {
-            reason.split("\nBranch advance: ").next() == Some(RESTART_INTERRUPTED_REASON)
+            reason.split(BRANCH_ADVANCE_SUFFIX).next() == Some(RESTART_INTERRUPTED_REASON)
                 || reason.starts_with(RUNNER_STOP_CANCELLED_REASON)
         })
+}
+
+const BRANCH_ADVANCE_SUFFIX: &str = "\nBranch advance: ";
+
+/// [`attempt_interrupted_by_restart`] as a SQL condition over the
+/// `turn_end_check_attempts` row aliased `alias`, for a query that must pick
+/// out the same attempts before reading them.
+pub(crate) fn attempt_interrupted_by_restart_sql(alias: &str) -> String {
+    let literal = |text: &str| text.replace('\'', "''").replace('\n', "' || char(10) || '");
+    let prefix = |text: &str| {
+        format!(
+            "substr({alias}.reason, 1, {}) = '{}'",
+            text.chars().count(),
+            literal(text)
+        )
+    };
+    format!(
+        "({alias}.state = 'failed' AND ({alias}.reason = '{interrupted}' OR {advanced} OR {stopped}))",
+        interrupted = literal(RESTART_INTERRUPTED_REASON),
+        advanced = prefix(&format!("{RESTART_INTERRUPTED_REASON}{BRANCH_ADVANCE_SUFFIX}")),
+        stopped = prefix(RUNNER_STOP_CANCELLED_REASON),
+    )
 }
 
 /// A lane a wave planned and Cairn cancelled before it produced a verdict on
@@ -1034,19 +1056,17 @@ fn cancelled_lanes(
         .filter_map(|((_, input_hash), outcome)| {
             let cause = match outcome.failure_kind {
                 Some(CheckFailureKind::BaseCompileHeld) => return None,
-                Some(CheckFailureKind::Cancelled) => outcome
-                    .not_recorded
-                    .as_deref()
-                    .and_then(|reason| reason.strip_prefix("cancelled: "))
-                    .unwrap_or("cause not recorded")
-                    .to_string(),
-                Some(kind)
-                    if runner_stopping
-                        && outcome.recorded.is_none()
-                        && !outcome.cached
-                        && outcome.suppressed_after.is_none()
-                        && !kind.attempted_nothing()
-                        && !kind.is_verdict_about_the_code() =>
+                Some(CheckFailureKind::Cancelled) => match &outcome.cancelled {
+                    Some(cause) => cause.sentence(),
+                    None => outcome
+                        .not_recorded
+                        .as_deref()
+                        .and_then(|reason| reason.strip_prefix("cancelled: "))
+                        .unwrap_or("cause not recorded")
+                        .to_string(),
+                },
+                Some(_)
+                    if super::checks::StopEnding::of(outcome).ended_by_stop(runner_stopping) =>
                 {
                     crate::fleet::CancelCause::RunnerStopping.sentence()
                 }
@@ -5012,6 +5032,7 @@ impl ReviewGroupRecorder {
                 .or_insert(CheckOutcome {
                     left_running: None,
                     consumer_guard: None,
+                    cancelled: None,
                     name: member,
                     passed: false,
                     exit_code: None,
@@ -6166,6 +6187,7 @@ mod tests {
         CheckOutcome {
             left_running: None,
             consumer_guard: None,
+            cancelled: None,
             name: name.to_string(),
             passed,
             exit_code: if passed { Some(0) } else { Some(1) },

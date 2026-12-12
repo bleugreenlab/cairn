@@ -1172,6 +1172,11 @@ pub struct ManualConfiguredCheckResult {
     pub(crate) left_running: Option<crate::fleet::LeftRunningAttempt>,
     #[serde(skip)]
     pub(crate) consumer_guard: Option<Arc<crate::fleet::CheckConsumerGuard>>,
+    /// Whether the runner's stop may have ended this run, kept from the
+    /// outcome so a request driver can leave a stop-cut request open for the
+    /// next boot to re-drive instead of settling it.
+    #[serde(skip)]
+    pub(crate) stop_ending: super::StopEnding,
     pub output_tail: String,
     /// The machine whose run is the recorded verdict: this run's, or for a
     /// reused verdict the source observation's. A mis-placed lane is visible
@@ -1287,6 +1292,7 @@ pub(super) fn manual_configured_check_result(
         .as_ref()
         .and_then(ParsedCheckResult::fast_tier_label);
     let not_recorded = outcome.not_recorded.clone();
+    let stop_ending = super::StopEnding::of(&outcome);
     let disposition = if outcome.cached { "cached" } else { "fresh" }.to_string();
     let (observation_id, observation_ref, ran_at, environment_fingerprint, reusable) =
         match outcome.recorded {
@@ -1323,6 +1329,7 @@ pub(super) fn manual_configured_check_result(
         no_verdict,
         left_running: outcome.left_running,
         consumer_guard: outcome.consumer_guard,
+        stop_ending,
         output_tail: outcome.output_tail,
         executor: None,
         verdict_platform: None,
@@ -1698,6 +1705,7 @@ async fn recorded_red_at_commit(
                     let outcome = CheckOutcome {
                         left_running: None,
                         consumer_guard: None,
+                        cancelled: None,
                         name: suite.clone(),
                         passed: false,
                         exit_code: Some(row.i64(7)? as i32),
@@ -2450,6 +2458,7 @@ pub(crate) async fn recover_manual_check_result(
         let outcome = CheckOutcome {
             left_running: None,
             consumer_guard: None,
+            cancelled: None,
             name: check_name.clone(),
             passed: row.text(12)? == "passed",
             exit_code: Some(row.i64(11)? as i32),

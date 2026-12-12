@@ -1306,10 +1306,12 @@ async fn revision_for_redrive(
     }
 }
 
-/// Settle a driver's request with what its lane produced, unless the lane was
-/// left running on its machine because this runner is shutting down: then the
-/// request stays open and `running`, and the next runner adopts the lane and
-/// settles it with what that lane produces.
+/// Settle a driver's request with what its lane produced, unless this runner's
+/// stop cut the lane short. A lane left running on its machine keeps the
+/// request open and `running`, and the next runner adopts the lane and settles
+/// it with what that lane produces. A lane the stop ended before it judged
+/// anything keeps the request open too, for the next boot to re-drive under
+/// the same id. A cancel someone asked for still settles.
 async fn conclude(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1327,8 +1329,53 @@ async fn conclude(
             leave_running(db, &row, left).await;
             return;
         }
+        if result
+            .stop_ending
+            .ended_by_stop(orch.fleet.runner_stopping_since().is_some())
+        {
+            leave_for_next_boot(orch, db, &row.id).await;
+            return;
+        }
     }
     settle(orch, db, &row, answer).await;
+}
+
+/// Keep a request whose lane this runner's stop ended before it produced a
+/// verdict open, with its id, commit and acceptance time, for the next boot's
+/// re-arm to drive again. A row that had been granted goes back to `queued`:
+/// the lane it was granted is gone, and no claim survives it.
+///
+/// A cancel someone asked for still settles, read from the stored row at this
+/// moment rather than from the row the driver began with: the cancel handler
+/// leaves a request with a live driver for that driver to settle.
+pub(super) async fn leave_for_next_boot(orch: &Orchestrator, db: &LocalDb, id: &str) {
+    let written = db
+        .execute(
+            format!(
+                "UPDATE check_requests SET state=CASE WHEN state='accepted' THEN 'accepted' ELSE 'queued' END,
+                    waiting_to_learn=?2,updated_ms=?3
+                  WHERE id=?1 AND state IN {OPEN_STATES} AND cancel_requested_by IS NULL"
+            ),
+            cairn_db::turso::params![
+                id,
+                "Cairn's runner stopped before this request's lane produced a verdict; the next runner runs it again under this id",
+                now_ms()
+            ],
+        )
+        .await;
+    match written {
+        Ok(0) => {
+            if let Some(current) = load_for_drive(db, id).await {
+                if let (true, Some(by)) = (current.is_open(), current.cancel_requested_by.clone()) {
+                    settle(orch, db, &current, cancelled_answer(&current, &by)).await;
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(error) => log::error!(
+            "check request {id} was cut by the runner's stop but could not say so: {error}"
+        ),
+    }
 }
 
 async fn leave_running(

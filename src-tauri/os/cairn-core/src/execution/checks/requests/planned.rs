@@ -1130,6 +1130,21 @@ async fn drive_inner(
                     .into(),
             );
         }
+        // Ahead of the `returned` checkpoint, which a re-drive replays rather
+        // than relaunching: a lane the fleet cancelled for the stop is
+        // relaunched by the next boot from its stored transport. A returned
+        // delta is custody the relaunch would drop, so a lane that returned
+        // one is recorded as is.
+        let stopping = orch.fleet.runner_stopping_since().is_some();
+        if outcome.delta.is_none()
+            && outcome
+                .results
+                .get(&request.item.index)
+                .is_some_and(|r| super::super::StopEnding::of_result(r).ended_by_stop(stopping))
+        {
+            super::leave_for_next_boot(orch, &db, id).await;
+            return Ok(());
+        }
         let returned = Returned::capture(&outcome);
         checkpoint(&db, id, "returned", &returned).await?;
         c.returned = Some(returned);
@@ -1211,6 +1226,15 @@ async fn drive_inner(
             SETTLED.send_modify(|g| *g += 1);
             return Ok(());
         }
+    }
+    // A lane the stop ended in a shape only its recording shows (a result
+    // the stop left without a row) is not settled by the stopping runner. Its
+    // returned result stays in custody, and the next boot records it again.
+    if super::super::StopEnding::of(&outcome)
+        .ended_by_stop(orch.fleet.runner_stopping_since().is_some())
+    {
+        super::leave_for_next_boot(orch, &db, id).await;
+        return Ok(());
     }
     let manual = super::super::manual::manual_configured_check_result(
         &row.suite,

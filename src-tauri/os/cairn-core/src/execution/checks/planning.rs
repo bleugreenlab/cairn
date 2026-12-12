@@ -2424,6 +2424,7 @@ where
         let outcome = CheckOutcome {
             left_running: None,
             consumer_guard: None,
+            cancelled: None,
             name: plan.name.clone(),
             passed: entry.passed,
             exit_code: Some(entry.exit_code),
@@ -2851,6 +2852,7 @@ where
                             let outcome = CheckOutcome {
                                 left_running: None,
                                 consumer_guard: None,
+                                cancelled: None,
                                 name: plan.name.clone(),
                                 passed: entry.passed,
                                 exit_code: Some(entry.exit_code),
@@ -3395,6 +3397,7 @@ where
                     suppressed_after: None,
                     recorded,
                     not_recorded,
+                    cancelled: None,
                 };
                 board.transition(
                     index,
@@ -3551,6 +3554,7 @@ pub(crate) fn record_suppressed_check(
     CheckOutcome {
         left_running: None,
         consumer_guard: None,
+        cancelled: None,
         name: check_name.to_string(),
         passed: false,
         exit_code: None,
@@ -3698,6 +3702,7 @@ pub(super) fn record_unattempted_check(
     CheckOutcome {
         left_running: None,
         consumer_guard: None,
+        cancelled: None,
         name: check_name.to_string(),
         passed: false,
         exit_code: None,
@@ -3729,7 +3734,7 @@ pub(super) fn record_cancelled_check(
     );
     CheckOutcome {
         left_running: None,
-            consumer_guard: None,
+        consumer_guard: None,
         name: check_name.to_string(),
         passed: false,
         exit_code: None,
@@ -3744,6 +3749,7 @@ pub(super) fn record_cancelled_check(
         suppressed_after: None,
         recorded: None,
         not_recorded: Some(format!("cancelled: {}", cause.sentence())),
+        cancelled: Some(cause),
     }
 }
 
@@ -3775,6 +3781,7 @@ pub(super) fn record_left_running_check(
         not_recorded: Some("awaiting adoption".to_string()),
         left_running: Some(attempt),
         consumer_guard: None,
+        cancelled: None,
     }
 }
 

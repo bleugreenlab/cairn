@@ -945,20 +945,44 @@ async fn a_request_settles_exactly_once() {
     assert_eq!(current.state, "failed");
     assert_eq!(current.evidence.as_deref(), Some("first"));
 }
+/// How the first runner ends in
+/// [`a_filed_request_places_one_lane_and_survives_a_restart_before_its_grant`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RunnerEnd {
+    /// The process dies: its driver is gone without settling anything.
+    Crash,
+    /// The runner stops in order while the lane waits for a machine.
+    Stop,
+    /// The runner stops in order after the colocated machine was granted the
+    /// lane and before it reported.
+    StopWhileGranted,
+    /// The runner stops in order after someone cancelled the request.
+    StopAfterCancel,
+}
+
 /// Filing from an agent places exactly one thing on the fleet, the lane, and
-/// no run batch. A runner restart before the lane is granted re-drives the
-/// same request, which then runs and records exactly once.
+/// no run batch. A runner restart before the lane produces a verdict, a crash
+/// or an orderly stop, leaves the same request open, and the next boot
+/// re-drives it, which then runs and records exactly once. A request someone
+/// cancelled still settles cancelled.
 #[test]
 #[serial_test::serial(jj)]
 fn a_filed_request_places_one_lane_and_survives_a_restart_before_its_grant() {
-    for consumer in [
-        super::super::CheckConsumer::Requested,
-        super::super::CheckConsumer::Write,
+    use super::super::CheckConsumer::{Requested, Write};
+    for (consumer, end) in [
+        (Requested, RunnerEnd::Crash),
+        (Write, RunnerEnd::Crash),
+        (Requested, RunnerEnd::Stop),
+        (Write, RunnerEnd::Stop),
+        (Requested, RunnerEnd::StopWhileGranted),
+        (Write, RunnerEnd::StopWhileGranted),
+        (Requested, RunnerEnd::StopAfterCancel),
+        (Write, RunnerEnd::StopAfterCancel),
     ] {
-        filed_request_restart_before_grant_for(consumer);
+        filed_request_restart_before_grant_for(consumer, end);
     }
 }
-fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer) {
+fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer, end: RunnerEnd) {
     use crate::execution::checks::write_check_stack_headroom::{commit, passed_batch};
     use crate::jj::tests::{init_project, jj_bin};
     use cairn_common::executor_protocol::ExecutorMessage;
@@ -1015,7 +1039,10 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer)
         // never claims it.
         let first = runner("search-1");
         let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
-        first.fleet.attach_announced_executor(sender);
+        let first_generation = first.fleet.attach_announced_executor(sender);
+        // The requester is a node, so filing arms its settle wake and every
+        // settlement it hears is a `[Check request settled]` notice.
+        seed_waiting_node(&first).await;
         let filed = if consumer == super::super::CheckConsumer::Requested {
             file_check_request(&first, spec("unit", Some("main")))
                 .await
@@ -1100,11 +1127,11 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer)
             .unwrap()
         };
         let mut offers = 0;
-        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let offered = tokio::time::timeout(std::time::Duration::from_secs(60), async {
             loop {
-                if let Some(ExecutorMessage::Offer { .. }) = machine.recv().await {
+                if let Some(ExecutorMessage::Offer { entry_id, .. }) = machine.recv().await {
                     offers += 1;
-                    return;
+                    return entry_id;
                 }
             }
         })
@@ -1135,7 +1162,67 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer)
         assert!(queued.request_id.is_some(), "the lane it was submitted as");
         assert!(queued.commit_sha.is_some());
 
-        // The runner stops: its driver and its in-memory fleet are gone.
+        if end == RunnerEnd::StopWhileGranted {
+            first.fleet.handle_executor_message(
+                crate::fleet::COLOCATED_EXECUTOR_ID,
+                first_generation,
+                ExecutorMessage::Claim { entry_id: offered },
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while !matches!(machine.recv().await, Some(ExecutorMessage::Granted { .. })) {}
+            })
+            .await
+            .expect("the claimed lane is granted");
+        }
+        if end == RunnerEnd::StopAfterCancel {
+            local
+                .execute(
+                    "UPDATE check_requests SET cancel_requested_by='operator' WHERE id=?1",
+                    (filed.id.clone(),),
+                )
+                .await
+                .unwrap();
+        }
+        if end != RunnerEnd::Crash {
+            first.fleet.begin_runner_shutdown();
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while driving(&filed.id) {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the driver returns when its runner stops");
+            let cut = load_request(&local, "p", &filed.id).await.unwrap().unwrap();
+            if end == RunnerEnd::StopAfterCancel {
+                assert_eq!(
+                    cut.state, "cancelled",
+                    "{consumer:?}: a cancel made before the stop settles in the stopping runner"
+                );
+                if consumer == super::super::CheckConsumer::Requested {
+                    assert_eq!(
+                        settle_notices(&first).await.len(),
+                        1,
+                        "the cancel is announced once"
+                    );
+                }
+                return;
+            }
+            assert!(
+                cut.is_open(),
+                "{consumer:?} {end:?}: the stop settled the request {}: {:?}",
+                cut.state,
+                cut.outcome_json
+            );
+            assert!(cut.outcome_json.is_none(), "no answer was stored");
+            assert_eq!(
+                settle_notices(&first).await,
+                Vec::<String>::new(),
+                "{consumer:?} {end:?}: the requester hears nothing at the stop"
+            );
+            assert_eq!(cut.commit_sha, queued.commit_sha);
+        }
+
+        // The runner is gone: its driver and its in-memory fleet with it.
         forget_driver_for_test(&filed.id);
         drop(machine);
         let second = runner("search-2");
@@ -1192,6 +1279,15 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer)
         })
         .await
         .expect("the re-driven request settles");
+        // The notice is routed after the terminal write; the driver returns
+        // once it has been.
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while driving(&filed.id) {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the re-driven request's driver returns");
         let recorded = load_request(&local, "p", &filed.id).await.unwrap().unwrap();
         assert_eq!(recorded.state, "recorded", "{:?}", recorded.evidence);
         executor.await.unwrap();
@@ -1204,6 +1300,13 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer)
         );
         assert!(!observation.is_empty());
         assert_eq!(count("SELECT COUNT(*) FROM run_batch_detached").await, 0);
+        if consumer == super::super::CheckConsumer::Requested {
+            assert_eq!(
+                settle_notices(&second).await.len(),
+                1,
+                "{end:?}: the requester hears once, when the re-driven request settles"
+            );
+        }
     });
 }
 #[tokio::test]

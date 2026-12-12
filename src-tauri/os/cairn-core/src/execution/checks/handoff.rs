@@ -590,6 +590,7 @@ fn outcome_of(
         .and_then(|json| serde_json::from_str(json).ok());
     crate::execution::checks::CheckOutcome {
         consumer_guard: None,
+        cancelled: None,
         left_running: None,
         name: suite.to_string(),
         passed: result.passed,

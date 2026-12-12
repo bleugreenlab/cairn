@@ -732,7 +732,8 @@ const STARTUP_REARM_PARALLELISM: usize = 4;
 /// restart is not a fact about any lane (cairn/5357). One is owed when the job's
 /// current wave was interrupted by the restart, which
 /// [`reconcile_turn_end_attempts_on_startup`] records by failing the attempt
-/// with [`RESTART_INTERRUPTED_REASON`] before this runs, or when a dormant
+/// with [`RESTART_INTERRUPTED_REASON`] before this runs (or which settled
+/// itself during the stop with lanes the stop cancelled), or when a dormant
 /// failed lane is due by the same fact rule the maintenance cadence applies
 /// ([`bounded_candidate_is_due`]). An attempt still in a moving state belongs
 /// to THIS process (a wave the reconciliation could not have seen, or one that
@@ -1461,7 +1462,7 @@ pub(super) fn rearm_candidate_jobs_sql() -> String {
               EXISTS (
                 SELECT 1 FROM turn_end_check_attempts a
                  WHERE a.id = j.turn_end_check_attempt_id AND a.id = j.current_turn_id
-                   AND a.state = 'failed' AND a.reason LIKE '{restart_interrupted}%'
+                   AND {restart_interrupted}
               )
               OR (
                 j.status IN ('idle', 'complete', 'failed', 'blocked', 'cancelled')
@@ -1481,7 +1482,8 @@ pub(super) fn rearm_candidate_jobs_sql() -> String {
               )
             )",
         resolved = cairn_db::resolved_issue_statuses_sql!(),
-        restart_interrupted = crate::execution::checks_turn_end::RESTART_INTERRUPTED_REASON,
+        restart_interrupted =
+            crate::execution::checks_turn_end::attempt_interrupted_by_restart_sql("a"),
     )
 }
 

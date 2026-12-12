@@ -632,8 +632,10 @@ fn a_capacity_refused_lane_is_due_only_once_room_appears() {
 }
 
 /// cairn/5357 comment 1. A restart re-spawns a wave only where one is owed: a
-/// wave the restart interrupted. A wave still moving in this process (hung or
-/// slow, cairn/4690's case) is not re-spawned, and no counter is reset.
+/// wave the restart interrupted, whether the next boot's reconciliation failed
+/// it or it settled itself during the stop with lanes the stop cancelled. A
+/// wave still moving in this process (hung or slow, cairn/4690's case) is not
+/// re-spawned, and no counter is reset.
 #[tokio::test]
 async fn startup_respawns_only_the_waves_a_restart_interrupted_and_resets_nothing() {
     async fn streak(orch: &Orchestrator) -> i64 {
@@ -654,8 +656,19 @@ async fn startup_respawns_only_the_waves_a_restart_interrupted_and_resets_nothin
             .await
             .unwrap()
     }
-    for (interrupted, prepared, expected) in [(false, false, 0), (true, false, 1), (true, true, 1)]
-    {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Cut {
+        Moving,
+        Reconciled,
+        SettledDuringStop,
+    }
+    for (cut, prepared, expected) in [
+        (Cut::Moving, false, 0),
+        (Cut::Reconciled, false, 1),
+        (Cut::Reconciled, true, 1),
+        (Cut::SettledDuringStop, true, 1),
+    ] {
+        let interrupted = cut != Cut::Moving;
         let db = test_db().await;
         seed(&db, "initial").await;
         attach_build_topology(&db, "j-prod", NodeRole::Builder).await;
@@ -700,14 +713,32 @@ async fn startup_respawns_only_the_waves_a_restart_interrupted_and_resets_nothin
             )
             .unwrap();
         }
-        if interrupted {
-            crate::execution::checks_turn_end::reconcile_turn_end_attempts_on_startup(&orch).await;
+        match cut {
+            Cut::Moving => {}
+            Cut::Reconciled => {
+                crate::execution::checks_turn_end::reconcile_turn_end_attempts_on_startup(&orch)
+                    .await;
+            }
+            Cut::SettledDuringStop => {
+                orch.db
+                    .local
+                    .execute(
+                        "UPDATE turn_end_check_attempts SET state='failed', reason=?1
+                          WHERE id=(SELECT turn_end_check_attempt_id FROM jobs WHERE id='j-prod')",
+                        (format!(
+                            "{}: rust-lint and rust-tests were cancelled",
+                            crate::execution::checks_turn_end::RUNNER_STOP_CANCELLED_REASON
+                        ),),
+                    )
+                    .await
+                    .unwrap();
+            }
         }
 
         assert_eq!(
             super::rearm_review_checks_on_startup(&orch).await,
             expected,
-            "interrupted={interrupted}, prepared={prepared}: a wave is owed only to an attempt the restart cut off"
+            "{cut:?}, prepared={prepared}: a wave is owed only to an attempt the restart cut off"
         );
         assert_eq!(wave_scheduled(&orch, "j-prod"), interrupted);
         assert_eq!(

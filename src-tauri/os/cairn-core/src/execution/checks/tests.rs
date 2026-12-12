@@ -3858,6 +3858,7 @@ fn outcome(name: &str, passed: bool, exit_code: Option<i32>) -> CheckOutcome {
     CheckOutcome {
         left_running: None,
         consumer_guard: None,
+        cancelled: None,
         name: name.to_string(),
         passed,
         exit_code,
@@ -3924,6 +3925,7 @@ fn summary_appends_failing_test_names_and_excerpt() {
     let results = vec![CheckOutcome {
         left_running: None,
         consumer_guard: None,
+        cancelled: None,
         name: "typecheck".to_string(),
         passed: false,
         exit_code: Some(1),
@@ -6327,6 +6329,7 @@ fn merge_gate_treats_command_timeout_as_infrastructure_failure() {
     let result = review_tree_gate_result(vec![CheckOutcome {
         left_running: None,
         consumer_guard: None,
+        cancelled: None,
         name: "rust-full".to_string(),
         passed: false,
         exit_code: None,
@@ -7866,6 +7869,63 @@ async fn a_runner_stop_is_a_cancellation_that_records_nothing() {
     assert_eq!(outcome.failure_kind, Some(CheckFailureKind::Cancelled));
     assert!(!outcome.is_genuine_failure());
     assert_eq!(cancelled_rows(&observed_db).await, (0, 0));
+    // The typed cause is the stop's, read without parsing the sentence: it
+    // was the stop even to a reader that no longer sees the runner stopping.
+    assert_eq!(StopEnding::of(&outcome), StopEnding::CancelledByStop);
+    assert!(StopEnding::of(&outcome).ended_by_stop(false));
+    let mut superseded = outcome.clone();
+    superseded.cancelled = Some(crate::fleet::CancelCause::Superseded);
+    assert!(
+        !StopEnding::of(&superseded).ended_by_stop(true),
+        "a cancellation for another cause is not the stop's, even during it"
+    );
+}
+
+/// The stop rule reads a write lane's raw result, before anything is recorded
+/// from it, the way it reads the outcome recorded from that result. A
+/// substrate failure is not settled by the raw result: the recorder writes an
+/// infrastructure observation for it, and a result with a row is the tree's
+/// answer even while the runner stops.
+#[tokio::test]
+async fn the_stop_rule_reads_a_raw_result_as_it_reads_its_recorded_outcome() {
+    let db = cache_db().await;
+    let plans = vec![(plan("cargo-test", "cargo test"), "ih-link".to_string())];
+    let raw = Err(CheckExecutionFailure::substrate(
+        SubstrateFailureShape::MachineUnreachable,
+        "the machine's link dropped while the runner stopped",
+    ));
+    assert_eq!(StopEnding::of_result(&raw), StopEnding::NotTheStop);
+    let batched = Arc::new(std::sync::Mutex::new(HashMap::from([(0, raw)])));
+    let outcomes = run_planned_checks_at_commit(
+        db,
+        "project-a",
+        CheckRunCommit {
+            evaluated: "commit-target",
+            governing_revision: &ConfigRevision::InTreeCommit(("commit-target").into()),
+        },
+        "tree-target",
+        "job-a",
+        &plans,
+        "write-checks:run-a",
+        CheckExecMode::Shared,
+        None,
+        move |index, _command, _stream_id| {
+            let batched = batched.clone();
+            async move { batched.lock().unwrap().remove(&index).unwrap() }
+        },
+        |_| {},
+    )
+    .await;
+    let outcome = outcomes.into_iter().next().unwrap();
+    assert!(outcome.recorded.is_some(), "the recorder keeps the failure");
+    assert_eq!(StopEnding::of(&outcome), StopEnding::NotTheStop);
+    let mut unrecorded = outcome.clone();
+    unrecorded.recorded = None;
+    assert!(
+        StopEnding::of(&unrecorded).ended_by_stop(true),
+        "the same failure left without a row during the stop is the stop's"
+    );
+    assert!(!StopEnding::of(&unrecorded).ended_by_stop(false));
 }
 
 /// Rows a cancellation must never write: observations, and cache rows.
@@ -7897,6 +7957,7 @@ fn a_suppressed_check_reports_that_cairn_declined_to_run_it() {
     let suppressed = CheckOutcome {
         left_running: None,
         consumer_guard: None,
+        cancelled: None,
         name: "rust-tests".to_string(),
         passed: false,
         exit_code: None,
@@ -7929,6 +7990,7 @@ fn a_suppressed_check_reports_that_cairn_declined_to_run_it() {
     let red = CheckOutcome {
         left_running: None,
         consumer_guard: None,
+        cancelled: None,
         name: "rust-tests".to_string(),
         passed: false,
         exit_code: Some(1),
@@ -7969,6 +8031,7 @@ fn repeated_observations_at_one_coordinate_get_distinct_public_permalinks() {
     let make = |id: uuid::Uuid, number: u64, ran_at| CheckOutcome {
         left_running: None,
         consumer_guard: None,
+        cancelled: None,
         name: "rust-tests".into(),
         passed: true,
         exit_code: Some(0),

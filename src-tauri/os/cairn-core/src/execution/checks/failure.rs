@@ -1,5 +1,76 @@
 use super::*;
 
+/// What the runner's stop had to do with how a lane ended: the one rule every
+/// reader of a stop-cut lane applies (a turn-end wave naming its cancelled
+/// lanes, a check request deciding whether it is settled or re-driven at the
+/// next boot). The main cadence states the same rule over its own verdicts in
+/// `checks_main::cancelled_by_restart`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum StopEnding {
+    /// The lane judged the tree, was answered from the record, or ended on a
+    /// cause of its own.
+    #[default]
+    NotTheStop,
+    /// The fleet cancelled the lane because this runner began shutting down.
+    CancelledByStop,
+    /// The lane ended with no verdict and no recorded observation, in a shape
+    /// the stop also produces on the way out (a persistence task the shutdown
+    /// aborted, a result lost with its link). It is the stop's casualty when
+    /// it ended while the runner was stopping. A lane never offered to
+    /// placement, or held by the base-compile breaker, waits on its own cause
+    /// and is never this.
+    UnjudgedIfStopping,
+}
+
+impl StopEnding {
+    pub(crate) fn of(outcome: &CheckOutcome) -> Self {
+        if let Some(cause) = &outcome.cancelled {
+            return if matches!(cause, crate::fleet::CancelCause::RunnerStopping) {
+                Self::CancelledByStop
+            } else {
+                Self::NotTheStop
+            };
+        }
+        let unjudged = outcome.recorded.is_none()
+            && !outcome.cached
+            && outcome.suppressed_after.is_none()
+            && outcome.failure_kind.is_some_and(|kind| {
+                kind != CheckFailureKind::BaseCompileHeld
+                    && !kind.attempted_nothing()
+                    && !kind.is_verdict_about_the_code()
+            });
+        if unjudged {
+            Self::UnjudgedIfStopping
+        } else {
+            Self::NotTheStop
+        }
+    }
+
+    /// The part of the rule a lane's raw result already settles, before
+    /// anything is recorded from it: the fleet's cancellation for the stop.
+    /// Every other ending is the recorder's to judge, since whether it leaves
+    /// a row (a substrate failure records an infrastructure observation, which
+    /// is the tree's answer even during the stop) is only known once it has
+    /// recorded. Read [`Self::of`] on the recorded outcome for the rest.
+    pub(crate) fn of_result<T>(result: &Result<T, CheckExecutionFailure>) -> Self {
+        match result {
+            Err(CheckExecutionFailure::Cancelled(crate::fleet::CancelCause::RunnerStopping)) => {
+                Self::CancelledByStop
+            }
+            _ => Self::NotTheStop,
+        }
+    }
+
+    /// Whether the stop ended the lane, given whether this runner is stopping.
+    pub(crate) fn ended_by_stop(self, runner_stopping: bool) -> bool {
+        match self {
+            Self::NotTheStop => false,
+            Self::CancelledByStop => true,
+            Self::UnjudgedIfStopping => runner_stopping,
+        }
+    }
+}
+
 pub(super) fn substrate_failure_kind(failure: &SubstrateFailure) -> CheckFailureKind {
     // A preempted check is re-armed like one that found no room: the machine
     // was taken for a model, which says nothing against the infrastructure.

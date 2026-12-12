@@ -4853,6 +4853,8 @@ fn credential_fetch_cause(row: &CadenceRow) -> Option<String> {
 /// short fails before its lanes. Neither judged the tree or a machine, and
 /// announcing one as a death sent readers looking for a machine fault that was
 /// a deploy. A result with a row is the tree's answer, stop or no stop.
+/// `checks::StopEnding` states the same rule for turn-end waves and check
+/// requests, over the lane outcome rather than the cadence verdict.
 fn cancelled_by_restart(verdict: CadenceVerdict, stopping_since: Option<u64>) -> CadenceVerdict {
     let Some(stopped_at) = stopping_since else {
         return verdict;
