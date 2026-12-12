@@ -21,7 +21,7 @@ pub fn child_section(
          - A question you ask (`cairn:~/questions`, or a background ask) is asked of your parent, which answers it or raises it with the operator itself.\n\
          - A claim you append to `cairn://operator`, or a tenet you append to `cairn:@/tenets`, is delivered to your parent as a message instead: nothing reaches the operator's channels and no tenet is proposed. Your parent raises it with the operator, or proposes it, under its own authority. You need not name a `via` channel, and one you name is not used. You may also simply append `{{content}}` to {parent_uri}.\n\
          - If one of your turns fails and nothing automatic restarts it, your parent is told, not the operator, and steers or closes you.\n\
-         - The operator may still open {child_uri} and talk to you directly; a message they type there is theirs, as in any thread.\n\
+         - The operator may still open {child_uri} and talk to you directly; a message they type there is theirs, as in any thread. Your parent is told that he talked to you, stopped you or closed you, and when.\n\
          - You have no child threads of your own. Repository changes are issues you file, branching from the base, as for any thread.\n",
         own = own.unwrap_or("(none written)"),
         parent = parent.unwrap_or("(none written)"),

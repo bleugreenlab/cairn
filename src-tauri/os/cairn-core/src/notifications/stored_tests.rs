@@ -1746,3 +1746,358 @@ async fn a_parent_wake_is_retried_then_falls_back_to_the_operator() {
         "{entries:#?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The operator's own acts on a child are its parent's to know (cairn/9064)
+// ---------------------------------------------------------------------------
+
+fn operator_principal() -> cairn_common::identity::PrincipalRef {
+    cairn_common::identity::PrincipalRef::Human {
+        issuer: "test".into(),
+        subject: "operator".into(),
+        organization: None,
+    }
+}
+
+/// The operator's composer message to `job`, attributed as the transport
+/// attributes his; `verified: false` is anyone else's.
+async fn composer_message(db: &Arc<LocalDb>, job: &str, id: &str, verified: bool) {
+    let (db, job, id) = (db.clone(), job.to_string(), id.to_string());
+    tokio::task::spawn_blocking(move || {
+        let delivery = crate::messages::queued::DeliveryUrgency::Queue;
+        if verified {
+            crate::messages::queued::enqueue_idempotent_attributed(
+                &db,
+                &job,
+                "Look at p99 instead.",
+                delivery,
+                &id,
+                &operator_principal(),
+                None,
+            )
+        } else {
+            crate::messages::queued::enqueue_idempotent(
+                &db,
+                &job,
+                "Look at p99 instead.",
+                delivery,
+                &id,
+            )
+        }
+    })
+    .await
+    .unwrap()
+    .unwrap();
+}
+
+/// The wakes pushed to `job`, as `content_ref wake`. A waking message to a
+/// thread pushes one; a passive one pushes none and rides the next turn.
+async fn pushes_to(db: &LocalDb, job: &str) -> Vec<String> {
+    db.query_all(
+        "SELECT content_ref || ' ' || wake FROM attention_pushes WHERE recipient = ?1",
+        (job.to_string(),),
+        |row| row.text(0),
+    )
+    .await
+    .unwrap()
+}
+
+async fn sittings(db: &LocalDb) -> Vec<(String, String, String)> {
+    db.query_all(
+        "SELECT source_id, state, detail_json FROM parent_wakes
+          WHERE kind = 'operator_message' ORDER BY at, source_id",
+        (),
+        |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+    )
+    .await
+    .unwrap()
+}
+
+fn count_of(detail: &str) -> i64 {
+    cairn_db::stored_status::parent_wakes::Sitting::parse(detail)
+        .unwrap()
+        .count
+}
+
+/// A sitting is the operator's messages to one child each within the gap of
+/// the last; a longer gap, or a sitting an hour old, starts the next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn operator_messages_to_a_child_group_into_sittings_by_gap_and_length() {
+    use cairn_db::stored_status::parent_wakes::{
+        operator_messaged, SITTING_GAP_SECS, SITTING_MAX_SECS,
+    };
+    let (db, _orch, child_job) = with_child("operator-sittings").await;
+    let send = |id: &'static str, at: i64| {
+        let (db, job) = (db.clone(), child_job.clone());
+        async move {
+            let written = db
+                .write(move |conn| {
+                    let job = job.clone();
+                    Box::pin(async move { operator_messaged(conn, &job, id, at).await })
+                })
+                .await
+                .unwrap();
+            assert!(written.changed, "every message changes its sitting");
+        }
+    };
+    let start = 1_000_000;
+    send("m1", start).await;
+    send("m2", start + SITTING_GAP_SECS).await;
+    send("m3", start + 2 * SITTING_GAP_SECS + 1).await;
+    let found = sittings(&db).await;
+    assert_eq!(
+        found
+            .iter()
+            .map(|(id, _, detail)| (id.as_str(), count_of(detail)))
+            .collect::<Vec<_>>(),
+        vec![("m1", 2), ("m3", 1)],
+        "a message within the gap of the last joins; one past it opens the next"
+    );
+
+    let long = start + 10 * SITTING_MAX_SECS;
+    let ids = ["l0", "l1", "l2", "l3", "l4", "l5", "l6", "l7"];
+    for (n, id) in ids.iter().enumerate() {
+        send(id, long + n as i64 * (SITTING_GAP_SECS - 10)).await;
+    }
+    let found = sittings(&db).await;
+    let long_ones: Vec<_> = found
+        .iter()
+        .filter(|(id, ..)| id.starts_with('l'))
+        .map(|(id, _, detail)| (id.as_str(), count_of(detail)))
+        .collect();
+    assert_eq!(
+        long_ones,
+        vec![("l0", 7), ("l7", 1)],
+        "a sitting runs at most an hour from its first message"
+    );
+}
+
+/// The operator's messages to a child reach its parent as one passive line
+/// per sitting, naming the child and when, once he has been quiet on it; a
+/// message nobody verified, or one to a top-level thread, owes nothing, and
+/// the operator viewing the child tells nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn operator_messages_to_a_child_reach_its_parent_as_one_passive_line() {
+    use cairn_db::stored_status::parent_wakes::SITTING_GAP_SECS;
+    let (db, orch, child_job) = with_child("operator-messages").await;
+    let top = crate::threads::ensure_thread_session(&db, "t-design")
+        .await
+        .unwrap();
+    let child_id = db
+        .query_opt_text(
+            "SELECT id FROM threads WHERE parent_thread_id = 't-design'",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    crate::jobs::queries::mark_thread_viewed(&db, &child_id, 0, chrono::Utc::now().timestamp())
+        .await
+        .unwrap();
+    composer_message(&db, &child_job, "anyone", false).await;
+    composer_message(&db, &top, "to-the-parent", true).await;
+    assert!(
+        sittings(&db).await.is_empty(),
+        "viewing the child, an unverified message and the parent's own owe nothing"
+    );
+
+    let now = chrono::Utc::now().timestamp();
+    composer_message(&db, &child_job, "op-1", true).await;
+    composer_message(&db, &child_job, "op-2", true).await;
+    let found = sittings(&db).await;
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!((found[0].0.as_str(), count_of(&found[0].2)), ("op-1", 2));
+
+    super::parent_wakes::deliver_due(&orch, now + 1).await;
+    let line = "The operator talked to your child thread cairn://p/prj/design/latency directly (2 messages";
+    assert_eq!(told(&db, line).await, 0, "not while the sitting is open");
+    super::parent_wakes::deliver_due(&orch, now + SITTING_GAP_SECS + 5).await;
+    super::parent_wakes::deliver_due(&orch, now + SITTING_GAP_SECS + 10).await;
+    assert_eq!(
+        told(&db, line).await,
+        1,
+        "{:#?}",
+        parent_messages(&db).await
+    );
+    assert!(
+        parent_messages(&db)
+            .await
+            .iter()
+            .any(|message| message.contains(line)
+                && message
+                    .contains("not in its transcript yet: read cairn://p/prj/design/latency/chat")),
+        "an undelivered message is pointed at by the child's chat"
+    );
+    assert_eq!(
+        pushes_to(&db, &top).await,
+        Vec::<String>::new(),
+        "the line wakes nothing"
+    );
+    assert_eq!(
+        wake(&db, "operator_message", "op-1").await,
+        Some(("delivered".to_string(), 0))
+    );
+
+    composer_message(&db, &child_job, "op-3", true).await;
+    assert_eq!(
+        sittings(&db).await.len(),
+        2,
+        "a message after the line is told opens the next sitting"
+    );
+    assert_eq!(operator_rows_for(&db, &child_job).await, 0);
+}
+
+/// The operator's Stop of a child's session and his closing of the child each
+/// wake its parent once, whether or not a forward is open; a second Stop of
+/// the same turn, a top-level thread's Stop, and an agent's close tell
+/// nobody, and a close after a reopen is told again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_operators_stop_or_close_of_a_child_wakes_its_parent_once() {
+    use crate::threads::crud::{update_with_lifecycle, ThreadEditor};
+    let (db, orch, child_job) = with_child("operator-stop-close").await;
+    let top = crate::threads::ensure_thread_session(&db, "t-design")
+        .await
+        .unwrap();
+    let child_id = db
+        .query_opt_text(
+            "SELECT id FROM threads WHERE parent_thread_id = 't-design'",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    running_turn(&db, &top, "top1", 1).await;
+    running_turn(&db, &child_job, "ct1", 1).await;
+    for job in [&top, &child_job, &child_job] {
+        let (orch, job) = (orch.clone(), job.to_string());
+        tokio::task::spawn_blocking(move || super::parent_wakes::operator_stopped(&orch, &job))
+            .await
+            .unwrap();
+    }
+    assert_eq!(wake(&db, "operator_stop", "top1").await, None);
+    let now = chrono::Utc::now().timestamp();
+    super::parent_wakes::deliver_due(&orch, now + 1).await;
+    super::parent_wakes::deliver_due(&orch, now + 2).await;
+    let stopped = "The operator stopped your child thread cairn://p/prj/design/latency.";
+    assert_eq!(
+        told(&db, stopped).await,
+        1,
+        "{:#?}",
+        parent_messages(&db).await
+    );
+    assert_eq!(
+        pushes_to(&db, &top).await,
+        vec!["cairn://p/prj/design wake".to_string()],
+        "a stop wakes the parent"
+    );
+
+    let set = |status, editor| {
+        let (orch, db, id) = (orch.clone(), db.clone(), child_id.clone());
+        async move {
+            update_with_lifecycle(
+                &orch,
+                &db,
+                crate::models::UpdateThread {
+                    id,
+                    name: None,
+                    jurisdiction: None,
+                    definition: None,
+                    status: Some(status),
+                    model: None,
+                },
+                editor,
+            )
+            .await
+            .unwrap();
+        }
+    };
+    let closed = "The operator closed your child thread cairn://p/prj/design/latency,";
+    let deliver = || {
+        let orch = orch.clone();
+        async move {
+            let now = chrono::Utc::now().timestamp();
+            super::parent_wakes::deliver_due(&orch, now + 1).await;
+            super::parent_wakes::deliver_due(&orch, now + 2).await;
+        }
+    };
+    use crate::models::ThreadStatus::{Active, Closed};
+    set(Closed, ThreadEditor::Operator).await;
+    deliver().await;
+    assert_eq!(
+        told(&db, closed).await,
+        1,
+        "{:#?}",
+        parent_messages(&db).await
+    );
+    set(Active, ThreadEditor::Agent).await;
+    set(Closed, ThreadEditor::Agent).await;
+    deliver().await;
+    assert_eq!(
+        told(&db, closed).await,
+        1,
+        "an agent's close is its own to report"
+    );
+    set(Active, ThreadEditor::Agent).await;
+    set(Closed, ThreadEditor::Operator).await;
+    deliver().await;
+    assert_eq!(
+        told(&db, closed).await,
+        2,
+        "a close after a reopen is told again"
+    );
+    assert_eq!(operator_rows_for(&db, &child_job).await, 0);
+}
+
+/// Owing the parent never decides the operator's act: with the ledger gone,
+/// his message to a child is stored and returned, and his close of it stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unwritable_ledger_never_refuses_the_operators_message_or_close() {
+    let (db, orch, child_job) = with_child("operator-acts-unwritable").await;
+    let child_id = db
+        .query_opt_text(
+            "SELECT id FROM threads WHERE parent_thread_id = 't-design'",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    db.execute_batch("DROP TABLE parent_wakes").await.unwrap();
+
+    composer_message(&db, &child_job, "op-unledgered", true).await;
+    assert_eq!(
+        db.query_opt_text(
+            "SELECT job_id FROM queued_messages WHERE id = 'op-unledgered'",
+            (),
+        )
+        .await
+        .unwrap()
+        .as_deref(),
+        Some(child_job.as_str()),
+        "the message is stored"
+    );
+
+    crate::threads::crud::update_with_lifecycle(
+        &orch,
+        &db,
+        crate::models::UpdateThread {
+            id: child_id.clone(),
+            name: None,
+            jurisdiction: None,
+            definition: None,
+            status: Some(crate::models::ThreadStatus::Closed),
+            model: None,
+        },
+        crate::threads::crud::ThreadEditor::Operator,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db.query_opt_text("SELECT status FROM threads WHERE id = ?1", (child_id,),)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("closed"),
+        "the close stands"
+    );
+}

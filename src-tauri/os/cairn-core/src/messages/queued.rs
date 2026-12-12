@@ -262,6 +262,9 @@ async fn record_operator_message(
     let job_id = job_id.to_string();
     let content = content.to_string();
     let now = chrono::Utc::now().timestamp();
+    let verified_operator = author_provenance.as_deref().is_some_and(|provenance| {
+        cairn_db::operator_deliveries::author_principal(provenance).is_some()
+    });
 
     let recorded = db
         .write(|conn| {
@@ -318,6 +321,21 @@ async fn record_operator_message(
                     ],
                 )
                 .await?;
+                // The operator's word to a child thread is its parent's to
+                // know, in a line per sitting (tenet 1510). A failure to owe
+                // that line never refuses his message: the transcript keeps
+                // what he said either way.
+                if verified_operator {
+                    if let Err(error) = cairn_db::stored_status::parent_wakes::operator_messaged(
+                        conn, &job_id, &id, now,
+                    )
+                    .await
+                    {
+                        log::warn!(
+                            "operator message {id} to job {job_id}: could not owe its parent thread a line: {error}"
+                        );
+                    }
+                }
                 Ok((
                     QueuedMessage {
                         id,

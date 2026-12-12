@@ -1,21 +1,51 @@
-//! Delivery of the wakes a child thread's own attention owes its parent
-//! (tenet 1510). The notification setters owe one
-//! (`cairn_db::stored_status::parent_wakes`) instead of writing an operator
-//! entry when a question or a failed turn arises on a job whose reporting line
-//! is a parent. This module turns each into one message to the parent.
+//! Delivery of the wakes a child thread's parent is owed (tenet 1510). The
+//! notification setters owe one (`cairn_db::stored_status::parent_wakes`)
+//! instead of writing an operator entry when a question or a failed turn
+//! arises on a job whose reporting line is a parent, and the operator's own
+//! acts on a child owe one where each is recorded: a message to it, a Stop of
+//! its session, closing it. This module turns each into one message to the
+//! parent. A sitting of operator messages is one passive line; every other
+//! wake wakes the parent.
 //!
 //! The gate sweep pass runs [`deliver_due`] and sleeps no longer than
 //! [`next_due_after`]; the asking path runs [`deliver_due_in`] right after a
 //! question commits, so a parent hears of it at once. A failed attempt (the
-//! parent closed, a store error) is retried on later passes, and a wake still
-//! undelivered `FALLBACK_AFTER_SECS` after it fell due is written as the
-//! operator's entry instead, labelled with the child.
+//! parent closed, a store error) is retried on later passes, and a question or
+//! failure still undelivered `FALLBACK_AFTER_SECS` after it fell due is
+//! written as the operator's entry instead, labelled with the child. An
+//! operator act that cannot be delivered is dropped: he did it himself.
 
+use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
 use crate::storage::{LocalDb, RowExt};
 use cairn_db::stored_status::notifications::{self as stored, KIND_QUESTION};
-use cairn_db::stored_status::parent_wakes::{self, DueWake};
+use cairn_db::stored_status::parent_wakes::{
+    self, DueWake, Sitting, KIND_OPERATOR_CLOSE, KIND_OPERATOR_MESSAGE, KIND_OPERATOR_STOP,
+};
 use cairn_db::turso::params;
+
+/// The operator pressed Stop on job `job_id`: when it is a child thread's
+/// session, owe its parent a wake. Runs on a blocking thread; a failure is
+/// logged and never fails the stop, which has already happened.
+pub(crate) fn operator_stopped(orch: &Orchestrator, job_id: &str) {
+    let dbs = orch.db.clone();
+    let job = job_id.to_string();
+    let owed = crate::storage::run_db_blocking(move || async move {
+        let db = crate::execution::routing::owning_db_for_job(&dbs, &job)
+            .await
+            .map_err(|error| error.to_string())?;
+        let now = chrono::Utc::now().timestamp();
+        db.write(move |conn| {
+            let job = job.clone();
+            Box::pin(async move { parent_wakes::operator_stopped(conn, &job, now).await })
+        })
+        .await
+        .map_err(|error| error.to_string())
+    });
+    if let Err(error) = owed {
+        log::warn!("could not tell the parent of {job_id} that the operator stopped it: {error}");
+    }
+}
 
 /// Deliver every wake due by `now`, in every open database.
 pub(crate) async fn deliver_due(orch: &Orchestrator, now: i64) {
@@ -73,6 +103,7 @@ pub(crate) async fn next_due_after(orch: &Orchestrator, now: i64) -> Option<i64>
 async fn deliver(orch: &Orchestrator, db: &LocalDb, wake: &DueWake, now: i64) {
     let (kind, source) = (wake.kind.clone(), wake.source_id.clone());
     if now >= wake.fallback_at() {
+        let dropped = parent_wakes::is_operator_act(&wake.kind);
         let fell_back = db
             .write(move |conn| {
                 let (kind, source) = (kind.clone(), source.clone());
@@ -82,6 +113,15 @@ async fn deliver(orch: &Orchestrator, db: &LocalDb, wake: &DueWake, now: i64) {
             })
             .await;
         match fell_back {
+            Ok(_) if dropped => log::warn!(
+                "{} {} on child thread {} was not delivered to parent thread {} within {}s ({} attempts); dropped",
+                wake.kind,
+                wake.source_id,
+                wake.child_thread_id,
+                wake.parent_thread_id,
+                parent_wakes::FALLBACK_AFTER_SECS,
+                wake.attempts,
+            ),
             Ok(_) => log::warn!(
                 "{} {} of child thread {} was not delivered to parent thread {} within {}s ({} attempts); the operator was notified instead",
                 wake.kind,
@@ -147,36 +187,160 @@ async fn deliver(orch: &Orchestrator, db: &LocalDb, wake: &DueWake, now: i64) {
     }
 }
 
-/// What a wake tells the parent, and who it is from.
+/// What a wake tells the parent, who it is from, and whether it wakes it.
 struct Message {
     content: String,
     /// The asking run, for a question: the parent's mute on it governs.
     asker_run: Option<String>,
     child_path: String,
+    urgency: DeliveryUrgency,
+}
+
+impl Message {
+    fn reported(content: String, child_path: String, urgency: DeliveryUrgency) -> Self {
+        Self {
+            content,
+            asker_run: None,
+            child_path,
+            urgency,
+        }
+    }
 }
 
 /// The wake's message, or `None` when its cause no longer needs the parent (a
-/// question answered or withdrawn before the pass reached it).
+/// question answered or withdrawn before the pass reached it, or an operator
+/// act on a child that has since moved out from under this parent).
 async fn message(db: &LocalDb, wake: &DueWake) -> Result<Option<Message>, String> {
     let child_id = wake.child_thread_id.clone();
-    let (project, home) = db
+    let (project, home, parent_now) = db
         .read(move |conn| {
             let child_id = child_id.clone();
-            Box::pin(async move { cairn_db::lineage::home_for_thread_conn(conn, &child_id).await })
+            Box::pin(async move {
+                let Some((project, home)) =
+                    cairn_db::lineage::home_for_thread_conn(conn, &child_id).await?
+                else {
+                    return Ok(None);
+                };
+                let mut rows = conn
+                    .query(
+                        "SELECT parent_thread_id FROM threads WHERE id = ?1",
+                        params![child_id.as_str()],
+                    )
+                    .await?;
+                let parent = match rows.next().await? {
+                    Some(row) => row.opt_text(0)?,
+                    None => None,
+                };
+                Ok(Some((project, home, parent)))
+            })
         })
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("child thread {} no longer exists", wake.child_thread_id))?;
     let child = cairn_uri::build_thread_uri(&project, &home);
     let child_path = home.path();
-    if wake.kind == KIND_QUESTION {
-        return question_message(db, wake, &child, child_path).await;
+    let urgency = crate::messages::reporters::CHILD_THREADS.urgency;
+    match wake.kind.as_str() {
+        KIND_QUESTION => question_message(db, wake, &child, child_path).await,
+        kind if parent_wakes::is_operator_act(kind)
+            && parent_now.as_deref() != Some(wake.parent_thread_id.as_str()) =>
+        {
+            Ok(None)
+        }
+        KIND_OPERATOR_MESSAGE => {
+            let address = operator_message_address(db, &wake.source_id).await;
+            Ok(Some(Message::reported(
+                sitting_content(&child, &wake.detail_json, address.as_deref()),
+                child_path,
+                DeliveryUrgency::Passive,
+            )))
+        }
+        KIND_OPERATOR_STOP => Ok(Some(Message::reported(
+            stop_content(&child),
+            child_path,
+            urgency,
+        ))),
+        KIND_OPERATOR_CLOSE => Ok(Some(Message::reported(
+            close_content(&child),
+            child_path,
+            urgency,
+        ))),
+        _ => Ok(Some(Message::reported(
+            failure_content(&child, &wake.detail_json),
+            child_path,
+            urgency,
+        ))),
     }
-    Ok(Some(Message {
-        content: failure_content(&child, &wake.detail_json),
-        asker_run: None,
-        child_path,
-    }))
+}
+
+/// The transcript event an operator message landed as, once it has: the
+/// address that shows what was said. A thread's `chat/turn/N` addresses only
+/// its first session, and a thread rotates sessions, so the event address is
+/// the one that stays true.
+async fn operator_message_address(db: &LocalDb, message_id: &str) -> Option<String> {
+    let id = message_id.to_string();
+    let (run_id, sequence) = db
+        .read(move |conn| {
+            let id = id.clone();
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        "SELECT d.run_id, e.sequence FROM operator_deliveries d
+                           JOIN events e ON e.id = d.event_id
+                          WHERE d.id = ?1 LIMIT 1",
+                        params![id.as_str()],
+                    )
+                    .await?;
+                match rows.next().await? {
+                    Some(row) => Ok(Some((row.text(0)?, row.i64(1)?))),
+                    None => Ok(None),
+                }
+            })
+        })
+        .await
+        .ok()
+        .flatten()?;
+    crate::mcp::handlers::write::build_current_event_uri(db, &run_id, i32::try_from(sequence).ok()?)
+        .await
+}
+
+fn utc(at: i64, format: &str) -> String {
+    chrono::DateTime::from_timestamp(at, 0)
+        .map(|time| time.format(format).to_string())
+        .unwrap_or_else(|| at.to_string())
+}
+
+/// One passive line for a sitting of operator messages to a child.
+fn sitting_content(child: &str, detail_json: &str, address: Option<&str>) -> String {
+    let what = match Sitting::parse(detail_json) {
+        Some(sitting) if sitting.count > 1 => format!(
+            "{} messages, {} to {} UTC",
+            sitting.count,
+            utc(sitting.first_at, "%Y-%m-%d %H:%M"),
+            utc(sitting.last_at, "%H:%M"),
+        ),
+        Some(sitting) => format!("1 message, {} UTC", utc(sitting.first_at, "%Y-%m-%d %H:%M")),
+        None => "messages".to_string(),
+    };
+    let start = match address {
+        Some(address) => format!("the first is {address}"),
+        None => format!("the first is not in its transcript yet: read {child}/chat"),
+    };
+    format!(
+        "The operator talked to your child thread {child} directly ({what}); {start}. Read it before you steer the child: its direction may have changed."
+    )
+}
+
+fn stop_content(child: &str) -> String {
+    format!(
+        "The operator stopped your child thread {child}. Its turn was interrupted and it is parked until a message resumes it. Read {child}/chat for where it stopped and what the operator said, then steer it with a message to {child}/messages, leave it parked, or close it."
+    )
+}
+
+fn close_content(child: &str) -> String {
+    format!(
+        "The operator closed your child thread {child}, so nothing works its charter inside yours any more. Read {child}/chat for its last state and what the operator said. Take back into your own work what still needs doing, or reopen it by patching {child} with {{status:\"active\"}} if you think it should continue, and say why in your next headline."
+    )
 }
 
 async fn question_message(
@@ -234,6 +398,7 @@ async fn question_message(
         content,
         asker_run: Some(run_id),
         child_path,
+        urgency: crate::messages::reporters::CHILD_THREADS.urgency,
     }))
 }
 
@@ -304,7 +469,7 @@ async fn send(
         &wake.parent_thread_id,
         sender,
         &message.content,
-        CHILD_THREADS.urgency,
+        message.urgency,
     )
     .await
     .map(|_| ())

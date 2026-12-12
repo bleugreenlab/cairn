@@ -1283,6 +1283,10 @@ pub async fn parent_wake_fell_back(
     let Some(wake) = super::parent_wakes::fall_back(conn, kind, source_id, now).await? else {
         return Ok(StatusWritten::UNCHANGED);
     };
+    // The operator's own act on a child has no entry to stand in for.
+    if super::parent_wakes::is_operator_act(kind) {
+        return Ok(StatusWritten { changed: true });
+    }
     let Some(job) = job_facts(conn, &wake.job_id).await? else {
         return Ok(StatusWritten { changed: true });
     };

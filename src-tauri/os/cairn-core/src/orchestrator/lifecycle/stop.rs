@@ -1148,7 +1148,9 @@ fn is_workflow_child_run(orch: &Orchestrator, run_id: &str) -> bool {
 ///
 /// `origin` says who pressed it. Only [`StopOrigin::StopButton`] records a
 /// delegated task it leaves parked and tells the waiting parent the operator
-/// stopped it (`execution::delegation::runtime::operator_park`).
+/// stopped it (`execution::delegation::runtime::operator_park`), and tells a
+/// child thread's parent the operator stopped its child
+/// (`notifications::parent_wakes::operator_stopped`).
 pub fn operator_stop_run(
     orch: &Orchestrator,
     run_id: &str,
@@ -1168,6 +1170,7 @@ pub fn operator_stop_run(
         crate::orchestrator::inference_generate::after_operator_stop(orch, job_id);
         if stopped.is_ok() && origin == StopOrigin::StopButton {
             crate::execution::delegation::runtime::operator_park::after_operator_stop(orch, job_id);
+            crate::notifications::parent_wakes::operator_stopped(orch, job_id);
         }
     }
     stopped
@@ -1201,6 +1204,7 @@ pub fn operator_stop_job(
     crate::orchestrator::inference_generate::after_operator_stop(orch, job_id);
     if stopped.is_ok() && origin == StopOrigin::StopButton {
         crate::execution::delegation::runtime::operator_park::after_operator_stop(orch, job_id);
+        crate::notifications::parent_wakes::operator_stopped(orch, job_id);
     }
     stopped
 }

@@ -19,10 +19,285 @@
 //! successor). A pass that dies between the message and [`delivered`] leaves
 //! the wake claimed for [`CLAIM_SECS`]; the next pass then delivers it again,
 //! the one way a parent can be told twice.
+//!
+//! The operator's own acts on a child are owed here too (cairn/9064), each in
+//! the transaction that records the act: his messages to it
+//! ([`operator_messaged`], one passive line per sitting), his Stop of its
+//! session ([`operator_stopped`]) and his closing it ([`operator_closed`]),
+//! both of which wake the parent. They never fall back to the operator, who
+//! did them himself. Viewing a child is no act and owes nothing.
 
 use super::StatusWritten;
 use crate::storage::{DbResult, RowExt, TrackedConnection};
 use crate::turso::params;
+
+/// The operator's messages to a child in one sitting.
+pub const KIND_OPERATOR_MESSAGE: &str = "operator_message";
+/// The operator's Stop of a child's session.
+pub const KIND_OPERATOR_STOP: &str = "operator_stop";
+/// The operator's closing of a child.
+pub const KIND_OPERATOR_CLOSE: &str = "operator_close";
+
+/// A sitting is the operator's messages to one child, each sent within this
+/// long of the one before; its line falls due once he has been quiet on the
+/// child this long.
+pub const SITTING_GAP_SECS: i64 = 600;
+/// No sitting runs longer than this from its first message: a message after it
+/// starts the next one, so a long conversation is told hourly, not only at
+/// its end.
+pub const SITTING_MAX_SECS: i64 = 3600;
+
+/// Whether `kind` is one of the operator's own acts, which is told to the
+/// parent or to nobody, never back to him.
+pub fn is_operator_act(kind: &str) -> bool {
+    matches!(
+        kind,
+        KIND_OPERATOR_MESSAGE | KIND_OPERATOR_STOP | KIND_OPERATOR_CLOSE
+    )
+}
+
+/// A sitting as its wake's `detail_json` records it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sitting {
+    pub count: i64,
+    pub first_at: i64,
+    pub last_at: i64,
+}
+
+impl Sitting {
+    pub fn parse(detail_json: &str) -> Option<Self> {
+        let detail = serde_json::from_str::<serde_json::Value>(detail_json).ok()?;
+        let field = |key: &str| detail.get(key).and_then(serde_json::Value::as_i64);
+        Some(Self {
+            count: field("count")?,
+            first_at: field("first_at")?,
+            last_at: field("last_at")?,
+        })
+    }
+
+    fn json(self) -> String {
+        serde_json::json!({
+            "count": self.count,
+            "first_at": self.first_at,
+            "last_at": self.last_at,
+        })
+        .to_string()
+    }
+}
+
+async fn thread_project(conn: &TrackedConnection, thread_id: &str) -> DbResult<Option<String>> {
+    let mut rows = conn
+        .query(
+            "SELECT project_id FROM threads WHERE id = ?1",
+            params![thread_id],
+        )
+        .await?;
+    rows.next().await?.map(|row| row.text(0)).transpose()
+}
+
+/// The operator's message `message_id` (a `queued_messages` or `messages`
+/// id) reached job `job_id` at `at`. When the job reports to a parent (a
+/// child's session or a task beneath it), the message joins the child's open
+/// sitting, pushing its line back to [`SITTING_GAP_SECS`] from now, or opens
+/// one keyed by this message. A sitting a delivering pass has claimed, one
+/// waiting on a retry, one whose gap has passed, or one begun
+/// [`SITTING_MAX_SECS`] ago is not joined: the message opens the next.
+pub async fn operator_messaged(
+    conn: &TrackedConnection,
+    job_id: &str,
+    message_id: &str,
+    at: i64,
+) -> DbResult<StatusWritten> {
+    let crate::lineage::ReportingLine::Parent {
+        child_thread_id,
+        parent_thread_id,
+    } = crate::lineage::reporting_line_conn(conn, job_id).await?
+    else {
+        return Ok(StatusWritten::UNCHANGED);
+    };
+    let mut rows = conn
+        .query(
+            "SELECT source_id, detail_json FROM parent_wakes
+              WHERE child_thread_id = ?1 AND kind = ?2 AND state = 'owed'
+                AND next_attempt_at <= due_at AND at > ?3 AND due_at >= ?4
+              ORDER BY at DESC LIMIT 1",
+            params![
+                child_thread_id.as_str(),
+                KIND_OPERATOR_MESSAGE,
+                at - SITTING_MAX_SECS,
+                at
+            ],
+        )
+        .await?;
+    if let Some(row) = rows.next().await? {
+        let (source_id, detail) = (row.text(0)?, row.text(1)?);
+        drop(rows);
+        let joined = match Sitting::parse(&detail) {
+            Some(sitting) => Sitting {
+                count: sitting.count + 1,
+                last_at: at,
+                ..sitting
+            },
+            None => Sitting {
+                count: 2,
+                first_at: at,
+                last_at: at,
+            },
+        };
+        let due = at + SITTING_GAP_SECS;
+        let changed = conn
+            .execute(
+                "UPDATE parent_wakes SET detail_json = ?3, due_at = ?4, next_attempt_at = ?4
+                  WHERE kind = ?1 AND source_id = ?2 AND state = 'owed'",
+                params![
+                    KIND_OPERATOR_MESSAGE,
+                    source_id.as_str(),
+                    joined.json(),
+                    due
+                ],
+            )
+            .await?;
+        return Ok(StatusWritten::from_rows(changed));
+    }
+    drop(rows);
+    let Some(project_id) = thread_project(conn, &child_thread_id).await? else {
+        return Ok(StatusWritten::UNCHANGED);
+    };
+    owe(
+        conn,
+        &Owed {
+            kind: KIND_OPERATOR_MESSAGE,
+            source_id: message_id,
+            project_id: &project_id,
+            job_id,
+            turn_id: None,
+            child_thread_id: &child_thread_id,
+            parent_thread_id: &parent_thread_id,
+            at,
+            background: false,
+            detail_json: &Sitting {
+                count: 1,
+                first_at: at,
+                last_at: at,
+            }
+            .json(),
+            due_at: at + SITTING_GAP_SECS,
+        },
+    )
+    .await
+}
+
+/// The operator pressed Stop on job `job_id` at `at`. When it is a child
+/// thread's session, its parent is owed one wake for the turn the Stop met; a
+/// second press on the same turn owes nothing more. A Stop of a task beneath
+/// the child is the child's to report, not the operator's act on the child.
+pub async fn operator_stopped(
+    conn: &TrackedConnection,
+    job_id: &str,
+    at: i64,
+) -> DbResult<StatusWritten> {
+    let mut rows = conn
+        .query(
+            &format!(
+                "SELECT j.current_turn_id, t.id, t.parent_thread_id, t.project_id
+                   FROM jobs j JOIN threads t ON t.id = j.thread_id
+                  WHERE j.id = ?1 AND {} AND t.parent_thread_id IS NOT NULL",
+                crate::lineage::SESSION_JOB_SHAPE
+            ),
+            params![job_id],
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(StatusWritten::UNCHANGED);
+    };
+    let (turn, child, parent, project) =
+        (row.opt_text(0)?, row.text(1)?, row.text(2)?, row.text(3)?);
+    drop(rows);
+    let Some(turn) = turn else {
+        return Ok(StatusWritten::UNCHANGED);
+    };
+    owe(
+        conn,
+        &Owed {
+            kind: KIND_OPERATOR_STOP,
+            source_id: &turn,
+            project_id: &project,
+            job_id,
+            turn_id: Some(&turn),
+            child_thread_id: &child,
+            parent_thread_id: &parent,
+            at,
+            background: false,
+            detail_json: "{}",
+            due_at: at,
+        },
+    )
+    .await
+}
+
+/// The operator closed thread `thread_id` at `at`, in the transaction that
+/// closes it. When it is a child, its parent is owed one wake. A child closed
+/// because its parent closed owes nothing: the parent's own closing did it.
+pub async fn operator_closed(
+    conn: &TrackedConnection,
+    thread_id: &str,
+    at: i64,
+) -> DbResult<StatusWritten> {
+    let mut rows = conn
+        .query(
+            &format!(
+                "SELECT t.parent_thread_id, t.project_id,
+                        (SELECT j.id FROM jobs j WHERE j.thread_id = t.id AND {}
+                          ORDER BY j.created_at DESC, j.rowid DESC LIMIT 1)
+                   FROM threads t WHERE t.id = ?1 AND t.parent_thread_id IS NOT NULL",
+                crate::lineage::SESSION_JOB_SHAPE
+            ),
+            params![thread_id],
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(StatusWritten::UNCHANGED);
+    };
+    let (parent, project, job) = (row.text(0)?, row.text(1)?, row.opt_text(2)?);
+    drop(rows);
+    let Some(job) = job else {
+        return Ok(StatusWritten::UNCHANGED);
+    };
+    owe(
+        conn,
+        &Owed {
+            kind: KIND_OPERATOR_CLOSE,
+            source_id: thread_id,
+            project_id: &project,
+            job_id: &job,
+            turn_id: None,
+            child_thread_id: thread_id,
+            parent_thread_id: &parent,
+            at,
+            background: false,
+            detail_json: "{}",
+            due_at: at,
+        },
+    )
+    .await
+}
+
+/// Thread `thread_id` reopened at `at`: a close not yet told is no longer
+/// owed, and one told is closed, so closing it again is told again.
+pub async fn reopened(
+    conn: &TrackedConnection,
+    thread_id: &str,
+    at: i64,
+) -> DbResult<StatusWritten> {
+    let changed = conn
+        .execute(
+            "UPDATE parent_wakes SET state = 'settled', finished_at = ?3
+              WHERE kind = ?1 AND source_id = ?2 AND state IN ('owed', 'delivered')",
+            params![KIND_OPERATOR_CLOSE, thread_id, at],
+        )
+        .await?;
+    Ok(StatusWritten::from_rows(changed))
+}
 
 /// How long a wake may stay undelivered after it fell due before it falls
 /// back to the operator: ten minutes, which spans six retries.

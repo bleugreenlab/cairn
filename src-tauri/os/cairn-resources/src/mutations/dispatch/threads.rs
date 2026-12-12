@@ -1551,6 +1551,11 @@ pub(super) async fn dispatch(
                                 status,
                                 model,
                             },
+                            if request.is_desktop_operator() {
+                                cairn_core::threads::crud::ThreadEditor::Operator
+                            } else {
+                                cairn_core::threads::crud::ThreadEditor::Agent
+                            },
                         )
                         .await
                         .map_err(|e| build_failure(index, item, e.to_string()))?;

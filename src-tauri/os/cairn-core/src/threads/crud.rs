@@ -63,12 +63,25 @@ pub(super) async fn touch_hierarchy_conn(
     Ok(())
 }
 
+/// Who made a thread edit. The operator closing a child thread is its parent's
+/// to know (tenet 1510); the same close by an agent, the parent itself
+/// included, is not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadEditor {
+    /// The verified operator: the desktop's own edit, or a resource write
+    /// with the desktop operator's origin.
+    Operator,
+    /// Anyone else: an agent's resource write, or Cairn itself.
+    Agent,
+}
+
 /// Update a thread, seat its explicit model, and apply any provider change.
 /// Crossing providers closes the old session; Continue starts its successor.
 pub async fn update_with_lifecycle(
     orch: &crate::orchestrator::Orchestrator,
     db: &LocalDb,
     mut input: UpdateThread,
+    editor: ThreadEditor,
 ) -> Result<ThreadUpdate, CairnError> {
     // Resolved before anything is written, so a refused model leaves the
     // thread's other fields unedited too.
@@ -85,7 +98,7 @@ pub async fn update_with_lifecycle(
         );
     }
     let selection = input.model.clone();
-    let outcome = update(db, input).await?;
+    let outcome = update_by(db, input, editor).await?;
     // Closing a thread closes its node's scratch everywhere and removes its
     // jobs' residences on the runner; reopening it later starts fresh ones.
     // Children closed with their parent get the same teardown, each.
@@ -596,7 +609,20 @@ impl ThreadUpdate {
     }
 }
 
+/// [`update_by`] as an agent: a close tells no parent.
 pub async fn update(db: &LocalDb, input: UpdateThread) -> Result<ThreadUpdate, CairnError> {
+    update_by(db, input, ThreadEditor::Agent).await
+}
+
+/// The edit, made by `editor`. When the operator closes a child thread, the
+/// wake its parent is owed is written in the closing transaction
+/// (`cairn_db::stored_status::parent_wakes::operator_closed`); reopening a
+/// thread settles any such wake, so closing it again is told again.
+pub async fn update_by(
+    db: &LocalDb,
+    input: UpdateThread,
+    editor: ThreadEditor,
+) -> Result<ThreadUpdate, CairnError> {
     if let Some(name) = input.name.as_deref() {
         validate_thread_name(name).map_err(CairnError::Internal)?;
     }
@@ -720,6 +746,23 @@ pub async fn update(db: &LocalDb, input: UpdateThread) -> Result<ThreadUpdate, C
             }
             if status.is_active() && (definition_written || reopening) {
                 super::ensure_thread_session_conn(conn, &id, None).await?;
+            }
+            // What the parent is owed never decides the close or reopen
+            // itself: a ledger failure is logged and the edit stands.
+            let now = chrono::Utc::now().timestamp();
+            if closing && editor == ThreadEditor::Operator {
+                if let Err(error) =
+                    cairn_db::stored_status::parent_wakes::operator_closed(conn, &id, now).await
+                {
+                    log::warn!("thread {id} closed by the operator: could not owe its parent a wake: {error}");
+                }
+            }
+            if reopening {
+                if let Err(error) =
+                    cairn_db::stored_status::parent_wakes::reopened(conn, &id, now).await
+                {
+                    log::warn!("thread {id} reopened: could not settle its parent's close wake: {error}");
+                }
             }
             // Closing a parent closes its open children in the same
             // transaction; reopening it leaves them closed until each is
@@ -1876,15 +1919,20 @@ mod tests {
             .unwrap()
         };
 
-        update_with_lifecycle(&orch, db, edit("claude", "Opus"))
+        update_with_lifecycle(&orch, db, edit("claude", "Opus"), ThreadEditor::Agent)
             .await
             .unwrap();
         assert_eq!(session_model().await.as_deref(), Some(Model::OPUS));
 
         // An explicit qualifier carries the provider even when the native name does not.
-        update_with_lifecycle(&orch, db, edit("claude", "inference/Qwen/Qwen3.6-35B-A3B"))
-            .await
-            .unwrap();
+        update_with_lifecycle(
+            &orch,
+            db,
+            edit("claude", "inference/Qwen/Qwen3.6-35B-A3B"),
+            ThreadEditor::Agent,
+        )
+        .await
+        .unwrap();
         // The agent-facing patch names no provider, so a bare id two
         // providers offer is refused naming each.
         resolve_thread_model(
@@ -1897,9 +1945,11 @@ mod tests {
         .await
         .unwrap_err()
         .to_string();
-        assert!(update_with_lifecycle(&orch, db, edit("claude", "opus-9"))
-            .await
-            .is_err());
+        assert!(
+            update_with_lifecycle(&orch, db, edit("claude", "opus-9"), ThreadEditor::Agent)
+                .await
+                .is_err()
+        );
         assert_eq!(
             session_model().await.as_deref(),
             Some(crate::execution::provider_change::tests::QWEN_LOCAL),

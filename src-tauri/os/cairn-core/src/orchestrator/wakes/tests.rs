@@ -3674,6 +3674,7 @@ mod rebuild {
                 status: Some(crate::models::ThreadStatus::Active),
                 model: None,
             },
+            crate::threads::crud::ThreadEditor::Agent,
         )
         .await
         .unwrap();

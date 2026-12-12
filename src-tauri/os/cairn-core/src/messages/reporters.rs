@@ -37,9 +37,9 @@ pub(crate) const DEFAULT_BRANCH_WATCH: Reporter = Reporter {
 pub(crate) const CHILD_THREADS: Reporter = Reporter {
     name: "child threads",
     uri: "cairn://reporters/child-threads",
-    reports: "A child thread's failed turn, told to its parent instead of the operator (tenet 1510). A child's questions come from its asking run instead.",
+    reports: "A child thread's failed turn, told to its parent instead of the operator (tenet 1510), and the operator's own acts on a child, told to its parent: one passive line per sitting of his messages to it, and his Stop or close of it. A child's questions come from its asking run instead.",
     urgency: DeliveryUrgency::Steer,
-    urgency_reason: "A failed child is stopped until its parent steers or closes it.",
+    urgency_reason: "A failed, stopped or closed child does no more work until its parent steers, reopens or closes it. The operator's messages are passive: the child is still working.",
 };
 
 pub(crate) const THREAD_MOVES: Reporter = Reporter {

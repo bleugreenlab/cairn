@@ -741,6 +741,7 @@ async fn closing_a_thread_removes_its_residences_and_closes_its_scratch() {
             status: Some(cairn_db::models::ThreadStatus::Closed),
             model: None,
         },
+        crate::threads::crud::ThreadEditor::Agent,
     )
     .await
     .unwrap();
