@@ -2765,8 +2765,8 @@ mod tests {
         std::fs::create_dir_all(config.join("agents")).unwrap();
         std::fs::create_dir_all(project.join(".cairn/agents")).unwrap();
         std::fs::write(
-            config.join("recipes/build.yaml"),
-            include_str!("../../../../../packs/core/recipes/build.yaml"),
+            config.join("recipes/chore.yaml"),
+            include_str!("../../../../../packs/core/recipes/chore.yaml"),
         )
         .unwrap();
         std::fs::write(
@@ -2789,7 +2789,7 @@ mod tests {
             &launcher,
             "e5".into(),
             "i5",
-            Some("build"),
+            Some("chore"),
             None,
             "p",
             None,

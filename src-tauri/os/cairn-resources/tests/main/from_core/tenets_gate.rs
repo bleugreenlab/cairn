@@ -19,7 +19,7 @@ use std::sync::Arc;
 const NOW: i64 = 1_900_000_000;
 
 /// The one recipe on disk; it stands for any recipe, planning ones included.
-const RECIPE: &str = "build";
+const RECIPE: &str = "chore";
 
 /// The planning thread's session run.
 const THREAD_RUN: &str = "run-thread";
@@ -46,8 +46,8 @@ async fn env(name: &str) -> Env {
     std::fs::create_dir_all(config_dir.join("recipes")).unwrap();
     std::fs::create_dir_all(project_dir.join(".cairn/agents")).unwrap();
     std::fs::write(
-        config_dir.join("recipes/build.yaml"),
-        include_str!("../../../../../packs/core/recipes/build.yaml"),
+        config_dir.join("recipes/chore.yaml"),
+        include_str!("../../../../../packs/core/recipes/chore.yaml"),
     )
     .unwrap();
     std::fs::write(
@@ -706,7 +706,7 @@ async fn a_filing_names_its_recipe_by_id() {
         &env,
         THREAD_RUN,
         "cairn://p/prj/1/executions",
-        json!({"recipe": "BUILD"}),
+        json!({"recipe": "CHORE"}),
     )
     .await
     .unwrap();
@@ -716,6 +716,6 @@ async fn a_filing_names_its_recipe_by_id() {
             "SELECT recipe_id FROM executions WHERE issue_id != 'ip'"
         )
         .await,
-        vec!["build".to_string()]
+        vec!["chore".to_string()]
     );
 }

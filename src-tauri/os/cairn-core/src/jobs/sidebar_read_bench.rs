@@ -392,7 +392,7 @@ async fn seed_project(conn: &TrackedConnection, s: &Shape, now: i64) -> Result<H
             let created = s.created(n, now);
             let gated = s.is_gated(n);
             let canonical = format!(
-                "('{}', 'planbuild', '{}', '{p}', '{}', {created}, '{{}}', {}, 'canonical', {}, {}, {}, {})",
+                "('{}', 'build', '{}', '{p}', '{}', {created}, '{{}}', {}, 'canonical', {}, {}, {}, {})",
                 s.execution(n, true),
                 s.issue(n),
                 if s.is_live(n) { "running" } else { "completed" },
@@ -404,7 +404,7 @@ async fn seed_project(conn: &TrackedConnection, s: &Shape, now: i64) -> Result<H
             );
             let superseded = Shape::has_history(n).then(|| {
                 format!(
-                    "('{}', 'planbuild', '{}', '{p}', 'completed', {created}, '{{}}', 1, 'superseded',
+                    "('{}', 'build', '{}', '{p}', 'completed', {created}, '{{}}', 1, 'superseded',
                       {created}, NULL, NULL, 0)",
                     s.execution(n, false),
                     s.issue(n)

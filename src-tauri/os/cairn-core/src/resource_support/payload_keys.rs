@@ -1039,11 +1039,11 @@ mod tests {
         let (outcome, payload) = normalize(
             ResourceKind::ProjectIssues,
             ChangeMode::Append,
-            json!({"title": "t", "execution": {"recipe": "planbuild"}, "after": after}),
+            json!({"title": "t", "execution": {"recipe": "build"}, "after": after}),
         );
         assert_eq!(
             payload,
-            json!({"title": "t", "execution": {"recipe": "planbuild", "after": after}})
+            json!({"title": "t", "execution": {"recipe": "build", "after": after}})
         );
         assert_eq!(
             cairn_common::adjustment::render(&outcome.unwrap()),

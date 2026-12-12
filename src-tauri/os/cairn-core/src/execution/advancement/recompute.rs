@@ -156,7 +156,7 @@ mod artifact_present_tests {
         };
         // The review fixture models a builder inside a SHIPPING recipe (it
         // writes a create-pr artifact), so the snapshot carries the pr node
-        // real build/planbuild shapes have. Without it the topology derivation
+        // real build/chore shapes have. Without it the topology derivation
         // (`is_long_running_node`) reads a single-agent snapshot as a standing
         // recipe — the fixture's name-only inline schema resolves to no output
         // contract — and settles the job Idle where these tests assert the
@@ -343,7 +343,7 @@ mod artifact_present_tests {
         // target rather than from a second recipe file.
         //
         // Every node of every shipping recipe derives false — crucially including
-        // planbuild's contract-less review sink, which is node-shape-identical to
+        // build's contract-less review sink, which is node-shape-identical to
         // the standing coordinator (a contract-less control-terminal agent) yet
         // sits in a recipe that DOES contain a `pr` node. That single recipe-level
         // fact, condition (c), is exactly what separates the two.
@@ -355,12 +355,12 @@ mod artifact_present_tests {
 
         let shipping: &[(&str, &str)] = &[
             (
-                "planbuild",
-                include_str!("../../../../../packs/core/recipes/planbuild.yaml"),
-            ),
-            (
                 "build",
                 include_str!("../../../../../packs/core/recipes/build.yaml"),
+            ),
+            (
+                "chore",
+                include_str!("../../../../../packs/core/recipes/chore.yaml"),
             ),
             (
                 "coordinator",
@@ -1108,9 +1108,9 @@ mod warm_provider_run_tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    const PLANBUILD: &str = include_str!("../../../../../packs/core/recipes/planbuild.yaml");
+    const BUILD: &str = include_str!("../../../../../packs/core/recipes/build.yaml");
 
-    /// The bundled PlanBuild recipe as an execution snapshot, plus the node ids
+    /// The bundled Build recipe as an execution snapshot, plus the node ids
     /// of its two artifact producers and its PR node. `into_recipe` mints fresh
     /// node ids, so nodes are located by role rather than by the YAML's ids.
     struct Fixture {
@@ -1121,8 +1121,8 @@ mod warm_provider_run_tests {
     }
 
     fn fixture() -> Fixture {
-        let recipe = RecipeFile::from_yaml(PLANBUILD)
-            .expect("bundled planbuild recipe parses")
+        let recipe = RecipeFile::from_yaml(BUILD)
+            .expect("bundled build recipe parses")
             .into_recipe(Some("default".to_string()), None);
         let agent_node = |agent: &str| -> String {
             recipe
@@ -1134,7 +1134,7 @@ mod warm_provider_run_tests {
                         .and_then(|cfg| cfg.agent_config_id.as_deref())
                         == Some(agent)
                 })
-                .unwrap_or_else(|| panic!("planbuild carries an agent node for `{agent}`"))
+                .unwrap_or_else(|| panic!("build carries an agent node for `{agent}`"))
                 .id
                 .clone()
         };
@@ -1142,7 +1142,7 @@ mod warm_provider_run_tests {
             .nodes
             .iter()
             .find(|node| node.node_type == RecipeNodeType::Pr)
-            .expect("planbuild carries a pr node")
+            .expect("build carries a pr node")
             .id
             .clone();
         Fixture {
@@ -1182,7 +1182,7 @@ mod warm_provider_run_tests {
         db
     }
 
-    /// Seed the FK chain and one PlanBuild execution carrying both agent jobs:
+    /// Seed the FK chain and one Build execution carrying both agent jobs:
     /// the planner (`running`, the shape the wedge left behind) and the builder
     /// (`pending`, awaiting the planner's control-out).
     async fn seed(db: &LocalDb, fx: &Fixture) {
@@ -1197,7 +1197,7 @@ mod warm_provider_run_tests {
                 conn.execute("INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w-1','W',1,1)", ()).await?;
                 conn.execute("INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p-1','w-1','P','p','/tmp/p',1,1)", ()).await?;
                 conn.execute("INSERT INTO issues (id, project_id, number, title, status, attention, created_at, updated_at) VALUES ('i-1','p-1',1,'T','active','none',1,1)", ()).await?;
-                conn.execute("INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot) VALUES ('e-1','planbuild','i-1','p-1','running',1,1,?1)", (snapshot.as_str(),)).await?;
+                conn.execute("INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot) VALUES ('e-1','build','i-1','p-1','running',1,1,?1)", (snapshot.as_str(),)).await?;
                 conn.execute("INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, status, uri_segment, node_name, created_at, updated_at) VALUES ('j-planner','e-1',?1,'i-1','p-1','running','planner','Planner',1,1)", (planner_node.as_str(),)).await?;
                 conn.execute("INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, status, uri_segment, node_name, created_at, updated_at) VALUES ('j-builder','e-1',?1,'i-1','p-1','pending','builder','Builder',2,2)", (builder_node.as_str(),)).await?;
                 conn.execute("INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at) VALUES ('s-planner','j-planner','codex','open',1,1,1)", ()).await?;

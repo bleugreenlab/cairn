@@ -1,6 +1,6 @@
 //! A plan revised after its builder launched reaches that builder.
 //!
-//! Driven through the real `write` dispatcher against the bundled planbuild
+//! Driven through the real `write` dispatcher against the bundled build
 //! recipe: the planner writes and confirms its plan, the builder's launch
 //! inputs are composed exactly as `prepare_job` composes them (recording the
 //! version they embed), and a later patch to the plan must arrive at the
@@ -31,16 +31,14 @@ use tempfile::TempDir;
 
 const PLAN_URI: &str = "cairn://p/arv/1/1/planner/plan";
 
-/// The bundled planbuild recipe as an execution snapshot, plus the imported
+/// The bundled build recipe as an execution snapshot, plus the imported
 /// node id of each agent keyed by its agent config (`planner`, `build`,
 /// `pr-review`). Import remaps node ids, so seeded jobs must use these.
-fn planbuild_snapshot() -> (String, HashMap<String, String>) {
-    let file = RecipeFile::from_yaml(include_str!(
-        "../../../../packs/core/recipes/planbuild.yaml"
-    ))
-    .expect("planbuild parses");
+fn build_snapshot() -> (String, HashMap<String, String>) {
+    let file = RecipeFile::from_yaml(include_str!("../../../../packs/core/recipes/build.yaml"))
+        .expect("build parses");
     let validation = file.validate();
-    assert!(validation.valid, "planbuild: {:?}", validation.errors);
+    assert!(validation.valid, "build: {:?}", validation.errors);
     let recipe = file.into_recipe(None, Some("p-1".to_string()));
     let agents = recipe
         .nodes
@@ -77,7 +75,7 @@ fn planbuild_snapshot() -> (String, HashMap<String, String>) {
 /// finished turn so its status derives from the plan gate; the builder and
 /// reviewer each have a session and a run to receive messages on.
 async fn seed(db: &LocalDb) {
-    let (snapshot, agents) = planbuild_snapshot();
+    let (snapshot, agents) = build_snapshot();
     let planner = agents["planner"].clone();
     let builder = agents["build"].clone();
     let review = agents["pr-review"].clone();

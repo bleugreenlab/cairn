@@ -229,6 +229,21 @@ pub struct MessageClassPolicy {
     pub notify: bool,
 }
 
+/// The recipe an execution naming none starts when the workspace sets no
+/// `defaultRecipe`: the pack's planned recipe (tenet 1526).
+pub const SHIPPED_DEFAULT_RECIPE: &str = "build";
+
+impl Settings {
+    /// The recipe an execution naming none starts: the workspace's
+    /// `defaultRecipe`, else [`SHIPPED_DEFAULT_RECIPE`]. Every reader of the
+    /// default asks here, so a filing and a chooser's fallback cannot differ.
+    pub fn default_recipe_id(&self) -> &str {
+        self.default_recipe
+            .as_deref()
+            .unwrap_or(SHIPPED_DEFAULT_RECIPE)
+    }
+}
+
 impl Default for MessageClassPolicy {
     fn default() -> Self {
         Self {
@@ -332,9 +347,10 @@ pub struct Settings {
     #[serde(default)]
     pub embedding_model: Option<String>,
     /// The recipe an execution that names none starts, until a measured
-    /// chooser decides instead. `None` refuses such a start, naming this
-    /// setting. Checked for id syntax when written and for existence when
-    /// used, since a project recipe is invisible at workspace scope.
+    /// chooser decides instead. `None` means the pack's planned recipe
+    /// ([`Settings::default_recipe_id`]). Checked for id syntax when written and
+    /// for existence when used, since a project recipe is invisible at
+    /// workspace scope.
     #[serde(default)]
     pub default_recipe: Option<String>,
 

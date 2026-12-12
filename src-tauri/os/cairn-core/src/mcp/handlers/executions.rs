@@ -571,6 +571,13 @@ pub async fn start_execution(
                 .unwrap_or_default()
         ),
     };
+    // A former recipe name carried to its current recipe opens both replies.
+    let renamed = filing
+        .resolution
+        .renamed_line()
+        .map(|line| format!("{line}\n"))
+        .unwrap_or_default();
+    filing_reply.insert_str(0, &renamed);
     if let Some(foreclosed) = held
         .map(|evaluation| evaluation.foreclosed.len())
         .filter(|n| *n > 0)
@@ -610,7 +617,7 @@ pub async fn start_execution(
         let overlap = snapshot
             .map(|snapshot| format!("\n{}", snapshot.line()))
             .unwrap_or_default();
-        return Ok(started(format!("{held}{overlap}\n{resolved}")));
+        return Ok(started(format!("{renamed}{held}{overlap}\n{resolved}")));
     }
     // Say what starting this did to the issue's lineage. Starting an ordinary
     // execution IS the supersede decision, so the result has to report it — the
@@ -637,8 +644,8 @@ pub async fn start_execution(
         None => queue_standing(orch, &execution.id).await,
     };
     Ok(started(format!(
-        "Started execution {} for {}/{} \"{}\" (recipe '{}').{}{} Watch {} for attention.\n{}",
-        seq, key, number, title, execution.recipe_id, lineage, queued, issue_uri, resolved
+        "{}Started execution {} for {}/{} \"{}\" (recipe '{}').{}{} Watch {} for attention.\n{}",
+        renamed, seq, key, number, title, execution.recipe_id, lineage, queued, issue_uri, resolved
     )))
 }
 

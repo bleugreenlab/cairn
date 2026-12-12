@@ -370,8 +370,8 @@ const RECIPE_ID_SHAPE: &str = "a recipe id is a plain name of letters, digits, `
 pub use crate::models::is_recipe_id;
 
 /// The refusal for a string that is not a recipe id, naming the recipe it
-/// most plausibly meant when one resolves (`./planbuild` and
-/// `recipes/planbuild.yaml` both suggest `planbuild`).
+/// most plausibly meant when one resolves (`./deploy` and
+/// `recipes/deploy.yaml` both suggest `deploy`).
 fn recipe_id_refusal(roots: &LibraryRoots, id: &str) -> String {
     let last = id.rsplit(['/', '\\']).next().unwrap_or(id).trim();
     let stem = last
@@ -829,7 +829,7 @@ edges: []
         save_recipe(
             &LibraryRoots::workspace(&config_dir),
             &FileRecipe {
-                recipe: minimal_recipe("planbuild", "Plan Build"),
+                recipe: minimal_recipe("deploy", "Deploy"),
                 bundles: Vec::new(),
                 origin: Origin::Workspace,
                 file_path: PathBuf::new(),
@@ -837,15 +837,15 @@ edges: []
             None,
         )
         .unwrap();
-        let absolute = config_dir.join("recipes/planbuild").display().to_string();
+        let absolute = config_dir.join("recipes/deploy").display().to_string();
         for spelling in [
-            "./planbuild",
-            "planbuild.yaml",
-            "planbuild.yml",
-            ".planbuild",
-            "../recipes/planbuild",
-            "recipes\\planbuild",
-            " planbuild",
+            "./deploy",
+            "deploy.yaml",
+            "deploy.yml",
+            ".deploy",
+            "../recipes/deploy",
+            "recipes\\deploy",
+            " deploy",
             absolute.as_str(),
         ] {
             get_recipe(&LibraryRoots::workspace(&config_dir), spelling).unwrap_err();
@@ -862,7 +862,7 @@ edges: []
         };
         assert!(save_recipe(&LibraryRoots::workspace(&config_dir), &escaping, None).is_err());
         assert!(!config_dir.join("escaped.yaml").exists());
-        assert!(config_dir.join("recipes/planbuild.yaml").exists());
+        assert!(config_dir.join("recipes/deploy.yaml").exists());
     }
 
     /// An id resolves to its file ignoring ASCII case on every platform, and

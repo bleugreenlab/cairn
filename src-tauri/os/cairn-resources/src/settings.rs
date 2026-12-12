@@ -48,7 +48,10 @@ fn model_defaults(settings: &cairn_core::models::Settings) -> String {
         line(
             "defaultRecipe",
             settings.default_recipe.as_deref(),
-            "an execution naming no recipe is refused".into(),
+            format!(
+                "`{}`, the pack's planned recipe",
+                cairn_core::models::SHIPPED_DEFAULT_RECIPE
+            ),
         ),
     ]
     .concat()

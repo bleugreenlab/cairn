@@ -1,26 +1,54 @@
 cairnVersion: 1
 bundles: [coding]
 name: Build
-description: Single stage quick build
+description: "Planned: a planner reads the code and the filer confirms its plan, then a builder implements it and opens a PR, which a reviewer reviews. The default for constructive work."
 trigger: manual
 nodes:
 - id: trigger-1
   type: trigger
   name: Trigger
-  position: 240@90
+  position: 60@50
   config:
     triggerType: manual
     scope: issue
+- id: planner-1
+  type: agent
+  name: Planner
+  position: 60@220
+  config:
+    agent: planner
+- id: plan-1
+  type: artifact
+  name: Plan
+  position: 190@390
+  config:
+    artifactType: plan
+    schema:
+      properties:
+        content:
+          description: Implementation plan (markdown)
+          type: string
+        summary:
+          description: 1-2 sentence summary
+          type: string
+        title:
+          description: Plan title
+          type: string
+      required:
+      - title
+      - content
+      type: object
+    confirmPolicy: user
 - id: builder-1
   type: agent
   name: Builder
-  position: 240@260
+  position: 60@610
   config:
     agent: build
 - id: pr-1
   type: pr
   name: PR
-  position: 240@420
+  position: 60@760
   config:
     actionParams: {}
     inputSchema:
@@ -38,11 +66,27 @@ nodes:
         - body
         type: object
       confirmPolicy: auto
+- id: review-1
+  type: agent
+  name: Review
+  position: 60@970
+  config:
+    agent: pr-review
+    branchMode: inherit
+    constraints:
+      sameBandAs: builder-1
+      differentMakerFrom: builder-1
 edges:
 - from: trigger-1@control-out
-  to: builder-1@control-in
+  to: planner-1@control-in
   type: control
 - from: trigger-1@context-out
+  to: planner-1@context-in
+  type: context
+- from: planner-1@context-out
+  to: plan-1@context-in
+  type: context
+- from: plan-1@context-out
   to: builder-1@context-in
   type: context
 - from: builder-1@control-out
@@ -50,4 +94,13 @@ edges:
   type: control
 - from: builder-1@context-out
   to: pr-1@context-in
+  type: context
+- from: planner-1@control-out
+  to: builder-1@control-in
+  type: control
+- from: pr-1@open
+  to: review-1@control-in
+  type: control
+- from: plan-1@context-out
+  to: review-1@context-ref
   type: context

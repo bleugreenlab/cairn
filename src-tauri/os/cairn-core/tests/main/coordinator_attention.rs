@@ -65,7 +65,7 @@ fn ctx_edge(id: &str, from: &str, to: &str) -> RecipeEdge {
         target_handle: "context-in".to_string(),
     }
 }
-/// A planbuild child parked at its plan gate:
+/// A build child parked at its plan gate:
 /// `planner --context-out-> plan(user) --context-out-> builder`, with the
 /// planner's plan artifact written but unconfirmed, its builder still pending,
 /// and no PR anywhere.
@@ -84,8 +84,8 @@ fn ctx_edge(id: &str, from: &str, to: &str) -> RecipeEdge {
 async fn seed_plan_gate_child(db: &LocalDb) {
     let snapshot = ExecutionSnapshot::new(
         RecipeSnapshot {
-            id: "planbuild".to_string(),
-            name: "Plan Build".to_string(),
+            id: "build".to_string(),
+            name: "Build".to_string(),
             description: None,
             trigger: RecipeTrigger::Manual,
             nodes: vec![
@@ -114,7 +114,7 @@ async fn seed_plan_gate_child(db: &LocalDb) {
     db.execute_script(format!(
         "
         INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot)
-          VALUES('child-exec','planbuild','child','project','running',1,1,'{snapshot}');
+          VALUES('child-exec','build','child','project','running',1,1,'{snapshot}');
         INSERT INTO jobs(id, execution_id, recipe_node_id, project_id, issue_id, status,
                          uri_segment, node_name, created_at, updated_at)
           VALUES('child-planner','child-exec','planner','project','child','running',
@@ -137,7 +137,7 @@ async fn seed_plan_gate_child(db: &LocalDb) {
     .await
     .unwrap();
 }
-/// A planbuild child parks at its plan gate — the planner's turn ends
+/// A build child parks at its plan gate — the planner's turn ends
 /// **Blocked** (plan present, unconfirmed, `user` confirm policy) — and the
 /// review-readiness hook must treat that transition as settling, minting a wake
 /// for the coordinator that actually resumes it.

@@ -1,12 +1,12 @@
 ---
 name: recipe-authoring
 bundles: [core]
-description: Use when writing or changing a recipe, when `build` or `planbuild` doesn't fit, when work should end in a report instead of a PR (measurements, experiments, investigations, audits), or when making a specific reporter from the pack `report` recipe.
+description: Use when writing or changing a recipe, when `build` or `chore` doesn't fit, when work should end in a report instead of a PR (measurements, experiments, investigations, audits), or when making a specific reporter from the pack `report` recipe.
 ---
 
 # Recipe authoring
 
-The trap that costs the most: **a recipe's terminal node decides what the work ends in, and prose cannot override it.** An issue filed on `build` or `planbuild` ends at a `pr` node, so its builder opens a pull request however firmly the description says not to. When the result of the work is knowledge (a measurement, an experiment, an investigation, an audit), file it on the pack recipe `report`, whose terminal is a `report` artifact node and which has no way to open a PR. If you notice the same constraint sentence recurring in your filings, the thing being worked around is a recipe you should write.
+The trap that costs the most: **a recipe's terminal node decides what the work ends in, and prose cannot override it.** An issue filed on `build` ends at a `pr` node, so its builder opens a pull request however firmly the description says not to. When the result of the work is knowledge (a measurement, an experiment, an investigation, an audit), file it on the pack recipe `report`, whose terminal is a `report` artifact node and which has no way to open a PR. If you notice the same constraint sentence recurring in your filings, the thing being worked around is a recipe you should write.
 
 Where a recipe lives, and which definition of a name is in force, is the library-definitions skill. In short: a project recipe is `.cairn/recipes/<id>.yaml` (listed at `cairn://p/<P>/recipes`), a workspace one is `~/.cairn/recipes/<id>.yaml`, and the pack recipes are listed at `cairn://recipes`. The id is the file name: letters, digits, `-` and `_`. A project recipe runs only once the operator has trusted the project.
 
@@ -14,7 +14,7 @@ Where a recipe lives, and which definition of a name is in force, is the library
 
 `report` is the pack's default for work that ends in an answer rather than a change. One `report` agent works the issue on its own branch and hands off a `report` artifact (`title`, and a markdown `body`: what was asked, what was measured or read, the evidence with links, the result, what remains open). The artifact's `confirmPolicy` is `user`, so the report waits to be accepted the way a plan does. The agent may run anything, write throwaway scripts and commit scripts and raw evidence to its branch so they stay reachable, but no PR opens. Read `cairn://recipes/report` for the whole file.
 
-Choose `report` over `planbuild` when nobody wants the branch merged: a measurement, a comparison, a question about how the system behaves, an audit or a survey. Choose `planbuild` (or `build`) when the work should land code. When an investigation is expected to end in a fix, file the investigation on `report` and the fix as its own issue once the report says what to change; one issue does not need to do both.
+Choose `report` over `build` when nobody wants the branch merged: a measurement, a comparison, a question about how the system behaves, an audit or a survey. Choose `build` when the work should land code: a planner reads the code and the filer confirms its plan before a builder implements it. Its exception is `chore`, for mechanical work whose method is already given by what prompted it (a version pin bump, a lint finding that names its fix, a mechanical rename); it skips the planner and the reviewer. When an investigation is expected to end in a fix, file the investigation on `report` and the fix as its own issue once the report says what to change; one issue does not need to do both.
 
 ## Making a specific reporter
 
@@ -80,7 +80,7 @@ Each node has an `id` (used only by the edges in this file; runtime ids differ, 
 - **`trigger`**: exactly one. `triggerType: manual`, `scope: issue`.
 - **`agent`**: `agent: <agent id>`, plus optionally `models` and `constraints` (below).
 - **`artifact`**: `artifactType: <name>` and a JSON Schema in `schema`. The name is the artifact's address, so the agent writes `cairn:~/report`. `confirmPolicy: user` makes the node wait for the operator to confirm the artifact; the default `auto` does not.
-- **`pr`**: the one way a recipe opens a pull request. Copy it from `src-tauri/packs/core/recipes/build.yaml`; its `inputSchema` is named `create-pr`.
+- **`pr`**: the one way a recipe opens a pull request. Copy it from `src-tauri/packs/core/recipes/chore.yaml`; its `inputSchema` is named `create-pr`.
 
 Edges join `<node id>@<handle>`: `control-out` to `control-in` is "run after", `context-out` to `context-in` is "receives the output of". An agent's terminal output is whatever its `context-out` edge points at, so each producing agent has one. A checkpoint (a command gate) and decision or condition nodes also exist; `docs/recipe-execution.md` documents them.
 

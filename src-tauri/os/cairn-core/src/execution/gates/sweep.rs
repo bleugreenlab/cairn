@@ -1324,7 +1324,7 @@ pub mod testing {
         NOW
     }
 
-    pub const RECIPE: &str = "build";
+    pub const RECIPE: &str = "chore";
 
     /// [`env`] over a database the caller has already migrated.
     pub async fn env_over(temp: tempfile::TempDir, db: Arc<LocalDb>) -> Env {
@@ -1333,16 +1333,30 @@ pub mod testing {
         std::fs::create_dir_all(config_dir.join("agents")).unwrap();
         std::fs::create_dir_all(config_dir.join("recipes")).unwrap();
         std::fs::create_dir_all(project_dir.join(".cairn/agents")).unwrap();
-        std::fs::write(
-            config_dir.join("recipes/build.yaml"),
-            include_str!("../../../../../packs/core/recipes/build.yaml"),
-        )
-        .unwrap();
-        std::fs::write(
-            config_dir.join("agents/build.md"),
-            include_str!("../../../../../packs/core/agents/build.md"),
-        )
-        .unwrap();
+        for (path, body) in [
+            (
+                "recipes/chore.yaml",
+                include_str!("../../../../../packs/core/recipes/chore.yaml"),
+            ),
+            (
+                "recipes/build.yaml",
+                include_str!("../../../../../packs/core/recipes/build.yaml"),
+            ),
+            (
+                "agents/build.md",
+                include_str!("../../../../../packs/core/agents/build.md"),
+            ),
+            (
+                "agents/planner.md",
+                include_str!("../../../../../packs/core/agents/planner.md"),
+            ),
+            (
+                "agents/pr-review.md",
+                include_str!("../../../../../packs/core/agents/pr-review.md"),
+            ),
+        ] {
+            std::fs::write(config_dir.join(path), body).unwrap();
+        }
 
         let mut seed = format!(
             "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)

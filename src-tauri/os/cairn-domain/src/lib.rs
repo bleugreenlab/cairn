@@ -49,6 +49,7 @@ pub use workspace::{
     AgySubscriptionTier, AppChannelConfig, ChannelInboundCapabilities, ChannelsConfig,
     DiscordChannelConfig, ExternalReplyMode, IMessageChannelConfig, MessageClassPolicy,
     OpenRouterRouting, OpenRouterSort, Settings, TelegramChannelConfig, UpdateSettings,
+    SHIPPED_DEFAULT_RECIPE,
 };
 
 // Project types

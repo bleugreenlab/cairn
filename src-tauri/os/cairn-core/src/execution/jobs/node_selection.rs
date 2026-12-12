@@ -535,7 +535,7 @@ pub(super) mod tests {
         };
         let snapshot = serde_json::json!({
             "recipe": {
-                "id": "planbuild", "name": "PlanBuild", "description": null, "trigger": "manual",
+                "id": "build", "name": "Build", "description": null, "trigger": "manual",
                 "nodes": nodes.iter().map(|(id, models, upstream)| {
                     let agent = if upstream.is_some() { "review" } else { "build" };
                     agent_node(id, agent, *models, *upstream)
@@ -567,7 +567,7 @@ pub(super) mod tests {
         .unwrap();
         db.execute(
             "INSERT INTO executions (id, recipe_id, project_id, status, started_at, snapshot)
-             VALUES ('x', 'planbuild', 'p', 'running', 1, ?1)",
+             VALUES ('x', 'build', 'p', 'running', 1, ?1)",
             params![snapshot.to_string()],
         )
         .await

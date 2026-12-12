@@ -3,11 +3,17 @@
 //! One rule: if no recipe is named, Cairn chooses. A named recipe is honoured
 //! exactly, never substituted. An unnamed one is answered by the recipe
 //! chooser installed in this seam, if one decides, else by the workspace
-//! setting `defaultRecipe`, else the start is refused naming that setting.
+//! setting `defaultRecipe`, else by the pack's planned recipe `build`
+//! (`Settings::default_recipe_id`).
+//!
+//! A recipe's former name ([`FORMER_RECIPE_NAMES`]) that no file answers is
+//! carried out as the recipe it names now, and the reply's first line says so
+//! (tenet 1463). The resolution row's `reason` records the name used, so how
+//! often a former name is still filed is a count over `recipe_resolutions`.
 //!
 //! Nothing is installed in the seam. The judgment thread installs a chooser
 //! only once it has measured one on the records every resolution leaves
-//! (`recipe_resolutions`, tenets 1222 and 1243); until then `defaultRecipe` is
+//! (`recipe_resolutions`, tenets 1222 and 1243); until then the default is
 //! the only answerer, and the reply says so. A chooser can also be installed
 //! in shadow, where its pick is recorded beside what ran without deciding
 //! anything, so it can be measured before it is trusted.
@@ -113,6 +119,49 @@ pub struct ChooserOpinion {
 
 const NAMED_BY_CREATOR: &str = "named by creator";
 const DEFAULT_SETTING: &str = "defaultRecipe setting";
+const DEFAULT_UNSET: &str = "defaultRecipe unset";
+
+/// Pack recipes renamed, as (former name, current name). From
+/// [`RECIPES_RENAMED_ON`] the planned recipe is `build` and the unplanned one
+/// `chore` (tenet 1526); the unplanned recipe's former name, `build`, cannot be
+/// redirected because it now names the planned one.
+pub const FORMER_RECIPE_NAMES: &[(&str, &str)] = &[("planbuild", "build")];
+
+/// The day the planned recipe took the name `build`.
+pub const RECIPES_RENAMED_ON: &str = "2026-12-11";
+
+/// The current name of a recipe filed under its former name, ignoring case.
+pub fn current_recipe_name(id: &str) -> Option<&'static str> {
+    FORMER_RECIPE_NAMES
+        .iter()
+        .find(|(former, _)| former.eq_ignore_ascii_case(id.trim()))
+        .map(|(_, current)| *current)
+}
+
+/// The recipe a filing named, resolved to its file's id. `former_name` is the
+/// name the filer used when it was a former name carried to `id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FiledRecipe {
+    pub id: String,
+    pub former_name: Option<String>,
+}
+
+impl FiledRecipe {
+    pub fn named(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            former_name: None,
+        }
+    }
+}
+
+/// The default an unnamed start falls back to, and whether the workspace set
+/// it or it is the shipped one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultRecipe {
+    pub id: String,
+    pub set: bool,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecipeResolution {
@@ -127,9 +176,26 @@ pub struct RecipeResolution {
     /// Sorted by id.
     pub candidates: Vec<RecipeCandidate>,
     pub candidates_hash: String,
+    /// The former name the filer or `defaultRecipe` used, carried to `recipe`.
+    pub former_name: Option<String>,
 }
 
 impl RecipeResolution {
+    /// The reply's opening line when a former name was carried to its current
+    /// recipe; `None` otherwise.
+    pub fn renamed_line(&self) -> Option<String> {
+        let former = self.former_name.as_deref()?;
+        let whose = match self.source {
+            RecipeSource::Named => "",
+            _ => ", which the workspace setting defaultRecipe still names",
+        };
+        Some(format!(
+            "Filed on `{}`: `{former}` is its former name{whose} (since {RECIPES_RENAMED_ON} the \
+             planned recipe is `build`; the unplanned one is `chore`).",
+            self.recipe
+        ))
+    }
+
     /// The reply's first line: the recipe, and what decided it.
     pub fn line(&self) -> String {
         let why = match self.source {
@@ -164,7 +230,7 @@ impl RecipeResolution {
 ///
 /// Two rules decide what counts:
 /// - any `pr` node publishes a PR when its step runs, whatever follows it
-///   (planbuild reviews after its PR opens);
+///   (build reviews after its PR opens);
 /// - an artifact is a handoff only when nothing leaves it and some step writes
 ///   it through its `context-out` (an intermediate artifact that feeds a later
 ///   step, a living doc, or a literal input is not a handoff).
@@ -281,13 +347,14 @@ fn opinion_of(verdict: ChooserVerdict, candidates: &[RecipeCandidate]) -> Choose
 ///
 /// `named` is the creator's recipe already resolved to its file's id;
 /// `verdict` is the installed chooser's answer and whether it decides;
-/// `default_loads` turns the `defaultRecipe` id into the id of a recipe that
-/// starts in this project, or says why it does not.
+/// `default_loads` turns the default's id into the id of a recipe that
+/// starts in this project (a former name to its current recipe), or says why
+/// it does not.
 fn settle(
-    named: Option<String>,
+    named: Option<FiledRecipe>,
     mut candidates: Vec<RecipeCandidate>,
     verdict: Option<(ChooserVerdict, bool)>,
-    default: Option<String>,
+    default: DefaultRecipe,
     default_loads: impl FnOnce(&str) -> Result<String, String>,
 ) -> Result<RecipeResolution, String> {
     candidates.sort_by(|a, b| a.id.cmp(&b.id));
@@ -306,16 +373,23 @@ fn settle(
             chooser: chooser.clone(),
             candidates,
             candidates_hash: candidates_hash.clone(),
+            former_name: None,
         }
     };
 
-    if let Some(recipe) = named {
-        return Ok(resolution(
-            recipe,
+    if let Some(named) = named {
+        let reason = match &named.former_name {
+            Some(former) => format!("named `{former}`, the former name of `{}`", named.id),
+            None => "named".to_string(),
+        };
+        let mut named_resolution = resolution(
+            named.id,
             RecipeSource::Named,
-            "named".to_string(),
+            reason,
             NAMED_BY_CREATOR.to_string(),
-        ));
+        );
+        named_resolution.former_name = named.former_name;
+        return Ok(named_resolution);
     }
     if let Some(opinion) = chooser.as_ref().filter(|_| decides) {
         if let Some(recipe) = &opinion.recipe {
@@ -333,39 +407,46 @@ fn settle(
         .as_ref()
         .filter(|opinion| decides && opinion.recipe.is_none())
         .map(|opinion| opinion.reason.clone());
-    let Some(default) = default else {
-        let after = abstained
-            .as_deref()
-            .map(|reason| format!(" (the recipe chooser abstained: {reason})"))
-            .unwrap_or_default();
-        return Err(format!(
-            "No recipe named and no default to choose with{after}: set the workspace setting \
-             defaultRecipe (a recipe id) or name a recipe. Recipes here: {}",
-            ids(&candidates)
-        ));
-    };
-    let recipe = default_loads(&default).map_err(|why| {
+    let recipe = default_loads(&default.id).map_err(|why| {
+        let id = &default.id;
+        let fix = if default.set {
+            "Set defaultRecipe to a recipe that starts in this project, or name a recipe"
+        } else {
+            "defaultRecipe is unset, so this is the pack's planned recipe; set defaultRecipe to \
+             a recipe that starts in this project, or name a recipe"
+        };
         format!(
-            "The workspace setting defaultRecipe names '{default}', which cannot start here: \
-             {why}. Set defaultRecipe to a recipe that starts in this project, or name a \
-             recipe. Recipes here: {}",
+            "The default recipe '{id}' cannot start here: {why}. {fix}. Recipes here: {}",
             ids(&candidates)
         )
     })?;
+    let former_name = current_recipe_name(&default.id)
+        .filter(|current| recipe == *current)
+        .map(|_| default.id.clone());
     let (source, reason) = match &abstained {
         Some(_) => (
             RecipeSource::DefaultAfterAbstain,
-            "workspace default after the chooser abstained",
+            "workspace default after the chooser abstained".to_string(),
         ),
-        None => (RecipeSource::WorkspaceDefault, "workspace default"),
+        None => (
+            RecipeSource::WorkspaceDefault,
+            "workspace default".to_string(),
+        ),
     };
-    let mut defaulted = resolution(
-        recipe,
-        source,
-        reason.to_string(),
-        DEFAULT_SETTING.to_string(),
-    );
+    let reason = match &former_name {
+        Some(former) => {
+            format!("{reason}; defaultRecipe names `{former}`, the former name of `{recipe}`")
+        }
+        None => reason,
+    };
+    let measured_by = if default.set {
+        DEFAULT_SETTING
+    } else {
+        DEFAULT_UNSET
+    };
+    let mut defaulted = resolution(recipe, source, reason, measured_by.to_string());
     defaulted.abstain_reason = abstained;
+    defaulted.former_name = former_name;
     Ok(defaulted)
 }
 
@@ -410,12 +491,18 @@ pub(crate) async fn resolve_execution_recipe(
         Some(_) => None,
         None => Some(crate::execution::recipe::project_source_for_recipe(orch, project_id).await?),
     };
-    let default = orch.get_settings().default_recipe;
+    let settings = orch.get_settings();
+    let default = DefaultRecipe {
+        id: settings.default_recipe_id().to_string(),
+        set: settings.default_recipe.is_some(),
+    };
     settle(named, candidates, verdict, default, |id| {
         let source = source
             .as_ref()
             .ok_or_else(|| format!("project {project_id} has no resolved config source"))?;
-        crate::execution::recipe::get_selected_recipe(&orch.config_dir, source, id)
+        let roots = crate::config::library_roots::roots(&orch.config_dir, Some(source));
+        let (id, _) = crate::execution::recipe::carry_former_name(&roots, id)?;
+        crate::execution::recipe::get_selected_recipe(&orch.config_dir, source, &id)
             .map(|recipe| recipe.id)
     })
 }
@@ -811,6 +898,7 @@ async fn stored_resolution_line(
         chooser: None,
         candidates: Vec::new(),
         candidates_hash: String::new(),
+        former_name: None,
     };
     let by = match row.opt_text(7).ok().flatten() {
         Some(uri) => format!("{} {uri}", row.text(6).ok()?),
@@ -845,8 +933,8 @@ mod tests {
     }
     fn candidates() -> Vec<RecipeCandidate> {
         vec![
-            candidate("planbuild", "plan, then build"),
-            candidate("build", "build it"),
+            candidate("build", "plan, then build"),
+            candidate("chore", "build it"),
         ]
     }
     fn pick(recipe: &str) -> ChooserVerdict {
@@ -857,6 +945,18 @@ mod tests {
             measured_by: "decide:qwen@v1".to_string(),
         }
     }
+    fn set(id: &str) -> DefaultRecipe {
+        DefaultRecipe {
+            id: id.to_string(),
+            set: true,
+        }
+    }
+    fn unset() -> DefaultRecipe {
+        DefaultRecipe {
+            id: "build".to_string(),
+            set: false,
+        }
+    }
     fn abstain() -> ChooserVerdict {
         ChooserVerdict::Abstain {
             measured_by: "decide:qwen@v1".to_string(),
@@ -865,7 +965,7 @@ mod tests {
     }
     #[test]
     fn a_default_that_does_not_load_refuses_naming_the_setting_and_the_id() {
-        settle(None, candidates(), None, Some("gone".into()), |_| {
+        settle(None, candidates(), None, set("gone"), |_| {
             Err("Recipe not found: gone".to_string())
         })
         .unwrap_err();
@@ -875,12 +975,12 @@ mod tests {
         let resolved = settle(
             None,
             candidates(),
-            Some((pick("planbuild"), true)),
-            Some("build".into()),
+            Some((pick("build"), true)),
+            set("chore"),
             loads,
         )
         .unwrap();
-        assert_eq!(resolved.recipe, "planbuild");
+        assert_eq!(resolved.recipe, "build");
         assert_eq!(resolved.source, RecipeSource::Chosen);
         assert_eq!(resolved.measured_by, "decide:qwen@v1");
         assert_eq!(resolved.confidence, Some(0.82));
@@ -891,7 +991,7 @@ mod tests {
             None,
             candidates(),
             Some((abstain(), true)),
-            Some("build".into()),
+            set("chore"),
             loads,
         )
         .unwrap();
@@ -907,11 +1007,11 @@ mod tests {
             None,
             candidates(),
             Some((pick("setup"), true)),
-            Some("build".into()),
+            set("chore"),
             loads,
         )
         .unwrap();
-        assert_eq!(resolved.recipe, "build");
+        assert_eq!(resolved.recipe, "chore");
         assert_eq!(resolved.source, RecipeSource::DefaultAfterAbstain);
         let opinion = resolved.chooser.unwrap();
         assert_eq!(opinion.recipe, None);
@@ -924,31 +1024,31 @@ mod tests {
         let unnamed = settle(
             None,
             candidates(),
-            Some((pick("planbuild"), false)),
-            Some("build".into()),
+            Some((pick("build"), false)),
+            set("chore"),
             loads,
         )
         .unwrap();
-        assert_eq!(unnamed.recipe, "build");
+        assert_eq!(unnamed.recipe, "chore");
         assert_eq!(unnamed.source, RecipeSource::WorkspaceDefault);
         assert_eq!(
             unnamed.chooser.as_ref().unwrap().recipe.as_deref(),
-            Some("planbuild")
+            Some("build")
         );
 
         let named = settle(
-            Some("build".into()),
+            Some(FiledRecipe::named("chore")),
             candidates(),
-            Some((pick("planbuild"), true)),
-            None,
+            Some((pick("build"), true)),
+            unset(),
             loads,
         )
         .unwrap();
-        assert_eq!(named.recipe, "build");
+        assert_eq!(named.recipe, "chore");
         assert_eq!(named.source, RecipeSource::Named);
         assert_eq!(
             named.chooser.as_ref().unwrap().recipe.as_deref(),
-            Some("planbuild")
+            Some("build")
         );
     }
     #[test]
@@ -959,5 +1059,29 @@ mod tests {
         let mut edited = candidates();
         edited[0].description = Some("plan, then build, then review".into());
         assert_ne!(candidates_hash(&candidates()), candidates_hash(&edited));
+    }
+    /// A default that is a former recipe name loads as its current recipe; the
+    /// row's reason records the name, and the reply opens with the mapping.
+    #[test]
+    fn a_former_name_as_default_is_carried_to_its_current_recipe_and_said() {
+        let resolved = settle(None, candidates(), None, set("PlanBuild"), |id| {
+            Ok(current_recipe_name(id).unwrap_or(id).to_string())
+        })
+        .unwrap();
+        assert_eq!(resolved.recipe, "build");
+        assert_eq!(resolved.former_name.as_deref(), Some("PlanBuild"));
+        assert!(resolved
+            .reason
+            .contains("`PlanBuild`, the former name of `build`"));
+        assert!(resolved
+            .renamed_line()
+            .unwrap()
+            .starts_with("Filed on `build`: `PlanBuild` is its former name, which the workspace setting defaultRecipe still names"));
+
+        // Unset, the default is the planned recipe and says it was not set.
+        let shipped = settle(None, candidates(), None, unset(), loads).unwrap();
+        assert_eq!(shipped.recipe, "build");
+        assert_eq!(shipped.measured_by, "defaultRecipe unset");
+        assert_eq!(shipped.renamed_line(), None);
     }
 }

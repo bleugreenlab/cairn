@@ -5,7 +5,7 @@ description: >-
   One agent works a question, a measurement, or an investigation and ends in a
   report artifact that waits for confirmation. It may run things and commit
   scripts and evidence to its own branch, but it never opens a PR. File work
-  whose result is knowledge here rather than on planbuild.
+  whose result is knowledge here rather than on build.
 trigger: manual
 nodes:
 - id: trigger-1

@@ -114,7 +114,7 @@ mod tests {
     use std::collections::HashMap;
 
     const COORDINATOR_YAML: &str = include_str!("../../../packs/core/recipes/coordinator.yaml");
-    const BUILD_YAML: &str = include_str!("../../../packs/core/recipes/build.yaml");
+    const CHORE_YAML: &str = include_str!("../../../packs/core/recipes/chore.yaml");
 
     fn snapshot_from_yaml(yaml: &str) -> (ExecutionSnapshot, Vec<BranchTarget>) {
         let recipe = RecipeFile::from_yaml(yaml)
@@ -256,7 +256,7 @@ mod tests {
 
         // A recipe whose file omits `branchTargets` is untouched: unnamed still
         // means `new`, and `new` is still the identity transform.
-        let (mut build, build_declared) = snapshot_from_yaml(BUILD_YAML);
+        let (mut build, build_declared) = snapshot_from_yaml(CHORE_YAML);
         apply_branch_target(&mut build, None, &build_declared).unwrap();
         assert_eq!(build.branch_target, BranchTarget::New);
         assert!(

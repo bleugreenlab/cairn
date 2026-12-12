@@ -781,6 +781,9 @@ mod tests {
         assert_eq!(count(&db, "issues").await, 1);
         assert_eq!(count(&db, "comments").await, 1);
         assert_eq!(count(&db, "main_incidents").await, 1);
+        // The store files the incident only; which recipe fixes it is the
+        // owning thread's to choose.
+        assert_eq!(count(&db, "executions").await, 0);
     }
 
     #[tokio::test]

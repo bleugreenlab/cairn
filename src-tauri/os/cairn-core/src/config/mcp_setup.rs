@@ -138,7 +138,7 @@ mod tests {
             )
         };
         let a = for_run("cairn://p/cairn/1/1/planner/task/agent-spawn");
-        let b = for_run("cairn://p/cairn/1/1/planner/task/planbuild-recipe");
+        let b = for_run("cairn://p/cairn/1/1/planner/task/build-recipe");
         assert_ne!(
             cairn_servers(&a).codex_config_overrides(),
             cairn_servers(&b).codex_config_overrides()

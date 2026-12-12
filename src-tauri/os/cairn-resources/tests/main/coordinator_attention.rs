@@ -98,13 +98,13 @@ async fn seed_thread_and_unparented_issue(db: &LocalDb, root: &std::path::Path) 
     .unwrap();
 }
 
-/// The bundled planbuild recipe and the agents it names, so the filing runs
+/// The bundled build recipe and the agents it names, so the filing runs
 /// the recipe a real thread would start.
-fn install_planbuild(temp: &TempDir) {
+fn install_build(temp: &TempDir) {
     let config = temp.path().join("config");
     std::fs::write(
-        config.join("recipes/planbuild.yaml"),
-        include_str!("../../../../packs/core/recipes/planbuild.yaml"),
+        config.join("recipes/build.yaml"),
+        include_str!("../../../../packs/core/recipes/build.yaml"),
     )
     .unwrap();
     for (name, body) in [
@@ -140,7 +140,7 @@ async fn write_as(orch: &Orchestrator, run_id: &str, changes: serde_json::Value)
     dispatch_tool(orch, &request).await.into_inner().content
 }
 
-/// Report 302 (arb/37): a thread started planbuild on an issue that hung from
+/// Report 302 (arb/37): a thread started build on an issue that hung from
 /// nothing, so no watcher existed, the plan gate minted no wake, and the issue
 /// sat ten hours on a confirmation nobody was told about. The thread's filing
 /// now adopts the issue, so the gate reaches the thread that asked for the
@@ -151,7 +151,7 @@ async fn a_thread_filing_on_an_unparented_issue_hears_its_plan_gate() {
     seed_thread_and_unparented_issue(&db, temp.path()).await;
     let db = Arc::new(db);
     let (orch, recorder) = orchestrator(&temp, db.clone());
-    install_planbuild(&temp);
+    install_build(&temp);
 
     // The thread's own live run files the work through the write dispatcher.
     let filed = write_as(
@@ -160,7 +160,7 @@ async fn a_thread_filing_on_an_unparented_issue_hears_its_plan_gate() {
         serde_json::json!([{
             "target": format!("{ADOPTED_URI}/executions"),
             "mode": "append",
-            "payload": { "recipe": "planbuild" },
+            "payload": { "recipe": "build" },
         }]),
     )
     .await;
@@ -191,7 +191,7 @@ async fn a_thread_filing_on_an_unparented_issue_hears_its_plan_gate() {
     {
         Some(planner) => planner,
         None => panic!(
-            "the planbuild execution has its planner; its jobs are {:?}",
+            "the build execution has its planner; its jobs are {:?}",
             text(
                 &db,
                 "SELECT group_concat(j.id || ':' || COALESCE(j.recipe_node_id, '-') || ':' ||
@@ -262,7 +262,7 @@ async fn a_thread_filing_on_an_unparented_issue_hears_its_plan_gate() {
     assert_eq!(
         common::scalar_text_by_id(&db, "SELECT status FROM jobs WHERE id=?1", &planner).await,
         Some("blocked".to_string()),
-        "the unconfirmed plan under planbuild's user gate holds the planner"
+        "the unconfirmed plan under build's user gate holds the planner"
     );
     assert_eq!(
         common::scalar_text_by_id(

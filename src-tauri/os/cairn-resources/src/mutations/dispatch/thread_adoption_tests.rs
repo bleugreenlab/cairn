@@ -77,7 +77,7 @@ async fn executions_of(env: &Env, number: i32) -> i64 {
 }
 
 fn build() -> Value {
-    json!({"recipe": "build"})
+    json!({"recipe": "chore"})
 }
 
 /// Nothing but a same-project thread's filing on an unparented issue adopts:
@@ -178,7 +178,7 @@ async fn a_preview_or_a_refused_filing_adopts_nothing() {
         &env,
         Some(ALPHA),
         210,
-        json!({"recipe": "build", "lifecycle": "sideways"}),
+        json!({"recipe": "chore", "lifecycle": "sideways"}),
     )
     .await
     .unwrap_err();
@@ -188,7 +188,7 @@ async fn a_preview_or_a_refused_filing_adopts_nothing() {
         &env,
         Some(ALPHA),
         210,
-        json!({"recipe": "build", "branch": "base"}),
+        json!({"recipe": "chore", "branch": "base"}),
     )
     .await
     .unwrap_err();
@@ -212,7 +212,7 @@ async fn a_start_refused_after_adoption_keeps_the_parent_and_says_so() {
         &env,
         Some(ALPHA),
         210,
-        json!({"recipe": "build",
+        json!({"recipe": "chore",
                "after": [{"fact": "issue_resolution", "issue": "cairn://p/prj/210", "resolution": "merged"}]}),
     )
     .await

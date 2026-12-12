@@ -1,6 +1,6 @@
 //! Who may confirm a gated artifact, through the real `write` dispatcher.
 //!
-//! Issue `cfa/1` runs the bundled planbuild recipe: its planner holds an
+//! Issue `cfa/1` runs the bundled build recipe: its planner holds an
 //! unconfirmed `plan`, the planner has a delegated task, and the builder is a
 //! sibling node on the same issue. Around it sit thread `design` (the child's
 //! filing parent in most cases), an unrelated thread `other`, and, for the
@@ -24,13 +24,11 @@ use serde_json::json;
 
 const PLAN_URI: &str = "cairn://p/cfa/1/1/planner/plan";
 
-/// The bundled planbuild recipe as `exec-1`'s snapshot, plus the imported
+/// The bundled build recipe as `exec-1`'s snapshot, plus the imported
 /// node id of each agent keyed by agent config.
-fn planbuild_snapshot() -> (String, HashMap<String, String>) {
-    let file = RecipeFile::from_yaml(include_str!(
-        "../../../../packs/core/recipes/planbuild.yaml"
-    ))
-    .expect("planbuild parses");
+fn build_snapshot() -> (String, HashMap<String, String>) {
+    let file = RecipeFile::from_yaml(include_str!("../../../../packs/core/recipes/build.yaml"))
+        .expect("build parses");
     let recipe = file.into_recipe(None, Some("p-cfa".to_string()));
     let agents = recipe
         .nodes
@@ -135,7 +133,7 @@ fn node_sql(
 }
 
 async fn seed(db: &LocalDb, filing: Filing) {
-    let (snapshot, agents) = planbuild_snapshot();
+    let (snapshot, agents) = build_snapshot();
     let mut sql = String::from(
         "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
            VALUES ('p-cfa', 'default', 'Confirm', 'cfa', '/tmp/cfa', 1, 1);",
@@ -167,7 +165,7 @@ async fn seed(db: &LocalDb, filing: Filing) {
     ));
     sql.push_str(&format!(
         "INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot)
-           VALUES ('exec-1', 'planbuild', 'i-1', 'p-cfa', 'running', 1, 1, '{}');",
+           VALUES ('exec-1', 'build', 'i-1', 'p-cfa', 'running', 1, 1, '{}');",
         snapshot.replace('\'', "''"),
     ));
     sql.push_str(&node_sql(

@@ -22,6 +22,8 @@ pub use run_failures::record_run_failure_conn;
 mod cursor_open_bench;
 #[cfg(test)]
 mod queue_metrics_sql_tests;
+#[cfg(test)]
+mod recipe_rename_migration_tests;
 mod runtime_admission;
 mod search_index;
 #[cfg(any(test, feature = "test-utils"))]

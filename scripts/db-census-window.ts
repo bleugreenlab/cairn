@@ -266,6 +266,11 @@ export function validateConsumer(c: Config) {
     requireThat(/^[0-9]{10}$/.test(a[4]), "retention-archive clock must be unix seconds");
     requireThat(/^[0-9]+$/.test(a[5]) && Number(a[5]) >= 1 && Number(a[5]) <= RETENTION_ARCHIVE_MAX_S, `retention-archive seconds must be 1 to ${RETENTION_ARCHIVE_MAX_S}`);
     requireThat(isAbsolute(a[6]) && !inside(resolve(a[6]), c.root) && !inside(resolve(a[6]), c.source) && !inside(resolve(a[6]), resolve(a[3])), "retention-archive report must be outside the clone root, source and archive");
+  } else if (c.kind === "migration") {
+    // retention_clone migration-clone {clone} NAME: one named pending migration,
+    // timed as at boot with the log's growth. It writes only the clone.
+    const a = c.command;
+    requireThat(a.length === 4 && isAbsolute(a[0]) && basename(a[0]) === "retention_clone" && existsSync(a[0]) && a[1] === "migration-clone" && a[2] === "{clone}" && /^[A-Za-z0-9_]+$/.test(a[3]), "migration requires the prebuilt retention_clone migration-clone {clone} NAME");
   } else if (c.kind === "preview-seed") {
     // cairn-orch preview-seed --source {clone} --out SEED: a branch preview's
     // sanitized seed (docs/previews.md), copied by main's own runner binary.
@@ -274,7 +279,7 @@ export function validateConsumer(c: Config) {
     requireThat(a.length === 6 && isAbsolute(a[0]) && basename(a[0]) === "cairn-orch" && existsSync(a[0]) && a[1] === "preview-seed" && a[2] === "--source" && a[3] === "{clone}" && a[4] === "--out", "preview-seed requires the prebuilt cairn-orch preview-seed --source {clone} --out SEED");
     const out = resolve(a[5]);
     requireThat(isAbsolute(a[5]) && !existsSync(out) && !inside(out, c.root) && !inside(out, c.source), "preview-seed output must be a new directory outside the clone root and source");
-  } else throw new Error("--kind must be review-load, issue-projection, execution-placement, census, retention-archive or preview-seed");
+  } else throw new Error("--kind must be review-load, issue-projection, execution-placement, census, retention-archive, migration or preview-seed");
 }
 
 /** The longest packed-history rehearsal: the window's 900 s, less its 60 s

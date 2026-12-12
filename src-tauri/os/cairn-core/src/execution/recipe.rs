@@ -1751,25 +1751,26 @@ async fn insert_execution(db: Arc<LocalDb>, execution: NewExecution) -> Result<(
 /// The recipe id a filing names, as its launch will resolve it.
 ///
 /// The id of the file [`crate::config::recipes::get_recipe`] loads for it in
-/// this project, which is what the launch snapshots: `PlanBuild` comes
-/// back as the file's own `planbuild`. A path, a file name, or anything
+/// this project, which is what the launch snapshots: `Chore` comes
+/// back as the file's own `chore`. A path, a file name, or anything
 /// else that is not a recipe id is refused here, naming the canonical id when
-/// one resolves. A plain id no file answers to comes back as named, and the
-/// launch then refuses it as not found. The launch is handed this id, so a
-/// filing's result names the recipe the file declares, not the caller's
-/// spelling.
+/// one resolves. A former recipe name no file answers to comes back as the
+/// recipe it names now, carrying the name the filer used
+/// ([`crate::execution::recipe_resolution::FORMER_RECIPE_NAMES`]). Any other
+/// plain id no file answers to comes back as named, and the launch then
+/// refuses it as not found. The launch is handed this id, so a filing's result
+/// names the recipe the file declares, not the caller's spelling.
 pub(crate) async fn resolve_filed_recipe_id(
     orch: &Orchestrator,
     project_id: &str,
     recipe: Option<&str>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<crate::execution::recipe_resolution::FiledRecipe>, String> {
+    use crate::execution::recipe_resolution::FiledRecipe;
     let Some(recipe) = recipe.map(str::trim).filter(|recipe| !recipe.is_empty()) else {
         return Ok(None);
     };
-    let resolved = crate::config::recipes::get_recipe(
-        &orch.library_roots_async(Some(project_id)).await?,
-        recipe,
-    )?;
+    let roots = orch.library_roots_async(Some(project_id)).await?;
+    let resolved = crate::config::recipes::get_recipe(&roots, recipe)?;
     // A pack-pinned address names one pack's recipe; its stem would let the
     // launch resolve whatever stands in front of it.
     if resolved.is_some()
@@ -1781,12 +1782,30 @@ pub(crate) async fn resolve_filed_recipe_id(
             Ok(cairn_config::library::LibraryRef::Pack { .. })
         )
     {
-        return Ok(Some(recipe.to_string()));
+        return Ok(Some(FiledRecipe::named(recipe)));
     }
-    Ok(Some(resolved.map_or_else(
-        || recipe.to_string(),
-        |file_recipe| file_recipe.recipe.id,
-    )))
+    let (id, former_name) = carry_former_name(&roots, recipe)?;
+    Ok(Some(FiledRecipe { id, former_name }))
+}
+
+/// The recipe id `id` loads as, and the former name it was carried from. A
+/// former recipe name is carried to the recipe it names now only when no file
+/// answers it: a definition of that name, disabled or not, is never swapped
+/// for another graph, and the caller's selection checks then apply to it. The
+/// one redirect path for a named filing and for `defaultRecipe`.
+pub(crate) fn carry_former_name(
+    roots: &LibraryRoots,
+    id: &str,
+) -> Result<(String, Option<String>), String> {
+    if let Some(file_recipe) = crate::config::recipes::get_recipe(roots, id)? {
+        return Ok((file_recipe.recipe.id, None));
+    }
+    if let Some(current) = crate::execution::recipe_resolution::current_recipe_name(id) {
+        if let Some(file_recipe) = crate::config::recipes::get_recipe(roots, current)? {
+            return Ok((file_recipe.recipe.id, Some(id.to_string())));
+        }
+    }
+    Ok((id.to_string(), None))
 }
 
 /// Fail-closed resolve of a project's owning database. Used at execution-start
@@ -1892,6 +1911,35 @@ fn load_all_skills(roots: &LibraryRoots) -> std::collections::HashMap<String, Sk
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A former name is carried only when no file answers it; a definition of
+    /// that name stands, so a disabled one is refused by selection rather than
+    /// swapped for `build`.
+    #[test]
+    fn a_former_name_is_carried_only_when_no_file_answers_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let config_dir = temp.path();
+        std::fs::create_dir_all(config_dir.join("recipes")).unwrap();
+        std::fs::write(
+            config_dir.join("recipes/build.yaml"),
+            include_str!("../../../../packs/core/recipes/build.yaml"),
+        )
+        .unwrap();
+        let roots = LibraryRoots::workspace(config_dir);
+        assert_eq!(
+            carry_former_name(&roots, "PlanBuild").unwrap(),
+            ("build".to_string(), Some("PlanBuild".to_string()))
+        );
+        std::fs::write(
+            config_dir.join("recipes/planbuild.yaml"),
+            include_str!("../../../../packs/core/recipes/chore.yaml"),
+        )
+        .unwrap();
+        assert_eq!(
+            carry_former_name(&roots, "planbuild").unwrap(),
+            ("planbuild".to_string(), None)
+        );
+    }
     use crate::execution::model_selection::tests::{run_entries, windows};
     use crate::models::{AgentNodeConfig, Model, NodePosition, RecipeEdge, RecipeTrigger};
     use cairn_config::allotment::NodeConstraints;

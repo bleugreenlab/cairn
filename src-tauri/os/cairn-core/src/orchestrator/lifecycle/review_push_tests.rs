@@ -17,7 +17,7 @@ use cairn_db::turso::Value;
 use std::sync::Arc;
 
 const ISSUE_URI: &str = "cairn://p/prj/7";
-const PLANBUILD_YAML: &str = include_str!("../../../../../packs/core/recipes/planbuild.yaml");
+const BUILD_YAML: &str = include_str!("../../../../../packs/core/recipes/build.yaml");
 const REVIEW_KEY: &str = "review:cairn://p/prj/7";
 
 async fn test_db() -> LocalDb {
@@ -120,7 +120,7 @@ async fn waiting_on_a_dormant_pr_owners_verdictless_review_lanes_arms_its_wave()
     use crate::execution::checks_status::NodeCheckState;
     let db = test_db().await;
     seed(&db, "initial").await;
-    attach_planbuild_topology(&db, "j-prod", NodeRole::Builder).await;
+    attach_build_topology(&db, "j-prod", NodeRole::Builder).await;
     let orch = test_orchestrator(db);
 
     let snapshot = waited_on_lanes(&[
@@ -143,7 +143,7 @@ async fn waiting_on_a_verdictless_write_lane_arms_nothing() {
     use crate::execution::checks_status::NodeCheckState;
     let db = test_db().await;
     seed(&db, "initial").await;
-    attach_planbuild_topology(&db, "j-prod", NodeRole::Builder).await;
+    attach_build_topology(&db, "j-prod", NodeRole::Builder).await;
     let orch = test_orchestrator(db);
 
     let snapshot = waited_on_lanes(&[
@@ -658,7 +658,7 @@ async fn startup_respawns_only_the_waves_a_restart_interrupted_and_resets_nothin
     {
         let db = test_db().await;
         seed(&db, "initial").await;
-        attach_planbuild_topology(&db, "j-prod", NodeRole::Builder).await;
+        attach_build_topology(&db, "j-prod", NodeRole::Builder).await;
         if prepared {
             db.execute_script(
                 "UPDATE turns SET state='running' WHERE id='t-prod';
@@ -789,14 +789,14 @@ pub(super) enum NodeRole {
     Review,
 }
 
-/// Give execution `e-rev` the bundled PlanBuild snapshot and bind `job_id` to
+/// Give execution `e-rev` the bundled Build snapshot and bind `job_id` to
 /// one of its nodes. Only the turn-end-cadence tests need it: a live DAG makes
 /// the issue non-quiescent (its other nodes have no jobs in this fixture), which
 /// is the correct answer for a real execution but not what the review-push
 /// tests around it are modelling.
-pub(super) async fn attach_planbuild_topology(db: &LocalDb, job_id: &str, role: NodeRole) {
-    let recipe = crate::models::RecipeFile::from_yaml(PLANBUILD_YAML)
-        .expect("bundled planbuild recipe parses")
+pub(super) async fn attach_build_topology(db: &LocalDb, job_id: &str, role: NodeRole) {
+    let recipe = crate::models::RecipeFile::from_yaml(BUILD_YAML)
+        .expect("bundled build recipe parses")
         .into_recipe(Some("default".to_string()), None);
     // `into_recipe` reassigns node ids, so nodes are keyed by agent config.
     let node_id = |agent: &str| {
@@ -809,7 +809,7 @@ pub(super) async fn attach_planbuild_topology(db: &LocalDb, job_id: &str, role: 
                     .and_then(|c| c.agent_config_id.as_deref())
                     == Some(agent)
             })
-            .unwrap_or_else(|| panic!("planbuild has an agent node for '{agent}'"))
+            .unwrap_or_else(|| panic!("build has an agent node for '{agent}'"))
             .id
             .clone()
     };
@@ -2187,7 +2187,7 @@ async fn branch_advance_cancels_the_in_flight_review_suite() {
 async fn a_base_replay_that_keeps_the_patch_keeps_the_wave_and_a_commit_withdraws_it() {
     let db = test_db().await;
     seed(&db, "initial").await;
-    attach_planbuild_topology(&db, "j-prod", NodeRole::Builder).await;
+    attach_build_topology(&db, "j-prod", NodeRole::Builder).await;
     let orch = test_orchestrator(db);
     let kept = crate::execution::checks::BranchAdvance::BaseReplay {
         comparison: crate::orchestrator::base_advance::ReplayComparison::Unchanged,
@@ -2225,7 +2225,7 @@ async fn a_base_replay_that_keeps_the_patch_keeps_the_wave_and_a_commit_withdraw
         // the slot for the rest of its test.
         let db = test_db().await;
         seed(&db, "initial").await;
-        attach_planbuild_topology(&db, "j-prod", NodeRole::Builder).await;
+        attach_build_topology(&db, "j-prod", NodeRole::Builder).await;
         let orch = test_orchestrator(db);
         let wave = orch
             .try_begin_turn_end_checks("j-prod", "a-withdrawn")
@@ -2256,7 +2256,7 @@ async fn unreadable_replay_keeps_the_wave_until_a_later_changed_comparison() {
     use crate::orchestrator::base_advance::ReplayComparison;
     let db = test_db().await;
     seed(&db, "initial").await;
-    attach_planbuild_topology(&db, "j-prod", NodeRole::Builder).await;
+    attach_build_topology(&db, "j-prod", NodeRole::Builder).await;
     let orch = test_orchestrator(db);
     let wave = orch
         .try_begin_turn_end_checks("j-prod", "a-unreadable")
@@ -2444,7 +2444,7 @@ fn wave_scheduled(orch: &Orchestrator, job_id: &str) -> bool {
 async fn a_delegated_sub_agents_turn_end_schedules_no_review_wave() {
     let db = test_db().await;
     seed(&db, "initial").await;
-    attach_planbuild_topology(&db, "j-prod", NodeRole::Builder).await;
+    attach_build_topology(&db, "j-prod", NodeRole::Builder).await;
     db.execute_script(
         "INSERT INTO jobs(id, execution_id, parent_job_id, project_id, issue_id, status,
                           uri_segment, node_name, branch, task_index, created_at, updated_at)
@@ -2482,7 +2482,7 @@ async fn only_the_node_whose_branch_ships_runs_the_review_cadence() {
     ] {
         let db = test_db().await;
         seed(&db, "initial").await;
-        attach_planbuild_topology(&db, "j-prod", role).await;
+        attach_build_topology(&db, "j-prod", role).await;
         let orch = test_orchestrator(db);
 
         spawn_turn_end_checks(&orch, "j-prod", None);
@@ -2502,7 +2502,7 @@ async fn only_the_node_whose_branch_ships_runs_the_review_cadence() {
 async fn startup_rearm_recovers_the_wake_for_a_gated_job_that_ships_no_pr() {
     let db = test_db().await;
     seed(&db, "initial").await;
-    attach_planbuild_topology(&db, "j-prod", NodeRole::Planner).await;
+    attach_build_topology(&db, "j-prod", NodeRole::Planner).await;
     db.execute_script(
         "UPDATE jobs SET status='blocked', branch=NULL WHERE id='j-prod';
          INSERT INTO artifacts(id, job_id, artifact_type, confirmed, data, version,
@@ -2544,7 +2544,7 @@ async fn every_settled_status_is_a_rearm_candidate() {
     for status in ["idle", "complete", "failed", "blocked", "cancelled"] {
         let db = test_db().await;
         seed(&db, "initial").await;
-        attach_planbuild_topology(&db, "j-prod", NodeRole::Planner).await;
+        attach_build_topology(&db, "j-prod", NodeRole::Planner).await;
         db.execute_script(format!(
             "UPDATE jobs SET status='{status}', branch=NULL WHERE id='j-prod';
              INSERT INTO artifacts(id, job_id, artifact_type, confirmed, data, version,
@@ -2576,7 +2576,7 @@ async fn every_settled_status_is_a_rearm_candidate() {
 async fn a_detached_rearm_converges_and_stays_convergent_across_boots() {
     let db = test_db().await;
     seed(&db, "initial").await;
-    attach_planbuild_topology(&db, "j-prod", NodeRole::Planner).await;
+    attach_build_topology(&db, "j-prod", NodeRole::Planner).await;
     db.execute_script(
         "UPDATE jobs SET status='blocked', branch=NULL WHERE id='j-prod';
          INSERT INTO artifacts(id, job_id, artifact_type, confirmed, data, version,
@@ -2650,7 +2650,7 @@ async fn a_wave_is_never_armed_for_a_resolved_issue_or_a_cancelled_job() {
     ] {
         let db = test_db().await;
         seed(&db, "initial").await;
-        attach_planbuild_topology(&db, "j-prod", NodeRole::Builder).await;
+        attach_build_topology(&db, "j-prod", NodeRole::Builder).await;
         db.execute_script(script).await.unwrap();
         let orch = test_orchestrator(db);
 
@@ -2814,7 +2814,7 @@ async fn insert_shipping_builder(db: &LocalDb, job_id: &str) {
     ))
     .await
     .unwrap();
-    attach_planbuild_topology(db, job_id, NodeRole::Builder).await;
+    attach_build_topology(db, job_id, NodeRole::Builder).await;
 }
 
 /// A claimed attempt and the slot it holds, as the turn-end hook leaves them.
@@ -2977,7 +2977,7 @@ async fn an_owed_successor_survives_a_resume_but_not_a_resolved_issue() {
     for gate in ["live turn", "resolved issue"] {
         let db = test_db().await;
         seed(&db, "initial").await;
-        attach_planbuild_topology(&db, "j-prod", NodeRole::Builder).await;
+        attach_build_topology(&db, "j-prod", NodeRole::Builder).await;
         let orch = test_orchestrator(db);
         let (wave, slot) = claimed_slot(&orch, "j-prod");
         slot.cancel().set_runtime_status(&wave, plan_at("earlier"));
@@ -3012,7 +3012,7 @@ async fn an_owed_successor_survives_a_resume_but_not_a_resolved_issue() {
 async fn a_recovery_edge_leaves_a_running_wave_alone() {
     let db = test_db().await;
     seed(&db, "initial").await;
-    attach_planbuild_topology(&db, "j-prod", NodeRole::Builder).await;
+    attach_build_topology(&db, "j-prod", NodeRole::Builder).await;
     let orch = test_orchestrator(db);
     let (_wave, slot) = claimed_slot(&orch, "j-prod");
 

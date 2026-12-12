@@ -1,8 +1,8 @@
 //! Moved from cairn-core `execution/recipe_resolution.rs` (`tests`).
 
 /// The doors themselves, over the gate-sweep world: a project `prj` whose
-/// workspace has the `build` recipe on disk (one agent step, Builder),
-/// written to by a live coordinator's run.
+/// workspace has the pack's `build` (planner, builder, review) and `chore`
+/// (builder only) recipes on disk, written to by a live coordinator's run.
 mod doors {
     use cairn_core::internal::execution::gates::sweep::testing::{count, Env};
     use cairn_core::internal::mcp::types::McpCallbackRequest;
@@ -80,7 +80,7 @@ mod doors {
                 &env,
                 "cairn://p/prj/4/executions",
                 "append",
-                json!({ "recipe": "build" }),
+                json!({ "recipe": "chore" }),
             )
             .await,
         );
@@ -109,7 +109,7 @@ mod doors {
             &env.orch,
             "prj",
             4,
-            Some("build"),
+            Some("chore"),
             Default::default(),
             None,
         )
@@ -133,13 +133,13 @@ mod doors {
             "{fix}"
         );
         assert!(!fix.contains("snapshot:{models"), "{fix}");
-        assert!(fix.contains(" · re-run: append {recipe:\"build\""), "{fix}");
+        assert!(fix.contains(" · re-run: append {recipe:\"chore\""), "{fix}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn execution_true_with_a_default_starts_and_says_the_default_chose() {
         let env = env("resolution-true.db").await;
-        default_recipe(&env, Some("build"));
+        default_recipe(&env, Some("chore"));
         summary(
             &write(
                 &env,
@@ -156,7 +156,7 @@ mod doors {
                    FROM recipe_resolutions"
             )
             .await,
-            "workspace_default build defaultRecipe setting agent"
+            "workspace_default chore defaultRecipe setting agent"
         );
         // The preview is stored, one entry per agent step.
         let preview: Value =
@@ -186,12 +186,12 @@ mod doors {
                 &env,
                 "cairn://p/prj/issues",
                 "append",
-                json!({ "title": "Child", "execution": { "recipe": "Build" } }),
+                json!({ "title": "Child", "execution": { "recipe": "Chore" } }),
             )
             .await,
         );
         assert!(
-            filed.starts_with("Filed prj/100 on recipe build; "),
+            filed.starts_with("Filed prj/100 on recipe chore; "),
             "{filed}"
         );
         // A creator who wanted no PR is pointed at the pack's report recipe by
@@ -333,20 +333,59 @@ mod doors {
         );
     }
 
+    /// The agent steps an issue's latest execution runs, in recipe order.
+    async fn agent_steps(env: &Env, number: i64) -> String {
+        text(
+            env,
+            &format!(
+                "SELECT group_concat(json_extract(n.value, '$.agentConfig.agentConfigId'), ' > ')
+                   FROM executions e JOIN issues i ON i.id = e.issue_id,
+                        json_each(e.snapshot, '$.recipe.nodes') n
+                  WHERE i.number = {number} AND e.seq = (SELECT MAX(seq) FROM executions
+                                                          WHERE issue_id = i.id)
+                    AND json_extract(n.value, '$.agentConfig.agentConfigId') IS NOT NULL"
+            ),
+        )
+        .await
+    }
+
+    /// With no recipe named and no defaultRecipe set, the planned recipe runs;
+    /// `build` runs it by name and `chore` runs the builder alone.
     #[tokio::test(flavor = "multi_thread")]
-    async fn execution_true_without_a_default_is_refused_and_files_no_issue() {
-        let env = env("resolution-refused.db").await;
-        let issues = count(&env, "SELECT COUNT(*) FROM issues").await;
-        failure(
-            &write(
+    async fn an_unnamed_or_build_filing_plans_first_and_chore_does_not() {
+        let env = env("resolution-unset.db").await;
+        for (number, execution) in [
+            (100, json!(true)),
+            (101, json!({ "recipe": "build" })),
+            (102, json!({ "recipe": "chore" })),
+        ] {
+            let filed = summary(
+                &write(
+                    &env,
+                    "cairn://p/prj/issues",
+                    "append",
+                    json!({ "title": format!("Child {number}"), "execution": execution }),
+                )
+                .await,
+            );
+            assert!(
+                filed.starts_with(&format!("Filed prj/{number} on recipe ")),
+                "{filed}"
+            );
+        }
+        assert_eq!(agent_steps(&env, 100).await, "planner > build > pr-review");
+        assert_eq!(agent_steps(&env, 101).await, "planner > build > pr-review");
+        assert_eq!(agent_steps(&env, 102).await, "build");
+        assert_eq!(
+            text(
                 &env,
-                "cairn://p/prj/issues",
-                "append",
-                json!({ "title": "Child", "execution": true }),
+                "SELECT group_concat(source || ' ' || resolved_recipe || ' ' || measured_by, '; ')
+                   FROM (SELECT * FROM recipe_resolutions ORDER BY created_at, rowid)"
             )
             .await,
+            "workspace_default build defaultRecipe unset; named build named by creator; \
+             named chore named by creator"
         );
-        assert_eq!(count(&env, "SELECT COUNT(*) FROM issues").await, issues);
 
         // `false` is not a way to start.
         failure(
@@ -360,21 +399,95 @@ mod doors {
         );
     }
 
+    /// `planbuild` is the planned recipe's former name: in any case it starts
+    /// `build`, stores `build`, and the reply opens with the mapping.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_former_recipe_name_is_carried_to_build_and_said() {
+        let env = env("resolution-former.db").await;
+        for (number, name) in [(100, "planbuild"), (101, "PlanBuild")] {
+            let filed = summary(
+                &write(
+                    &env,
+                    "cairn://p/prj/issues",
+                    "append",
+                    json!({ "title": "Child", "execution": { "recipe": name } }),
+                )
+                .await,
+            );
+            assert!(
+                filed.starts_with(&format!(
+                    "Filed on `build`: `{name}` is its former name (since "
+                )),
+                "{filed}"
+            );
+            assert!(
+                filed.contains(&format!("\nFiled prj/{number} on recipe build; ")),
+                "{filed}"
+            );
+            assert_eq!(
+                agent_steps(&env, number).await,
+                "planner > build > pr-review"
+            );
+        }
+        assert_eq!(
+            text(
+                &env,
+                "SELECT group_concat(e.recipe_id || ' ' || r.resolved_recipe || ' ' || r.reason, '; ')
+                   FROM executions e JOIN recipe_resolutions r ON r.execution_id = e.id
+                   JOIN issues i ON i.id = e.issue_id WHERE i.number >= 100"
+            )
+            .await,
+            "build build named `planbuild`, the former name of `build`; \
+             build build named `PlanBuild`, the former name of `build`"
+        );
+
+        // A stale defaultRecipe gets the same carry, and the reply names the setting.
+        default_recipe(&env, Some("planbuild"));
+        let filed = summary(
+            &write(
+                &env,
+                "cairn://p/prj/issues",
+                "append",
+                json!({ "title": "Child", "execution": true }),
+            )
+            .await,
+        );
+        assert!(
+            filed.starts_with(
+                "Filed on `build`: `planbuild` is its former name, which the workspace setting \
+                 defaultRecipe still names"
+            ),
+            "{filed}"
+        );
+        assert_eq!(agent_steps(&env, 102).await, "planner > build > pr-review");
+
+        // A recipe file of that name answers first, and nothing is carried.
+        std::fs::write(
+            env._temp.path().join("config/recipes/planbuild.yaml"),
+            include_str!("../../../../../packs/core/recipes/chore.yaml"),
+        )
+        .unwrap();
+        let filed = summary(
+            &write(
+                &env,
+                "cairn://p/prj/issues",
+                "append",
+                json!({ "title": "Child", "execution": { "recipe": "planbuild" } }),
+            )
+            .await,
+        );
+        assert!(
+            filed.starts_with("Filed prj/103 on recipe planbuild; "),
+            "{filed}"
+        );
+        assert_eq!(agent_steps(&env, 103).await, "build");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn an_append_without_a_recipe_resolves_the_same_way() {
         let env = env("resolution-append.db").await;
-        failure(&write(&env, "cairn://p/prj/1/executions", "append", json!({})).await);
-        assert_eq!(
-            count(
-                &env,
-                "SELECT COUNT(*) FROM executions WHERE issue_id = 'i1'"
-            )
-            .await,
-            0
-        );
-
-        default_recipe(&env, Some("build"));
         summary(&write(&env, "cairn://p/prj/1/executions", "append", json!({})).await);
+        assert_eq!(agent_steps(&env, 1).await, "planner > build > pr-review");
 
         // A re-run is linked to the execution it superseded.
         let first = text(&env, "SELECT execution_id FROM recipe_resolutions").await;
@@ -383,7 +496,7 @@ mod doors {
                 &env,
                 "cairn://p/prj/1/executions",
                 "append",
-                json!({ "recipe": "build", "overrides": { "agents": { "build": { "models": ["lg"] } } } }),
+                json!({ "recipe": "chore", "overrides": { "agents": { "build": { "models": ["lg"] } } } }),
             )
             .await,
         );
@@ -406,7 +519,7 @@ mod doors {
                 &env,
                 "cairn://p/prj/3/executions",
                 "append",
-                json!({ "recipe": "build" }),
+                json!({ "recipe": "chore" }),
             )
             .await,
         );

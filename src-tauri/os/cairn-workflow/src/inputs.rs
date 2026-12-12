@@ -887,7 +887,7 @@ pub async fn is_long_running_node_conn(
 /// carrying it) ends that branch of the walk.
 ///
 /// This is what separates a node whose branch will actually ship — the builder
-/// of `build`/`planbuild`, the executor of `task-list`, the setup agent of
+/// of `build`/`chore`, the executor of `task-list`, the setup agent of
 /// `setup`, a coordinator running on its own integration branch — from
 /// every node that merely reads or reviews that work: a planner (whose
 /// `context-out` terminates in a plan artifact consumed by the builder), a
@@ -1287,7 +1287,7 @@ mod port_model_tests {
 
     /// planner --context-out--> plan(ArtifactNode) --context-out--> builder,
     /// builder --context-out--> pr. Plus an optional ctx-self `notes` node.
-    fn planbuild_snapshot(with_ctx_self: bool) -> ExecutionSnapshot {
+    fn planned_snapshot(with_ctx_self: bool) -> ExecutionSnapshot {
         let mut nodes = vec![
             agent("planner"),
             artifact_node("plan-node", "plan", ConfirmPolicy::User),
@@ -1315,7 +1315,7 @@ mod port_model_tests {
     #[tokio::test]
     async fn terminal_contract_follows_context_out_to_artifact_node() {
         let db = test_db().await;
-        let snap = planbuild_snapshot(false);
+        let snap = planned_snapshot(false);
         let info = db
             .read(move |conn| {
                 let snap = snap.clone();
@@ -1334,7 +1334,7 @@ mod port_model_tests {
     #[tokio::test]
     async fn pr_target_forces_auto_confirm() {
         let db = test_db().await;
-        let snap = planbuild_snapshot(false);
+        let snap = planned_snapshot(false);
         let info = db
             .read(move |conn| {
                 let snap = snap.clone();
@@ -1379,7 +1379,7 @@ mod port_model_tests {
 
     #[tokio::test]
     async fn ctx_self_target_is_not_the_terminal_contract() {
-        let snap = planbuild_snapshot(true);
+        let snap = planned_snapshot(true);
         // ctx-self enumeration finds `notes`...
         let selfs = resolve_ctx_self_schemas_with_snapshot(&snap, "planner");
         assert_eq!(selfs.len(), 1);
@@ -1446,7 +1446,7 @@ mod port_model_tests {
     #[tokio::test]
     async fn consumer_reads_producer_artifact_through_artifact_node() {
         let db = test_db().await;
-        let snap = planbuild_snapshot(false);
+        let snap = planned_snapshot(false);
         let snapshot_json = snap.to_json().unwrap();
         db.write(move |conn| {
             let snapshot_json = snapshot_json.clone();
@@ -1501,12 +1501,12 @@ mod port_model_tests {
     }
 
     /// A context edge landing on an agent's `context-ref` port resolves to the
-    /// artifact's identity and current version; the planbuild review node is
+    /// artifact's identity and current version; the build review node is
     /// wired this way so it reads the plan of record rather than a snapshot.
     #[tokio::test]
     async fn a_context_ref_edge_resolves_to_a_reference_at_the_latest_version() {
         let db = test_db().await;
-        let mut snap = planbuild_snapshot(false);
+        let mut snap = planned_snapshot(false);
         snap.recipe.nodes.push(agent("reviewer"));
         snap.recipe.edges.push(ctx_edge(
             "e9",
@@ -1703,8 +1703,8 @@ mod port_model_tests {
         assert!(!node_ships_a_pr(&snap, "coordinator"));
     }
 
+    const CHORE_YAML: &str = include_str!("../../../packs/core/recipes/chore.yaml");
     const BUILD_YAML: &str = include_str!("../../../packs/core/recipes/build.yaml");
-    const PLANBUILD_YAML: &str = include_str!("../../../packs/core/recipes/planbuild.yaml");
     const TASK_LIST_YAML: &str = include_str!("../../../packs/core/recipes/task-list.yaml");
     const COORDINATOR_YAML: &str = include_str!("../../../packs/core/recipes/coordinator.yaml");
     const SETUP_YAML: &str = include_str!("../../../packs/core/recipes/setup.yaml");
@@ -1741,8 +1741,8 @@ mod port_model_tests {
     #[test]
     fn bundled_recipes_qualify_only_the_agent_whose_branch_ships() {
         let cases: [(&str, &str, &[&str]); 5] = [
-            (BUILD_YAML, "build", &[]),
-            (PLANBUILD_YAML, "build", &["planner", "pr-review"]),
+            (CHORE_YAML, "build", &[]),
+            (BUILD_YAML, "build", &["planner", "pr-review"]),
             (TASK_LIST_YAML, "executor", &["task-planner"]),
             (COORDINATOR_YAML, "coordinator", &[]),
             (SETUP_YAML, "cairn-setup", &[]),

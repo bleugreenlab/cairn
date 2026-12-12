@@ -424,16 +424,16 @@ fn publish_projection(orch: &Orchestrator, execution_id: &str, outcome: &Recompu
 
     // CAIRN-2483 review-readiness hook: when a job of an issue stops working, the
     // whole child issue may have just gone quiescent. Evaluate review readiness for
-    // each such issue — this is the edge that usually fires LAST for a planbuild
+    // each such issue — this is the edge that usually fires LAST for a build
     // child (the review agent completing). The evaluator is fully gated and
     // deduped, so re-evaluation is a cheap idempotent no-op when nothing settled.
     //
     // This hook is the covering edge for JOBS: the PR-open edge needs a PR, which
     // a plan gate does not have, and the turn-end check cadence runs only for
     // branches that ship one (CAIRN-3334), which a planner's does not. When
-    // `settles_for_review` omitted `Blocked`, a planbuild child's plan gate
+    // `settles_for_review` omitted `Blocked`, a build child's plan gate
     // matched no edge at all and its coordinator was never told (CAIRN-3347).
-    // It does not cover action runs: a build child's `pr` action reaching its
+    // It does not cover action runs: a child's `pr` action reaching its
     // open-PR gate changes no job status, so that edge is the action run's own
     // (`execution::actions::action_run_stopped`).
     let review_issue_ids: std::collections::HashSet<String> = changes

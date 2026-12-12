@@ -580,8 +580,8 @@ mod tests {
     use crate::{Model, ModelSelection, RecipeFile, TriggerContext, TriggerType};
     use serde_json::json;
 
+    const CHORE_YAML: &str = include_str!("../../../packs/core/recipes/chore.yaml");
     const BUILD_YAML: &str = include_str!("../../../packs/core/recipes/build.yaml");
-    const PLANBUILD_YAML: &str = include_str!("../../../packs/core/recipes/planbuild.yaml");
 
     fn agent_snapshot(id: &str, model: &str) -> AgentSnapshot {
         AgentSnapshot {
@@ -706,7 +706,7 @@ mod tests {
     /// "I often find myself taking review off tiny fixes when launching."
     #[test]
     fn without_drops_a_terminal_review_node() {
-        let snapshot = snapshot_from_yaml(PLANBUILD_YAML);
+        let snapshot = snapshot_from_yaml(BUILD_YAML);
         let overrides = compile(&snapshot, json!({"without": ["review"]})).unwrap();
         let recipe = recipe_of(&overrides);
 
@@ -724,7 +724,7 @@ mod tests {
     /// which is exactly right: that port belonged to the node that left.
     #[test]
     fn without_splices_a_middle_node_through() {
-        let snapshot = snapshot_from_yaml(PLANBUILD_YAML);
+        let snapshot = snapshot_from_yaml(BUILD_YAML);
         let overrides = compile(&snapshot, json!({"without": ["pr"]})).unwrap();
         let recipe = recipe_of(&overrides);
 
@@ -752,7 +752,7 @@ mod tests {
     /// the trigger feeds the builder on both edge types.
     #[test]
     fn without_cascades_to_an_orphaned_artifact() {
-        let snapshot = snapshot_from_yaml(PLANBUILD_YAML);
+        let snapshot = snapshot_from_yaml(BUILD_YAML);
         let overrides = compile(&snapshot, json!({"without": ["planner"]})).unwrap();
         let recipe = recipe_of(&overrides);
 
@@ -778,7 +778,7 @@ mod tests {
 
     #[test]
     fn without_accepts_a_node_by_the_agent_it_runs() {
-        let snapshot = snapshot_from_yaml(PLANBUILD_YAML);
+        let snapshot = snapshot_from_yaml(BUILD_YAML);
         // `pr-review` is the agent id; `Review` is the node name. Both address
         // the same node, because a recipe-file node id does not survive loading.
         let by_agent = compile(&snapshot, json!({"without": ["pr-review"]})).unwrap();
@@ -794,21 +794,21 @@ mod tests {
     /// skipped, or the caller launches the review it believed it had removed.
     #[test]
     fn without_refuses_a_node_the_recipe_does_not_have() {
-        let snapshot = snapshot_from_yaml(BUILD_YAML);
+        let snapshot = snapshot_from_yaml(CHORE_YAML);
         compile(&snapshot, json!({"without": ["review"]})).unwrap_err();
     }
 
     #[test]
     fn without_refuses_removing_the_last_agent() {
-        let snapshot = snapshot_from_yaml(BUILD_YAML);
+        let snapshot = snapshot_from_yaml(CHORE_YAML);
         compile(&snapshot, json!({"without": ["builder"]})).unwrap_err();
     }
 
     /// Removing several nodes at once is order-independent and still splices the
-    /// whole chain: planbuild reduced to trigger → builder → pr.
+    /// whole chain: build reduced to trigger → builder → pr.
     #[test]
     fn without_removes_several_nodes_at_once() {
-        let snapshot = snapshot_from_yaml(PLANBUILD_YAML);
+        let snapshot = snapshot_from_yaml(BUILD_YAML);
         let forward = compile(&snapshot, json!({"without": ["planner", "review"]})).unwrap();
 
         let recipe = recipe_of(&forward);
@@ -833,7 +833,7 @@ mod tests {
     /// authoring a single line of that role's prompt.
     #[test]
     fn nodes_rebinds_a_role_and_reresolves_its_snapshot() {
-        let snapshot = snapshot_from_yaml(BUILD_YAML);
+        let snapshot = snapshot_from_yaml(CHORE_YAML);
         let overrides = compile(
             &snapshot,
             json!({"nodes": {"builder": {"agent": "coordinator"}}}),
@@ -857,7 +857,7 @@ mod tests {
 
     #[test]
     fn nodes_refuses_an_unknown_agent() {
-        let snapshot = snapshot_from_yaml(BUILD_YAML);
+        let snapshot = snapshot_from_yaml(CHORE_YAML);
         compile(
             &snapshot,
             json!({"nodes": {"builder": {"agent": "no-such-agent"}}}),
@@ -867,7 +867,7 @@ mod tests {
 
     #[test]
     fn nodes_refuses_rebinding_a_node_that_runs_no_agent() {
-        let snapshot = snapshot_from_yaml(BUILD_YAML);
+        let snapshot = snapshot_from_yaml(CHORE_YAML);
         compile(
             &snapshot,
             json!({"nodes": {"pr": {"agent": "coordinator"}}}),
@@ -884,7 +884,7 @@ mod tests {
     /// after asking for `[lg]`.
     #[test]
     fn agents_merge_of_models_drops_the_pin() {
-        let snapshot = snapshot_from_yaml(BUILD_YAML);
+        let snapshot = snapshot_from_yaml(CHORE_YAML);
         let overrides =
             compile(&snapshot, json!({"agents": {"build": {"models": ["lg"]}}})).unwrap();
         let build = &overrides.agents.as_ref().unwrap()["build"];
@@ -903,7 +903,7 @@ mod tests {
     /// an ordinary prompt tweak does not send the agent back through resolution.
     #[test]
     fn agents_merge_of_a_prompt_keeps_the_resolved_selection() {
-        let snapshot = snapshot_from_yaml(BUILD_YAML);
+        let snapshot = snapshot_from_yaml(CHORE_YAML);
         let overrides = compile(
             &snapshot,
             json!({"agents": {"build": {"prompt": "be brief"}}}),
@@ -921,7 +921,7 @@ mod tests {
     /// lands on top of what that resolution produced.
     #[test]
     fn agents_merge_lands_on_top_of_a_rebind() {
-        let snapshot = snapshot_from_yaml(BUILD_YAML);
+        let snapshot = snapshot_from_yaml(CHORE_YAML);
         let overrides = compile(
             &snapshot,
             json!({
@@ -938,7 +938,7 @@ mod tests {
     /// naming: it is what "remove review, then set review's model" looks like.
     #[test]
     fn agents_refuses_an_agent_the_launch_does_not_run() {
-        let snapshot = snapshot_from_yaml(PLANBUILD_YAML);
+        let snapshot = snapshot_from_yaml(BUILD_YAML);
         compile(
             &snapshot,
             json!({"without": ["review"], "agents": {"pr-review": {"models": ["lg"]}}}),
@@ -949,7 +949,7 @@ mod tests {
     /// A fence is a permission boundary, and this door does not grant one.
     #[test]
     fn agents_refuses_a_fence() {
-        let snapshot = snapshot_from_yaml(BUILD_YAML);
+        let snapshot = snapshot_from_yaml(CHORE_YAML);
         compile(&snapshot, json!({"agents": {"build": {"fence": "allow"}}})).unwrap_err();
     }
 
@@ -957,7 +957,7 @@ mod tests {
     /// refusal names the field the caller meant.
     #[test]
     fn agents_refuses_a_field_that_would_be_ignored() {
-        let snapshot = snapshot_from_yaml(BUILD_YAML);
+        let snapshot = snapshot_from_yaml(CHORE_YAML);
         for retired in ["tier", "model"] {
             compile(&snapshot, json!({"agents": {"build": {retired: "lg"}}})).unwrap_err();
         }

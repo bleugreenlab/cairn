@@ -66,7 +66,7 @@ pub mod testing {
              INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at)
                VALUES ('i', 'p', 7, 'T', 'active', 1, 1);
              INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq)
-               VALUES ('e', 'planbuild', 'i', 'p', 'running', 1, 1);
+               VALUES ('e', 'build', 'i', 'p', 'running', 1, 1);
              INSERT INTO jobs (id, execution_id, issue_id, project_id, node_name, status, created_at, updated_at, uri_segment)
                VALUES ('j-builder', 'e', 'i', 'p', 'Builder', 'running', 1, 1, 'builder');",
         )

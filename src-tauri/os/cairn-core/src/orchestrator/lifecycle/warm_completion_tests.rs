@@ -3454,7 +3454,7 @@ async fn a_turn_ending_into_its_checks_keeps_its_seat_against_a_claim() {
     let db = orch.db.local.clone();
     seed_project(&db).await;
     seed_turn_job(&db, 1, "running", "running").await;
-    super::review_push_tests::attach_planbuild_topology(
+    super::review_push_tests::attach_build_topology(
         &db,
         "j1",
         super::review_push_tests::NodeRole::Builder,

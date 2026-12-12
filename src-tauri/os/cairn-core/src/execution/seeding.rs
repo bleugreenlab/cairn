@@ -357,14 +357,14 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    const PLANBUILD_YAML: &str = include_str!("../../../../packs/core/recipes/planbuild.yaml");
+    const BUILD_YAML: &str = include_str!("../../../../packs/core/recipes/build.yaml");
     const WRITTEN: &str = "1caebad4b6e8f2ef02c8d03a9105b8b4a1db157f";
 
-    /// The bundled `planbuild` recipe as one fixed snapshot, so two databases
+    /// The bundled `build` recipe as one fixed snapshot, so two databases
     /// built from it share node ids and their prompts can be compared byte for
     /// byte.
-    fn planbuild_snapshot() -> ExecutionSnapshot {
-        let recipe = RecipeFile::from_yaml(PLANBUILD_YAML)
+    fn build_snapshot() -> ExecutionSnapshot {
+        let recipe = RecipeFile::from_yaml(BUILD_YAML)
             .expect("bundled recipe parses")
             .into_recipe(Some("default".to_string()), None);
         ExecutionSnapshot {
@@ -398,7 +398,7 @@ mod tests {
             .nodes
             .iter()
             .find(|node| node.name == name)
-            .unwrap_or_else(|| panic!("planbuild has a {name} node"))
+            .unwrap_or_else(|| panic!("build has a {name} node"))
             .id
             .clone()
     }
@@ -426,7 +426,7 @@ mod tests {
                     conn.execute("INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w-1','W',1,1)", ()).await?;
                     conn.execute("INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p-1','w-1','P','p','/tmp/p',1,1)", ()).await?;
                     conn.execute("INSERT INTO issues (id, project_id, number, title, status, attention, created_at, updated_at) VALUES ('i-1','p-1',1,'Serialize jj subprocesses','active','none',1,1)", ()).await?;
-                    conn.execute("INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot) VALUES ('e-1','planbuild','i-1','p-1','running',1,1,?1)", (snapshot_json.as_str(),)).await?;
+                    conn.execute("INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot) VALUES ('e-1','build','i-1','p-1','running',1,1,?1)", (snapshot_json.as_str(),)).await?;
                     Ok(())
                 })
             })
@@ -489,7 +489,7 @@ mod tests {
     /// tells the two apart.
     #[tokio::test]
     async fn a_seeded_planner_hands_the_builder_what_a_model_run_planner_would() {
-        let snapshot = planbuild_snapshot();
+        let snapshot = build_snapshot();
         let (planner, builder) = (node_id(&snapshot, "Planner"), node_id(&snapshot, "Builder"));
 
         let (orch, seeded_db) = home(&snapshot).await;
@@ -575,7 +575,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_seed_the_node_could_not_have_written_is_refused_and_files_nothing() {
-        let snapshot = planbuild_snapshot();
+        let snapshot = build_snapshot();
         let (orch, db) = home(&snapshot).await;
         let seed = |node: &str, output: serde_json::Value, commit: Option<&str>| SeededNode {
             node: node.to_string(),

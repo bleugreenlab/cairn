@@ -17,7 +17,7 @@
 //! Dropping the spawner entirely (CAIRN-3293's fix) traded that staleness for a
 //! worse mis-delivery: `create_jobs_for_execution` mints every node of a graph in
 //! one pass with one shared `created_at`, so on any multi-agent recipe
-//! (plan>coordinator, planbuild) a pure newest-first derivation resolved the tie
+//! (plan>coordinator, build) a pure newest-first derivation resolved the tie
 //! to whichever recipe-root sorted first — the upstream planner, not the
 //! coordinator that actually spawned the children.
 //!

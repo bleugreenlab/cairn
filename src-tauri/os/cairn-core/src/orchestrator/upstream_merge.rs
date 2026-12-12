@@ -1438,8 +1438,10 @@ async fn sync_issue(
         title.clone(),
         Some(sync_issue_description(consent, default, pair, paths)),
         Some(vec![SYNC_ISSUE_LABEL.to_string()]),
+        // Merging upstream is mechanical work whose method the issue already
+        // gives, so it runs unplanned (tenet 1526).
         Some(crate::mcp::handlers::issues::CreateExecutionSpec {
-            recipe: Some("build".to_string()),
+            recipe: Some("chore".to_string()),
             ..Default::default()
         }),
         None,

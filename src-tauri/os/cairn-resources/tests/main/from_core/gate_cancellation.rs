@@ -17,7 +17,7 @@ async fn held_filing_preview_cancel_and_history_through_resource_api() {
         target: "cairn://p/prj/1/executions".into(),
         mode: ChangeMode::Append,
         payload: Some(
-            json!({"recipe":"build","after":[{"fact":"clock","notBefore":"2099-01-01T00:00:00Z"}]}),
+            json!({"recipe":"chore","after":[{"fact":"clock","notBefore":"2099-01-01T00:00:00Z"}]}),
         ),
     };
     cairn_resources::testing::mutations::dispatch_resource_change(

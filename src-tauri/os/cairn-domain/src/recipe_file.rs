@@ -1887,12 +1887,12 @@ edges: []
         // parse and validate after the checkpoint -> confirm_policy cutover.
         let recipes: &[(&str, &str)] = &[
             (
-                "planbuild",
-                include_str!("../../../packs/core/recipes/planbuild.yaml"),
-            ),
-            (
                 "build",
                 include_str!("../../../packs/core/recipes/build.yaml"),
+            ),
+            (
+                "chore",
+                include_str!("../../../packs/core/recipes/chore.yaml"),
             ),
             (
                 "coordinator",
@@ -2175,12 +2175,11 @@ edges:
     }
 
     #[test]
-    fn planbuild_plan_artifact_node_carries_user_confirm_gate() {
+    fn build_plan_artifact_node_carries_user_confirm_gate() {
         // Under the port model the plan gate lives on the `plan` ArtifactNode
         // between planner and builder, not on an inline planner outputSchema.
         let parsed =
-            RecipeFile::from_yaml(include_str!("../../../packs/core/recipes/planbuild.yaml"))
-                .unwrap();
+            RecipeFile::from_yaml(include_str!("../../../packs/core/recipes/build.yaml")).unwrap();
 
         // Imported into a Recipe, the ArtifactNode resolves to a typed config.
         let recipe = parsed.into_recipe(None, None);

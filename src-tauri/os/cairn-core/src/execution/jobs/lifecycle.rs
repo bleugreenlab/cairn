@@ -10913,7 +10913,7 @@ mod tests {
     /// preparation finds that launch and does nothing. Preparing again would be
     /// refused at the initial turn, and failing that start fails the winner.
     ///
-    /// The winner is PlanBuild's builder under a confirmed plan the base moved
+    /// The winner is Build's builder under a confirmed plan the base moved
     /// under, so the same real store also proves the plan-freshness seed: the
     /// launch names the planned file the base changed and not the one it left
     /// alone; an unmoved base, a version older than the written-commit column,
@@ -11230,7 +11230,7 @@ mod tests {
             "the next continuation after delivery hears nothing"
         );
     }
-    /// Make the fixture's job PlanBuild's builder, fed by a completed planner
+    /// Make the fixture's job Build's builder, fed by a completed planner
     /// whose confirmed plan v1 names `a.rs` and `b.rs` and was written at
     /// `written`; `main` then advances to `moved` by changing `a.rs` only.
     /// Returns `(written, moved)`.
@@ -11251,7 +11251,7 @@ mod tests {
         let moved = git_stdout(project.path(), &["rev-parse", "HEAD"]);
 
         let recipe = crate::models::RecipeFile::from_yaml(include_str!(
-            "../../../../../packs/core/recipes/planbuild.yaml"
+            "../../../../../packs/core/recipes/build.yaml"
         ))
         .unwrap()
         .into_recipe(None, Some("p".to_string()));

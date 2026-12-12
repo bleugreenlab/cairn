@@ -21,7 +21,20 @@
 //! extension; cairn/5590). Each prints one JSON document on stdout:
 //!
 //!   fold <db>                  TRUNCATE-checkpoint the clone's logical log
-//!   migration <db> <name>      apply one named pending migration, timed as at boot
+//!   migration <db> <name>      apply one named pending migration, timed as at boot,
+//!                              with the logical log's growth
+//!   synthetic-rename <temp-root>
+//!                              the `recipe_build_chore` migration (cairn/9027) on a
+//!                              fresh database of the live shape of 2026-12-11:
+//!                              9,280 executions (7,503 `build`, 1,742 `planbuild`,
+//!                              8 `PlanBuild`, the rest another id) whose snapshots
+//!                              total about 190 MiB, ten of them 1 to 3.25 MB.
+//!                              Folds the seeding's log, then times the migration,
+//!                              the log it adds, and the fold that follows. The
+//!                              directory is removed before the report prints
+//!   migration-clone <clone-dir> <name>
+//!                              the same on a window's clone directory; admitted
+//!                              through scripts/db-census-window.ts `--kind migration`
 //!   sql <db> <statement>       one ad-hoc statement, rows as JSON
 //!   catchup <db> <now> <rules> run the evictor (`retention::run_rules`) to
 //!                              completion at clock `now` (unix seconds; use the
@@ -122,7 +135,7 @@ async fn main() {
     if let Some(path) = args.get(1).filter(|_| {
         !matches!(
             args.first().map(String::as_str),
-            Some("synthetic" | "archive")
+            Some("synthetic" | "archive" | "migration-clone" | "synthetic-rename")
         )
     }) {
         if let Err(error) = check_path(path) {
@@ -140,6 +153,8 @@ async fn main() {
         ["fold", db] => fold(db).await,
         ["sql", db, sql] => adhoc(db, sql).await,
         ["migration", db, name] => migration(db, name).await,
+        ["migration-clone", clone, name] => migration_clone(clone, name).await,
+        ["synthetic-rename", root] => synthetic_rename(root).await,
         ["catchup", db, now, rules] => catchup(db, now, rules).await,
         ["logdelta", db, sql] => logdelta(db, sql).await,
         ["loadfold", db, mib, threads, fsync] => loadfold(db, mib, threads, fsync).await,
@@ -210,6 +225,7 @@ async fn migration(path: &str, name: &str) -> Res<Json> {
         .find(|migration| migration.name() == name)
         .ok_or_else(|| format!("unknown migration: {name}"))?;
     let (db, open_s) = open(path).await?;
+    let log_before = db.logical_log_bytes();
     let started = Instant::now();
     let applied = MigrationRunner::new(vec![*migration])
         .run(&db)
@@ -219,7 +235,17 @@ async fn migration(path: &str, name: &str) -> Res<Json> {
         return Err(format!("{name} already applied; no migration was timed"));
     }
     Ok(json!({ "open_s": open_s, "migration": name,
-        "seconds": started.elapsed().as_secs_f64(), "applied": applied }))
+        "seconds": started.elapsed().as_secs_f64(), "applied": applied,
+        "log_bytes_before": log_before, "log_bytes_after": db.logical_log_bytes() }))
+}
+
+/// [`migration`] on a census window's clone directory (`--kind migration`),
+/// which holds the set as `cairn.db`.
+async fn migration_clone(clone: &str, name: &str) -> Res<Json> {
+    let path = Path::new(clone).join("cairn.db");
+    let path_str = path.to_str().ok_or("clone path is not UTF-8")?.to_string();
+    check_path(&path_str)?;
+    migration(&path_str, name).await
 }
 
 async fn adhoc(path: &str, sql: &str) -> Res<Json> {
@@ -1939,6 +1965,140 @@ fn leftover_dirs(root: &str, prefix: &str) -> Res<Vec<String>> {
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .filter(|name| name.starts_with(prefix))
         .collect())
+}
+
+const RENAME_PREFIX: &str = "synthetic-rename-";
+
+async fn synthetic_rename(root: &str) -> Res<Json> {
+    let dir = tempfile::Builder::new()
+        .prefix(RENAME_PREFIX)
+        .tempdir_in(root)
+        .map_err(|e| e.to_string())?;
+    let report = synthetic_rename_run(&dir.path().join("synthetic.db")).await?;
+    dir.close().map_err(|e| format!("cleanup: {e}"))?;
+    Ok(report)
+}
+
+async fn synthetic_rename_run(path: &Path) -> Res<Json> {
+    use cairn_db::storage::{MigrationRunner, TURSO_MIGRATIONS};
+    const TARGET: &str = "recipe_build_chore";
+    let target = *TURSO_MIGRATIONS
+        .iter()
+        .find(|m| m.name() == TARGET)
+        .ok_or_else(|| format!("{TARGET} missing from TURSO_MIGRATIONS"))?;
+    let prior: Vec<_> = TURSO_MIGRATIONS
+        .iter()
+        .take_while(|m| m.name() != TARGET)
+        .copied()
+        .collect();
+    let path_str = path.to_str().ok_or("path is not UTF-8")?.to_string();
+    let (db, _) = open(&path_str).await?;
+    MigrationRunner::new(prior)
+        .run(&db)
+        .await
+        .map_err(|e| format!("prior migrations: {e}"))?;
+    let err = |e: cairn_db::storage::DbError| e.to_string();
+    db.execute(
+        "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+         VALUES('p', 'default', 'P', 'p', '/tmp/p', 1, 1)",
+        (),
+    )
+    .await
+    .map_err(err)?;
+    let seeding = Instant::now();
+    let mut snapshot_bytes = 0u64;
+    for n in 0..9_280usize {
+        let (recipe, planner) = match n {
+            n if n < 7_503 => ("build", false),
+            n if n < 9_245 => ("planbuild", true),
+            n if n < 9_253 => ("PlanBuild", true),
+            _ => ("quickbuild", false),
+        };
+        let size = if n % 928 == 0 {
+            1_000_000 + (n / 928) * 250_000
+        } else {
+            19_500
+        };
+        let mut nodes = vec![
+            json!({"id": "trigger-1", "type": "trigger", "name": "Trigger"}),
+            json!({"id": "builder-1", "type": "agent", "name": "Builder",
+                   "agentConfig": {"agentConfigId": "build"}}),
+            json!({"id": "pr-1", "type": "pr", "name": "PR"}),
+        ];
+        if planner {
+            nodes.insert(
+                1,
+                json!({"id": "planner-1", "type": "agent", "name": "Planner",
+                       "agentConfig": {"agentConfigId": "planner"}}),
+            );
+        }
+        let snapshot = json!({
+            "version": 3,
+            "recipe": {"id": recipe, "name": recipe, "description": null,
+                       "trigger": "manual", "nodes": nodes, "edges": []},
+            "agents": {"build": {"prompt": "p".repeat(size)}},
+        })
+        .to_string();
+        snapshot_bytes += snapshot.len() as u64;
+        let issue = format!("i{n}");
+        db.execute(
+            "INSERT INTO issues(id, project_id, number, title, status, progress, attention,
+                                created_at, updated_at)
+             VALUES(?1, 'p', ?2, 't', 'active', 'active', 'none', 1, 1)",
+            (issue.as_str(), n as i64 + 1),
+        )
+        .await
+        .map_err(err)?;
+        db.execute(
+            "INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq,
+                                    snapshot)
+             VALUES(?1, ?2, ?3, 'p', 'completed', 1, 1, ?4)",
+            (format!("e{n}"), recipe, issue.as_str(), snapshot.as_str()),
+        )
+        .await
+        .map_err(err)?;
+    }
+    let seed_s = seeding.elapsed().as_secs_f64();
+    let seed_fold = db
+        .checkpoint(3, Duration::from_millis(250), DrainBudget::PRODUCTION)
+        .await
+        .map_err(|e| e.to_string())?;
+    let log_before = db.logical_log_bytes();
+    let started = Instant::now();
+    let applied = MigrationRunner::new(vec![target])
+        .run(&db)
+        .await
+        .map_err(|e| format!("{TARGET}: {e}"))?;
+    let migration_s = started.elapsed().as_secs_f64();
+    let log_after = db.logical_log_bytes();
+    let fold = db
+        .checkpoint(3, Duration::from_millis(250), DrainBudget::PRODUCTION)
+        .await
+        .map_err(|e| e.to_string())?;
+    let counts = db
+        .query_all(
+            "SELECT recipe_id || '=' || COUNT(*) FROM executions GROUP BY recipe_id
+              ORDER BY recipe_id",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .map_err(err)?;
+    Ok(json!({
+        "executions": 9_280,
+        "snapshot_bytes": snapshot_bytes,
+        "seed_s": seed_s,
+        "seed_fold_error": seed_fold.error,
+        "applied": applied,
+        "migration_s": migration_s,
+        "log_bytes_before": log_before,
+        "log_bytes_after": log_after,
+        "log_growth_bytes": log_after.saturating_sub(log_before),
+        "fold_s": fold.duration.as_secs_f64(),
+        "fold_log_bytes_after": fold.log_bytes_after,
+        "fold_error": fold.error,
+        "recipe_counts": counts,
+    }))
 }
 
 const SYNTHETIC_PREFIX: &str = "synthetic-forward-";
