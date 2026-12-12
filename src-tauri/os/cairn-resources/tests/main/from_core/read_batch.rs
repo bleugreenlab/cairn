@@ -882,3 +882,72 @@ async fn a_read_at_a_former_thread_address_is_read_at_the_current_one() {
     );
     assert!(!text.contains("[error]"), "{text}");
 }
+
+#[tokio::test]
+async fn a_legacy_web_search_teaches_the_new_address_and_keeps_its_redirect() {
+    use cairn_core::internal::storage::RowExt;
+    use std::time::Duration;
+
+    let orch = seeded_orch().await;
+    seed_home_run(&orch).await;
+    let db = &orch.db.local;
+    let mut ready = false;
+    // The first ranked read starts the asynchronous reservation in this fixture.
+    for _ in 0..100 {
+        read_batch_envelope_for_run(
+            &orch,
+            serde_json::json!(["cairn://search/web?q=rust"]),
+            Some("run-rb"),
+        )
+        .await;
+        ready = !db
+            .query_all("SELECT id FROM search_reads LIMIT 1", (), |row| row.i64(0))
+            .await
+            .unwrap()
+            .is_empty();
+        if ready {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(ready, "the fixture did not reserve search IDs");
+
+    let legacy = read_batch_envelope_for_run(
+        &orch,
+        serde_json::json!(["cairn://websearch?q=rust", "cairn://websearch"]),
+        Some("run-rb"),
+    )
+    .await;
+    for segment in &legacy.segments {
+        let first = segment.adjustments.first().unwrap();
+        assert!(first.starts_with("Adjusted:"));
+        assert!(first.contains("cairn://search/web?q="));
+    }
+    assert_eq!(legacy.segments.len(), 2);
+    assert!(legacy.text.contains("No web-search provider is configured"));
+    assert!(legacy.text.contains("Web search needs q=QUERY"));
+
+    let mut redirected = Vec::new();
+    for _ in 0..100 {
+        redirected = db
+            .query_all(
+                "SELECT web, COALESCE(web_refusal, '') FROM search_reads
+                 WHERE run_id = 'run-rb' AND redirected_from = 'websearch' ORDER BY web",
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?)),
+            )
+            .await
+            .unwrap();
+        if redirected.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        redirected,
+        [
+            ("failed".to_string(), String::new()),
+            ("unconfigured".to_string(), String::new())
+        ]
+    );
+}

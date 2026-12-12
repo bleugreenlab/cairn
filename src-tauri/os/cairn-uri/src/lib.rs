@@ -39,6 +39,7 @@ mod build;
 mod executor_name;
 mod kind;
 mod label;
+pub mod legacy;
 mod library_kind;
 mod parse;
 pub mod percent;

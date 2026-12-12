@@ -3231,6 +3231,13 @@ async fn seed_past_age(db: &LocalDb, eviction: Eviction) {
         }
         Eviction::ObjectGrantEvents => insert_grant_events(db, "old", 1, NOW - 15 * DAY_S).await,
         Eviction::SearchReads => insert_search_reads(db, 1, days(31)).await,
+        Eviction::OutboundCalls => {
+            db.execute(
+                "INSERT INTO outbound_calls (created_at, principal, initiation, slot, provider, credential_ref, outcome, duration_ms)
+                 VALUES (?1, 'agent', 'explicit', 'web-search', 'fixture', 'api-key', 'ok', 0)",
+                (days(91) * 1_000,),
+            ).await.unwrap();
+        }
         Eviction::ResolvedNotifications => db
             .execute(
                 "INSERT INTO operator_notifications (kind, source_id, project_id, at, cause_open, resolved_at)

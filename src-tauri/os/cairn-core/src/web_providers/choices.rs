@@ -118,7 +118,14 @@ async fn list(
     if let Ok(stand_in) = test_listing::LISTING.try_with(Clone::clone) {
         return stand_in(prepared.clone()).await;
     }
-    let resp = super::send(pack, credential, prepared).await?;
+    let resp = super::send(
+        pack,
+        credential,
+        prepared,
+        std::time::Duration::from_secs(15),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
     let status = resp.status().as_u16();
     let body = resp.text().await.map_err(|e| e.to_string())?;
     Ok((status, body))

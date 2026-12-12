@@ -29,6 +29,40 @@ agents and every other reader use the search resource below. App destinations
 are a separate metadata lookup: a matching issue title or Settings page must not
 compete with an incidental mention inside a transcript.
 
+## Web scope
+
+`cairn://search/web?q=QUERY` sends an explicit query to the workspace's
+configured web provider. Web search takes `q`, `limit` (default 10), and
+`offset`. The engine asks for enough hits to cover the requested page, up to
+the provider's declared maximum, and slices the reply. A provider with no
+result-count role returns its configured results as one page. The explicit
+provider deadline is 15 seconds.
+
+A project or workspace ranked search is thin when its lexical lane finds no
+places, a query word is absent from the index, or no candidate place holds all
+of two or more distinctive words. Thinness does not depend on the displayed
+page or the semantic results. Eligible thin reads ask the same provider for
+five results, with a three-second deadline. The local result remains intact
+and web hits follow it, numbered separately. They are attributed to the
+provider as untrusted external claims and never enter local ranking, indexing
+or the search outbox.
+
+Only an authenticated agent run can trigger this request. The workspace and
+the caller's project must both permit it, and the provider must be selected
+and keyed. A thread or issue scope, a local-only filter, or `&local` keeps
+the query on the machine. Before sending, the orchestrator checks its current
+secret registry and rejects queries with unsafe shapes such as paths,
+addresses, identifiers and hashes, or with more than 16 words or 200
+characters. This is a filter, not a guarantee: private terms that look like
+ordinary language, such as customer names or unreleased feature names, can
+still leave. Use `&local` for queries that must not leave the machine.
+
+The engine records the search outcome in `search_reads` and each provider
+attempt in `outbound_calls`, including the acting run, provider, credential
+reference and whether the request was automatic. These records contain no
+query text or credential value. The outbound audit is install-local and
+retained for 90 days.
+
 ## What search covers
 
 Search is meant to be the first place to look for anything Cairn holds, so
@@ -243,10 +277,11 @@ query, scope, mode, when it ran and by which home ("the operator" for a
 run-less read), and how many of its ranked places were kept; `offset` and
 `limit` page the kept rows with a live search's defaults.
 
-A web search (`cairn://websearch`) is kept the same way: its scrubbed query,
-as every kept search holds, and each result as its URL alone. No provider
-title or snippet is stored, so a kept web result renders as its URL marked as
-external; there is no local document to supply a current title. `sql=` statements are not ranked lists and are not kept, nor is
+A web-scope search keeps result URLs, not the query or provider text. A
+search that sends its query to the web automatically omits the query from
+the local record and names a separate kept record for the web results. The
+local ranking stays intact. Kept web results render as URLs marked external. `sql=` statements are not
+ranked lists and are not kept, nor is
 the desktop palette's search-as-you-type. Directory grep is not kept: it runs
 about twenty times as often as ranked search, has no result cap during the
 walk, and a plain `file:dir?grep=` pins no commit, so a kept line number would

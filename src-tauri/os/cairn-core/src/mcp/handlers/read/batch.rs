@@ -392,12 +392,37 @@ pub(crate) const RUN_LESS_HOST_READ_REFUSAL: &str =
 pub(crate) fn is_run_less_readable(target: &str) -> bool {
     let base = target.split('?').next().unwrap_or(target);
     is_cairn_resource_target(target)
-        && base != "cairn://websearch"
+        && base != "cairn://search/web"
         && !base.starts_with("cairn://mcp/")
 }
 
 /// Classify one resolved target and run its producer.
 async fn produce_segment(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    target: &str,
+    fence_ask: FenceAsk,
+) -> Produced {
+    if let Some(redirect) = cairn_uri::legacy::translate(target) {
+        let mut reply = crate::search::with_redirect(
+            orch,
+            request,
+            redirect.from,
+            produce_translated_segment(orch, request, &redirect.uri, fence_ask),
+        )
+        .await;
+        if let Produced::Segment(segment) = &mut reply {
+            segment
+                .meta
+                .adjustments
+                .insert(0, redirect.from.notice().into());
+        }
+        return reply;
+    }
+    produce_translated_segment(orch, request, target, fence_ask).await
+}
+
+async fn produce_translated_segment(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     target: &str,
@@ -410,9 +435,14 @@ async fn produce_segment(
                 origin,
                 &crate::orchestrator::served_api::clients::read_scope(),
                 &format!(
-                    "client {} ({}): read {target}",
+                    "client {} ({}): read {}",
                     origin.label,
-                    crate::mcp::api_client::uri(origin)
+                    crate::mcp::api_client::uri(origin),
+                    if target.starts_with("cairn://search/web?") {
+                        "cairn://search/web"
+                    } else {
+                        target
+                    }
                 ),
                 false,
             )
@@ -721,7 +751,7 @@ fn is_web_target(target: &str) -> bool {
 }
 
 /// The family one read target belongs to, as its answered log line names its
-/// production time: `web`, `file`, `websearch`, `mcp`, `db`, `terminal`,
+/// production time: `web`, `file`, `mcp`, `db`, `terminal`,
 /// `browser`, `vcs`, `search`, any other resource as `cairn`, and anything
 /// unreadable as `other`. A resource is classified by the route it parses to,
 /// so a project, thread or artifact that happens to be named `search` stays
@@ -762,8 +792,8 @@ fn target_family(target: &str) -> &'static str {
         | Kind::ProjectVcsAncestry
         | Kind::ProjectVcsLog
         | Kind::ProjectVcsBlame => "vcs",
-        Kind::WebSearch => "websearch",
-        Kind::ProjectSearch
+        Kind::SearchWeb
+        | Kind::ProjectSearch
         | Kind::WorkspaceSearch
         | Kind::JobSearch
         | Kind::StoredSearch
@@ -1340,7 +1370,7 @@ mod run_less_read_tests {
         }
         for target in [
             "file:/etc/passwd",
-            "cairn://websearch?q=anything",
+            "cairn://search/web?q=anything",
             "cairn://mcp/turso",
         ] {
             assert!(!is_run_less_readable(target), "{target}");
@@ -2551,7 +2581,7 @@ omega-24')",
             ("https://example.com/a.pdf", "web"),
             ("file:src/lib.rs?grep=x", "file"),
             ("src/lib.rs", "file"),
-            ("cairn://websearch?q=a b", "websearch"),
+            ("cairn://search/web?q=a b", "search"),
             ("cairn://db?sql=select 1", "db"),
             ("cairn://mcp/axon/click", "mcp"),
             ("cairn:~/terminal/dev?new=true", "terminal"),

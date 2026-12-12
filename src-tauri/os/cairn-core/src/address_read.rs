@@ -53,7 +53,11 @@ pub struct AddressRead {
 /// `uri` as an address the pane may read, or why it is not one.
 fn gate(uri: &str) -> Result<&str, AddressReadError> {
     let target = uri.trim();
-    let identity = target.split(['?', '#']).next().unwrap_or_default();
+    let translated = cairn_uri::legacy::translate(target);
+    let canonical = translated
+        .as_ref()
+        .map_or(target, |redirect| redirect.uri.as_str());
+    let identity = canonical.split(['?', '#']).next().unwrap_or_default();
     let resolves = target.starts_with("cairn://")
         && parse_uri(identity)
             .and_then(|resource| delegate_thread_descendant(resource).ok())
@@ -87,10 +91,16 @@ pub async fn read_address(orch: &Orchestrator, uri: &str) -> Result<AddressRead,
         .segments
         .first()
         .is_some_and(|segment| segment.kind == SegmentKind::Error);
-    let body = envelope
+    let mut body = envelope
         .bodies
         .and_then(|bodies| bodies.into_iter().next())
         .unwrap_or(envelope.text);
+    if let Some(redirect) = cairn_uri::legacy::translate(target) {
+        let notice = redirect.from.notice();
+        if !body.starts_with(notice) {
+            body = format!("{notice}\n{body}");
+        }
+    }
     let affordances = envelope
         .affordances
         .into_iter()

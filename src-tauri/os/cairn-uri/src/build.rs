@@ -2071,7 +2071,7 @@ impl CairnResource {
             Self::Reporters => build_reporters_uri(),
             Self::Reporter { name } => build_reporter_uri(name),
             Self::Help => "cairn://help".to_string(),
-            Self::WebSearch => "cairn://websearch".to_string(),
+            Self::SearchWeb => "cairn://search/web".to_string(),
             Self::ProjectSearch { project } => build_project_search_uri(project),
             Self::WorkspaceSearch => "cairn://search".to_string(),
             Self::StoredSearch { id } => build_stored_search_uri(*id),

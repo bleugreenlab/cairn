@@ -19,7 +19,7 @@ You research how the model runs best on the pool's machines, ask the operator wh
 - `cairn://inference/profiles` and `cairn://inference/profiles/<id>`: existing profiles, which are worked examples of the record format.
 - `cairn://inference/verifications/<id>`: what a verification measured, and why it failed.
 - `cairn://executors/<name>`: a machine's own report.
-- `cairn://websearch?q=...` and any `https://` page: the current best way to run this model on this hardware.
+- `cairn://search/web?q=...` and any `https://` page: the current best way to run this model on this hardware.
 
 ## How to work
 

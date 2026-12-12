@@ -681,7 +681,7 @@ mod normalize_read_target_tests {
             .iter()
             .any(|p| p.key == "glob" && p.value == "*.rs"));
         for literal in [
-            "cairn://websearch?q=rust error -n",
+            "cairn://search/web?q=rust error -n",
             "cairn://db?sql=SELECT * FROM issues WHERE offset=4",
         ] {
             assert_eq!(normalized(literal).0, literal);
@@ -940,7 +940,7 @@ mod tests {
         );
 
         // Web search `q` is a raw-value key too: `100%` no longer breaks parsing.
-        let split = split_target_query("cairn://websearch?q=100% uptime claims").unwrap();
+        let split = split_target_query("cairn://search/web?q=100% uptime claims").unwrap();
         assert_eq!(
             split.params,
             vec![QueryParam {
@@ -977,12 +977,12 @@ mod tests {
         let encoded = encode_query_params(&params);
         assert_eq!(parse_query_params(&encoded).unwrap(), params);
 
-        let websearch = vec![QueryParam {
+        let web_query = vec![QueryParam {
             key: "q".to_string(),
             value: "100% uptime claims".to_string(),
         }];
-        let encoded = encode_query_params(&websearch);
-        assert_eq!(parse_query_params(&encoded).unwrap(), websearch);
+        let encoded = encode_query_params(&web_query);
+        assert_eq!(parse_query_params(&encoded).unwrap(), web_query);
     }
 
     fn pairs(target: &str) -> Vec<(String, String)> {

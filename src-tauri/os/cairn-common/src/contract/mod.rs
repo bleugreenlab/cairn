@@ -205,7 +205,7 @@ pub const RESOURCE_CONTRACTS: &[ResourceContract] = &[
     inference::INFERENCE_RUN_CONTRACT,
     globals::MCP_CONTRACT,
     globals::HELP_CONTRACT,
-    globals::WEB_SEARCH_CONTRACT,
+    search::WEB_SEARCH_CONTRACT,
     search::PROJECT_SEARCH_CONTRACT,
     search::WORKSPACE_SEARCH_CONTRACT,
     search::JOB_SEARCH_CONTRACT,

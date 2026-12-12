@@ -163,6 +163,7 @@ pub fn paging(kind: ResourceKind) -> Paging {
         | K::ProjectEventFeedback
         | K::ProjectSearch
         | K::WorkspaceSearch
+        | K::SearchWeb
         | K::JobSearch
         | K::StoredSearch
         | K::Searches

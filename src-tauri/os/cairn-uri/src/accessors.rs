@@ -398,7 +398,7 @@ impl CairnResource {
             | Self::Reporters
             | Self::Reporter { .. }
             | Self::Help
-            | Self::WebSearch
+            | Self::SearchWeb
             | Self::WorkspaceSearch
             | Self::StoredSearch { .. }
             | Self::Searches
@@ -645,7 +645,7 @@ impl CairnResource {
             | Self::Reporters
             | Self::Reporter { .. }
             | Self::Help
-            | Self::WebSearch
+            | Self::SearchWeb
             | Self::WorkspaceSearch
             | Self::StoredSearch { .. }
             | Self::Searches

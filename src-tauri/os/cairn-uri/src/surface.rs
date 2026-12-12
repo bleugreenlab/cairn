@@ -280,7 +280,7 @@ impl CairnResource {
             | Self::Reporter { .. }
             | Self::Bug
             | Self::Help
-            | Self::WebSearch
+            | Self::SearchWeb
             | Self::WorkspaceSearch
             | Self::StoredSearch { .. }
             | Self::Searches

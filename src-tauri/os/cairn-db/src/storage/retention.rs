@@ -304,6 +304,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // traffic and are kept 30 days, enough for a week's percentiles, the
     // success windows read from them, and a stored search's useful life.
     evict("search_reads", Eviction::SearchReads).budget(64),
+    evict("outbound_calls", Eviction::OutboundCalls).budget(64),
     evict("search_results", Eviction::SearchReads).budget(64),
     keep(
         "search_id_watermark",
@@ -1026,6 +1027,8 @@ pub const METRIC_READING_AGE_S: i64 = 365 * DAY_S;
 pub const OBJECT_GRANT_EVENT_AGE_S: i64 = 14 * DAY_S;
 /// A search read row is kept for 30 days of `created_at`.
 pub const SEARCH_READ_AGE_S: i64 = 30 * DAY_S;
+/// Egress audit rows are kept for 90 days.
+const OUTBOUND_CALL_AGE_S: i64 = 90 * DAY_S;
 /// An ad-hoc compile identity not run for this long is forgotten: its next
 /// run stands on its class prior again and measures itself once.
 const AD_HOC_PROFILE_AGE_S: i64 = 30 * DAY_S;
@@ -1343,6 +1346,7 @@ pub enum Eviction {
     /// `search_reads` rows written more than [`SEARCH_READ_AGE_S`] ago, with
     /// their `search_results`.
     SearchReads,
+    OutboundCalls,
     /// `run_queue` rows whose execution, in this database, stopped being live
     /// (superseded, withdrawn, or its issue merged or closed) more than an hour
     /// ago. The queue drops these itself; this rule is the bound when no pass
@@ -1399,7 +1403,7 @@ pub enum Eviction {
 impl Eviction {
     /// The initial order before budget-driven rotation. Watchdog evidence gets
     /// the first runtime turn rather than waiting behind payload-heavy journals.
-    pub const ALL: [Eviction; 24] = [
+    pub const ALL: [Eviction; 25] = [
         Eviction::WatchdogLifecycle,
         Eviction::DoneOutbox,
         Eviction::TerminalStreams,
@@ -1414,6 +1418,7 @@ impl Eviction {
         Eviction::OldMetricReadings,
         Eviction::ObjectGrantEvents,
         Eviction::SearchReads,
+        Eviction::OutboundCalls,
         Eviction::FinishedRunQueueEntries,
         Eviction::GoneResolutionCleanups,
         Eviction::EndedPinMoves,
@@ -1442,6 +1447,7 @@ impl Eviction {
             Eviction::OldMetricReadings => "old_metric_readings",
             Eviction::ObjectGrantEvents => "object_grant_events",
             Eviction::SearchReads => "search_reads",
+            Eviction::OutboundCalls => "outbound_calls",
             Eviction::FinishedRunQueueEntries => "finished_run_queue_entries",
             Eviction::GoneResolutionCleanups => "gone_resolution_cleanups",
             Eviction::EndedPinMoves => "ended_pin_moves",
@@ -1476,6 +1482,7 @@ impl Eviction {
             Eviction::OldMetricReadings => &["metric_readings"],
             Eviction::ObjectGrantEvents => &["object_grant_events"],
             Eviction::SearchReads => &["search_reads", "search_results"],
+            Eviction::OutboundCalls => &["outbound_calls"],
             Eviction::FinishedRunQueueEntries => &["run_queue"],
             Eviction::GoneResolutionCleanups => &["resolution_cleanups"],
             Eviction::EndedPinMoves => &["inference_pin_moves"],
@@ -1614,6 +1621,13 @@ impl Eviction {
             Eviction::OldMetricReadings => select_old_metric_readings(db, now).await?,
             Eviction::ObjectGrantEvents => select_old_object_grant_events(db, now).await?,
             Eviction::SearchReads => select_old_search_reads(db, now).await?,
+            Eviction::OutboundCalls => select_old_millisecond_rows(
+                db,
+                "outbound_calls",
+                "SELECT id FROM outbound_calls WHERE created_at < ?1 ORDER BY created_at LIMIT ?2",
+                now - OUTBOUND_CALL_AGE_S,
+            )
+            .await?,
             Eviction::FinishedRunQueueEntries => {
                 let cutoff = now - FINISHED_RUN_QUEUE_AGE_S;
                 select_flagged(db, "run_queue", RUN_QUEUE_WALK, cutoff, cursor).await?
@@ -2613,6 +2627,24 @@ async fn select_old_search_reads(db: &LocalDb, now: i64) -> DbResult<Selection> 
         })
     })
     .await
+}
+
+/// The retention clock is seconds; the audit stores milliseconds.
+async fn select_old_millisecond_rows(
+    db: &LocalDb,
+    table: &'static str,
+    walk: &'static str,
+    cutoff_s: i64,
+) -> DbResult<Selection> {
+    let cutoff_ms = cutoff_s.saturating_mul(1_000);
+    let rowids = db
+        .query_all(walk, (cutoff_ms, PAGE_ROWS as i64), |row| row.i64(0))
+        .await?;
+    Ok(Selection {
+        done: rowids.len() < PAGE_ROWS,
+        deletes: vec![(table, rowids)],
+        ..Selection::default()
+    })
 }
 
 /// Aged ad-hoc profiles, at most [`PAGE_ROWS`] rows across both tables.

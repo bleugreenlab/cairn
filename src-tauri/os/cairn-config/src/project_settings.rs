@@ -114,6 +114,8 @@ pub use crate::models::{
 #[serde(rename_all = "camelCase")]
 pub struct ProjectSettingsFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<crate::settings::SearchSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_commands: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_commands: Option<Vec<TerminalCommand>>,
@@ -1093,6 +1095,8 @@ impl ProjectSettingsFile {
 #[serde(rename_all = "camelCase")]
 struct LegacyProjectSettingsFile {
     #[serde(default)]
+    search: Option<crate::settings::SearchSettings>,
+    #[serde(default)]
     ci_commands: Option<Vec<String>>,
     #[serde(default)]
     setup_commands: Option<Vec<String>>,
@@ -1469,6 +1473,7 @@ fn parse_project_settings_under(
 
     // Convert to current format (dropping deprecated fields)
     let mut settings = ProjectSettingsFile {
+        search: legacy.search,
         setup_commands: legacy.setup_commands,
         terminal_commands: legacy.terminal_commands.map(|cmds| {
             cmds.into_iter()

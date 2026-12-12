@@ -1625,9 +1625,9 @@ pub enum CairnResource {
     /// Self-describing help page: URI grammar + read catalog + mutation matrix.
     Help,
     /// Web search via the active typed web-search provider. The query rides in
-    /// the `?q=` projection (`cairn://websearch?q=...`); the read returns a
+    /// the `?q=` projection (`cairn://search/web?q=...`); the read returns a
     /// normalized ranked list of title · url · snippet rows.
-    WebSearch,
+    SearchWeb,
     /// Ranked full-text (`?q=`) and read-only SQL (`?sql=`) search over one
     /// project's indexed corpus.
     ProjectSearch {
@@ -1842,7 +1842,7 @@ impl CairnResource {
             Self::Reporters => ResourceKind::Reporters,
             Self::Reporter { .. } => ResourceKind::Reporter,
             Self::Help => ResourceKind::Help,
-            Self::WebSearch => ResourceKind::WebSearch,
+            Self::SearchWeb => ResourceKind::SearchWeb,
             Self::ProjectSearch { .. } => ResourceKind::ProjectSearch,
             Self::WorkspaceSearch => ResourceKind::WorkspaceSearch,
             Self::StoredSearch { .. } => ResourceKind::StoredSearch,

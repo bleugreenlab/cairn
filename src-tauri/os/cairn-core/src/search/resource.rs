@@ -44,7 +44,7 @@ const MAX_RANKED_OFFSET: usize = 900;
 
 const RANKED_KEYS: &[&str] = &[
     "q", "kind", "since", "until", "issue", "thread", "role", "in", "project", "offset", "limit",
-    "semantic",
+    "semantic", "local",
 ];
 const SQL_KEYS: &[&str] = &["sql", "offset", "limit", "project"];
 
@@ -183,6 +183,22 @@ impl Names {
 /// the read view continues in those records. `Err` carries a refusal or
 /// failure, which the read batch renders as a failed segment.
 pub async fn page(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    resource: &CairnResource,
+    params: &[QueryParam],
+) -> Result<RecordPage, String> {
+    let place = match resource {
+        CairnResource::SearchWeb => super::SearchPlace::Web,
+        CairnResource::WorkspaceSearch => super::SearchPlace::Workspace,
+        CairnResource::ProjectSearch { .. } => super::SearchPlace::Project(resource),
+        CairnResource::JobSearch { .. } => super::SearchPlace::Here(resource),
+        _ => return Err("Not a search resource".into()),
+    };
+    super::run(orch, request, place, params).await
+}
+
+pub(super) async fn local_page(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     resource: &CairnResource,
@@ -743,6 +759,16 @@ pub(super) async fn lexical(
     let hits = index
         .search_in_projects(query, Some(filters), project_ids)
         .map_err(|error| format!("Search failed: {error}"))?;
+    let places = lexical_places(index, names, hits, terms.counted_mask()).await?;
+    Ok(Lexical { places, terms })
+}
+
+async fn lexical_places(
+    index: &SearchIndex,
+    names: &Names,
+    hits: Vec<SearchIndexHit>,
+    counted: u64,
+) -> Result<Vec<Place>, String> {
     let keys: Vec<String> = hits.iter().map(|hit| hit.key.clone()).collect();
     let rows = index
         .document_metadata(&keys)
@@ -757,8 +783,24 @@ pub(super) async fn lexical(
         .newest_artifact_versions(&artifacts)
         .await
         .map_err(|error| format!("Search metadata lookup failed: {error}"))?;
-    let places = places(hits, &rows, names, terms.counted_mask(), &newest_versions);
-    Ok(Lexical { places, terms })
+    Ok(places(hits, &rows, names, counted, &newest_versions))
+}
+
+/// Use the blended search's text candidates, before fusion, without a
+/// second index query or any change to the blended lane's ranking.
+pub(super) async fn blended_coverage(
+    db: &LocalDb,
+    index: &SearchIndex,
+    query: &str,
+    title_only: bool,
+    hits: &[SearchIndexHit],
+) -> Option<super::thin::ThinReason> {
+    let terms = index.query_terms(query, title_only).ok()?;
+    let names = Names::load(db).await.ok()?;
+    let places = lexical_places(index, &names, hits.to_vec(), terms.counted_mask())
+        .await
+        .ok()?;
+    super::thin::thin(&terms, places.iter().map(|place| place.matched))
 }
 
 /// The matching rule a lexical read applied, in a few words for its header:
@@ -941,6 +983,7 @@ async fn fused_places(
     lane: Option<SemanticLane<'_>>,
     projects: &[String],
     timing: &mut SearchTiming,
+    coverage: Option<&mut Option<super::thin::ThinReason>>,
 ) -> Result<Vec<Place>, String> {
     let results = super::search_content_scoped(
         db,
@@ -951,6 +994,7 @@ async fn fused_places(
         lane,
         Some(projects),
         timing,
+        coverage,
     )
     .await?;
     let keys: Vec<String> = results
@@ -1027,6 +1071,7 @@ async fn ranked(
     filters.exclude_keys = super::asking_turn_keys(orch, request).await;
 
     let mut rule = None;
+    let mut thin = None;
     let mut timing = SearchTiming::starting_at(started);
     let places = if semantic {
         filters.limit = wanted;
@@ -1045,6 +1090,7 @@ async fn ranked(
             Some(lane),
             &scope.project_ids,
             &mut timing,
+            Some(&mut thin),
         )
         .await?
     } else {
@@ -1054,6 +1100,10 @@ async fn ranked(
         let lexical = lexical(index, &names, query, filters, &scope.project_ids).await?;
         timing.lexical_ms = Some(elapsed_ms(lexical_started));
         rule = matching_rule(&lexical.terms, &lexical.places);
+        thin = super::thin::thin(
+            &lexical.terms,
+            lexical.places.iter().map(|place| place.matched),
+        );
         lexical.places
     };
     let end = limit
@@ -1063,7 +1113,7 @@ async fn ranked(
     let page = &places[offset.min(places.len())..end];
     let records = orch.search_records();
     let id = records.mint(&orch.db.local);
-    let (body, unit_ends) = render_places(
+    let (mut body, unit_ends) = render_places(
         query,
         scope,
         page,
@@ -1073,6 +1123,46 @@ async fn ranked(
         id,
         started,
     );
+    if let Some(reason) = thin {
+        match super::outbound::check(orch, request, scope, params, query).await {
+            Ok(()) => {
+                match super::web::run(orch, request, query, 0, 5, true, &mut timing.web).await {
+                    Ok(reply) => {
+                        if let Some(provider) = reply.provider {
+                            let mut web_timing = SearchTiming::starting_at(started);
+                            web_timing.web = timing.web.clone();
+                            web_timing.web.call = timing.web.call.take();
+                            let kept =
+                                super::run::record_web(orch, request, web_timing, reply.results)
+                                    .map(|id| {
+                                        format!(
+                                            " · kept at {}",
+                                            cairn_uri::build_stored_search_uri(id)
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                            body.push_str(&format!("\n\nNothing much here ({}). This query was sent to {provider}; from the web{kept}:\n{}\nAdd &local to keep a search local, or read cairn://search/web?q=… for more.", reason.description(), reply.page.body));
+                        }
+                    }
+                    Err(error) => {
+                        body.push_str(&format!(
+                            "\n\n{error}. Read cairn://search/web?q=… to try again."
+                        ));
+                    }
+                }
+            }
+            Err(_) if !super::web::has_provider(orch) => {
+                timing.web.status = Some("unconfigured");
+            }
+            Err(refusal) => {
+                timing.web.status = Some("refused");
+                timing.web.refusal = Some(refusal.name());
+                if let Some(hint) = refusal.hint() {
+                    body.push_str(&format!("\n\nWeb results were not fetched ({hint}). Read cairn://search/web?q=… to search the web explicitly."));
+                }
+            }
+        }
+    }
     let results: Vec<StoredResult> = places
         .iter()
         .take(STORED_DEPTH)
@@ -1081,11 +1171,6 @@ async fn ranked(
             kind: place.kind.clone(),
         })
         .collect();
-    // A page that starts within the kept ranking continues there, wherever the
-    // read budget cuts it, a final page included (the renderer emits a
-    // continuation only when one is due, and then names this); past the kept
-    // ranks, the record says so and offers a fresh search rather than quietly
-    // ranking again.
     let continue_at = match (id, limit) {
         (Some(id), Some(limit)) if offset < results.len() => Some(format!(
             "{}?limit={limit}",
@@ -1120,6 +1205,8 @@ async fn ranked(
                 timing,
             },
         );
+    } else {
+        reads::record_call(orch.db.local.clone(), timing.web.call);
     }
     Ok(RecordPage {
         body,
@@ -1136,7 +1223,7 @@ async fn ranked(
 }
 
 /// A ranked read's filters as a canonical, encoded query string, in
-/// [`FILTER_KEYS`] order with `semantic` last: `kind=post&since=2026-12-01&semantic`.
+/// [`FILTER_KEYS`] order followed by any flags, such as `kind=post&semantic&local`.
 /// Appended to the scope address it reads back as the same filters.
 pub(super) fn canonical_filters(params: &[QueryParam], semantic: bool) -> String {
     let filters: Vec<QueryParam> = FILTER_KEYS
@@ -1149,11 +1236,16 @@ pub(super) fn canonical_filters(params: &[QueryParam], semantic: bool) -> String
         })
         .collect();
     let mut out = cairn_common::query::encode_query_params(&filters);
-    if semantic {
-        if !out.is_empty() {
-            out.push('&');
+    for (key, present) in [
+        ("semantic", semantic),
+        ("local", param(params, "local").is_some()),
+    ] {
+        if present {
+            if !out.is_empty() {
+                out.push('&');
+            }
+            out.push_str(key);
         }
-        out.push_str("semantic");
     }
     out
 }
@@ -1420,6 +1512,7 @@ mod local_time_tests {
                 None,
                 &projects,
                 &mut SearchTiming::starting_at(Instant::now()),
+                None,
             )
             .await
             .unwrap();

@@ -64,7 +64,7 @@ pub const RESERVED_CREDENTIAL_OWNER: &str = "workspace";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Slot {
-    /// `cairn://websearch?q=`: a ranked list of title, url, snippet and score.
+    /// `cairn://search/web?q=`: a ranked list of title, url, snippet and score.
     WebSearch,
     /// `read http(s)://`: markdown.
     WebFetch,
@@ -192,6 +192,14 @@ impl CredentialDecl {
     }
 }
 
+/// A web-search request option the engine can set for paging.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResultCount {
+    pub key: String,
+    pub min: usize,
+    pub max: usize,
+}
+
 /// A provider bound to one slot.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProviderDecl {
@@ -200,6 +208,7 @@ pub struct ProviderDecl {
     /// The credential's name in the same pack. An `mcp` adapter has none.
     pub credential: Option<String>,
     pub options: Vec<ProviderOption>,
+    pub result_count: Option<ResultCount>,
     pub adapter: Adapter,
 }
 
@@ -270,8 +279,16 @@ struct ProviderFile {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+enum OptionRole {
+    #[serde(rename = "count")]
+    Count,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct OptionFile {
     key: String,
+    role: Option<OptionRole>,
     label: String,
     /// A literal `[[value, label], …]` list, or `{from: …}`: the choices a
     /// request made with the provider's credential returns.
@@ -724,7 +741,29 @@ pub fn parse_provider(
         .map(|name| named_credential(slot, Some(name), credentials));
     let mut keys = BTreeSet::new();
     let mut options = Vec::new();
+    let mut result_count = None;
     for option in file.options {
+        if let Some(OptionRole::Count) = option.role {
+            let number = option.number.as_ref().filter(|number| {
+                number.integer
+                    && number.min >= 1.0
+                    && number.min.fract() == 0.0
+                    && number.max.fract() == 0.0
+                    && number.min <= number.max
+                    && number.max < f64::from(u32::MAX)
+            });
+            let Some(number) = number.filter(|_| slot == Slot::WebSearch) else {
+                return Err("role `count` needs a positive integer web-search option".into());
+            };
+            if result_count.is_some() {
+                return Err("role `count` can only be declared once".into());
+            }
+            result_count = Some(ResultCount {
+                key: option.key.clone(),
+                min: number.min as usize,
+                max: number.max as usize,
+            });
+        }
         let option = parse_option(slot, &credential, option)?;
         if !keys.insert(option.key.clone()) {
             return Err(format!("option `{}` is declared twice", option.key));
@@ -744,6 +783,7 @@ pub fn parse_provider(
         label: file.label,
         credential: file.credential,
         options,
+        result_count,
         adapter,
     })
 }

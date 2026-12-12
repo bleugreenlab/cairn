@@ -699,7 +699,7 @@ async fn a_client_is_refused_outside_its_profile_with_a_tool_result() {
     );
 
     // The single-resource read is held to the same targets as the batch read.
-    for (n, target) in ["cairn://mcp/turso/tables", "cairn://websearch?q=cairn"]
+    for (n, target) in ["cairn://mcp/turso/tables", "cairn://search/web?q=cairn"]
         .into_iter()
         .enumerate()
     {

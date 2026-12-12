@@ -5,11 +5,10 @@ use cairn_core::web_providers::testing::*;
 use cairn_core::web_providers::*;
 use tempfile::TempDir;
 
-/// `cairn://websearch` is windowed like any read, and a provider failure is a
-/// failed read whether or not a grep rides on it, never a zero-match result.
-/// The fixture's `.test` host cannot resolve, so its send fails at once.
+/// Web search pages use record windows. With a provider configured, a
+/// run-less read fails before sending, even when grep is requested.
 #[tokio::test]
-async fn a_web_search_read_windows_its_body_and_a_failure_stays_failed_under_grep() {
+async fn a_web_search_read_windows_its_body_and_a_refusal_stays_failed_under_grep() {
     mock_keychain::install();
     let temp = TempDir::new().unwrap();
     let config = temp.path().join("home");
@@ -19,7 +18,7 @@ async fn a_web_search_read_windows_its_body_and_a_failure_stays_failed_under_gre
     let read =
         |uri: &'static str| cairn_resources::testing::produce_cairn_resource(&orch, &request, uri);
 
-    let windowed = read("cairn://websearch?q=rust&offset=10&limit=5").await;
+    let windowed = read("cairn://search/web?q=rust&offset=10&limit=5").await;
     assert!(!windowed.failed, "{}", windowed.content);
     assert_eq!((windowed.offset, windowed.limit), (Some(10), Some(5)));
 
@@ -29,10 +28,11 @@ async fn a_web_search_read_windows_its_body_and_a_failure_stays_failed_under_gre
     settings(&config, "activeWebSearch: wp-read\n");
     store_credential(&config, "wp-read", "api-key", "wr-Qz51Ve").unwrap();
     for uri in [
-        "cairn://websearch?q=rust",
-        "cairn://websearch?q=rust&grep=anything",
+        "cairn://search/web?q=rust",
+        "cairn://search/web?q=rust&grep=anything",
     ] {
         let failed = read(uri).await;
         assert!(failed.failed, "{uri}: {}", failed.content);
+        assert!(failed.content.contains("authenticated agent run"));
     }
 }

@@ -305,9 +305,14 @@ async fn http_fetch(
             options: &active.options,
         },
     );
-    let resp = web_providers::send(&provider.pack, credential, &prepared)
-        .await
-        .map_err(|e| format!("Failed to fetch `{target}` via {label}: {e}"))?;
+    let resp = web_providers::send(
+        &provider.pack,
+        credential,
+        &prepared,
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .map_err(|e| format!("Failed to fetch `{target}` via {label}: {e}"))?;
     let status = resp.status().as_u16();
     let retry_after = header(&resp, reqwest::header::RETRY_AFTER);
     let content_type = header(&resp, reqwest::header::CONTENT_TYPE).unwrap_or_default();

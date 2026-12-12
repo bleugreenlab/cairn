@@ -1853,10 +1853,10 @@ pub async fn produce_cairn_resource(
     // continues that page, and under grep it is the body grep searches.
     let mut search_page = None;
     let materialized_body = match &resource {
-        CairnResource::WebSearch => Some(web_search_body(orch, request, &split.params).await),
         // `offset` and `limit` choose the search's page; the rest of the grep
         // family is the view's.
-        CairnResource::ProjectSearch { .. }
+        CairnResource::SearchWeb
+        | CairnResource::ProjectSearch { .. }
         | CairnResource::WorkspaceSearch
         | CairnResource::JobSearch { .. } => {
             let mut view_keys: Vec<&str> = GREP_FAMILY_KEYS
@@ -1866,7 +1866,11 @@ pub async fn produce_cairn_resource(
                 .collect();
             view_keys.push("char_offset");
             let params = strip_params(&split.params, &view_keys);
-            match cairn_core::search::resource::page(orch, request, &resource, &params).await {
+            match off_frame(|| {
+                cairn_core::search::resource::page(orch, request, &resource, &params)
+            })
+            .await
+            {
                 Ok(page) => {
                     let body = page.body.clone();
                     search_page = Some(page);
@@ -2368,7 +2372,8 @@ async fn resolve_record_tail(
                  so the last {n} rows are `ORDER BY <column> DESC LIMIT {n}` in the `sql` itself."
             ))
         }
-        CairnResource::ProjectSearch { .. }
+        CairnResource::SearchWeb
+        | CairnResource::ProjectSearch { .. }
         | CairnResource::WorkspaceSearch
         | CairnResource::JobSearch { .. } => {
             return Err(format!(
@@ -4931,8 +4936,8 @@ async fn render_resource_body(
         CairnResource::Help => render_help(&params),
         // `produce_cairn_resource` runs the search before dispatch so a failure
         // stays a failure; this arm serves only a direct body render.
-        CairnResource::WebSearch => off_frame(|| web_search_body(orch, request, &params)).await?,
-        CairnResource::ProjectSearch { .. }
+        CairnResource::SearchWeb
+        | CairnResource::ProjectSearch { .. }
         | CairnResource::WorkspaceSearch
         | CairnResource::JobSearch { .. } => off_frame(|| async move {
             cairn_core::search::resource::page(orch, request, resource, &params)
@@ -4956,7 +4961,7 @@ async fn render_resource_body(
     Ok(body)
 }
 
-/// `cairn://websearch?q=`: the query rides in `?q=` as literal text (no
+/// `cairn://search/web?q=`: the query rides in `?q=` as literal text (no
 /// URL-encoding), and the selected provider's results come back as a ranked
 /// title · url · snippet list.
 /// `cairn://executors`: the fleet page, or its typed projection under `format=json`.
@@ -5462,25 +5467,6 @@ async fn executor_page(
             Ok(format!("{notices}{rendered}"))
         }
     }
-}
-
-async fn web_search_body(
-    orch: &Orchestrator,
-    request: &McpCallbackRequest,
-    params: &[QueryParam],
-) -> Result<String, String> {
-    let query = find_query_value(params, "q")
-        .map(str::trim)
-        .unwrap_or_default();
-    if query.is_empty() {
-        return Ok("Web search needs a query: read cairn://websearch?q=<your query> (the text after q= is the literal query; spaces are fine).".to_string());
-    }
-    cairn_core::internal::mcp::handlers::search_web::search_web(
-        orch,
-        request.run_id.as_deref(),
-        query,
-    )
-    .await
 }
 
 /// Render the `cairn://help` resource. With no params, the whole read catalog +

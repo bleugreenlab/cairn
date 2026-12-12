@@ -270,7 +270,7 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
             name: (*name).to_string(),
         }),
         ["help"] => Some(CairnResource::Help),
-        ["websearch"] => Some(CairnResource::WebSearch),
+        ["search", "web"] => Some(CairnResource::SearchWeb),
         ["search"] => Some(CairnResource::WorkspaceSearch),
         ["searches"] => Some(CairnResource::Searches),
         ["searches", id] => Some(CairnResource::StoredSearch {

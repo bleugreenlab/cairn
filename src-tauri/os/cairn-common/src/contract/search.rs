@@ -18,6 +18,7 @@ macro_rules! search_description {
     ($scope:literal) => {
         concat!(
             $scope,
+            " When a project or workspace search finds little here, it may send the query to the configured web provider and list web results after the local ones, marked external; add &local to keep a search local, or read cairn://search/web?q= to search the web on purpose.",
             " The corpus is issues (with their labels), comments, artifacts (every version, one hit \
              per artifact), messages (directs, issue, thread and board messages, each at its own \
              cairn://p/KEY/messages/N and found from its sender's and every recipient's scope), \
@@ -109,6 +110,10 @@ macro_rules! search_projections {
                 key: "semantic",
                 values: "flag (bare or =true|false|1|0) with q=: also match by meaning; about 1 s slower",
             },
+            ProjectionSpec {
+                key: "local",
+                values: "bare flag with q=: keep this search local",
+            },
             $($extra,)*
         ]
     };
@@ -161,6 +166,21 @@ pub(crate) const JOB_SEARCH_CONTRACT: ResourceContract = ResourceContract {
     mutations: NO_MUTATIONS,
 };
 
+pub(crate) const WEB_SEARCH_CONTRACT: ResourceContract = ResourceContract {
+    kind: ResourceKind::SearchWeb,
+    uri_template: "cairn://search/web",
+    name: "Web search",
+    description: "Search the configured web provider and return external URLs to read. The query is sent to that provider. Automatic search cannot recognize private names that look like ordinary words.",
+    read_projections: &[
+        ProjectionSpec { key: "q", values: "literal search query" },
+        ProjectionSpec { key: "limit", values: "positive number of hits (default 10)" },
+        ProjectionSpec { key: "offset", values: "number of hits to skip" },
+    ],
+    related: NO_RELATED,
+    cross_actions: NO_CROSS_ACTIONS,
+    mutations: NO_MUTATIONS,
+};
+
 const STORED_SEARCH_PROJECTIONS: &[ProjectionSpec] = &[
     ProjectionSpec {
         key: "offset",
@@ -181,7 +201,7 @@ pub(crate) const STORED_SEARCH_CONTRACT: ResourceContract = ResourceContract {
          each address's title and date are read now, so a result whose document is gone keeps \
          its rank and says so. No result text is kept: open an address to read it. Reading the \
          search's scope again with the same q= is a new search with a new address. A web search \
-         (cairn://websearch) is kept the same way, as its URLs alone, with no provider text. Kept 30 \
+         (cairn://search/web) is kept the same way, as its URLs alone, with no provider text. Kept 30 \
          days.",
     read_projections: STORED_SEARCH_PROJECTIONS,
     related: NO_RELATED,

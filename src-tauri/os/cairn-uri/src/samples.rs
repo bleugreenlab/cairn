@@ -614,7 +614,7 @@ resource_samples! {
     Reporters {} => Parser,
     Reporter { name: "main-cadence".to_string() } => Parser,
     Help {} => Parser,
-    WebSearch {} => Parser,
+    SearchWeb {} => Parser,
     WorkspaceSearch {} => Parser,
     StoredSearch { id: 42 } => Parser,
     Searches {} => Parser,

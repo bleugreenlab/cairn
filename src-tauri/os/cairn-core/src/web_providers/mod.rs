@@ -32,6 +32,7 @@ pub mod oauth;
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::Duration;
 
 use cairn_packs::provider::binding::McpBinding;
 use cairn_packs::provider::http::{Inputs, PreparedRequest};
@@ -568,6 +569,37 @@ fn may_reach(hosts: &[String], url: &url::Url) -> bool {
             .is_some_and(|host| hosts.contains(&host.to_ascii_lowercase()))
 }
 
+#[derive(Debug)]
+pub(crate) enum SendError {
+    HostRefused(String),
+    Request(String),
+    Timeout,
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HostRefused(message) | Self::Request(message) => f.write_str(message),
+            Self::Timeout => f.write_str("request timed out"),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RefusedRedirect(String);
+
+impl std::error::Error for RefusedRedirect {}
+
+impl std::fmt::Display for RefusedRedirect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "a redirect to `{}` was refused: the credential may only reach its own hosts",
+            self.0
+        )
+    }
+}
+
 /// Send a prepared provider request, refusing before anything leaves the
 /// machine unless the URL's host is one the credential lists, and refusing any
 /// redirect that would carry the request to a host it does not list.
@@ -579,22 +611,22 @@ pub(crate) async fn send(
     pack: &str,
     credential: &CredentialDecl,
     prepared: &PreparedRequest,
-) -> Result<reqwest::Response, String> {
+    deadline: Duration,
+) -> Result<reqwest::Response, SendError> {
     let hosts = credential.hosts.clone();
-    let url = url::Url::parse(&prepared.url).map_err(|e| format!("invalid request URL: {e}"))?;
+    let url = url::Url::parse(&prepared.url)
+        .map_err(|e| SendError::Request(format!("invalid request URL: {e}")))?;
     if !may_reach(&hosts, &url) {
-        return Err(format!(
+        return Err(SendError::HostRefused(format!(
             "refusing to send credential `{pack}/{}` to `{}`, which is not in its hosts",
             credential.name,
             url.host_str().unwrap_or_default()
-        ));
+        )));
     }
     let policy = reqwest::redirect::Policy::custom(move |attempt| {
         if !may_reach(&hosts, attempt.url()) {
             let next = attempt.url().host_str().unwrap_or_default().to_string();
-            attempt.error(format!(
-                "a redirect to `{next}` was refused: the credential may only reach its own hosts"
-            ))
+            attempt.error(RefusedRedirect(next))
         } else if attempt.previous().len() >= 10 {
             attempt.error("too many redirects")
         } else {
@@ -604,17 +636,30 @@ pub(crate) async fn send(
     let client = cairn_tls::client_builder()
         .redirect(policy)
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| SendError::Request(e.to_string()))?;
     let method =
         reqwest::Method::from_bytes(prepared.method.as_bytes()).unwrap_or(reqwest::Method::GET);
-    let mut request = client.request(method, url);
+    let mut request = client.request(method, url).timeout(deadline);
     for (name, value) in &prepared.headers {
         request = request.header(name, value);
     }
     if let Some(body) = &prepared.body {
         request = request.body(body.clone());
     }
-    request.send().await.map_err(|e| e.to_string())
+    request.send().await.map_err(|error| {
+        let mut cause = std::error::Error::source(&error);
+        while let Some(source) = cause {
+            if let Some(refused) = source.downcast_ref::<RefusedRedirect>() {
+                return SendError::HostRefused(refused.to_string());
+            }
+            cause = source.source();
+        }
+        if error.is_timeout() {
+            SendError::Timeout
+        } else {
+            SendError::Request(error.without_url().to_string())
+        }
+    })
 }
 
 /// What an MCP-bound provider's call produced.

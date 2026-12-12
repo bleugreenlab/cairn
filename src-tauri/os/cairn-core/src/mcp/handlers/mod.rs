@@ -28,7 +28,6 @@ pub mod run;
 pub mod run_context;
 pub mod search;
 pub(crate) mod search_translate;
-pub mod search_web;
 pub mod skills_resources;
 pub mod slug;
 pub(crate) mod target;

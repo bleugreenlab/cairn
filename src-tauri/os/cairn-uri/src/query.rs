@@ -10,14 +10,13 @@ pub struct QueryParam {
 }
 
 /// Keys whose value is a free-text payload taken verbatim: the value is NOT
-/// percent-decoded, so a literal `%` — a SQL `LIKE '%x%'` wildcard, a
+/// fully percent-decoded, so a literal `%` — a SQL `LIKE '%x%'` wildcard, a
 /// `%`-carrying search query — rides through as-is instead of tripping the
 /// percent-escape validation (`Invalid percent escape in query component`).
 /// Segment splitting on `&`-before-a-query-key still applies to these values, so
 /// `?sql=...&limit=N` continues to separate in either order; only the decode
-/// step is skipped. These keys are unique to `cairn://db` / `cairn://dev/db`
-/// (`sql`) and `cairn://websearch` (`q`), so treating them as raw wherever they
-/// appear is unambiguous.
+/// step is skipped. These keys have the same raw grammar in every scope.
+/// For q, only the delimiter escape %26 and its escape %25 are decoded.
 pub const RAW_VALUE_KEYS: &[&str] = &["sql", "q"];
 
 /// Return true when the start of `rest` (the text immediately after a `&`) is a
@@ -81,7 +80,9 @@ pub fn parse_query_params(
             let key = decode_component(raw_key)?;
             // Free-text payloads (sql/q) are taken verbatim so a literal `%`
             // survives; every other value is percent-decoded as usual.
-            let value = if RAW_VALUE_KEYS.contains(&key.as_str()) {
+            let value = if key == "q" {
+                decode_search_query(raw_value)
+            } else if RAW_VALUE_KEYS.contains(&key.as_str()) {
                 raw_value.to_string()
             } else {
                 decode_component(raw_value)?
@@ -95,7 +96,9 @@ pub fn encode_query_params(params: &[QueryParam]) -> String {
     params
         .iter()
         .map(|param| {
-            let value = if RAW_VALUE_KEYS.contains(&param.key.as_str()) {
+            let value = if param.key == "q" {
+                encode_search_query(&param.value)
+            } else if RAW_VALUE_KEYS.contains(&param.key.as_str()) {
                 param.value.clone()
             } else {
                 encode_component(&param.value)
@@ -104,4 +107,24 @@ pub fn encode_query_params(params: &[QueryParam]) -> String {
         })
         .collect::<Vec<_>>()
         .join("&")
+}
+
+fn decode_search_query(raw: &str) -> String {
+    // Decode the escape for percent last, so %2526 is the literal text %26.
+    raw.replace("%26", "&").replace("%25", "%")
+}
+
+pub(super) fn encode_search_query(query: &str) -> String {
+    let mut encoded = String::new();
+    for (i, part) in query.split('%').enumerate() {
+        if i != 0 {
+            encoded.push_str(if part.starts_with("25") || part.starts_with("26") {
+                "%25"
+            } else {
+                "%"
+            });
+        }
+        encoded.push_str(part);
+    }
+    encoded.replace('&', "%26")
 }

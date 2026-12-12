@@ -606,11 +606,9 @@ fn a_key_an_mcp_server_of_the_same_name_uses_stays_put() {
     assert!(secrets::has_secret("wp-mcp", "WP_MCP_KEY").unwrap());
     assert!(!secret_present("wp-mcp", "api-key", "WP_MCP_KEY"));
 }
-/// A search provider with a required option left blank is a configuration
-/// gap: guidance naming the option, and no credentialed request goes out
-/// (which, to this fixture's unresolvable host, would be an `Err`).
+/// A run-less search is refused before the provider can even initialize its options.
 #[tokio::test]
-async fn a_search_with_a_blank_required_option_sends_nothing() {
+async fn a_search_from_no_run_does_not_initialize_the_provider() {
     mock_keychain::install();
     let temp = TempDir::new().unwrap();
     let (resources, config) = (temp.path().join("res"), temp.path().join("home"));
@@ -627,9 +625,20 @@ async fn a_search_with_a_blank_required_option_sends_nothing() {
     store_credential(&config, "wp-required", "api-key", "rq-Lm62Kp").unwrap();
     let orch = orchestrator(&config).await;
 
-    crate::mcp::handlers::search_web::search_web(&orch, None, "rust")
-        .await
-        .unwrap();
+    let result = crate::search::run(
+        &orch,
+        &read_request(),
+        crate::search::SearchPlace::Web,
+        &[cairn_common::query::QueryParam {
+            key: "q".into(),
+            value: "rust".into(),
+        }],
+    )
+    .await;
+    let Err(error) = result else {
+        panic!("an unauthenticated web search must be refused");
+    };
+    assert!(error.contains("authenticated agent run"), "{error}");
 }
 /// A resource dir holding one fetch provider pack named `id` whose required
 /// `account` is a select fetched with its secret credential (var `var`) from
@@ -980,7 +989,7 @@ fn a_pack_credential_value_is_read_only_by_the_slots_and_their_choices() {
         found,
         [
             "mcp/handlers/fetch_web.rs",
-            "mcp/handlers/search_web.rs",
+            "search/web.rs",
             "web_providers/choices.rs",
         ],
         "the set of places that read a pack credential's value changed. Each is a place the \

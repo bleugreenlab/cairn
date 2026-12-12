@@ -533,17 +533,17 @@ fn parses_and_roundtrips_settings_family() {
 #[test]
 fn parses_and_roundtrips_websearch() {
     assert_eq!(
-        parse_uri("cairn://websearch"),
-        Some(CairnResource::WebSearch)
+        parse_uri("cairn://search/web"),
+        Some(CairnResource::SearchWeb)
     );
-    assert_eq!(CairnResource::WebSearch.to_uri(), "cairn://websearch");
-    assert_eq!(CairnResource::WebSearch.kind(), ResourceKind::WebSearch);
-    assert_eq!(CairnResource::WebSearch.project(), None);
-    assert_eq!(CairnResource::WebSearch.issue_number(), None);
+    assert_eq!(CairnResource::SearchWeb.to_uri(), "cairn://search/web");
+    assert_eq!(CairnResource::SearchWeb.kind(), ResourceKind::SearchWeb);
+    assert_eq!(CairnResource::SearchWeb.project(), None);
+    assert_eq!(CairnResource::SearchWeb.issue_number(), None);
     // The query rides in ?q=; parse_uri ignores the query like every resource.
     assert_eq!(
-        parse_uri("cairn://websearch?q=rust async"),
-        Some(CairnResource::WebSearch)
+        parse_uri("cairn://search/web?q=rust async"),
+        Some(CairnResource::SearchWeb)
     );
 }
 

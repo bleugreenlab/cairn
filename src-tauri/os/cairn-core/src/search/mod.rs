@@ -28,8 +28,15 @@ pub mod catalog;
 #[cfg(test)]
 mod eval;
 pub(crate) mod grant;
+mod outbound;
 pub(crate) mod reads;
 pub mod resource;
+mod thin;
+mod web;
+
+pub(crate) use run::with_redirect;
+pub use run::{run, SearchPlace};
+mod run;
 mod sql;
 pub mod stored;
 
@@ -253,6 +260,7 @@ pub async fn search_content_across(
             lane,
             Some(&projects),
             &mut SearchTiming::starting_at(Instant::now()),
+            None,
         )
         .await
     }
@@ -298,6 +306,7 @@ pub async fn search_content(
         semantic,
         None,
         &mut SearchTiming::starting_at(Instant::now()),
+        None,
     )
     .await
 }
@@ -314,6 +323,7 @@ async fn search_content_scoped(
     semantic: Option<SemanticLane<'_>>,
     projects: Option<&[String]>,
     timing: &mut SearchTiming,
+    coverage: Option<&mut Option<thin::ThinReason>>,
 ) -> Result<Vec<SearchResult>, String> {
     // The background drain keeps the index current; a search never waits on
     // the index's operation gate.
@@ -333,6 +343,9 @@ async fn search_content_scoped(
     .map_err(|error| format!("Search failed: {error}"))?;
     timing.lexical_ms = Some(elapsed_ms(lexical_started));
 
+    if let Some(coverage) = coverage {
+        *coverage = resource::blended_coverage(db, index, query, filters.title_only, &hits).await;
+    }
     // The semantic lane runs only when the text index found SOMETHING, and
     // only when transcripts are in scope at all.
     //

@@ -360,11 +360,26 @@ pub fn migrate_desktop_automation(
     )
 }
 
+/// Workspace or project veto of automatic web results.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchSettings {
+    pub web_when_thin: Option<bool>,
+}
+
+impl SearchSettings {
+    pub fn allows_web(self) -> bool {
+        self.web_when_thin.unwrap_or(true)
+    }
+}
+
 /// Settings as stored in YAML file.
 /// All fields are optional - missing fields use defaults.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<SearchSettings>,
     /// User intent only. Installed voice components are discovered and verified
     /// from the managed voice manifest rather than trusted from settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -534,7 +549,7 @@ pub struct SettingsFile {
     /// against the options the pack declares. See `docs/settings.md`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_search: Option<HashMap<String, HashMap<String, serde_yaml::Value>>>,
-    /// Which provider pack backs `cairn://websearch`. Config-only
+    /// Which provider pack backs `cairn://search/web`. Config-only
     /// (YAML, not in the Settings DTO). Absent = web search is unconfigured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_web_search: Option<String>,
@@ -1066,6 +1081,7 @@ impl SettingsFile {
             storage: None,
             web_fetch: None,
             active_web_fetch: None,
+            search: None,
             web_search: None,
             active_web_search: None,
             pdf: None,
@@ -2789,6 +2805,7 @@ mod tests {
         ("activeWebFetch", "cairn-core web_providers"),
         ("webSearch", "cairn-core web_providers::upsert_options"),
         ("activeWebSearch", "cairn-core web_providers"),
+        ("search", "hand-edited YAML (search.webWhenThin)"),
         ("pdf", "cairn-core web_providers::upsert_options"),
         ("activePdf", "cairn-core web_providers"),
         (

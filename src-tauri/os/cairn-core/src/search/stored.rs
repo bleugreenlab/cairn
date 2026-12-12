@@ -900,7 +900,7 @@ mod tests {
         db.execute_script(
             "INSERT INTO search_reads (id, created_at, scope_kind, mode, total_ms, cold, \
                background_in_flight, hits, scope_uri, query, query_key, filters, stored)
-             VALUES (1, 1, 'web', 'web', 1, 0, 0, 1, 'cairn://websearch', 'rust async', \
+             VALUES (1, 1, 'web', 'web', 1, 0, 0, 1, 'cairn://search/web', 'rust async', \
                      'rust async', '', 1),
                     (2, 2, 'workspace', 'lexical', 1, 0, 0, 0, 'cairn://search', \
                      'quill', 'quill', '', 0);

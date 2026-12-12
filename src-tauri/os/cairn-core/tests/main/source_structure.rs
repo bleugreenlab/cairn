@@ -1129,7 +1129,7 @@ fn no_production_build_enables_the_key_owning_s3_signer() {
 ///
 /// The list is the reveal surface, and it is the checkable form of "model
 /// principals have no reveal API": no tool handler that answers a
-/// model-originated call appears on it. `mcp/handlers/search_web.rs` and
+/// model-originated call appears on it. `search/web.rs` and
 /// `fetch_web.rs` are reached *from* such a call, but what they expose is the
 /// provider key going out on the wire in Cairn's own request — the credential
 /// never enters the result the model reads.
@@ -1143,7 +1143,7 @@ fn brokered_plaintext_is_unwrapped_only_where_it_is_injected() {
             "security/lease.rs",
             // Cairn's own outbound requests.
             "cairn-transport/src/mcp_gateway.rs",
-            "mcp/handlers/search_web.rs",
+            "search/web.rs",
             "mcp/handlers/fetch_web.rs",
             // A provider's credential-sourced choices (Cloudflare's accounts),
             // listed with that credential through the web providers' gated send.

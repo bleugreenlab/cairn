@@ -324,7 +324,7 @@ impl CairnResource {
             Self::Reporters => "Reporters".to_string(),
             Self::Reporter { name } => workspace("Reporter", Some(name)),
             Self::Help => "Help".to_string(),
-            Self::WebSearch => "Web search".to_string(),
+            Self::SearchWeb => "Web search".to_string(),
             Self::WorkspaceSearch => "Search".to_string(),
             Self::StoredSearch { id } => format!("Search #{id}"),
             Self::Searches => "Searches".to_string(),
