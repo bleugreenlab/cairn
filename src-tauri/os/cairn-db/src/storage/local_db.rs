@@ -24,6 +24,7 @@ use turso::{
 };
 
 use super::commit_watch::{watch_commit, CommitWatchBounds, ReturnedOn};
+use super::fold_health::{self, FoldBlocker, FoldEdge, FoldHealthSnapshot, FoldStreak};
 use super::migration::{is_provisional_version, Migration};
 use super::plan_audit::{self, PlanAudit};
 
@@ -320,6 +321,17 @@ pub enum HolderKind {
     /// An out-of-pool connection from `connect` (or the content store), held
     /// for as long as its caller keeps it.
     Connect,
+}
+
+impl HolderKind {
+    /// The kind as a journal row and a log line's key=value carry it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PooledRead => "pooled_read",
+            Self::PooledWrite => "pooled_write",
+            Self::Connect => "connect",
+        }
+    }
 }
 
 impl std::fmt::Display for HolderKind {
@@ -928,6 +940,12 @@ pub struct LocalDb {
     /// Where this database's committed stored-status announcements go; see
     /// [`crate::stored_status::AnnouncementRoute`].
     announcements: Arc<crate::stored_status::AnnouncementRoute>,
+    /// The run of failed folds and the log-size clock (see [`FoldStreak`]).
+    /// A plain mutex, never held across an await.
+    fold_streak: Mutex<FoldStreak>,
+    /// The log size from which a fold is one the log needed:
+    /// [`FOLD_AT_LOG_BYTES`] outside tests, which lower it.
+    fold_required_at: AtomicU64,
 }
 
 impl std::fmt::Debug for LocalDb {
@@ -1035,6 +1053,8 @@ impl LocalDb {
             history_catalog_present: AtomicBool::new(false),
             history_evicted: AtomicBool::new(false),
             announcements: Arc::default(),
+            fold_streak: Mutex::new(FoldStreak::default()),
+            fold_required_at: AtomicU64::new(FOLD_AT_LOG_BYTES),
         };
         Ok(db)
     }
@@ -1211,6 +1231,107 @@ impl LocalDb {
             .live
             .values()
             .find_map(|live| live.holder.maintenance_read())
+    }
+
+    /// Whether a fold of a log `log_bytes` long is one the log needed
+    /// ([`FOLD_AT_LOG_BYTES`]), and so counts against the fold streak.
+    pub fn fold_required(&self, log_bytes: u64) -> bool {
+        log_bytes >= self.fold_required_at.load(Ordering::Relaxed)
+    }
+
+    /// Lower the size from which a fold counts as needed, so a test's small
+    /// log can exercise the fold streak.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn set_fold_required_at_for_test(&self, log_bytes: u64) {
+        self.fold_required_at.store(log_bytes, Ordering::Relaxed);
+    }
+
+    /// Fold health as it stands: the run of failed folds, who blocked them,
+    /// and how long the log has been too big (see
+    /// [`FoldHealthSnapshot::failing`]). Advances the size clock to this
+    /// reading. Takes no connection: a `stat`, the gate's lock briefly and the
+    /// tracker's, so it answers while every write slot is taken.
+    pub fn fold_health(&self) -> FoldHealthSnapshot {
+        let (streak, log_bytes) = self.observe_fold_log();
+        streak.snapshot(log_bytes)
+    }
+
+    /// The folds-failing episode edges latched since the last call (see
+    /// [`FoldEdge`]), after advancing the size clock to this reading. The
+    /// write-path watch drains these and journals them.
+    pub fn take_fold_edges(&self) -> Vec<FoldEdge> {
+        self.observe_fold_log().0.take_edges()
+    }
+
+    /// Read the log and hand it to the size clock. The `stat` runs outside
+    /// the tracker's lock, so a fold can succeed between the two; a reading
+    /// taken before that success describes a log it has since truncated and
+    /// is dropped, the tracker keeping the success's own size.
+    fn observe_fold_log(&self) -> (MutexGuard<'_, FoldStreak>, u64) {
+        let generation = self.lock_fold_streak().success_seq();
+        let log_bytes = self.logical_log_bytes();
+        let maintenance_read_open = self.maintenance_read_open().is_some();
+        let mut streak = self.lock_fold_streak();
+        if streak.success_seq() != generation {
+            let current = streak.last_log_bytes();
+            return (streak, current);
+        }
+        streak.observe_log(fold_health::now_unix_ms(), log_bytes, maintenance_read_open);
+        (streak, log_bytes)
+    }
+
+    fn lock_fold_streak(&self) -> MutexGuard<'_, FoldStreak> {
+        self.fold_streak
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Count one pass in the fold streak and stamp its report with whether
+    /// it was a fold the log needed and the streak after it. A pass turned
+    /// away by a declared maintenance read is not a fold and counts nothing;
+    /// a pass that could not get a connection is a failed fold of the log
+    /// the pass measured, and the record of what was counted travels with
+    /// its error.
+    fn note_fold(
+        &self,
+        log_bytes_before: u64,
+        result: DbResult<CheckpointReport>,
+    ) -> Result<CheckpointReport, UnconnectedFold> {
+        let now_ms = fold_health::now_unix_ms();
+        match result {
+            Ok(mut report) => {
+                report.required = self.fold_required(report.log_bytes_before);
+                let mut streak = self.lock_fold_streak();
+                report.fold_streak = if report.maintenance_read.is_some() {
+                    streak.streak()
+                } else if report.succeeded() {
+                    streak.folded(now_ms, report.log_bytes_after)
+                } else {
+                    streak.failed(
+                        now_ms,
+                        report.required,
+                        report.log_bytes_before,
+                        FoldBlocker::of_report(&report),
+                    )
+                };
+                Ok(report)
+            }
+            Err(error) => {
+                let required = self.fold_required(log_bytes_before);
+                let fold_streak = self.lock_fold_streak().failed(
+                    now_ms,
+                    required,
+                    log_bytes_before,
+                    FoldBlocker::Engine,
+                );
+                Err(UnconnectedFold {
+                    error,
+                    log_bytes_before,
+                    required,
+                    fold_streak,
+                })
+            }
+        }
     }
 
     /// Subscribe to admission-changing commits. Lease heartbeats deliberately
@@ -2794,7 +2915,31 @@ impl LocalDb {
         between_attempts: Duration,
         drain_budget: DrainBudget,
     ) -> impl Future<Output = DbResult<CheckpointReport>> + '_ {
-        self.checkpoint_bounded(
+        self.checkpoint_recorded(
+            Location::caller(),
+            max_attempts,
+            between_attempts,
+            drain_budget,
+            AttemptBounds::PRODUCTION,
+            Arc::new(truncate_attempt),
+        )
+        .map(|result| result.map_err(|unconnected| unconnected.error))
+    }
+
+    /// [`Self::checkpoint`] for a caller that journals the fold: a pass that
+    /// could not get a connection returns what the fold streak counted for
+    /// it (the log size the pass measured, whether the log needed the fold,
+    /// the streak after), so the caller's row says what was counted rather
+    /// than measuring again.
+    #[track_caller]
+    pub fn checkpoint_observed(
+        &self,
+        max_attempts: usize,
+        between_attempts: Duration,
+        drain_budget: DrainBudget,
+    ) -> impl Future<Output = Result<CheckpointReport, UnconnectedFold>> + '_ {
+        self.checkpoint_recorded(
+            Location::caller(),
             max_attempts,
             between_attempts,
             drain_budget,
@@ -2806,6 +2951,7 @@ impl LocalDb {
     /// [`Self::checkpoint`] with the attempts' bounds and the attempt itself
     /// supplied, so a test can stand in an engine call that is slow or never
     /// returns.
+    #[cfg(test)]
     #[track_caller]
     fn checkpoint_bounded(
         &self,
@@ -2815,33 +2961,56 @@ impl LocalDb {
         bounds: AttemptBounds,
         attempt: CheckpointAttempt,
     ) -> impl Future<Output = DbResult<CheckpointReport>> + '_ {
-        let origin = Location::caller();
-        async move {
-            // `checkpoint` is public and callers are not required to
-            // coordinate. Keep this permit outside every other operation in the
-            // pass so a second call cannot close the gate until the first
-            // call's GateHold has dropped.
-            let _checkpoint_permit = self.checkpoint_lock.lock().await;
-            // Declared after the permit, so a cancelled pass reports its end
-            // before the next pass can take the lock and report a start.
-            let observed = self.begin_observed_pass(origin);
-            let result = self
-                .checkpoint_pass(
-                    max_attempts,
-                    between_attempts,
-                    drain_budget,
-                    bounds,
-                    attempt,
-                )
-                .await;
-            observed.end(&result);
-            result
-        }
+        self.checkpoint_recorded(
+            Location::caller(),
+            max_attempts,
+            between_attempts,
+            drain_budget,
+            bounds,
+            attempt,
+        )
+        .map(|result| result.map_err(|unconnected| unconnected.error))
+    }
+
+    async fn checkpoint_recorded(
+        &self,
+        origin: Caller,
+        max_attempts: usize,
+        between_attempts: Duration,
+        drain_budget: DrainBudget,
+        bounds: AttemptBounds,
+        attempt: CheckpointAttempt,
+    ) -> Result<CheckpointReport, UnconnectedFold> {
+        // `checkpoint` is public and callers are not required to coordinate.
+        // Keep this permit outside every other operation in the pass so a
+        // second call cannot close the gate until the first call's GateHold
+        // has dropped.
+        let _checkpoint_permit = self.checkpoint_lock.lock().await;
+        // Declared after the permit, so a cancelled pass reports its end
+        // before the next pass can take the lock and report a start.
+        let observed = self.begin_observed_pass(origin);
+        // Measured once, under the lock, so the report, the fold streak and a
+        // no-connection record all describe the same log.
+        let log_bytes_before = self.logical_log_bytes();
+        let result = self
+            .checkpoint_pass(
+                log_bytes_before,
+                max_attempts,
+                between_attempts,
+                drain_budget,
+                bounds,
+                attempt,
+            )
+            .await;
+        let result = self.note_fold(log_bytes_before, result);
+        observed.end(result.as_ref().ok());
+        result
     }
 
     /// One pass, run under `checkpoint_lock`.
     async fn checkpoint_pass(
         &self,
+        log_bytes_before: u64,
         max_attempts: usize,
         between_attempts: Duration,
         drain_budget: DrainBudget,
@@ -2849,7 +3018,6 @@ impl LocalDb {
         attempt: CheckpointAttempt,
     ) -> DbResult<CheckpointReport> {
         let started = Instant::now();
-        let log_bytes_before = self.logical_log_bytes();
 
         if self.gate.checkpoint_in_engine.load(Ordering::SeqCst) {
             return Ok(CheckpointReport {
@@ -2862,6 +3030,8 @@ impl LocalDb {
                 slow: false,
                 in_engine: true,
                 maintenance_read: None,
+                required: false,
+                fold_streak: 0,
             });
         }
         if let Some(read) = self.maintenance_read_open() {
@@ -2875,6 +3045,8 @@ impl LocalDb {
                 slow: false,
                 in_engine: false,
                 maintenance_read: Some(read),
+                required: false,
+                fold_streak: 0,
             });
         }
 
@@ -2969,6 +3141,8 @@ impl LocalDb {
             slow,
             in_engine: false,
             maintenance_read,
+            required: false,
+            fold_streak: 0,
         };
         if abandoned {
             log::warn!(
@@ -3730,7 +3904,14 @@ impl ConnectionGate {
                     .live
                     .values()
                     .min_by_key(|live| live.since)
-                    .map(|live| (live.caller, live.since.elapsed()));
+                    .map(|live| DrainHolder {
+                        caller: live.caller,
+                        age: live.since.elapsed(),
+                        kind: live.kind,
+                        ad_hoc: live.holder.is_ad_hoc(),
+                        on_behalf_of: live.holder.on_behalf_of(),
+                        maintenance: live.holder.maintenance_read(),
+                    });
                 let marked: Vec<Holder> = state
                     .live
                     .values()
@@ -4272,9 +4453,8 @@ pub struct DrainReport {
     pub budget: Duration,
     /// Connections still live at the deadline.
     pub still_open: usize,
-    /// The source line that asked for the longest-held live connection, and how
-    /// long it had been out.
-    pub oldest: Option<(Caller, Duration)>,
+    /// The longest-held live connection at the deadline.
+    pub oldest: Option<DrainHolder>,
     /// How long the drain waited — the stall every database call in the process
     /// paid for this pass.
     pub waited: Duration,
@@ -4313,9 +4493,57 @@ impl std::fmt::Display for DrainReport {
         }
         if !self.drained {
             write!(f, " still_open={}", self.still_open)?;
-            if let Some((caller, age)) = &self.oldest {
-                write!(f, " oldest={}/{}ms", Site(caller), age.as_millis())?;
+            if let Some(holder) = &self.oldest {
+                write!(f, " {holder}")?;
             }
+        }
+        Ok(())
+    }
+}
+
+/// The connection a drain that did not finish was still waiting on, oldest
+/// first: what it is, where it was asked for and for whom.
+#[derive(Debug, Clone)]
+pub struct DrainHolder {
+    /// The source line that asked for the connection.
+    pub caller: Caller,
+    /// How long it had been out.
+    pub age: Duration,
+    pub kind: HolderKind,
+    /// Opened through [`LocalDb::read_ad_hoc`].
+    pub ad_hoc: bool,
+    /// Who an ad hoc read runs for, when it said.
+    pub on_behalf_of: Option<Arc<str>>,
+    pub maintenance: Option<MaintenanceRead>,
+}
+
+impl DrainHolder {
+    /// The holder as the journal rows carry it.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "site": Site(self.caller).to_string(),
+            "kind": self.kind.as_str(),
+            "ad_hoc": self.ad_hoc,
+            "age_ms": self.age.as_millis() as u64,
+            "on_behalf_of": self.on_behalf_of.as_deref(),
+            "maintenance": self.maintenance.map(|read| read.to_string()),
+        })
+    }
+}
+
+/// `oldest=<site>/<ms>ms oldest_kind=<kind>`, then ` oldest_ad_hoc` for an
+/// ad hoc read. The `oldest=` prefix is what log readers already match.
+impl std::fmt::Display for DrainHolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "oldest={}/{}ms oldest_kind={}",
+            Site(self.caller),
+            self.age.as_millis(),
+            self.kind.as_str()
+        )?;
+        if self.ad_hoc {
+            write!(f, " oldest_ad_hoc")?;
         }
         Ok(())
     }
@@ -4602,12 +4830,13 @@ struct ObservedPassGuard<'a> {
 }
 
 impl ObservedPassGuard<'_> {
-    fn end(mut self, result: &DbResult<CheckpointReport>) {
-        let (outcome, reported_in_engine) = match result {
-            Ok(report) if report.maintenance_read.is_some() => ("skipped", report.in_engine),
-            Ok(report) if report.succeeded() => ("succeeded", report.in_engine),
-            Ok(report) => ("failed", report.in_engine),
-            Err(_) => ("failed", false),
+    /// `report` is `None` for a pass that could not get a connection.
+    fn end(mut self, report: Option<&CheckpointReport>) {
+        let (outcome, reported_in_engine) = match report {
+            Some(report) if report.maintenance_read.is_some() => ("skipped", report.in_engine),
+            Some(report) if report.succeeded() => ("succeeded", report.in_engine),
+            Some(report) => ("failed", report.in_engine),
+            None => ("failed", false),
         };
         self.finish(outcome, reported_in_engine);
     }
@@ -4671,6 +4900,26 @@ pub struct CheckpointReport {
     /// The declared maintenance read the pass did not drain against: it
     /// returned without closing the gate, or its drain lost to that read.
     pub maintenance_read: Option<MaintenanceRead>,
+    /// The log was at or past [`FOLD_AT_LOG_BYTES`] when the pass began: a
+    /// fold the log needed, as opposed to a pass bounding its own pages' cost.
+    pub required: bool,
+    /// Folds the log needed that have failed in a row after this pass (see
+    /// [`LocalDb::fold_health`]).
+    pub fold_streak: u32,
+}
+
+/// A pass that could not get a connection, from
+/// [`LocalDb::checkpoint_observed`]: its error, and what the fold streak
+/// counted for it.
+#[derive(Debug)]
+pub struct UnconnectedFold {
+    pub error: DbError,
+    /// The log size the pass measured under the checkpoint lock.
+    pub log_bytes_before: u64,
+    /// Whether the log needed the fold (see [`CheckpointReport::required`]).
+    pub required: bool,
+    /// The fold streak after this failure.
+    pub fold_streak: u32,
 }
 
 impl CheckpointReport {
@@ -6585,10 +6834,12 @@ mod tests {
             "the drain claimed to empty while a read transaction was open: {report}"
         );
         assert_eq!(report.drain.still_open, 1, "{report}");
-        let (caller, _age) = report
+        let caller = report
             .drain
             .oldest
-            .expect("a drain that did not finish must name what it was waiting on");
+            .as_ref()
+            .expect("a drain that did not finish must name what it was waiting on")
+            .caller;
         assert_eq!(
             (caller.file(), caller.line()),
             (file!(), connect_line),
@@ -6689,6 +6940,96 @@ mod tests {
             before + 1,
             "the interrupted connection must be retired, so the next checkout opens a fresh one"
         );
+    }
+
+    /// A drain that expires names what its oldest holder is, and a fold the
+    /// log needed that fails counts against the streak until one folds. An
+    /// ad hoc read never holds the drain: the close interrupts it, so its
+    /// fold succeeds and ends the streak.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drain_names_its_oldest_holder_and_an_ad_hoc_read_ends_the_streak() {
+        let db = Arc::new(test_db().await.unwrap());
+        db.set_fold_required_at_for_test(0);
+        let budget = DrainBudget::fixed(Duration::from_millis(100));
+        let wait_for_holder = |db: Arc<LocalDb>| async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while db.live_connections() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+
+        let release = Arc::new(Semaphore::new(0));
+        let writer = {
+            let (db, release) = (db.clone(), release.clone());
+            tokio::spawn(async move {
+                db.write(move |conn| {
+                    let release = release.clone();
+                    Box::pin(async move {
+                        // A read inside the transaction pins a snapshot the
+                        // fold cannot truncate past; an idle one pins nothing.
+                        let mut rows = conn.query("SELECT COUNT(*) FROM counters", ()).await?;
+                        rows.next().await?;
+                        drop(rows);
+                        release.acquire().await.unwrap().forget();
+                        Ok(())
+                    })
+                })
+                .await
+            })
+        };
+        wait_for_holder(db.clone()).await;
+        let mut streaks = Vec::new();
+        for _ in 0..2 {
+            let report = db.checkpoint(1, Duration::ZERO, budget).await.unwrap();
+            let oldest = report.drain.oldest.clone().expect("a holder");
+            assert_eq!(oldest.kind, HolderKind::PooledWrite, "{report}");
+            assert!(!oldest.ad_hoc, "{report}");
+            assert!(report.required);
+            assert!(
+                report.to_string().contains("oldest_kind=pooled_write"),
+                "{report}"
+            );
+            assert!(!report.to_string().contains("oldest_ad_hoc"), "{report}");
+            streaks.push(report.fold_streak);
+        }
+        assert_eq!(streaks, vec![1, 2]);
+        let failing = db.fold_health();
+        assert_eq!(failing.holders.len(), 1);
+        assert_eq!(failing.holders[0].count, 2);
+        release.add_permits(1);
+        writer.await.unwrap().unwrap();
+
+        let release = Arc::new(Semaphore::new(0));
+        let reader = {
+            let (db, release) = (db.clone(), release.clone());
+            tokio::spawn(async move {
+                db.read_ad_hoc(ad_hoc(Duration::from_secs(60)), move |conn| {
+                    let release = release.clone();
+                    Box::pin(async move {
+                        let mut rows = conn.query("SELECT COUNT(*) FROM counters", ()).await?;
+                        rows.next().await?;
+                        drop(rows);
+                        release.acquire().await.unwrap().forget();
+                        Ok(())
+                    })
+                })
+                .await
+            })
+        };
+        wait_for_holder(db.clone()).await;
+        let folded = db.checkpoint(1, Duration::ZERO, budget).await.unwrap();
+        assert!(folded.succeeded(), "{folded}");
+        assert_eq!(folded.drain.ad_hoc_interrupted, 1, "{folded}");
+        assert_eq!(folded.fold_streak, 0);
+        release.add_permits(1);
+        reader.await.unwrap().unwrap();
+        let health = db.fold_health();
+        assert_eq!(health.success_seq, 1);
+        assert!(health.holders.is_empty());
+        assert_eq!(health.required_failures_total, 2);
     }
 
     const AD_HOC_REQUESTER: &str = "cairn://p/proj/1/1/builder";

@@ -318,6 +318,7 @@ pub enum IgnoredRunnerEvent {
     /// Rows the runner-event writer dropped, which may include modeled kinds.
     JournalIntegrity,
     MemoryEvidence,
+    /// Database maintenance passes: retention and checkpoint folds.
     Retention,
     OperatorAction,
     /// The installed runner's preview seed refreshes: host maintenance, not
@@ -348,7 +349,9 @@ pub(in crate::fleet) const fn runner_event_class(kind: RunnerEventKind) -> Runne
         K::DatabaseWriteStalled
         | K::DatabaseWriteRecovered
         | K::DatabaseWriteSelfRestart
-        | K::DatabaseWriteSelfRestartDeclined => Ignored(I::DatabaseWriteHealth),
+        | K::DatabaseWriteSelfRestartDeclined
+        | K::DatabaseFoldsFailing
+        | K::DatabaseFoldsRecovered => Ignored(I::DatabaseWriteHealth),
         K::ExecutorAttachRefused | K::ExecutorProtocolIncompatible => {
             Ignored(I::ExecutorConnectionRefusal)
         }
@@ -359,7 +362,7 @@ pub(in crate::fleet) const fn runner_event_class(kind: RunnerEventKind) -> Runne
         }
         K::JournalGap => Ignored(I::JournalIntegrity),
         K::MemoryEvidenceUnreadable => Ignored(I::MemoryEvidence),
-        K::RetentionPass => Ignored(I::Retention),
+        K::RetentionPass | K::CheckpointPass => Ignored(I::Retention),
         K::OperatorRequestAcceptChanged | K::OperatorRequestAcceptRefused => {
             Ignored(I::OperatorAction)
         }

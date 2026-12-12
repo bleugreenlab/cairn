@@ -105,6 +105,8 @@ mod tests {
             slow: false,
             in_engine: false,
             maintenance_read,
+            required: false,
+            fold_streak: 0,
         }
     }
 

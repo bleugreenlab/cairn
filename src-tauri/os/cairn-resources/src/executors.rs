@@ -6524,7 +6524,7 @@ pub(crate) fn render_runner_events(
     journal: &cairn_core::internal::fleet::runner_events::JournalState,
     executor_name: impl Fn(&str) -> String,
     captured_at_unix_ms: u64,
-    write_path_reason: Option<&str>,
+    degraded_reason: Option<&str>,
 ) -> String {
     use cairn_core::internal::fleet::runner_events::{
         RECENT_EVENTS_SHOWN, RETENTION_MS, RETENTION_ROWS,
@@ -6535,7 +6535,7 @@ pub(crate) fn render_runner_events(
             .unwrap_or_else(|| "an unknown time".to_string())
     };
     let mut out = String::from("\n## Runner events (last hour)\n\n");
-    if let Some(reason) = write_path_reason {
+    if let Some(reason) = degraded_reason {
         out.push_str(&format!("Runner degraded: {reason}\n\n"));
     }
     let window = match window {

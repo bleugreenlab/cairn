@@ -58,9 +58,8 @@ use futures_util::future::BoxFuture;
 use super::check_passes;
 use super::check_transports;
 use super::history_pack;
-use super::local_db::Site;
 use crate::storage::{
-    Caller, CheckpointReport, DbResult, DrainBudget, LocalDb, MaintenanceRead, RowExt,
+    CheckpointReport, DbResult, DrainBudget, DrainHolder, LocalDb, MaintenanceRead, RowExt,
     TrackedConnection,
 };
 use crate::turso::Value;
@@ -3704,9 +3703,13 @@ pub enum FoldFailure {
     /// lost to them.
     Drain {
         still_open: usize,
-        /// The longest-held of them: where it was asked for and how long it
-        /// had been out.
-        oldest: Option<(Caller, Duration)>,
+        /// Connections live when the gate closed: the set the drain waited on.
+        open_at_close: usize,
+        /// The longest-held of those still open: what it is, where it was
+        /// asked for and how long it had been out.
+        oldest: Option<DrainHolder>,
+        /// Ad hoc reads the close interrupted, each paying one retry.
+        ad_hoc_interrupted: usize,
     },
     /// The drain finished and the engine still refused, or no connection
     /// could be had for the fold.
@@ -3718,28 +3721,70 @@ pub enum FoldFailure {
 
 impl FoldFailure {
     /// Why `checkpoint` failed, or `None` when it folded.
-    fn of(checkpoint: &CheckpointReport) -> Option<Self> {
+    pub fn of(checkpoint: &CheckpointReport) -> Option<Self> {
         let error = checkpoint.error.as_ref()?;
         Some(if checkpoint.in_engine {
             Self::InEngine
         } else if !checkpoint.drain.drained {
             Self::Drain {
                 still_open: checkpoint.drain.still_open,
-                oldest: checkpoint.drain.oldest,
+                open_at_close: checkpoint.drain.open_at_close,
+                oldest: checkpoint.drain.oldest.clone(),
+                ad_hoc_interrupted: checkpoint.drain.ad_hoc_interrupted,
             }
         } else {
             Self::Engine(error.clone())
         })
+    }
+
+    /// The failure as one JSON object: the shape both the retention and the
+    /// checkpoint cadence's journal rows carry, so a query over failed folds
+    /// never has to know which cadence a fold came from. `required` is
+    /// whether the log needed the fold (see [`CheckpointReport::required`]).
+    pub fn to_json(
+        &self,
+        log_bytes_before: u64,
+        drain: Duration,
+        required: bool,
+    ) -> serde_json::Value {
+        let mut failure = match self {
+            Self::Drain {
+                still_open,
+                open_at_close,
+                oldest,
+                ad_hoc_interrupted,
+            } => serde_json::json!({
+                "kind": "drain",
+                "still_open": still_open,
+                "open_at_close": open_at_close,
+                "oldest": oldest.as_ref().map(DrainHolder::to_json),
+                "ad_hoc_interrupted": ad_hoc_interrupted,
+            }),
+            Self::Engine(error) => serde_json::json!({ "kind": "engine", "error": error }),
+            Self::InEngine => serde_json::json!({ "kind": "in_engine" }),
+        };
+        failure["log_bytes_before"] = log_bytes_before.into();
+        failure["drain_ms"] = (drain.as_millis() as u64).into();
+        failure["required"] = required.into();
+        failure
     }
 }
 
 impl std::fmt::Display for FoldFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Drain { still_open, oldest } => {
+            Self::Drain {
+                still_open,
+                oldest,
+                ad_hoc_interrupted,
+                ..
+            } => {
                 write!(f, "drain(still_open={still_open}")?;
-                if let Some((caller, age)) = oldest {
-                    write!(f, " oldest={}/{}ms", Site(caller), age.as_millis())?;
+                if *ad_hoc_interrupted > 0 {
+                    write!(f, " ad_hoc_interrupted={ad_hoc_interrupted}")?;
+                }
+                if let Some(holder) = oldest {
+                    write!(f, " {holder}")?;
                 }
                 write!(f, ")")
             }
@@ -3760,9 +3805,21 @@ pub struct FoldRecord {
     pub drain: Duration,
     /// Why the fold did not fold, or `None` when it did.
     pub failure: Option<FoldFailure>,
+    /// Whether the log needed this fold (see [`CheckpointReport::required`]).
+    pub required: bool,
+    /// Folds the log needed that had failed in a row after this one, across
+    /// every caller (see [`LocalDb::fold_health`]).
+    pub streak_after: u32,
 }
 
 impl FoldRecord {
+    /// The failure as its journal row carries it, or `None` when it folded.
+    pub fn failure_json(&self) -> Option<serde_json::Value> {
+        self.failure
+            .as_ref()
+            .map(|failure| failure.to_json(self.log_bytes_before, self.drain, self.required))
+    }
+
     /// The fold's own work, the part that scales with what was deleted.
     pub fn work(&self) -> Duration {
         self.duration.saturating_sub(self.drain)
@@ -3792,13 +3849,29 @@ impl PassReport {
     }
 
     /// The pass as one JSON record, the per-rule figures beside the pass's
-    /// own, for a journal row the pass line alone cannot be queried as.
+    /// own, for a journal row the pass line alone cannot be queried as. A
+    /// failed fold carries why (see [`FoldFailure::to_json`]), and
+    /// `fold_streak` is the streak after the pass's last fold, `null` when
+    /// it attempted none.
     pub fn to_json(&self) -> serde_json::Value {
+        let failed: Vec<&FoldRecord> = self
+            .folds
+            .iter()
+            .filter(|fold| fold.failure.is_some())
+            .collect();
         serde_json::json!({
             "end": format!("{:?}", self.end),
             "rows": self.rows(),
             "duration_ms": self.duration.as_millis() as u64,
             "folds": self.folds.len(),
+            "folds_failed": failed.len(),
+            "folds_failed_required": failed.iter().filter(|fold| fold.required).count(),
+            "fold_failures": failed.iter().filter_map(|fold| fold.failure_json()).collect::<Vec<_>>(),
+            "fold_failed": failed
+                .last()
+                .and_then(|fold| fold.failure.as_ref())
+                .map(ToString::to_string),
+            "fold_streak": self.folds.last().map(|fold| fold.streak_after),
             "log_peak_bytes": self.log_peak_bytes,
             "rules": self.rules.iter().map(|rule| serde_json::json!({
                 "rule": rule.eviction.name(),
@@ -4119,7 +4192,7 @@ async fn fold(
         return skip(read, report);
     }
     let outcome = db
-        .checkpoint(3, Duration::from_millis(50), DrainBudget::PRODUCTION)
+        .checkpoint_observed(3, Duration::from_millis(50), DrainBudget::PRODUCTION)
         .await;
     if let Some(read) = outcome
         .as_ref()
@@ -4135,13 +4208,18 @@ async fn fold(
             duration: checkpoint.duration,
             drain: checkpoint.drain.waited,
             failure: FoldFailure::of(&checkpoint),
+            required: checkpoint.required,
+            streak_after: checkpoint.fold_streak,
         },
-        Err(error) => FoldRecord {
-            log_bytes_before: log_bytes,
-            log_bytes_after: db.logical_log_bytes(),
+        // What the fold streak counted for the pass, not a second look.
+        Err(unconnected) => FoldRecord {
+            log_bytes_before: unconnected.log_bytes_before,
+            log_bytes_after: unconnected.log_bytes_before,
             duration: Duration::ZERO,
             drain: Duration::ZERO,
-            failure: Some(FoldFailure::Engine(error.to_string())),
+            failure: Some(FoldFailure::Engine(unconnected.error.to_string())),
+            required: unconnected.required,
+            streak_after: unconnected.fold_streak,
         },
     };
     let end = match &record.failure {

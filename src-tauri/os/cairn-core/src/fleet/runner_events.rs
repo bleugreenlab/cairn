@@ -103,8 +103,17 @@ pub enum RunnerEventKind {
     JournalGap,
     MemoryEvidenceUnreadable,
     /// One retention evictor pass: its line as the cause, and its end, rows,
-    /// duration and per-rule rows, bytes and write times as the detail.
+    /// duration and per-rule rows, bytes and write times as the detail, with
+    /// why each failed fold failed and the fold streak after the pass.
     RetentionPass,
+    /// One checkpoint-cadence pass that attempted a fold: its line as the
+    /// cause, and the same fold keys a `retention_pass` row carries.
+    CheckpointPass,
+    /// Folds the log needed kept failing, or the log stayed too big with none
+    /// succeeding (`FoldHealthSnapshot::failing`). Recorded, never acted on.
+    DatabaseFoldsFailing,
+    /// The first fold to succeed after `database_folds_failing`.
+    DatabaseFoldsRecovered,
     /// An operator's press on a request card was answered `changed`: the
     /// detail names the request, its kind and the fields that moved.
     OperatorRequestAcceptChanged,
@@ -122,7 +131,7 @@ pub enum RunnerEventKind {
 }
 
 impl RunnerEventKind {
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 30] = [
         Self::RunnerStarted,
         Self::RunnerHandoff,
         Self::RuntimeStall,
@@ -146,6 +155,9 @@ impl RunnerEventKind {
         Self::JournalGap,
         Self::MemoryEvidenceUnreadable,
         Self::RetentionPass,
+        Self::CheckpointPass,
+        Self::DatabaseFoldsFailing,
+        Self::DatabaseFoldsRecovered,
         Self::OperatorRequestAcceptChanged,
         Self::OperatorRequestAcceptRefused,
         Self::PreviewSeedRefreshed,
@@ -177,6 +189,9 @@ impl RunnerEventKind {
             Self::JournalGap => "journal_gap",
             Self::MemoryEvidenceUnreadable => "memory_evidence_unreadable",
             Self::RetentionPass => "retention_pass",
+            Self::CheckpointPass => "checkpoint_pass",
+            Self::DatabaseFoldsFailing => "database_folds_failing",
+            Self::DatabaseFoldsRecovered => "database_folds_recovered",
             Self::OperatorRequestAcceptChanged => "operator_request_accept_changed",
             Self::OperatorRequestAcceptRefused => "operator_request_accept_refused",
             Self::PreviewSeedRefreshed => "preview_seed_refreshed",
@@ -1186,7 +1201,8 @@ async fn insert_events(
                          id, runner_incarnation, kind, occurred_at_ms,
                          executor_id, generation, cause, detail_json)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7,
-                         CASE WHEN ?3 IN ('database_write_stalled', 'database_write_recovered')
+                         CASE WHEN ?3 IN ('database_write_stalled', 'database_write_recovered',
+                                          'database_folds_failing', 'database_folds_recovered')
                            THEN json_set(?8, '$.journal_write_started_at_ms', ?9)
                            ELSE ?8
                          END)",
@@ -2180,9 +2196,41 @@ mod tests {
         assert_eq!(after, before);
         assert_eq!(after.len(), 2);
 
-        assert_eq!(RunnerEventKind::ALL.len(), 27);
+        assert_eq!(RunnerEventKind::ALL.len(), 30);
         assert!(RunnerEventKind::ALL.contains(&RunnerEventKind::DatabaseWriteStalled));
         assert!(RunnerEventKind::ALL.contains(&RunnerEventKind::DatabaseWriteRecovered));
+    }
+
+    /// A fold episode's rows, recorded while the write path may be slow, say
+    /// when their write began as the write-path rows do; a pass row does not
+    /// need to.
+    #[test]
+    fn fold_episode_rows_say_when_their_write_began() {
+        let runtime = runtime();
+        let db = test_db(&runtime, "fold_episode.db");
+        let events = RunnerEvents::default();
+        events.attach_journal(db.clone(), "boot-1").unwrap();
+        for kind in [
+            RunnerEventKind::DatabaseFoldsFailing,
+            RunnerEventKind::DatabaseFoldsRecovered,
+            RunnerEventKind::CheckpointPass,
+        ] {
+            assert!(RunnerEventKind::ALL.contains(&kind));
+            events.record(RunnerEvent::new(kind));
+        }
+        assert!(events.flush(Duration::from_secs(10)));
+        let rows = stored(&runtime, &db);
+        let stamped = |kind: &str| {
+            rows.iter()
+                .find(|row| row.0 == kind)
+                .unwrap_or_else(|| panic!("no {kind} row"))
+                .3
+                .get("journal_write_started_at_ms")
+                .is_some()
+        };
+        assert!(stamped("database_folds_failing"));
+        assert!(stamped("database_folds_recovered"));
+        assert!(!stamped("checkpoint_pass"));
     }
 
     /// A self-restarting runner leaves its row in the ledger because every

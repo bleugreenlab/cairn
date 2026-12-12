@@ -1397,6 +1397,75 @@ async fn a_held_connection_ends_the_pass_when_the_log_needs_the_fold() {
     );
 }
 
+/// A pass whose required fold failed says why in its journal row: the drain,
+/// the oldest holder's site, kind and whether it is ad hoc, and the streak.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pass_whose_fold_fails_records_why_in_its_row() {
+    let (_temp, db) = private_db().await;
+    db.set_fold_required_at_for_test(0);
+    let old = NOW - 3 * 24 * HOUR;
+    insert_outbox(&db, "done-old", "done", old, NOW - 2 * 24 * HOUR).await;
+    let budget = EvictorBudget {
+        fold_at_log_bytes: 0,
+        folds_per_pass: 8,
+        ..UNBOUNDED
+    };
+
+    let release = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let held = {
+        let release = release.clone();
+        db.write(move |conn| {
+            let release = release.clone();
+            Box::pin(async move {
+                // A read inside the transaction pins a snapshot the fold
+                // cannot truncate past; an idle one pins nothing.
+                let mut rows = conn.query("SELECT COUNT(*) FROM effect_outbox", ()).await?;
+                rows.next().await?;
+                drop(rows);
+                release.acquire().await.unwrap().forget();
+                Ok(())
+            })
+        })
+    };
+    let pass = async {
+        while db.live_connections() == 0 {
+            tokio::task::yield_now().await;
+        }
+        let report = run(&db, budget, &[Eviction::DoneOutbox]).await;
+        release.add_permits(1);
+        report
+    };
+    let (report, held) = tokio::join!(pass, held);
+    held.unwrap();
+
+    assert_eq!(report.end, PassEnd::FoldFailed, "{report}");
+    let row = report.to_json();
+    assert_eq!(row["folds"], 1, "{row}");
+    assert_eq!(row["folds_failed"], 1, "{row}");
+    assert_eq!(row["folds_failed_required"], 1, "{row}");
+    assert_eq!(row["fold_streak"], 1, "{row}");
+    let failure = &row["fold_failures"][0];
+    assert_eq!(failure["kind"], "drain", "{row}");
+    assert!(failure["still_open"].as_u64().unwrap() >= 1, "{row}");
+    assert_eq!(failure["required"], true, "{row}");
+    assert_eq!(failure["oldest"]["kind"], "pooled_write", "{row}");
+    assert_eq!(failure["oldest"]["ad_hoc"], false, "{row}");
+    assert!(
+        failure["oldest"]["site"]
+            .as_str()
+            .unwrap()
+            .starts_with(file!()),
+        "{row}"
+    );
+    assert!(
+        row["fold_failed"]
+            .as_str()
+            .unwrap()
+            .starts_with("drain(still_open="),
+        "{row}"
+    );
+}
+
 /// Under the threshold, an open integrity sweep skips the pass's folds rather
 /// than failing them: no fold is recorded or spent, the pass keeps deleting,
 /// and the line says why nothing folded.

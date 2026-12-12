@@ -41,11 +41,12 @@ impl PressureReport {
         );
         for pass in &self.passes {
             assert!(pass.drain.drained, "a pass could not drain: {pass}");
-            if let Some((origin, age)) = pass.drain.oldest {
+            if let Some(holder) = &pass.drain.oldest {
                 assert!(
-                    age < OLDEST_HOLDER_LIMIT,
-                    "{origin} held a connection {} ms: {pass}",
-                    age.as_millis()
+                    holder.age < OLDEST_HOLDER_LIMIT,
+                    "{} held a connection {} ms: {pass}",
+                    holder.caller,
+                    holder.age.as_millis()
                 );
             }
         }

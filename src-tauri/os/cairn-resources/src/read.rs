@@ -5039,11 +5039,12 @@ async fn executors_fleet_page(
                 &orch.fleet.runner_events().journal_state(),
                 |executor_id| orch.fleet.executor_name_for_text(executor_id),
                 captured_at,
-                orch.db
-                    .local
-                    .write_path()
-                    .stuck_reason_sentence()
-                    .as_deref(),
+                cairn_db::storage::degraded_reason(
+                    &orch.db.local.write_path(),
+                    &orch.db.local.fold_health(),
+                    captured_at,
+                )
+                .as_deref(),
             ));
             let counters = orch.fleet.placement_counters();
             rendered.push_str(&crate::executors::render_placement_work(
