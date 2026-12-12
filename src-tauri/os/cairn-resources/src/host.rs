@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use cairn_common::adjustment::Adjustment;
 use cairn_common::query::QueryParam;
 use cairn_common::references::ReferenceEntry;
 use cairn_platform::stack::BoxFuture;
@@ -16,7 +15,7 @@ use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackReques
 use cairn_core::internal::orchestrator::{JjStoreGuard, Orchestrator};
 use cairn_core::internal::resource_support::blocking::{BlockingGroupOutcome, BlockingKind};
 use cairn_core::internal::resource_support::channels::ConversationRow;
-use cairn_core::internal::resource_support::port::ResourcePort;
+use cairn_core::internal::resource_support::port::{NormalizedPayloads, ResourcePort};
 use cairn_core::internal::resource_support::values::{
     NodeSeed, PackMutationResult, ProjectCrossing, QuestionRef, RenderedResource,
     ResourceAppliedChange, ResourceMutationFailure, ResourceMutationResult, ResourceTargetHash,
@@ -70,7 +69,7 @@ impl ResourcePort for ResourcesHost {
         orch: &'a Orchestrator,
         request: &'a McpCallbackRequest,
         items: &'a mut [ChangeItem],
-    ) -> BoxFuture<'a, (Vec<(usize, Adjustment)>, Vec<ResourceMutationFailure>)> {
+    ) -> BoxFuture<'a, NormalizedPayloads> {
         Box::pin(crate::mutations::normalize_resource_payloads(
             orch, request, items,
         ))

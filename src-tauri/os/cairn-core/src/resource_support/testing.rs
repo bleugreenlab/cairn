@@ -9,7 +9,6 @@
 
 use std::sync::{Arc, OnceLock};
 
-use cairn_common::adjustment::Adjustment;
 use cairn_common::query::QueryParam;
 use cairn_common::references::ReferenceEntry;
 
@@ -17,11 +16,10 @@ use cairn_platform::stack::BoxFuture;
 
 use super::blocking::{BlockingGroupOutcome, BlockingKind};
 use super::channels::ConversationRow;
-use super::port::ResourcePort;
+use super::port::{NormalizedPayloads, ResourcePort};
 use super::values::{
     NodeSeed, PackMutationResult, ProjectCrossing, QuestionRef, RenderedResource,
-    ResourceAppliedChange, ResourceMutationFailure, ResourceMutationResult, ResourceTargetHash,
-    SeedPolicy, ThreadSeed,
+    ResourceAppliedChange, ResourceMutationResult, ResourceTargetHash, SeedPolicy, ThreadSeed,
 };
 use crate::authorization::prepare::Prepared;
 use crate::config::pack;
@@ -79,7 +77,7 @@ impl ResourcePort for Tripwire {
         _: &'a Orchestrator,
         _: &'a McpCallbackRequest,
         _: &'a mut [ChangeItem],
-    ) -> BoxFuture<'a, (Vec<(usize, Adjustment)>, Vec<ResourceMutationFailure>)> {
+    ) -> BoxFuture<'a, NormalizedPayloads> {
         tripped("normalize_payloads")
     }
     fn dispatch_change<'a>(

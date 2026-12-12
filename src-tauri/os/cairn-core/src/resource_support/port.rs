@@ -30,6 +30,10 @@ use crate::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use crate::orchestrator::{JjStoreGuard, Orchestrator};
 use crate::storage::{AdHocRead, DbResult, LocalDb};
 
+/// What [`ResourcePort::normalize_payloads`] returns: the adjustments applied,
+/// keyed by change index, and the items refused during normalization.
+pub type NormalizedPayloads = (Vec<(usize, Adjustment)>, Vec<ResourceMutationFailure>);
+
 pub trait ResourcePort: Send + Sync {
     // ── reads ──────────────────────────────────────────────
     /// A `cairn://` read rendered as text.
@@ -68,7 +72,7 @@ pub trait ResourcePort: Send + Sync {
         orch: &'a Orchestrator,
         request: &'a McpCallbackRequest,
         items: &'a mut [ChangeItem],
-    ) -> BoxFuture<'a, (Vec<(usize, Adjustment)>, Vec<ResourceMutationFailure>)>;
+    ) -> BoxFuture<'a, NormalizedPayloads>;
     /// Dispatch one resource change. `held_store` is the store guard a caller
     /// already holds for the project it writes; the store lock is not reentrant.
     fn dispatch_change<'a>(
