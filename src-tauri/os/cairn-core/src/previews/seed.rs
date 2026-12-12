@@ -213,6 +213,10 @@ const OPERATIONAL: &[&str] = &[
     "ask_conditions",
     "attention_pushes",
     "attention_read_cursors",
+    // A preview must never inherit the install's backup instance id, or its
+    // passes would write and prune the real install's snapshots.
+    "backup_instance",
+    "backup_runs",
     "branch_advance_acceptances",
     "branch_catch_up_events",
     "branch_catch_up_modes",

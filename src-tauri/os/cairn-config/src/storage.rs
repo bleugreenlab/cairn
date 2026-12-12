@@ -8,6 +8,157 @@ pub const MAX_LOCAL_CACHE_BYTES: u64 = 1 << 40;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct StorageSettings {
     pub backend: StorageBackendSettings,
+    /// Continuous backup. Takes effect only with an S3 backend; absent means
+    /// [`BackupSettings::default`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup: Option<BackupSettings>,
+}
+
+/// `storage.backup`: what is backed up to the S3 backend, how often, and how
+/// many snapshots are kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupSettings {
+    pub enabled: bool,
+    pub db: DbBackupSettings,
+    pub jj: JjBackupSettings,
+    pub retention: BackupRetention,
+    /// Free space the volume must keep beyond the compacted copy's estimate.
+    pub min_free_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DbBackupSettings {
+    pub interval: BackupInterval,
+    /// Always true: an uncompacted upload is not offered. The key stays so the
+    /// choice is explicit in the file.
+    pub compact: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JjBackupSettings {
+    pub interval: BackupInterval,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct BackupRetention {
+    pub hourly: u32,
+    pub daily: u32,
+    pub weekly: u32,
+    pub minimum: u32,
+}
+
+/// A whole number of seconds, written as `<n><s|m|h|d>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BackupInterval(pub u64);
+
+pub const MIN_BACKUP_INTERVAL_SECS: u64 = 60 * 60;
+pub const DEFAULT_BACKUP_MIN_FREE_BYTES: u64 = 10 << 30;
+
+impl Default for BackupSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            db: DbBackupSettings {
+                interval: BackupInterval(24 * 60 * 60),
+                compact: true,
+            },
+            jj: JjBackupSettings {
+                interval: BackupInterval(6 * 60 * 60),
+            },
+            retention: BackupRetention {
+                hourly: 24,
+                daily: 14,
+                weekly: 8,
+                minimum: 2,
+            },
+            min_free_bytes: DEFAULT_BACKUP_MIN_FREE_BYTES,
+        }
+    }
+}
+
+impl BackupInterval {
+    pub fn as_secs(self) -> u64 {
+        self.0
+    }
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let invalid =
+            || "invalid storage.backup interval (use <n>s, <n>m, <n>h or <n>d)".to_string();
+        let text = text.trim();
+        let split = text
+            .find(|c: char| !c.is_ascii_digit())
+            .ok_or_else(invalid)?;
+        let (number, unit) = text.split_at(split);
+        let number: u64 = number.parse().map_err(|_| invalid())?;
+        let scale = match unit {
+            "s" => 1,
+            "m" => 60,
+            "h" => 60 * 60,
+            "d" => 24 * 60 * 60,
+            _ => return Err(invalid()),
+        };
+        number.checked_mul(scale).map(Self).ok_or_else(invalid)
+    }
+}
+
+impl std::fmt::Display for BackupInterval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let secs = self.0;
+        match secs {
+            0 => write!(f, "0s"),
+            s if s % 86_400 == 0 => write!(f, "{}d", s / 86_400),
+            s if s % 3_600 == 0 => write!(f, "{}h", s / 3_600),
+            s if s % 60 == 0 => write!(f, "{}m", s / 60),
+            s => write!(f, "{s}s"),
+        }
+    }
+}
+
+impl Serialize for BackupInterval {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.to_string())
+    }
+}
+
+/// A byte count written as an integer or `<n><B|KiB|MiB|GiB|TiB>`.
+fn parse_bytes(value: &serde_yaml::Value) -> Result<u64, String> {
+    let invalid = || "invalid storage.backup.minFreeBytes".to_string();
+    if let Some(bytes) = value.as_u64() {
+        return Ok(bytes);
+    }
+    let text = value.as_str().ok_or_else(invalid)?.trim();
+    let split = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let number: u64 = number.parse().map_err(|_| invalid())?;
+    let scale: u64 = match unit.trim() {
+        "" | "B" => 1,
+        "KiB" => 1 << 10,
+        "MiB" => 1 << 20,
+        "GiB" => 1 << 30,
+        "TiB" => 1 << 40,
+        _ => return Err(invalid()),
+    };
+    number.checked_mul(scale).ok_or_else(invalid)
+}
+
+impl BackupSettings {
+    pub fn validate(&self) -> Result<(), String> {
+        for interval in [self.db.interval, self.jj.interval] {
+            if interval.as_secs() < MIN_BACKUP_INTERVAL_SECS {
+                return Err("invalid storage.backup interval (minimum 1h)".into());
+            }
+        }
+        if !self.db.compact {
+            return Err("invalid storage.backup.db.compact (only true is supported)".into());
+        }
+        if self.retention.minimum < 2 {
+            return Err("invalid storage.backup.retention.minimum (at least 2)".into());
+        }
+        Ok(())
+    }
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -36,6 +187,69 @@ pub struct CredentialSlotRef {
 #[serde(deny_unknown_fields)]
 struct RawStorage {
     backend: StorageBackendSettings,
+    #[serde(default)]
+    backup: Option<RawBackup>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RawBackup {
+    enabled: Option<bool>,
+    db: Option<RawDbBackup>,
+    jj: Option<RawJjBackup>,
+    retention: Option<RawRetention>,
+    min_free_bytes: Option<serde_yaml::Value>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDbBackup {
+    interval: Option<String>,
+    compact: Option<bool>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawJjBackup {
+    interval: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRetention {
+    hourly: Option<u32>,
+    daily: Option<u32>,
+    weekly: Option<u32>,
+    minimum: Option<u32>,
+}
+impl RawBackup {
+    fn resolve(self) -> Result<BackupSettings, String> {
+        let mut settings = BackupSettings::default();
+        if let Some(enabled) = self.enabled {
+            settings.enabled = enabled;
+        }
+        if let Some(db) = self.db {
+            if let Some(interval) = db.interval {
+                settings.db.interval = BackupInterval::parse(&interval)?;
+            }
+            if let Some(compact) = db.compact {
+                settings.db.compact = compact;
+            }
+        }
+        if let Some(interval) = self.jj.and_then(|jj| jj.interval) {
+            settings.jj.interval = BackupInterval::parse(&interval)?;
+        }
+        if let Some(retention) = self.retention {
+            let current = settings.retention;
+            settings.retention = BackupRetention {
+                hourly: retention.hourly.unwrap_or(current.hourly),
+                daily: retention.daily.unwrap_or(current.daily),
+                weekly: retention.weekly.unwrap_or(current.weekly),
+                minimum: retention.minimum.unwrap_or(current.minimum),
+            };
+        }
+        if let Some(value) = self.min_free_bytes {
+            settings.min_free_bytes = parse_bytes(&value)?;
+        }
+        settings.validate()?;
+        Ok(settings)
+    }
 }
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
@@ -87,6 +301,11 @@ fn safe_error_field(error: &str, fallback: &'static str) -> &'static str {
         "invalid storage.backend.bucket",
         "invalid storage.backend.prefix",
         "invalid storage.backend.localCacheMaxBytes",
+        "invalid storage.backup interval",
+        "invalid storage.backup.db.compact",
+        "invalid storage.backup.retention.minimum",
+        "invalid storage.backup.minFreeBytes",
+        "invalid storage.backup schema",
     ] {
         if error.contains(field) {
             return field;
@@ -97,8 +316,14 @@ fn safe_error_field(error: &str, fallback: &'static str) -> &'static str {
 impl<'de> Deserialize<'de> for StorageSettings {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let raw: RawStorage = safe_raw(d, "invalid storage.backend schema")?;
+        let backup = raw
+            .backup
+            .map(RawBackup::resolve)
+            .transpose()
+            .map_err(serde::de::Error::custom)?;
         Ok(Self {
             backend: raw.backend,
+            backup,
         })
     }
 }
@@ -185,11 +410,25 @@ impl CredentialSlotRef {
 }
 impl StorageSettings {
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(backup) = &self.backup {
+            backup.validate()?;
+        }
         self.backend.clone().normalize()
+    }
+    /// The backup settings in force: the configured ones, or the defaults.
+    pub fn backup(&self) -> BackupSettings {
+        self.backup.clone().unwrap_or_default()
+    }
+    /// Whether backups run: an S3 backend and `storage.backup.enabled`.
+    pub fn backup_active(&self) -> bool {
+        matches!(self.backend, StorageBackendSettings::S3 { .. }) && self.backup().enabled
     }
     pub fn normalized(&self) -> Result<Self, String> {
         let mut result = self.clone();
         result.backend.normalize()?;
+        if let Some(backup) = &result.backup {
+            backup.validate()?;
+        }
         Ok(result)
     }
 }
@@ -463,6 +702,54 @@ mod tests {
         value["unknown"] = json!(true);
         assert!(parse(value).is_err());
         assert!(parse(json!({"backend":{"kind":"local","endpoint":"DO_NOT_ECHO"}})).is_err());
+    }
+    #[test]
+    fn backup_settings_default_parse_validate_and_round_trip() {
+        let settings = parse(s3()).unwrap();
+        assert_eq!(settings.backup, None);
+        assert_eq!(settings.backup(), BackupSettings::default());
+        assert!(settings.backup_active());
+        assert!(
+            !StorageSettings::default().backup_active(),
+            "local never backs up"
+        );
+
+        let mut value = s3();
+        value["backup"] = json!({
+            "enabled": true,
+            "db": {"interval": "12h", "compact": true},
+            "jj": {"interval": "90m"},
+            "retention": {"hourly": 0, "daily": 7, "weekly": 4, "minimum": 3},
+            "minFreeBytes": "20GiB"
+        });
+        let parsed = parse(value).unwrap();
+        let backup = parsed.backup.clone().unwrap();
+        assert_eq!(backup.db.interval.as_secs(), 12 * 3600);
+        assert_eq!(backup.jj.interval.as_secs(), 90 * 60);
+        assert_eq!(backup.retention.minimum, 3);
+        assert_eq!(backup.min_free_bytes, 20 << 30);
+        let written = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(written["backup"]["jj"]["interval"], "90m");
+        assert_eq!(parse(written).unwrap(), parsed);
+
+        let mut off = s3();
+        off["backup"] = json!({"enabled": false});
+        assert!(!parse(off).unwrap().backup_active());
+
+        for (backup, field) in [
+            (json!({"db": {"interval": "30m"}}), "interval"),
+            (json!({"jj": {"interval": "soon"}}), "interval"),
+            (json!({"db": {"compact": false}}), "compact"),
+            (json!({"retention": {"minimum": 1}}), "minimum"),
+            (json!({"minFreeBytes": "lots"}), "minFreeBytes"),
+            (json!({"DO_NOT_ECHO": 1}), "storage"),
+        ] {
+            let mut value = s3();
+            value["backup"] = backup;
+            let error = parse(value).unwrap_err().to_string();
+            assert!(error.contains(field), "{field}: {error}");
+            assert!(!error.contains("DO_NOT_ECHO"), "{error}");
+        }
     }
     #[test]
     fn storage_virtual_host_and_cache_bounds() {

@@ -416,6 +416,8 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "attention_push_retirement_backfill",
             "attention_pushes",
             "attention_read_cursors",
+            "backup_instance",
+            "backup_runs",
             "branch_advance_acceptances",
             "branch_catch_up_events",
             "branch_catch_up_modes",

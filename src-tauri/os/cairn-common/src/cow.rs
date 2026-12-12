@@ -325,6 +325,44 @@ pub fn clone_tree_until(
     })
 }
 
+/// Clone one regular file by copy-on-write, strictly: `clonefile(2)` on
+/// macOS, a reflink (FICLONE, ReFS block cloning) elsewhere, and never a byte
+/// copy. `dst` must not exist. The clone carries the source's bytes as they
+/// stood at the instant of the call; on failure nothing is left at `dst`.
+pub fn clone_file(src: &Path, dst: &Path) -> Result<(), CloneError> {
+    if dst.symlink_metadata().is_ok() {
+        return Err(CloneError::DestinationExists(dst.to_path_buf()));
+    }
+    let result = native_clone_file(src, dst);
+    if result.is_err() {
+        let _ = fs::remove_file(dst);
+    }
+    result.map_err(|error| CloneError::io(format!("clone {}", src.display()), error))
+}
+
+#[cfg(target_os = "macos")]
+fn native_clone_file(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32)
+            -> libc::c_int;
+    }
+    let from = std::ffi::CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let to = std::ffi::CString::new(dst.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    if unsafe { clonefile(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn native_clone_file(src: &Path, dst: &Path) -> io::Result<()> {
+    reflink_copy::reflink(src, dst)
+}
+
 fn clone_tree_staged(
     src: &Path,
     dst: &Path,
@@ -1233,6 +1271,28 @@ mod tests {
             filesystem: "xfs".into(),
         });
         assert!(same.is_supported());
+    }
+
+    #[test]
+    fn clone_file_refuses_an_existing_destination_and_leaves_nothing_on_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("src");
+        fs::write(&src, b"payload").unwrap();
+        let taken = temp.path().join("taken");
+        fs::write(&taken, b"keep").unwrap();
+        assert!(matches!(
+            clone_file(&src, &taken),
+            Err(CloneError::DestinationExists(_))
+        ));
+        assert_eq!(fs::read(&taken).unwrap(), b"keep");
+        let missing = temp.path().join("missing");
+        let dst = temp.path().join("dst");
+        assert!(clone_file(&missing, &dst).is_err());
+        assert!(dst.symlink_metadata().is_err());
+        if probe(temp.path()).is_supported() {
+            clone_file(&src, &dst).unwrap();
+            assert_eq!(fs::read(&dst).unwrap(), b"payload");
+        }
     }
 
     #[cfg(target_os = "macos")]

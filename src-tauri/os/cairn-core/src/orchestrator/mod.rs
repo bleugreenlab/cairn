@@ -906,6 +906,7 @@ impl OrchestratorBuilder {
             terminal_completion_claims: Arc::new(Mutex::new(HashMap::new())),
             job_launch_claims: Arc::new(Mutex::new(HashMap::new())),
             jj_store_locks: Arc::new(Mutex::new(HashMap::new())),
+            backups: Arc::new(crate::backup::BackupService::new()),
             jj_store_lock_metrics: Arc::new(Mutex::new(HashMap::new())),
             jj_store_lock_queued: Arc::default(),
             branch_reservations: Arc::default(),
@@ -1999,6 +2000,9 @@ pub struct Orchestrator {
     /// discipline closes that window. Keyed by store path (not execution/job) so
     /// reconciles from different executions on the same project store serialize.
     jj_store_locks: Arc<Mutex<HashMap<String, Arc<store_lock::PriorityLock>>>>,
+    /// Continuous backup: the one pass permit and this process's restores
+    /// (`crate::backup`).
+    pub(crate) backups: Arc<crate::backup::BackupService>,
     jj_store_lock_metrics: Arc<Mutex<HashMap<String, JjStoreLockMetrics>>>,
     /// Signalled each time an acquisition joins any store's waiter queue, so
     /// an observer can wait for a waiter to appear instead of polling.

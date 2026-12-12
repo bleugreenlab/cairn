@@ -315,12 +315,17 @@ impl std::fmt::Display for HolderKind {
 pub enum MaintenanceRead {
     /// The weekly whole-database integrity sweep.
     IntegritySweep,
+    /// A backup capture's copy-on-write clone of the set
+    /// ([`LocalDb::clone_snapshot`]), which must keep the main file and `-wal`
+    /// still for the instant it takes.
+    BackupSnapshot,
 }
 
 impl std::fmt::Display for MaintenanceRead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::IntegritySweep => "integrity sweep",
+            Self::BackupSnapshot => "backup snapshot",
         })
     }
 }

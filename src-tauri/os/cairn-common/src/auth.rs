@@ -598,10 +598,13 @@ pub mod launch_canary {
 /// specific home directory.
 ///
 /// The native desktop shell reads it on behalf of a human operator, forwarding
-/// an operator answer to its own runner with the caller's own permissions; where the operator credential boundary is enforced, an agent
-/// shell that runs the CLI is refused the file like any other read. Nothing in an agent's process tree calls
-/// this, and adding a caller that runs inside one would defeat the boundary the
-/// credential exists to draw.
+/// an operator answer to its own runner with the caller's own permissions;
+/// `cairn storage` reads it when the operator runs it from their own shell.
+/// Where the operator credential boundary is enforced, an agent shell that
+/// runs the CLI is refused the file like any other read, so the CLI's call
+/// arrives without authority. Nothing else in an agent's process tree may
+/// reach for it: a caller that reads it some other way would defeat the
+/// boundary the credential exists to draw.
 pub fn load_operator_token_from(home: &std::path::Path) -> Option<String> {
     load_token_from(home, OPERATOR_SECRET_FILE)
 }

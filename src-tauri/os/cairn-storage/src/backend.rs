@@ -5,6 +5,10 @@ use futures_util::{Stream, StreamExt};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, pin::Pin};
 
+/// The byte type the trait moves, re-exported so callers need no `bytes`
+/// dependency of their own.
+pub use bytes::Bytes as Payload;
+
 pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, StorageError>> + Send>>;
 
 #[derive(Debug, thiserror::Error)]
@@ -125,6 +129,8 @@ impl ByteRange {
 pub struct ListEntry {
     pub key: String,
     pub meta: BlobMeta,
+    /// The listing's `LastModified`, when the server sent one.
+    pub last_modified: Option<chrono::DateTime<chrono::Utc>>,
 }
 #[derive(Clone, Debug)]
 pub struct ListPage {

@@ -206,6 +206,8 @@ tokio = { version = "1", features = ["test-util", "rt-multi-thread"] }
 cairn-codec = { path = "../cairn-codec", features = ["test-utils"] }
 cairn-object-serve = { path = "../cairn-object-serve" }
 cairn-db = { path = "../cairn-db", features = ["test-utils"] }
+# The in-memory S3 server the backup tests run against. Test-only: the feature
+# also compiles a key-owning signer (source_structure pins it to dev-dependencies).
 cairn-storage = { path = "../cairn-storage", features = ["test-utils"] }
 # SCM_RIGHTS, so a run test can hold a command's stdout from outside its tree.
 nix = { version = "0.29", features = ["signal", "socket", "uio"] }

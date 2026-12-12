@@ -14,6 +14,9 @@ pub(crate) struct InvokeClient {
     /// executor's relay rather than the runner.
     addressed_by_environment: bool,
     token: Option<String>,
+    /// The desktop operator credential, presented only by a verb that asked
+    /// for it with [`Self::with_operator_credential`].
+    operator_token: Option<String>,
     http: reqwest::Client,
 }
 
@@ -39,11 +42,22 @@ impl InvokeClient {
                 std::env::var("CAIRN_RUN_ID").ok().as_deref(),
                 cairn_common::auth::load_local_mcp_token,
             ),
+            operator_token: None,
             // No request timeout: some commands legitimately hold the request
             // open for minutes (a Claude sign-in code exchange, an enrollment
             // start), and each owns its own deadline on the runner side.
             http: reqwest::Client::new(),
         }
+    }
+
+    /// Also present this home's desktop operator credential, when this
+    /// process can read it. The operator's own shell can; an agent's shell is
+    /// refused the file by the credential floor, so its calls arrive without
+    /// authority and the runner says how to run them instead.
+    pub(crate) fn with_operator_credential(mut self) -> Self {
+        self.operator_token =
+            cairn_common::auth::load_operator_token_from(&cairn_common::paths::cairn_home());
+        self
     }
 
     pub(crate) async fn invoke<T: DeserializeOwned>(
@@ -57,6 +71,9 @@ impl InvokeClient {
             .json(&json!({ "command": command, "args": args }));
         if let Some(token) = &self.token {
             request = request.bearer_auth(token);
+        }
+        if let Some(token) = &self.operator_token {
+            request = request.header(cairn_common::auth::OPERATOR_TOKEN_HEADER, token);
         }
         let response = request.send().await.map_err(|error| error.to_string())?;
         let status = response.status();

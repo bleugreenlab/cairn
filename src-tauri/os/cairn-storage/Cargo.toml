@@ -24,12 +24,17 @@ serde = { version = "1", features = ["derive"] }
 chrono = "0.4"
 httpdate = "1"
 log = "0.4"
+# Backup objects: tarred, zstd-compressed, described by JSON manifests.
+zstd = "0.13"
+tar = "0.4"
+serde_json = "1"
+rand = "0.8"
+# The in-memory S3 server (`testing`), only under `test-utils`.
 axum = { version = "0.8", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
 static_assertions = "1"
-serde_json = "1"
 axum = "0.8"
 tokio = { version = "1", features = ["test-util"] }
 

@@ -434,6 +434,25 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         },
     ),
     dir(
+        "backup-staging",
+        "cairn-core backup passes: a cairn.db clone and its compacted copy, jj segments",
+        "storage",
+        Lifecycle {
+            keyed_on: "one backup pass",
+            enforcer: "cairn-core backup removes each pass's directory when it ends and \
+                       wipes the whole entry when its scheduler starts",
+        },
+    ),
+    dir(
+        "backup-state",
+        "cairn-core backup: each project's newest jj backup index",
+        "storage",
+        Replaced {
+            enforcer: "each committed jj backup rewrites its project's index; a missing one \
+                       is rebuilt from the remote copy",
+        },
+    ),
+    dir(
         "jj-stores",
         "cairn-vcs jj stores",
         "performance",

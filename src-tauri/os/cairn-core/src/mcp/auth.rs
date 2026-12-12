@@ -675,6 +675,20 @@ mod tests {
             // which carries no key, header or object name. Desktop process
             // only; the credential stays in the loopback request header.
             "src-tauri/src/commands/storage_backend.rs",
+            // Backups and restores (cairn/8450): main-webview-only proxies
+            // shaped like the storage backend's check, each forwarding its
+            // arguments through `invoke_as_operator` and returning only the
+            // runner's payload. Desktop process only.
+            "src-tauri/src/commands/storage_backup.rs",
+            // `cairn storage` presents the credential from the operator's own
+            // shell so its backup and restore calls carry operator authority.
+            // The CLI can run inside an agent's tree; there the credential
+            // floor refuses the file read, so the call goes without it and is
+            // refused. It sends the value only in the loopback request header
+            // and never prints or logs it. On a host without the floor (a
+            // Linux runner) this is the residual recorded for dev-instance
+            // launch in docs/authorization.md.
+            "src-tauri/os/cairn-cmd/src/invoke_client.rs",
             // Served-API client revocation (Settings -> Served API): the same
             // shape as `grants.rs`. Routed through `operator_target` with no
             // peer, it names only `invoke_as_operator`, forwards the client id

@@ -23,11 +23,21 @@
 //!
 //! The tiered store's local root is a bounded, disposable cache, never an archive
 //! to reconnect. Remote durability precedes local admission, and local eviction
-//! never deletes remote objects. Nothing here activates S3 for LocalDb, migrates
-//! archive bytes, or schedules backups: cairn-core's `install_private_archive`
-//! puts a tiered store under the private database when `storage.backend` is S3,
-//! and its `archival::remote_migration` pass drains the file archive into it.
+//! never deletes remote objects. Nothing here activates S3 for LocalDb or
+//! migrates archive bytes: cairn-core's `install_private_archive` puts a tiered
+//! store under the private database when `storage.backend` is S3, and its
+//! `archival::remote_migration` pass drains the file archive into it.
+//!
+//! # Backups
+//!
+//! [`backup`] holds the snapshot formats, retention and transfer pipelines that
+//! know nothing about what they back up; cairn-core schedules them and owns
+//! the sources.
+//!
+//! [`testing`] (test builds and `test-utils`) holds an in-memory backend and a
+//! stateful S3 server that storage consumers' tests run against.
 pub mod backend;
+pub mod backup;
 pub mod keys;
 pub mod s3;
 pub mod signing;

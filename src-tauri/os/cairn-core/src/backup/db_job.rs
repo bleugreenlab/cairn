@@ -1,0 +1,678 @@
+//! The cairn.db stream: a clone of the live set under one held read,
+//! compacted and verified, then streamed up as one tar.zst object.
+//!
+//! A pass runs serially, and nothing after the clone touches the live
+//! database:
+//!
+//! 1. Refuse when the volume cannot clone, or lacks room for the compacted
+//!    copy (its live-page estimate times 1.25, plus `minFreeBytes`). There is
+//!    no unchanged-source skip: every pass records itself in this same
+//!    database, so the set a pass sees has always changed since the last
+//!    one, and its interval is what bounds its cost.
+//! 2. Clone the set (`LocalDb::clone_snapshot`, 30 s deadline, no byte-copy
+//!    fallback).
+//! 3. Compact the clone (`reclaim::copy_compacted`) and verify the copy
+//!    against it (`reclaim::verify`) on a thread of their own, with the memory
+//!    cap set 2 GiB above the process's footprint when the copy starts.
+//! 4. Tar and compress the compacted set into one upload, then check the
+//!    stored length.
+//! 5. Commit the manifest and read it back; only then prune.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use cairn_config::storage::BackupSettings;
+use cairn_db::storage::backups::{BackupOutcome, BackupRun, BackupStream, RunFinish};
+use cairn_db::storage::reclaim::{self, ReclaimLimits};
+use cairn_db::storage::snapshot::SnapshotError;
+use cairn_storage::backup::id::SnapshotId;
+use cairn_storage::backup::manifest::{self, DbManifest, DbVerifySummary, FORMAT_VERSION};
+use cairn_storage::backup::pipeline::{self, Expected};
+use cairn_storage::backup::BackupError;
+use cairn_storage::keys;
+use chrono::Utc;
+use sha2::{Digest, Sha256};
+
+use super::{
+    backup_error, list_snapshots, remove_tree, BackupJob, JobContext, RestoreOptions,
+    SnapshotSummary, Subject, DB_SUBJECT,
+};
+use crate::storage::{db_set_paths, LocalDb, RowExt, TURSO_MIGRATIONS};
+
+/// How long the capture may hold its read.
+pub const CAPTURE_DEADLINE: Duration = Duration::from_secs(30);
+/// Headroom the compaction may use above the process's footprint at its start.
+pub const COMPACT_MEMORY_HEADROOM: u64 = 2 << 30;
+/// The tar's object name within a snapshot.
+const OBJECT_NAME: &str = "cairn-db.tar.zst";
+/// The set's member names inside the tar.
+const SET_NAME: &str = "cairn.db";
+
+pub struct DbJob;
+
+/// A failed pass, with the short reason the status shows first.
+fn failed(reason: &str, detail: impl std::fmt::Display) -> RunFinish {
+    let mut finish = RunFinish::new(BackupOutcome::Failed);
+    finish.detail = Some(format!("{reason}: {detail}"));
+    finish
+}
+
+/// Where this runner writes and prunes its snapshots.
+pub(crate) fn snapshots_prefix(ctx: &JobContext) -> String {
+    format!("{}backups/db/{}/", ctx.prefix, ctx.instance_id)
+}
+
+/// Where listings and restores read: the source instance's snapshots.
+fn source_prefix(ctx: &JobContext) -> String {
+    format!("{}backups/db/{}/", ctx.prefix, ctx.source_instance)
+}
+
+fn object_key(ctx: &JobContext, snapshot: &SnapshotId, name: &str) -> Result<String, String> {
+    key_in(ctx, &ctx.instance_id, snapshot, name)
+}
+
+fn key_in(
+    ctx: &JobContext,
+    instance: &str,
+    snapshot: &SnapshotId,
+    name: &str,
+) -> Result<String, String> {
+    keys::backup_db_key(&ctx.prefix, &format!("{instance}/{snapshot}/{name}"))
+        .map_err(|error| error.to_string())
+}
+
+async fn scalar(db: &LocalDb, sql: &'static str) -> Result<i64, String> {
+    db.query_one(sql, (), |row| row.i64(0))
+        .await
+        .map_err(|error| format!("{sql}: {error}"))
+}
+
+/// Bytes the live pages take: what the compacted copy will need.
+async fn live_estimate(db: &LocalDb) -> Result<u64, String> {
+    let pages = scalar(db, "PRAGMA page_count").await?;
+    let free = scalar(db, "PRAGMA freelist_count").await?;
+    let size = scalar(db, "PRAGMA page_size").await?;
+    Ok((pages.saturating_sub(free).max(0) as u64).saturating_mul(size.max(0) as u64))
+}
+
+/// Run `make` to completion on a thread of its own with its own runtime, so a
+/// copy that takes hours holds no worker of the shared runtime.
+async fn on_own_thread<T, F, Fut>(name: &str, make: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(move || {
+            let outcome = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| format!("start the backup runtime: {error}"))
+                .and_then(|runtime| runtime.block_on(make()));
+            let _ = tx.send(outcome);
+        })
+        .map_err(|error| format!("start the backup thread: {error}"))?;
+    rx.await
+        .map_err(|_| "the backup thread ended without an answer".to_string())?
+}
+
+/// The compacted copy and what its verification found.
+struct Compacted {
+    source_set_bytes: u64,
+    verify: DbVerifySummary,
+    migration_head: Option<String>,
+}
+
+async fn migration_head(db: &LocalDb) -> Result<Option<String>, String> {
+    db.query_opt(
+        "SELECT version FROM cairn_schema_migrations ORDER BY version DESC LIMIT 1",
+        (),
+        |row| row.text(0),
+    )
+    .await
+    .map_err(|error| format!("read the migration head: {error}"))
+}
+
+async fn open_store(path: &Path) -> Result<LocalDb, String> {
+    #[cfg(test)]
+    let opened = LocalDb::open_unsynced_for_test(path).await;
+    #[cfg(not(test))]
+    let opened = LocalDb::open(path).await;
+    opened.map_err(|error| format!("open {}: {error}", path.display()))
+}
+
+async fn compact_and_verify(clone: PathBuf, out: PathBuf) -> Result<Compacted, String> {
+    let baseline = cairn_common::memory::own_resident_bytes()
+        .ok_or("the process's resident memory cannot be read, so the compaction's cap could not be enforced")?;
+    let limits = ReclaimLimits::with_cap(baseline.saturating_add(COMPACT_MEMORY_HEADROOM));
+    let copy = reclaim::copy_compacted(&clone, &out, limits, |_| {})
+        .await
+        .map_err(|error| format!("compact: {error}"))?;
+    let verification = reclaim::verify(&clone, &out)
+        .await
+        .map_err(|error| format!("verify: {error}"))?;
+    let failures = verification.failures();
+    if !failures.is_empty() {
+        return Err(format!("verify: {}", failures.join("; ")));
+    }
+    let mut digest = Sha256::new();
+    let mut rows = 0u64;
+    for table in &verification.tables {
+        digest.update(table.table.as_bytes());
+        digest.update([0]);
+        digest.update(table.dest_sha256.as_bytes());
+        digest.update(table.dest_rows.to_le_bytes());
+        rows += table.dest_rows;
+    }
+    // The verification opened the copy; fold whatever that left in its log so
+    // the set uploaded is one main file.
+    let store = open_store(&out).await?;
+    let head = migration_head(&store).await?;
+    let fold = store
+        .checkpoint(
+            3,
+            Duration::from_millis(100),
+            crate::storage::DrainBudget::fixed(Duration::from_millis(250)),
+        )
+        .await
+        .map_err(|error| format!("fold the compacted copy: {error}"))?;
+    if let Some(error) = fold.error {
+        return Err(format!("fold the compacted copy: {error}"));
+    }
+    drop(store);
+    Ok(Compacted {
+        source_set_bytes: copy.source_set_bytes,
+        verify: DbVerifySummary {
+            tables: verification.tables.len() as u64,
+            rows,
+            digest: format!("{:x}", digest.finalize()),
+        },
+        migration_head: head,
+    })
+}
+
+impl DbJob {
+    async fn pass(&self, ctx: &JobContext) -> RunFinish {
+        // Nothing but this backup's own bookkeeping has written since the
+        // last committed snapshot in this process: there is nothing new.
+        if ctx.orch.backups.db_unchanged(&ctx.db) {
+            let mut finish = RunFinish::new(BackupOutcome::Skipped);
+            finish.detail = Some("unchanged since the last snapshot".into());
+            return finish;
+        }
+        let db_path = ctx.db.path().to_path_buf();
+        let now = Utc::now();
+        let snapshot = SnapshotId::mint(now);
+        // Beside the database, so the clone is on its volume.
+        let staging = db_path
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join(super::STAGING_DIR)
+            .join(format!("db-{snapshot}"));
+        let finish = self
+            .capture_and_upload(ctx, &db_path, &staging, &snapshot, now)
+            .await;
+        remove_tree(&staging);
+        finish
+    }
+
+    async fn capture_and_upload(
+        &self,
+        ctx: &JobContext,
+        db_path: &Path,
+        staging: &Path,
+        snapshot: &SnapshotId,
+        now: chrono::DateTime<Utc>,
+    ) -> RunFinish {
+        if let Err(error) = std::fs::create_dir_all(staging) {
+            return failed("staging", error);
+        }
+        let source_dir = db_path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let probe_staging = staging.to_path_buf();
+        let support = tokio::task::spawn_blocking(move || {
+            cairn_common::cow::probe_pair(&source_dir, &probe_staging)
+        })
+        .await;
+        match support {
+            Ok(support) if support.is_supported() => {}
+            Ok(support) => {
+                return failed(
+                    "cow-unsupported",
+                    support.ineligible_reason().unwrap_or_default(),
+                )
+            }
+            Err(error) => return failed("cow-unsupported", error),
+        }
+        let live = match live_estimate(&ctx.db).await {
+            Ok(live) => live,
+            Err(error) => return failed("estimate", error),
+        };
+        let needed = live + live / 4 + ctx.settings.min_free_bytes;
+        let space_at = staging.to_path_buf();
+        match tokio::task::spawn_blocking(move || cairn_common::volume::space(&space_at)).await {
+            Ok(Ok(space)) if space.free_bytes >= needed => {}
+            Ok(Ok(space)) => {
+                return failed(
+                    "insufficient-space",
+                    format!(
+                        "{} bytes free where the compacted copy needs {needed} (live estimate \
+                         {live} plus a quarter, plus minFreeBytes)",
+                        space.free_bytes
+                    ),
+                )
+            }
+            Ok(Err(error)) => return failed("insufficient-space", error),
+            Err(error) => return failed("insufficient-space", error),
+        }
+
+        // The capture: the only step that touches the live database.
+        let clone = staging.join("clone").join(SET_NAME);
+        let captured_at = Utc::now();
+        let report = match ctx.db.clone_snapshot(&clone, CAPTURE_DEADLINE).await {
+            Ok(report) => report,
+            Err(SnapshotError::Unsupported(reason)) => return failed("cow-unsupported", reason),
+            Err(error @ SnapshotError::DeadlineExceeded { .. }) => {
+                return failed("capture-deadline", error)
+            }
+            Err(error) => return failed("capture", error),
+        };
+        let lock_held_ms = report.lock_held.as_millis() as i64;
+        if ctx.cancelled() {
+            return RunFinish::new(BackupOutcome::Interrupted);
+        }
+
+        let out = staging.join("out").join(SET_NAME);
+        if let Err(error) = std::fs::create_dir_all(out.parent().expect("has a parent")) {
+            return failed("staging", error);
+        }
+        let (clone_for, out_for) = (clone.clone(), out.clone());
+        let compacted = match on_own_thread("backup-compact", move || {
+            compact_and_verify(clone_for, out_for)
+        })
+        .await
+        {
+            Ok(compacted) => compacted,
+            Err(error) => {
+                let mut finish = failed("compact", error);
+                finish.lock_held_ms = Some(lock_held_ms);
+                return finish;
+            }
+        };
+        remove_tree(clone.parent().expect("has a parent"));
+        if ctx.cancelled() {
+            return RunFinish::new(BackupOutcome::Interrupted);
+        }
+
+        let files: Vec<(String, PathBuf)> = db_set_paths(&out)
+            .into_iter()
+            .filter(|member| member.exists())
+            .map(|member| {
+                let name = member
+                    .file_name()
+                    .expect("a set member has a name")
+                    .to_string_lossy()
+                    .into_owned();
+                (name, member)
+            })
+            .collect();
+        let names: Vec<String> = files.iter().map(|(name, _)| name.clone()).collect();
+        let key = match object_key(ctx, snapshot, OBJECT_NAME) {
+            Ok(key) => key,
+            Err(error) => return failed("key", error),
+        };
+        let upload = pipeline::upload_compressed(
+            ctx.backend.as_ref(),
+            &key,
+            Some(ctx.cancel.clone()),
+            move |out| pipeline::write_tar(out, &files),
+        )
+        .await;
+        let stream = match upload {
+            Ok(stream) => stream,
+            Err(BackupError::Interrupted) => {
+                let mut finish = RunFinish::new(BackupOutcome::Interrupted);
+                finish.lock_held_ms = Some(lock_held_ms);
+                return finish;
+            }
+            Err(error) => {
+                let mut finish = failed("upload", error);
+                finish.lock_held_ms = Some(lock_held_ms);
+                return finish;
+            }
+        };
+        match ctx.backend.head(&key).await {
+            Ok(Some(meta)) if meta.length == stream.compressed_bytes => {}
+            Ok(other) => {
+                return failed(
+                    "upload",
+                    format!(
+                        "{key} reports {:?} bytes where {} were uploaded",
+                        other.map(|meta| meta.length),
+                        stream.compressed_bytes
+                    ),
+                )
+            }
+            Err(error) => return failed("upload", error),
+        }
+
+        let manifest = DbManifest {
+            format_version: FORMAT_VERSION,
+            kind: DbManifest::KIND.into(),
+            snapshot_id: snapshot.clone(),
+            instance_id: ctx.instance_id.clone(),
+            created_at: Utc::now().to_rfc3339(),
+            captured_at: captured_at.to_rfc3339(),
+            cairn_version: env!("CARGO_PKG_VERSION").into(),
+            migration_head: compacted.migration_head,
+            compacted: true,
+            source_set_bytes: compacted.source_set_bytes,
+            live_estimate_bytes: live,
+            uncompressed_bytes: stream.uncompressed_bytes,
+            compressed_bytes: stream.compressed_bytes,
+            sha256_uncompressed: stream.sha256_uncompressed.clone(),
+            sha256_compressed: stream.sha256_compressed.clone(),
+            object_key: key,
+            files: names,
+            verify: compacted.verify,
+            archive: ctx.archive.clone(),
+        };
+        let manifest_key = match object_key(ctx, snapshot, manifest::MANIFEST_NAME) {
+            Ok(key) => key,
+            Err(error) => return failed("key", error),
+        };
+        if let Err(error) = manifest::commit(ctx.backend.as_ref(), &manifest_key, &manifest).await {
+            return failed("commit", error);
+        }
+
+        let mut finish = RunFinish::new(BackupOutcome::Ok);
+        finish.snapshot_id = Some(snapshot.to_string());
+        finish.uncompressed_bytes = Some(stream.uncompressed_bytes as i64);
+        finish.compressed_bytes = Some(stream.compressed_bytes as i64);
+        finish.uploaded_bytes = Some(stream.compressed_bytes as i64);
+        finish.lock_held_ms = Some(lock_held_ms);
+        // Committed and read back: only now may this pass prune.
+        match prune(ctx, now).await {
+            Ok(pruned) => finish.pruned = Some(pruned),
+            Err(error) => finish.detail = Some(format!("committed; retention failed: {error}")),
+        }
+        finish
+    }
+}
+
+pub(crate) async fn prune(ctx: &JobContext, now: chrono::DateTime<Utc>) -> Result<i64, String> {
+    let snapshots = list_snapshots(ctx.backend.as_ref(), &snapshots_prefix(ctx))
+        .await
+        .map_err(backup_error)?;
+    let pruned = super::apply_retention(ctx.backend.as_ref(), &snapshots, ctx.retention(), now)
+        .await
+        .map_err(backup_error)?;
+    Ok(pruned.count())
+}
+
+/// A committed snapshot's manifest, from the source instance.
+async fn read_manifest(ctx: &JobContext, snapshot: &SnapshotId) -> Result<DbManifest, String> {
+    let key = key_in(ctx, &ctx.source_instance, snapshot, manifest::MANIFEST_NAME)?;
+    let manifest = manifest::read::<DbManifest>(ctx.backend.as_ref(), &key)
+        .await
+        .map_err(backup_error)?
+        .ok_or_else(|| {
+            format!(
+                "no committed cairn.db snapshot {snapshot} for instance {}; \
+                 `cairn storage backup instances` lists the instances in the bucket",
+                ctx.source_instance
+            )
+        })?;
+    if manifest.snapshot_id != *snapshot {
+        return Err(format!("the manifest at {key} commits another snapshot"));
+    }
+    Ok(manifest)
+}
+
+fn expected(manifest: &DbManifest) -> Expected {
+    Expected {
+        sha256_compressed: Some(manifest.sha256_compressed.clone()),
+        sha256_uncompressed: Some(manifest.sha256_uncompressed.clone()),
+    }
+}
+
+/// The tables a restore report counts, where they exist.
+const COUNTED_TABLES: &[&str] = &[
+    "projects", "issues", "jobs", "threads", "messages", "events",
+];
+
+/// Open a restored set and check it: the engine's integrity check, that this
+/// build can open it, and that its migration head is the manifest's. Returns
+/// the main tables' row counts.
+pub(crate) async fn verify_restored(
+    path: &Path,
+    quick: bool,
+    migration_head_expected: Option<&str>,
+) -> Result<Vec<(String, i64)>, String> {
+    let db = LocalDb::open_lineage(path, TURSO_MIGRATIONS)
+        .await
+        .map_err(|error| format!("open the restored database: {error}"))?;
+    let pragma = if quick {
+        "PRAGMA quick_check"
+    } else {
+        "PRAGMA integrity_check"
+    };
+    let conn = db.connect().await.map_err(|error| error.to_string())?;
+    let mut rows = conn
+        .query(pragma, ())
+        .await
+        .map_err(|error| format!("{pragma}: {error}"))?;
+    let mut findings = Vec::new();
+    while let Some(row) = rows.next().await.map_err(|error| error.to_string())? {
+        findings.push(row.text(0).map_err(|error| error.to_string())?);
+    }
+    drop(rows);
+    drop(conn);
+    if findings != ["ok"] {
+        return Err(format!("{pragma}: {}", findings.join("; ")));
+    }
+    let head = migration_head(&db).await?;
+    if head.as_deref() != migration_head_expected {
+        return Err(format!(
+            "the restored migration head is {head:?} where the manifest recorded \
+             {migration_head_expected:?}"
+        ));
+    }
+    let mut counts = Vec::new();
+    for table in COUNTED_TABLES {
+        let exists = db
+            .query_opt(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                (table.to_string(),),
+                |row| row.i64(0),
+            )
+            .await
+            .map_err(|error| error.to_string())?
+            .is_some();
+        if exists {
+            let count = db
+                .query_one(format!("SELECT count(*) FROM {table}"), (), |row| {
+                    row.i64(0)
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+            counts.push((table.to_string(), count));
+        }
+    }
+    Ok(counts)
+}
+
+/// The steps that put a restored set in place of the live one.
+fn swap_instructions(into: &Path, live: &Path) -> String {
+    let live_dir = live
+        .parent()
+        .unwrap_or(Path::new("."))
+        .display()
+        .to_string();
+    let restored = into.display();
+    format!(
+        "To swap it in (nothing was changed on the live database):\n\
+         1. Stop Cairn.\n\
+         2. In {live_dir}, move cairn.db, cairn.db-wal and cairn.db-log aside as \
+            cairn.db.pre-restore, cairn.db.pre-restore-wal and cairn.db.pre-restore-log.\n\
+         3. Move the files in {restored} into {live_dir}.\n\
+         4. Start Cairn.\n\
+         Writes made after the snapshot's capture time are not in the restored copy."
+    )
+}
+
+#[async_trait]
+impl BackupJob for DbJob {
+    fn stream(&self) -> BackupStream {
+        BackupStream::Db
+    }
+
+    fn interval(&self, settings: &BackupSettings) -> Duration {
+        Duration::from_secs(settings.db.interval.as_secs())
+    }
+
+    async fn subjects(&self, _ctx: &JobContext) -> Result<Vec<Subject>, String> {
+        Ok(vec![Subject {
+            id: DB_SUBJECT.into(),
+            label: DB_SUBJECT.into(),
+        }])
+    }
+
+    async fn run(
+        &self,
+        ctx: &JobContext,
+        _subject: &Subject,
+        _last_ok: Option<&BackupRun>,
+    ) -> RunFinish {
+        self.pass(ctx).await
+    }
+
+    async fn list(&self, ctx: &JobContext, _subject: &str) -> Result<Vec<SnapshotSummary>, String> {
+        let snapshots = list_snapshots(ctx.backend.as_ref(), &source_prefix(ctx))
+            .await
+            .map_err(backup_error)?;
+        let mut out = Vec::new();
+        for snapshot in snapshots.iter().rev().filter(|snapshot| snapshot.committed) {
+            // A manifest that does not parse as this snapshot's commit is
+            // not a snapshot.
+            let Ok(manifest) = read_manifest(ctx, &snapshot.id).await else {
+                continue;
+            };
+            out.push(SnapshotSummary {
+                stream: "db",
+                subject: DB_SUBJECT.into(),
+                snapshot_id: snapshot.id.to_string(),
+                created_at: manifest.captured_at.clone(),
+                compressed_bytes: manifest.compressed_bytes,
+                uncompressed_bytes: manifest.uncompressed_bytes,
+                detail: format!(
+                    "{} tables, {} rows, migration {}",
+                    manifest.verify.tables,
+                    manifest.verify.rows,
+                    manifest.migration_head.as_deref().unwrap_or("none")
+                ),
+            });
+        }
+        Ok(out)
+    }
+
+    async fn verify(
+        &self,
+        ctx: &JobContext,
+        _subject: &str,
+        snapshot: &SnapshotId,
+    ) -> Result<String, String> {
+        let manifest = read_manifest(ctx, snapshot).await?;
+        let (_, report) = pipeline::download_decompressed(
+            ctx.backend.as_ref(),
+            &manifest.object_key,
+            expected(&manifest),
+            // Walk the tar so a truncated archive fails here too.
+            |input| pipeline::walk_tar(input),
+        )
+        .await
+        .map_err(backup_error)?;
+        Ok(format!(
+            "cairn.db snapshot {snapshot}: {} bytes downloaded, {} bytes after decompression; \
+             both SHA-256 values match the manifest.",
+            report.compressed_bytes, report.uncompressed_bytes
+        ))
+    }
+
+    async fn restore(
+        &self,
+        ctx: &JobContext,
+        _subject: &str,
+        snapshot: &SnapshotId,
+        work: &Path,
+        publish_as: &Path,
+        options: &RestoreOptions,
+    ) -> Result<String, String> {
+        let into = work;
+        let manifest = read_manifest(ctx, snapshot).await?;
+        let target = into.to_path_buf();
+        let downloaded = pipeline::download_decompressed(
+            ctx.backend.as_ref(),
+            &manifest.object_key,
+            expected(&manifest),
+            move |input| pipeline::unpack_tar(input, &target),
+        )
+        .await
+        .map_err(backup_error)?;
+        let (written, report) = downloaded;
+        let restored = into.join(SET_NAME);
+        if !written.iter().any(|name| name == Path::new(SET_NAME)) {
+            return Err(format!("the snapshot's tar holds no {SET_NAME}"));
+        }
+        let counts =
+            verify_restored(&restored, options.quick, manifest.migration_head.as_deref()).await?;
+        let mut forked = None;
+        if options.fork_instance {
+            let db = LocalDb::open(&restored)
+                .await
+                .map_err(|error| format!("open the restored database: {error}"))?;
+            forked = Some(
+                cairn_db::storage::backups::fork_instance(&db, super::now_ms())
+                    .await
+                    .map_err(|error| format!("fork the instance id: {error}"))?,
+            );
+        }
+        let counts = counts
+            .iter()
+            .map(|(table, count)| format!("{table} {count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut out = format!(
+            "Restored cairn.db snapshot {snapshot} (captured {}) into {}.\n\
+             Downloaded {} bytes; both SHA-256 values match the manifest. The database opens, \
+             passes its {} and is at migration {}.\n\
+             Rows: {counts}.\n",
+            manifest.captured_at,
+            publish_as.display(),
+            report.compressed_bytes,
+            if options.quick {
+                "quick_check"
+            } else {
+                "integrity_check"
+            },
+            manifest.migration_head.as_deref().unwrap_or("none"),
+        );
+        if let Some(forked) = forked {
+            out.push_str(&format!(
+                "The restored copy now backs up as instance {forked}, apart from {}.\n",
+                manifest.instance_id
+            ));
+        }
+        if manifest.archive.backend == "local" {
+            out.push_str(
+                "Archived history lives in the archive directory beside the live database, which \
+                 is not part of this backup: carry it over by hand.\n",
+            );
+        }
+        out.push_str(&swap_instructions(publish_as, ctx.db.path()));
+        Ok(out)
+    }
+}

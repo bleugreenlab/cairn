@@ -34,6 +34,7 @@ pub mod checkpoint_probe;
 
 pub mod address_numbers;
 pub mod authority;
+pub mod backups;
 pub mod content_store;
 pub mod criteria;
 pub mod events;
@@ -59,6 +60,7 @@ pub mod security_keys;
 pub mod served_api;
 pub mod skill_prompts;
 pub mod skyline_watermarks;
+pub mod snapshot;
 pub mod usage_readings;
 
 pub use blocking::{install_bridge_runtime, panic_message, run_db_blocking};

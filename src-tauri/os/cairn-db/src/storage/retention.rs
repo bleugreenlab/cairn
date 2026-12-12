@@ -319,6 +319,12 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
         "cairn-core fleet::runner_events",
         "14 days or 200,000 rows",
     ),
+    keep("backup_instance", MARKER),
+    owned_by(
+        "backup_runs",
+        "cairn-db storage::backups::prune_runs",
+        "rows older than 90 days, at each backup scheduler start",
+    ),
     owned_by(
         "fact_log",
         "cairn-db storage::fact_log::prune",

@@ -24,6 +24,7 @@ mod executor;
 mod http_sink;
 mod invoke_client;
 mod shell;
+mod storage;
 
 use cli::{
     default_callback_url, run_cli_change, run_cli_check, run_cli_check_watch, run_cli_read,
@@ -365,6 +366,11 @@ enum Command {
         #[command(subcommand)]
         command: auth::AuthCommand,
     },
+    /// Back up to the S3 backend and restore from it.
+    Storage {
+        #[command(subcommand)]
+        command: storage::StorageCommand,
+    },
     /// Apply ordered file/resource mutations (JSON via --json or stdin).
     #[command(alias = "change", after_help = cli::WRITE_PAYLOAD_HELP)]
     Write {
@@ -456,6 +462,7 @@ async fn async_main() -> Result<()> {
             | Some(Command::Check { .. })
             | Some(Command::Executor { .. })
             | Some(Command::Auth { .. })
+            | Some(Command::Storage { .. })
             | None
     );
     // `None` level: the spawning app injects `CAIRN_LOG_LEVEL`, which the filter
@@ -513,6 +520,9 @@ async fn async_main() -> Result<()> {
         }
         Some(Command::Auth { command }) => {
             std::process::exit(auth::run(command.clone()).await);
+        }
+        Some(Command::Storage { command }) => {
+            std::process::exit(storage::run(command.clone()).await);
         }
         Some(Command::Write { json, commit_msg }) => {
             std::process::exit(run_cli_change(json.clone(), commit_msg.clone()).await);

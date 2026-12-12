@@ -46,6 +46,17 @@ pub fn request_origin(settings: &StorageSettings) -> Result<Option<String>, Stri
 
 /// The S3 backend `settings` configure, or `None` for local storage. Nothing
 /// is looked up, granted or unsealed until a request is signed.
+/// The configured S3 backend's bucket and normalized key prefix (`""` or
+/// `"a/b/"`), or `None` for local storage.
+pub fn s3_bucket_prefix(settings: &StorageSettings) -> Result<Option<(String, String)>, String> {
+    let StorageBackendSettings::S3 { bucket, prefix, .. } = &settings.backend else {
+        return Ok(None);
+    };
+    let prefix = cairn_storage::keys::normalize_prefix(prefix.as_deref().unwrap_or(""))
+        .map_err(|_| "invalid storage.backend.prefix".to_string())?;
+    Ok(Some((bucket.clone(), prefix)))
+}
+
 pub async fn s3_backend(
     db: Arc<LocalDb>,
     settings: &StorageSettings,

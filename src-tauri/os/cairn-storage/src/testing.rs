@@ -2,21 +2,44 @@
 //! [`BlobBackend`] with fault switches, and [`MockS3`], a stateful S3 server
 //! that a real [`S3Backend`] talks to over loopback.
 //!
-//! Both keep the content-addressing contract the production transport keeps:
-//! an upload under a `blobs/sha256/<ab>/<hash>` key whose bytes do not hash to
-//! the key is refused with [`StorageError::Integrity`] and nothing is stored.
+//! [`MemoryBackend`] keeps the content-addressing contract the production
+//! transport keeps: an upload under a `blobs/sha256/<ab>/<hash>` key whose
+//! bytes do not hash to the key is refused with [`StorageError::Integrity`]
+//! and nothing is stored.
+//!
+//! [`MockS3`] speaks the subset [`S3Backend`] uses, path-style: HEAD and GET
+//! of an object (with ranges), PUT, multipart create, part, complete and
+//! abort, DELETE, ListObjectsV2 with continuation tokens and `LastModified`,
+//! and HEAD of the bucket. Every request's SigV4 signature is recomputed from
+//! what arrived on the wire with the static test credentials, so drift between
+//! the signer and the request it signed fails the request. It records each
+//! request both as sent ([`MockS3::requests`]) and by operation and key
+//! ([`MockS3::operations`]), and takes faults: fail the Nth part upload, fail
+//! multipart completion, fail a PUT or GET whose key contains a substring, or
+//! corrupt a stored object.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use async_trait::async_trait;
+use axum::body::{to_bytes, Body};
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::response::Response;
+use axum::Router;
+use bytes::{Bytes, BytesMut};
+use chrono::{DateTime, Utc};
+use futures_util::StreamExt;
+use sha2::{Digest, Sha256};
+
 use crate::backend::{
     blob_hash, BlobBackend, BlobMeta, ByteRange, ByteStream, ContinuationToken, ListEntry,
     ListPage, StorageError, StorageOperation,
 };
 use crate::s3::{S3Backend, S3Options};
-use async_trait::async_trait;
-use bytes::{Bytes, BytesMut};
-use futures_util::StreamExt;
-use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use crate::signing::StaticCredentialsSigner;
 
 type GetHook = Box<dyn Fn(&str) + Send + Sync>;
 
@@ -233,6 +256,7 @@ impl BlobBackend for MemoryBackend {
                     etag: None,
                     metadata: BTreeMap::new(),
                 },
+                last_modified: None,
             })
             .collect();
         let next_token = match (matching.next(), entries.last()) {
@@ -246,22 +270,62 @@ impl BlobBackend for MemoryBackend {
     }
 }
 
-/// A stateful S3 server on loopback: single and multipart PUT, GET, HEAD,
-/// DELETE and a one-page `ListObjectsV2`, path-style under bucket `bucket`.
-/// Every request's `x-amz-content-sha256` must match its body. The server stops
-/// when the handle drops.
-pub struct MockS3 {
-    state: Arc<MockState>,
-    endpoint: url::Url,
-    server: tokio::task::JoinHandle<()>,
+pub const BUCKET: &str = "bucket";
+pub const REGION: &str = "region";
+const ACCESS_KEY: &str = "test-access";
+const SECRET_KEY: &str = "test-secret";
+/// The largest request body the server accepts.
+const MAX_BODY: usize = 256 * 1024 * 1024;
+
+/// What a request did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Op {
+    HeadBucket,
+    Head,
+    Get,
+    Put,
+    CreateMultipart,
+    UploadPart,
+    CompleteMultipart,
+    AbortMultipart,
+    Delete,
+    List,
+}
+
+#[derive(Debug, Clone)]
+pub struct Stored {
+    pub bytes: Bytes,
+    pub last_modified: DateTime<Utc>,
+}
+
+#[derive(Debug, Default)]
+pub struct Faults {
+    /// Fail the Nth part upload (1-based, counted across all uploads).
+    pub fail_upload_part: Option<usize>,
+    pub fail_complete: bool,
+    /// Fail any single PUT or multipart create whose key contains this.
+    pub fail_put_containing: Option<String>,
+    /// Fail any GET whose key contains this.
+    pub fail_get_containing: Option<String>,
 }
 
 #[derive(Default)]
-struct MockState {
-    objects: Mutex<BTreeMap<String, Bytes>>,
-    uploads: Mutex<BTreeMap<String, BTreeMap<u32, Bytes>>>,
-    next_upload: AtomicUsize,
-    requests: Mutex<Vec<(String, String)>>,
+struct Inner {
+    objects: BTreeMap<String, Stored>,
+    uploads: BTreeMap<String, (String, BTreeMap<u32, Bytes>)>,
+    next_upload: u64,
+    requests: Vec<(Op, String)>,
+    /// Every request as sent: `(method, path?query)`.
+    raw: Vec<(String, String)>,
+    parts_seen: usize,
+    faults: Faults,
+}
+
+/// The server, and a handle on its state. Dropping it stops the server.
+pub struct MockS3 {
+    inner: Arc<Mutex<Inner>>,
+    endpoint: url::Url,
+    server: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for MockS3 {
@@ -270,14 +334,10 @@ impl Drop for MockS3 {
     }
 }
 
-const MOCK_BUCKET: &str = "bucket";
-
 impl MockS3 {
     pub async fn start() -> Self {
-        let state = Arc::new(MockState::default());
-        let app = axum::Router::new()
-            .fallback(mock_handle)
-            .with_state(state.clone());
+        let inner = Arc::new(Mutex::new(Inner::default()));
+        let app = Router::new().fallback(handle).with_state(inner.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint =
             url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
@@ -285,95 +345,180 @@ impl MockS3 {
             axum::serve(listener, app).await.unwrap();
         });
         Self {
-            state,
+            inner,
             endpoint,
             server,
         }
     }
 
-    /// A path-style backend for this server, signed with static test keys.
+    /// Options with the multipart threshold and part size at their minimum,
+    /// so a few megabytes exercise multipart, and no retry delay.
+    pub fn small_part_options() -> S3Options {
+        S3Options {
+            multipart_threshold: 5 * 1024 * 1024,
+            part_size: 5 * 1024 * 1024,
+            retry_base: Duration::ZERO,
+            ..S3Options::default()
+        }
+    }
+
+    /// A backend signed with the static test credentials.
     pub fn backend(&self, options: S3Options) -> S3Backend {
-        let signer = Arc::new(crate::signing::StaticCredentialsSigner::new(
-            "test-access",
-            "test-secret",
-            None,
-        ));
         S3Backend::new(
             self.endpoint.clone(),
-            MOCK_BUCKET.into(),
-            "region".into(),
+            BUCKET.into(),
+            REGION.into(),
             true,
-            signer,
+            Arc::new(StaticCredentialsSigner::new(ACCESS_KEY, SECRET_KEY, None)),
             options,
         )
         .unwrap()
     }
 
     pub fn object(&self, key: &str) -> Option<Bytes> {
-        self.state.objects.lock().unwrap().get(key).cloned()
+        self.inner
+            .lock()
+            .unwrap()
+            .objects
+            .get(key)
+            .map(|stored| stored.bytes.clone())
     }
 
-    /// Every request seen, as `(method, path?query)`.
+    /// Every stored key, sorted.
+    pub fn keys(&self) -> Vec<String> {
+        self.inner.lock().unwrap().objects.keys().cloned().collect()
+    }
+
+    pub fn insert(&self, key: &str, bytes: impl Into<Bytes>, last_modified: DateTime<Utc>) {
+        self.inner.lock().unwrap().objects.insert(
+            key.into(),
+            Stored {
+                bytes: bytes.into(),
+                last_modified,
+            },
+        );
+    }
+
+    /// Set every stored object's modification time, so a test can age them
+    /// past a grace period.
+    pub fn age_all(&self, last_modified: DateTime<Utc>) {
+        for stored in self.inner.lock().unwrap().objects.values_mut() {
+            stored.last_modified = last_modified;
+        }
+    }
+
+    /// Flip one byte of a stored object.
+    pub fn corrupt(&self, key: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        let stored = inner.objects.get_mut(key).expect("object to corrupt");
+        let mut bytes = stored.bytes.to_vec();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0xff;
+        stored.bytes = bytes.into();
+    }
+
+    pub fn set_faults(&self, faults: Faults) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.faults = faults;
+        inner.parts_seen = 0;
+    }
+
+    /// Every request so far, by operation and key (a listing's key is its
+    /// prefix).
+    pub fn operations(&self) -> Vec<(Op, String)> {
+        self.inner.lock().unwrap().requests.clone()
+    }
+
+    /// Every request so far, as sent: `(method, path?query)`.
     pub fn requests(&self) -> Vec<(String, String)> {
-        self.state.requests.lock().unwrap().clone()
+        self.inner.lock().unwrap().raw.clone()
     }
 
-    /// Multipart uploads created and neither completed nor aborted.
+    pub fn clear_requests(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.requests.clear();
+        inner.raw.clear();
+    }
+
+    /// Requests of `op` on keys starting with `prefix`.
+    pub fn count(&self, op: Op, prefix: &str) -> usize {
+        self.inner
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|(seen, key)| *seen == op && key.starts_with(prefix))
+            .count()
+    }
+
+    /// Keys written by a single PUT or a completed multipart upload, in order.
+    pub fn written_keys(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|(op, _)| matches!(op, Op::Put | Op::CompleteMultipart))
+            .map(|(_, key)| key.clone())
+            .collect()
+    }
+
     pub fn open_uploads(&self) -> usize {
-        self.state.uploads.lock().unwrap().len()
+        self.inner.lock().unwrap().uploads.len()
     }
 }
 
-fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(&text[i + 1..i + 3], 16) {
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let Ok(byte) = u8::from_str_radix(&raw[index + 1..index + 3], 16) {
                 out.push(byte);
-                i += 3;
+                index += 3;
                 continue;
             }
         }
-        out.push(bytes[i]);
-        i += 1;
+        out.push(bytes[index]);
+        index += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn reply(
-    status: u16,
-    headers: &[(&str, String)],
-    body: impl Into<axum::body::Body>,
-) -> axum::response::Response {
-    let mut response = axum::response::Response::builder().status(status);
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn respond(status: StatusCode, headers: &[(&str, String)], body: impl Into<Body>) -> Response {
+    let mut response = Response::builder().status(status);
     for (name, value) in headers {
         response = response.header(*name, value);
     }
     response.body(body.into()).unwrap()
 }
 
-fn no_such_key() -> axum::response::Response {
-    reply(404, &[], "<Error><Code>NoSuchKey</Code></Error>")
+fn error(status: StatusCode, code: &str) -> Response {
+    respond(
+        status,
+        &[],
+        format!("<Error><Code>{code}</Code><Message>{code}</Message></Error>"),
+    )
 }
 
-async fn mock_handle(
-    axum::extract::State(state): axum::extract::State<Arc<MockState>>,
-    request: axum::extract::Request,
-) -> axum::response::Response {
+fn etag(bytes: &[u8]) -> String {
+    format!("\"{:x}\"", Sha256::digest(bytes))
+}
+
+async fn handle(State(state): State<Arc<Mutex<Inner>>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
-    let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
-    assert_eq!(
-        parts.headers["x-amz-content-sha256"],
-        format!("{:x}", Sha256::digest(&body)),
-        "the signed payload hash must match the body"
-    );
-    let path = parts.uri.path().to_owned();
-    let query: BTreeMap<String, String> = parts
-        .uri
-        .query()
-        .unwrap_or("")
+    let body = to_bytes(body, MAX_BODY).await.unwrap();
+    let target = parts.uri.to_string();
+    verify_signature(&parts.method, &target, &parts.headers, &body);
+    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+    let query: BTreeMap<String, String> = query
         .split('&')
         .filter(|pair| !pair.is_empty())
         .map(|pair| {
@@ -381,137 +526,295 @@ async fn mock_handle(
             (percent_decode(name), percent_decode(value))
         })
         .collect();
-    state.requests.lock().unwrap().push((
-        parts.method.to_string(),
-        parts
-            .uri
-            .path_and_query()
-            .map(|pq| pq.to_string())
-            .unwrap_or_default(),
-    ));
-    let Some(rest) = path.strip_prefix(&format!("/{MOCK_BUCKET}/")) else {
-        return reply(404, &[], "<Error><Code>NoSuchBucket</Code></Error>");
+    let bucket_root = format!("/{BUCKET}/");
+    let key = if path == format!("/{BUCKET}") {
+        String::new()
+    } else {
+        percent_decode(
+            path.strip_prefix(&bucket_root)
+                .expect("path-style request for the test bucket"),
+        )
     };
-    let key = percent_decode(rest);
-    let method = parts.method.as_str();
-    if key.is_empty() {
-        return match method {
-            "HEAD" => reply(200, &[], ""),
-            "GET" => list(&state, &query),
-            _ => reply(400, &[], "<Error><Code>InvalidRequest</Code></Error>"),
-        };
-    }
-    match (method, query.get("uploadId")) {
-        ("POST", None) if query.contains_key("uploads") => {
-            let id = format!(
-                "upload-{}",
-                state.next_upload.fetch_add(1, Ordering::SeqCst)
-            );
-            state
-                .uploads
-                .lock()
-                .unwrap()
-                .insert(id.clone(), BTreeMap::new());
-            reply(
-                200,
-                &[],
-                format!("<InitiateMultipartUploadResult><UploadId>{id}</UploadId></InitiateMultipartUploadResult>"),
-            )
-        }
-        ("PUT", Some(id)) => {
-            let number: u32 = query["partNumber"].parse().unwrap();
-            let mut uploads = state.uploads.lock().unwrap();
-            let Some(parts) = uploads.get_mut(id) else {
-                return reply(404, &[], "<Error><Code>NoSuchUpload</Code></Error>");
-            };
-            let etag = format!("\"{:x}\"", Sha256::digest(&body));
-            parts.insert(number, body);
-            reply(200, &[("etag", etag)], "")
-        }
-        ("POST", Some(id)) => {
-            let Some(parts) = state.uploads.lock().unwrap().remove(id) else {
-                return reply(404, &[], "<Error><Code>NoSuchUpload</Code></Error>");
-            };
-            let mut object = BytesMut::new();
-            for part in parts.values() {
-                object.extend_from_slice(part);
-            }
-            state.objects.lock().unwrap().insert(key, object.freeze());
-            reply(
-                200,
-                &[],
-                "<CompleteMultipartUploadResult><ETag>\"mock\"</ETag></CompleteMultipartUploadResult>",
-            )
-        }
-        ("DELETE", Some(id)) => {
-            state.uploads.lock().unwrap().remove(id);
-            reply(204, &[], "")
-        }
-        ("PUT", None) => {
-            state.objects.lock().unwrap().insert(key, body);
-            reply(200, &[("etag", "\"mock\"".into())], "")
-        }
-        ("GET", None) => match state.objects.lock().unwrap().get(&key) {
-            Some(bytes) => reply(
-                200,
-                &[("content-length", bytes.len().to_string())],
-                bytes.clone(),
-            ),
-            None => no_such_key(),
-        },
-        ("HEAD", None) => match state.objects.lock().unwrap().get(&key) {
-            Some(bytes) => reply(
-                200,
+    let mut inner = state.lock().unwrap();
+    let method = parts.method.clone();
+    let op = match (&method, key.is_empty()) {
+        (&Method::HEAD, true) => Op::HeadBucket,
+        (&Method::GET, true) => Op::List,
+        (&Method::HEAD, false) => Op::Head,
+        (&Method::GET, false) => Op::Get,
+        (&Method::POST, _) if query.contains_key("uploads") => Op::CreateMultipart,
+        (&Method::POST, _) => Op::CompleteMultipart,
+        (&Method::PUT, _) if query.contains_key("partNumber") => Op::UploadPart,
+        (&Method::PUT, _) => Op::Put,
+        (&Method::DELETE, _) if query.contains_key("uploadId") => Op::AbortMultipart,
+        (&Method::DELETE, _) => Op::Delete,
+        _ => return error(StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed"),
+    };
+    let logged_key = if op == Op::List {
+        query.get("prefix").cloned().unwrap_or_default()
+    } else {
+        key.clone()
+    };
+    inner.requests.push((op, logged_key));
+    inner.raw.push((method.to_string(), target.clone()));
+    let now = Utc::now();
+    match op {
+        Op::HeadBucket => respond(StatusCode::OK, &[], Body::empty()),
+        Op::Head => match inner.objects.get(&key) {
+            Some(stored) => respond(
+                StatusCode::OK,
                 &[
-                    ("content-length", bytes.len().to_string()),
-                    ("etag", "\"mock\"".into()),
+                    ("content-length", stored.bytes.len().to_string()),
+                    ("etag", etag(&stored.bytes)),
                 ],
-                "",
+                Body::empty(),
             ),
-            None => reply(404, &[], ""),
+            None => respond(StatusCode::NOT_FOUND, &[], Body::empty()),
         },
-        ("DELETE", None) => {
-            state.objects.lock().unwrap().remove(&key);
-            reply(204, &[], "")
+        Op::Get => {
+            if inner
+                .faults
+                .fail_get_containing
+                .as_deref()
+                .is_some_and(|needle| key.contains(needle))
+            {
+                return error(StatusCode::BAD_REQUEST, "InvalidRequest");
+            }
+            let Some(stored) = inner.objects.get(&key) else {
+                return error(StatusCode::NOT_FOUND, "NoSuchKey");
+            };
+            if let Some(range) = parts.headers.get("range") {
+                let range = range.to_str().unwrap().strip_prefix("bytes=").unwrap();
+                let (start, end) = range.split_once('-').unwrap();
+                let (start, end): (usize, usize) = (start.parse().unwrap(), end.parse().unwrap());
+                let slice = stored.bytes.slice(start..=end.min(stored.bytes.len() - 1));
+                return respond(
+                    StatusCode::PARTIAL_CONTENT,
+                    &[
+                        ("content-length", slice.len().to_string()),
+                        (
+                            "content-range",
+                            format!("bytes {start}-{end}/{}", stored.bytes.len()),
+                        ),
+                    ],
+                    slice,
+                );
+            }
+            respond(
+                StatusCode::OK,
+                &[("content-length", stored.bytes.len().to_string())],
+                stored.bytes.clone(),
+            )
         }
-        _ => reply(400, &[], "<Error><Code>InvalidRequest</Code></Error>"),
+        Op::Put => {
+            if inner
+                .faults
+                .fail_put_containing
+                .as_deref()
+                .is_some_and(|needle| key.contains(needle))
+            {
+                return error(StatusCode::BAD_REQUEST, "InvalidRequest");
+            }
+            let tag = etag(&body);
+            inner.objects.insert(
+                key,
+                Stored {
+                    bytes: body,
+                    last_modified: now,
+                },
+            );
+            respond(StatusCode::OK, &[("etag", tag)], Body::empty())
+        }
+        Op::CreateMultipart => {
+            if inner
+                .faults
+                .fail_put_containing
+                .as_deref()
+                .is_some_and(|needle| key.contains(needle))
+            {
+                return error(StatusCode::BAD_REQUEST, "InvalidRequest");
+            }
+            inner.next_upload += 1;
+            let id = format!("upload-{}", inner.next_upload);
+            inner.uploads.insert(id.clone(), (key, BTreeMap::new()));
+            respond(
+                StatusCode::OK,
+                &[],
+                format!(
+                    "<InitiateMultipartUploadResult><UploadId>{id}</UploadId></InitiateMultipartUploadResult>"
+                ),
+            )
+        }
+        Op::UploadPart => {
+            inner.parts_seen += 1;
+            if inner.faults.fail_upload_part == Some(inner.parts_seen) {
+                return error(StatusCode::BAD_REQUEST, "InvalidRequest");
+            }
+            let number: u32 = query["partNumber"].parse().unwrap();
+            let tag = etag(&body);
+            match inner.uploads.get_mut(&query["uploadId"]) {
+                Some((_, parts)) => {
+                    parts.insert(number, body);
+                    respond(StatusCode::OK, &[("etag", tag)], Body::empty())
+                }
+                None => error(StatusCode::NOT_FOUND, "NoSuchUpload"),
+            }
+        }
+        Op::CompleteMultipart => {
+            if inner.faults.fail_complete {
+                return error(StatusCode::BAD_REQUEST, "InvalidRequest");
+            }
+            let Some((upload_key, parts)) = inner.uploads.remove(&query["uploadId"]) else {
+                return error(StatusCode::NOT_FOUND, "NoSuchUpload");
+            };
+            let listed = String::from_utf8_lossy(&body);
+            let mut assembled = Vec::new();
+            for piece in listed.split("<PartNumber>").skip(1) {
+                let number: u32 = piece.split('<').next().unwrap().parse().unwrap();
+                assembled.extend_from_slice(&parts[&number]);
+            }
+            let bytes = Bytes::from(assembled);
+            let tag = etag(&bytes);
+            inner.objects.insert(
+                upload_key,
+                Stored {
+                    bytes,
+                    last_modified: now,
+                },
+            );
+            respond(
+                StatusCode::OK,
+                &[],
+                format!(
+                    "<CompleteMultipartUploadResult><ETag>{}</ETag></CompleteMultipartUploadResult>",
+                    xml_escape(&tag)
+                ),
+            )
+        }
+        Op::AbortMultipart => {
+            inner.uploads.remove(&query["uploadId"]);
+            respond(StatusCode::NO_CONTENT, &[], Body::empty())
+        }
+        Op::Delete => {
+            inner.objects.remove(&key);
+            respond(StatusCode::NO_CONTENT, &[], Body::empty())
+        }
+        Op::List => {
+            let prefix = query.get("prefix").cloned().unwrap_or_default();
+            let max: usize = query
+                .get("max-keys")
+                .and_then(|max| max.parse().ok())
+                .unwrap_or(1000);
+            let after = query.get("continuation-token").cloned();
+            let matching: Vec<(&String, &Stored)> = inner
+                .objects
+                .iter()
+                .filter(|(key, _)| key.starts_with(&prefix))
+                .filter(|(key, _)| after.as_ref().is_none_or(|after| *key > after))
+                .collect();
+            let truncated = matching.len() > max;
+            let page = &matching[..matching.len().min(max)];
+            let mut xml = String::from("<ListBucketResult>");
+            xml.push_str(&format!("<IsTruncated>{truncated}</IsTruncated>"));
+            if truncated {
+                let last = page.last().unwrap().0;
+                xml.push_str(&format!(
+                    "<NextContinuationToken>{}</NextContinuationToken>",
+                    xml_escape(last)
+                ));
+            }
+            for (key, stored) in page {
+                xml.push_str(&format!(
+                    "<Contents><Key>{}</Key><Size>{}</Size><LastModified>{}</LastModified></Contents>",
+                    xml_escape(key),
+                    stored.bytes.len(),
+                    stored.last_modified.to_rfc3339()
+                ));
+            }
+            xml.push_str("</ListBucketResult>");
+            respond(StatusCode::OK, &[], xml)
+        }
     }
 }
 
-fn list(state: &MockState, query: &BTreeMap<String, String>) -> axum::response::Response {
-    let prefix = query.get("prefix").cloned().unwrap_or_default();
-    let max: usize = query
-        .get("max-keys")
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(1000);
-    let after = query.get("continuation-token").cloned();
-    let objects = state.objects.lock().unwrap();
-    let matching: Vec<_> = objects
-        .iter()
-        .filter(|(key, _)| key.starts_with(&prefix))
-        .filter(|(key, _)| {
-            after
-                .as_ref()
-                .is_none_or(|after| key.as_str() > after.as_str())
+/// Recompute the SigV4 signature from the request as received, with the
+/// static test credentials, and panic on a mismatch.
+fn verify_signature(method: &Method, target: &str, headers: &HeaderMap, body: &[u8]) {
+    use hmac::{Hmac, Mac};
+    fn hmac(key: &[u8], value: &[u8]) -> Vec<u8> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
+        mac.update(value);
+        mac.finalize().into_bytes().to_vec()
+    }
+    let auth = headers["authorization"].to_str().unwrap();
+    let names = auth
+        .split("SignedHeaders=")
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .next()
+        .unwrap();
+    let expected = auth.split("Signature=").nth(1).unwrap();
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let mut pairs = query
+        .split('&')
+        .filter(|s| !s.is_empty())
+        .map(|pair| {
+            if pair.contains('=') {
+                pair.to_string()
+            } else {
+                format!("{pair}=")
+            }
         })
-        .collect();
-    let truncated = matching.len() > max;
-    let mut body = String::from("<ListBucketResult>");
-    body.push_str(&format!("<IsTruncated>{truncated}</IsTruncated>"));
-    let page = &matching[..matching.len().min(max)];
-    if truncated {
-        if let Some((last, _)) = page.last() {
-            body.push_str(&format!(
-                "<NextContinuationToken>{last}</NextContinuationToken>"
-            ));
-        }
-    }
-    for (key, bytes) in page {
-        body.push_str(&format!(
-            "<Contents><Key>{key}</Key><Size>{}</Size></Contents>",
-            bytes.len()
-        ));
-    }
-    body.push_str("</ListBucketResult>");
-    reply(200, &[], body)
+        .collect::<Vec<_>>();
+    pairs.sort();
+    let canonical_headers = names
+        .split(';')
+        .map(|name| {
+            let values = headers
+                .get_all(name)
+                .iter()
+                .map(|v| {
+                    v.to_str()
+                        .unwrap()
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{name}:{values}\n")
+        })
+        .collect::<String>();
+    let canonical = format!(
+        "{method}\n{path}\n{}\n{canonical_headers}\n{names}\n{:x}",
+        pairs.join("&"),
+        Sha256::digest(body)
+    );
+    let date = headers["x-amz-date"].to_str().unwrap();
+    let scope = format!("{}/{REGION}/s3/aws4_request", &date[..8]);
+    let to_sign = format!(
+        "AWS4-HMAC-SHA256\n{date}\n{scope}\n{:x}",
+        Sha256::digest(canonical.as_bytes())
+    );
+    let key = hmac(
+        format!("AWS4{SECRET_KEY}").as_bytes(),
+        &date.as_bytes()[..8],
+    );
+    let key = hmac(&key, REGION.as_bytes());
+    let key = hmac(&key, b"s3");
+    let key = hmac(&key, b"aws4_request");
+    let actual = hmac(&key, to_sign.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    assert_eq!(
+        expected, actual,
+        "SigV4 signature mismatch for {method} {target}"
+    );
+}
+
+/// The current time, for tests that build snapshot ids around `now`.
+pub fn now() -> DateTime<Utc> {
+    DateTime::<Utc>::from(SystemTime::now())
 }

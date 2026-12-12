@@ -25,6 +25,7 @@ pub mod archival;
 pub mod artifacts;
 pub mod attachments;
 pub mod authorization;
+pub mod backup;
 pub mod browser_network;
 pub mod browsers;
 pub mod camps;

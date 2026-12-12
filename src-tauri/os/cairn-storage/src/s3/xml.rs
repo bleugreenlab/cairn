@@ -119,6 +119,8 @@ pub(super) fn list(bytes: &[u8]) -> Result<ListPage, StorageError> {
         size: u64,
         #[serde(rename = "ETag")]
         etag: Option<String>,
+        #[serde(rename = "LastModified")]
+        last_modified: Option<String>,
     }
     let list: Listing = parse(bytes, b"ListBucketResult")?;
     if list.truncated && list.token.as_ref().is_none_or(String::is_empty) {
@@ -135,6 +137,11 @@ pub(super) fn list(bytes: &[u8]) -> Result<ListPage, StorageError> {
                     etag: e.etag,
                     metadata: BTreeMap::new(),
                 },
+                last_modified: e
+                    .last_modified
+                    .as_deref()
+                    .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+                    .map(|time| time.with_timezone(&chrono::Utc)),
             })
             .collect(),
         next_token: if list.truncated {

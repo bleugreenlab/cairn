@@ -370,6 +370,13 @@ pub(super) async fn read_settings(orch: &Orchestrator) -> Result<String, String>
         &cairn_core::security::secret_store_escrow::summary(),
     ));
 
+    // --- Backups (read-only; `cairn storage` runs and restores them) ---
+    out.push_str("\n## Backups (read-only)\n\n");
+    match cairn_core::backup::summary(orch).await {
+        Ok(summary) => out.push_str(&summary.render()),
+        Err(error) => out.push_str(&format!("- status unavailable: {error}\n")),
+    }
+
     Ok(out)
 }
 
