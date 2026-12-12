@@ -1530,6 +1530,7 @@ pub mod unstarted_child_testing {
         seed, test_orchestrator,
     };
     use crate::execution::delegation::DelegatedTaskSessionMode;
+    use cairn_platform::stack::BoxFuture;
     use cairn_workflow::runtime::Workload;
     use std::sync::{Arc, Mutex};
 
@@ -1540,20 +1541,21 @@ pub mod unstarted_child_testing {
         pub started: Mutex<Vec<String>>,
     }
 
-    #[async_trait::async_trait]
     impl EffectExecutor for HoldingExecutor {
-        async fn execute(
-            &self,
-            _orch: &Orchestrator,
+        fn execute<'a>(
+            &'a self,
+            _orch: &'a Orchestrator,
             effect: Workload,
-        ) -> Result<Option<EffectResult>, String> {
-            if let Workload::AgentJobs { jobs, .. } = effect {
-                self.started
-                    .lock()
-                    .unwrap()
-                    .extend(jobs.into_iter().map(|job| job.id));
-            }
-            Ok(None)
+        ) -> BoxFuture<'a, Result<Option<EffectResult>, String>> {
+            Box::pin(async move {
+                if let Workload::AgentJobs { jobs, .. } = effect {
+                    self.started
+                        .lock()
+                        .unwrap()
+                        .extend(jobs.into_iter().map(|job| job.id));
+                }
+                Ok(None)
+            })
         }
     }
 
@@ -1651,19 +1653,19 @@ pub mod unstarted_child_tests {
     use crate::agent_process::process::RunHandle;
     use crate::effects::executor::EffectExecutor;
     use crate::effects::types::{EffectResult, WorkflowEffect};
+    use cairn_platform::stack::BoxFuture;
     use cairn_workflow::runtime::Workload;
     use std::sync::{Arc, Mutex};
     pub const ANCHOR: &str = "T1";
     /// Refuses every start, as a runner that cannot take work would.
     pub struct RefusingExecutor;
-    #[async_trait::async_trait]
     impl EffectExecutor for RefusingExecutor {
-        async fn execute(
-            &self,
-            _orch: &Orchestrator,
+        fn execute<'a>(
+            &'a self,
+            _orch: &'a Orchestrator,
             _effect: Workload,
-        ) -> Result<Option<EffectResult>, String> {
-            Err("the runner refused the start".to_string())
+        ) -> BoxFuture<'a, Result<Option<EffectResult>, String>> {
+            Box::pin(async move { Err("the runner refused the start".to_string()) })
         }
     }
     /// Starts nothing, and answers every executed action as complete — which
@@ -1672,20 +1674,21 @@ pub mod unstarted_child_tests {
     pub struct NestingExecutor {
         pub actions: Mutex<usize>,
     }
-    #[async_trait::async_trait]
     impl EffectExecutor for NestingExecutor {
-        async fn execute(
-            &self,
-            _orch: &Orchestrator,
+        fn execute<'a>(
+            &'a self,
+            _orch: &'a Orchestrator,
             effect: Workload,
-        ) -> Result<Option<EffectResult>, String> {
-            match effect {
-                Workload::Action { execution_id, .. } => {
-                    *self.actions.lock().unwrap() += 1;
-                    Ok(Some(EffectResult::ActionComplete { execution_id }))
+        ) -> BoxFuture<'a, Result<Option<EffectResult>, String>> {
+            Box::pin(async move {
+                match effect {
+                    Workload::Action { execution_id, .. } => {
+                        *self.actions.lock().unwrap() += 1;
+                        Ok(Some(EffectResult::ActionComplete { execution_id }))
+                    }
+                    _ => Ok(None),
                 }
-                _ => Ok(None),
-            }
+            })
         }
     }
     /// Add a ready action node, fed by a trigger, with the given config.

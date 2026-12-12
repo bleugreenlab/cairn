@@ -1708,25 +1708,29 @@ mod tests {
 
     struct CheckPolls(std::sync::Mutex<std::collections::VecDeque<(bool, String)>>);
 
-    #[async_trait::async_trait]
     impl cairn_mcp_server::CallbackSink for CheckPolls {
         fn describe(&self) -> &str {
             "manual check test"
         }
 
-        async fn call(&self, request: &CallbackRequest) -> cairn_mcp_server::CallbackOutcome {
-            assert_eq!(request.tool, "read", "watch must never start work");
-            assert!(request.payload["path"]
-                .as_str()
-                .is_some_and(|path| path.ends_with("?format=json")));
-            let (transport_ok, result) = self.0.lock().unwrap().pop_front().expect("one poll");
-            cairn_mcp_server::CallbackOutcome {
-                result,
-                transport_ok,
-                reminders: Vec::new(),
-                failure: None,
-                refusal: None,
-            }
+        fn call<'a>(
+            &'a self,
+            request: &'a CallbackRequest,
+        ) -> cairn_mcp_server::BoxFuture<'a, cairn_mcp_server::CallbackOutcome> {
+            Box::pin(async move {
+                assert_eq!(request.tool, "read", "watch must never start work");
+                assert!(request.payload["path"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with("?format=json")));
+                let (transport_ok, result) = self.0.lock().unwrap().pop_front().expect("one poll");
+                cairn_mcp_server::CallbackOutcome {
+                    result,
+                    transport_ok,
+                    reminders: Vec::new(),
+                    failure: None,
+                    refusal: None,
+                }
+            })
         }
     }
 
@@ -1755,38 +1759,42 @@ mod tests {
     #[tokio::test]
     async fn check_run_interruption_names_every_unsettled_suite_and_its_latest_state() {
         struct ConcurrentPolls;
-        #[async_trait::async_trait]
         impl cairn_mcp_server::CallbackSink for ConcurrentPolls {
             fn describe(&self) -> &str {
                 "concurrent check follow test"
             }
 
-            async fn call(&self, request: &CallbackRequest) -> cairn_mcp_server::CallbackOutcome {
-                let handle = request.payload["path"]
-                    .as_str()
-                    .unwrap()
-                    .trim_end_matches("?format=json");
-                let result = match handle {
-                    "request-fast" => settled_check(true),
-                    "request-slow" | "request-other" => serde_json::json!({
-                        "ok": true,
-                        "observation": {
-                            "state": "running",
-                            "executor": format!("machine-{handle}"),
-                            "sinceUnixMs": CLAIMED_AT,
-                            "diagnostic": "running"
-                        }
-                    })
-                    .to_string(),
-                    _ => panic!("unexpected handle {handle}"),
-                };
-                cairn_mcp_server::CallbackOutcome {
-                    result,
-                    transport_ok: true,
-                    reminders: Vec::new(),
-                    failure: None,
-                    refusal: None,
-                }
+            fn call<'a>(
+                &'a self,
+                request: &'a CallbackRequest,
+            ) -> cairn_mcp_server::BoxFuture<'a, cairn_mcp_server::CallbackOutcome> {
+                Box::pin(async move {
+                    let handle = request.payload["path"]
+                        .as_str()
+                        .unwrap()
+                        .trim_end_matches("?format=json");
+                    let result = match handle {
+                        "request-fast" => settled_check(true),
+                        "request-slow" | "request-other" => serde_json::json!({
+                            "ok": true,
+                            "observation": {
+                                "state": "running",
+                                "executor": format!("machine-{handle}"),
+                                "sinceUnixMs": CLAIMED_AT,
+                                "diagnostic": "running"
+                            }
+                        })
+                        .to_string(),
+                        _ => panic!("unexpected handle {handle}"),
+                    };
+                    cairn_mcp_server::CallbackOutcome {
+                        result,
+                        transport_ok: true,
+                        reminders: Vec::new(),
+                        failure: None,
+                        refusal: None,
+                    }
+                })
             }
         }
 
@@ -2042,19 +2050,23 @@ mod tests {
     /// A sink that answers every call with one refusal.
     struct Refusing(Option<cairn_common::protocol::RefusalClass>);
 
-    #[async_trait::async_trait]
     impl cairn_mcp_server::CallbackSink for Refusing {
         fn describe(&self) -> &str {
             "refusing test sink"
         }
 
-        async fn call(&self, _: &CallbackRequest) -> cairn_mcp_server::CallbackOutcome {
-            cairn_mcp_server::CallbackOutcome {
-                result: FINALIZED_REFUSAL.into(),
-                transport_ok: true,
-                refusal: self.0,
-                ..Default::default()
-            }
+        fn call<'a>(
+            &'a self,
+            _: &'a CallbackRequest,
+        ) -> cairn_mcp_server::BoxFuture<'a, cairn_mcp_server::CallbackOutcome> {
+            Box::pin(async move {
+                cairn_mcp_server::CallbackOutcome {
+                    result: FINALIZED_REFUSAL.into(),
+                    transport_ok: true,
+                    refusal: self.0,
+                    ..Default::default()
+                }
+            })
         }
     }
 

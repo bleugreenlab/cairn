@@ -53,6 +53,21 @@
 use std::future::Future;
 use std::pin::Pin;
 
+/// The future an object-safe async trait method returns.
+///
+/// A trait whose implementations await deep `async fn` spines spells each
+/// method as `fn name<'a>(&'a self, ..) -> BoxFuture<'a, T>` rather than using
+/// `#[async_trait]`. The macro adds `'life0: 'async_trait` and
+/// `Self: 'async_trait` bounds to every method, giving each one its own
+/// `ParamEnv`. Proving the body `Send` then cannot reuse rustc's cache of
+/// obligations proved under the empty `ParamEnv`, so every coroutine the body
+/// reaches is walked again for each method, in borrow checking and in the
+/// monomorphization graph walk as well; on `cairn-resources` that was two
+/// thirds of its compile time. One lifetime and no bounds keep the method's
+/// `ParamEnv` empty, and a forwarding method boxes its callee's future
+/// directly instead of wrapping it in a second `async move` state machine.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
 /// Build `make`'s future in this function's own stack frame and return it
 /// boxed.
 ///

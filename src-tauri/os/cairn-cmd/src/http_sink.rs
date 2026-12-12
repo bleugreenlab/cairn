@@ -3,7 +3,6 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
 use cairn_common::protocol::{CallbackRequest, CallbackResponse};
 use cairn_mcp_server::output::{
     http_status_error_message, truncate_chars, CallbackFailure, CallbackFailureKind,
@@ -176,125 +175,129 @@ fn send_failure(error: &reqwest::Error, elapsed: Duration) -> (CallbackFailureKi
     (kind, text)
 }
 
-#[async_trait]
 impl CallbackSink for HttpCallbackSink {
     fn describe(&self) -> &str {
         &self.label
     }
 
-    async fn call(&self, request: &CallbackRequest) -> CallbackOutcome {
-        let started = Instant::now();
-        #[allow(unused_mut)]
-        let mut builder = reqwest::Client::builder().timeout(self.socket_bound(request));
-        #[cfg(unix)]
-        if let Some(socket) = &self.socket {
-            builder = builder.unix_socket(socket.as_path());
-        }
-        let client = match builder.build() {
-            Ok(client) => client,
-            Err(e) => {
-                tracing::error!("Failed to build HTTP client: {}", e);
-                return failed(
-                    format!("Error building HTTP client: {}", e),
-                    CallbackFailureKind::ClientBuild,
-                    started.elapsed(),
-                );
+    fn call<'a>(
+        &'a self,
+        request: &'a CallbackRequest,
+    ) -> cairn_mcp_server::BoxFuture<'a, CallbackOutcome> {
+        Box::pin(async move {
+            let started = Instant::now();
+            #[allow(unused_mut)]
+            let mut builder = reqwest::Client::builder().timeout(self.socket_bound(request));
+            #[cfg(unix)]
+            if let Some(socket) = &self.socket {
+                builder = builder.unix_socket(socket.as_path());
             }
-        };
-        // State the bound this socket was sized from, so the host answers
-        // inside it (the socket itself adds the relay and hop margins).
-        let mut request = request.clone();
-        request.answer_bound_ms = stated_answer_bound_ms(&request);
-        let request = &request;
-        let mut req = client.post(self.callback_url.as_str()).json(request);
+            let client = match builder.build() {
+                Ok(client) => client,
+                Err(e) => {
+                    tracing::error!("Failed to build HTTP client: {}", e);
+                    return failed(
+                        format!("Error building HTTP client: {}", e),
+                        CallbackFailureKind::ClientBuild,
+                        started.elapsed(),
+                    );
+                }
+            };
+            // State the bound this socket was sized from, so the host answers
+            // inside it (the socket itself adds the relay and hop margins).
+            let mut request = request.clone();
+            request.answer_bound_ms = stated_answer_bound_ms(&request);
+            let request = &request;
+            let mut req = client.post(self.callback_url.as_str()).json(request);
 
-        if let Some(secret) = &self.mcp_secret {
-            req = req.header("Authorization", format!("Bearer {}", secret));
-        }
+            if let Some(secret) = &self.mcp_secret {
+                req = req.header("Authorization", format!("Bearer {}", secret));
+            }
 
-        let request_bytes = serde_json::to_vec(request).map(|v| v.len()).unwrap_or(0);
-        match req.send().await {
-            Ok(resp) => {
-                let status = resp.status();
-                let http_ok = status.is_success();
-                match resp.text().await {
-                    // A non-2xx callback is reported by its status and request
-                    // size, since a proxy's or the body limit's answer (HTTP 413)
-                    // is no `CallbackResponse`. A refusal the runner itself
-                    // writes (a 401 naming what a credential may do) is one, and
-                    // its sentence is the only account of why, so it is kept.
-                    Ok(text) if !http_ok => {
-                        tracing::error!(
-                            "MCP callback returned HTTP {} for tool {}: {}",
-                            status,
-                            request.tool,
-                            truncate_chars(&text, 500)
-                        );
-                        let mut message = http_status_error_message(
-                            status.as_u16(),
-                            status.canonical_reason().unwrap_or("error"),
-                            request_bytes,
-                        );
-                        if let Some(refusal) = serde_json::from_str::<CallbackResponse>(&text)
-                            .ok()
-                            .map(|response| response.result)
-                            .filter(|result| !result.trim().is_empty())
-                        {
-                            message.push_str(" The runner said: ");
-                            message.push_str(&refusal);
-                        }
-                        failed(
-                            message,
-                            CallbackFailureKind::HttpStatus(status.as_u16()),
-                            started.elapsed(),
-                        )
-                    }
-                    Ok(text) => match serde_json::from_str::<CallbackResponse>(&text) {
-                        Ok(r) => CallbackOutcome {
-                            result: r.result,
-                            reminders: r.reminders,
-                            transport_ok: http_ok,
-                            failure: None,
-                            refusal: r.refusal,
-                        },
-                        Err(e) => {
+            let request_bytes = serde_json::to_vec(request).map(|v| v.len()).unwrap_or(0);
+            match req.send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let http_ok = status.is_success();
+                    match resp.text().await {
+                        // A non-2xx callback is reported by its status and request
+                        // size, since a proxy's or the body limit's answer (HTTP 413)
+                        // is no `CallbackResponse`. A refusal the runner itself
+                        // writes (a 401 naming what a credential may do) is one, and
+                        // its sentence is the only account of why, so it is kept.
+                        Ok(text) if !http_ok => {
                             tracing::error!(
-                                "Failed to parse response (status {}): {} - body: {}",
+                                "MCP callback returned HTTP {} for tool {}: {}",
                                 status,
-                                e,
+                                request.tool,
                                 truncate_chars(&text, 500)
                             );
+                            let mut message = http_status_error_message(
+                                status.as_u16(),
+                                status.canonical_reason().unwrap_or("error"),
+                                request_bytes,
+                            );
+                            if let Some(refusal) = serde_json::from_str::<CallbackResponse>(&text)
+                                .ok()
+                                .map(|response| response.result)
+                                .filter(|result| !result.trim().is_empty())
+                            {
+                                message.push_str(" The runner said: ");
+                                message.push_str(&refusal);
+                            }
                             failed(
-                                format!(
-                                    "Error parsing response: {} (body: {})",
-                                    e,
-                                    truncate_chars(&text, 200)
-                                ),
-                                CallbackFailureKind::ResponseParse,
+                                message,
+                                CallbackFailureKind::HttpStatus(status.as_u16()),
                                 started.elapsed(),
                             )
                         }
-                    },
-                    Err(e) => {
-                        let (_, detail) = send_failure(&e, started.elapsed());
-                        failed(
-                            format!("Error reading response body: {detail}"),
-                            CallbackFailureKind::ResponseBody,
-                            started.elapsed(),
-                        )
+                        Ok(text) => match serde_json::from_str::<CallbackResponse>(&text) {
+                            Ok(r) => CallbackOutcome {
+                                result: r.result,
+                                reminders: r.reminders,
+                                transport_ok: http_ok,
+                                failure: None,
+                                refusal: r.refusal,
+                            },
+                            Err(e) => {
+                                tracing::error!(
+                                    "Failed to parse response (status {}): {} - body: {}",
+                                    status,
+                                    e,
+                                    truncate_chars(&text, 500)
+                                );
+                                failed(
+                                    format!(
+                                        "Error parsing response: {} (body: {})",
+                                        e,
+                                        truncate_chars(&text, 200)
+                                    ),
+                                    CallbackFailureKind::ResponseParse,
+                                    started.elapsed(),
+                                )
+                            }
+                        },
+                        Err(e) => {
+                            let (_, detail) = send_failure(&e, started.elapsed());
+                            failed(
+                                format!("Error reading response body: {detail}"),
+                                CallbackFailureKind::ResponseBody,
+                                started.elapsed(),
+                            )
+                        }
                     }
                 }
+                Err(e) => {
+                    let elapsed = started.elapsed();
+                    let (kind, text) = send_failure(&e, elapsed);
+                    tracing::error!("MCP callback for tool {} failed: {text}", request.tool);
+                    let stopped = (kind == CallbackFailureKind::Connect)
+                        .then(|| crate::cli::operator_stop_explanation(&self.callback_url))
+                        .flatten();
+                    failed(stopped.unwrap_or(text), kind, elapsed)
+                }
             }
-            Err(e) => {
-                let elapsed = started.elapsed();
-                let (kind, text) = send_failure(&e, elapsed);
-                tracing::error!("MCP callback for tool {} failed: {text}", request.tool);
-                let stopped = (kind == CallbackFailureKind::Connect)
-                    .then(|| crate::cli::operator_stop_explanation(&self.callback_url))
-                    .flatten();
-                failed(stopped.unwrap_or(text), kind, elapsed)
-            }
-        }
+        })
     }
 }
 

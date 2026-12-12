@@ -1,8 +1,16 @@
 //! The seam between the MCP server and whatever executes its calls.
-use async_trait::async_trait;
+use std::future::Future;
+use std::pin::Pin;
+
 use cairn_common::protocol::CallbackRequest;
 
 use crate::output::CallbackOutcome;
+
+/// The future a [`CallbackSink`] method returns. This crate does not depend on
+/// `cairn-platform`, so it names the same type as `cairn_platform::stack::BoxFuture`
+/// locally; the reason the trait spells its futures out rather than using
+/// `#[async_trait]` is written there.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Executes one tool call on the host and returns its outcome.
 ///
@@ -11,9 +19,8 @@ use crate::output::CallbackOutcome;
 /// host's dispatcher and back. The stdio server's sink posts it to the runner's
 /// HTTP callback, and the orchestrator's `/mcp` route calls the dispatcher in
 /// process.
-#[async_trait]
 pub trait CallbackSink: Send + Sync + 'static {
-    async fn call(&self, request: &CallbackRequest) -> CallbackOutcome;
+    fn call<'a>(&'a self, request: &'a CallbackRequest) -> BoxFuture<'a, CallbackOutcome>;
 
     /// A non-secret label for the endpoint, named in transport-failure text.
     fn describe(&self) -> &str;

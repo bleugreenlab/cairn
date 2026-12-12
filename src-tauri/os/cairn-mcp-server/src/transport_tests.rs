@@ -767,17 +767,21 @@ struct PanicOnMarkerSink {
     panicked_callback_ids: std::sync::Mutex<Vec<Option<String>>>,
 }
 
-#[async_trait::async_trait]
 impl crate::sink::CallbackSink for PanicOnMarkerSink {
-    async fn call(&self, request: &cairn_common::protocol::CallbackRequest) -> CallbackOutcome {
-        if request.payload.to_string().contains("PANIC_HOOK") {
-            self.panicked_callback_ids
-                .lock()
-                .unwrap()
-                .push(request.callback_id.clone());
-            panic!("test hook: the sink panicked");
-        }
-        host_answer()
+    fn call<'a>(
+        &'a self,
+        request: &'a cairn_common::protocol::CallbackRequest,
+    ) -> crate::sink::BoxFuture<'a, CallbackOutcome> {
+        Box::pin(async move {
+            if request.payload.to_string().contains("PANIC_HOOK") {
+                self.panicked_callback_ids
+                    .lock()
+                    .unwrap()
+                    .push(request.callback_id.clone());
+                panic!("test hook: the sink panicked");
+            }
+            host_answer()
+        })
     }
 
     fn describe(&self) -> &str {

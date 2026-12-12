@@ -37,6 +37,7 @@ use cairn_core::internal::resource_support::values::{
     seed_tokens, NodeSeed, SeedPolicy, ThreadSeed, VerbatimTurns,
 };
 use cairn_db::turso::params;
+use cairn_platform::stack::BoxFuture;
 use cairn_tokenize::Family;
 
 use std::collections::{HashMap, HashSet};
@@ -2064,18 +2065,24 @@ pub(crate) struct RankedTenet {
 
 /// Which tenets a seed shows in full, best first. The composer owns the
 /// budget, the index, and the awaiting-verdict list; a selector only orders.
-#[async_trait::async_trait]
 pub(crate) trait TenetSelector: Send + Sync {
-    async fn rank(&self, db: &LocalDb, input: &TenetSelection<'_>) -> Vec<RankedTenet>;
+    fn rank<'a>(
+        &'a self,
+        db: &'a LocalDb,
+        input: &'a TenetSelection<'_>,
+    ) -> BoxFuture<'a, Vec<RankedTenet>>;
 }
 
 /// The thread's own approved tenets, most recently answered first.
 pub(crate) struct RecencySelector;
 
-#[async_trait::async_trait]
 impl TenetSelector for RecencySelector {
-    async fn rank(&self, _db: &LocalDb, input: &TenetSelection<'_>) -> Vec<RankedTenet> {
-        recency_rank(input.own)
+    fn rank<'a>(
+        &'a self,
+        _db: &'a LocalDb,
+        input: &'a TenetSelection<'_>,
+    ) -> BoxFuture<'a, Vec<RankedTenet>> {
+        Box::pin(async move { recency_rank(input.own) })
     }
 }
 
@@ -2104,17 +2111,22 @@ fn recency_rank(own: &[TenetView]) -> Vec<RankedTenet> {
 /// open child, this is [`RecencySelector`].
 pub(crate) struct RelevanceSelector;
 
-#[async_trait::async_trait]
 impl TenetSelector for RelevanceSelector {
-    async fn rank(&self, db: &LocalDb, input: &TenetSelection<'_>) -> Vec<RankedTenet> {
-        match relevance_rank(db, input).await {
-            Ok(Some(ranked)) => ranked,
-            Ok(None) => RecencySelector.rank(db, input).await,
-            Err(error) => {
-                log::warn!("tenet relevance ranking failed; ranking by recency: {error}");
-                RecencySelector.rank(db, input).await
+    fn rank<'a>(
+        &'a self,
+        db: &'a LocalDb,
+        input: &'a TenetSelection<'_>,
+    ) -> BoxFuture<'a, Vec<RankedTenet>> {
+        Box::pin(async move {
+            match relevance_rank(db, input).await {
+                Ok(Some(ranked)) => ranked,
+                Ok(None) => RecencySelector.rank(db, input).await,
+                Err(error) => {
+                    log::warn!("tenet relevance ranking failed; ranking by recency: {error}");
+                    RecencySelector.rank(db, input).await
+                }
             }
-        }
+        })
     }
 }
 

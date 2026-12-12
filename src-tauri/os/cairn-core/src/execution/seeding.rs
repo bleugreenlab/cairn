@@ -360,20 +360,22 @@ mod tests {
     #[derive(Default)]
     struct RecordingExecutor(std::sync::Mutex<Vec<String>>);
 
-    #[async_trait::async_trait]
     impl crate::effects::executor::EffectExecutor for RecordingExecutor {
-        async fn execute(
-            &self,
-            _orch: &Orchestrator,
+        fn execute<'a>(
+            &'a self,
+            _orch: &'a Orchestrator,
             workload: cairn_workflow::runtime::Workload,
-        ) -> Result<Option<crate::effects::types::EffectResult>, String> {
+        ) -> cairn_platform::stack::BoxFuture<
+            'a,
+            Result<Option<crate::effects::types::EffectResult>, String>,
+        > {
             if let cairn_workflow::runtime::Workload::AgentJobs { jobs, .. } = workload {
                 self.0
                     .lock()
                     .unwrap()
                     .extend(jobs.into_iter().map(|job| job.id));
             }
-            Ok(None)
+            Box::pin(std::future::ready(Ok(None)))
         }
     }
 

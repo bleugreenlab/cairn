@@ -7,7 +7,7 @@
 //! StoreConditionEvaluation, etc.) are handled by the effect loop directly
 //! and never reach this trait.
 
-use async_trait::async_trait;
+use cairn_platform::stack::BoxFuture;
 
 use super::types::EffectResult;
 use crate::orchestrator::Orchestrator;
@@ -22,7 +22,6 @@ pub use cairn_workflow::runtime::Workload;
 /// The effect loop calls `execute` for each host effect. The executor returns
 /// `Some(result)` if the effect produces a result that feeds back into the
 /// core reducer, or `None` for fire-and-forget effects like `StartAgentJobs`.
-#[async_trait]
 pub trait EffectExecutor: Send + Sync {
     /// Execute a host-crossing effect.
     ///
@@ -30,9 +29,9 @@ pub trait EffectExecutor: Send + Sync {
     /// reducer. Returns `None` for fire-and-forget effects.
     /// Once an action workload is accepted, report failures as `ActionFailed`:
     /// its durable dispatch is already claimed and cannot be retried as a new action.
-    async fn execute(
-        &self,
-        orch: &Orchestrator,
+    fn execute<'a>(
+        &'a self,
+        orch: &'a Orchestrator,
         workload: Workload,
-    ) -> Result<Option<EffectResult>, String>;
+    ) -> BoxFuture<'a, Result<Option<EffectResult>, String>>;
 }

@@ -2,7 +2,6 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use cairn_common::protocol::CallbackRequest;
 use rmcp::model::CallToolResult;
 
@@ -39,14 +38,18 @@ impl RecordingSink {
     }
 }
 
-#[async_trait]
 impl CallbackSink for RecordingSink {
-    async fn call(&self, request: &CallbackRequest) -> CallbackOutcome {
-        self.requests.lock().unwrap().push(request.clone());
-        if !self.hold.is_zero() {
-            tokio::time::sleep(self.hold).await;
-        }
-        self.outcome.clone()
+    fn call<'a>(
+        &'a self,
+        request: &'a CallbackRequest,
+    ) -> crate::sink::BoxFuture<'a, CallbackOutcome> {
+        Box::pin(async move {
+            self.requests.lock().unwrap().push(request.clone());
+            if !self.hold.is_zero() {
+                tokio::time::sleep(self.hold).await;
+            }
+            self.outcome.clone()
+        })
     }
 
     fn describe(&self) -> &str {
