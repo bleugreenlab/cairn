@@ -2017,11 +2017,13 @@ async fn truncated_heads_are_not_selected_for_a_boot_resume() {
     }
 
     let selector = orch.clone();
-    let selected =
-        tokio::task::spawn_blocking(move || super::select_restart_resumes(&selector, BOOT_AT))
-            .await
-            .unwrap()
-            .expect("the selection reads");
+    let selected = tokio::task::spawn_blocking(move || super::select_owed_resumes(&selector))
+        .await
+        .unwrap()
+        .expect("the selection reads")
+        .into_iter()
+        .map(|owed| (owed.job_id, owed.cut.id))
+        .collect::<Vec<_>>();
     assert_eq!(
         selected,
         vec![("j-restart".to_string(), "t-restart".to_string())],
@@ -2029,10 +2031,11 @@ async fn truncated_heads_are_not_selected_for_a_boot_resume() {
     );
 }
 /// A resume that fails (here: the job's agent cannot be resolved, so the launch
-/// is refused after its turn was minted) settles the job wants-to-run, and the
-/// step never tries it again. Covers both restart settlements.
+/// is refused after its turn was minted) settles the job wants-to-run, and is
+/// tried again only once its retry interval has run, each attempt on the
+/// ledger. Covers both restart settlements.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failing_resume_settles_wants_to_run_and_is_not_retried() {
+async fn a_failing_resume_settles_wants_to_run_and_is_retried_after_its_interval() {
     let (orch, db, _prompts, _backend) = host("restart-resume-refused").await;
     seed_node_job(&db, "jf", 1, "active").await;
     seed_turn(
@@ -2079,8 +2082,23 @@ async fn a_failing_resume_settles_wants_to_run_and_is_not_retried() {
         assert_eq!(
             launched_turns(&db, job).await.len(),
             1,
-            "{job} gets no second attempt"
+            "{job} gets no second attempt inside its interval"
         );
+    }
+
+    let retried = tick(&orch, BOOT_AT + RETRY_SECS).await;
+    assert_eq!((retried.selected, retried.refused), (2, 2), "{retried:?}");
+    for (job, turn) in [("jf", "t-jf"), ("jfo", "t-jfo")] {
+        assert_eq!(launched_turns(&db, job).await.len(), 2, "{job}");
+        assert_eq!(
+            ledger(&db, turn).await,
+            vec![
+                "attempt:1/refused_transient".to_string(),
+                "attempt:2/refused_transient".to_string()
+            ],
+            "{job}"
+        );
+        assert_eq!(status(&db, job).await, "pending");
     }
 }
 /// A coordinator node on its own parent issue, with an open session and no turns,
@@ -2166,39 +2184,27 @@ async fn seed_child_with_parent(db: &LocalDb) {
     .await
     .unwrap();
 }
-/// A turn an earlier boot settled and no resume ever took, on a run long over: the
-/// shape a pass that never ran, or a refusal before minting, leaves behind.
-async fn seed_settled_episode(db: &LocalDb) {
-    seed_turn(
-        db,
-        "turn-jc",
-        "jc",
-        None,
-        2,
-        "cancelled",
-        "follow_up",
-        Some("orphaned_pending"),
-    )
-    .await;
-    db.execute_script(
-        "UPDATE turns SET started_at = NULL WHERE id = 'turn-jc';
-         UPDATE runs SET status = 'crashed', exit_reason = 'crash' WHERE id = 'r-jc';
-         UPDATE jobs SET status = 'pending' WHERE id = 'jc';",
-    )
-    .await
-    .unwrap();
+/// Pass the restart resume's bound from `BOOT_AT`, one retry interval at a
+/// time, and return how many obligations it gave up.
+async fn drive_past_the_bound(orch: &Orchestrator) -> usize {
+    let mut given_up = 0;
+    for step in 1..=(super::RESTART_RESUME_WINDOW_SECS / RETRY_SECS) {
+        given_up += tick(orch, BOOT_AT + step * RETRY_SECS).await.given_up;
+    }
+    given_up
 }
-/// Until this process's pass has finished the sweep can say nothing honestly, so
-/// it neither tells nor withdraws, and a host that never runs a pass stays here.
-/// After it, an episode an earlier boot left behind is told like any other.
+/// While the resume is owed the sweep can say nothing honestly, so it tells
+/// nothing, and it withdraws a fact about a node that is not standing. Once the
+/// resume gives up, the parent is told.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_sweep_does_nothing_until_this_processs_resume_pass_has_finished() {
-    use crate::orchestrator::lifecycle::{render_unresumed_push_body, sweep_unresumed_children};
+async fn the_sweep_tells_a_parent_nothing_while_the_resume_is_owed() {
+    use crate::orchestrator::lifecycle::sweep_unresumed_children;
     const CHILD_NODE: &str = "cairn://p/p/2/1/builder";
 
-    let (orch, db, _prompts, _backend) = host("restart-unresumed-pass").await;
+    let (orch, db, _prompts, _backend) = host("restart-unresumed-owed").await;
     seed_child_with_parent(&db).await;
-    seed_settled_episode(&db).await;
+    seed_turn(&db, "turn-jc", "jc", None, 2, "pending", "follow_up", None).await;
+    refuse_launches(&db, "jc").await;
     db.execute(
         "INSERT INTO attention_pushes (id, recipient, content_ref, wake, boundary, key, created_at)
          VALUES ('stale', 'parent-job', 'cairn://p/p/9/1/builder', 'wake', 'event',
@@ -2207,34 +2213,26 @@ async fn the_sweep_does_nothing_until_this_processs_resume_pass_has_finished() {
     )
     .await
     .unwrap();
+    reconcile(&orch).await;
+    assert_eq!(resume(&orch).await.refused, 1);
 
-    let before = sweep_unresumed_children(&orch).await;
-    assert!(before.told.is_empty(), "{before:?}");
-    assert_eq!(before.withdrawn, 0, "it withdraws nothing either");
-    assert_eq!(
-        render_unresumed_push_body(&orch, "parent-job", CHILD_NODE).await,
-        None,
-        "and delivery falls back to the pointer"
-    );
+    let owed = sweep_unresumed_children(&orch).await;
+    assert!(owed.told.is_empty(), "{owed:?}");
+    assert_eq!(owed.withdrawn, 1, "the node that is not standing goes");
 
-    assert_eq!(
-        resume(&orch).await.selected,
-        0,
-        "the turn predates this boot"
-    );
-
+    assert_eq!(drive_past_the_bound(&orch).await, 1);
     let after = sweep_unresumed_children(&orch).await;
     assert_eq!(
         after.told,
         vec![(CHILD_NODE.to_string(), vec!["parent-job".to_string()])]
     );
-    assert_eq!(after.withdrawn, 1, "the node that is not standing goes");
 }
 /// cairn/4835. A child with a pending runless turn, an open provider session and
 /// a parent coordinator goes through the real boot path: the sweep settles the
-/// turn `orphaned_pending`, the one resume is refused, and the parent is told once.
-/// Neither another tick nor another boot tells it again, and nothing on this path
-/// touches the child, because the parent decides what happens to it.
+/// turn `orphaned_pending`, every resume is refused until the bound gives it up,
+/// and the parent is told once. Neither another tick nor another boot tells it
+/// again, and nothing on this path touches the child after the give-up,
+/// because the parent decides what happens to it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_child_whose_orphaned_turn_was_never_resumed_wakes_its_parent_once() {
     use crate::orchestrator::lifecycle::{render_unresumed_push_body, sweep_unresumed_children};
@@ -2272,14 +2270,14 @@ async fn a_child_whose_orphaned_turn_was_never_resumed_wakes_its_parent_once() {
         "cancelled/orphaned_pending"
     );
 
-    let before_the_pass = sweep_unresumed_children(&orch).await;
-    assert!(
-        before_the_pass.told.is_empty() && unresumed_pushes(&db).await.is_empty(),
-        "the resume has not had its chance yet, so saying it failed would be false"
-    );
-
     let summary = resume(&orch).await;
     assert_eq!(summary.refused, 1, "{summary:?}");
+    let before_the_give_up = sweep_unresumed_children(&orch).await;
+    assert!(
+        before_the_give_up.told.is_empty() && unresumed_pushes(&db).await.is_empty(),
+        "the resume is still owed, so saying it failed would be false"
+    );
+    assert_eq!(drive_past_the_bound(&orch).await, 1);
     let footprint = child_footprint(&db, "jc").await;
 
     let told = sweep_unresumed_children(&orch).await;
@@ -2795,8 +2793,9 @@ impl std::io::Read for ShutdownDrain {
         std::io::Read::read(&mut self.frames, bytes)
     }
 }
-/// A pre-mint refusal consumes an orderly shutdown's one attempt, even on
-/// another boot with no process registry or in-memory pass latch left.
+/// A refusal before minting that the job's state makes permanent (its thread
+/// closed after the shutdown) gives the orderly shutdown's obligation up at
+/// once, and no later boot, with no process registry left, reopens it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_resume_refused_before_mint_is_not_retried_on_later_boots() {
     let (orch, db, prompts, _backend) = host("shutdown-pre-mint-refusal").await;
@@ -2835,15 +2834,19 @@ async fn shutdown_resume_refused_before_mint_is_not_retried_on_later_boots() {
     .await
     .unwrap();
     assert_eq!(
-        (summary.selected, summary.refused, summary.admitted),
+        (summary.selected, summary.given_up, summary.admitted),
         (1, 1, 0),
         "{summary:?}"
     );
     assert!(launched_turns(&db, "j").await.is_empty());
     assert_eq!(settlement(&db, "turn-j").await, "interrupted/host_restart");
-    assert_eq!(db.query_opt_i64(
-        "SELECT COUNT(*) FROM events WHERE turn_id='turn-j' AND event_type='system:restart_resume_attempt'", (),
-    ).await.unwrap(), Some(1));
+    assert_eq!(
+        ledger(&db, "turn-j").await,
+        vec![
+            "attempt:1/refused_permanent".to_string(),
+            "given_up/its thread is closed".to_string()
+        ]
+    );
     let (orch, _backend) = reboot(&orch, prompts);
     let summary = tokio::task::spawn_blocking(move || {
         super::resume_jobs_interrupted_by_restart(&orch, boot + 20)
@@ -3058,6 +3061,662 @@ async fn a_shutdown_kill_leaves_its_calls_to_the_boot_sweep() {
     .await;
 
     assert!(results_for(&db, "toolu_shut").await.is_empty());
+}
+/// Seed job `job` (issue `number`) as an orderly shutdown leaves it: its turn
+/// settled `interrupted/host_restart` and its run `exited/runner_shutdown`, the
+/// job re-derived to `pending` only when `rederived`.
+async fn seed_shutdown_cut(db: &LocalDb, job: &str, number: i64, rederived: bool) {
+    seed_node_job(db, job, number, "active").await;
+    seed_turn(
+        db,
+        &format!("turn-{job}"),
+        job,
+        Some(&format!("r-{job}")),
+        1,
+        "interrupted",
+        "initial",
+        Some("host_restart"),
+    )
+    .await;
+    db.execute(
+        "UPDATE runs SET status = 'exited', exit_reason = 'runner_shutdown' WHERE job_id = ?1",
+        params![job],
+    )
+    .await
+    .unwrap();
+    if rederived {
+        db.execute(
+            "UPDATE jobs SET status = 'pending' WHERE id = ?1",
+            params![job],
+        )
+        .await
+        .unwrap();
+    }
+}
+/// Jobs that read `running` with no pending or running turn behind them.
+async fn running_with_nothing_behind(db: &LocalDb) -> Vec<String> {
+    use crate::storage::RowExt as _;
+    db.query_all(
+        "SELECT j.id FROM jobs j WHERE j.status = 'running'
+           AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.job_id = j.id
+                            AND t.state IN ('pending', 'running'))
+         ORDER BY j.id",
+        (),
+        |row| row.text(0),
+    )
+    .await
+    .unwrap()
+}
+const RETRY_SECS: i64 = super::RESTART_RESUME_RETRY_SECS;
+/// One later pass of the restart-resume obligation, at `now`.
+pub async fn tick(orch: &Orchestrator, now: i64) -> super::RestartResumeSummary {
+    let orch = orch.clone();
+    tokio::task::spawn_blocking(move || super::resume_owed_restart_turns(&orch, now))
+        .await
+        .unwrap()
+}
+/// Refuse every launch of `job` from here on: its agent cannot be resolved,
+/// so the funnel refuses each resume after minting its turn, for a reason that
+/// may pass.
+async fn refuse_launches(db: &LocalDb, job: &str) {
+    db.execute(
+        "UPDATE jobs SET agent_config_id = 'no-such-agent' WHERE id = ?1",
+        params![job],
+    )
+    .await
+    .unwrap();
+}
+/// cairn/9067, the 13:50 order. The old runner settled every turn and exited
+/// every run, then ended before its shutdown re-derived most of the jobs, so
+/// they still read `running` at boot. Boot re-derives them from the cut turn
+/// and the finished run, and resumes every one, not only the job the shutdown
+/// happened to reach.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_cut_off_before_rederiving_its_jobs_still_resumes_every_one() {
+    let (orch, db, prompts, _backend) = host("shutdown-cut-before-rederive").await;
+    for (number, job) in [(1, "j1"), (2, "j2"), (3, "j3")] {
+        seed_shutdown_cut(&db, job, number, false).await;
+    }
+    seed_shutdown_cut(&db, "j4", 4, true).await;
+    let (orch, _restarted) = reboot(&orch, prompts.clone());
+
+    reconcile(&orch).await;
+    let summary = resume(&orch).await;
+
+    for job in ["j1", "j2", "j3", "j4"] {
+        let turns = launched_turns(&db, job).await;
+        assert_eq!(
+            turns.len(),
+            1,
+            "{job} gets one continuation: {turns:?} ({summary:?})"
+        );
+        assert_eq!(launched_runs(&db, job).await, 1, "{job}");
+    }
+    assert_eq!(summary.admitted, 4, "{summary:?}");
+    await_prompts(&prompts, 4).await;
+    assert!(
+        running_with_nothing_behind(&db).await.is_empty(),
+        "no job reads running with nothing behind it"
+    );
+}
+/// cairn/9067, the order the issue asks for: the first attempt at each resume
+/// is refused (here the funnel cannot launch the job, as when nothing can
+/// place it yet), what was missing arrives, and a later pass, one retry
+/// interval on, resumes each job exactly once. Nobody is told anything,
+/// because nothing gave up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn executors_that_attach_after_the_first_attempt_still_get_every_resume() {
+    let (orch, db, prompts, _backend) = host("restart-resume-retried").await;
+    seed_shutdown_cut(&db, "j1", 1, true).await;
+    seed_shutdown_cut(&db, "j2", 2, true).await;
+    refuse_launches(&db, "j1").await;
+    refuse_launches(&db, "j2").await;
+    let (orch, _restarted) = reboot(&orch, prompts.clone());
+
+    reconcile(&orch).await;
+    let first = tick(&orch, BOOT_AT).await;
+    assert_eq!((first.selected, first.refused), (2, 2), "{first:?}");
+    assert!(prompts.lock().unwrap().is_empty(), "no start took");
+    db.execute(
+        "UPDATE jobs SET agent_config_id = NULL WHERE id IN ('j1', 'j2')",
+        (),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        tick(&orch, BOOT_AT + RETRY_SECS - 1).await,
+        super::RestartResumeSummary::default(),
+        "nothing is retried inside its interval"
+    );
+
+    let second = tick(&orch, BOOT_AT + RETRY_SECS).await;
+    assert_eq!((second.selected, second.admitted), (2, 2), "{second:?}");
+    await_prompts(&prompts, 2).await;
+    assert_eq!(
+        tick(&orch, BOOT_AT + 2 * RETRY_SECS).await,
+        super::RestartResumeSummary::default(),
+        "each job resumed exactly once"
+    );
+    for job in ["j1", "j2"] {
+        assert_eq!(
+            ledger(&db, &format!("turn-{job}")).await,
+            vec![
+                "attempt:1/refused_transient".to_string(),
+                "attempt:2/admitted".to_string()
+            ],
+            "{job}"
+        );
+        assert_eq!(
+            launched_runs(&db, job).await,
+            1,
+            "{job}: a launch refused after minting its turn creates no run"
+        );
+    }
+    assert!(
+        unresumed_pushes(&db).await.is_empty(),
+        "a resume that took tells nobody"
+    );
+    assert!(running_with_nothing_behind(&db).await.is_empty());
+}
+/// cairn/9067: a resume that can never be started is given up with a reason
+/// naming what was missing, and exactly one party per job hears: the parent's
+/// watchers for each child node (one wake for both), the spawner for a
+/// sub-agent task, and the operator for a top-level node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_that_never_places_is_given_up_with_its_reason_and_one_notice() {
+    use crate::orchestrator::lifecycle::sweep_unresumed_children;
+    let (orch, db, prompts, _backend) = host("restart-resume-given-up").await;
+    seed_parent_coordinator(&db, 1).await;
+    for (number, job) in [(2, "jc1"), (3, "jc2")] {
+        seed_shutdown_cut(&db, job, number, false).await;
+        db.execute(
+            "UPDATE issues SET parent_issue_id = 'parent' WHERE id = 'i-' || ?1",
+            params![job],
+        )
+        .await
+        .unwrap();
+    }
+    seed_shutdown_cut(&db, "jtop", 4, false).await;
+    seed_delegated_task_cut(&db, "jsp", 5, "jt").await;
+    for job in ["jc1", "jc2", "jtop", "jt"] {
+        refuse_launches(&db, job).await;
+    }
+    let (orch, _restarted) = reboot(&orch, prompts.clone());
+    reconcile(&orch).await;
+
+    let mut given_up = 0;
+    for step in 0..=(super::RESTART_RESUME_WINDOW_SECS / RETRY_SECS) {
+        let pass = tick(&orch, BOOT_AT + step * RETRY_SECS).await;
+        assert_eq!(pass.admitted, 0, "{pass:?}");
+        let told = sweep_unresumed_children(&orch).await;
+        if given_up + pass.given_up == 0 {
+            assert!(told.told.is_empty(), "nobody hears before a give-up");
+        }
+        given_up += pass.given_up;
+    }
+    let mut seen = Vec::new();
+    for job in ["jc1", "jc2", "jtop", "jt"] {
+        seen.push(format!(
+            "{job}: {} {:?}",
+            status(&db, job).await,
+            ledger(&db, &format!("turn-{job}")).await
+        ));
+    }
+    assert_eq!(given_up, 4, "{seen:#?}");
+    for job in ["jc1", "jc2", "jtop", "jt"] {
+        let entries = ledger(&db, &format!("turn-{job}")).await;
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| entry.starts_with("attempt:"))
+                .count() as i64,
+            super::RESTART_RESUME_MAX_ATTEMPTS,
+            "{job}: {entries:?}"
+        );
+        let reason = entries.last().unwrap();
+        assert!(
+            reason.starts_with("given_up/it could not be started in 10 attempts (last refusal: "),
+            "{job}: {reason}"
+        );
+    }
+    for job in ["jc1", "jc2", "jtop", "jt"] {
+        assert_eq!(launched_runs(&db, job).await, 0, "{job} never started");
+    }
+    assert!(running_with_nothing_behind(&db).await.is_empty());
+
+    let pushes = unresumed_pushes(&db).await;
+    assert_eq!(pushes.len(), 2, "one fact per child node: {pushes:?}");
+    assert!(
+        pushes.iter().all(|push| push.0 == "parent-job"),
+        "{pushes:?}"
+    );
+    assert!(
+        sweep_unresumed_children(&orch).await.told.is_empty(),
+        "and told once"
+    );
+    assert_eq!(
+        db.query_opt_i64(
+            "SELECT COUNT(*) FROM operator_notifications WHERE job_id = 'jtop' AND cause_open = 1",
+            (),
+        )
+        .await
+        .unwrap(),
+        Some(1),
+        "the operator hears about the top-level node"
+    );
+    match crate::execution::delegation::runtime::operator_park::latest_park(&db, "jt").await {
+        Some(crate::execution::delegation::runtime::operator_park::ParkStanding::Parked(park)) => {
+            assert!(
+                park.stopped().starts_with("cut off by a host restart"),
+                "{}",
+                park.stopped()
+            )
+        }
+        other => panic!("the task is parked for its spawner: {other:?}"),
+    }
+    for job in ["jc1", "jc2", "jt"] {
+        assert_eq!(
+            db.query_opt_i64(
+                "SELECT COUNT(*) FROM operator_notifications WHERE job_id = ?1 AND cause_open = 1",
+                params![job],
+            )
+            .await
+            .unwrap(),
+            Some(0),
+            "{job} is told through its parent, not the operator"
+        );
+    }
+    assert_eq!(
+        tick(&orch, BOOT_AT + 3 * super::RESTART_RESUME_WINDOW_SECS).await,
+        super::RestartResumeSummary::default(),
+        "a given-up obligation is never attempted again"
+    );
+}
+/// Spawner node `spawner` on issue `number`, and its delegated sub-agent task
+/// `task`, cut by an orderly shutdown as [`seed_shutdown_cut`] leaves a job.
+async fn seed_delegated_task_cut(db: &LocalDb, spawner: &str, number: i64, task: &str) {
+    seed_node_job(db, spawner, number, "active").await;
+    let packets = serde_json::json!([{
+        "id": format!("pkt-{task}"),
+        "parentJobId": spawner,
+        "parentTurnId": null,
+        "origin": "task_tool",
+        "title": "Explore",
+        "problemStatement": "x",
+        "agentConfigId": "Explore",
+        "ownership": { "cwd": "/tmp" },
+        "outputContract": { "schemaType": "return" },
+        "status": "running",
+        "resultArtifactJobId": task,
+        "background": false,
+        "createdAt": 0
+    }]);
+    // A task is node-backed, as the DAG expander mints it: a synthetic agent
+    // node in the execution's recipe.
+    let node = serde_json::json!({
+        "id": format!("delegated-{task}-agent"), "nodeType": "agent", "name": "Explore",
+        "position": {"x": 2.0, "y": 0.0}
+    });
+    db.execute(
+        "UPDATE executions
+            SET snapshot = json_insert(json_set(snapshot, '$.delegatedPackets', json(?1)),
+                                       '$.recipe.nodes[#]', json(?3))
+          WHERE id = 'exec-' || ?2",
+        params![packets.to_string(), spawner, node.to_string()],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO jobs(id,execution_id,recipe_node_id,parent_job_id,issue_id,project_id,status,
+                          node_name,uri_segment,current_session_id,model,created_at,updated_at,
+                          started_at)
+         VALUES(?1,'exec-' || ?2,'delegated-' || ?1 || '-agent',?2,'i-' || ?2,'p','running',
+                'Explore',?1,'s-' || ?1,'opus',2,2,2)",
+        params![task, spawner],
+    )
+    .await
+    .unwrap();
+    seed_session_and_run(db, task).await;
+    seed_turn(
+        db,
+        &format!("turn-{task}"),
+        task,
+        Some(&format!("r-{task}")),
+        2,
+        "interrupted",
+        "initial",
+        Some("host_restart"),
+    )
+    .await;
+    db.execute(
+        "UPDATE runs SET status = 'exited', exit_reason = 'runner_shutdown' WHERE job_id = ?1",
+        params![task],
+    )
+    .await
+    .unwrap();
+}
+/// A refusal the job's own state makes permanent (here its thread was closed
+/// after the restart) gives up at once, and nobody is told: the operator
+/// closed it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_permanent_refusal_gives_up_at_once_and_tells_nobody() {
+    let (orch, db, _prompts, _backend) = host("restart-resume-permanent").await;
+    seed_thread_session(&db, "jt", "th", "active").await;
+    seed_turn(
+        &db,
+        "turn-jt",
+        "jt",
+        Some("r-jt"),
+        1,
+        "running",
+        "initial",
+        None,
+    )
+    .await;
+    reconcile(&orch).await;
+    db.execute("UPDATE threads SET status = 'closed' WHERE id = 'th'", ())
+        .await
+        .unwrap();
+
+    let pass = tick(&orch, BOOT_AT).await;
+    assert_eq!((pass.selected, pass.given_up), (1, 1), "{pass:?}");
+    assert_eq!(
+        ledger(&db, "turn-jt").await,
+        vec![
+            "attempt:1/refused_permanent".to_string(),
+            "given_up/its thread is closed".to_string()
+        ]
+    );
+    assert!(launched_turns(&db, "jt").await.is_empty());
+    assert_eq!(
+        db.query_opt_i64(
+            "SELECT COUNT(*) FROM operator_notifications WHERE job_id = 'jt'",
+            ()
+        )
+        .await
+        .unwrap(),
+        Some(0),
+        "the operator closed it, and is not told again"
+    );
+    assert_eq!(
+        tick(&orch, BOOT_AT + RETRY_SECS).await,
+        super::RestartResumeSummary::default()
+    );
+}
+/// The ledger is the obligation's memory, not the process: a later boot
+/// continues a resume an earlier boot left open, and never reopens one it gave
+/// up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_later_boot_continues_an_open_obligation_but_never_retries_a_given_up_one() {
+    let (orch, db, prompts, _backend) = host("restart-resume-across-boots").await;
+    seed_shutdown_cut(&db, "jo", 1, true).await;
+    refuse_launches(&db, "jo").await;
+    seed_thread_session(&db, "jg", "th", "active").await;
+    seed_turn(
+        &db,
+        "turn-jg",
+        "jg",
+        Some("r-jg"),
+        1,
+        "interrupted",
+        "initial",
+        Some("host_restart"),
+    )
+    .await;
+    db.execute_script(
+        "UPDATE runs SET status = 'exited', exit_reason = 'runner_shutdown' WHERE job_id = 'jg';
+         UPDATE jobs SET status = 'idle' WHERE id = 'jg';
+         UPDATE threads SET status = 'closed' WHERE id = 'th';",
+    )
+    .await
+    .unwrap();
+    let (orch, _first) = reboot(&orch, prompts.clone());
+    reconcile(&orch).await;
+    let first = tick(&orch, BOOT_AT).await;
+    assert_eq!((first.refused, first.given_up), (1, 1), "{first:?}");
+
+    // The next host starts with nothing in memory, and the job can now launch.
+    db.execute("UPDATE jobs SET agent_config_id = NULL WHERE id = 'jo'", ())
+        .await
+        .unwrap();
+    let (orch, _second) = reboot(&orch, prompts.clone());
+    reconcile(&orch).await;
+    let second = tick(&orch, BOOT_AT + RETRY_SECS).await;
+    assert_eq!((second.selected, second.admitted), (1, 1), "{second:?}");
+    assert_eq!(
+        ledger(&db, "turn-jo").await,
+        vec![
+            "attempt:1/refused_transient".to_string(),
+            "attempt:2/admitted".to_string()
+        ]
+    );
+    assert_eq!(launched_turns(&db, "jg").await.len(), 0);
+    assert_eq!(ledger(&db, "turn-jg").await.len(), 2, "nothing more on jg");
+}
+/// cairn/9067 at run time: a job reading `running` whose head a restart cut,
+/// with nothing live behind it, is re-derived by the unowned-running sweep, so
+/// it reads Pending and the restart resume owns it. So is one whose completed
+/// turn's re-derivation was owed when the runner stopped. A provider failure
+/// on a warm run has a run behind it and is left to the sweep's own policy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_running_job_whose_head_was_cut_by_a_restart_is_rederived_by_the_sweep() {
+    let (orch, db, _prompts, _backend) = host("unowned-rederives-cut").await;
+    seed_shutdown_cut(&db, "jc", 1, false).await;
+    seed_node_job(&db, "jd", 3, "active").await;
+    seed_turn(
+        &db,
+        "turn-jd",
+        "jd",
+        Some("r-jd"),
+        1,
+        "complete",
+        "initial",
+        None,
+    )
+    .await;
+    db.execute("UPDATE runs SET status = 'exited' WHERE job_id = 'jd'", ())
+        .await
+        .unwrap();
+    seed_node_job(&db, "jf", 2, "active").await;
+    seed_turn(
+        &db,
+        "turn-jf",
+        "jf",
+        Some("r-jf"),
+        1,
+        "interrupted",
+        "initial",
+        Some("provider_failure"),
+    )
+    .await;
+    assert_eq!(status(&db, "jc").await, "running");
+
+    let sweep = {
+        let (orch, db) = (orch.clone(), db.clone());
+        tokio::task::spawn_blocking(move || {
+            crate::orchestrator::lifecycle::sweep_unowned_running_in(&orch, &db, BOOT_AT)
+        })
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    assert_eq!(sweep.rederived, vec!["jc".to_string(), "jd".to_string()]);
+    assert_eq!(status(&db, "jc").await, "pending");
+    assert_ne!(status(&db, "jd").await, "running");
+    assert_eq!(
+        status(&db, "jf").await,
+        "running",
+        "a warm run is behind it"
+    );
+}
+/// The restart-resume ledger of `turn`, oldest first: `attempt:N/outcome` per
+/// attempt and `given_up/reason` for a give-up.
+pub async fn ledger(db: &LocalDb, turn: &str) -> Vec<String> {
+    use crate::storage::RowExt as _;
+    db.query_all(
+        "SELECT CASE event_type
+                  WHEN 'system:restart_resume_attempt' THEN
+                    'attempt:' || COALESCE(json_extract(data, '$.raw.attempt'), '?') || '/' ||
+                    COALESCE(json_extract(data, '$.raw.outcome'), '?')
+                  ELSE 'given_up/' || COALESCE(json_extract(data, '$.raw.reason'), '?')
+                END
+           FROM events
+          WHERE turn_id = ?1
+            AND event_type IN ('system:restart_resume_attempt', 'system:restart_resume_given_up')
+          ORDER BY created_at, sequence",
+        (turn.to_string(),),
+        |row| row.text(0),
+    )
+    .await
+    .unwrap()
+}
+/// A boot whose sweep settled a turn and then died before its resume pass
+/// leaves a cut with no attempt and an end time before the next boot. It is
+/// still owed: the next host attempts it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reboot_before_the_first_attempt_keeps_the_obligation() {
+    let (orch, db, prompts, _backend) = host("restart-resume-reboot-unattempted").await;
+    seed_node_job(&db, "j", 1, "active").await;
+    seed_turn(
+        &db,
+        "turn-j",
+        "j",
+        Some("r-j"),
+        1,
+        "running",
+        "initial",
+        None,
+    )
+    .await;
+    reconcile(&orch).await;
+    assert_eq!(settlement(&db, "turn-j").await, "interrupted/host_restart");
+    // That host died before readiness: its settlement predates the next boot.
+    db.execute(
+        "UPDATE turns SET ended_at = ended_at - 600 WHERE id = 'turn-j'",
+        (),
+    )
+    .await
+    .unwrap();
+    let (orch, _next) = reboot(&orch, prompts.clone());
+    reconcile(&orch).await;
+
+    let pass = tick(&orch, BOOT_AT).await;
+    assert_eq!((pass.selected, pass.admitted), (1, 1), "{pass:?}");
+    assert_eq!(
+        ledger(&db, "turn-j").await,
+        vec!["attempt:1/admitted".to_string()]
+    );
+}
+/// A resume the run queue has no seat for is refused into a resume hold, the
+/// production path: the ledger records it `held`, no pass retries it or gives
+/// it up while the hold stands, and the queue's release resumes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_with_no_seat_is_held_and_the_queue_resumes_it() {
+    let (orch, db, prompts, _backend) = host("restart-resume-held").await;
+    seed_shutdown_cut(&db, "jh", 1, true).await;
+    let (orch, _restarted) = reboot(&orch, prompts.clone());
+    reconcile(&orch).await;
+    // Another issue's work holds the one seat. It is in place before the cap
+    // drops: the cap change spawns a settle, and one that ran with only the
+    // resume's execution in line would seat it for good.
+    seed_node_job(&db, "jb", 2, "active").await;
+    seed_turn(
+        &db,
+        "turn-jb",
+        "jb",
+        Some("r-jb"),
+        1,
+        "running",
+        "initial",
+        None,
+    )
+    .await;
+    crate::execution::queue::testing::seed_stored_status(&db).await;
+    orch.update_settings(crate::models::UpdateSettings {
+        max_concurrent_executions: Some(1),
+        ..Default::default()
+    })
+    .unwrap();
+    let seated = crate::execution::queue::settle(&orch).await.unwrap();
+    assert!(
+        seated.runs("exec-jb") && !seated.runs("exec-jh"),
+        "{seated:?}"
+    );
+
+    let first = tick(&orch, BOOT_AT).await;
+    assert_eq!((first.selected, first.held), (1, 1), "{first:?}");
+    let entries = ledger(&db, "turn-jh").await;
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert!(entries[0].starts_with("attempt:1/held"), "{entries:?}");
+    for step in 1..=(2 * super::RESTART_RESUME_WINDOW_SECS / RETRY_SECS) {
+        assert_eq!(
+            tick(&orch, BOOT_AT + step * RETRY_SECS).await,
+            super::RestartResumeSummary::default(),
+            "the hold owns it: nothing retries it or gives it up"
+        );
+    }
+    assert_eq!(ledger(&db, "turn-jh").await.len(), 1);
+    assert!(prompts.lock().unwrap().is_empty());
+
+    // The seat frees: the queue's release of the execution's holds (what its
+    // settle runs when it seats the execution) launches the resume.
+    orch.update_settings(crate::models::UpdateSettings {
+        max_concurrent_executions: Some(4),
+        ..Default::default()
+    })
+    .unwrap();
+    crate::orchestrator::wakes::resume_queue_held(&orch, "exec-jh")
+        .await
+        .unwrap();
+    await_prompts(&prompts, 1).await;
+    assert_eq!(launched_turns(&db, "jh").await.len(), 1);
+    assert_eq!(
+        tick(&orch, BOOT_AT + 3 * super::RESTART_RESUME_WINDOW_SECS).await,
+        super::RestartResumeSummary::default(),
+        "the hold's launch discharged the obligation"
+    );
+}
+/// A give-up's notice is durable work: if the host dies after recording the
+/// give-up and before the delivery is recorded, a later pass delivers it, and
+/// only once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_give_up_whose_notice_was_lost_is_delivered_by_a_later_pass() {
+    let (orch, db, prompts, _backend) = host("restart-resume-untold").await;
+    seed_shutdown_cut(&db, "jtop", 1, true).await;
+    refuse_launches(&db, "jtop").await;
+    let (orch, _restarted) = reboot(&orch, prompts.clone());
+    reconcile(&orch).await;
+    tick(&orch, BOOT_AT).await;
+    assert_eq!(drive_past_the_bound(&orch).await, 1);
+    let open =
+        "SELECT COUNT(*) FROM operator_notifications WHERE job_id = 'jtop' AND cause_open = 1";
+    let told = "SELECT COUNT(*) FROM events
+                 WHERE turn_id = 'turn-jtop' AND event_type = 'system:restart_resume_told'";
+    assert_eq!(db.query_opt_i64(open, ()).await.unwrap(), Some(1));
+    assert_eq!(db.query_opt_i64(told, ()).await.unwrap(), Some(1));
+
+    // The host died between the give-up and its delivery.
+    db.execute_script(
+        "DELETE FROM events WHERE turn_id = 'turn-jtop' AND event_type = 'system:restart_resume_told';
+         DELETE FROM operator_notifications WHERE job_id = 'jtop';",
+    )
+    .await
+    .unwrap();
+    let (orch, _next) = reboot(&orch, prompts.clone());
+    let later = BOOT_AT + 2 * super::RESTART_RESUME_WINDOW_SECS;
+    assert_eq!(
+        tick(&orch, later).await,
+        super::RestartResumeSummary::default(),
+        "the obligation stays given up"
+    );
+    assert_eq!(db.query_opt_i64(open, ()).await.unwrap(), Some(1));
+    assert_eq!(db.query_opt_i64(told, ()).await.unwrap(), Some(1));
+    tick(&orch, later + RETRY_SECS).await;
+    assert_eq!(
+        db.query_opt_i64(told, ()).await.unwrap(),
+        Some(1),
+        "delivered once"
+    );
 }
 /// The state a batch item's sandbox refusal leaves once the turn has durably
 /// suspended on it: the head turn `yielded` for the permission, the outer batch

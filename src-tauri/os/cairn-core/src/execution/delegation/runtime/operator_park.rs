@@ -31,6 +31,26 @@
 //! In a batch, a park settles that one task: the parent is told when the rest
 //! have ended or are parked too, with every result and park together.
 //!
+//! ## Claimed is not delivered
+//!
+//! `reported_at` is the claim a path takes so the parent is told once, and it
+//! is taken before the answer is persisted. `delivered_at` is set only after:
+//! the `tasks:` push is written, the parent's resume launched, or the spawning
+//! call's inline answer returned. A path whose delivery fails releases its own
+//! claim. A claim taken by a process that has since died (`report_claimant` is
+//! not this process) and never delivered binds nobody: any path may claim it
+//! again. Boot wakes the waiters of every standing undelivered park
+//! ([`reconcile_undelivered_parks`]) without changing a row, so a crash
+//! between claim and payload, or during that pass, cannot drop the answer. A
+//! parent whose resume marker the dead process had already committed is
+//! answered by that marker's adoption (`resume::resume_stranded_markers`).
+//!
+//! A host restart that cuts a task's turn, and whose automatic resume then
+//! gives up (`runs::queries::resume_owed_restart_turns`), parks the task the
+//! same way ([`after_restart_resume_given_up`]), so the spawner waiting on it
+//! is answered through the same paths and decides. The park's `cause` says
+//! which of the two parked it, and the answer names it.
+//!
 //! [`operator_stop_job`]: crate::orchestrator::lifecycle::operator_stop_job
 //! [`operator_stop_run`]: crate::orchestrator::lifecycle::operator_stop_run
 
@@ -40,7 +60,43 @@ use cairn_db::turso::params;
 
 use super::spawner_stop::is_terminal_status;
 
-/// One operator Stop that parked a task (`task_parks`).
+/// What parked a task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParkCause {
+    /// The operator pressed Stop on it.
+    OperatorStop,
+    /// A host restart cut its turn and the automatic resume gave up, for this
+    /// reason.
+    RestartResumeGivenUp { reason: String },
+}
+
+impl ParkCause {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::OperatorStop => "operator_stop",
+            Self::RestartResumeGivenUp { .. } => "restart_resume_given_up",
+        }
+    }
+
+    fn reason(&self) -> Option<&str> {
+        match self {
+            Self::OperatorStop => None,
+            Self::RestartResumeGivenUp { reason } => Some(reason),
+        }
+    }
+
+    fn from_row(cause: &str, reason: Option<String>) -> Self {
+        match cause {
+            "restart_resume_given_up" => Self::RestartResumeGivenUp {
+                reason: reason.unwrap_or_default(),
+            },
+            _ => Self::OperatorStop,
+        }
+    }
+}
+
+/// One stop that parked a task (`task_parks`): the operator's, or a restart
+/// whose automatic resume gave up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperatorPark {
     pub id: String,
@@ -48,9 +104,27 @@ pub struct OperatorPark {
     /// Seconds between the task's start and the stop; `None` if it never started.
     pub ran_for_secs: Option<i64>,
     pub reported_at: Option<i64>,
+    /// When the answer the claim stands for was persisted.
+    pub delivered_at: Option<i64>,
+    /// The process that claimed the report ([`INCARNATION`]).
+    pub report_claimant: Option<String>,
+    pub cause: ParkCause,
 }
 
+/// This process's identity as a report claimant. A claim carrying any other
+/// value was taken by a process that is no longer running.
+pub(super) static INCARNATION: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| uuid::Uuid::new_v4().to_string());
+
 impl OperatorPark {
+    /// Whether a path may still claim telling the parent of this park: nobody
+    /// claimed it, or a process that has since died did and never delivered.
+    pub(super) fn claimable(&self) -> bool {
+        self.reported_at.is_none()
+            || (self.delivered_at.is_none()
+                && self.report_claimant.as_deref() != Some(INCARNATION.as_str()))
+    }
+
     /// `at 2026-12-10 19:40 UTC after 12m`.
     pub fn when(&self) -> String {
         let at = chrono::DateTime::<chrono::Utc>::from_timestamp(self.parked_at, 0)
@@ -60,6 +134,25 @@ impl OperatorPark {
             Some(secs) => format!("at {at} after {}", crate::clock::format_elapsed(secs)),
             None => format!("at {at}, before it had started"),
         }
+    }
+
+    /// What stopped it, and when: `stopped by the operator at ...`.
+    pub fn stopped(&self) -> String {
+        match &self.cause {
+            ParkCause::OperatorStop => format!("stopped by the operator {}", self.when()),
+            ParkCause::RestartResumeGivenUp { reason } => format!(
+                "cut off by a host restart, and Cairn gave up resuming it {} ({reason})",
+                self.when()
+            ),
+        }
+    }
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
     }
 }
 
@@ -81,17 +174,17 @@ impl ParkStanding {
     pub fn summary_line(&self, task_uri: Option<&str>) -> String {
         match self {
             Self::Parked(park) => format!(
-                "Stopped by the operator {}, parked: its turn was interrupted, and it has not \
-                 finished or returned a result. {}\n\n",
-                park.when(),
+                "{}, parked: its turn was interrupted, and it has not finished or returned a \
+                 result. {}\n\n",
+                capitalized(&park.stopped()),
                 parked_choices(task_uri)
             ),
             Self::Resumed(park) => {
-                format!("Stopped by the operator {} and resumed.\n\n", park.when())
+                format!("{} and resumed.\n\n", capitalized(&park.stopped()))
             }
             Self::Ended(park) => format!(
-                "Stopped by the operator {} and parked; it ended while parked.\n\n",
-                park.when()
+                "{} and parked; it ended while parked.\n\n",
+                capitalized(&park.stopped())
             ),
         }
     }
@@ -110,8 +203,8 @@ pub fn parked_choices(task_uri: Option<&str>) -> String {
     )
 }
 
-/// The latest park of `job_id` and where it stands, if the operator ever
-/// parked it.
+/// The latest park of `job_id` and where it stands, if anything ever parked
+/// it.
 ///
 /// "Still parked" is "its head is the turn the stop left". That identity holds
 /// because the stop settles the head turn (`interrupted` or `cancelled`, end
@@ -120,10 +213,11 @@ pub fn parked_choices(task_uri: Option<&str>) -> String {
 /// moves `jobs.current_turn_id`. A task parked before it ever started has no
 /// head, and its first start mints one.
 pub async fn latest_park(db: &LocalDb, job_id: &str) -> Option<ParkStanding> {
-    let (id, parked_at, reported_at, at_head, status, started_at) = db
+    let (id, parked_at, reported_at, at_head, status, started_at, cause, reason, delivery) = db
         .query_opt(
             "SELECT p.id, p.parked_at, p.reported_at, p.turn_id IS j.current_turn_id,
-                    j.status, j.started_at
+                    j.status, j.started_at, p.cause, p.reason, p.delivered_at,
+                    p.report_claimant
              FROM task_parks p JOIN jobs j ON j.id = p.job_id
              WHERE p.job_id = ?1
              ORDER BY p.parked_at DESC, p.rowid DESC LIMIT 1",
@@ -136,6 +230,9 @@ pub async fn latest_park(db: &LocalDb, job_id: &str) -> Option<ParkStanding> {
                     row.i64(3)? != 0,
                     row.text(4)?,
                     row.opt_i64(5)?,
+                    row.text(6)?,
+                    row.opt_text(7)?,
+                    (row.opt_i64(8)?, row.opt_text(9)?),
                 ))
             },
         )
@@ -147,6 +244,9 @@ pub async fn latest_park(db: &LocalDb, job_id: &str) -> Option<ParkStanding> {
         parked_at,
         ran_for_secs: started_at.map(|started| (parked_at - started).max(0)),
         reported_at,
+        delivered_at: delivery.0,
+        report_claimant: delivery.1,
+        cause: ParkCause::from_row(&cause, reason),
     };
     Some(if !at_head {
         ParkStanding::Resumed(park)
@@ -165,12 +265,15 @@ pub(super) async fn current_park(db: &LocalDb, job_id: &str) -> Option<OperatorP
     }
 }
 
-/// Whether the parent was ever told of a park of `job_id`. Its later result is
-/// then owed by notice even though the parent was already resumed once.
+/// Whether the parent was ever told of a park of `job_id`, or a live path of
+/// this process is telling it. Its later result is then owed by notice even
+/// though the parent was already resumed once. A dead process's undelivered
+/// claim told nobody.
 pub(super) async fn any_park_reported(db: &LocalDb, job_id: &str) -> bool {
     db.query_opt(
-        "SELECT 1 FROM task_parks WHERE job_id = ?1 AND reported_at IS NOT NULL LIMIT 1",
-        (job_id.to_string(),),
+        "SELECT 1 FROM task_parks WHERE job_id = ?1 AND reported_at IS NOT NULL
+            AND (delivered_at IS NOT NULL OR report_claimant = ?2) LIMIT 1",
+        (job_id.to_string(), INCARNATION.to_string()),
         |row| row.i64(0),
     )
     .await
@@ -180,18 +283,133 @@ pub(super) async fn any_park_reported(db: &LocalDb, job_id: &str) -> bool {
 }
 
 /// Claim telling the parent of a park: `true` for the one caller that does.
-/// A failed write claims nothing and is logged.
+/// An undelivered claim of a process that has since died is claimed over. A
+/// failed write claims nothing and is logged. The claimant must call
+/// [`mark_parks_delivered`] once its answer is persisted, or
+/// [`release_own_report_claims`] if delivering it fails.
 pub(super) async fn claim_park_report(db: &LocalDb, park_id: &str) -> bool {
     match db
         .execute(
-            "UPDATE task_parks SET reported_at = ?1 WHERE id = ?2 AND reported_at IS NULL",
-            params![chrono::Utc::now().timestamp(), park_id],
+            "UPDATE task_parks SET reported_at = ?1, report_claimant = ?3
+              WHERE id = ?2
+                AND (reported_at IS NULL
+                     OR (delivered_at IS NULL AND report_claimant IS NOT ?3))",
+            params![
+                chrono::Utc::now().timestamp(),
+                park_id,
+                INCARNATION.as_str()
+            ],
         )
         .await
     {
         Ok(claimed) => claimed == 1,
         Err(error) => {
             log::warn!("Could not record the report of task park {park_id}: {error}");
+            false
+        }
+    }
+}
+
+/// Record that the answer for each claimed park in `park_ids` is persisted.
+/// A park nobody claimed is left alone.
+pub(super) async fn mark_parks_delivered(db: &LocalDb, park_ids: &[String]) {
+    let now = chrono::Utc::now().timestamp();
+    for park_id in park_ids {
+        if let Err(error) = db
+            .execute(
+                "UPDATE task_parks SET delivered_at = ?1
+                  WHERE id = ?2 AND reported_at IS NOT NULL AND delivered_at IS NULL",
+                params![now, park_id.as_str()],
+            )
+            .await
+        {
+            log::warn!("Could not record the delivery of task park {park_id}: {error}");
+        }
+    }
+}
+
+/// Give back this process's undelivered claims on `park_ids`, after its
+/// delivery failed, so another path can answer the parent.
+pub(super) async fn release_own_report_claims(db: &LocalDb, park_ids: &[String]) {
+    for park_id in park_ids {
+        if let Err(error) = db
+            .execute(
+                "UPDATE task_parks SET reported_at = NULL, report_claimant = NULL
+                  WHERE id = ?1 AND delivered_at IS NULL AND report_claimant = ?2",
+                params![park_id.as_str(), INCARNATION.as_str()],
+            )
+            .await
+        {
+            log::warn!("Could not release the report claim of task park {park_id}: {error}");
+        }
+    }
+}
+
+/// Wake the waiters of every task whose park still stands undelivered and is
+/// not being told by this process: unclaimed, or claimed by a process that
+/// died before its answer was persisted. Their own claim decides who answers.
+/// Writes nothing, so a crash during it leaves the next boot the same work.
+/// Runs on a blocking thread, once per boot from the restart-resume obligation,
+/// after stranded resume markers are adopted. Returns how many tasks it woke.
+pub fn reconcile_undelivered_parks(orch: &Orchestrator) -> usize {
+    let found = super::common::block_on({
+        let db = orch.db.local.clone();
+        async move {
+            db.query_all(
+                "SELECT DISTINCT p.job_id FROM task_parks p JOIN jobs j ON j.id = p.job_id
+                  WHERE p.delivered_at IS NULL AND p.report_claimant IS NOT ?1
+                    AND p.turn_id IS j.current_turn_id
+                    AND j.status NOT IN ('complete', 'failed', 'cancelled')",
+                (INCARNATION.to_string(),),
+                |row| row.text(0),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        }
+    });
+    let found = match found {
+        Ok(found) => found,
+        Err(error) => {
+            log::warn!("Could not read undelivered task parks: {error}");
+            return 0;
+        }
+    };
+    let mut woken = 0;
+    for job_id in found {
+        if rewake_park_waiters(orch, &job_id) {
+            woken += 1;
+        }
+    }
+    woken
+}
+
+/// Wake `job_id`'s waiters again, so a live path answers its standing park.
+fn rewake_park_waiters(orch: &Orchestrator, job_id: &str) -> bool {
+    let latest_run = super::common::block_on({
+        let db = orch.db.local.clone();
+        let job_id = job_id.to_string();
+        async move {
+            db.query_opt(
+                "SELECT id FROM runs WHERE job_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (job_id,),
+                |row| row.text(0),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        }
+    });
+    match latest_run {
+        Ok(latest_run) => {
+            log::info!("Task {job_id}'s park stands undelivered; waking its waiters again");
+            crate::execution::jobs::wake_waiters_of_settled_job(
+                orch,
+                job_id,
+                latest_run.as_deref(),
+            );
+            true
+        }
+        Err(error) => {
+            log::warn!("Could not re-answer task {job_id}'s park: {error}");
             false
         }
     }
@@ -225,28 +443,117 @@ struct Recorded {
 /// blocking thread. A failure is logged and never fails the stop, which has
 /// already happened.
 pub fn after_operator_stop(orch: &Orchestrator, job_id: &str) {
-    let recorded = super::common::block_on({
+    if let Err(error) = park_and_wake(orch, job_id, ParkCause::OperatorStop, None) {
+        log::warn!("Could not record the operator's stop of task {job_id}: {error}");
+    }
+}
+
+/// A host restart cut delegated task `job_id`'s turn and its automatic resume
+/// gave up for `reason`: park it, and wake whoever waits on it, who decides
+/// what happens next. The park is fenced to `head_turn_id`, the head the
+/// give-up saw, so a successor that won in between is never parked. Runs on a
+/// blocking thread.
+///
+/// Delivery is the park's persisted answer (`delivered_at`), not its insertion
+/// and not its report claim: the wake runs detached, and a host can die
+/// between committing the park and waking the spawner, or between a path's
+/// claim and its payload. So this answers `Ok(true)` only once the park is
+/// delivered, or there is nothing to tell (no delegated task, or the task
+/// moved on). While no live path of this process holds its claim it wakes the
+/// waiters again (a claim a dead process left undelivered binds nobody); the
+/// report claim keeps the spawner told once. It answers `Ok(false)` so the
+/// caller's next pass looks again.
+pub fn after_restart_resume_given_up(
+    orch: &Orchestrator,
+    job_id: &str,
+    head_turn_id: &str,
+    reason: &str,
+) -> Result<bool, String> {
+    let parked_now = park_and_wake(
+        orch,
+        job_id,
+        ParkCause::RestartResumeGivenUp {
+            reason: reason.to_string(),
+        },
+        Some(head_turn_id),
+    )?;
+    let (standing, latest_run) = super::common::block_on({
         let dbs = orch.db.clone();
         let job_id = job_id.to_string();
         async move {
             let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|error| error.to_string())?;
-            record_park(&db, &job_id).await
+            let latest_run = db
+                .query_opt(
+                    "SELECT id FROM runs WHERE job_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    (job_id.clone(),),
+                    |row| row.text(0),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok::<_, String>((latest_park(&db, &job_id).await, latest_run))
         }
-    });
-    match recorded {
-        Ok(Some(Recorded { latest_run })) => {
-            crate::execution::jobs::wake_waiters_of_settled_job(orch, job_id, latest_run.as_deref())
+    })?;
+    match standing {
+        Some(ParkStanding::Parked(park))
+            if matches!(park.cause, ParkCause::RestartResumeGivenUp { .. }) =>
+        {
+            if park.delivered_at.is_some() {
+                return Ok(true);
+            }
+            if park.claimable() && !parked_now {
+                crate::execution::jobs::wake_waiters_of_settled_job(
+                    orch,
+                    job_id,
+                    latest_run.as_deref(),
+                );
+            }
+            Ok(false)
         }
-        Ok(_) => {}
-        Err(error) => log::warn!("Could not record the operator's stop of task {job_id}: {error}"),
+        _ => Ok(true),
     }
 }
 
+fn park_and_wake(
+    orch: &Orchestrator,
+    job_id: &str,
+    cause: ParkCause,
+    at_head: Option<&str>,
+) -> Result<bool, String> {
+    let recorded = super::common::block_on({
+        let dbs = orch.db.clone();
+        let job_id = job_id.to_string();
+        let at_head = at_head.map(str::to_string);
+        async move {
+            let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            record_park(&db, &job_id, &cause, at_head.as_deref()).await
+        }
+    })?;
+    Ok(match recorded {
+        Some(Recorded { latest_run }) => {
+            crate::execution::jobs::wake_waiters_of_settled_job(
+                orch,
+                job_id,
+                latest_run.as_deref(),
+            );
+            true
+        }
+        None => false,
+    })
+}
+
 /// Write the park of `job_id` if it is a delegated task the stop left
-/// non-terminal and not already parked at this head.
-async fn record_park(db: &LocalDb, job_id: &str) -> Result<Option<Recorded>, String> {
+/// non-terminal, not already parked at this head, and, when `at_head` names
+/// one, still headed by that turn.
+async fn record_park(
+    db: &LocalDb,
+    job_id: &str,
+    cause: &ParkCause,
+    at_head: Option<&str>,
+) -> Result<Option<Recorded>, String> {
     let Some((status, execution_id, parent)) = db
         .query_opt(
             "SELECT status, execution_id, parent_job_id FROM jobs WHERE id = ?1",
@@ -273,8 +580,15 @@ async fn record_park(db: &LocalDb, job_id: &str) -> Result<Option<Recorded>, Str
         return Ok(None);
     }
     let job = job_id.to_string();
+    let (cause, reason) = (
+        cause.as_str().to_string(),
+        cause.reason().map(str::to_string),
+    );
+    let at_head = at_head.map(str::to_string);
     db.write(move |conn| {
         let job = job.clone();
+        let (cause, reason) = (cause.clone(), reason.clone());
+        let at_head = at_head.clone();
         Box::pin(async move {
             let mut rows = conn
                 .query(
@@ -296,13 +610,19 @@ async fn record_park(db: &LocalDb, job_id: &str) -> Result<Option<Recorded>, Str
             if is_terminal_status(&status) || already {
                 return Ok(None);
             }
+            if at_head.is_some() && turn != at_head {
+                return Ok(None);
+            }
             conn.execute(
-                "INSERT INTO task_parks (id, job_id, turn_id, parked_at) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO task_parks (id, job_id, turn_id, parked_at, cause, reason)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     cairn_common::ids::mint_local(),
                     job.as_str(),
                     turn.as_deref(),
-                    chrono::Utc::now().timestamp()
+                    chrono::Utc::now().timestamp(),
+                    cause.as_str(),
+                    reason.as_deref()
                 ],
             )
             .await?;

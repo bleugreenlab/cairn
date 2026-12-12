@@ -1,11 +1,12 @@
-//! A child whose restart-cancelled turn was never resumed must reach the node
-//! driving its parent exactly once per episode, and the shapes that look similar
-//! from a distance (a resume that took, a job about to resume itself, a node that
-//! is over) must not.
+//! A child whose restart-cut turn the restart resume gave up on must reach the
+//! node driving its parent exactly once per episode, and the shapes that look
+//! similar from a distance (a resume that took, a resume still owed, a job about
+//! to resume itself, a node that is over) must not.
 //!
-//! These seed the row shape directly, which is what lets them cover the failures
-//! that leave no trace but that shape. The path through the real reconcile and
-//! resume is pinned in `runs::restart_resume_tests`.
+//! These seed the row shape directly: every cut turn [`add_turn`] seeds carries
+//! the ledger's non-permanent give-up unless a test removes it. The path
+//! through the real reconcile, resume and give-up is pinned in
+//! `runs::restart_resume_tests`.
 
 use std::collections::HashSet;
 
@@ -103,6 +104,52 @@ async fn add_turn(db: &LocalDb, turn: Turn<'_>) {
             turn.started.then_some(created_at),
             turn.ended_at,
         ),
+    )
+    .await
+    .unwrap();
+    if matches!(turn.end_reason, Some("host_restart" | "orphaned_pending")) {
+        give_up(db, turn.id, turn.job, turn.session, false).await;
+    }
+}
+
+/// The restart resume's give-up on cut turn `turn`, as its ledger records it.
+async fn give_up(db: &LocalDb, turn: &str, job: &str, session: &str, permanent: bool) {
+    db.execute(
+        "INSERT OR IGNORE INTO runs(id,project_id,job_id,session_id,status,created_at,updated_at)
+         VALUES('ledger-run-' || ?1,'p',?1,?2,'exited',1,1)",
+        (job.to_string(), session.to_string()),
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,created_at)
+         VALUES('given-up-' || ?1,'ledger-run-' || ?2,?3,?1,
+                (SELECT COUNT(*) FROM events) + 1,?4,'system:restart_resume_given_up',?5,?4)",
+        (
+            turn.to_string(),
+            job.to_string(),
+            session.to_string(),
+            AFTER_BOOT,
+            serde_json::json!({
+                "eventType": "system:restart_resume_given_up",
+                "raw": {
+                    "reason": "nothing could start it for 10m after its first attempt",
+                    "attempts": 3,
+                    "permanent": permanent,
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+}
+
+/// Take back the give-up on `turn`: the resume is still owed.
+async fn ungive_up(db: &LocalDb, turn: &str) {
+    db.execute(
+        "DELETE FROM events WHERE turn_id = ?1 AND event_type = 'system:restart_resume_given_up'",
+        (turn.to_string(),),
     )
     .await
     .unwrap();
@@ -404,6 +451,67 @@ async fn two_nodes_on_one_issue_are_told_once_each_and_never_flap() {
     assert_eq!(pushes(&db).await.len(), 2);
 }
 
+/// A child given up after its siblings were told is new information, so it is
+/// its own fact and rouses the parent once more; the siblings the parent has
+/// already read stay quiet. Each child keeps its own key, so a parent's mute
+/// of one child applies to that child alone.
+#[tokio::test]
+async fn a_child_given_up_later_is_its_own_notice_and_the_earlier_ones_stay_quiet() {
+    let db = migrated_db().await;
+    seed(&db).await;
+    for (job, session, segment, seq) in [
+        ("child-job-2", "child-session-2", "review", 6),
+        ("child-job-3", "child-session-3", "tester", 7),
+    ] {
+        db.execute(
+            "INSERT INTO jobs(id,project_id,issue_id,execution_id,status,uri_segment,
+                              current_session_id,created_at,updated_at,started_at)
+             VALUES(?1,'p','child','child-exec','pending',?3,?2,?4,?4,?4)",
+            (
+                job.to_string(),
+                session.to_string(),
+                segment.to_string(),
+                seq,
+            ),
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO sessions(id,job_id,status,sequence,created_at,updated_at)
+             VALUES(?1,?2,'open',1,?3,?3)",
+            (session.to_string(), job.to_string(), seq),
+        )
+        .await
+        .unwrap();
+    }
+    let cut = |id: &'static str, job: &'static str, session: &'static str| Turn {
+        id,
+        job,
+        session,
+        seq: 2,
+        state: "cancelled",
+        start_reason: "follow_up",
+        end_reason: Some("orphaned_pending"),
+        started: false,
+        ended_at: Some(AFTER_BOOT),
+        run: None,
+    };
+    add_turn(&db, cut("turn-a", "child-job", "child-session")).await;
+    add_turn(&db, cut("turn-b", "child-job-2", "child-session-2")).await;
+
+    assert_eq!(sweep(&db).await.len(), 2, "two children, both told");
+    mark_delivered(&db).await;
+    assert!(sweep(&db).await.is_empty(), "read facts stay quiet");
+
+    add_turn(&db, cut("turn-c", "child-job-3", "child-session-3")).await;
+    assert_eq!(
+        sweep(&db).await,
+        vec!["parent-job".to_string()],
+        "only the new child rouses the parent"
+    );
+    assert_eq!(pushes(&db).await.len(), 3);
+}
+
 // ---------------------------------------------------------------------------
 // Retirement
 // ---------------------------------------------------------------------------
@@ -492,6 +600,33 @@ async fn a_delivered_fact_is_kept_and_only_a_new_episode_wakes_again() {
 // ---------------------------------------------------------------------------
 // Shapes that must not fire
 // ---------------------------------------------------------------------------
+
+/// Saying a resume did not take is false while the resume is still owed: only
+/// the ledger's give-up makes this fact, and a permanent one (the operator
+/// closed the thread, the job was cancelled) tells nobody.
+#[tokio::test]
+async fn only_a_given_up_resume_is_told_and_a_permanent_one_tells_nobody() {
+    let db = migrated_db().await;
+    seed(&db).await;
+    orphan(&db, "turn-e", 2, AFTER_BOOT).await;
+    ungive_up(&db, "turn-e").await;
+    assert!(standing(&db).await.is_empty(), "the resume is still owed");
+    assert!(sweep(&db).await.is_empty());
+
+    give_up(&db, "turn-e", "child-job", "child-session", true).await;
+    assert!(standing(&db).await.is_empty(), "a permanent give-up");
+
+    ungive_up(&db, "turn-e").await;
+    give_up(&db, "turn-e", "child-job", "child-session", false).await;
+    let child = standing(&db).await.remove(0);
+    assert!(
+        child.render(NOW).contains(
+            "Cairn's automatic resume after that restart gave up: nothing could start it"
+        ),
+        "{}",
+        child.render(NOW)
+    );
+}
 #[tokio::test]
 async fn a_message_or_a_wait_on_the_node_holds_the_fact_back() {
     let db = migrated_db().await;

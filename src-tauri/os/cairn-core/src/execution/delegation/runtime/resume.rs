@@ -6,7 +6,10 @@ use crate::storage::{DbResult, LocalDb, RowExt};
 use cairn_common::ids;
 
 use super::common::{block_on, refresh_packet_state, select_optional_text, ParentRunContext};
-use super::operator_park::{any_park_reported, claim_park_report, current_park, OperatorPark};
+use super::operator_park::{
+    any_park_reported, claim_park_report, current_park, mark_parks_delivered,
+    release_own_report_claims, OperatorPark,
+};
 use super::results::{render_task_result, task_artifact_uri, task_result};
 use crate::orchestrator::attention_push::{
     latest_push_fingerprint, push_with_fingerprint, Boundary, Wake,
@@ -333,15 +336,20 @@ async fn owe_packets_by_notice(db: &LocalDb, execution_id: &str, packet_ids: &[S
 /// and the owe after the claims: an owed packet with an untold park is what
 /// lets a notice path tell the parent. A lost claim here is therefore an
 /// anomaly, and logged as one.
+/// Returns the parks it claimed, which the caller marks delivered once the
+/// resume launches and releases if it does not.
 async fn claim_parks_answered_by_resume(
     db: &LocalDb,
     execution_id: &str,
     packets: &[crate::models::DelegatedWorkPacket],
-) {
+) -> Vec<String> {
     let mut parked = Vec::new();
+    let mut claimed = Vec::new();
     for packet in packets {
         if let Some(park) = packet_park(db, packet).await {
-            if !claim_park_report(db, &park.id).await {
+            if claim_park_report(db, &park.id).await {
+                claimed.push(park.id.clone());
+            } else {
                 log::error!(
                     "Task park {} of packet {} was reported by another path after this resume \
                      claimed its parent's dependency boundary; the parent may be told twice",
@@ -353,6 +361,7 @@ async fn claim_parks_answered_by_resume(
         }
     }
     owe_packets_by_notice(db, execution_id, &parked).await;
+    claimed
 }
 
 /// A settled packet's result as its parent receives it, through the same
@@ -486,6 +495,86 @@ struct TaskToolResultDelivery {
     is_error: bool,
 }
 
+/// The parent jobs whose resume a path of this process is delivering right
+/// now, from before it claims the parent's `dependency_unblock` marker until
+/// its launch returns.
+///
+/// A marker that heads its job unlaunched (`resume_owed`) and is absent here
+/// is owned by nobody alive: its process died, or its delivery failed before
+/// launching. That is how [`resume_stranded_markers`] tells an orphan from a
+/// claim in flight, with no clock. In memory and RAII-released for the reason
+/// launch claims are: it cannot outlive the process that holds it.
+#[derive(Debug, Clone, Default)]
+pub struct ParentResumesInFlight {
+    entries: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+    /// Fails the next resume this orchestrator prepares, once.
+    #[cfg(test)]
+    fail_next_prepare: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ParentResumesInFlight {
+    fn entries(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, usize>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Make the next resume this orchestrator prepares fail, once.
+    #[cfg(test)]
+    pub(crate) fn fail_next_prepare(&self) {
+        self.fail_next_prepare
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn take_injected_prepare_failure(&self) -> bool {
+        self.fail_next_prepare
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Record a delivery to `parent_job_id`, alongside any other.
+    fn begin(&self, parent_job_id: &str) -> InFlightResume {
+        *self.entries().entry(parent_job_id.to_string()).or_default() += 1;
+        InFlightResume {
+            set: self.clone(),
+            parent_job_id: parent_job_id.to_string(),
+        }
+    }
+
+    /// Record a delivery to `parent_job_id` only if none is in flight.
+    fn begin_alone(&self, parent_job_id: &str) -> Option<InFlightResume> {
+        let mut entries = self.entries();
+        if entries.get(parent_job_id).is_some_and(|count| *count > 0) {
+            return None;
+        }
+        entries.insert(parent_job_id.to_string(), 1);
+        drop(entries);
+        Some(InFlightResume {
+            set: self.clone(),
+            parent_job_id: parent_job_id.to_string(),
+        })
+    }
+}
+
+/// One delivery in [`ParentResumesInFlight`], released when dropped.
+#[derive(Debug)]
+struct InFlightResume {
+    set: ParentResumesInFlight,
+    parent_job_id: String,
+}
+
+impl Drop for InFlightResume {
+    fn drop(&mut self) {
+        let mut entries = self.set.entries();
+        if let Some(count) = entries.get_mut(&self.parent_job_id) {
+            *count -= 1;
+            if *count == 0 {
+                entries.remove(&self.parent_job_id);
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct TaskResumeDelivery {
     parent_job_id: String,
@@ -494,6 +583,10 @@ struct TaskResumeDelivery {
     marker_turn_id: String,
     message: String,
     tool_results: Vec<TaskToolResultDelivery>,
+    /// Parks this resume claimed: delivered once it launches, released if not.
+    claimed_parks: Vec<String>,
+    /// Held until the launch returns.
+    _in_flight: InFlightResume,
 }
 
 /// What a settled delegated task should trigger on its spawning parent.
@@ -630,16 +723,20 @@ async fn notify_spawner_of_task_completion(
         (Wake::Passive, format!("progress:{settled_count}/{total}"))
     };
 
-    if let Some(Some(prev)) = latest_push_fingerprint(db, &recipient, &key)
-        .await
-        .map_err(|e| e.to_string())?
-    {
-        if prev == fingerprint {
-            return Ok(None);
+    let previous = match latest_push_fingerprint(db, &recipient, &key).await {
+        Ok(previous) => previous,
+        Err(error) => {
+            release_own_report_claims(db, &parks).await;
+            return Err(error.to_string());
         }
+    };
+    if previous.flatten().as_deref() == Some(fingerprint.as_str()) {
+        // The same notice is already persisted: the parks it names are told.
+        mark_parks_delivered(db, &parks).await;
+        return Ok(None);
     }
 
-    let (_, effective) = push_with_fingerprint(
+    let pushed = push_with_fingerprint(
         db,
         &recipient,
         &content_ref,
@@ -648,8 +745,16 @@ async fn notify_spawner_of_task_completion(
         &key,
         Some(&fingerprint),
     )
-    .await
-    .map_err(|e| e.to_string())?;
+    .await;
+    let (_, effective) = match pushed {
+        Ok(pushed) => pushed,
+        Err(error) => {
+            // Give the claims back so another path can still answer.
+            release_own_report_claims(db, &parks).await;
+            return Err(error.to_string());
+        }
+    };
+    mark_parks_delivered(db, &parks).await;
 
     Ok(Some(TaskCompletionOutcome::Notify {
         recipient,
@@ -1058,7 +1163,7 @@ pub fn resume_suspended_parent_after_task_completion(
     orch: &Orchestrator,
     child_job_id: &str,
 ) -> Result<(), String> {
-    resume_parent_after_task_settled(orch, child_job_id, ResumeMode::Live)
+    resume_parent_after_task_settled(orch, child_job_id, ResumeMode::Live, None)
 }
 
 /// Deliver a task that a boot repair just settled to the parent that spawned it,
@@ -1076,13 +1181,200 @@ pub fn resume_parked_parent_after_repair(
     orch: &Orchestrator,
     child_job_id: &str,
 ) -> Result<(), String> {
-    resume_parent_after_task_settled(orch, child_job_id, ResumeMode::Repair)
+    resume_parent_after_task_settled(orch, child_job_id, ResumeMode::Repair, None)
+}
+
+/// Launch the resume of every parent whose `dependency_unblock` marker heads
+/// its job unlaunched with no live delivery behind it, and return how many it
+/// asked to resume.
+///
+/// The marker is the durable record that the parent's resume is owed (see
+/// [`claim_dependency_unblock`]), and the claim that commits it comes before
+/// the delivery is prepared and launched. A process that dies in between, or a
+/// delivery whose preparation fails, leaves the marker heading the job with no
+/// run, and nothing else answers that parent: the marker fences every later
+/// claim, and a notice owed for the batch defers to it. Which markers have no
+/// live delivery is read from [`ParentResumesInFlight`] and this host's launch
+/// claims, never from a clock; one a hold rests on is owed by that hold. Each
+/// is adopted rather than re-claimed, through the same delivery as a repaired
+/// completion ([`ResumeMode::Repair`]): the results lead with their
+/// delayed-delivery notice, a park a dead process claimed is claimed over, and
+/// a tool result already stored is not stored twice. A failed adoption leaves
+/// the marker owed for the next pass.
+///
+/// Runs on a blocking thread, at boot from the restart-resume obligation and on
+/// every process sweep once startup recovery is ready; with nothing owed it is
+/// one seek over the resting jobs.
+pub fn resume_stranded_markers(orch: &Orchestrator) -> usize {
+    if !orch.startup_readiness.is_ready() {
+        return 0;
+    }
+    let stranded = block_on({
+        let db = orch.db.local.clone();
+        async move {
+            db.query_all(
+                "SELECT j.id, m.id, MIN(p.result_artifact_job_id)
+                   FROM jobs j
+                   JOIN turns m ON m.id = j.current_turn_id
+                   JOIN delegated_packets p
+                     ON p.execution_id = j.execution_id
+                    AND p.parent_job_id = j.id AND p.parent_turn_id = m.predecessor_id
+                  WHERE j.status IN ('pending', 'running', 'blocked', 'idle')
+                    AND j.head_turn = 'resume_owed'
+                    AND m.state = 'complete' AND m.start_reason = 'dependency_unblock'
+                    AND m.run_id IS NULL AND m.end_reason IS NULL
+                    AND p.result_artifact_job_id IS NOT NULL
+                    AND COALESCE(json_extract(p.spec, '$.background'), 0) = 0
+                    AND NOT EXISTS (SELECT 1 FROM provider_limit_holds h
+                                     WHERE h.job_id = j.id AND h.state = 'active'
+                                       AND h.turn_id = m.id)
+                  GROUP BY j.id, m.id, json_extract(p.spec, '$.origin')",
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+            )
+            .await
+            .map_err(|e| e.to_string())
+        }
+    });
+    let stranded = match stranded {
+        Ok(stranded) => stranded,
+        Err(error) => {
+            log::warn!("Could not read resume markers a dead process left unlaunched: {error}");
+            return 0;
+        }
+    };
+    let launching = orch.claimed_launch_job_ids();
+    let mut asked = 0;
+    for (parent_job_id, marker, child_job_id) in stranded {
+        if launching.contains(&parent_job_id) {
+            continue;
+        }
+        let Some(_alone) = orch.parent_resumes_in_flight.begin_alone(&parent_job_id) else {
+            continue;
+        };
+        log::info!(
+            "Resume marker {marker} heads job {parent_job_id} unlaunched with no delivery in \
+             flight; resuming the parent through task {child_job_id}"
+        );
+        asked += 1;
+        if let Err(error) = resume_parent_after_task_settled(
+            orch,
+            &child_job_id,
+            ResumeMode::Repair,
+            Some(marker.clone()),
+        ) {
+            log::warn!("Could not resume the parent stranded on marker {marker}: {error}");
+        }
+    }
+    asked
+}
+
+/// Whether `marker` is still a `dependency_unblock` marker owed a resume on
+/// `anchor`: it heads `parent_job_id`, follows the anchor, has neither a run
+/// nor an end reason, and no hold owes it instead.
+async fn marker_still_owed(
+    db: &LocalDb,
+    parent_job_id: &str,
+    anchor: &str,
+    marker: &str,
+) -> Result<bool, String> {
+    db.query_opt(
+        "SELECT 1 FROM jobs j JOIN turns m ON m.id = j.current_turn_id
+          WHERE j.id = ?1 AND m.id = ?2 AND m.predecessor_id = ?3
+            AND m.state = 'complete' AND m.start_reason = 'dependency_unblock'
+            AND m.run_id IS NULL AND m.end_reason IS NULL
+            AND NOT EXISTS (SELECT 1 FROM provider_limit_holds h
+                             WHERE h.job_id = j.id AND h.state = 'active' AND h.turn_id = m.id)",
+        (
+            parent_job_id.to_string(),
+            marker.to_string(),
+            anchor.to_string(),
+        ),
+        |row| row.i64(0),
+    )
+    .await
+    .map(|row| row.is_some())
+    .map_err(|e| format!("Failed to read resume marker {marker}: {e}"))
+}
+
+/// Whether the tool result answering `tool_use_id` of `run_id` is already
+/// stored, as a process that died before launching the resume may have left it.
+async fn tool_result_stored(db: &LocalDb, run_id: &str, tool_use_id: &str) -> bool {
+    db.query_opt(
+        "SELECT 1 FROM events WHERE run_id = ?1 AND event_type = 'tool_result'
+            AND json_extract(data, '$.toolUseId') = ?2 LIMIT 1",
+        (run_id.to_string(), tool_use_id.to_string()),
+        |row| row.i64(0),
+    )
+    .await
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+/// The resume message and the tool results that answer the spawning calls,
+/// rendered from the settled batch.
+async fn prepare_resume(
+    db: &std::sync::Arc<LocalDb>,
+    parent_job_id: &str,
+    parent_turn_id: &str,
+    grouped_packets: Vec<crate::models::DelegatedWorkPacket>,
+    mode: ResumeMode,
+) -> Result<(String, Vec<TaskToolResultDelivery>), String> {
+    let rendered_packets = render_delegated_results(db, grouped_packets, mode).await?;
+
+    let full_combined = format_delegated_resume_message(&rendered_packets);
+    let session_id = select_optional_text(
+        db,
+        "SELECT current_session_id FROM jobs WHERE id = ?1",
+        parent_job_id,
+    )
+    .await
+    .map_err(|e| format!("Failed to load parent session: {}", e))?;
+    let origin_run_id =
+        select_optional_text(db, "SELECT run_id FROM turns WHERE id = ?1", parent_turn_id)
+            .await
+            .map_err(|e| format!("Failed to load anchor turn run: {}", e))?;
+    let origin_run_id = if origin_run_id.is_some() {
+        origin_run_id
+    } else if let Some(session_id) = session_id.as_deref() {
+        select_optional_text(
+            db,
+            "SELECT id FROM runs WHERE session_id = ?1 ORDER BY created_at DESC LIMIT 1",
+            session_id,
+        )
+        .await
+        .map_err(|e| format!("Failed to load latest session run: {}", e))?
+    } else {
+        None
+    };
+
+    let mut stopped = Vec::new();
+    for (packet, _) in &rendered_packets {
+        if let Some(job_id) = packet.result_artifact_job_id.as_deref() {
+            if super::spawner_stop::task_stop_record(db, job_id)
+                .await
+                .is_some()
+            {
+                stopped.push(packet.id.clone());
+            }
+        }
+    }
+    let tool_results = match (origin_run_id.as_deref(), session_id.as_deref()) {
+        (Some(run_id), Some(session_id)) => {
+            task_tool_result_deliveries(run_id, session_id, &rendered_packets, &stopped)
+                .unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
+    Ok((full_combined, tool_results))
 }
 
 fn resume_parent_after_task_settled(
     orch: &Orchestrator,
     child_job_id: &str,
     mode: ResumeMode,
+    stranded_marker: Option<String>,
 ) -> Result<(), String> {
     let db = {
         let dbs = orch.db.clone();
@@ -1094,6 +1386,7 @@ fn resume_parent_after_task_settled(
         })?
     };
     let child_job_id = child_job_id.to_string();
+    let in_flight = orch.parent_resumes_in_flight.clone();
     let resume = block_on({
         let db = db.clone();
         async move {
@@ -1179,10 +1472,25 @@ fn resume_parent_after_task_settled(
             };
             // Publish an already-claimed marker only after every sibling is
             // terminal. Exactly one concurrent completion can replace the anchor.
-            let Some(marker_turn_id) =
-                claim_dependency_unblock(&db, &refreshed_packet.parent_job_id, parent_turn_id)
-                    .await?
-            else {
+            // A marker a dead process committed is adopted instead, while it is
+            // still owed. The delivery is in flight from before the claim, so a
+            // marker this path commits is never read as stranded.
+            let in_flight = in_flight.begin(&refreshed_packet.parent_job_id);
+            let marker = match stranded_marker.as_deref() {
+                Some(marker) => {
+                    marker_still_owed(&db, &refreshed_packet.parent_job_id, parent_turn_id, marker)
+                        .await?
+                        .then(|| marker.to_string())
+                }
+                None => {
+                    claim_dependency_unblock(&db, &refreshed_packet.parent_job_id, parent_turn_id)
+                        .await?
+                }
+            };
+            let Some(marker_turn_id) = marker else {
+                if stranded_marker.is_some() {
+                    return Ok(None);
+                }
                 // No parked anchor to resume. A live completion of a batch the
                 // spawning call did not answer still reaches the parent; a
                 // repair wakes only a parent parked on the anchor.
@@ -1197,7 +1505,7 @@ fn resume_parent_after_task_settled(
                         park_reported |= any_park_reported(&db, job_id).await;
                     }
                     if let Some(park) = packet_park(&db, packet).await {
-                        if park.reported_at.is_none() {
+                        if park.claimable() {
                             untold_parks.push(park.id);
                         }
                     }
@@ -1231,63 +1539,41 @@ fn resume_parent_after_task_settled(
             };
 
             grouped_packets.sort_by_key(|packet| (packet.task_index, packet.created_at));
-            claim_parks_answered_by_resume(&db, &execution_id, &grouped_packets).await;
-            let rendered_packets = render_delegated_results(&db, grouped_packets, mode).await?;
-
-            let full_combined = format_delegated_resume_message(&rendered_packets);
-            let session_id = select_optional_text(
+            let claimed_parks =
+                claim_parks_answered_by_resume(&db, &execution_id, &grouped_packets).await;
+            let prepared = prepare_resume(
                 &db,
-                "SELECT current_session_id FROM jobs WHERE id = ?1",
                 &refreshed_packet.parent_job_id,
-            )
-            .await
-            .map_err(|e| format!("Failed to load parent session: {}", e))?;
-            let origin_run_id = select_optional_text(
-                &db,
-                "SELECT run_id FROM turns WHERE id = ?1",
                 parent_turn_id,
+                grouped_packets,
+                mode,
             )
-            .await
-            .map_err(|e| format!("Failed to load anchor turn run: {}", e))?;
-            let origin_run_id = if origin_run_id.is_some() {
-                origin_run_id
-            } else if let Some(session_id) = session_id.as_deref() {
-                select_optional_text(
-                    &db,
-                    "SELECT id FROM runs WHERE session_id = ?1 ORDER BY created_at DESC LIMIT 1",
-                    session_id,
-                )
-                .await
-                .map_err(|e| format!("Failed to load latest session run: {}", e))?
+            .await;
+            #[cfg(test)]
+            let prepared = if in_flight.set.take_injected_prepare_failure() {
+                Err("injected prepare failure".to_string())
             } else {
-                None
+                prepared
             };
-
-            let mut stopped = Vec::new();
-            for (packet, _) in &rendered_packets {
-                if let Some(job_id) = packet.result_artifact_job_id.as_deref() {
-                    if super::spawner_stop::task_stop_record(&db, job_id)
-                        .await
-                        .is_some()
-                    {
-                        stopped.push(packet.id.clone());
-                    }
+            let (message, tool_results) = match prepared {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    // Nothing launches now. The parks go back to any path; the
+                    // marker stays owed, and once this delivery leaves the
+                    // in-flight set the next process sweep adopts it.
+                    release_own_report_claims(&db, &claimed_parks).await;
+                    return Err(error);
                 }
-            }
-            let tool_results = match (origin_run_id.as_deref(), session_id.as_deref()) {
-                (Some(run_id), Some(session_id)) => {
-                    task_tool_result_deliveries(run_id, session_id, &rendered_packets, &stopped)
-                        .unwrap_or_default()
-                }
-                _ => Vec::new(),
             };
 
             Ok(Some(TaskCompletionOutcome::Resume(TaskResumeDelivery {
                 parent_job_id: refreshed_packet.parent_job_id,
                 parent_turn_id: parent_turn_id.to_string(),
                 marker_turn_id,
-                message: full_combined,
+                message,
                 tool_results,
+                claimed_parks,
+                _in_flight: in_flight,
             })))
         }
     })?;
@@ -1318,6 +1604,18 @@ fn resume_parent_after_task_settled(
     if suppress_user_event {
         let now = chrono::Utc::now().timestamp() as i32;
         for tool_result in &resume.tool_results {
+            let stored = block_on({
+                let (db, run, tool) = (
+                    db.clone(),
+                    tool_result.run_id.clone(),
+                    tool_result.tool_use_id.clone(),
+                );
+                async move { Ok::<_, String>(tool_result_stored(&db, &run, &tool).await) }
+            })
+            .unwrap_or(false);
+            if stored {
+                continue;
+            }
             if let Err(e) = crate::execution::jobs::store_blocking_write_result_with_resolution(
                 orch,
                 &tool_result.run_id,
@@ -1354,6 +1652,18 @@ fn resume_parent_after_task_settled(
         None,
         resume_context,
     );
+    if !resume.claimed_parks.is_empty() {
+        let (db, parks, ok) = (db.clone(), resume.claimed_parks.clone(), launched.is_ok());
+        block_on(async move {
+            if ok {
+                mark_parks_delivered(&db, &parks).await;
+            } else {
+                release_own_report_claims(&db, &parks).await;
+            }
+            Ok::<_, String>(())
+        })
+        .ok();
+    }
     if let Err(error) = &launched {
         let released = block_on({
             let (db, job, marker) = (

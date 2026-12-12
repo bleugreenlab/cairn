@@ -831,7 +831,7 @@ impl OrchestratorBuilder {
             startup_readiness: self.startup_readiness,
             host_network: self.host_network,
             start_attempts: Arc::default(),
-            restart_resume_pass_over: Arc::default(),
+            restart_resume_boot_pass_over: Arc::default(),
             fleet,
             object_plane: Arc::new(crate::orchestrator::object_plane::ObjectPlaneState::default()),
             permission_responses: self.permission_responses,
@@ -908,6 +908,7 @@ impl OrchestratorBuilder {
             call_settlement_locks: Arc::new(Mutex::new(HashMap::new())),
             terminal_completion_claims: Arc::new(Mutex::new(HashMap::new())),
             job_launch_claims: Arc::new(Mutex::new(HashMap::new())),
+            parent_resumes_in_flight: Default::default(),
             jj_store_locks: Arc::new(Mutex::new(HashMap::new())),
             backups: Arc::new(crate::backup::BackupService::new()),
             jj_store_lock_metrics: Arc::new(Mutex::new(HashMap::new())),
@@ -1600,10 +1601,11 @@ pub struct Orchestrator {
     /// whether its input reached the provider. See
     /// [`crate::backends::start_attempt`].
     pub(crate) start_attempts: Arc<crate::backends::start_attempt::StartAttempts>,
-    /// Whether this process's boot resume pass has finished, however it
-    /// finished. It never reopens. A host that runs no pass never sets it, so it
-    /// never reports a resume as having not taken.
-    restart_resume_pass_over: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether this process's boot restart-resume pass has finished, however
+    /// it finished. It never reopens, and a host that runs no pass never sets
+    /// it. Sweeps that would misread work the boot pass continues (an answer
+    /// recorded before the restart, a stranded marker) wait for it.
+    restart_resume_boot_pass_over: Arc<std::sync::atomic::AtomicBool>,
 
     // === Broadcast channels for cross-component communication ===
     /// Permission response broadcast: (request_id, response_json)
@@ -2008,6 +2010,10 @@ pub struct Orchestrator {
     /// process holding it, and unwinding drops it, so no crash or panic can
     /// leave a job permanently unable to resume the way a durable marker could.
     job_launch_claims: Arc<Mutex<HashMap<String, String>>>,
+    /// Parent jobs whose task-settled resume this process is delivering
+    /// (`execution::delegation::runtime::resume::ParentResumesInFlight`).
+    pub(crate) parent_resumes_in_flight:
+        crate::execution::delegation::runtime::resume::ParentResumesInFlight,
 
     /// Per-store locks serializing base-advance reconcile and merge-fold
     /// mutations on a shared jj project store, keyed by the store directory.
@@ -3980,23 +3986,60 @@ impl Orchestrator {
         crate::mcp::handlers::durable_suspend::reconcile(self).await;
     }
 
-    /// Resume, once, each job whose turn this boot's stale-run sweep settled
-    /// because the host serving it is gone. Blocking; the transport runs it
-    /// detached once the MCP callback gateway is ready, because every resumed
-    /// agent calls straight back through that gateway. See
-    /// [`crate::runs::queries::resume_jobs_interrupted_by_restart`].
-    pub fn resume_jobs_interrupted_by_restart(&self) -> crate::runs::queries::RestartResumeSummary {
-        crate::runs::queries::resume_jobs_interrupted_by_restart(self, self.boot_at)
-    }
-
-    pub(crate) fn restart_resume_pass_over(&self) -> bool {
-        self.restart_resume_pass_over
+    pub(crate) fn restart_resume_boot_pass_over(&self) -> bool {
+        self.restart_resume_boot_pass_over
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub(crate) fn mark_restart_resume_pass_over(&self) {
-        self.restart_resume_pass_over
+    pub(crate) fn mark_restart_resume_boot_pass_over(&self) {
+        self.restart_resume_boot_pass_over
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Own the restart-resume obligation for this host's lifetime: one boot
+    /// pass, which also launches message replacements the restart left
+    /// installed, then one pass every [`PROCESS_SWEEP_INTERVAL_SECS`], which
+    /// retries refused resumes within their bound and gives up the rest. See
+    /// [`crate::runs::queries::resume_owed_restart_turns`].
+    ///
+    /// The transport spawns it on execution hosts once startup recovery is
+    /// ready, because every resumed agent calls straight back through the MCP
+    /// gateway. A pass before readiness records nothing, so the bound starts
+    /// only when an attempt can take. With nothing owed a pass is one seek over
+    /// the resting jobs and reads no events.
+    pub fn spawn_restart_resume_obligation(&self) -> tokio::task::JoinHandle<()> {
+        let orch = self.clone();
+        cairn_common::task::spawn(async move {
+            let boot = orch.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                crate::runs::queries::resume_jobs_interrupted_by_restart(
+                    &boot,
+                    chrono::Utc::now().timestamp(),
+                )
+            })
+            .await
+            {
+                log::warn!("Boot resume of restart-interrupted jobs did not complete: {error}");
+            }
+            let mut interval =
+                tokio::time::interval(std::time::Duration::from_secs(PROCESS_SWEEP_INTERVAL_SECS));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let pass = orch.clone();
+                if let Err(error) = tokio::task::spawn_blocking(move || {
+                    crate::runs::queries::resume_owed_restart_turns(
+                        &pass,
+                        chrono::Utc::now().timestamp(),
+                    )
+                })
+                .await
+                {
+                    log::warn!("Restart resume pass did not complete: {error}");
+                }
+            }
+        })
     }
 
     pub async fn redispatch_crashed_workflows(&self) {
@@ -4522,6 +4565,9 @@ impl Orchestrator {
                     // only thing that can continue it is continued on that
                     // process rather than evicted out from under it.
                     crate::orchestrator::lifecycle::sweep_unowned_running(&orch);
+                    // A parent resume owed by a marker no live delivery holds:
+                    // its process died, or its delivery failed to prepare.
+                    crate::execution::delegation::runtime::resume::resume_stranded_markers(&orch);
                     crate::orchestrator::lifecycle::sweep_process_lifetimes(&orch);
                     orch.collect_warm(crate::agent_process::gc::SpawnRoom::None);
                     // Detached: its census and teardowns never delay the

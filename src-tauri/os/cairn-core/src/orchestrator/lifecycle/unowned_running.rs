@@ -16,6 +16,18 @@
 //! job. Boot recovery owns a host restart and watchdog recovery owns provider
 //! silence. This module owns what is left.
 //!
+//! ## Running with nothing behind it
+//!
+//! A job can read `running` only because a writer never finished re-deriving
+//! it: a shutdown cut off between settling a turn and re-deriving its job
+//! (cairn/9067), or an execution sweep owed when the runner stopped. Its head
+//! ended, and no run, turn or wait is behind it
+//! (`runs::queries::RUNNING_WITH_NOTHING_BEHIND_SQL`). Boot reconciliation
+//! re-derives those, and each sweep here re-derives any it finds past the
+//! grace, through the execution's sweep. A restart-cut job then reads Pending
+//! or Idle and the restart resume (`runs::queries::resume_owed_restart_turns`)
+//! owns it; a job the projection still derives `running` is this module's.
+//!
 //! ## Liveness is read, not inferred
 //!
 //! What happens depends on whether the provider behind the job's session is
@@ -560,6 +572,9 @@ async fn withdraw_settled(db: &LocalDb, reported: &HashSet<String>) -> Result<us
 /// What one pass did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct UnownedSweep {
+    /// Jobs that read `running` with nothing behind them and that the
+    /// re-derivation moved off `running`.
+    pub(crate) rederived: Vec<String>,
     pub(crate) resumed: Vec<String>,
     /// Each reported job, with the watchers its fact roused.
     pub(crate) reported: Vec<(String, Vec<String>)>,
@@ -573,13 +588,17 @@ pub(crate) fn sweep_unowned_running_in(
     db: &Arc<LocalDb>,
     now: i64,
 ) -> Result<UnownedSweep, String> {
+    let rederived = rederive_running_with_nothing_behind(orch, db, now)?;
     let found = run_db_blocking({
         let processes = orch.process_state.clone();
         let db = db.clone();
         let claimed = orch.claimed_launch_job_ids();
         move || async move { unowned_jobs(&processes, &db, &claimed, now).await }
     })?;
-    let mut sweep = UnownedSweep::default();
+    let mut sweep = UnownedSweep {
+        rederived,
+        ..UnownedSweep::default()
+    };
     let mut reported_keys = HashSet::new();
     for job in &found {
         match &job.decision {
@@ -634,6 +653,56 @@ pub(crate) fn sweep_unowned_running_in(
         orch.notifier.emit_change("attention_pushes");
     }
     Ok(sweep)
+}
+
+/// Re-derive every job that reads `running` with nothing behind it and whose
+/// head ended more than [`UNOWNED_GRACE_SECS`] ago, through its execution's
+/// sweep. A job with a launch in flight is left to that launch. Returns the
+/// jobs whose status the re-derivation changed.
+fn rederive_running_with_nothing_behind(
+    orch: &Orchestrator,
+    db: &Arc<LocalDb>,
+    now: i64,
+) -> Result<Vec<String>, String> {
+    let found = run_db_blocking({
+        let db = db.clone();
+        move || async move {
+            crate::runs::queries::jobs_running_with_nothing_behind(&db, now - UNOWNED_GRACE_SECS)
+                .await
+        }
+    })?;
+    let claimed = orch.claimed_launch_job_ids();
+    let found: Vec<_> = found
+        .into_iter()
+        .filter(|(job_id, _)| !claimed.contains(job_id))
+        .collect();
+    if found.is_empty() {
+        return Ok(Vec::new());
+    }
+    let swept =
+        crate::runs::queries::rederive_through_execution_sweeps(orch, found, &mut HashSet::new());
+    let mut changed = Vec::new();
+    for job_id in swept {
+        let status = run_db_blocking({
+            let db = db.clone();
+            let job_id = job_id.clone();
+            move || async move {
+                db.query_opt_text("SELECT status FROM jobs WHERE id = ?1", (job_id,))
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+        })?;
+        if status.as_deref() != Some("running") {
+            log::info!(
+                "re-derived job {}: it read running with its head turn ended and nothing behind \
+                 it, and now reads {}",
+                &job_id[..job_id.len().min(8)],
+                status.as_deref().unwrap_or("nothing")
+            );
+            changed.push(job_id);
+        }
+    }
+    Ok(changed)
 }
 
 /// The periodic pass, over this host's private database.

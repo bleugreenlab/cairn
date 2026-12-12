@@ -503,7 +503,7 @@ pub(crate) async fn record_stranded_yields(
 /// restart resume has had its chance, the same scope and gate as the other
 /// stranded-work sweeps. Observation only.
 pub(crate) async fn sweep_stranded_yields(orch: &Orchestrator) -> usize {
-    if !orch.restart_resume_pass_over() {
+    if !orch.restart_resume_boot_pass_over() {
         return 0;
     }
     let now = chrono::Utc::now().timestamp();

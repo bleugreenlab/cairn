@@ -1,5 +1,5 @@
-//! Parent attention for a child whose turn a host restart cancelled and whose
-//! one automatic resume did not take.
+//! Who is told when a host restart cut a job's turn and the automatic resume
+//! gave up, and the parent-facing fact for a child issue's node.
 //!
 //! ## The failure this names
 //!
@@ -9,30 +9,38 @@
 //! running, and the work sat invisible until someone happened to message the
 //! node twenty-four days later. Its parent coordinator heard nothing.
 //!
-//! The boot resume (`runs::queries::resume_jobs_interrupted_by_restart`) now
-//! closes most of that, and it runs exactly once. What it leaves open is the
-//! case where that one attempt does not take. Nobody hears about that, and this
-//! module is the fact that says so.
+//! The restart resume (`runs::queries::resume_owed_restart_turns`) now owns that
+//! turn as an obligation, retried within a bound and recorded on the turn. What
+//! it leaves open is the obligation it gives up, and
+//! [`tell_restart_resume_given_up`] tells exactly one party about each, chosen
+//! by the job's shape:
+//!
+//! - a child issue's own node: its parent's watchers, through this module's
+//!   `child-unresumed:` fact;
+//! - a sub-agent task: the spawner waiting on it, through the task park
+//!   (`execution::delegation::runtime::operator_park`);
+//! - a top-level node or a thread session: the operator, through the
+//!   launch-refused entry.
+//!
+//! A permanent refusal (the thread was closed, the job cancelled, the
+//! execution superseded) tells nobody: whoever did that already knows.
 //!
 //! ## The predicate is durable rows, not the resume's outcome
 //!
-//! A resume can fail in three ways: refused after it minted a turn, which leaves
-//! a cancelled `launch_refused` row; refused before minting, which leaves only a
-//! log line; or never attempted at all, by a pass that skipped selection or a
-//! host that predates the resume. Only the first is visible in the resume's
-//! summary, and that summary is discarded anyway. All three leave the same row
-//! shape: the job's latest work turn, not counting refused launches, is still
-//! the one the restart cancelled. Keying on that shape covers them with one rule,
-//! holds across any number of boots, and is what a later successful turn retires
-//! on its own.
+//! The fact stands while the child's latest work turn, not counting refused
+//! launches, is still the one the restart cut, and that turn carries a
+//! non-permanent `system:restart_resume_given_up` event. Both are rows, so the
+//! fact holds across any number of boots, needs nothing in memory to say the
+//! resume has had its chance, and is retired on its own by a later turn.
 //!
-//! ## The sweep waits for this process's pass
+//! ## One wake per parent
 //!
-//! Saying a resume did not take is false until the resume has had its chance, so
-//! the sweep does nothing at all before the pass has finished. A turn an earlier
-//! boot settled waits the same few seconds, which costs nothing and keeps one
-//! rule. A host that runs no pass, such as an inert server, resumes nothing and so
-//! has nothing to report.
+//! Each child node keeps its own push, keyed by the node's URI, because a
+//! parent's mute of a child is matched against that suffix
+//! (`cairn_attention::push::CHILD_UNRESUMED_PUSH_PREFIX`). A restart gives up
+//! its obligations together, a bound after its boot, so one sweep finds them
+//! together: it rouses each recipient once, and delivery renders every pending
+//! push into one block.
 //!
 //! ## Its own question about motion
 //!
@@ -60,9 +68,9 @@
 //! ## Observation, never authorization
 //!
 //! Nothing here writes to the child's job, turns, sessions or runs. The resume
-//! has had its one attempt, and a second mechanism starting turns from a
-//! different vantage point would be a retry loop nobody budgeted. The parent is
-//! told, and the parent decides whether to resume, replace or close.
+//! has spent its bound, and a second mechanism starting turns from a different
+//! vantage point would be a retry loop nobody budgeted. The parent is told, and
+//! the parent decides whether to resume, replace or close.
 
 use std::collections::HashSet;
 
@@ -126,6 +134,8 @@ pub(crate) struct UnresumedChild {
     pub(crate) refusals: Refusals,
     /// Active resume hold identity and its live release description.
     pub(crate) resume_hold: Option<(String, String)>,
+    /// Why the restart resume gave up, from its ledger.
+    pub(crate) given_up_reason: String,
 }
 
 impl UnresumedChild {
@@ -154,8 +164,11 @@ impl UnresumedChild {
                 self.node_uri, self.issue_uri, self.turn_sentence(now),
             );
         }
+        // One line, the child's address first, so a block of several reads as a
+        // list; delivery does not yet group pushes of one kind under a shared
+        // instruction.
         let mut out = format!(
-            "Child `{}` has unfinished work that nothing is running, and {} is still open.\n\n{} {}",
+            "`{}` ({} still open): nothing is running its unfinished work. {} {}",
             self.node_uri,
             self.issue_uri,
             self.turn_sentence(now),
@@ -177,10 +190,7 @@ impl UnresumedChild {
                     .unwrap_or_default(),
             ));
         }
-        out.push_str(
-            "\n\nThe work is resumable, and nothing will resume it automatically: send the node \
-             a message to continue it, or replace or close the child.",
-        );
+        out.push_str(" Message it to continue it, or replace or close it.");
         out
     }
 
@@ -203,14 +213,17 @@ impl UnresumedChild {
     }
 
     fn resume_sentence(&self, now: i64) -> String {
-        const LEAD: &str = "The one automatic resume after that restart did not take";
+        let lead = format!(
+            "Cairn's automatic resume after that restart gave up: {}",
+            self.given_up_reason
+        );
         match (self.refusals.count, self.refusals.newest_at) {
             (count, Some(newest_at)) if count > 0 => format!(
-                "{LEAD} ({count} refused launch{} since; the newest {}).",
+                "{lead} ({count} refused launch{} since; the newest {}).",
                 if count == 1 { "" } else { "es" },
                 crate::clock::host().age(newest_at, now),
             ),
-            _ => format!("{LEAD}: no resume turn was ever minted."),
+            _ => format!("{lead}."),
         }
     }
 }
@@ -402,9 +415,8 @@ struct Candidate {
     node_uri: String,
 }
 
-/// Every child node in `db` whose restart cancelled its turn and which nothing is
-/// moving. Whether the resume has had its chance is the callers' gate, since it is
-/// one fact about this process and not a row.
+/// Every child node in `db` whose restart cut its turn, whose restart resume
+/// gave up, and which nothing is moving.
 ///
 /// `claimed` is the set of jobs with a launch in flight, which is held in memory
 /// and so is passed in rather than read here.
@@ -443,8 +455,11 @@ pub(crate) async fn unresumed_children(
 ///
 /// 1. **The job is not over.** Its parent hears about a terminal job through the
 ///    resolution path.
-/// 2. **Its latest work turn is the one the restart cancelled.**
-/// 3. **Nothing is moving it** ([`in_motion`]).
+/// 2. **Its latest work turn is the one the restart cut.**
+/// 3. **The restart resume gave up on that turn**, for a reason that was not
+///    permanent (its ledger says so), or a resume hold owns it, which is told
+///    passively as held.
+/// 4. **Nothing is moving it** ([`in_motion`]).
 async fn evaluate(
     db: &LocalDb,
     candidate: Candidate,
@@ -456,9 +471,13 @@ async fn evaluate(
     let Some(episode) = episode_turn(db, &candidate.job_id).await? else {
         return Ok(None);
     };
-    if !episode.is_restart_cancelled() || in_motion(db, &candidate.job_id, claimed).await? {
+    if !episode.is_restart_cancelled() {
         return Ok(None);
     }
+    let given_up = crate::runs::queries::resume_ledger(db, &episode.turn_id)
+        .await?
+        .given_up
+        .filter(|given_up| !given_up.permanent);
     let resume_hold = crate::orchestrator::wakes::active_supply_hold(db, &candidate.job_id)
         .await?
         .filter(|hold| hold.kind == crate::orchestrator::wakes::HoldKind::Resume)
@@ -493,6 +512,14 @@ async fn evaluate(
             };
             (hold.id, description)
         });
+    // A standing resume hold owns the continuation, so the parent hears it
+    // passively as held; otherwise only the ledger's give-up is a fact.
+    if given_up.is_none() && resume_hold.is_none() {
+        return Ok(None);
+    }
+    if in_motion(db, &candidate.job_id, claimed).await? {
+        return Ok(None);
+    }
     let run = run_evidence(db, &candidate.job_id, &episode).await?;
     let refusals = refusals_since(db, &candidate.job_id, &episode).await?;
     Ok(Some(UnresumedChild {
@@ -503,6 +530,7 @@ async fn evaluate(
         run,
         refusals,
         resume_hold,
+        given_up_reason: given_up.map(|given_up| given_up.reason).unwrap_or_default(),
     }))
 }
 
@@ -595,12 +623,10 @@ pub(crate) async fn sweep_unresumed_in(
 }
 
 /// The periodic pass. This host's private database only, the same scope as the
-/// boot resume, because a team replica's jobs are resumed by their owner's host.
-/// It neither tells nor withdraws until this process's resume pass has finished.
+/// restart resume, because a team replica's jobs are resumed by their owner's
+/// host. Each recipient is roused once, however many of its children it was
+/// told about.
 pub(crate) async fn sweep_unresumed_children(orch: &Orchestrator) -> UnresumedSweep {
-    if !orch.restart_resume_pass_over() {
-        return UnresumedSweep::default();
-    }
     let sweep = match sweep_unresumed_in(&orch.db.local, &orch.claimed_launch_job_ids()).await {
         Ok(sweep) => sweep,
         Err(error) => {
@@ -608,12 +634,20 @@ pub(crate) async fn sweep_unresumed_children(orch: &Orchestrator) -> UnresumedSw
             return UnresumedSweep::default();
         }
     };
+    let mut roused = Vec::new();
     for (node_uri, recipients) in &sweep.told {
         log::info!(
-            "unresumed child {node_uri}: its restart resume did not take, telling {} watcher(s)",
+            "unresumed child {node_uri}: its restart resume gave up, telling {} watcher(s)",
             recipients.len()
         );
-        wake_recipients(orch, recipients, "unresumed-child");
+        for recipient in recipients {
+            if !roused.contains(recipient) {
+                roused.push(recipient.clone());
+            }
+        }
+    }
+    if !roused.is_empty() {
+        wake_recipients(orch, &roused, "unresumed-child");
     }
     if sweep.withdrawn > 0 {
         orch.notifier.emit_change("attention_pushes");
@@ -630,16 +664,12 @@ pub(crate) async fn sweep_unresumed_children(orch: &Orchestrator) -> UnresumedSw
 ///
 /// The sweep withdraws a fact whose episode ended, but delivery can beat it by up
 /// to one tick, and a parent told about a node that has moved on should read that
-/// rather than spend a turn finding it out. Before this process's pass has
-/// finished the rows cannot say either way, so the push falls back to its pointer.
+/// rather than spend a turn finding it out.
 pub(crate) async fn render_unresumed_push_body(
     orch: &Orchestrator,
     recipient_job_id: &str,
     node_uri: &str,
 ) -> Option<String> {
-    if !orch.restart_resume_pass_over() {
-        return None;
-    }
     let db = crate::execution::routing::owning_db_for_job(&orch.db, recipient_job_id)
         .await
         .unwrap_or_else(|_| orch.db.local.clone());
@@ -659,5 +689,127 @@ pub(crate) async fn render_unresumed_push_body(
              it, or its issue has resolved. Nothing is owed here unless you want to check what \
              it did in between."
         )),
+    }
+}
+
+/// The shape of a job whose restart resume gave up, which names who is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GivenUpShape {
+    /// A sub-agent task: its spawner.
+    Task,
+    /// A child issue's own node: its parent's watchers.
+    ChildNode,
+    /// A top-level node or a thread session: the operator.
+    TopLevel,
+}
+
+/// Tell exactly one party that the restart resume of `job_id` gave up for
+/// `reason`, chosen by the job's shape (see the module docs), on a blocking
+/// thread. `head_turn_id` is the head the give-up saw; a task is parked only
+/// while it still is. `true` when nothing is left to deliver, so the ledger
+/// records the delivery; `false` when it failed and a later pass retries.
+pub(crate) fn tell_restart_resume_given_up(
+    orch: &Orchestrator,
+    job_id: &str,
+    head_turn_id: &str,
+    turn_id: &str,
+    reason: &str,
+    now: i64,
+) -> bool {
+    let short = &job_id[..job_id.len().min(8)];
+    let shape = crate::storage::run_db_blocking({
+        let db = orch.db.local.clone();
+        let job_id = job_id.to_string();
+        move || async move {
+            db.query_opt(
+                "SELECT j.parent_job_id IS NOT NULL,
+                        COALESCE(i.parent_issue_id IS NOT NULL
+                                 OR i.parent_thread_id IS NOT NULL, 0)
+                   FROM jobs j LEFT JOIN issues i ON i.id = j.issue_id
+                  WHERE j.id = ?1",
+                (job_id,),
+                |row| Ok((row.i64(0)? != 0, row.i64(1)? != 0)),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        }
+    });
+    let shape = match shape {
+        Ok(Some((true, _))) => GivenUpShape::Task,
+        Ok(Some((false, true))) => GivenUpShape::ChildNode,
+        Ok(Some((false, false))) => GivenUpShape::TopLevel,
+        Ok(None) => return true,
+        Err(error) => {
+            log::warn!("could not tell anyone job {short}'s restart resume gave up: {error}");
+            return false;
+        }
+    };
+    match shape {
+        GivenUpShape::Task => {
+            match crate::execution::delegation::runtime::operator_park::after_restart_resume_given_up(
+                orch,
+                job_id,
+                head_turn_id,
+                reason,
+            ) {
+                Ok(told) => {
+                    if !told {
+                        log::info!(
+                            "task {short} is parked for its spawner and not yet reported; the \
+                             next pass looks again"
+                        );
+                    }
+                    told
+                }
+                Err(error) => {
+                    log::warn!("could not park task {short} for its spawner: {error}");
+                    false
+                }
+            }
+        }
+        // The sweep in this module tells the parent's watchers from the
+        // ledger on its next tick, together with any sibling given up with it.
+        GivenUpShape::ChildNode => {
+            log::info!(
+                "child {short}'s restart resume gave up on turn {turn_id}; its parent's \
+                 watchers are told by the unresumed-child sweep"
+            );
+            true
+        }
+        GivenUpShape::TopLevel => {
+            let reported = crate::storage::run_db_blocking({
+                let db = orch.db.local.clone();
+                let job_id = job_id.to_string();
+                let reason = format!(
+                    "a host restart cut its turn and Cairn gave up resuming it: {reason}. Send \
+                     it a message to continue it"
+                );
+                move || async move {
+                    db.write(|conn| {
+                        let job_id = job_id.clone();
+                        let reason = reason.clone();
+                        Box::pin(async move {
+                            cairn_db::stored_status::notifications::launch_refused(
+                                conn, &job_id, &reason, now,
+                            )
+                            .await
+                        })
+                    })
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+                }
+            });
+            match reported {
+                Ok(()) => true,
+                Err(error) => {
+                    log::warn!(
+                        "could not tell the operator job {short}'s restart resume gave up: \
+                         {error}"
+                    );
+                    false
+                }
+            }
+        }
     }
 }

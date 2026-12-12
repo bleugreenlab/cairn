@@ -108,6 +108,31 @@ pub fn reconcile_stale_runs(
                 log::warn!("Failed to re-derive job status for {job_id}: {error}");
             }
         }
+        // A predecessor whose shutdown settled a turn and exited its run, but
+        // ended before re-deriving the job, left it reading `running` with
+        // nothing behind it, and so does a sweep it owed and never ran. This
+        // sweep settles no run of either, so they are found from the ended
+        // head and the finished run instead.
+        let behind = crate::storage::run_db_blocking({
+            let db = orch.db.local.clone();
+            move || async move { jobs_running_with_nothing_behind(&db, i64::MAX).await }
+        })
+        .unwrap_or_else(|error| {
+            log::warn!("Could not find jobs reading running with nothing behind them: {error}");
+            Vec::new()
+        });
+        let claimed = orch.claimed_launch_job_ids();
+        let behind: Vec<_> = behind
+            .into_iter()
+            .filter(|(job_id, _)| !claimed.contains(job_id))
+            .collect();
+        if !behind.is_empty() {
+            log::info!(
+                "Re-deriving {} job(s) that read running with nothing behind them",
+                behind.len()
+            );
+            rederive_through_execution_sweeps(orch, behind, &mut swept);
+        }
         // Calls without turns are invisible to the execution DAG projection.
         // Use the same liveness-gated reducer as the periodic recovery sweep.
         let recovery_orch = orch.clone();
@@ -203,64 +228,58 @@ fn answer_calls_cut_off_by_restart(
     }
 }
 
-/// What one boot resume did, for its summary line and its tests.
+/// What one pass of the restart-resume obligation did, for its summary line
+/// and its tests.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RestartResumeSummary {
-    /// Jobs whose latest work turn this boot settled for a restart.
+    /// Cut turns whose resume was owed and due this pass.
     pub selected: usize,
     /// Continuations admitted (started, or queued behind ordinary admission).
     pub admitted: usize,
     /// Jobs another launcher reached first, between selection and the lock.
     pub skipped: usize,
-    /// Continuations the launch funnel refused. Each settles where the refusal
-    /// left it and is never retried here.
+    /// Attempts refused for a reason that may pass; each is retried within
+    /// the bound.
     pub refused: usize,
+    /// Attempts refused into a resume hold (no seat, no supply), which owns
+    /// the continuation while it stands; nothing retries or gives them up.
+    pub held: usize,
+    /// Obligations ended without a successor: a permanent refusal, or the
+    /// bound spent.
+    pub given_up: usize,
 }
 
-/// Resume, once, every job whose turn this boot settled because the host that
-/// served it is gone (cairn/5143, and tenet 822's pending-turn half).
-///
-/// The key is durable and needs no in-memory state: the job's latest work turn
-/// ended `host_restart` (the stale-run settlement) or `orphaned_pending` (the
-/// runless-pending sweep), and ended at or after this boot. An orderly shutdown
-/// records `host_restart` before boot and is also eligible while its turn has no
-/// recorded restart-resume attempt. Settlement re-derives each job to Pending
-/// (a node) or Idle (a thread session); selection requires that status and no
-/// active run.
-///
-/// It resumes once. A continuation that takes, or is refused after minting, leaves
-/// a follow-up turn at the head, started or cancelled `launch_refused`, so the key
-/// stops matching. A boot-sweep turn refused before minting predates later boots.
-/// An orderly shutdown's one attempt is recorded before entering the funnel,
-/// including before a pre-mint refusal, so later boots cannot retry it either.
-/// A refused resume leaves the job Pending (wants-to-run) for
-/// the DAG or a message to pick up, and a child's parent hears about it through
-/// `lifecycle::child_unresumed`.
-///
-/// Each job is launched through the recovery entry of the ordinary launch
-/// funnel, under the job's launch lock and after a compare-and-set that the head
-/// turn, status and launch claim are still what selection saw, so a DAG claim or
-/// a message that reached the job first wins and this step stands down. Jobs run
-/// sequentially; ordinary admission meters the processes they start.
-///
-/// Only this host's private database is swept. Team replicas belong to their
-/// owner's sweep.
-///
-/// It acts only once startup recovery is ready, because a resumed agent's first
-/// tool call goes straight back through the MCP callback gateway, which refuses
-/// calls until then (cairn/4758). Before readiness it selects nothing; admission
-/// would hold any launch anyway, but a pass that cannot do its work should not
-/// pretend to.
-///
-/// Every way out marks the pass over, including the two that resumed nothing,
-/// because nothing retries a pass. The unresumed-child sweep acts only once that
-/// mark is set, since until then it could not honestly say a resume did not take.
+/// Spacing between two attempts at one cut turn's resume: one process-sweep
+/// tick, so the retry loop and the sweep that tells a waiting party share one
+/// cadence.
+pub(crate) const RESTART_RESUME_RETRY_SECS: i64 =
+    crate::orchestrator::PROCESS_SWEEP_INTERVAL_SECS as i64;
+/// How long after its first attempt a resume may keep being refused before it
+/// is given up. Long enough for the executors a restart dropped to attach and
+/// for admission to drain the restart's burst; short enough that the party
+/// told hears within minutes, not hours.
+pub(crate) const RESTART_RESUME_WINDOW_SECS: i64 = 600;
+/// Attempts one cut turn may take before it is given up, whatever the clock
+/// says, so a refusal that recurs faster than the window cannot loop.
+pub(crate) const RESTART_RESUME_MAX_ATTEMPTS: i64 = 10;
+
+pub(crate) const RESTART_RESUME_ATTEMPT_EVENT: &str = "system:restart_resume_attempt";
+pub(crate) const RESTART_RESUME_GIVEN_UP_EVENT: &str = "system:restart_resume_given_up";
+
+/// The boot entry of the restart-resume obligation (cairn/5143, cairn/9067,
+/// and tenet 822's pending-turn half): the answers a dead process owed its
+/// spawners (parent resumes whose marker it committed and never launched, then
+/// task parks it never delivered, and batch permissions answered before this
+/// host booted that it never continued), one pass of [`resume_owed_restart_turns`],
+/// then the launch of message replacements the restart left installed. `now`
+/// is the pass's clock, injected so tests can step it.
 pub fn resume_jobs_interrupted_by_restart(
     orch: &crate::orchestrator::Orchestrator,
-    boot_at: i64,
+    now: i64,
 ) -> RestartResumeSummary {
     if orch.startup_readiness.is_ready() {
         let recovery = orch.clone();
+        let boot_at = orch.boot_at;
         if let Err(error) = crate::storage::run_db_blocking(move || async move {
             crate::mcp::handlers::permission::recover_batch_permission_answers(&recovery, boot_at)
                 .await
@@ -269,10 +288,131 @@ pub fn resume_jobs_interrupted_by_restart(
             log::warn!("Could not recover recorded batch permission answers: {error}");
         }
     }
-    let summary = restart_resume_pass(orch, boot_at);
+    crate::execution::delegation::runtime::resume::resume_stranded_markers(orch);
+    crate::execution::delegation::runtime::operator_park::reconcile_undelivered_parks(orch);
+    let summary = resume_owed_restart_turns(orch, now);
     launch_installed_replacements(orch);
-    orch.mark_restart_resume_pass_over();
+    orch.mark_restart_resume_boot_pass_over();
     summary
+}
+
+/// Attempt every restart resume that is owed and due at `now`, and give up
+/// those whose bound is spent.
+///
+/// ## What is owed
+///
+/// A resume is owed to a turn a restart cut: it ended `host_restart` (the
+/// stale-run settlement, or an orderly shutdown's) or `orphaned_pending` (the
+/// runless-pending sweep), it is still its job's head, counting back over
+/// launches refused before they ran, and the job rests Pending (a node) or
+/// Idle (a thread session) with no active run. Boot reconciliation re-derives
+/// a job its predecessor's shutdown cut but never re-derived
+/// ([`jobs_cut_without_rederivation`]), so a job left reading `running` is
+/// owed too.
+///
+/// ## The ledger
+///
+/// Every attempt writes one `system:restart_resume_attempt` event on the cut
+/// turn, carrying `{attempt, outcome, reason, bootIncarnation}` in its `raw`
+/// (outcome `admitted`, `refused_transient`, `refused_permanent`, or `held`
+/// when the refusal armed a resume hold, which then owns the continuation and
+/// is neither retried nor given up while it stands), and an obligation ended without a successor writes one
+/// `system:restart_resume_given_up` with `{reason, attempts, firstAttemptAt,
+/// permanent}`. The ledger, not this process's memory, says what is owed, so a
+/// later boot continues an obligation an earlier boot left open and never
+/// reopens one it gave up: a cut turn is owed from the moment it is settled,
+/// whichever boot first sees it. The migration that introduced the ledger
+/// closed every cut turn that predates it, and an attempt the single-shot pass
+/// recorded before the ledger existed closes its turn too.
+///
+/// A give-up's notice is durable work, not a one-shot side effect: the
+/// give-up is recorded first, a `system:restart_resume_told` event records the
+/// delivery, and every pass re-delivers a non-permanent give-up that has none
+/// while its job still stands on the cut turn.
+///
+/// ## The bound
+///
+/// At most one attempt per turn every [`RESTART_RESUME_RETRY_SECS`], and the
+/// obligation is given up [`RESTART_RESUME_WINDOW_SECS`] after the first
+/// attempt or after [`RESTART_RESUME_MAX_ATTEMPTS`] attempts, whichever comes
+/// first. A refusal the job's own state makes permanent (a closed or dormant
+/// thread, a superseded execution, a session that takes no turns, a cancelled
+/// job: [`crate::messages::delivery::delivery_refusal`]) gives up at once.
+/// Anything else (admission, placement, a launch error) is retried. An
+/// admitted launch that is refused before it starts leaves the head stepping
+/// back to the cut turn, so the next pass retries it too.
+///
+/// ## Who is told
+///
+/// A give-up tells exactly one party, chosen by the job's shape: a child
+/// issue's node through its parent's watchers
+/// (`orchestrator::lifecycle::child_unresumed`), a sub-agent task through the
+/// spawner waiting on it (`task_parks`), and a top-level node or thread
+/// session through the operator's launch-refused entry. A permanent refusal
+/// tells nobody: the operator's act or the resolution path already covers it.
+///
+/// Each job is launched through the recovery entry of the ordinary launch
+/// funnel, under the job's launch lock and after a compare-and-set that the head
+/// turn, status and launch claim are still what selection saw, so a DAG claim or
+/// a message that reached the job first wins and this step stands down.
+///
+/// Only this host's private database is swept. Team replicas belong to their
+/// owner's sweep. It acts only once startup recovery is ready, because a
+/// resumed agent's first tool call goes straight back through the MCP callback
+/// gateway, which refuses calls until then (cairn/4758); before that it
+/// records nothing, so the bound has not started.
+pub fn resume_owed_restart_turns(
+    orch: &crate::orchestrator::Orchestrator,
+    now: i64,
+) -> RestartResumeSummary {
+    if !orch.startup_readiness.is_ready() {
+        return RestartResumeSummary::default();
+    }
+    let candidates = match select_owed_resumes(orch) {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            log::warn!("restart resume could not select its owed turns: {error}");
+            return RestartResumeSummary::default();
+        }
+    };
+    let mut summary = RestartResumeSummary::default();
+    for owed in candidates {
+        match attend_owed_resume(orch, &owed, now) {
+            Ok(Attended::NotDue) => {}
+            Ok(outcome) => {
+                summary.selected += 1;
+                match outcome {
+                    Attended::Admitted => summary.admitted += 1,
+                    Attended::Skipped => summary.skipped += 1,
+                    Attended::Refused => summary.refused += 1,
+                    Attended::Held => summary.held += 1,
+                    Attended::GivenUp => summary.given_up += 1,
+                    Attended::NotDue => {}
+                }
+            }
+            Err(error) => log::warn!(
+                "restart resume of job {} could not be attended: {error}",
+                short(&owed.job_id)
+            ),
+        }
+    }
+    deliver_untold_give_ups(orch, now);
+    if summary != RestartResumeSummary::default() {
+        log::info!(
+            "Restart resume pass: selected={} admitted={} skipped={} refused={} held={} given_up={}",
+            summary.selected,
+            summary.admitted,
+            summary.skipped,
+            summary.refused,
+            summary.held,
+            summary.given_up
+        );
+    }
+    summary
+}
+
+fn short(id: &str) -> &str {
+    &id[..id.len().min(8)]
 }
 
 fn recover_message_replacements(
@@ -364,211 +504,673 @@ fn launch_installed_replacements(orch: &crate::orchestrator::Orchestrator) {
     }
 }
 
-fn restart_resume_pass(
-    orch: &crate::orchestrator::Orchestrator,
-    boot_at: i64,
-) -> RestartResumeSummary {
-    if !orch.startup_readiness.is_ready() {
-        log::warn!(
-            "Not resuming restart-interrupted jobs: startup recovery is not ready, so their callbacks would be refused"
-        );
-        return RestartResumeSummary::default();
-    }
-    let candidates = match select_restart_resumes(orch, boot_at) {
-        Ok(candidates) => candidates,
-        Err(error) => {
-            log::warn!("boot resume could not select restart-interrupted jobs: {error}");
-            return RestartResumeSummary::default();
-        }
-    };
-    let mut summary = RestartResumeSummary {
-        selected: candidates.len(),
-        ..RestartResumeSummary::default()
-    };
-    for (job_id, turn_id) in candidates {
-        match resume_restart_interrupted_job(orch, &job_id, &turn_id) {
-            Ok(true) => summary.admitted += 1,
-            Ok(false) => summary.skipped += 1,
-            Err(error) => {
-                summary.refused += 1;
-                log::warn!(
-                    "boot resume of job {} after a host restart was refused; it stays wants-to-run: {error}",
-                    &job_id[..job_id.len().min(8)]
-                );
-            }
-        }
-    }
-    log::info!(
-        "Boot resume of restart-interrupted jobs: selected={} admitted={} skipped={} refused={}",
-        summary.selected,
-        summary.admitted,
-        summary.skipped,
-        summary.refused
-    );
-    summary
+/// The turn ends a restart leaves on a job's head.
+const RESTART_CUT_END_REASONS_SQL: &str = "'host_restart', 'orphaned_pending'";
+
+/// Launches refused before they ran that a cut turn's head walk steps back
+/// over. Each attempt refused after minting adds one, and the bound allows
+/// [`RESTART_RESUME_MAX_ATTEMPTS`]; past this the walk gives up and the job is
+/// left to the DAG or a message.
+const REFUSED_LINKS: usize = 16;
+
+/// A job whose restart resume selection found owed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OwedResume {
+    pub(crate) job_id: String,
+    /// The job's head turn as selection read it: the cut turn, or a launch
+    /// refused after it. The compare-and-set under the launch lock checks it.
+    pub(crate) head_turn_id: String,
+    /// The turn the restart cut, which the ledger is kept on.
+    pub(crate) cut: CutTurn,
 }
 
-fn select_restart_resumes(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CutTurn {
+    pub(crate) id: String,
+    pub(crate) session_id: String,
+    /// Where the ledger's events are written: the turn's own run, or for a
+    /// runless turn the job's newest run.
+    pub(crate) ledger_run_id: String,
+    pub(crate) ended_at: i64,
+}
+
+/// Every job resting Pending or Idle whose head is a cut turn, or a refused
+/// launch after one.
+///
+/// The plan seeks: `idx_jobs_status_execution` yields the resting jobs (169
+/// on the live database when this was written), each head is one primary-key
+/// probe of `turns`, and only a head that ended `host_restart`,
+/// `orphaned_pending` or `launch_refused` reaches the predecessor walk and the
+/// ledger's `idx_events_turn_id` probes. With nothing owed, which is nearly
+/// always, it reads no `events` row at all.
+fn select_owed_resumes(
     orch: &crate::orchestrator::Orchestrator,
-    boot_at: i64,
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<Vec<OwedResume>, String> {
     use crate::jobs::queries::JOB_HEAD_JOIN_SQL;
     use crate::storage::RowExt as _;
     let db = orch.db.local.clone();
-    // `turns` and `runs` are reached from `j` through the canonical head join
-    // (`ht`, the job's own head pointer) and correlated subqueries, one
-    // indexed probe per candidate job (see the repair selections in the
-    // stale-run sweep for why). The head is never inferred from turn
-    // timestamps or session-local sequences, which tie across a rotation.
     let sql = format!(
-        "SELECT j.id, ht.id
+        "SELECT j.id, ht.id, ht.end_reason, ht.predecessor_id
          FROM jobs j {JOB_HEAD_JOIN_SQL}
          WHERE j.status IN ('pending', 'idle')
+           AND ht.end_reason IN ({RESTART_CUT_END_REASONS_SQL}, 'launch_refused')
            AND NOT EXISTS (
                SELECT 1 FROM runs r
                WHERE r.job_id = j.id AND r.status IN ('starting', 'live')
            )
-           AND EXISTS (
-               SELECT 1 FROM turns t
-               WHERE t.id = ht.id
-                 AND t.end_reason IN ('host_restart', 'orphaned_pending')
-                 AND NOT EXISTS (
-                     SELECT 1 FROM events attempted
-                     WHERE attempted.turn_id = t.id
-                       AND attempted.event_type = 'system:restart_resume_attempt'
-                 )
-                 AND (t.ended_at >= ?1 OR (
-                     t.end_reason = 'host_restart'
-                     AND EXISTS (
-                         SELECT 1 FROM runs stopped
-                         WHERE stopped.id = t.run_id
-                           AND stopped.exit_reason = 'runner_shutdown'
-                           AND stopped.created_at < ?1
-                     )
-                 ))
-           )
          ORDER BY j.created_at, j.id"
     );
     crate::storage::run_db_blocking(move || async move {
-        db.read(|conn| {
-            let sql = sql.clone();
-            Box::pin(async move {
-                let mut rows = conn.query(&sql, (boot_at,)).await?;
-                let mut candidates = Vec::new();
-                while let Some(row) = rows.next().await? {
-                    candidates.push((row.text(0)?, row.text(1)?));
-                }
-                Ok(candidates)
+        let heads = db
+            .query_all(&sql, (), |row| {
+                Ok((row.text(0)?, row.text(1)?, row.text(2)?, row.opt_text(3)?))
             })
-        })
-        .await
-        .map_err(|error| error.to_string())
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut owed = Vec::new();
+        for (job_id, head_turn_id, end_reason, predecessor) in heads {
+            let cut_turn_id = if end_reason == "launch_refused" {
+                match cut_turn_behind_refusals(&db, predecessor).await? {
+                    Some(turn_id) => turn_id,
+                    None => continue,
+                }
+            } else {
+                head_turn_id.clone()
+            };
+            if let Some(cut) = cut_turn(&db, &job_id, &cut_turn_id).await? {
+                owed.push(OwedResume {
+                    job_id,
+                    head_turn_id,
+                    cut,
+                });
+            }
+        }
+        Ok(owed)
     })
 }
 
-/// Orderly shutdown settles before boot, so its timestamp cannot identify the
-/// boot that owes it a resume. Claim that one attempt on the interrupted turn,
-/// in the same transcript ledger as the shutdown, before entering the funnel.
-fn claim_shutdown_restart_resume(
-    orch: &crate::orchestrator::Orchestrator,
-    turn_id: &str,
-) -> Result<bool, String> {
+/// The first turn behind a chain of refused launches, if a restart cut it.
+async fn cut_turn_behind_refusals(
+    db: &crate::storage::LocalDb,
+    mut predecessor: Option<String>,
+) -> Result<Option<String>, String> {
     use crate::storage::RowExt as _;
-    use cairn_session::agent_process::stream::TranscriptJson as _;
-    let db = orch.db.local.clone();
-    let turn_id = turn_id.to_string();
-    crate::storage::run_db_blocking(move || async move {
-        db.write(|conn| {
-            let turn_id = turn_id.clone();
-            Box::pin(async move {
-                let mut rows = conn.query(
-                    "SELECT t.run_id, t.session_id FROM turns t
-                     WHERE t.id = ?1 AND t.end_reason = 'host_restart'
-                       AND EXISTS (SELECT 1 FROM runs r WHERE r.id=t.run_id AND r.exit_reason='runner_shutdown')",
-                    (turn_id.as_str(),),
-                ).await?;
-                let Some(row) = rows.next().await? else { return Ok(true); };
-                let run_id = row.text(0)?;
-                let session_id = row.text(1)?;
-                drop(rows);
-                let mut attempted = conn.query(
-                    "SELECT 1 FROM events WHERE turn_id=?1 AND event_type='system:restart_resume_attempt' LIMIT 1",
-                    (turn_id.as_str(),),
-                ).await?;
-                if attempted.next().await?.is_some() { return Ok(false); }
-                drop(attempted);
-                let now = chrono::Utc::now().timestamp() as i32;
-                let data = crate::agent_process::stream::TranscriptEvent {
-                    event_type: "system:restart_resume_attempt".to_string(),
-                    session_id: Some(session_id.clone()),
-                    parent_tool_use_id: None,
-                    content: None,
-                    thinking: None,
-                    tool_name: None,
-                    tool_input: None,
-                    tool_uses: None,
-                    tool_use_id: None,
-                    tool_result: None,
-                    is_error: false,
-                    thinking_ms: None,
-                    queued_message_id: None,
-                    raw: None,
-                }
-                .observed()
-                .to_event_json();
-                crate::transcripts::stream_store::insert_event_conn(conn,
-                    &crate::transcripts::stream_store::EventInsert {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        run_id, session_id: Some(session_id), turn_id: Some(turn_id),
-                        timestamp: now, created_at: now, selected_model: None,
-                        event_type: "system:restart_resume_attempt".into(),
-                        data,
-                        parent_tool_use_id: None, input_tokens: None, cache_read_tokens: None,
-                        cache_create_tokens: None, output_tokens: None, thinking_tokens: None, cost_usd: None,
-                    },
-                ).await?;
-                Ok(true)
-            })
-        }).await.map_err(|error| error.to_string())
-    })
+    for _ in 0..REFUSED_LINKS {
+        let Some(turn_id) = predecessor else {
+            return Ok(None);
+        };
+        let row = db
+            .query_opt(
+                "SELECT COALESCE(end_reason, ''), predecessor_id FROM turns WHERE id = ?1",
+                (turn_id.clone(),),
+                |row| Ok((row.text(0)?, row.opt_text(1)?)),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        match row {
+            Some((reason, next)) if reason == "launch_refused" => predecessor = next,
+            Some((reason, _)) if reason == "host_restart" || reason == "orphaned_pending" => {
+                return Ok(Some(turn_id))
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
 }
 
-/// Launch one selected job's continuation. `Ok(false)` when something else
-/// reached the job between selection and the lock.
-fn resume_restart_interrupted_job(
-    orch: &crate::orchestrator::Orchestrator,
+/// The cut turn's facts, or `None` when the job has no run for its ledger to
+/// be kept on. A job that never had a run was a claim the restart left
+/// unlaunched, which `relaunch_never_launched_jobs` owns.
+async fn cut_turn(
+    db: &crate::storage::LocalDb,
     job_id: &str,
     turn_id: &str,
-) -> Result<bool, String> {
-    let launch_lock = orch.job_launch_lock(job_id);
+) -> Result<Option<CutTurn>, String> {
+    use crate::storage::RowExt as _;
+    db.query_opt(
+        "SELECT t.session_id,
+                COALESCE(t.run_id, (SELECT r.id FROM runs r WHERE r.job_id = ?2
+                                     ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1)),
+                COALESCE(t.ended_at, t.updated_at)
+           FROM turns t WHERE t.id = ?1",
+        (turn_id.to_string(), job_id.to_string()),
+        |row| Ok((row.text(0)?, row.opt_text(1)?, row.i64(2)?)),
+    )
+    .await
+    .map(|row| {
+        row.and_then(|(session_id, run_id, ended_at)| {
+            Some(CutTurn {
+                id: turn_id.to_string(),
+                session_id,
+                ledger_run_id: run_id?,
+                ended_at,
+            })
+        })
+    })
+    .map_err(|error| error.to_string())
+}
+
+/// What the ledger of one cut turn records.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ResumeLedger {
+    pub(crate) attempts: i64,
+    pub(crate) first_attempt_at: Option<i64>,
+    pub(crate) last_attempt_at: Option<i64>,
+    /// The newest refusal's words, for a give-up's reason.
+    pub(crate) last_refusal: Option<String>,
+    /// An attempt the single-shot pass recorded before the ledger existed.
+    pub(crate) legacy_attempt: bool,
+    pub(crate) given_up: Option<GivenUp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GivenUp {
+    pub(crate) reason: String,
+    /// Refused for a reason the job's own state made permanent: nobody is
+    /// told, because the operator's act or the resolution path already is.
+    pub(crate) permanent: bool,
+    pub(crate) at: i64,
+}
+
+pub(crate) async fn resume_ledger(
+    db: &crate::storage::LocalDb,
+    turn_id: &str,
+) -> Result<ResumeLedger, String> {
+    use crate::storage::RowExt as _;
+    let rows = db
+        .query_all(
+            "SELECT event_type, created_at,
+                    json_extract(data, '$.raw.attempt'),
+                    json_extract(data, '$.raw.reason'),
+                    COALESCE(json_extract(data, '$.raw.permanent'), 0)
+               FROM events
+              WHERE turn_id = ?1 AND event_type IN (?2, ?3)
+              ORDER BY created_at, sequence",
+            (
+                turn_id.to_string(),
+                RESTART_RESUME_ATTEMPT_EVENT,
+                RESTART_RESUME_GIVEN_UP_EVENT,
+            ),
+            |row| {
+                Ok((
+                    row.text(0)?,
+                    row.i64(1)?,
+                    row.opt_i64(2)?,
+                    row.opt_text(3)?,
+                    row.i64(4)? != 0,
+                ))
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut ledger = ResumeLedger::default();
+    for (event_type, at, attempt, reason, permanent) in rows {
+        if event_type == RESTART_RESUME_GIVEN_UP_EVENT {
+            ledger.given_up = Some(GivenUp {
+                reason: reason.unwrap_or_default(),
+                permanent,
+                at,
+            });
+            continue;
+        }
+        let Some(attempt) = attempt else {
+            ledger.legacy_attempt = true;
+            continue;
+        };
+        ledger.attempts = ledger.attempts.max(attempt);
+        ledger.first_attempt_at.get_or_insert(at);
+        ledger.last_attempt_at = Some(at);
+        if reason.is_some() {
+            ledger.last_refusal = reason;
+        }
+    }
+    Ok(ledger)
+}
+
+/// What one owed resume came to this pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Attended {
+    /// Not yet first-eligible, already over, or its retry interval has not run.
+    NotDue,
+    Admitted,
+    Skipped,
+    Refused,
+    /// Refused into a resume hold, which owns the continuation from here.
+    Held,
+    GivenUp,
+}
+
+/// Why an obligation is given up once its bound is spent, naming what was
+/// missing.
+fn bound_spent_reason(ledger: &ResumeLedger, now: i64) -> Option<String> {
+    let first = ledger.first_attempt_at?;
+    let last = ledger
+        .last_refusal
+        .as_deref()
+        .map(|refusal| format!(" (last refusal: {refusal})"))
+        .unwrap_or_else(|| {
+            " (each launch was accepted and then refused before it started)".to_string()
+        });
+    if ledger.attempts >= RESTART_RESUME_MAX_ATTEMPTS {
+        Some(format!(
+            "it could not be started in {} attempts{last}",
+            ledger.attempts
+        ))
+    } else if now >= first + RESTART_RESUME_WINDOW_SECS {
+        Some(format!(
+            "nothing could start it for {} after its first attempt, over {} attempt{}{last}",
+            crate::clock::format_elapsed(now - first),
+            ledger.attempts,
+            if ledger.attempts == 1 { "" } else { "s" },
+        ))
+    } else {
+        None
+    }
+}
+
+/// Attend one owed resume under the job's launch lock: give it up if its bound
+/// is spent, attempt it if it is due, and record what happened.
+fn attend_owed_resume(
+    orch: &crate::orchestrator::Orchestrator,
+    owed: &OwedResume,
+    now: i64,
+) -> Result<Attended, String> {
+    let launch_lock = orch.job_launch_lock(&owed.job_id);
     let guard = launch_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if orch.claimed_launch_run(job_id).is_some()
-        || !restart_head_still_matches(orch, job_id, turn_id)?
+    let ledger = crate::storage::run_db_blocking({
+        let db = orch.db.local.clone();
+        let turn_id = owed.cut.id.clone();
+        move || async move { resume_ledger(&db, &turn_id).await }
+    })?;
+    if ledger.given_up.is_some() || ledger.legacy_attempt {
+        return Ok(Attended::NotDue);
+    }
+    // A resume hold owns the continuation while it stands: it launches the
+    // job itself when what it waits for (a seat, supply) frees. Attempting it
+    // again would only re-arm the hold, and giving it up would tell a party
+    // that something failed when it is only waiting.
+    if resume_hold(orch, &owed.job_id)?.is_some() {
+        return Ok(Attended::NotDue);
+    }
+    if ledger
+        .last_attempt_at
+        .is_some_and(|last| now < last + RESTART_RESUME_RETRY_SECS)
     {
-        return Ok(false);
+        return Ok(Attended::NotDue);
     }
-    if !claim_shutdown_restart_resume(orch, turn_id)? {
-        return Ok(false);
+    if orch.claimed_launch_run(&owed.job_id).is_some()
+        || !restart_head_still_matches(orch, &owed.job_id, &owed.head_turn_id)?
+    {
+        return Ok(Attended::Skipped);
     }
-    // Record an orderly shutdown's one attempt even when dormancy refuses it
-    // before the funnel can mint a successor. No later boot retries that refusal.
-    if crate::threads::is_dormant_thread_session_sync(&orch.db.local, job_id) {
-        return Err(crate::threads::dormant_thread_refusal());
+    if let Some(reason) = bound_spent_reason(&ledger, now) {
+        give_up(orch, owed, &ledger, &reason, false, now)?;
+        return Ok(Attended::GivenUp);
+    }
+    let attempt = ledger.attempts + 1;
+    if let Some(refusal) = permanent_refusal(orch, &owed.job_id)? {
+        record_attempt(
+            orch,
+            &owed.cut,
+            attempt,
+            "refused_permanent",
+            Some(&refusal),
+            now,
+        )?;
+        give_up(orch, owed, &ledger, &refusal, true, now)?;
+        return Ok(Attended::GivenUp);
     }
     // The head this pass just compare-and-set is the only authority that may
     // recover a message replacement its interrupted chain left unanswered.
     let launch = crate::execution::jobs::continue_job_launch_locked_for_recovery(
         orch,
-        job_id,
+        &owed.job_id,
         Some(crate::execution::jobs::ResumeContext {
-            restart_target_turn_id: Some(turn_id.to_string()),
+            restart_target_turn_id: Some(owed.cut.id.clone()),
             suppress_self_suspend_note: true,
             ..Default::default()
         }),
         guard,
+    );
+    match launch {
+        Ok(launch) => {
+            record_attempt(orch, &owed.cut, attempt, "admitted", None, now)?;
+            settle_admitted_resume(orch, &owed.job_id, launch)?;
+            Ok(Attended::Admitted)
+        }
+        Err(error) => {
+            if let Some(refusal) = permanent_refusal(orch, &owed.job_id)? {
+                record_attempt(
+                    orch,
+                    &owed.cut,
+                    attempt,
+                    "refused_permanent",
+                    Some(&refusal),
+                    now,
+                )?;
+                give_up(orch, owed, &ledger, &refusal, true, now)?;
+                return Ok(Attended::GivenUp);
+            }
+            if resume_hold(orch, &owed.job_id)?.is_some() {
+                log::info!(
+                    "restart resume of job {} is held (attempt {attempt}); the hold resumes it: \
+                     {error}",
+                    short(&owed.job_id)
+                );
+                record_attempt(orch, &owed.cut, attempt, "held", Some(&error), now)?;
+                return Ok(Attended::Held);
+            }
+            log::warn!(
+                "restart resume of job {} was refused (attempt {attempt}); it stays wants-to-run \
+                 and is retried: {error}",
+                short(&owed.job_id)
+            );
+            record_attempt(
+                orch,
+                &owed.cut,
+                attempt,
+                "refused_transient",
+                Some(&error),
+                now,
+            )?;
+            let after = ResumeLedger {
+                attempts: attempt,
+                first_attempt_at: ledger.first_attempt_at.or(Some(now)),
+                last_attempt_at: Some(now),
+                last_refusal: Some(error),
+                ..ResumeLedger::default()
+            };
+            if let Some(reason) = bound_spent_reason(&after, now) {
+                give_up(orch, owed, &after, &reason, false, now)?;
+                return Ok(Attended::GivenUp);
+            }
+            Ok(Attended::Refused)
+        }
+    }
+}
+
+/// The job's active resume hold, if one owns its continuation.
+fn resume_hold(
+    orch: &crate::orchestrator::Orchestrator,
+    job_id: &str,
+) -> Result<Option<String>, String> {
+    let db = orch.db.local.clone();
+    let job_id = job_id.to_string();
+    crate::storage::run_db_blocking(move || async move {
+        Ok(crate::orchestrator::wakes::active_supply_hold(&db, &job_id)
+            .await?
+            .filter(|hold| hold.kind == crate::orchestrator::wakes::HoldKind::Resume)
+            .map(|hold| hold.id))
+    })
+}
+
+/// The reason the job's own state forbids any turn, read after a refusal (or
+/// before an attempt), so the class comes from durable rows and never from the
+/// refusal's wording. `None` means whatever refused may pass.
+fn permanent_refusal(
+    orch: &crate::orchestrator::Orchestrator,
+    job_id: &str,
+) -> Result<Option<String>, String> {
+    let db = orch.db.local.clone();
+    let job_id = job_id.to_string();
+    crate::storage::run_db_blocking(move || async move {
+        Ok(crate::messages::delivery::delivery_refusal(&db, &job_id)
+            .await?
+            .map(|refusal| refusal.describe().to_string()))
+    })
+}
+
+fn ledger_event(
+    cut: &CutTurn,
+    event_type: &str,
+    raw: serde_json::Value,
+    now: i64,
+) -> crate::transcripts::stream_store::EventInsert {
+    use cairn_session::agent_process::stream::TranscriptJson as _;
+    let data = crate::agent_process::stream::TranscriptEvent {
+        event_type: event_type.to_string(),
+        session_id: Some(cut.session_id.clone()),
+        parent_tool_use_id: None,
+        content: None,
+        thinking: None,
+        tool_name: None,
+        tool_input: None,
+        tool_uses: None,
+        tool_use_id: None,
+        tool_result: None,
+        is_error: false,
+        thinking_ms: None,
+        queued_message_id: None,
+        raw: Some(raw),
+    }
+    .observed()
+    .to_event_json();
+    crate::transcripts::stream_store::EventInsert {
+        id: uuid::Uuid::new_v4().to_string(),
+        run_id: cut.ledger_run_id.clone(),
+        session_id: Some(cut.session_id.clone()),
+        turn_id: Some(cut.id.clone()),
+        timestamp: now as i32,
+        created_at: now as i32,
+        selected_model: None,
+        event_type: event_type.to_string(),
+        data,
+        parent_tool_use_id: None,
+        input_tokens: None,
+        cache_read_tokens: None,
+        cache_create_tokens: None,
+        output_tokens: None,
+        thinking_tokens: None,
+        cost_usd: None,
+    }
+}
+
+fn insert_ledger_event(
+    orch: &crate::orchestrator::Orchestrator,
+    event: crate::transcripts::stream_store::EventInsert,
+) -> Result<(), String> {
+    let db = orch.db.local.clone();
+    crate::storage::run_db_blocking(move || async move {
+        db.write(|conn| {
+            let event = event.clone();
+            Box::pin(async move {
+                crate::transcripts::stream_store::insert_event_conn(conn, &event).await
+            })
+        })
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+    })
+}
+
+fn record_attempt(
+    orch: &crate::orchestrator::Orchestrator,
+    cut: &CutTurn,
+    attempt: i64,
+    outcome: &str,
+    reason: Option<&str>,
+    now: i64,
+) -> Result<(), String> {
+    insert_ledger_event(
+        orch,
+        ledger_event(
+            cut,
+            RESTART_RESUME_ATTEMPT_EVENT,
+            serde_json::json!({
+                "attempt": attempt,
+                "outcome": outcome,
+                "reason": reason,
+                "bootIncarnation": orch.boot_at,
+            }),
+            now,
+        ),
+    )
+}
+
+/// End the obligation without a successor and record why. Unless the refusal
+/// was permanent, the one party the job's shape names is told by
+/// [`deliver_untold_give_ups`].
+fn give_up(
+    orch: &crate::orchestrator::Orchestrator,
+    owed: &OwedResume,
+    ledger: &ResumeLedger,
+    reason: &str,
+    permanent: bool,
+    now: i64,
+) -> Result<(), String> {
+    let attempts = if permanent {
+        ledger.attempts + 1
+    } else {
+        ledger.attempts
+    };
+    insert_ledger_event(
+        orch,
+        ledger_event(
+            &owed.cut,
+            RESTART_RESUME_GIVEN_UP_EVENT,
+            serde_json::json!({
+                "reason": reason,
+                "attempts": attempts,
+                "firstAttemptAt": ledger.first_attempt_at.unwrap_or(now),
+                "permanent": permanent,
+            }),
+            now,
+        ),
     )?;
+    log::warn!(
+        "restart resume of job {} given up after {attempts} attempt(s): {reason}",
+        short(&owed.job_id)
+    );
+    // Delivery is the same pass's `deliver_untold_give_ups`, against the head
+    // as it stands then: an attempt refused after minting has moved it.
+    Ok(())
+}
+
+pub(crate) const RESTART_RESUME_TOLD_EVENT: &str = "system:restart_resume_told";
+
+/// Tell the one party a give-up names, and record the delivery so no later
+/// pass repeats it. A delivery that fails records nothing, so the next pass
+/// (`deliver_untold_give_ups`) tries again.
+fn deliver_give_up(
+    orch: &crate::orchestrator::Orchestrator,
+    job_id: &str,
+    head_turn_id: &str,
+    cut: &CutTurn,
+    reason: &str,
+    now: i64,
+) -> Result<(), String> {
+    if crate::orchestrator::lifecycle::tell_restart_resume_given_up(
+        orch,
+        job_id,
+        head_turn_id,
+        &cut.id,
+        reason,
+        now,
+    ) {
+        insert_ledger_event(
+            orch,
+            ledger_event(cut, RESTART_RESUME_TOLD_EVENT, serde_json::json!({}), now),
+        )?;
+    }
+    Ok(())
+}
+
+/// Re-deliver every non-permanent give-up with no recorded delivery, whose job
+/// still stands on its cut turn. Nothing ages out: an undelivered notice
+/// stays owed until its party is told or the job moves on. The read seeks
+/// `idx_events_type_run` on the give-up event type, a few rows per restart. A give-up whose job has moved on
+/// (a message resumed it, it resolved) owes nothing, and is marked told so it
+/// is not read again.
+fn deliver_untold_give_ups(orch: &crate::orchestrator::Orchestrator, now: i64) {
+    use crate::storage::RowExt as _;
+    let db = orch.db.local.clone();
+    let untold = crate::storage::run_db_blocking(move || async move {
+        let rows = db
+            .query_all(
+                "SELECT t.job_id, e.turn_id, COALESCE(json_extract(e.data, '$.raw.reason'), ''),
+                        j.status, j.current_turn_id
+                   FROM events e
+                   JOIN turns t ON t.id = e.turn_id
+                   JOIN jobs j ON j.id = t.job_id
+                  WHERE e.event_type = ?1
+                    AND COALESCE(json_extract(e.data, '$.raw.permanent'), 0) = 0
+                    AND NOT EXISTS (SELECT 1 FROM events told
+                                     WHERE told.turn_id = e.turn_id AND told.event_type = ?2)",
+                (RESTART_RESUME_GIVEN_UP_EVENT, RESTART_RESUME_TOLD_EVENT),
+                |row| {
+                    Ok((
+                        row.text(0)?,
+                        row.text(1)?,
+                        row.text(2)?,
+                        row.text(3)?,
+                        row.opt_text(4)?,
+                    ))
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut owed = Vec::new();
+        for (job_id, turn_id, reason, status, head) in rows {
+            let standing = match head.as_deref() {
+                _ if matches!(status.as_str(), "complete" | "failed" | "cancelled") => false,
+                Some(head) if head == turn_id => true,
+                Some(head) => {
+                    let predecessor = db
+                        .query_opt(
+                            "SELECT predecessor_id FROM turns
+                              WHERE id = ?1 AND end_reason = 'launch_refused'",
+                            (head.to_string(),),
+                            |row| row.opt_text(0),
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .flatten();
+                    predecessor.is_some()
+                        && cut_turn_behind_refusals(&db, predecessor).await?.as_deref()
+                            == Some(turn_id.as_str())
+                }
+                None => false,
+            };
+            let Some(cut) = cut_turn(&db, &job_id, &turn_id).await? else {
+                continue;
+            };
+            owed.push((job_id, head.unwrap_or_default(), cut, reason, standing));
+        }
+        Ok::<_, String>(owed)
+    });
+    let untold = match untold {
+        Ok(untold) => untold,
+        Err(error) => {
+            log::warn!("restart resume could not read its untold give-ups: {error}");
+            return;
+        }
+    };
+    for (job_id, head, cut, reason, standing) in untold {
+        let outcome = if standing {
+            deliver_give_up(orch, &job_id, &head, &cut, &reason, now)
+        } else {
+            insert_ledger_event(
+                orch,
+                ledger_event(&cut, RESTART_RESUME_TOLD_EVENT, serde_json::json!({}), now),
+            )
+        };
+        if let Err(error) = outcome {
+            log::warn!(
+                "restart resume could not deliver job {}'s give-up: {error}",
+                short(&job_id)
+            );
+        }
+    }
+}
+
+/// Log an admitted continuation and make sure its job reads Running.
+fn settle_admitted_resume(
+    orch: &crate::orchestrator::Orchestrator,
+    job_id: &str,
+    launch: crate::execution::jobs::RecoveryContinuation,
+) -> Result<(), String> {
     let (run, successor, state) = match launch {
         crate::execution::jobs::RecoveryContinuation::Started { run, turn_id } => {
             (run, turn_id, "started")
@@ -579,9 +1181,9 @@ fn resume_restart_interrupted_job(
     };
     log::info!(
         "Resumed job {} after a host restart: run {} turn {} ({state})",
-        &job_id[..job_id.len().min(8)],
-        &run.id[..run.id.len().min(8)],
-        &successor[..successor.len().min(8)]
+        short(job_id),
+        short(&run.id),
+        short(&successor)
     );
     // The funnel writes Running before it launches. Should that write have been
     // refused, re-derive from the run it just inserted, so the job cannot sit
@@ -598,12 +1200,12 @@ fn resume_restart_interrupted_job(
     if status.as_deref() != Some("running") {
         crate::execution::advancement::recompute_job(orch, job_id)?;
     }
-    Ok(true)
+    Ok(())
 }
 
-/// The compare-and-set the boot resume makes under the job's launch lock: the
-/// job is still Pending or Idle, has no active run, and its canonical head turn
-/// is still the one selection saw.
+/// The compare-and-set the resume makes under the job's launch lock: the job
+/// is still Pending or Idle, has no active run, and its canonical head turn is
+/// still the one selection saw.
 fn restart_head_still_matches(
     orch: &crate::orchestrator::Orchestrator,
     job_id: &str,
@@ -629,6 +1231,84 @@ fn restart_head_still_matches(
             .map(|row| row.is_some())
             .map_err(|error| error.to_string())
     })
+}
+
+/// A job that reads `running` with nothing behind it: its head turn ended
+/// (at or before `?1`), and the job has no `starting`/`live` run, no pending,
+/// running or yielded turn, and no open wait.
+///
+/// The stored status is bookkeeping a writer may not have finished, and the
+/// ended head and the finished run are the durable proof that it is stale. An
+/// orderly shutdown settles the turn and exits the run, and only then
+/// re-derives the job (`lifecycle::stop`, `finalize`); a shutdown cut off
+/// between the two leaves this shape (cairn/9067: 16 of 21 jobs at the 13:50
+/// restart, every head `host_restart`). A sweep owed when the runner stopped
+/// leaves it whatever ended the head. Boot reconciliation and the
+/// unowned-running sweep re-derive every job this finds through the
+/// execution's sweep, which says what it reads now; a job the projection still
+/// derives `running` is left as it is, and a restart-cut job then reads
+/// Pending or Idle and the restart resume owns it.
+///
+/// One owner is excluded by name: a job whose latest watchdog lease was
+/// terminalized without a successor is continued by
+/// `lifecycle::watchdog_recovery::sweep_stranded_watchdog_jobs`, which selects
+/// it only while it reads `running`, so re-deriving it would take it from that
+/// owner.
+pub(crate) const RUNNING_WITH_NOTHING_BEHIND_SQL: &str =
+    "SELECT j.id, j.execution_id FROM jobs j
+       JOIN turns ht ON ht.id = j.current_turn_id
+      WHERE j.status = 'running'
+        AND ht.ended_at IS NOT NULL AND ht.ended_at <= ?1
+        AND NOT EXISTS (SELECT 1 FROM runs r
+                         WHERE r.job_id = j.id AND r.status IN ('starting', 'live'))
+        AND NOT EXISTS (SELECT 1 FROM turns live
+                         WHERE live.job_id = j.id AND live.state IN ('pending', 'running', 'yielded'))
+        AND NOT EXISTS (SELECT 1 FROM agent_waits w
+                         WHERE w.job_id = j.id AND w.state IN ('pending', 'resolving'))
+        AND NOT EXISTS (SELECT 1 FROM runs lr
+                          JOIN codex_watchdog_leases w ON w.run_id = lr.id
+                         WHERE lr.job_id = j.id AND w.state = 'terminalized'
+                           AND w.successor_run_id IS NULL)
+      ORDER BY j.created_at, j.id";
+
+/// Every job [`RUNNING_WITH_NOTHING_BEHIND_SQL`] finds whose head ended at or
+/// before `ended_before`, with its execution.
+pub(crate) async fn jobs_running_with_nothing_behind(
+    db: &crate::storage::LocalDb,
+    ended_before: i64,
+) -> Result<Vec<(String, Option<String>)>, String> {
+    use crate::storage::RowExt as _;
+    db.query_all(RUNNING_WITH_NOTHING_BEHIND_SQL, (ended_before,), |row| {
+        Ok((row.text(0)?, row.opt_text(1)?))
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// Re-derive each of `jobs` through its execution's sweep, each execution
+/// once, skipping those in `swept` and recording the ones it sweeps there.
+/// Returns the jobs whose re-derivation ran.
+pub(crate) fn rederive_through_execution_sweeps(
+    orch: &crate::orchestrator::Orchestrator,
+    jobs: Vec<(String, Option<String>)>,
+    swept: &mut std::collections::HashSet<String>,
+) -> Vec<String> {
+    let mut rederived = Vec::new();
+    for (job_id, execution_id) in jobs {
+        let outcome = match execution_id {
+            Some(execution_id) if swept.contains(&execution_id) => Ok(()),
+            Some(execution_id) => {
+                swept.insert(execution_id.clone());
+                crate::execution::advancement::recompute_execution_jobs(orch, &execution_id)
+            }
+            None => crate::execution::advancement::recompute_job(orch, &job_id),
+        };
+        match outcome {
+            Ok(()) => rederived.push(job_id),
+            Err(error) => log::warn!("Failed to re-derive job status for {job_id}: {error}"),
+        }
+    }
+    rederived
 }
 
 fn execution_id_of(orch: &crate::orchestrator::Orchestrator, job_id: &str) -> Option<String> {

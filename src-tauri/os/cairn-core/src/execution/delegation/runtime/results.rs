@@ -347,9 +347,9 @@ pub(super) fn render_task_result(
             last_message,
         } => {
             let mut text = format!(
-                "Task '{title}' was stopped by the operator {}. It is parked, not finished, and \
-                 has returned no result, so nothing below is its answer.",
-                park.when()
+                "Task '{title}' was {}. It is parked, not finished, and has returned no result, \
+                 so nothing below is its answer.",
+                park.stopped()
             );
             if let Some(uri) = task_uri {
                 text.push_str(&format!("\n\nRead it at {uri}."));
