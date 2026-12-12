@@ -734,6 +734,19 @@ fn test_only_files(files: &[PathBuf]) -> HashSet<PathBuf> {
     test_only
 }
 
+/// A file compiled only for tests: a `tests` module, a `*_tests.rs` file, a
+/// submodule of a `tests` module (anything under a `tests/` directory), or a
+/// file a test-only `#[path]` names.
+fn is_test_file(root: &Path, file: &Path, test_only: &HashSet<PathBuf>) -> bool {
+    let name = file.file_name().unwrap().to_string_lossy();
+    let under_tests_dir = file
+        .strip_prefix(root)
+        .unwrap()
+        .parent()
+        .is_some_and(|dir| dir.components().any(|part| part.as_os_str() == "tests"));
+    name == "tests.rs" || name.ends_with("_tests.rs") || under_tests_dir || test_only.contains(file)
+}
+
 /// The lines compiled outside tests: every item under a test-only `cfg`
 /// attribute (a module, a helper, a statement) is skipped with its block.
 fn production_lines(text: &str) -> Vec<&str> {
@@ -897,6 +910,21 @@ fn import(orch: &Orchestrator, guard: JjStoreGuard) -> Result<(), String> {
 }
 
 #[test]
+fn test_files_are_tests_modules_their_submodules_and_tests_suffixes() {
+    let root = Path::new("src");
+    let none = HashSet::new();
+    let is_test = |relative: &str| is_test_file(root, &root.join(relative), &none);
+    assert!(is_test("x/tests/y.rs"), "a submodule of a tests module");
+    assert!(is_test("x/tests.rs"));
+    assert!(is_test("x/y_tests.rs"));
+    assert!(!is_test("x/y.rs"));
+    assert!(
+        !is_test("x/testsuite/y.rs"),
+        "only a directory named exactly `tests`"
+    );
+}
+
+#[test]
 fn the_brace_count_ignores_literals_and_comments() {
     assert_eq!(brace_balance(r#"mod tests {"#), 1);
     assert_eq!(brace_balance(r#"let s = format!("{{"); {"#), 1);
@@ -913,8 +941,7 @@ fn every_production_store_wide_mutation_is_admitted_or_named_as_owed() {
 
     let mut unadmitted = Vec::new();
     for file in &files {
-        let name = file.file_name().unwrap().to_string_lossy();
-        if name == "tests.rs" || name.ends_with("_tests.rs") || test_only.contains(file) {
+        if is_test_file(&root, file, &test_only) {
             continue;
         }
         let text = std::fs::read_to_string(file).unwrap();
@@ -951,8 +978,7 @@ fn run_batch_branch_fences_share_one_capability_predicate() {
     let test_only = test_only_files(&files);
     let mut definitions = Vec::new();
     for file in &files {
-        let name = file.file_name().unwrap().to_string_lossy();
-        if name == "tests.rs" || name.ends_with("_tests.rs") || test_only.contains(file) {
+        if is_test_file(&root, file, &test_only) {
             continue;
         }
         let text = std::fs::read_to_string(file).unwrap();
