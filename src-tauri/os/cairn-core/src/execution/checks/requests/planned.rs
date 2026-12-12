@@ -748,6 +748,7 @@ pub(super) async fn file(
         suite: spec.suite,
         joined: accepted.joined,
         carry: None,
+        replacements: Vec::new(),
     })
 }
 

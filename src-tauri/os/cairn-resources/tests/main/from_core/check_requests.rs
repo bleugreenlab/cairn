@@ -104,11 +104,20 @@ async fn write_as_thread(orch: &Orchestrator, payload: serde_json::Value) -> Str
 }
 
 async fn thread_write(orch: &Orchestrator, payload: serde_json::Value, preview: bool) -> String {
+    checks_write(orch, THREAD_RUN, payload, preview).await
+}
+
+async fn checks_write(
+    orch: &Orchestrator,
+    run_id: &str,
+    payload: serde_json::Value,
+    preview: bool,
+) -> String {
     let request = cairn_core::internal::mcp::types::McpCallbackRequest {
         answer_bound_ms: None,
         thread_id: None,
         cwd: String::new(),
-        run_id: Some(THREAD_RUN.into()),
+        run_id: Some(run_id.into()),
         tool: "write".into(),
         payload: serde_json::json!({ "changes": [{
             "target": "cairn:~/checks", "mode": "append", "payload": payload
@@ -314,7 +323,22 @@ async fn the_open_requests_read_and_the_settled_wait_agree() {
         )
         .await
         .unwrap();
-    let queued = insert_request(&orch, "queued", "").await;
+    let refusal = "Placement refused\n  Waiting behind another command";
+    let queued = insert_request(
+        &orch,
+        "queued",
+        &format!("held_by='{refusal}',held_count=3,held_at_ms=1000"),
+    )
+    .await;
+    let detail = read_uri(&orch, &row(&orch, &queued).await.uri("proj")).await;
+    assert!(detail.contains("- State: queued since "), "{detail}");
+    assert_eq!(detail.matches(refusal).count(), 1, "{detail}");
+    assert!(
+        detail.contains(&format!(
+            "- Latest refusal (3 seen, at 1970-01-01 00:00:01Z): {refusal}"
+        )),
+        "{detail}"
+    );
     let running = insert_request(&orch, "running", "suite='unit'").await;
     let foreign = insert_request(&orch, "queued", "requester_job_id='x'").await;
     let uri = format!("{NODE_URI}/checks/requests");
@@ -359,6 +383,7 @@ async fn the_open_requests_read_and_the_settled_wait_agree() {
     let body = read_uri(&orch, &uri).await;
     assert_eq!(listed(&body), both, "{body}");
     assert!(body.contains("| unit |"), "{body}");
+    assert!(body.contains(refusal), "{body}");
     assert_eq!(waited(&orch, &uri).await, both);
 
     settle(
@@ -373,4 +398,161 @@ async fn the_open_requests_read_and_the_settled_wait_agree() {
     let body = read_uri(&orch, &uri).await;
     assert_eq!(listed(&body), vec![running.clone()], "{body}");
     assert_eq!(waited(&orch, &uri).await, vec![running]);
+}
+
+#[test]
+#[serial_test::serial(jj)]
+fn an_own_head_filing_reply_names_the_queued_request_it_replaces() {
+    use cairn_vcs::jj::testing::{git, init_project, jj_bin};
+    let Some(bin) = jj_bin() else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("project");
+    std::fs::create_dir(&repo).unwrap();
+    init_project(&repo);
+    const BRANCH: &str = "agent/proj-7-builder-0";
+    const RUN: &str = "run-builder";
+    git(&repo, &["checkout", "-qb", BRANCH]);
+    let original_head = commit(&repo, &[("agent.txt", "agent work\n")], "agent");
+    git(&repo, &["checkout", "-q", "main"]);
+    commit(
+        &repo,
+        &[(
+            ".cairn/config.yaml",
+            "checks:\n  unit:\n    command: echo ok\n    when: review\n",
+        )],
+        "declare suite on the new base",
+    );
+
+    cairn_core::internal::stack_headroom::within_budget(
+        "check replacement reply",
+        move || async move {
+            use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
+            let config = root.path().join("runner");
+            std::fs::create_dir(&config).unwrap();
+            let db = std::sync::Arc::new(
+                LocalDb::open_migrated_for_test(config.join("checks.db"))
+                    .await
+                    .unwrap(),
+            );
+            db.execute_script(format!(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,default_branch,created_at,updated_at)
+               VALUES('p','w','P','proj','{}','main',1,1);
+             INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at)
+               VALUES('i','p',7,'I','active','active','none',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
+               VALUES('e','r','i','p','running',1,1);
+             INSERT INTO jobs(id,project_id,issue_id,execution_id,status,node_name,uri_segment,branch,base_branch,created_at,updated_at)
+               VALUES('j','p','i','e','running','builder','builder','{BRANCH}','main',1,1);
+             INSERT INTO runs(id,issue_id,project_id,job_id,status,created_at,updated_at)
+               VALUES('{RUN}','i','p','j','live',1,1);",
+            repo.to_string_lossy()
+        )).await.unwrap();
+            cairn_core::projects::library_trust::trust_for_test(&db, "p").await;
+            let orch = Orchestrator::builder(
+                std::sync::Arc::new(cairn_core::internal::db::DbState::new(
+                    db.clone(),
+                    std::sync::Arc::new(
+                        SearchIndex::open_or_create(config.join("search")).unwrap(),
+                    ),
+                )),
+                std::sync::Arc::new(
+                    cairn_core::internal::services::testing::TestServicesBuilder::new().build(),
+                ),
+                config,
+                std::sync::Arc::new(cairn_resources::ResourcesHost),
+            )
+            .jj_binary_path(bin)
+            .build();
+            orch.fleet
+                .publish_drain_projection(&cairn_config::fleet::FleetConfig::default());
+            let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
+            orch.fleet.attach_announced_executor(sender);
+            let payload = serde_json::json!({"suite": "unit", "retry": true});
+            let first = checks_write(&orch, RUN, payload.clone(), false).await;
+            let first: serde_json::Value = serde_json::from_str(&first).unwrap();
+            let first = &first["applied"][0]["data"]["requests"][0];
+            let old_id = first["id"].as_str().unwrap();
+            let old_uri = first["uri"].as_str().unwrap();
+            let old = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                loop {
+                    if let cairn_common::executor_protocol::ExecutorMessage::Offer { .. } =
+                        machine.recv().await.unwrap()
+                    {
+                        break;
+                    }
+                }
+                loop {
+                    let current = row(&orch, old_id).await;
+                    assert!(current.is_open(), "{current:?}");
+                    if current.state == "queued" && current.request_id.is_some() {
+                        break current;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("first check is queued and offered but not claimed");
+            assert_eq!(old.filing_sha.as_deref(), Some(original_head.as_str()));
+            assert_ne!(old.commit_sha.as_deref(), Some(original_head.as_str()));
+
+            let _ = checks_write(&orch, RUN, payload.clone(), true).await;
+            let count = db
+                .query_opt("SELECT COUNT(*) FROM check_requests", (), |row| row.i64(0))
+                .await
+                .unwrap();
+            assert_eq!(count, Some(1), "preview files nothing");
+            assert_eq!(
+                row(&orch, old_id).await.state,
+                "queued",
+                "preview withdraws nothing"
+            );
+
+            // A pre-upgrade row has the immutable coordinate in its open key.
+            db.execute(
+                "UPDATE check_requests SET filing_sha=NULL WHERE id=?1",
+                (old_id,),
+            )
+            .await
+            .unwrap();
+            let second = checks_write(&orch, RUN, payload, false).await;
+            let second: serde_json::Value = serde_json::from_str(&second).unwrap();
+            let applied = &second["applied"][0];
+            let next = &applied["data"]["requests"][0];
+            assert_eq!(
+                next["replacements"],
+                serde_json::json!([{
+                    "number": old.number, "uri": old_uri, "filingSha": original_head
+                }]),
+                "{second}"
+            );
+            assert!(
+                applied["summary"].as_str().unwrap().contains(&format!(
+                    "replaces your queued request {} on `{}`",
+                    old.number,
+                    &original_head[..8]
+                )),
+                "{second}"
+            );
+            let next_uri = next["uri"].as_str().unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let mut settlements = subscribe_settlements();
+                while row(&orch, old_id).await.is_open() {
+                    settlements.changed().await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+            let settled = row(&orch, old_id).await;
+            assert_eq!(settled.filing_sha.as_deref(), Some(original_head.as_str()));
+            let detail = read_uri(&orch, old_uri).await;
+            assert!(
+                detail.contains(&format!("superseded by {next_uri}")),
+                "{detail}"
+            );
+            assert!(detail.contains("no verdict"), "{detail}");
+        },
+    );
 }

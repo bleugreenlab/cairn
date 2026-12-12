@@ -612,6 +612,9 @@ pub(crate) enum ClaimVerdict {
     Granted,
     /// The entry had moved on. The caller answers `Lost`; nothing was started.
     Lost,
+    /// A queued consumer withdrawal is persisting. Its completion answers
+    /// this claim; no second message from the executor is needed.
+    Deferred,
 }
 
 /// What a generation ending did to the entries bound to it.
@@ -665,12 +668,21 @@ struct QueueState {
     /// At most one live entry per request identity, which is what preserves the
     /// duplicate-submission refusal the pending map used to give.
     by_identity: HashMap<RequestIdentity, EntryId>,
+    // Kept even if the entry goes away while cancellation is persisting,
+    // so a deferred claim can still be answered Lost.
+    queued_withdrawals: HashMap<EntryId, Option<EntryState>>,
     next_sequence: u64,
     /// The binding each answered entry held when it was answered. A claim can
     /// be carried across a reconnect onto a new generation, so the generation
     /// that answers for the work is known only here, at settlement, and is
     /// kept for the awaiting caller to collect.
     settled: SettledBindings,
+}
+
+impl QueueState {
+    fn has_deferred_claim(&self, id: &str, entry: &QueueEntry) -> bool {
+        self.queued_withdrawals.get(id).and_then(Option::as_ref) == Some(&entry.state)
+    }
 }
 
 /// How many answered entries' bindings the queue keeps for collection. Bounded
@@ -1143,6 +1155,13 @@ impl ExecutionQueue {
         self.with_entry(id, |entry| entry.state.clone())
     }
 
+    /// An offer with a deferred claim already has an answer from its machine.
+    pub(super) fn offer_wait_state(&self, id: &str) -> Option<(EntryState, bool)> {
+        let state = self.entries.lock().unwrap();
+        let entry = state.entries.get(id)?;
+        Some((entry.state.clone(), state.has_deferred_claim(id, entry)))
+    }
+
     /// What wakes when this entry's state changes or it leaves; see the
     /// field.
     pub(crate) fn wake_of(&self, id: &str) -> Option<Arc<tokio::sync::Notify>> {
@@ -1216,6 +1235,54 @@ impl ExecutionQueue {
         true
     }
 
+    /// Reserve an actual queue entry against claim, not merely against the
+    /// asynchronously reported progress. A requeued claim has already won.
+    pub(super) fn reserve_queued_withdrawal(&self, identity: &RequestIdentity) -> Option<EntryId> {
+        let mut state = self.entries.lock().unwrap();
+        let id = state.by_identity.get(identity)?.clone();
+        if state
+            .entries
+            .get(&id)?
+            .connection_drops_since_claim
+            .is_some()
+            || state.queued_withdrawals.contains_key(&id)
+        {
+            return None;
+        }
+        state.queued_withdrawals.insert(id.clone(), None);
+        Some(id)
+    }
+
+    /// Resume the exact offer that received a claim during persistence.
+    /// Removal and claim are one queue transition, so another reservation
+    /// cannot take precedence over the already waiting claim.
+    pub(super) fn finish_queued_withdrawal(
+        &self,
+        id: &str,
+        now_unix_ms: u64,
+    ) -> Option<(String, u64, ClaimVerdict)> {
+        let mut state = self.entries.lock().unwrap();
+        let offered = state.queued_withdrawals.remove(id)??;
+        let EntryState::Offered {
+            ref executor_id,
+            generation,
+            ..
+        } = offered
+        else {
+            unreachable!("only a matching offer can defer a claim");
+        };
+        let (verdict, rows) = match state.entries.get_mut(id) {
+            Some(entry) if entry.state == offered => (
+                ClaimVerdict::Granted,
+                Self::accept_claim(entry, executor_id, generation, now_unix_ms),
+            ),
+            _ => (ClaimVerdict::Lost, Vec::new()),
+        };
+        drop(state);
+        self.journal(rows);
+        Some((executor_id.clone(), generation, verdict))
+    }
+
     /// A machine claims an entry it was offered.
     ///
     /// The generation must be the one the offer went out on. Anything else is a
@@ -1239,6 +1306,29 @@ impl ExecutionQueue {
         if !offered_here {
             return ClaimVerdict::Lost;
         }
+        let offered = entry.state.clone();
+        let wake = entry.wake.clone();
+        if let Some(pending) = state.queued_withdrawals.get_mut(id) {
+            *pending = Some(offered);
+            wake.notify_waiters();
+            return ClaimVerdict::Deferred;
+        }
+        let entry = state
+            .entries
+            .get_mut(id)
+            .expect("matched offer is still live");
+        let rows = Self::accept_claim(entry, executor_id, generation, now_unix_ms);
+        drop(state);
+        self.journal(rows);
+        ClaimVerdict::Granted
+    }
+
+    fn accept_claim(
+        entry: &mut QueueEntry,
+        executor_id: &str,
+        generation: u64,
+        now_unix_ms: u64,
+    ) -> Vec<QueueJournalRow> {
         entry.state = EntryState::Claimed {
             executor_id: executor_id.to_string(),
             generation,
@@ -1259,9 +1349,7 @@ impl ExecutionQueue {
             None,
             now_unix_ms,
         ));
-        drop(state);
-        self.journal(rows);
-        ClaimVerdict::Granted
+        rows
     }
 
     /// A machine refuses an entry it was offered, and says why.
@@ -1286,9 +1374,13 @@ impl ExecutionQueue {
         now_unix_ms: u64,
     ) -> DeclineRecord {
         let mut state = self.entries.lock().unwrap();
-        let Some(entry) = state.entries.get_mut(id) else {
+        let Some(entry) = state.entries.get(id) else {
             return DeclineRecord::Stale;
         };
+        if state.has_deferred_claim(id, entry) {
+            return DeclineRecord::Stale;
+        }
+        let entry = state.entries.get_mut(id).expect("offer is still live");
         if entry.state.executor_id() != Some(executor_id)
             || entry.state.generation() != Some(generation)
         {

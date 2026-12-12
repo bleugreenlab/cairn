@@ -133,7 +133,7 @@ fn render(project: &str, row: &CheckRequestRow, value: &serde_json::Value) -> St
     }
     lines.push(format!("- Filed: {}", clock(row.accepted_at_ms)));
     if row.is_open() {
-        lines.push(format!("- State: {}", requests::standing(row)));
+        lines.push(format!("- State: {}", requests::detail_standing(row)));
         if let Some(machine) = row.executor.as_deref().filter(|_| row.state == "running") {
             lines.push(format!("- Running on: {}", executor_link(machine)));
         }

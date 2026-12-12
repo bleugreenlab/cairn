@@ -472,6 +472,10 @@ async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
 /// The branch fixture with one commit on `main` the agent branch lacks, which
 /// also declares the `unit` suite: a branch behind its base.
 async fn behind_base_fixture(bin: &str) -> BranchFixture {
+    behind_base_fixture_with_platforms(bin, "linux", "macos").await
+}
+
+async fn behind_base_fixture_with_platforms(bin: &str, first: &str, second: &str) -> BranchFixture {
     use crate::jj::testing::git;
     branch_fixture_with(
         bin,
@@ -479,7 +483,7 @@ async fn behind_base_fixture(bin: &str) -> BranchFixture {
             std::fs::create_dir_all(repo.join(".cairn")).unwrap();
             std::fs::write(
                 repo.join(".cairn/config.yaml"),
-                "checks:\n  unit:\n    command: echo ok\n    when: review\n    verdictPlatforms: [linux]\n  unit-macos:\n    command: STRICT=1 echo ok\n    when: review\n    verdictPlatforms: [macos]\n",
+                format!("checks:\n  unit:\n    command: echo ok\n    when: review\n    verdictPlatforms: [{first}]\n  unit-macos:\n    command: STRICT=1 echo ok\n    when: review\n    verdictPlatforms: [{second}]\n"),
             )
             .unwrap();
             git(repo, &["add", "."]);
@@ -1947,4 +1951,198 @@ fn request_against_recorded(recorded: Recorded) {
             "no new observation"
         );
     });
+}
+
+#[test]
+fn newer_own_head_filing_withdraws_an_unclaimed_offer() {
+    use cairn_common::executor_protocol::ExecutorMessage;
+    let Some(bin) = crate::jj::testing::jj_bin() else {
+        return;
+    };
+    crate::stack_headroom::within_budget("supersede a queued check request", move || async move {
+        let os = std::env::consts::OS;
+        let other = if os == "linux" { "macos" } else { "linux" };
+        let fixture = behind_base_fixture_with_platforms(&bin, os, other).await;
+        let orch = &fixture.orch;
+        let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
+        let generation = orch.fleet.attach_announced_executor(sender);
+
+        let old = file_check_request(orch, spec("unit", None)).await.unwrap();
+        let (entry_id, queued) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            let entry = loop {
+                if let ExecutorMessage::Offer { entry_id, .. } = machine.recv().await.unwrap() {
+                    break entry_id;
+                }
+            };
+            loop {
+                let queued = row(orch, &old.id).await;
+                assert!(queued.is_open(), "{queued:?}");
+                if queued.state == "queued" && queued.request_id.is_some() {
+                    break (entry, queued);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("an unclaimed offer and durable queued progress");
+        assert_eq!(queued.filing_sha.as_deref(), Some(fixture.agent.as_str()));
+        let judged = queued.commit_sha.unwrap();
+        assert_ne!(judged, fixture.agent, "the check carried the head");
+
+        // The fleet has the consumer even if its asynchronous progress
+        // writer has not yet committed the submission ID or queued state.
+        orch.db
+            .local
+            .execute(
+                "UPDATE check_requests SET state='accepted',request_id=NULL WHERE id=?1",
+                (old.id.clone(),),
+            )
+            .await
+            .unwrap();
+
+        // The carried head is already the branch's new logical head.
+        let next = file_check_request(orch, spec("unit", None)).await.unwrap();
+        assert_eq!(next.replacements.len(), 1);
+        assert_eq!(next.replacements[0].uri, old.uri);
+        assert_eq!(next.replacements[0].filing_sha, fixture.agent);
+        let joined = file_check_request(orch, spec("unit", None)).await.unwrap();
+        assert!(joined.joined);
+        assert_eq!(joined.uri, next.uri);
+        assert!(joined.replacements.is_empty());
+
+        let cancelled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut settlements = subscribe_settlements();
+            loop {
+                let current = row(orch, &old.id).await;
+                if !current.is_open() {
+                    break request_answer(orch, orch.db.local.clone(), &current)
+                        .await
+                        .unwrap();
+                }
+                settlements.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(cancelled, CheckRequestAnswer::Cancelled { reason }
+            if reason.contains(&next.uri)));
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt(
+                    "SELECT open_check_requests FROM jobs WHERE id=?1",
+                    (SUBJECT_JOB,),
+                    |row| row.i64(0),
+                )
+                .await
+                .unwrap(),
+            Some(1)
+        );
+
+        orch.fleet.handle_executor_message(
+            crate::fleet::COLOCATED_EXECUTOR_ID,
+            generation,
+            ExecutorMessage::Claim {
+                entry_id: entry_id.clone(),
+            },
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match machine.recv().await.unwrap() {
+                    ExecutorMessage::Lost { entry_id: lost } if lost == entry_id => break,
+                    ExecutorMessage::Granted { .. } => panic!("the obsolete offer was granted"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the stale claim is rejected");
+        forget_driver_for_test(&next.id);
+    });
+}
+
+#[tokio::test]
+async fn a_durable_queued_replacement_settles_without_redriving_after_restart() {
+    let (_root, orch) = row_fixture().await;
+    let reason = "superseded by cairn://p/proj/check-requests/99 before placement; no verdict";
+    let id = insert_request(
+        &orch,
+        "queued",
+        &format!("request_id='retired-fleet-id',queued_replacement_reason='{reason}'"),
+    )
+    .await;
+    rearm(&orch, &orch.db.local, row(&orch, &id).await).await;
+    let settled = row(&orch, &id).await;
+    assert_eq!(settled.state, "cancelled");
+    assert_eq!(settled.evidence.as_deref(), Some(reason));
+    assert!(settled.observation_id.is_none());
+    assert!(!driving(&id));
+}
+
+#[tokio::test]
+async fn replacement_intent_is_scoped_to_earlier_own_head_requests() {
+    let (_root, orch) = row_fixture().await;
+    let db = &orch.db.local;
+    let same = spec("unit", None);
+    let old_sha = "a".repeat(40);
+    let new_sha = "b".repeat(40);
+    let old = Coordinate::FiledAt(old_sha.clone());
+    let new = Coordinate::FiledAt(new_sha);
+    let mut retry = same.clone();
+    retry.retry = true;
+    let mut full = same.clone();
+    full.selection = RequestedSelection::Full;
+    let mut branch = same.clone();
+    branch.revision = Some("main".into());
+    let mut exact = same.clone();
+    exact.revision = Some(old_sha.clone());
+    let mut another_requester = same.clone();
+    another_requester.requester_job_id = Some("x".into());
+    let mut another_subject = same.clone();
+    another_subject.subject_job_id = "x".into();
+    let another_suite = spec("other", None);
+
+    let mut expected = Vec::new();
+    for (spec, coordinate, replaces) in [
+        (&retry, &old, true),
+        (&full, &old, true),
+        (&branch, &Coordinate::Unresolved, false),
+        (&exact, &Coordinate::Commit(old_sha), false),
+        (&another_requester, &old, false),
+        (&another_subject, &old, false),
+        (&another_suite, &old, false),
+        (&same, &new, false),
+    ] {
+        let accepted = accept(db, spec, &spec.suite, coordinate).await.unwrap();
+        db.execute(
+            "UPDATE check_requests SET state='queued',request_id=id WHERE id=?1",
+            (accepted.id.clone(),),
+        )
+        .await
+        .unwrap();
+        if replaces {
+            expected.push(accepted.id);
+        }
+    }
+    let successor = accept(db, &retry, "unit", &new).await.unwrap();
+    let candidates = db
+        .query_all(
+            "SELECT id FROM check_requests WHERE replacement_candidate_for=?1 ORDER BY number",
+            (successor.id.clone(),),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(candidates, expected);
+    let older_join = accept(db, &retry, "unit", &old).await.unwrap();
+    assert!(older_join.joined);
+    let retained = db
+        .query_all(
+            "SELECT id FROM check_requests WHERE replacement_candidate_for=?1 ORDER BY number",
+            (successor.id,),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retained, expected);
 }

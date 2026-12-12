@@ -167,6 +167,23 @@ impl Fleet {
         check_name: &str,
         source: &store::Claim,
     ) {
+        self.bind_check_subscriber(
+            subscriber,
+            physical,
+            check_name,
+            &source.consumer,
+            &source.consumer_ref,
+        );
+    }
+
+    pub(super) fn bind_check_subscriber(
+        &self,
+        subscriber: RequestIdentity,
+        physical: RequestIdentity,
+        check_name: &str,
+        consumer: &str,
+        consumer_ref: &str,
+    ) {
         self.check_adoptions
             .lock()
             .unwrap()
@@ -176,10 +193,44 @@ impl Fleet {
                 CheckConsumerIdentity {
                     physical,
                     check_name: check_name.into(),
-                    consumer: source.consumer.clone(),
-                    consumer_ref: source.consumer_ref.clone(),
+                    consumer: consumer.into(),
+                    consumer_ref: consumer_ref.into(),
                 },
             );
+    }
+
+    /// The adoption mutation gate orders this lookup with registration.
+    pub(super) fn requested_subscribers(&self, row_id: &str) -> Vec<RequestIdentity> {
+        self.check_adoptions
+            .lock()
+            .unwrap()
+            .subscriber_consumers
+            .iter()
+            .filter(|(_, binding)| {
+                binding.consumer == "requested" && binding.consumer_ref == row_id
+            })
+            .map(|(subscriber, _)| subscriber.clone())
+            .collect()
+    }
+
+    /// A queued withdrawal already holds the adoption mutation gate and
+    /// has durably recorded the cancellation. Mark that exact pending
+    /// waiter before a shared grant can copy it into the durable ledger.
+    pub(super) fn retire_queued_adoption_consumer(&self, subscriber: &RequestIdentity) {
+        let mut state = self.check_adoptions.lock().unwrap();
+        let Some(consumer) = state.subscriber_consumers.get(subscriber).cloned() else {
+            return;
+        };
+        if let Some(waiters) = state.consumers.get_mut(&consumer.physical) {
+            for waiter in waiters.iter_mut().filter(|waiter| {
+                waiter.check_name == consumer.check_name
+                    && waiter.consumer == consumer.consumer
+                    && waiter.consumer_ref == consumer.consumer_ref
+            }) {
+                waiter.state = "cancelled".into();
+                waiter.evidence = Some("superseded before any machine claimed it".into());
+            }
+        }
     }
 
     pub(super) fn take_check_consumer_guard(

@@ -11404,6 +11404,11 @@ pub struct LearnedResourceEstimate {
 /// replaces it. Existing Result resends and acknowledgements carry all of it;
 /// no frame, field, launch policy or executor obligation changes, so an older
 /// executor gets nothing wrong talking to this runner.
+///
+/// cairn/9121 does not move the number. The runner arbitrates a queued check
+/// consumer's withdrawal before granting an outstanding offer. It answers a
+/// withdrawn offer with the existing Lost response; no executor reads a new
+/// frame or field, so older executors handle this runner's replies unchanged.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 199;
 
 /// The version `build.rs` derived from the paragraphs above

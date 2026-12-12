@@ -995,9 +995,15 @@ impl Fleet {
         };
         loop {
             let notified = wake.notified();
-            let Some(state) = self.queue.state_of(entry_id) else {
+            let Some((state, claim_deferred)) = self.queue.offer_wait_state(entry_id) else {
                 return OfferAnswer::Gone;
             };
+            if claim_deferred {
+                // The machine answered in time. Do not retry its offer while
+                // the runner is deciding which consumers still need the work.
+                notified.await;
+                continue;
+            }
             let now = unix_time_ms();
             match state {
                 queue::EntryState::Claimed { .. } => return OfferAnswer::Claimed,
@@ -1033,8 +1039,9 @@ impl Fleet {
                         );
                         if matches!(recorded, queue::DeclineRecord::Recorded { .. }) {
                             self.dispatcher_declined(entry_id, &executor_id);
+                            return OfferAnswer::Requeued;
                         }
-                        return OfferAnswer::Requeued;
+                        continue;
                     }
                     let until = unanswered_at.min(horizon_unix_ms);
                     let _ = tokio::time::timeout(

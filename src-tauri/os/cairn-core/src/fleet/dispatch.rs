@@ -337,6 +337,25 @@ pub(super) enum Detachment {
     Unknown,
 }
 
+/// Release a racing claim when the withdrawal decision has been applied.
+struct QueuedCheckWithdrawal<'a> {
+    fleet: &'a Fleet,
+    entry_id: queue::EntryId,
+}
+
+impl Drop for QueuedCheckWithdrawal<'_> {
+    fn drop(&mut self) {
+        if let Some((executor, generation, verdict)) = self
+            .fleet
+            .queue
+            .finish_queued_withdrawal(&self.entry_id, unix_time_ms())
+        {
+            self.fleet
+                .answer_claim(&self.entry_id, &executor, generation, verdict);
+        }
+    }
+}
+
 /// What a retraction did, in terms a surface can state without guessing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase", tag = "outcome")]
@@ -667,24 +686,10 @@ impl Fleet {
                 false
             }
             ExecutorMessage::Claim { entry_id } => {
-                match self
+                let verdict = self
                     .queue
-                    .claim(&entry_id, executor_id, generation, unix_time_ms())
-                {
-                    queue::ClaimVerdict::Granted => {
-                        self.dispatcher_claimed(&entry_id, executor_id);
-                    }
-                    // The entry moved on while this claim was in flight. Say so,
-                    // so the machine releases the ticket it is holding: nothing
-                    // was granted, so there is nothing to cancel.
-                    queue::ClaimVerdict::Lost => {
-                        let _ = self.send_to(
-                            executor_id,
-                            generation,
-                            ExecutorMessage::Lost { entry_id },
-                        );
-                    }
-                }
+                    .claim(&entry_id, executor_id, generation, unix_time_ms());
+                self.answer_claim(&entry_id, executor_id, generation, verdict);
                 false
             }
             // A truthful refusal. The entry returns to the queue and routes to
@@ -1672,6 +1677,121 @@ impl Fleet {
             .any(|(id, _)| id == request_id)
     }
 
+    fn answer_claim(
+        &self,
+        entry_id: &str,
+        executor_id: &str,
+        generation: u64,
+        verdict: queue::ClaimVerdict,
+    ) {
+        match verdict {
+            queue::ClaimVerdict::Granted => self.dispatcher_claimed(entry_id, executor_id),
+            // The machine needs to release its ticket. No grant reached it,
+            // so there is no attempt to cancel.
+            queue::ClaimVerdict::Lost => {
+                let _ = self.send_to(
+                    executor_id,
+                    generation,
+                    ExecutorMessage::Lost {
+                        entry_id: entry_id.into(),
+                    },
+                );
+            }
+            queue::ClaimVerdict::Deferred => {}
+        }
+    }
+
+    /// Persist a supersession only after reserving the exact queued check
+    /// consumer against its physical claim, then detach it from that execution.
+    /// Look up the durable row's subscriber even before its progress is stored.
+    pub(crate) async fn withdraw_queued_check_request(
+        &self,
+        row_id: &str,
+        persist: impl std::future::Future<Output = Result<bool, String>> + Send + 'static,
+    ) -> Result<bool, String> {
+        // A dropped Turso commit can still become durable. The fleet owns
+        // persistence and detachment once started, even if filing goes away.
+        let fleet = self.clone();
+        let row_id = row_id.to_string();
+        let (send, receive) = oneshot::channel();
+        self.spawn_leader(async move {
+            let result = fleet.withdraw_queued_check_consumer(row_id, persist).await;
+            let _ = send.send(result);
+        });
+        receive
+            .await
+            .map_err(|_| "fleet queued check withdrawal ended without a decision".to_string())?
+    }
+
+    async fn withdraw_queued_check_consumer(
+        &self,
+        row_id: String,
+        persist: impl std::future::Future<Output = Result<bool, String>>,
+    ) -> Result<bool, String> {
+        // Do not race a late subscriber's adoption registration. Claim cannot
+        // start a durable grant for this execution until the reservation ends.
+        let gate = self.check_adoptions.lock().unwrap().mutation.clone();
+        let _adoption = gate.lock().await;
+        let (subscriber, leader, reservation) = {
+            let subscribers = self.requested_subscribers(&row_id);
+            let registry = self.in_flight.lock().unwrap();
+            let mut candidates = subscribers.iter().filter_map(|subscriber| {
+                let key = registry.subscriber_keys.get(subscriber)?;
+                Some((subscriber, key))
+            });
+            let Some((subscriber, key)) = candidates.next() else {
+                return Ok(false);
+            };
+            if candidates.next().is_some() {
+                return Ok(false);
+            }
+            let Some(entry_id) = self.queue.reserve_queued_withdrawal(&key.leader) else {
+                return Ok(false);
+            };
+            (
+                subscriber.clone(),
+                key.leader.clone(),
+                QueuedCheckWithdrawal {
+                    fleet: self,
+                    entry_id,
+                },
+            )
+        };
+        if !persist.await? {
+            return Ok(false);
+        }
+        self.retire_queued_adoption_consumer(&subscriber);
+        let retired = match self
+            .detach_coalesced_subscriber(&subscriber, Some(CancelCause::Superseded))
+        {
+            Detachment::Retired { .. } => true,
+            Detachment::Released { .. } => {
+                self.reseat_leader(&leader);
+                false
+            }
+            // The waiter may have gone away independently during persistence.
+            // Do not resume its pending claim if nobody still needs the work.
+            Detachment::Unknown => !self
+                .in_flight
+                .lock()
+                .unwrap()
+                .by_key
+                .iter()
+                .any(|(key, execution)| key.leader == leader && !execution.subscribers.is_empty()),
+        };
+        if retired {
+            // Remove the entry before releasing the claim fence. Its
+            // normal retirement tail gives back any outstanding offer.
+            self.queue.withdraw(
+                &leader,
+                "withdrawn: superseded before any machine claimed it".into(),
+                unix_time_ms(),
+            );
+        }
+        drop(reservation);
+        Ok(true)
+    }
+
     pub(crate) fn cancel_request(&self, request_id: &str) -> CancelOutcome {
         self.cancel_request_with_cause(request_id, CancelCause::OperatorRetracted)
     }
@@ -1963,7 +2083,7 @@ impl Fleet {
         }
         let owner = self
             .queue
-            .binding_of(&leader)
+            .claimed_binding_of(&leader)
             .map(|(executor_id, generation)| (executor_id, generation, leader.clone()));
         if let Some((executor_id, generation, (request_id, attempt_id))) = owner {
             let _ = self.send_to(

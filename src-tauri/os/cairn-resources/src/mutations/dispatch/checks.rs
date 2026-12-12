@@ -297,13 +297,24 @@ async fn file(
             .as_ref()
             .map(|carry| format!("; {carry}"))
             .unwrap_or_default();
+        let replacements = match request.replacements.as_slice() {
+            [] => String::new(),
+            [one] => format!("; replaces your queued request {}", replacement_label(one)),
+            many => format!(
+                "; replaces your queued requests {}",
+                many.iter()
+                    .map(replacement_label)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
         match &verdict {
             Some(verdict) => lines.push(format!(
-                "{} {}: {verdict}{joined}{carry}",
+                "{} {}: {verdict}{joined}{carry}{replacements}",
                 request.suite, request.uri
             )),
             None => lines.push(format!(
-                "{} {} is {state}{joined}{carry}; nothing is placed for you but the check. Either end your turn and its outcome wakes you when it settles (no call needed), or stay in this turn and wait for it: {wait}",
+                "{} {} is {state}{joined}{carry}{replacements}; nothing is placed for you but the check. Either end your turn and its outcome wakes you when it settles (no call needed), or stay in this turn and wait for it: {wait}",
                 request.suite, request.uri
             )),
         }
@@ -314,6 +325,7 @@ async fn file(
             "state": state,
             "joined": request.joined,
             "carry": request.carry,
+            "replacements": request.replacements,
             "verdict": verdict,
             "waitFor": wait,
         }));
@@ -324,6 +336,11 @@ async fn file(
         lines.join("\n"),
         &adjustments,
     )))
+}
+
+fn replacement_label(request: &requests::ReplacedRequest) -> String {
+    let short_sha: String = request.filing_sha.chars().take(8).collect();
+    format!("{} on `{short_sha}`", request.number)
 }
 
 async fn all_settled(db: &LocalDb, project_id: &str, filed: &[requests::FiledRequest]) -> bool {

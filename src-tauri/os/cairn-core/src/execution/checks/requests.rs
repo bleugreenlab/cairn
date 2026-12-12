@@ -36,6 +36,7 @@ pub use crate::execution::selection::RequestedSelection;
 
 mod delivery;
 mod planned;
+mod supersession;
 pub(crate) use delivery::REQUESTED_CADENCE;
 pub use delivery::{request_at, watch_request, AddressedRequest, RequestWatch};
 #[cfg(test)]
@@ -65,7 +66,7 @@ pub(crate) const OPEN_STATES: &str = "('accepted','queued','granted','running')"
 const ROW_COLUMNS: &str = "id,project_id,suite,revision_spec,subject_job_id,selector_json,retry,consumer,
     requester_ref,requester_job_id,state,commit_sha,request_id,executor,diagnostic,held_by,held_at_ms,
     held_count,pinned_executor,waiting_to_learn,observation_id,outcome_json,evidence,cancel_requested_by,
-    accepted_at_ms,queued_at_ms,state_since_ms,updated_ms,publication_id,cadence,number,selection";
+    accepted_at_ms,queued_at_ms,state_since_ms,updated_ms,publication_id,cadence,number,selection,filing_sha,queued_replacement_reason";
 
 /// This runner's identity on the rows it drives, the one the team admission
 /// authority leases ordinary work to.
@@ -88,6 +89,8 @@ pub struct CheckRequestRow {
     pub requester_job_id: Option<String>,
     pub state: String,
     pub commit_sha: Option<String>,
+    pub filing_sha: Option<String>,
+    pub(super) queued_replacement_reason: Option<String>,
     pub request_id: Option<String>,
     pub executor: Option<String>,
     pub diagnostic: Option<String>,
@@ -148,6 +151,8 @@ impl CheckRequestRow {
             cadence: row.opt_text(29)?,
             number: u64::try_from(row.i64(30)?).unwrap_or_default(),
             selection: RequestedSelection::from_stored(row.opt_text(31)?.as_deref()),
+            filing_sha: row.opt_text(32)?,
+            queued_replacement_reason: row.opt_text(33)?,
         })
     }
 
@@ -378,6 +383,15 @@ pub struct FiledRequest {
     /// one clause saying it is behind its base and its head will move
     /// ([`pending_carry`]). `None` when nothing will be carried.
     pub carry: Option<String>,
+    pub replacements: Vec<ReplacedRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplacedRequest {
+    pub number: u64,
+    pub uri: String,
+    pub filing_sha: String,
 }
 
 /// The canonical address of a check request, by its number.
@@ -632,13 +646,46 @@ pub async fn file_check_request(
     if suite.is_empty() {
         return Err("configured suite name must not be empty".into());
     }
+    if supersession::eligible(&spec) {
+        // Keep acceptance, fleet arbitration and driver startup together even
+        // if the filing transport drops its caller.
+        let orch = orch.clone();
+        return cairn_common::task::to_completion(async move {
+            let _guard = supersession::filing_guard(&spec).await;
+            file_requested(&orch, spec, suite).await
+        })
+        .await;
+    }
+    file_requested(orch, spec, suite).await
+}
+
+async fn file_requested(
+    orch: &Orchestrator,
+    spec: CheckRequestSpec,
+    suite: String,
+) -> Result<FiledRequest, String> {
     let (revision, coordinate) =
         accepted_revision(orch, &spec.subject_job_id, spec.revision.as_deref()).await?;
     let db = request_db(orch, &spec.project_id).await?;
     validate_filing_placement(orch, &db, &spec, &suite, &revision).await?;
     let carry = pending_carry(orch, &spec.subject_job_id, &revision).await;
+    if supersession::eligible(&spec) && matches!(&coordinate, Coordinate::FiledAt(_)) {
+        let (_, current) = accepted_revision(orch, &spec.subject_job_id, None).await?;
+        if current != coordinate {
+            return Err(
+                "Nothing was filed: the branch head moved during validation; file the check again."
+                    .into(),
+            );
+        }
+    }
     let accepted = accept(&db, &spec, &suite, &coordinate).await?;
     let uri = request_uri(&spec.project_key, accepted.number);
+    let replacements =
+        if supersession::eligible(&spec) && matches!(&coordinate, Coordinate::FiledAt(_)) {
+            supersession::reconcile(orch, &db, &spec.project_key, &accepted, &uri).await
+        } else {
+            Vec::new()
+        };
     delivery::arm_requester_wake(orch, spec.cadence, spec.requester_job_id.as_deref(), &uri).await;
     if !accepted.joined {
         spawn_driver(orch, db, accepted.id.clone(), Some(revision));
@@ -649,6 +696,7 @@ pub async fn file_check_request(
         suite,
         joined: accepted.joined,
         carry,
+        replacements,
     })
 }
 
@@ -1016,6 +1064,10 @@ async fn accept_with_context(
         Coordinate::Commit(commit) => Some(commit.clone()),
         Coordinate::FiledAt(_) | Coordinate::Unresolved => None,
     };
+    let filing_sha = match coordinate {
+        Coordinate::FiledAt(head) => Some(head.clone()),
+        _ => None,
+    };
     // The open row can settle between a refused insert and the read of its
     // id, which frees the key; the next insert then takes it.
     for _ in 0..3 {
@@ -1048,23 +1100,30 @@ async fn accept_with_context(
             context.map(str::to_string),
             spec.cadence,
             spec.selection.stored(),
+            filing_sha.clone(),
         ]
         .into_iter()
         .collect::<Result<_, _>>()
         .map_err(|error| format!("persist check request: {error}"))?;
+        let tracks_replacements =
+            stable_id.is_none() && filing_sha.is_some() && supersession::eligible(spec);
+        let open_key = key.clone();
+        let accepted_filing_sha = filing_sha.clone();
         let requester = spec.requester_job_id.clone();
         let owner = (spec.project_id.clone(), id.clone(), transport.clone());
         let inserted = db
             .write(move |conn| {
                 let (values, requester) = (values.clone(), requester.clone());
                 let (project_id, id, transport) = owner.clone();
+                let open_key = open_key.clone();
+                let filing_sha = accepted_filing_sha.clone();
                 Box::pin(async move {
                     let inserted = conn
                         .execute(
                             "INSERT INTO check_requests(id,project_id,suite,revision_spec,subject_job_id,selector_json,retry,
                                 consumer,requester_ref,requester_job_id,priority,state,commit_sha,pinned_executor,
-                                open_key,driven_by,accepted_at_ms,state_since_ms,updated_ms,context_json,cadence,selection)
-                             VALUES(?1,?2,?3,?4,?5,?6,?7,?15,?8,?9,?16,'accepted',?10,?11,?12,?13,?14,?14,?14,?17,?18,?19)
+                                open_key,driven_by,accepted_at_ms,state_since_ms,updated_ms,context_json,cadence,selection,filing_sha)
+                             VALUES(?1,?2,?3,?4,?5,?6,?7,?15,?8,?9,?16,'accepted',?10,?11,?12,?13,?14,?14,?14,?17,?18,?19,?20)
                              ON CONFLICT DO NOTHING",
                             values,
                         )
@@ -1076,6 +1135,9 @@ async fn accept_with_context(
                     }
                     if let (true, Some(transport)) = (inserted > 0, transport.as_ref()) {
                         attach_transport(conn, &project_id, &id, transport).await?;
+                    }
+                    if tracks_replacements {
+                        supersession::record_candidates(conn, &open_key, filing_sha.as_deref()).await?;
                     }
                     Ok(inserted)
                 })
@@ -1315,6 +1377,18 @@ async fn drive_fresh(
         return;
     };
     if !row.is_open() {
+        return;
+    }
+    if let Some(reason) = &row.queued_replacement_reason {
+        settle(
+            orch,
+            &db,
+            &row,
+            CheckRequestAnswer::Cancelled {
+                reason: reason.clone(),
+            },
+        )
+        .await;
         return;
     }
     if let Some(by) = &row.cancel_requested_by {
@@ -1721,14 +1795,20 @@ pub async fn settle(
 ) {
     // A cancel stands unless the lane recorded a verdict anyway: what the
     // check said is the truth about the commit, whoever stopped waiting.
-    let answer = match (&row.cancel_requested_by, &answer) {
-        (Some(_), CheckRequestAnswer::Complete { result })
-            if result.observation_id.is_some() && result.no_verdict.is_none() =>
-        {
-            answer
+    let answer = if let Some(reason) = &row.queued_replacement_reason {
+        CheckRequestAnswer::Cancelled {
+            reason: reason.clone(),
         }
-        (Some(by), _) => cancelled_answer(row, by),
-        _ => answer,
+    } else {
+        match (&row.cancel_requested_by, &answer) {
+            (Some(_), CheckRequestAnswer::Complete { result })
+                if result.observation_id.is_some() && result.no_verdict.is_none() =>
+            {
+                answer
+            }
+            (Some(by), _) => cancelled_answer(row, by),
+            _ => answer,
+        }
     };
     let observation_id = match &answer {
         CheckRequestAnswer::Complete { result } => result.observation_id.clone(),
@@ -1853,7 +1933,7 @@ pub async fn cancel_check_request(
     db.execute(
         format!(
             "UPDATE check_requests SET cancel_requested_by=COALESCE(cancel_requested_by,?2),updated_ms=?3
-              WHERE id=?1 AND state IN {OPEN_STATES}"
+              WHERE id=?1 AND state IN {OPEN_STATES} AND queued_replacement_reason IS NULL"
         ),
         cairn_db::turso::params![row.id.as_str(), by, now_ms()],
     )
@@ -1862,6 +1942,12 @@ pub async fn cancel_check_request(
     let current = load_request_by_id(db, &row.id)
         .await?
         .unwrap_or_else(|| row.clone());
+    if let Some(reason) = &current.queued_replacement_reason {
+        return Ok(format!(
+            "Check request {} was already withdrawn: {reason}.",
+            current.number
+        ));
+    }
     if current.request_id.is_none() {
         // Not yet submitted: nothing on the fleet to withdraw.
         if let Some(driver) = DRIVERS.lock().unwrap().remove(&current.id) {
@@ -2220,6 +2306,18 @@ async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: CheckRequestRow) {
     if planned::rearm(orch, db, &row).await {
         return;
     }
+    if let Some(reason) = &row.queued_replacement_reason {
+        settle(
+            orch,
+            db,
+            &row,
+            CheckRequestAnswer::Cancelled {
+                reason: reason.clone(),
+            },
+        )
+        .await;
+        return;
+    }
     if let Some(by) = row.cancel_requested_by.clone() {
         if let Some(request_id) = &row.request_id {
             withdraw_lane(orch, request_id);
@@ -2495,6 +2593,15 @@ pub fn verdict_words(answer: &CheckRequestAnswer) -> String {
 /// A request's state as one short clause: `queued since 09:01Z, pinned to
 /// bgsrv-ub; bgsrv-ub declined it 3 times, latest: …`.
 pub fn standing(row: &CheckRequestRow) -> String {
+    render_standing(row, true)
+}
+
+/// Detail pages show the refusal separately, with its count and timestamp.
+pub fn detail_standing(row: &CheckRequestRow) -> String {
+    render_standing(row, false)
+}
+
+fn render_standing(row: &CheckRequestRow, include_refusal: bool) -> String {
     match row.state.as_str() {
         "accepted" => format!("resolving its revision since {}", clock(row.accepted_at_ms)),
         "queued" => {
@@ -2508,7 +2615,7 @@ pub fn standing(row: &CheckRequestRow) -> String {
                 ));
             }
             match &row.held_by {
-                Some(held) => {
+                Some(held) if include_refusal => {
                     let refusals = match row.held_count {
                         n if n > 1 => format!("{n} refusals, "),
                         _ => String::new(),
@@ -2518,6 +2625,7 @@ pub fn standing(row: &CheckRequestRow) -> String {
                         clock(row.held_at_ms.unwrap_or(row.updated_ms))
                     ));
                 }
+                Some(_) => {}
                 None => {
                     if let Some(diagnostic) = &row.diagnostic {
                         words.push_str(&format!("; {diagnostic}"));

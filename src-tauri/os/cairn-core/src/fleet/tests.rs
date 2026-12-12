@@ -16512,6 +16512,203 @@ fn register_coalesced(
     key
 }
 
+enum QueuedWithdrawalCase {
+    SoleConsumer,
+    SharedWork,
+    PersistDeclined,
+    WaiterLeft,
+    FilerLeft,
+}
+
+async fn queued_check_withdrawal_race(case: QueuedWithdrawalCase) {
+    let shared = matches!(case, QueuedWithdrawalCase::SharedWork);
+    let committed = !matches!(case, QueuedWithdrawalCase::PersistDeclined);
+    let waiter_left = matches!(case, QueuedWithdrawalCase::WaiterLeft);
+    let filer_left = matches!(case, QueuedWithdrawalCase::FilerLeft);
+    let pool = Fleet::default();
+    let (executor_tx, mut executor_rx) = mpsc::unbounded_channel();
+    let generation = pool.attach_executor(executor_tx);
+    while executor_rx.try_recv().is_ok() {}
+    let mut request = provenance_request();
+    request.request_id = "replace-me".into();
+    request.wait_horizon_unix_ms = unix_time_ms() + 60_000;
+    let leader = (request.request_id.clone(), request.attempt_id.clone());
+    let subscriber = Fleet::check_subscriber(&request);
+    let (own_tx, mut own_rx) = oneshot::channel();
+    let (other_tx, mut other_rx) = oneshot::channel();
+    let mut waiting = vec![(subscriber.clone(), own_tx, "job-a")];
+    if shared {
+        waiting.push((
+            ("other:check".into(), "other-attempt:check".into()),
+            other_tx,
+            "job-b",
+        ));
+    }
+    let key = register_coalesced(&pool, &leader, waiting);
+    pool.bind_check_subscriber(
+        subscriber.clone(),
+        leader.clone(),
+        "suite",
+        "requested",
+        "own-row",
+    );
+    if shared {
+        pool.bind_check_subscriber(
+            ("other:check".into(), "other-attempt:check".into()),
+            leader.clone(),
+            "suite",
+            "requested",
+            "other-row",
+        );
+    }
+    let (entry_id, _result) = pool
+        .queue
+        .enqueue(
+            queue::NewEntry {
+                request,
+                admission_kind: CellAdmissionKind::Command,
+                interactive: false,
+                execution_residency: None,
+                seat: seat::Seat::Ordinary,
+            },
+            unix_time_ms(),
+        )
+        .unwrap();
+    assert!(pool.queue.offer(
+        &entry_id,
+        COLOCATED_EXECUTOR_ID,
+        "local",
+        generation,
+        unix_time_ms()
+    ));
+
+    let claim = || {
+        pool.handle_executor_message(
+            COLOCATED_EXECUTOR_ID,
+            generation,
+            ExecutorMessage::Claim {
+                entry_id: entry_id.clone(),
+            },
+        )
+    };
+    let (entered_tx, mut entered_rx) = oneshot::channel();
+    let (persist_tx, persist_rx) = oneshot::channel();
+    let mut withdrawal = Box::pin(pool.withdraw_queued_check_request("own-row", async move {
+        entered_tx.send(()).unwrap();
+        Ok(persist_rx.await.unwrap())
+    }));
+    tokio::select! {
+        entered = &mut entered_rx => entered.unwrap(),
+        result = &mut withdrawal => panic!("withdrawal returned before persistence: {result:?}"),
+    }
+
+    claim();
+    assert!(matches!(
+        pool.queue.state_of(&entry_id),
+        Some(queue::EntryState::Offered { .. })
+    ));
+    assert!(matches!(
+        own_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    // Even a horizon already reached cannot turn an answered offer into
+    // a retry while its claim waits for the persistence decision.
+    tokio::select! {
+        biased;
+        _ = pool.await_offer_answer(&entry_id, 0) => panic!("a deferred claim is already an answer"),
+        () = std::future::ready(()) => {}
+    }
+    if waiter_left {
+        pool.detach_coalesced_subscriber(&subscriber, None);
+    }
+    if filer_left {
+        drop(withdrawal);
+        assert!(matches!(
+            pool.queue.state_of(&entry_id),
+            Some(queue::EntryState::Offered { .. })
+        ));
+        persist_tx.send(committed).unwrap();
+    } else {
+        persist_tx.send(committed).unwrap();
+        assert_eq!(withdrawal.await, Ok(committed));
+    }
+
+    if waiter_left {
+        assert!(own_rx.await.is_err());
+    } else if committed {
+        assert_eq!(
+            own_rx.await.unwrap().err(),
+            Some(CoalescedWaitError::Cancelled(CancelCause::Superseded))
+        );
+    } else {
+        assert!(matches!(
+            own_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
+    if committed && !shared {
+        assert_eq!(pool.queue.state_of(&entry_id), None);
+        assert!(
+            matches!(executor_rx.try_recv(), Ok(ExecutorMessage::Lost { entry_id: lost }) if lost == entry_id)
+        );
+        assert!(
+            executor_rx.try_recv().is_err(),
+            "no running-attempt Cancel is sent"
+        );
+    } else {
+        assert!(matches!(
+            pool.queue.state_of(&entry_id),
+            Some(queue::EntryState::Claimed { .. })
+        ));
+        if shared {
+            assert!(matches!(
+                other_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            assert_eq!(
+                pool.in_flight.lock().unwrap().by_key[&key]
+                    .subscribers
+                    .len(),
+                1
+            );
+        }
+        // This time the claim has already won. The consumer must not move,
+        // even though its durable row could still say queued.
+        let consumer = if shared { "other-row" } else { "own-row" };
+        assert_eq!(
+            pool.withdraw_queued_check_request(consumer, async { panic!("claim has won") })
+                .await,
+            Ok(false)
+        );
+        assert!(executor_rx.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn queued_check_withdrawal_retires_an_offer_without_granting_it() {
+    queued_check_withdrawal_race(QueuedWithdrawalCase::SoleConsumer).await;
+}
+
+#[tokio::test]
+async fn queued_check_withdrawal_leaves_shared_work_to_its_other_consumer() {
+    queued_check_withdrawal_race(QueuedWithdrawalCase::SharedWork).await;
+}
+
+#[tokio::test]
+async fn queued_check_withdrawal_aborted_by_persistence_releases_a_waiting_claim() {
+    queued_check_withdrawal_race(QueuedWithdrawalCase::PersistDeclined).await;
+}
+
+#[tokio::test]
+async fn queued_check_withdrawal_retires_a_deferred_claim_when_the_waiter_already_left() {
+    queued_check_withdrawal_race(QueuedWithdrawalCase::WaiterLeft).await;
+}
+
+#[tokio::test]
+async fn queued_check_withdrawal_keeps_the_claim_fenced_after_the_filer_leaves() {
+    queued_check_withdrawal_race(QueuedWithdrawalCase::FilerLeft).await;
+}
+
 /// A compaction resets the session, not the commit: of three waits in the
 /// job on one shared answer, its job-wide cancel ends only the session's
 /// own run batch, and leaves the turn-end wave's and the write-cadence
