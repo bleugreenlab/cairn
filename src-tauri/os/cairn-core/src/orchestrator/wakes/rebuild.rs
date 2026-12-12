@@ -46,6 +46,14 @@
 //! outside the announcement's activity window, so its subscriber's line is
 //! the camp's.
 //!
+//! **Resolved once, at subscribe.** `contains` takes what a rebuild request's
+//! `requirements.commits` takes (a full id, a prefix of one, a branch or a
+//! node URI), resolved by the same resolver to a commit on main, and the clause
+//! stores the full id, so a later commit or a moved branch cannot change what
+//! is waited for. Mute, unmute and unsubscribe address the row by the stored
+//! id, any prefix of it among the subscriber's own rebuild wakes, or a revision
+//! that still names it ([`address_rebuild_clause`]).
+//!
 //! **Unknown is not a match.** A build with no embedded source commit never
 //! satisfies a subscription; it waits for a stamped boot. An issue target that
 //! has not merged resolves when it merges, and waits until then.
@@ -61,11 +69,14 @@ use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use cairn_common::adjustment::Adjustment;
+
+use crate::mcp::handlers::branch::{commit_revision, not_reachable_on_main, CommitRefusal};
 use crate::orchestrator::build_change::BuildChange;
 use crate::orchestrator::Orchestrator;
 use crate::storage::{RowExt, WakeMatch, WakeWindow};
 
-use super::store::{fact_clause_ref, subscribe_one_shot};
+use super::store::{fact_clause_ref, list_subscriptions_for_job, subscribe_one_shot};
 use super::types::*;
 
 /// The fact a rebuild subscription's clause names.
@@ -130,6 +141,16 @@ pub fn current_boot() -> Option<&'static RunnerBoot> {
     CURRENT_BOOT.get()
 }
 
+/// What a rebuild wake's `contains` accepts, as its refusals and the wakes
+/// affordance say it.
+pub const REBUILD_CONTAINS_FORMS: &str = "a commit on main by its full id, a prefix of it (the 12-character id Cairn prints, or longer), a branch or a node URI naming it, or an issue URI (cairn://p/<project>/<number>), which waits for the issue's merge";
+
+/// Where a subscribe names its target, as refusals and adjustments cite it.
+const CONTAINS_LOCATION: &str = "subscribe.contains";
+
+const RESOLVED_TARGET: &str =
+    "a rebuild wake stores its commit as the full id its revision named on main when subscribed";
+
 /// What a rebuild wake waits to see a boot contain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RebuildTarget {
@@ -140,19 +161,25 @@ pub enum RebuildTarget {
 }
 
 impl RebuildTarget {
-    pub fn parse(raw: &str) -> Result<Self, String> {
+    /// A target as a stored clause spells it: a full commit id or an issue
+    /// URI. What an agent writes is resolved by [`resolve_rebuild_clause`].
+    pub fn from_stored(raw: &str) -> Result<Self, String> {
         let raw = raw.trim();
         if raw.len() == 40 && raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Ok(Self::Commit(raw.to_ascii_lowercase()));
         }
+        Self::issue(raw).ok_or_else(|| {
+            format!("a stored rebuild clause names a full commit id or an issue URI; got '{raw}'")
+        })
+    }
+
+    fn issue(raw: &str) -> Option<Self> {
         match cairn_uri::parse_uri(raw) {
-            Some(cairn_uri::CairnResource::Issue { project, number }) => Ok(Self::Issue {
+            Some(cairn_uri::CairnResource::Issue { project, number }) => Some(Self::Issue {
                 project: cairn_uri::canonical_project(&project),
                 number,
             }),
-            _ => Err(format!(
-                "a rebuild wake's contains must be a full 40-character commit id or an issue URI (cairn://p/<project>/<number>); got '{raw}'"
-            )),
+            _ => None,
         }
     }
 
@@ -219,14 +246,15 @@ impl RebuildClause {
         if clause.get("fact").and_then(Value::as_str) != Some(RUNNER_BOOTED) {
             return None;
         }
-        let target = RebuildTarget::parse(clause.get("contains")?.as_str()?).ok()?;
+        let target = RebuildTarget::from_stored(clause.get("contains")?.as_str()?).ok()?;
         let project = clause.get("project")?.as_str()?.to_string();
         Some(Self { target, project })
     }
 }
 
-/// The ancestry question a boot is judged by. Production asks the project's
-/// jj store ([`StoreContainment`]); a test answers from a table.
+/// The store questions a rebuild wake asks: what a revision names, and whether
+/// a boot contains a commit. Production asks the project's jj store
+/// ([`StoreContainment`]); a test answers from a table.
 pub trait Containment: Send + Sync {
     /// Whether `boot_commit` contains `target_commit` in `project`'s store.
     fn contains<'a>(
@@ -235,6 +263,20 @@ pub trait Containment: Send + Sync {
         target_commit: &'a str,
         boot_commit: &'a str,
     ) -> BoxFuture<'a, Result<bool, String>>;
+
+    /// The full commit id `revision` names now in `project`'s store. Only a
+    /// subscribe's `contains` asks it; a store that answers ancestry alone
+    /// (a measure's or a criterion's) resolves nothing.
+    fn resolve_commit<'a>(
+        &'a self,
+        _project: &'a str,
+        revision: &'a str,
+    ) -> BoxFuture<'a, Result<String, CommitRefusal>> {
+        let refusal = CommitRefusal::Unresolvable(format!(
+            "this store answers ancestry only and resolves no revision ('{revision}')"
+        ));
+        Box::pin(async move { Err(refusal) })
+    }
 }
 
 /// The answer `cairn:@/vcs/ancestry` gives: the project's runner-owned store.
@@ -271,6 +313,151 @@ impl Containment for StoreContainment<'_> {
                 .map_err(|error| error.to_string())
         })
     }
+
+    fn resolve_commit<'a>(
+        &'a self,
+        project: &'a str,
+        revision: &'a str,
+    ) -> BoxFuture<'a, Result<String, CommitRefusal>> {
+        Box::pin(async move {
+            let db = self.orch.db.for_project(project).await;
+            let project_id = crate::mcp::handlers::run_context::project_id_by_key(&db, project)
+                .await
+                .map_err(CommitRefusal::Unresolvable)?;
+            crate::mcp::handlers::branch::resolve_project_commit(self.orch, &project_id, revision)
+                .await
+        })
+    }
+}
+
+/// The clause a subscribe's `contains` files, resolved once: an issue URI as
+/// itself, anything else through the commit resolver rebuild requests use, to
+/// a commit reachable on main in the subscriber's project's store. The
+/// adjustment names the full id a shorter form became.
+pub async fn resolve_rebuild_clause(
+    containment: &dyn Containment,
+    raw: &str,
+    subscriber_project: &str,
+) -> Result<(RebuildClause, Option<Adjustment>), String> {
+    let entry = raw.trim();
+    if entry.is_empty() {
+        return Err(format!(
+            "a rebuild wake requires contains: {REBUILD_CONTAINS_FORMS}"
+        ));
+    }
+    if let Some(target) = RebuildTarget::issue(entry) {
+        return Ok((RebuildClause::new(target, subscriber_project), None));
+    }
+    let project = cairn_uri::canonical_project(subscriber_project);
+    let commit = containment
+        .resolve_commit(&project, &commit_revision(entry))
+        .await
+        .map_err(|refusal| refusal.describe("rebuild wake", CONTAINS_LOCATION, entry))?;
+    let main = containment
+        .resolve_commit(&project, "main")
+        .await
+        .map_err(|refusal| {
+            let why = match refusal {
+                CommitRefusal::Unresolvable(why) => why,
+                CommitRefusal::Ambiguous { total, .. } => format!("it names {total} commits"),
+            };
+            format!("rebuild wake `{CONTAINS_LOCATION}` `{entry}` could not be checked against main, which {project}'s store could not resolve: {why}")
+        })?;
+    match containment.contains(&project, &commit, &main).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(format!(
+                "rebuild wake refuses unlanded target `{CONTAINS_LOCATION}` `{entry}`: {}; a rebuild builds main, so a rebuild wake can wait only for a landed commit (for unmerged work, wait on its issue URI)",
+                not_reachable_on_main(&commit, &main)
+            ))
+        }
+        Err(why) => {
+            return Err(format!(
+                "rebuild wake `{CONTAINS_LOCATION}` `{entry}`: whether commit {commit} is reachable on main could not be read ({why})"
+            ))
+        }
+    }
+    let adjustment = (commit != entry).then(|| {
+        Adjustment::new(
+            CONTAINS_LOCATION,
+            format!("`{entry}`"),
+            format!("`{commit}`"),
+            RESOLVED_TARGET,
+        )
+    });
+    Ok((
+        RebuildClause::new(RebuildTarget::Commit(commit), subscriber_project),
+        adjustment,
+    ))
+}
+
+/// The stored clause a mute, unmute or unsubscribe of a rebuild wake names.
+///
+/// The form subscribe was given addresses the row it wrote without the store
+/// being asked again: an issue URI is itself, and a hex id (the full one the
+/// clause stores, or any prefix of it, such as the 12-character id the
+/// subscribe reply printed) names the one of this subscriber's rebuild wakes
+/// whose commit it begins. A branch or node URI, or a prefix none of them
+/// begins with, names the commit it resolves to now, which is the subscribed
+/// one only until that branch moves.
+pub async fn address_rebuild_clause(
+    orch: &Orchestrator,
+    containment: &dyn Containment,
+    job_id: &str,
+    raw: &str,
+    subscriber_project: &str,
+) -> Result<RebuildClause, String> {
+    let entry = raw.trim();
+    if entry.is_empty() {
+        return Err(format!(
+            "a rebuild wake is named by its contains: {REBUILD_CONTAINS_FORMS}"
+        ));
+    }
+    if let Some(target) = RebuildTarget::issue(entry) {
+        return Ok(RebuildClause::new(target, subscriber_project));
+    }
+    let revision = commit_revision(entry);
+    if revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        let mut owned: Vec<RebuildClause> = list_subscriptions_for_job(&orch.db.local, job_id)
+            .await?
+            .iter()
+            .filter(|subscription| subscription.state != WakeSubscriptionState::Unsubscribed)
+            .filter_map(RebuildClause::from_subscription)
+            .filter(|clause| {
+                matches!(&clause.target, RebuildTarget::Commit(commit) if commit.starts_with(&revision))
+            })
+            .collect();
+        owned.dedup();
+        match owned.len() {
+            0 if revision.len() == 40 => {
+                return Ok(RebuildClause::new(
+                    RebuildTarget::Commit(revision),
+                    subscriber_project,
+                ))
+            }
+            0 => {}
+            1 => return Ok(owned.remove(0)),
+            several => {
+                let listed = owned
+                    .iter()
+                    .map(|clause| format!("`{}`", clause.target))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "rebuild wake `contains` `{entry}` begins {several} of your rebuild wakes' commits: {listed}; name one with more characters"
+                ));
+            }
+        }
+    }
+    let project = cairn_uri::canonical_project(subscriber_project);
+    let commit = containment
+        .resolve_commit(&project, &revision)
+        .await
+        .map_err(|refusal| refusal.describe("rebuild wake", "contains", entry))?;
+    Ok(RebuildClause::new(
+        RebuildTarget::Commit(commit),
+        subscriber_project,
+    ))
 }
 
 /// Whether a boot's build contains a commit: the one answer every waiter on a

@@ -1344,6 +1344,111 @@ pub async fn resolve_for_project_read(
     resolve_read_in_project(orch, project, rev, branch).await
 }
 
+/// How many of an ambiguous commit prefix's candidates a refusal names.
+const AMBIGUOUS_COMMITS_SHOWN: usize = 5;
+
+/// Why a revision could not be taken as one commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitRefusal {
+    /// A prefix several commits share: up to a few of them as (full id,
+    /// subject), and how many share it in all.
+    Ambiguous {
+        candidates: Vec<(String, String)>,
+        total: usize,
+    },
+    /// The revision names no commit in the store, with the resolver's reason.
+    Unresolvable(String),
+}
+
+impl CommitRefusal {
+    /// The refusal of `entry`, written at `location` of what `subject` takes.
+    /// Every surface that resolves a commit this way refuses in these words.
+    pub fn describe(&self, subject: &str, location: &str, entry: &str) -> String {
+        match self {
+            Self::Ambiguous { candidates, total } => {
+                let listed = candidates
+                    .iter()
+                    .take(AMBIGUOUS_COMMITS_SHOWN)
+                    .map(|(id, subject)| format!("{} \"{subject}\"", short_commit(id)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let unlisted = total.saturating_sub(candidates.len().min(AMBIGUOUS_COMMITS_SHOWN));
+                let more = if unlisted > 0 {
+                    format!(" and {unlisted} more")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{subject} `{location}` `{entry}` is a prefix {total} commits share: {listed}{more}; name one with more characters"
+                )
+            }
+            Self::Unresolvable(why) => {
+                format!("{subject} `{location}` `{entry}` names no commit: {why}")
+            }
+        }
+    }
+}
+
+/// Why a commit that has not landed is refused where only a landed one may be
+/// named: it exists, and main (at `main`) does not contain it.
+pub fn not_reachable_on_main(commit: &str, main: &str) -> String {
+    format!(
+        "commit {commit} exists but is not reachable on main ({})",
+        short_commit(main)
+    )
+}
+
+/// A revision as the commit resolver takes it. Hex is case-free and a branch
+/// name is not, so only an id-shaped revision is lowercased.
+pub fn commit_revision(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// The full commit id `revision` names now in `project_id`'s store, by the
+/// resolver `?branch=` and `cairn:@/vcs/*` use: a full id, an unambiguous
+/// prefix, a branch or a node URI. A prefix several commits share is refused
+/// with the store's candidates under it.
+pub(crate) async fn resolve_project_commit(
+    orch: &Orchestrator,
+    project_id: &str,
+    revision: &str,
+) -> Result<String, CommitRefusal> {
+    let why = match resolve_for_project_read(orch, project_id, revision).await {
+        Ok(resolution) => return Ok(resolution.commit_id),
+        Err(why) => why,
+    };
+    // The resolver says a prefix is ambiguous but not what it could mean;
+    // the store's visible commits under it are the candidates to name.
+    if revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        if let Ok(store) = resolve_for_project_read(orch, project_id, "main").await {
+            if let Ok((shown, total)) = cairn_vcs::history::commits_with_prefix(
+                &store.repository_path,
+                revision,
+                AMBIGUOUS_COMMITS_SHOWN,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+            {
+                if total > 1 {
+                    return Err(CommitRefusal::Ambiguous {
+                        candidates: shown
+                            .iter()
+                            .map(|info| (info.commit_id.clone(), info.subject().to_string()))
+                            .collect(),
+                        total,
+                    });
+                }
+            }
+        }
+    }
+    Err(CommitRefusal::Unresolvable(why))
+}
+
 async fn node_read_target(
     orch: &Orchestrator,
     branch: &str,

@@ -289,11 +289,14 @@ pub(super) async fn dispatch(
                             index,
                             item,
                             normalize_rebuild_filter(
+                                orch,
                                 index,
                                 item,
+                                &job_id,
                                 parse_wake_filter(index, item, value, "mute")?,
                                 project,
-                            )?,
+                            )
+                            .await?,
                         )?,
                         project,
                         *number,
@@ -433,11 +436,14 @@ pub(super) async fn dispatch(
                         index,
                         item,
                         normalize_rebuild_filter(
+                            orch,
                             index,
                             item,
+                            &job_id,
                             parse_wake_filter(index, item, value, "unmute")?,
                             project,
-                        )?,
+                        )
+                        .await?,
                     )?,
                     project,
                     *number,
@@ -545,11 +551,14 @@ pub(super) async fn dispatch(
                         index,
                         item,
                         normalize_rebuild_filter(
+                            orch,
                             index,
                             item,
+                            &job_id,
                             parse_wake_filter(index, item, value, "unsubscribe")?,
                             project,
-                        )?,
+                        )
+                        .await?,
                     )?,
                     project,
                     *number,
@@ -800,18 +809,31 @@ pub(super) fn normalize_posts_filter(
 
 /// Compile the agent-facing `kind:"rebuild"` watch to the `fact` subscription
 /// it is stored as, `{fact: runner_booted, contains, project}`, so mute,
-/// unmute, and unsubscribe address the row subscribe wrote. The target rides in
-/// `contains`; a `ref` is refused rather than read as one.
-fn normalize_rebuild_filter(
+/// unmute, and unsubscribe address the row subscribe wrote: by the full id it
+/// stores, the short form subscribe was given, or a revision still naming it
+/// (`address_rebuild_clause`). The target rides in `contains`; a `ref` is
+/// refused rather than read as one.
+async fn normalize_rebuild_filter(
+    orch: &Orchestrator,
     index: usize,
     item: &ChangeItem,
+    job_id: &str,
     mut filter: WakeFilterPayload,
     project: &str,
 ) -> ResourceMutationResult<WakeFilterPayload> {
     if filter.kind != "rebuild" {
         return Ok(filter);
     }
-    let clause = rebuild_clause(index, item, &filter, project)?;
+    let raw = rebuild_contains(index, item, &filter)?;
+    let clause = cairn_core::internal::orchestrator::wakes::address_rebuild_clause(
+        orch,
+        &cairn_core::internal::orchestrator::wakes::StoreContainment::new(orch),
+        job_id,
+        raw,
+        project,
+    )
+    .await
+    .map_err(|error| build_failure(index, item, error))?;
     filter.kind = cairn_core::internal::orchestrator::wakes::SOURCE_KIND_FACT.to_string();
     filter.reference = Some(
         clause
@@ -824,29 +846,28 @@ fn normalize_rebuild_filter(
     Ok(filter)
 }
 
-fn rebuild_clause(
+/// A rebuild wake's `contains`, as written; a `ref` is refused rather than
+/// read as one.
+fn rebuild_contains<'a>(
     index: usize,
     item: &ChangeItem,
-    filter: &WakeFilterPayload,
-    project: &str,
-) -> ResourceMutationResult<cairn_core::internal::orchestrator::wakes::RebuildClause> {
+    filter: &'a WakeFilterPayload,
+) -> ResourceMutationResult<&'a str> {
+    use cairn_core::internal::orchestrator::wakes::REBUILD_CONTAINS_FORMS;
     if filter.reference.is_some() {
         return Err(build_failure(
             index,
             item,
-            "a rebuild wake names its target with contains, not ref: {subscribe:{kind:\"rebuild\",contains:\"<40-hex commit> | cairn://p/<project>/<issue>\"}}",
+            format!("a rebuild wake names its target with contains, not ref: {{subscribe:{{kind:\"rebuild\",contains:\"93c7ec699fc2\"}}}}; contains is {REBUILD_CONTAINS_FORMS}"),
         ));
     }
-    let raw = filter.contains.as_deref().ok_or_else(|| {
+    filter.contains.as_deref().ok_or_else(|| {
         build_failure(
             index,
             item,
-            "a rebuild wake requires contains: a full 40-character commit id or an issue URI (cairn://p/<project>/<issue>)",
+            format!("a rebuild wake requires contains: {REBUILD_CONTAINS_FORMS}"),
         )
-    })?;
-    let target = cairn_core::internal::orchestrator::wakes::RebuildTarget::parse(raw)
-        .map_err(|error| build_failure(index, item, error))?;
-    Ok(cairn_core::internal::orchestrator::wakes::RebuildClause::new(target, project))
+    })
 }
 
 /// Subscribe a one-shot `kind:"rebuild"` wake: resume this node at the first
@@ -863,11 +884,24 @@ async fn subscribe_rebuild_wake(
     dry_run: bool,
     project: &str,
 ) -> ResourceMutationResult<String> {
-    let clause = rebuild_clause(index, item, filter, project)?;
+    use cairn_core::internal::orchestrator::wakes::StoreContainment;
+    let raw = rebuild_contains(index, item, filter)?;
+    let containment = StoreContainment::new(orch);
+    let (clause, adjustment) = cairn_core::internal::orchestrator::wakes::resolve_rebuild_clause(
+        &containment,
+        raw,
+        project,
+    )
+    .await
+    .map_err(|error| build_failure(index, item, error))?;
+    let adjustments: Vec<_> = adjustment.into_iter().collect();
     if dry_run {
-        return Ok(format!(
-            "Would subscribe rebuild wake: fires once when the runner boots with a build containing {}",
-            clause.target
+        return Ok(cairn_common::adjustment::with_summary(
+            format!(
+                "Would subscribe rebuild wake: fires once when the runner boots with a build containing {}",
+                clause.target
+            ),
+            &adjustments,
         ));
     }
     let outcome = cairn_core::internal::orchestrator::wakes::subscribe_rebuild_once(
@@ -876,11 +910,14 @@ async fn subscribe_rebuild_wake(
         &clause,
         created_by,
         cairn_core::internal::orchestrator::wakes::current_boot(),
-        &cairn_core::internal::orchestrator::wakes::StoreContainment::new(orch),
+        &containment,
     )
     .await
     .map_err(|error| build_failure(index, item, error))?;
-    Ok(outcome.describe(&clause))
+    Ok(cairn_common::adjustment::with_summary(
+        outcome.describe(&clause),
+        &adjustments,
+    ))
 }
 
 #[derive(Clone, Debug)]

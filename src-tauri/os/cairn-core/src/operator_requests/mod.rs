@@ -31,12 +31,13 @@ use cairn_db::storage::requests as store;
 use cairn_uri::{parse_uri, CairnResource};
 use serde_json::{json, Value};
 
+use crate::mcp::handlers::branch::{commit_revision, not_reachable_on_main};
 use crate::orchestrator::Orchestrator;
 use crate::security::Sanitizer;
 use crate::storage::RowExt;
 use crate::threads::headlines;
 use cairn_common::adjustment::Adjustment;
-use registry::{ActorFacts, CommitRefusal, ConsumerReport, RequestConsumer};
+use registry::{ActorFacts, ConsumerReport, RequestConsumer};
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
@@ -368,9 +369,6 @@ const MAX_REQUIRED_COMMITS: usize = 100;
 const RESOLVED_COMMIT: &str =
     "a rebuild stores each required commit as the full id its revision named on main when filed";
 
-/// How many of an ambiguous prefix's candidates a refusal lists.
-const CANDIDATES_LISTED: usize = 5;
-
 /// A rebuild's required commits as the full ids they name now, each reachable
 /// on `main`, with one adjustment for every entry not written as that full
 /// id. Each entry goes through the consumer's resolver, so a prefix, a branch
@@ -398,44 +396,17 @@ async fn resolve_required_commits(
                 "rebuild `{location}` is empty; name a commit on main by its id, a prefix of it, or a branch"
             ));
         }
-        // Hex is case-free; a branch name is not, so only an id is lowercased.
-        let revision = if trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            trimmed.to_ascii_lowercase()
-        } else {
-            trimmed.to_string()
-        };
         let commit = adapter
-            .resolve_commit(orch, &revision)
+            .resolve_commit(orch, &commit_revision(trimmed))
             .await
-            .map_err(|refusal| match refusal {
-                CommitRefusal::Ambiguous { candidates, total } => {
-                    let listed = candidates
-                        .iter()
-                        .take(CANDIDATES_LISTED)
-                        .map(|(id, subject)| format!("{} \"{subject}\"", short_id(id)))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let unlisted = total.saturating_sub(candidates.len().min(CANDIDATES_LISTED));
-                    let more = if unlisted > 0 {
-                        format!(" and {unlisted} more")
-                    } else {
-                        String::new()
-                    };
-                    format!(
-                        "rebuild `{location}` `{entry}` is a prefix {total} commits share: {listed}{more}; name one with more characters"
-                    )
-                }
-                CommitRefusal::Unresolvable(why) => {
-                    format!("rebuild `{location}` `{entry}` names no commit: {why}")
-                }
-            })?;
+            .map_err(|refusal| refusal.describe("rebuild", &location, entry))?;
         adapter
             .contains_commits(orch, main, std::slice::from_ref(&commit))
             .await
             .map_err(|why| {
                 format!(
-                    "rebuild refuses unlanded requirement `{location}` `{entry}`: commit {commit} exists but is not reachable on main ({}); a rebuild builds main, so it can require only a landed commit ({why})",
-                    short_id(main)
+                    "rebuild refuses unlanded requirement `{location}` `{entry}`: {}; a rebuild builds main, so it can require only a landed commit ({why})",
+                    not_reachable_on_main(&commit, main)
                 )
             })?;
         if commit != *entry {
@@ -451,11 +422,6 @@ async fn resolve_required_commits(
     resolved.sort();
     resolved.dedup();
     Ok((resolved, adjustments))
-}
-
-/// The 12-character form Cairn prints a commit id in.
-fn short_id(id: &str) -> &str {
-    id.get(..12).unwrap_or(id)
 }
 
 fn required_text<'a>(value: &'a Option<String>, name: &str) -> Result<&'a str, String> {

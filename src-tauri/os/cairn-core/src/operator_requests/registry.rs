@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use super::AcceptedRequestContext;
+use crate::mcp::handlers::branch::CommitRefusal;
 use crate::orchestrator::Orchestrator;
 use cairn_common::requests::{
     FencedCommandAcceptance, RequestAcceptance, RequestAttemptOutcome, RequestKind,
@@ -88,21 +89,6 @@ pub(crate) struct ExecutorTarget {
     pub uri: String,
     pub executor_id: String,
     pub drain_key: String,
-}
-
-/// Why a revision a request names could not be taken as one commit.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum CommitRefusal {
-    /// A prefix several commits share: up to a few of them as (full id,
-    /// subject), and how many share it in all. Only the macOS rebuild
-    /// consumer's resolver constructs it; filing reads it on every platform.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    Ambiguous {
-        candidates: Vec<(String, String)>,
-        total: usize,
-    },
-    /// The revision names no commit in the store, with the resolver's reason.
-    Unresolvable(String),
 }
 
 /// A report is checked by the consumer against decisive physical evidence

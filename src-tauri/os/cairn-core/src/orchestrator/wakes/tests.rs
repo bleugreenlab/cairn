@@ -3312,6 +3312,7 @@ async fn mute_downgrade_lowers_wake_for_muted_source_only() {
 /// a table here; `cairn_vcs::history::contains` has its own store tests.
 mod rebuild {
     use super::*;
+    use crate::mcp::handlers::branch::CommitRefusal;
     use crate::orchestrator::build_change::BuildChange;
     use futures_util::future::BoxFuture;
     use std::time::Duration;
@@ -3321,7 +3322,14 @@ mod rebuild {
     const OLDER: &str = "cccccccccccccccccccccccccccccccccccccccc";
     const BASE_CAMP: &str = "cairn://p/cairn/camps/base";
 
-    /// `CONTAINING` contains `TARGET`; nothing else contains anything.
+    /// Two commits off main that share the prefix `abcdef`.
+    fn shared(digit: char) -> String {
+        format!("abcdef{}", digit.to_string().repeat(34))
+    }
+
+    /// Main is `CONTAINING`, which contains `TARGET`; nothing else contains
+    /// anything. A revision resolves by prefix over these commits and the two
+    /// `shared` ones, and `main` names main.
     struct Graph;
 
     impl Containment for Graph {
@@ -3334,6 +3342,37 @@ mod rebuild {
             let answer = target_commit == boot_commit
                 || (target_commit == TARGET && boot_commit == CONTAINING);
             Box::pin(async move { Ok(answer) })
+        }
+
+        fn resolve_commit<'a>(
+            &'a self,
+            _project: &'a str,
+            revision: &'a str,
+        ) -> BoxFuture<'a, Result<String, CommitRefusal>> {
+            let matching: Vec<String> = if revision == "main" {
+                vec![CONTAINING.to_string()]
+            } else {
+                [TARGET, CONTAINING, OLDER]
+                    .map(str::to_string)
+                    .into_iter()
+                    .chain([shared('0'), shared('1')])
+                    .filter(|commit| commit.starts_with(revision))
+                    .collect()
+            };
+            let answer = match matching.as_slice() {
+                [] => Err(CommitRefusal::Unresolvable(format!(
+                    "Could not resolve branch ref '{revision}' to a commit"
+                ))),
+                [one] => Ok(one.clone()),
+                many => Err(CommitRefusal::Ambiguous {
+                    candidates: many
+                        .iter()
+                        .map(|id| (id.clone(), format!("subject {}", &id[..7])))
+                        .collect(),
+                    total: many.len(),
+                }),
+            };
+            Box::pin(async move { answer })
         }
     }
 
@@ -3362,7 +3401,7 @@ mod rebuild {
     }
 
     fn commit_clause() -> RebuildClause {
-        RebuildClause::new(RebuildTarget::parse(TARGET).unwrap(), "p")
+        RebuildClause::new(RebuildTarget::from_stored(TARGET).unwrap(), "p")
     }
 
     async fn pass_on(orch: &Orchestrator, boot: &RunnerBoot) -> RebuildPass {
@@ -3408,14 +3447,14 @@ mod rebuild {
     }
 
     #[test]
-    fn a_target_is_a_full_commit_or_an_issue_and_nothing_else() {
+    fn a_stored_target_is_a_full_commit_or_an_issue_and_nothing_else() {
         assert_eq!(
-            RebuildTarget::parse(&TARGET.to_ascii_uppercase()).unwrap(),
+            RebuildTarget::from_stored(&TARGET.to_ascii_uppercase()).unwrap(),
             RebuildTarget::Commit(TARGET.to_string()),
             "a commit id is stored lowercase"
         );
         assert_eq!(
-            RebuildTarget::parse("cairn://p/cairn/6158").unwrap(),
+            RebuildTarget::from_stored("cairn://p/cairn/6158").unwrap(),
             RebuildTarget::Issue {
                 project: "cairn".to_string(),
                 number: 6158
@@ -3423,16 +3462,179 @@ mod rebuild {
         );
         for refused in ["abc123", "main", "cairn://p/cairn/6158/1/builder", ""] {
             assert!(
-                RebuildTarget::parse(refused).is_err(),
-                "{refused:?} is not a target"
+                RebuildTarget::from_stored(refused).is_err(),
+                "{refused:?} is not a stored target"
             );
         }
+    }
+
+    /// The harness thread's sequence from cairn/9022: a rebuild wake on the
+    /// 12-character id Cairn prints is resolved once, at subscribe, to the
+    /// full id the clause stores; the reply says what it became; and the first
+    /// boot containing that commit wakes the subscriber.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_printed_commit_id_is_stored_whole_and_wakes_when_a_containing_build_boots() {
+        let db = migrated_db().await;
+        let fixture = seed_queueable_node(&db).await;
+        let orch = queueable_orchestrator(db);
+        let printed = &TARGET[..12];
+        let (clause, adjustment) = resolve_rebuild_clause(&Graph, printed, "p").await.unwrap();
+        assert_eq!(clause, commit_clause(), "the clause stores the full id");
+        let adjusted = adjustment.expect("a short form is adjusted").to_string();
+        assert!(
+            adjusted.contains(&format!(
+                "Adjusted: `subscribe.contains` `{printed}` \u{2192} `{TARGET}`"
+            )),
+            "{adjusted}"
+        );
+        let (upper, _) = resolve_rebuild_clause(&Graph, &printed.to_ascii_uppercase(), "p")
+            .await
+            .unwrap();
+        assert_eq!(upper, commit_clause(), "uppercase hex is an id");
+        let (full, none) = resolve_rebuild_clause(&Graph, TARGET, "p").await.unwrap();
+        assert_eq!(
+            (full, none),
+            (commit_clause(), None),
+            "a full id is as written"
+        );
+        let (branch, _) = resolve_rebuild_clause(&Graph, "main", "p").await.unwrap();
+        assert_eq!(
+            branch.target,
+            RebuildTarget::Commit(CONTAINING.to_string()),
+            "a branch names the commit it is at when subscribed"
+        );
+
+        let outcome = subscribe_rebuild_once(
+            &orch,
+            fixture.job_id,
+            &clause,
+            "agent",
+            Some(&boot(Some(OLDER))),
+            &Graph,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, RebuildSubscribeOutcome::Waiting(_)));
+        assert_eq!(pass(&orch, Some(CONTAINING)).await.fired, 1);
+        let messages = delivered(&orch, fixture.run_id).await;
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains(TARGET), "{}", messages[0]);
+    }
+
+    async fn refusal(raw: &str) -> String {
+        resolve_rebuild_clause(&Graph, raw, "p").await.unwrap_err()
+    }
+
+    /// What `contains` still cannot be, each refused naming the entry in the
+    /// words a rebuild request's requirement is refused in.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_contains_that_is_not_one_commit_on_main_is_refused_naming_it() {
+        let ambiguous = refusal("abcdef").await;
+        for expected in [
+            "rebuild wake `subscribe.contains` `abcdef` is a prefix 2 commits share",
+            &shared('0')[..12],
+            &shared('1')[..12],
+            "\"subject abcdef0\"",
+            "name one with more characters",
+        ] {
+            assert!(ambiguous.contains(expected), "{expected}: {ambiguous}");
+        }
+
+        let absent = refusal("deadbeefdead").await;
+        assert!(
+            absent.contains("rebuild wake `subscribe.contains` `deadbeefdead` names no commit"),
+            "{absent}"
+        );
+
+        let unlanded = refusal(&OLDER[..12]).await;
+        assert!(
+            unlanded.contains(&format!(
+                "`subscribe.contains` `{}`: commit {OLDER} exists but is not reachable on main ({})",
+                &OLDER[..12],
+                &CONTAINING[..12]
+            )),
+            "{unlanded}"
+        );
+
+        let empty = refusal("  ").await;
+        assert!(
+            empty.contains("a rebuild wake requires contains: a commit on main"),
+            "{empty}"
+        );
+    }
+
+    /// Mute, unmute and unsubscribe name the stored row by the full id it
+    /// keeps or by the short form subscribe was given, without asking the
+    /// store again.
+    #[tokio::test(flavor = "current_thread")]
+    async fn unsubscribe_addresses_the_stored_row_by_its_full_id_or_the_printed_form() {
+        let printed = &TARGET[..12];
+        for form in [printed, TARGET, &TARGET[..20]] {
+            let db = migrated_db().await;
+            let fixture = seed_queueable_node(&db).await;
+            let orch = queueable_orchestrator(db);
+            let (clause, _) = resolve_rebuild_clause(&Graph, printed, "p").await.unwrap();
+            subscribe_rebuild_once(&orch, fixture.job_id, &clause, "agent", None, &Graph)
+                .await
+                .unwrap();
+
+            let addressed = address_rebuild_clause(&orch, &Graph, fixture.job_id, form, "p")
+                .await
+                .unwrap();
+            assert_eq!(addressed, clause, "{form}");
+            let changed = unsubscribe_matching(
+                &orch.db.local,
+                fixture.job_id,
+                SOURCE_KIND_FACT,
+                Some(&addressed.clause_ref().unwrap()),
+                "agent",
+            )
+            .await
+            .unwrap();
+            assert_eq!(changed, 1, "{form}");
+            let rows = list_subscriptions_for_job(&orch.db.local, fixture.job_id)
+                .await
+                .unwrap();
+            let row = rows
+                .iter()
+                .find(|row| RebuildClause::from_subscription(row).is_some())
+                .unwrap();
+            assert_eq!(row.state, WakeSubscriptionState::Unsubscribed, "{form}");
+        }
+    }
+
+    /// A prefix that begins several of the subscriber's own rebuild wakes is
+    /// refused naming them; a longer one names its row.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_address_several_own_wakes_share_is_refused_naming_them() {
+        let db = migrated_db().await;
+        let fixture = seed_queueable_node(&db).await;
+        let orch = queueable_orchestrator(db);
+        for digit in ['0', '1'] {
+            let clause = RebuildClause::new(RebuildTarget::Commit(shared(digit)), "p");
+            subscribe_rebuild_once(&orch, fixture.job_id, &clause, "agent", None, &Graph)
+                .await
+                .unwrap();
+        }
+        let refused = address_rebuild_clause(&orch, &Graph, fixture.job_id, "abcdef", "p")
+            .await
+            .unwrap_err();
+        for expected in ["begins 2 of your rebuild wakes", &shared('0'), &shared('1')] {
+            assert!(refused.contains(expected), "{expected}: {refused}");
+        }
+        assert_eq!(
+            address_rebuild_clause(&orch, &Graph, fixture.job_id, "abcdef1", "p")
+                .await
+                .unwrap()
+                .target,
+            RebuildTarget::Commit(shared('1'))
+        );
     }
 
     #[test]
     fn an_unstamped_wait_says_how_a_stamped_boot_comes_about_once() {
         let clause = RebuildClause::new(
-            RebuildTarget::parse("cairn://p/cairn/6158").unwrap(),
+            RebuildTarget::from_stored("cairn://p/cairn/6158").unwrap(),
             "cairn",
         );
         let reply =
@@ -3583,7 +3785,8 @@ mod rebuild {
         .unwrap();
         let orch = queueable_orchestrator(db);
 
-        let missing = RebuildClause::new(RebuildTarget::parse("cairn://p/p/99").unwrap(), "p");
+        let missing =
+            RebuildClause::new(RebuildTarget::from_stored("cairn://p/p/99").unwrap(), "p");
         assert!(
             subscribe_rebuild_once(&orch, fixture.job_id, &missing, "agent", None, &Graph)
                 .await
@@ -3591,7 +3794,10 @@ mod rebuild {
             "an issue that does not exist is refused, not waited on forever"
         );
 
-        let clause = RebuildClause::new(RebuildTarget::parse("cairn://p/p/2").unwrap(), "other");
+        let clause = RebuildClause::new(
+            RebuildTarget::from_stored("cairn://p/p/2").unwrap(),
+            "other",
+        );
         assert_eq!(clause.project, "p", "an issue's own project answers");
         let outcome = subscribe_rebuild_once(
             &orch,
@@ -3837,7 +4043,7 @@ mod rebuild {
     }
 
     fn camp_clause() -> RebuildClause {
-        RebuildClause::new(RebuildTarget::parse(TARGET).unwrap(), "cairn")
+        RebuildClause::new(RebuildTarget::from_stored(TARGET).unwrap(), "cairn")
     }
 
     async fn told(db: &LocalDb, run: &str) -> Vec<(String, String)> {

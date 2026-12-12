@@ -39,8 +39,9 @@ use cairn_db::storage::requests as request_store;
 use serde_json::{json, Value};
 
 use super::{ActorJob, ActorState};
+use crate::mcp::handlers::branch::CommitRefusal;
 use crate::operator_requests::registry::{
-    ActorFacts, CommitRefusal, ConsumerReport, ExecutorTarget, RequestConsumer,
+    ActorFacts, ConsumerReport, ExecutorTarget, RequestConsumer,
 };
 use crate::operator_requests::{recover_claimed_request, AcceptedRequestContext};
 use crate::orchestrator::Orchestrator;
@@ -58,8 +59,6 @@ const ACTOR: &str = "devops.rebuild";
 const COMPILE_CHECK: &str = "rust-tests";
 const VERIFY_TIMEOUT_SECONDS: u64 = 600;
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
-/// How many of an ambiguous commit prefix's candidates a refusal names.
-const AMBIGUOUS_COMMITS_SHOWN: usize = 5;
 
 /// The protected `~/.cairn/rebuilds` write floor (cairn/6384) is proven to hold
 /// under nested Seatbelt: both `rebuild_floor_*_live` tests ran and passed from
@@ -293,47 +292,8 @@ impl SourceStore for ProjectStores {
         source: &Source,
         revision: &str,
     ) -> Result<String, CommitRefusal> {
-        let why = match crate::mcp::handlers::branch::resolve_for_project_read(
-            orch,
-            &source.project_id,
-            revision,
-        )
-        .await
-        {
-            Ok(resolution) => return Ok(resolution.commit_id),
-            Err(why) => why,
-        };
-        // The resolver says a prefix is ambiguous but not what it could mean;
-        // the store's visible commits under it are the candidates to name.
-        if revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            if let Ok(store) = crate::mcp::handlers::branch::resolve_for_project_read(
-                orch,
-                &source.project_id,
-                "main",
-            )
+        crate::mcp::handlers::branch::resolve_project_commit(orch, &source.project_id, revision)
             .await
-            {
-                if let Ok((shown, total)) = cairn_vcs::history::commits_with_prefix(
-                    &store.repository_path,
-                    revision,
-                    AMBIGUOUS_COMMITS_SHOWN,
-                    Duration::from_secs(5),
-                )
-                .await
-                {
-                    if total > 1 {
-                        return Err(CommitRefusal::Ambiguous {
-                            candidates: shown
-                                .iter()
-                                .map(|info| (info.commit_id.clone(), info.subject().to_string()))
-                                .collect(),
-                            total,
-                        });
-                    }
-                }
-            }
-        }
-        Err(CommitRefusal::Unresolvable(why))
     }
 
     async fn contains(
