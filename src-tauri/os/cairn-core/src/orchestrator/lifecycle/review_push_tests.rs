@@ -781,7 +781,9 @@ fn test_orchestrator(db: LocalDb) -> Orchestrator {
 /// Producing builder node `j-prod` (issue `i-rev` / `cairn://p/prj/7`, exec
 /// seq 1) whose just-ended turn carries `start_reason`, a watcher job
 /// `j-watch` on its parent issue, and active subscriptions for BOTH so the producing
-/// node's self-exclusion is exercised.
+/// node's self-exclusion is exercised. The watcher is mid-turn, so a push queues
+/// for that turn instead of resuming it: these tests read what the watcher is
+/// owed, and a resume would take delivery of it.
 async fn seed(db: &LocalDb, start_reason: &str) {
     db.execute_script(format!(
             "
@@ -799,6 +801,9 @@ async fn seed(db: &LocalDb, start_reason: &str) {
               VALUES('j-watch','p-rev','i-watch-parent','running','watcher','s-watch',1,1);
             INSERT INTO sessions(id, job_id, backend, backend_id, status, sequence, created_at, updated_at)
               VALUES('s-watch','j-watch','claude','claude-watch','open',1,1,1);
+            INSERT INTO turns(id, session_id, job_id, sequence, state, start_reason, created_at, updated_at)
+              VALUES('t-watch','s-watch','j-watch',1,'running','initial',1,1);
+            UPDATE jobs SET current_turn_id='t-watch' WHERE id='j-watch';
             UPDATE issues SET parent_issue_id='i-watch-parent', parent_job_id='j-watch' WHERE id='i-rev';
             INSERT INTO runs(id, project_id, job_id, issue_id, created_at, updated_at)
               VALUES('r-prod','p-rev','j-prod','i-rev',1,1);
@@ -1174,6 +1179,9 @@ async fn seed_plan_under_parent() -> Orchestrator {
            VALUES('s-coord','j-coord','claude','claude-coord','open',1,1,1);
          INSERT INTO runs(id, project_id, job_id, issue_id, session_id, created_at, updated_at)
            VALUES('r-coord','p-rev','j-coord','i-parent','s-coord',1,1);
+         INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason, created_at, updated_at)
+           VALUES('t-coord','s-coord','r-coord','j-coord',1,'running','initial',1,1);
+         UPDATE jobs SET current_turn_id = 't-coord' WHERE id = 'j-coord';
          UPDATE issues SET parent_issue_id = 'i-parent', parent_job_id = 'j-coord' WHERE id = 'i-rev';
          INSERT INTO artifacts
            (id, job_id, artifact_type, schema_version, data, version, output_name, confirmed,

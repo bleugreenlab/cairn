@@ -1075,29 +1075,58 @@ async fn retain_resolvable_pushes(
 /// Rendering stays independent of full resource reads: every push carries its
 /// canonical URI and a compact summary, and only bounded, targeted database
 /// details are resolved for direct messages, catch-up, and terminal outcomes.
+///
+/// Errs only when the queue cannot be read, so the launch fails before any
+/// push is stamped rather than presenting itself as a resume with no pushes.
+/// A render that panics never drops a push: each falls back to its bare
+/// canonical address.
 pub async fn drain_resume_pushes(
     orch: &Orchestrator,
     db: &LocalDb,
     job_id: &str,
-) -> (
-    Vec<crate::orchestrator::attention_push::Push>,
-    Option<String>,
-    Vec<String>,
-) {
-    let pushes = match crate::orchestrator::attention_push::list_pending_live(db, job_id).await {
-        Ok(pushes) => retain_resolvable_pushes(db, job_id, pushes).await,
-        Err(error) => {
-            log::warn!("failed to drain attention pushes for {job_id}: {error}");
-            return (Vec::new(), None, Vec::new());
+) -> Result<
+    (
+        Vec<crate::orchestrator::attention_push::Push>,
+        Option<String>,
+        Vec<String>,
+    ),
+    String,
+> {
+    use futures_util::FutureExt as _;
+    let pushes = crate::orchestrator::attention_push::list_pending_live(db, job_id)
+        .await
+        .map_err(|error| format!("failed to read attention pushes for job {job_id}: {error}"))?;
+    let pushes = retain_resolvable_pushes(db, job_id, pushes).await;
+    let host = crate::attention_host::runtime(orch);
+    let rendered = std::panic::AssertUnwindSafe(
+        cairn_attention::delivery::render_pushes_resolved_items(&host, &pushes),
+    )
+    .catch_unwind()
+    .await;
+    let items = match rendered {
+        Ok(items) => items,
+        Err(payload) => {
+            let reason = payload
+                .downcast_ref::<&str>()
+                .map(|reason| (*reason).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "non-string panic".to_string());
+            log::warn!(
+                "attention push render fell back to bare addresses for job {job_id} ({}): {reason}",
+                pushes
+                    .iter()
+                    .map(|push| push.key.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            pushes
+                .iter()
+                .map(cairn_attention::push::render_push)
+                .collect()
         }
     };
-    let items = cairn_attention::delivery::render_pushes_resolved_items(
-        &crate::attention_host::runtime(orch),
-        &pushes,
-    )
-    .await;
     let prompt = (!items.is_empty()).then(|| items.join("\n\n"));
-    (pushes, prompt, items)
+    Ok((pushes, prompt, items))
 }
 
 /// Called when a job finishes. Advances the execution DAG if applicable.
@@ -4719,13 +4748,16 @@ fn continue_job_launch_locked_inner(
     // (`wake`/`interrupt`) and `passive` ride-along pushes deliver on a resume
     // that is already happening; each is lazy-resolved so a push whose referent
     // already resolved is skipped. They are stamped delivered atomically with
-    // their carrying event, persisted below once the prompt is assembled.
+    // their carrying event, persisted below once the prompt is assembled. A
+    // queue that cannot be read fails the launch here, before anything is
+    // stamped, so the pushes stay pending; it is never read as "no pushes",
+    // which would open the turn on the contentless continuation.
     let (drained_pushes, push_prompt, push_items) = {
         let db = owning_db.clone();
         crate::storage::run_db_blocking(move || async move {
-            Ok::<_, String>(drain_resume_pushes(orch, &db, job_id).await)
+            drain_resume_pushes(orch, &db, job_id).await
         })
-        .unwrap_or_default()
+        .map_err(|error| format!("could not read pending attention for this resume: {error}"))?
     };
     let has_pushes = !drained_pushes.is_empty();
     let mut event =
@@ -8530,6 +8562,249 @@ mod tests {
             continue_cold(&orch, None, None).await,
             (0, "background".to_string())
         );
+    }
+    /// A resume whose pushes cannot be rendered still delivers them, each as
+    /// its canonical address, and never opens on the contentless continuation.
+    /// This test binary's resource port panics on any call, so the direct
+    /// message's references block panics mid-render.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_push_that_cannot_render_is_delivered_as_its_address() {
+        use crate::storage::RowExt as _;
+        let orch = idle_cold_job("push-render-fallback").await;
+        direct_message(&orch, "m-peer", Some("peer-run")).await;
+        let content_ref = orch
+            .db
+            .local
+            .query_text(
+                "SELECT content_ref FROM attention_pushes WHERE recipient='j' AND key='direct:m-peer'",
+                (),
+            )
+            .await
+            .unwrap()
+            .expect("the direct message queued its push");
+
+        continue_cold(&orch, None, None).await;
+
+        let (turn_id, prompt) = orch
+            .db
+            .local
+            .query_opt(
+                "SELECT turn_id, prompt FROM prepared_ordinary_launches WHERE job_id='j'",
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?)),
+            )
+            .await
+            .unwrap()
+            .expect("the continuation prepared its launch");
+        assert!(
+            prompt.contains(&format!("Attention update (wake): {content_ref}")),
+            "{prompt}"
+        );
+        assert!(!prompt.contains(SYNTHETIC_CONTINUATION_PROMPT), "{prompt}");
+        let continuations = orch
+            .db
+            .local
+            .query_opt_i64(
+                "SELECT COUNT(*) FROM events WHERE turn_id=?1 AND event_type='user:continuation'",
+                params![turn_id.clone()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(continuations, Some(0));
+        let carrying_turn = orch
+            .db
+            .local
+            .query_text(
+                "SELECT e.turn_id FROM attention_pushes p JOIN events e ON e.id=p.delivered_event_id
+                  WHERE p.key='direct:m-peer' AND e.event_type='attention:briefing'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            carrying_turn,
+            Some(turn_id),
+            "the push is stamped to this turn"
+        );
+    }
+    /// The turn-end idle flush owns a rousing push left pending on an idle job:
+    /// it resumes the job, and the new turn carries and stamps the push.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_idle_flush_resumes_a_job_with_a_pending_rousing_push() {
+        use crate::storage::RowExt as _;
+        let orch = idle_cold_job("idle-flush-redelivers").await;
+        direct_message(&orch, "m-peer", Some("peer-run")).await;
+        let _backend =
+            crate::orchestrator::session::install_orchestrator_test_session_backend(&orch, || {
+                Box::new(RegisteringBackend::default())
+            });
+        let flusher = orch.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::messages::delivery::flush_pending_directs_on_idle(&flusher, "run-0")
+        })
+        .await
+        .unwrap()
+        .expect("the flush resumes the idle job");
+
+        let (turn_id, prompt) = orch
+            .db
+            .local
+            .query_opt(
+                "SELECT turn_id, prompt FROM prepared_ordinary_launches WHERE job_id='j'",
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?)),
+            )
+            .await
+            .unwrap()
+            .expect("the flush prepared a successor launch");
+        assert_ne!(turn_id, "turn-0");
+        assert!(prompt.contains("Attention update (wake): "), "{prompt}");
+        let carrying_turn = orch
+            .db
+            .local
+            .query_text(
+                "SELECT e.turn_id FROM attention_pushes p JOIN events e ON e.id=p.delivered_event_id
+                  WHERE p.key='direct:m-peer' AND e.event_type='attention:briefing'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(carrying_turn, Some(turn_id));
+    }
+    /// The same ownership on the warm path: an idle job whose process is still
+    /// alive is resumed in that process, and the push reaches its stdin.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_idle_flush_delivers_a_pending_rousing_push_to_the_warm_process() {
+        let orch = test_orchestrator(migrated_test_db("idle-flush-warm").await);
+        let db = orch.db.local.clone();
+        db.execute_script(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);
+             INSERT INTO jobs(id,project_id,status,node_name,uri_segment,current_session_id,model,created_at,updated_at)
+               VALUES('j','p','running','builder','builder','s1','opus',1,1);
+             INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at)
+               VALUES('s1','j','claude','native-thread-1','open',1,1,1);
+             INSERT INTO runs(id,job_id,session_id,status,started_at,created_at,updated_at)
+               VALUES('run-0','j','s1','live',1,1,1);
+             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,started_at,ended_at,updated_at)
+               VALUES('t0','s1','run-0','j',1,'complete','initial',1,1,2,2);
+             UPDATE jobs SET current_turn_id='t0' WHERE id='j';",
+        )
+        .await
+        .unwrap();
+        let stdin = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut processes = orch.process_state.processes.lock().unwrap();
+            let mut handle = RunHandle::new(
+                Arc::new(Mutex::new(None)),
+                Arc::new(Mutex::new(Some(
+                    cairn_models::session::claude::ClaudeControl::boxed(Box::new(CapturedStdin(
+                        stdin.clone(),
+                    ))),
+                ))),
+                Some("s1".to_string()),
+                Some("j".to_string()),
+            );
+            handle.transition_to_warm();
+            handle.model = Some("opus".to_string());
+            handle.backend = Some("claude".to_string());
+            processes.register("run-0".to_string(), handle);
+        }
+        direct_message(&orch, "m-peer", Some("peer-run")).await;
+        let content_ref = db
+            .query_text(
+                "SELECT content_ref FROM attention_pushes WHERE key='direct:m-peer'",
+                (),
+            )
+            .await
+            .unwrap()
+            .expect("the direct message queued its push");
+
+        let flusher = orch.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::messages::delivery::flush_pending_directs_on_idle(&flusher, "run-0")
+        })
+        .await
+        .unwrap()
+        .expect("the flush resumes the idle job");
+
+        let successor = orch
+            .process_state
+            .get_current_turn_id("run-0")
+            .expect("the flush resumed the warm run");
+        assert_ne!(successor, "t0");
+        assert_eq!(
+            orch.process_state.get_occupancy("run-0"),
+            Some(RunOccupancy::ServingTurn(successor.clone()))
+        );
+        let written = String::from_utf8(stdin.lock().unwrap().clone()).unwrap();
+        assert!(
+            written.contains(&format!("Attention update (wake): {content_ref}")),
+            "{written}"
+        );
+        // This job has no issue, so its briefing carries no operator-visible
+        // item and the carrying event is the internal `attention:delivery`
+        // (`push_event_type`); either way it is the event that carried the push.
+        let carrying_turn = db
+            .query_text(
+                "SELECT e.turn_id FROM attention_pushes p JOIN events e ON e.id=p.delivered_event_id
+                  WHERE p.key='direct:m-peer'
+                    AND e.event_type IN ('attention:briefing','attention:delivery')",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(carrying_turn, Some(successor));
+    }
+    /// A resume that cannot read its pending pushes fails before stamping
+    /// anything, rather than opening on the contentless continuation.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resume_that_cannot_read_its_pushes_is_refused() {
+        let orch = idle_cold_job("push-read-failure").await;
+        orch.db
+            .local
+            .execute_script("DROP TABLE attention_pushes;")
+            .await
+            .unwrap();
+        let _backend =
+            crate::orchestrator::session::install_orchestrator_test_session_backend(&orch, || {
+                Box::new(RegisteringBackend::default())
+            });
+        let launcher = orch.clone();
+        let error = tokio::task::spawn_blocking(move || {
+            super::continue_job_impl(
+                crate::execution::jobs::WakeCause::Addressed,
+                &launcher,
+                "j",
+                None,
+                None,
+                None,
+            )
+        })
+        .await
+        .unwrap()
+        .expect_err("a resume that cannot read its queue does not launch");
+        assert!(
+            error.contains("could not read pending attention"),
+            "{error}"
+        );
+        let refused = orch
+            .db
+            .local
+            .query_opt_i64(
+                "SELECT COUNT(*) FROM turns WHERE job_id='j' AND state='cancelled' AND end_reason='launch_refused'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refused, Some(1));
+        let stored = orch
+            .db
+            .local
+            .query_opt_i64("SELECT COUNT(*) FROM events WHERE turn_id <> 'turn-0'", ())
+            .await
+            .unwrap();
+        assert_eq!(stored, Some(0), "no continuation or carrying event");
     }
     /// A machinery resume (an owned-wait resolution, a delegation result) carries
     /// its text in memory. Carrying a message does not make it the operator's.
