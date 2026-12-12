@@ -187,7 +187,7 @@ pub(crate) fn content_identity(
     entries: Option<&[(String, String)]>,
     tree_hash: &str,
     change: Option<&str>,
-    base_findings: Option<&str>,
+    against_a_base: bool,
 ) -> CheckContentIdentity {
     let filtered_tree_hash = if selector.keys_on_whole_tree() {
         tree_hash.to_string()
@@ -244,13 +244,17 @@ pub(crate) fn content_identity(
         field(&mut hasher, "change");
         field(&mut hasher, change);
     }
-    // A base-subtracting verdict is what the tree adds over the base finding
-    // set it was shipped ([`base_findings_fingerprint`]), so that set is part
-    // of what it attests to. Trailing and only when a set ships, so a run of
-    // the base itself keeps the key its own row was recorded under.
-    if let Some(base_findings) = base_findings {
-        field(&mut hasher, "base-findings");
-        field(&mut hasher, base_findings);
+    // A base-subtracting check measured against a distinct base runs a
+    // different measurement from a run of its own base (rust-lint's whole-tree
+    // verdict includes rustfmt; its branch verdict does not), so the mode is
+    // part of what its row attests to. The base's finding set is not: the row
+    // records the tree's set, and the verdict is that set judged against the
+    // base's as the store records it at read time
+    // (`lint_baseline::judge_recorded_row_conn`). Trailing and only for that
+    // mode, so a run of the base itself keeps the key its own row was
+    // recorded under.
+    if against_a_base {
+        field(&mut hasher, "judged-against-a-base");
     }
 
     CheckContentIdentity {
@@ -353,32 +357,6 @@ pub(crate) fn change_fingerprint(
             }
         }
         None => field(&mut hasher, "no-base-content"),
-    }
-    digest(hasher)
-}
-
-/// The fingerprint of the base finding set a base-subtracting check was
-/// shipped: the recorded fingerprints as a multiset, or `None` for a base
-/// whose set is not recorded, which the script answers with no verdict. An
-/// empty set is a clean base, a different question from an unrecorded one.
-///
-/// The set alone decides the verdict; where it came from (the base's label,
-/// commit and tree, the reason one is missing) only labels the report, so two
-/// bases that recorded the same set share a verdict.
-pub(crate) fn base_findings_fingerprint(fingerprints: Option<&[String]>) -> String {
-    let mut hasher = Sha256::new();
-    field(&mut hasher, "check-base-findings-v1");
-    match fingerprints {
-        Some(fingerprints) => {
-            let mut sorted: Vec<&String> = fingerprints.iter().collect();
-            sorted.sort();
-            field(&mut hasher, "recorded");
-            field(&mut hasher, &sorted.len().to_string());
-            for fingerprint in sorted {
-                field(&mut hasher, fingerprint);
-            }
-        }
-        None => field(&mut hasher, "unrecorded"),
     }
     digest(hasher)
 }
@@ -515,7 +493,7 @@ mod tests {
             None,
             "tree",
             None,
-            None,
+            false,
         );
         assert_eq!(
             identity.fingerprint,
@@ -527,7 +505,7 @@ mod tests {
     fn workspace_projection_tracks_effective_policy_without_changing_tree_identity() {
         let check = command("command: bun run x\nimpact: [a/**]\n");
         let selector = InputSelector::from_globs(&["a/**".into()]);
-        let original = content_identity(&check, &selector, None, "tree", None, None);
+        let original = content_identity(&check, &selector, None, "tree", None, false);
         let policy = crate::config::project_settings::ExecutionProjectPolicy::default();
         let extras = HashMap::new();
         let make = |check: &CheckCommand,
@@ -567,7 +545,7 @@ mod tests {
         assert!(workspace_inputs_reusable(&policy));
         assert_eq!(
             original,
-            content_identity(&check, &selector, None, "tree", None, None)
+            content_identity(&check, &selector, None, "tree", None, false)
         );
     }
 
@@ -620,7 +598,7 @@ mod tests {
                 Some(&entries),
                 "tree",
                 None,
-                None,
+                false,
             )
             .fingerprint
         };

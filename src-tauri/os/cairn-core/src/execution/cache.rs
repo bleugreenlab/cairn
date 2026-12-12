@@ -342,6 +342,48 @@ pub(crate) fn latest_lint_tree_findings(
     verdict_platforms: &[String],
     workspace_provenance: bool,
 ) -> Result<Option<Vec<String>>, String> {
+    if verdict_platforms.is_empty() {
+        return Ok(None);
+    }
+    let (project_id, check_name, parser, input_hash, verdict_platforms) = (
+        project_id.to_string(),
+        check_name.to_string(),
+        parser.to_string(),
+        input_hash.to_string(),
+        verdict_platforms.to_vec(),
+    );
+    run_checkpoint_cache_db(async move {
+        db.read(move |conn| {
+            Box::pin(async move {
+                latest_lint_tree_findings_conn(
+                    conn,
+                    &project_id,
+                    &check_name,
+                    &parser,
+                    &input_hash,
+                    &verdict_platforms,
+                    workspace_provenance,
+                )
+                .await
+            })
+        })
+        .await
+        .map_err(|e| format!("Failed to load recorded lint findings: {e}"))
+    })
+}
+
+/// [`latest_lint_tree_findings`] on a connection the caller already holds, so
+/// a projection judging its lint lanes reads their bases in its own
+/// transaction.
+pub(crate) async fn latest_lint_tree_findings_conn(
+    conn: &crate::storage::TrackedConnection,
+    project_id: &str,
+    check_name: &str,
+    parser: &str,
+    input_hash: &str,
+    verdict_platforms: &[String],
+    workspace_provenance: bool,
+) -> DbResult<Option<Vec<String>>> {
     use crate::execution::check_parsers::ParsedCheckResult;
     if verdict_platforms.is_empty() {
         return Ok(None);
@@ -372,28 +414,20 @@ pub(crate) fn latest_lint_tree_findings(
             ""
         },
     );
-    let documents: Vec<String> = run_checkpoint_cache_db(async move {
-        db.read(|conn| {
-            let sql = sql.clone();
-            let values = values.clone();
-            Box::pin(async move {
-                let mut rows = conn.query(&sql, values).await?;
-                let mut out = Vec::new();
-                while let Some(row) = rows.next().await? {
-                    out.push(row.text(0)?);
-                }
-                Ok::<_, crate::storage::DbError>(out)
-            })
-        })
-        .await
-        .map_err(|e| format!("Failed to load recorded lint findings: {e}"))
-    })?;
-    Ok(documents.iter().find_map(|document| {
-        let parsed: ParsedCheckResult = serde_json::from_str(document).ok()?;
-        (parsed.parser == parser && parsed.complete)
-            .then(|| parsed.lint_tree_findings().map(<[String]>::to_vec))
+    let mut rows = conn.query(&sql, values).await?;
+    while let Some(row) = rows.next().await? {
+        let document = row.text(0)?;
+        let Ok(parsed) = serde_json::from_str::<ParsedCheckResult>(&document) else {
+            continue;
+        };
+        if let Some(tree) = (parsed.parser == parser && parsed.complete)
+            .then(|| parsed.lint_tree_findings())
             .flatten()
-    }))
+        {
+            return Ok(Some(tree.to_vec()));
+        }
+    }
+    Ok(None)
 }
 
 /// The infrastructure rows of one lane under `scopes` scope strings.
@@ -485,6 +519,12 @@ pub(crate) struct HeadVerdictKeys<'a> {
     /// The head scope infrastructure rows are bound to.
     pub job_id: &'a str,
     pub commit_sha: &'a str,
+    /// The merge base this head's lanes are judged against, when the reader
+    /// knows it. A base-subtracting lane's row is judged against its base's
+    /// recorded finding set at read time, and a row that subtracted another
+    /// base answers this head only when its tree is clean
+    /// (`lint_baseline::judge_recorded_row_conn`).
+    pub base_commit: Option<&'a str>,
     /// The keys earlier runner builds made for this head's checks, newest
     /// build first. Each finds only what that build recorded at this tree;
     /// none is a key anything is reused by. Empty where the caller holds no
@@ -514,6 +554,7 @@ pub(crate) struct OwnedHeadVerdictKeys {
     pub input_hashes: std::collections::HashMap<String, String>,
     pub job_id: String,
     pub commit_sha: String,
+    pub base_commit: Option<String>,
     pub earlier_builds: Vec<BuildInputHashes>,
     pub governing_revision: ConfigRevision,
     pub expected_toolchain: String,
@@ -526,6 +567,7 @@ impl OwnedHeadVerdictKeys {
             input_hashes: &self.input_hashes,
             job_id: &self.job_id,
             commit_sha: &self.commit_sha,
+            base_commit: self.base_commit.as_deref(),
             earlier_builds: &self.earlier_builds,
             governing_revision: &self.governing_revision,
             expected_toolchain: &self.expected_toolchain,
@@ -540,6 +582,7 @@ impl From<HeadVerdictKeys<'_>> for OwnedHeadVerdictKeys {
             input_hashes: head.input_hashes.clone(),
             job_id: head.job_id.to_string(),
             commit_sha: head.commit_sha.to_string(),
+            base_commit: head.base_commit.map(str::to_string),
             earlier_builds: head.earlier_builds.to_vec(),
             governing_revision: head.governing_revision.clone(),
             expected_toolchain: head.expected_toolchain.to_string(),
@@ -6613,6 +6656,7 @@ pub(crate) mod tests {
             input_hashes,
             job_id: job_id.to_string(),
             commit_sha: commit_sha.to_string(),
+            base_commit: None,
             earlier_builds: Vec::new(),
             governing_revision: ConfigRevision::InTreeCommit(commit_sha.into()),
             expected_toolchain: String::new(),
@@ -8882,6 +8926,7 @@ pub(crate) mod tests {
             input_hashes: [("rust".to_string(), "input-rust".to_string())].into(),
             job_id: "job-1".to_string(),
             commit_sha: "commit-1".to_string(),
+            base_commit: None,
             earlier_builds: Vec::new(),
             governing_revision: ConfigRevision::InTreeCommit("commit-1".into()),
             expected_toolchain: String::new(),
@@ -9330,6 +9375,7 @@ pub(crate) mod tests {
                             input_hashes: &input_hashes,
                             job_id: "job-1",
                             commit_sha: "commit",
+                            base_commit: None,
                             earlier_builds: &[],
                             governing_revision: &governing,
                             expected_toolchain: "",

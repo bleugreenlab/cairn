@@ -598,14 +598,16 @@ fn record_lint_tree_findings(baseline: &serde_json::Value, findings: &[&str]) ->
     lint_row(baseline, "lint", "eslint", findings)
 }
 
-/// cairn/6374: one head tree, measured against two bases, is two lint
-/// questions once their recorded finding sets differ, and a base's set
-/// arriving after a run recorded its absence is a new question too. The
-/// key moves with exactly what the transport carries, so a lint row
-/// recorded against one base's set is never reused for another.
+/// cairn/6374 and cairn/9077: one head tree measured against two bases ships
+/// each base's own recorded set, and a base's set arriving after a run
+/// recorded its absence ships on the next run. The key is the measurement's,
+/// the same across all of them: the verdict differs by base, so it is judged
+/// against the base's set when read (`lint_baseline::judge_recorded_row_conn`)
+/// and a row recorded against one base never answers another unless its tree
+/// is clean, which no base can make red.
 #[tokio::test]
 #[serial_test::serial(jj)]
-async fn a_lint_lanes_key_moves_with_the_base_findings_it_carries() {
+async fn a_lint_lane_ships_its_bases_set_under_one_measurement_key() {
     let Some(bin) = jj_bin() else {
         eprintln!("skipping: jj not resolvable");
         return;
@@ -658,27 +660,22 @@ async fn a_lint_lanes_key_moves_with_the_base_findings_it_carries() {
         lint_lane(&bin, home, repo, &head, "main", db.clone()).await;
     let (parent_recorded, parent_baseline) =
         lint_lane(&bin, home, repo, &head, "agent/parent", db.clone()).await;
-    assert_eq!(main_baseline["fingerprints"], serde_json::json!([finding]));
-    assert_eq!(parent_baseline["fingerprints"], serde_json::json!([]));
-    assert_ne!(
-        main_recorded, parent_recorded,
-        "the finding is the base's own against main and the branch's against its parent"
-    );
-    assert_ne!(
-        main_unrecorded, main_recorded,
-        "a set that arrives later is a new question"
-    );
-    assert_ne!(
-        parent_unrecorded, parent_recorded,
-        "a clean base is not an unrecorded one"
+    assert_eq!(
+        main_baseline["fingerprints"],
+        serde_json::json!([finding]),
+        "the finding is the base's own against main"
     );
     assert_eq!(
-        lint_lane(&bin, home, repo, &head, "main", db.clone())
-            .await
-            .0,
-        main_recorded,
-        "the same base and set reuse"
+        parent_baseline["fingerprints"],
+        serde_json::json!([]),
+        "and the branch's against its parent"
     );
+    for key in [&parent_unrecorded, &main_recorded, &parent_recorded] {
+        assert_eq!(
+            key, &main_unrecorded,
+            "the tree's measurement is one question, whatever its base recorded"
+        );
+    }
 }
 
 /// An integration target that does not resolve refuses the run; it never

@@ -2855,10 +2855,12 @@ pub(crate) enum ChangeBasis<'a> {
         /// `None` leaves such a check's key unformable.
         base_entries: Option<&'a [(String, Option<String>)]>,
         /// The base finding sets this evaluation ships its base-subtracting
-        /// checks ([`crate::execution::lint_baseline::lint_baseline_for`]), of
-        /// which each such check's key folds its own; `None` when the
-        /// evaluation runs no such check. A run of its own base carries the
-        /// own-base document, which gives no key an entry to fold.
+        /// checks ([`crate::execution::lint_baseline::lint_baseline_for`]);
+        /// `None` when the evaluation runs no such check. A check's key reads
+        /// only whether the document gives it an entry, which says it is
+        /// judged against a distinct base; the set itself never enters a key.
+        /// A run of its own base carries the own-base document, which gives no
+        /// check an entry.
         base_findings: Option<&'a crate::execution::lint_baseline::LintBaselines>,
     },
     /// No base was resolved, so there is no change to name.
@@ -2938,26 +2940,27 @@ fn change_identity(
     ))
 }
 
-/// The base-findings component of a base-subtracting check's result key, or
-/// `None` for any other check and for a run that ships no base set.
+/// Whether a base-subtracting check is measured against a distinct base, the
+/// one fact about the base its result key names.
 ///
-/// The check is not base-relative: the change does not enter its key, and the
-/// base enters only as the finding set its command subtracts. So the key names
-/// that set and nothing else about the base, not even another lint lane's set
-/// shipped beside it, and a run with no base to subtract keys exactly as the
-/// base's own whole-tree run does.
-fn base_findings_identity(change: CheckChange<'_>) -> Option<String> {
+/// The check is not base-relative: the change does not enter its key. Its
+/// expensive output is a measurement, the tree's finding set, which depends on
+/// the tree, the definition and the toolchain and on whether the run judged
+/// the whole tree or a branch, but not on the base's recorded set. Its verdict
+/// is that measurement judged against the base's set as the store records it
+/// when the verdict is read (`lint_baseline::judge_recorded_row_conn`), so a
+/// base set landing after a lane ran re-judges the lane instead of orphaning
+/// it. A run with no base to subtract keys exactly as the base's own
+/// whole-tree run does.
+fn judged_against_a_base(change: CheckChange<'_>) -> bool {
     let ChangeBasis::Against {
         base_findings: Some(baselines),
         ..
     } = change.basis
     else {
-        return None;
+        return false;
     };
-    let transport = baselines.for_check(change.name)?;
-    Some(crate::execution::check_identity::base_findings_fingerprint(
-        transport.fingerprints.as_deref(),
-    ))
+    baselines.for_check(change.name).is_some()
 }
 
 /// The selected base path/blob pairs, when some configured check's key names base blobs
@@ -2995,7 +2998,7 @@ pub(crate) fn check_command_identity(
     build: &str,
 ) -> String {
     let (os, arch) = platform.split_once('-').unwrap_or((platform, "unknown"));
-    let base_findings = base_findings_identity(change);
+    let against_a_base = judged_against_a_base(change);
     let change = change_identity(check, selector, change);
     let content = crate::execution::check_identity::content_identity(
         check,
@@ -3003,7 +3006,7 @@ pub(crate) fn check_command_identity(
         entries,
         tree_hash,
         change.as_deref(),
-        base_findings.as_deref(),
+        against_a_base,
     );
     let environment = crate::execution::check_identity::environment_identity(
         crate::execution::check_identity::CheckEnvironmentInput {
@@ -3352,6 +3355,11 @@ async fn reusable_verdict_conn(
 /// cross-tree rule would mark a lane answered that the next wave would
 /// actually run, and a waiter would settle on it while that wave was running.
 ///
+/// A base-subtracting lane's rows are its tree's measurement; each is judged
+/// against its base's finding set as the store records it now
+/// ([`crate::execution::lint_baseline::judge_recorded_row_conn`]), so a base
+/// set that lands after the lane ran decides the lane without a rerun.
+///
 /// When both sources hold a row, [`select_lane_row`] chooses: an answer
 /// outranks an attempt that produced none, then the newer row wins. A reusable
 /// verdict is an answer by construction, so a later run at this head that could
@@ -3398,11 +3406,15 @@ pub(crate) async fn head_verdicts_conn(
             .into_iter()
             .map(|lane| (lane.row.check_name.clone(), lane))
             .collect();
+    let workspace = matches!(
+        head.governing_revision,
+        cairn_config::project_source::ConfigRevision::WorkspaceCommit { .. }
+    );
     for (name, input_hash) in head.input_hashes {
         let Some(check) = checks.get(name) else {
             continue;
         };
-        let Some(reused) = reusable_verdict_for_check_conn(
+        let reused = reusable_verdict_for_check_conn(
             conn,
             project_id,
             head.governing_revision,
@@ -3411,24 +3423,51 @@ pub(crate) async fn head_verdicts_conn(
             input_hash,
             head.expected_toolchain,
         )
-        .await
-        else {
+        .await;
+        // A base-subtracting lane's rows record a measurement; its verdict is
+        // judged here, against the base's set as recorded now.
+        let subtracting = crate::execution::lint_baseline::subtracts_base_findings(name);
+        if reused.is_none() && !subtracting {
             continue;
-        };
+        }
         // The head's own row leads, so it keeps the lane on a tie. An earlier
         // build's own row stands only where this build serves nothing: the
         // verdict this build reuses is the one its next wave reports.
-        let candidates = match by_name.remove(name) {
-            Some(own) if own.earlier_build.is_some() => std::iter::once(reused.entry)
+        let reused = reused.map(|reused| reused.entry);
+        let own = by_name.remove(name);
+        let earlier_build = own.as_ref().and_then(|own| own.earlier_build.clone());
+        let mut candidates: Vec<_> = match own {
+            Some(own) if earlier_build.is_some() && reused.is_some() => {
+                reused.into_iter().chain(own.newer_attempt).collect()
+            }
+            Some(own) => std::iter::once(own.row)
+                .chain(reused)
                 .chain(own.newer_attempt)
                 .collect(),
-            Some(own) => [own.row, reused.entry]
-                .into_iter()
-                .chain(own.newer_attempt)
-                .collect(),
-            None => vec![reused.entry],
+            None => reused.into_iter().collect(),
         };
-        if let Some(lane) = select_lane_row(candidates) {
+        if subtracting {
+            let mut judged = Vec::with_capacity(candidates.len());
+            for row in candidates {
+                judged.extend(
+                    crate::execution::lint_baseline::judge_recorded_row_conn(
+                        conn,
+                        project_id,
+                        name,
+                        check,
+                        row,
+                        head.base_commit,
+                        workspace,
+                    )
+                    .await?,
+                );
+            }
+            candidates = judged;
+        }
+        if let Some(mut lane) = select_lane_row(candidates) {
+            // An earlier build's row is the only candidate keyed by another
+            // build, so a row under any other key than this build's is it.
+            lane.earlier_build = earlier_build.filter(|_| lane.row.input_hash != *input_hash);
             by_name.insert(name.clone(), lane);
         }
     }

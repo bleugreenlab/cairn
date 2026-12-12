@@ -103,12 +103,12 @@ struct RangeKey {
 /// each check's input hash, which checks apply, and whether the Workspace
 /// runner refuses the tree.
 ///
-/// Every one is a pure function of immutable inputs, except the base's
-/// recorded lint finding set, which a lane's input hash folds and a later lint
-/// result can supply; [`Self::findings_current`] re-reads that one set before
-/// the keys are reused. Rows are never remembered here. Current evidence still
-/// comes only from the canonical current-input lookup, which runs against
-/// these coordinates on every computation.
+/// Every one is a pure function of immutable inputs. A lint lane's key folds
+/// whether it is judged against a distinct base, never the base's recorded
+/// finding set, which a later lint result can supply: that set is read when
+/// the lane's rows are judged, on every computation. Rows are never remembered
+/// here. Current evidence still comes only from the canonical current-input
+/// lookup, which runs against these coordinates on every computation.
 #[derive(Debug)]
 struct RangeKeys {
     tree_hash: Option<String>,
@@ -116,28 +116,6 @@ struct RangeKeys {
     earlier_builds: Vec<BuildInputHashes>,
     applicable_names: Option<HashSet<String>>,
     runner_refusal: Option<String>,
-    lint: Option<RangeLintKey>,
-}
-
-/// Where each base-subtracting check's base finding set is recorded, and the
-/// sets the range's input hashes were formed with.
-#[derive(Debug)]
-struct RangeLintKey {
-    keys: crate::execution::lint_baseline::LintBaselineKeys,
-    findings_used: crate::execution::lint_baseline::LintBaselines,
-}
-
-impl RangeKeys {
-    /// Whether the base finding sets these keys folded are still the ones the
-    /// store records.
-    fn findings_current(&self, db: &Arc<LocalDb>, project_id: &str) -> bool {
-        let Some(lint) = &self.lint else {
-            return true;
-        };
-        crate::execution::lint_baseline::with_recorded_findings(&lint.keys, db.clone(), project_id)
-            .unwrap_or_else(|unread| unread)
-            == lint.findings_used
-    }
 }
 
 /// Range keys by range, under the contract memo's discipline: no
@@ -1727,6 +1705,7 @@ async fn plan_verdict_rows(
         input_hashes: plan.input_hashes.clone(),
         job_id: job_id.to_string(),
         commit_sha: plan.head.clone(),
+        base_commit: Some(plan.base.clone()),
         // A plan records its own build's keys and no tree to derive another
         // build's from; the rows it reads are the ones that build wrote.
         earlier_builds: Vec::new(),
@@ -2240,12 +2219,7 @@ async fn statuses_at_range(
                 governing_revision: status_contract.governing_revision.clone(),
                 expected_toolchain,
             };
-            let remembered = ranges.get(&key).filter(|keys| {
-                timed(&mut phases, "blocking.lint_findings", || {
-                    keys.findings_current(&status_db, &status_project_id)
-                })
-            });
-            let (keys, range) = match remembered {
+            let (keys, range) = match ranges.get(&key) {
                 Some(keys) => (keys, "hit"),
                 None => {
                     let started = Instant::now();
@@ -2301,6 +2275,7 @@ async fn statuses_at_range(
                             input_hashes: &keys.input_hashes,
                             job_id: &status_job_id,
                             commit_sha: &logical_head,
+                            base_commit: base.as_deref(),
                             earlier_builds: &keys.earlier_builds,
                             expected_toolchain: &key.expected_toolchain,
                             governing_revision: &status_contract.governing_revision,
@@ -2493,11 +2468,12 @@ fn derive_range_keys(
             )
         })
     });
-    // A base-subtracting check is keyed by the base finding set it is
-    // shipped, so the projection reads the set the runners read.
+    // A base-subtracting check is keyed by whether it is judged against a
+    // distinct base, as the runners key it; the base's set is read when its
+    // rows are judged, not here.
     let lint = timed(phases, "blocking.lint_baseline", || {
         use crate::execution::lint_baseline::{
-            lint_baseline_keys, with_recorded_findings, BaselineGoverning, LintBaselineSource,
+            lint_baseline_keys, BaselineGoverning, LintBaselineSource,
         };
         let governing = BaselineGoverning::sealed(
             &contract.governing_revision,
@@ -2505,7 +2481,7 @@ fn derive_range_keys(
             extra_inputs,
             contract.workspace_policy.as_ref(),
         );
-        let keys = lint_baseline_keys(
+        lint_baseline_keys(
             &LintBaselineSource {
                 governing: &governing,
                 jj,
@@ -2518,30 +2494,14 @@ fn derive_range_keys(
             db,
             project_id,
             checks.keys().map(String::as_str),
-        )?;
-        let (findings, read) = match with_recorded_findings(&keys, db.clone(), project_id) {
-            Ok(findings) => (findings, true),
-            Err(findings) => (findings, false),
-        };
-        let complete = keys.complete && read;
-        Some((
-            RangeLintKey {
-                keys,
-                findings_used: findings.clone(),
-            },
-            findings,
-            complete,
-        ))
+        )
     });
-    let (lint, base_findings, lint_complete) = match lint {
-        Some((lint, findings, complete)) => (Some(lint), Some(findings), complete),
-        None => (None, None, true),
-    };
+    let lint_complete = lint.as_ref().is_none_or(|keys| keys.complete);
     let basis = match changed.as_deref() {
         Some(changed) => ChangeBasis::Against {
             changed,
             base_entries: base_entries.as_deref(),
-            base_findings: base_findings.as_ref(),
+            base_findings: lint.as_ref().map(|keys| keys.unread()),
         },
         None => ChangeBasis::Unknown,
     };
@@ -2605,7 +2565,6 @@ fn derive_range_keys(
             earlier_builds: earlier_builds.unwrap_or_default(),
             applicable_names,
             runner_refusal,
-            lint,
         },
         complete,
     }
@@ -5504,6 +5463,7 @@ pub(crate) mod complete_input_projection_tests {
                 ),
                 job_id: "job-a".into(),
                 commit_sha: head.into(),
+                base_commit: None,
                 earlier_builds: Vec::new(),
                 governing_revision: ConfigRevision::InTreeCommit(head.into()),
                 expected_toolchain: self.tools.clone(),
@@ -6382,6 +6342,7 @@ pub(crate) mod complete_input_projection_tests {
                 .collect(),
             job_id: "job-a".into(),
             commit_sha: commit.into(),
+            base_commit: None,
             earlier_builds: Vec::new(),
             governing_revision: ConfigRevision::InTreeCommit(commit.into()),
             expected_toolchain: f.tools.clone(),
@@ -7460,13 +7421,20 @@ mod moved_wave_projection_tests {
         assert_eq!(crate::jj::repository_reads(&store), reads);
     }
 
-    /// What the remembered keys cannot know re-derives them, once: a head
-    /// that moved, and a base lint finding set recorded after the keys folded
-    /// its absence.
+    /// A moved head re-derives its keys, once. A base lint finding set
+    /// recorded after a lane ran does not: a lint lane's key folds whether it
+    /// is judged against a base, never the set (cairn/9077). The lane is
+    /// judged against the set on the next read instead, so it changes state
+    /// without a rerun and without a repository read.
     #[tokio::test]
-    async fn a_moved_head_or_landed_base_findings_rederive_once() {
+    async fn a_landed_base_set_rejudges_lint_lanes_and_only_a_moved_head_rederives() {
         let Some(RangeFixture {
-            f, repo, store, jj, ..
+            f,
+            repo,
+            store,
+            jj,
+            base,
+            ..
         }) = range_fixture(true).await
         else {
             return;
@@ -7474,75 +7442,127 @@ mod moved_wave_projection_tests {
         let cache = &f.orch.node_check_status_cache;
         let read = || async {
             f.orch.invalidate_project_check_results("project-a");
-            node_check_statuses(&f.orch, "job-a").await.unwrap();
-            crate::jj::repository_reads(&store)
+            let statuses = node_check_statuses(&f.orch, "job-a").await.unwrap();
+            (statuses, crate::jj::repository_reads(&store))
         };
-        let warm = read().await;
+        let state = |statuses: &[NodeCheckStatus], name: &str| {
+            statuses
+                .iter()
+                .find(|status| status.name == name)
+                .unwrap()
+                .state
+        };
+        let (_, warm) = read().await;
         let [first] = cache.remembered_ranges().try_into().unwrap();
-        let lint = first
-            .lint
-            .as_ref()
-            .and_then(|lint| lint.findings_used.for_check("lint"))
-            .expect("the lint check keys its base");
-        assert_eq!(lint.fingerprints, None);
+        let tree = first.tree_hash.clone().unwrap();
 
-        // The base's lint result lands with its finding set.
-        let document = serde_json::json!({
-            "schemaVersion": 1, "parser": "eslint", "complete": true, "selection": "unknown",
-            "passed": 0, "failed": 1, "skipped": 0, "failures": [],
-            "lintFindings": { "tree": ["eslint|rule|src/app.ts|message"] }
-        });
-        f.db.execute(
-            "INSERT INTO check_result_cache(project_id, tree_hash, input_hash, check_name, exit_code, passed,
-                     output_tail, duration_ms, ran_at, target_results_json, verdict_platform)
-                 VALUES ('project-a', ?1, ?2, 'lint', 1, 0, '', 1, 1, ?3, ?4)",
+        // Each lint lane ran before its base's set was recorded: it recorded
+        // its tree's one finding and no verdict.
+        let lanes = [
+            ("lint", "eslint", "eslint|rule|src/app.ts|message"),
             (
-                lint.tree.clone(),
-                lint.input_hash.clone(),
-                document.to_string(),
-                crate::execution::check_identity::gating_platform().to_string(),
+                "rust-lint",
+                "rust-lint",
+                "clippy|rule|src-tauri/a.rs|message",
             ),
-        )
-        .await
-        .unwrap();
-        let landed = read().await;
-        assert!(landed > warm, "the landed findings re-derive the keys");
-        let [refolded] = cache.remembered_ranges().try_into().unwrap();
-        assert_eq!(
-            refolded
-                .lint
-                .as_ref()
-                .unwrap()
-                .findings_used
-                .for_check("lint")
-                .unwrap()
-                .fingerprints,
-            Some(vec!["eslint|rule|src/app.ts|message".to_string()])
-        );
-        assert_ne!(
-            refolded.input_hashes["lint"], first.input_hashes["lint"],
-            "the lint lane is keyed by the set it now ships"
-        );
-        assert_eq!(
-            refolded.input_hashes["migrations"],
-            first.input_hashes["migrations"]
-        );
-        assert_eq!(
-            refolded.input_hashes["rust-lint"], first.input_hashes["rust-lint"],
-            "a set landing for one lint lane moves only that lane's key"
-        );
-        assert_eq!(
-            refolded
-                .lint
-                .as_ref()
-                .unwrap()
-                .findings_used
-                .for_check("rust-lint")
-                .unwrap()
-                .fingerprints,
-            None
-        );
-        assert_eq!(read().await, landed, "and only once");
+        ];
+        let insert = |check: &str,
+                      input_hash: &str,
+                      tree_hash: &str,
+                      document: serde_json::Value| {
+            let db = f.db.clone();
+            let (check, input_hash, tree_hash) = (
+                check.to_string(),
+                input_hash.to_string(),
+                tree_hash.to_string(),
+            );
+            async move {
+                db.execute(
+                    "INSERT INTO check_result_cache(project_id, tree_hash, input_hash, check_name,
+                             exit_code, passed, output_tail, duration_ms, ran_at, target_results_json,
+                             verdict_platform)
+                         VALUES ('project-a', ?1, ?2, ?3, 0, 1, '', 1, 1, ?4, ?5)",
+                    (
+                        tree_hash,
+                        input_hash,
+                        check,
+                        document.to_string(),
+                        crate::execution::check_identity::gating_platform().to_string(),
+                    ),
+                )
+                .await
+                .unwrap();
+            }
+        };
+        for (name, parser, finding) in lanes {
+            insert(
+                name,
+                &first.input_hashes[name],
+                &tree,
+                serde_json::json!({
+                    "schemaVersion": 1, "parser": parser, "complete": true, "selection": "unknown",
+                    "passed": 0, "failed": 0, "skipped": 0, "failures": [],
+                    "unverified": "no baseline for main",
+                    "lintFindings": { "tree": [finding], "baseline": {
+                        "base": "main", "commit": base, "tree": "base-tree",
+                        "inputHash": format!("base-{name}"), "missing": "no recorded finding set"
+                    } }
+                }),
+            )
+            .await;
+        }
+        let (unjudged, reads) = read().await;
+        assert_eq!(reads, warm);
+        for (name, ..) in lanes {
+            assert_eq!(state(&unjudged, name), NodeCheckState::Unverified, "{name}");
+        }
+
+        // The bases land: lint's holds the lane's finding, rust-lint's is clean.
+        for (name, parser, finding) in lanes {
+            let set: &[&str] = if name == "lint" { &[finding] } else { &[] };
+            insert(
+                name,
+                &format!("base-{name}"),
+                "base-tree",
+                serde_json::json!({
+                    "schemaVersion": 1, "parser": parser, "complete": true, "selection": "unknown",
+                    "passed": 0, "failed": 0, "skipped": 0, "failures": [],
+                    "lintFindings": { "tree": set }
+                }),
+            )
+            .await;
+        }
+        let (judged, landed) = read().await;
+        assert_eq!(state(&judged, "lint"), NodeCheckState::Passed);
+        assert_eq!(state(&judged, "rust-lint"), NodeCheckState::Failed);
+        let rust_lint = judged
+            .iter()
+            .find(|status| status.name == "rust-lint")
+            .unwrap();
+        assert_eq!(rust_lint.failure_names, ["src-tauri/a.rs rule"]);
+        // Judging derives the lane's verdict at read time; the recorded rows
+        // stay the runs' own evidence, so the next base set judges the
+        // measurement again rather than a judgment.
+        for (name, ..) in lanes {
+            let stored: (i64, String) =
+                f.db.query_one(
+                    "SELECT passed, target_results_json FROM check_result_cache
+                      WHERE check_name = ?1 AND input_hash = ?2",
+                    (name.to_string(), first.input_hashes[name].clone()),
+                    |row| Ok((row.i64(0)?, row.text(1)?)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(stored.0, 1, "{name}: stored verdict unchanged");
+            assert!(
+                stored.1.contains("no baseline for main"),
+                "{name}: stored result unchanged: {}",
+                stored.1
+            );
+        }
+        assert_eq!(landed, warm, "a landed set re-derives nothing");
+        let [kept] = cache.remembered_ranges().try_into().unwrap();
+        assert_eq!(kept.input_hashes, first.input_hashes, "and moves no key");
 
         // The branch moves.
         std::fs::write(
@@ -7552,7 +7572,7 @@ mod moved_wave_projection_tests {
         .unwrap();
         git(&repo, &["commit", "-qam", "more branch work"]);
         crate::jj::import_git(&jj, &store).unwrap();
-        let moved = read().await;
+        let (_, moved) = read().await;
         assert!(moved > landed, "a moved head re-derives its keys");
         let trees: HashSet<_> = cache
             .remembered_ranges()
@@ -7560,7 +7580,7 @@ mod moved_wave_projection_tests {
             .map(|keys| keys.tree_hash.clone().unwrap())
             .collect();
         assert_eq!(trees.len(), 2, "the moved head is keyed by its own tree");
-        assert_eq!(read().await, moved, "and only once");
+        assert_eq!(read().await.1, moved, "and only once");
     }
 
     /// A derivation that names an absence which could be a failed read is
@@ -7615,6 +7635,7 @@ mod moved_wave_projection_tests {
             input_hashes,
             job_id: "job-a".into(),
             commit_sha: head.into(),
+            base_commit: Some(base.into()),
             earlier_builds: Vec::new(),
             governing_revision: ConfigRevision::InTreeCommit(head.into()),
             expected_toolchain: f.tools.clone(),
