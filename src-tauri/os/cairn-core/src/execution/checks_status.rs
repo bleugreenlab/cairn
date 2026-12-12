@@ -11,7 +11,7 @@ use crate::execution::check_parsers::{
     VerdictFacts, MAX_FAILURE_NAMES, PLAN_AUDIT_FAILURE_PREFIX,
 };
 use crate::execution::checks::{
-    check_input_hashes, check_input_hashes_under_build, head_verdicts, head_verdicts_conn,
+    check_input_hashes_under_build, head_verdicts, head_verdicts_conn,
     load_checks_contract_at_revision, ChangeBasis, CheckFailureKind, CommitChecksContract,
 };
 use crate::execution::checks_base::{attribute_lanes, failing_tests, BaseAttribution};
@@ -2579,7 +2579,7 @@ fn derive_range_keys(
     // build recorded are found under the keys that build made.
     let earlier_builds = timed(phases, "blocking.earlier_builds", || {
         match (&head_tree, &runner_refusal) {
-            (Some(tree_hash), None) => earlier_build_keys(db, project_id, tree_hash, &hashes_under)
+            (Some(tree_hash), None) => earlier_build_keys(db, project_id, tree_hash, hashes_under)
                 .inspect_err(|error| log::debug!("check status: {error}"))
                 .ok(),
             _ => Some(Vec::new()),
@@ -6620,6 +6620,7 @@ mod moved_wave_projection_tests {
     use super::complete_input_projection_tests::Fixture;
     use super::*;
 
+    use crate::execution::checks::check_input_hashes;
     use crate::jj::tests::{git, git_stdout, init_project, jj_bin};
 
     // Use real store bookmarks and the live/settled selector. A completed
