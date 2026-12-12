@@ -5,7 +5,7 @@ use crate::{
     orchestrator::Orchestrator,
     storage::LocalDb,
 };
-use async_trait::async_trait;
+use cairn_workflow::runtime::BoxFuture;
 use cairn_workflow::{
     advancement::RecomputeOutcome,
     conditions::ExecutedCheckpoint,
@@ -61,7 +61,6 @@ async fn execution_project(
     .map_err(|error| format!("failed to read execution {execution_id}: {error}"))
 }
 
-#[async_trait]
 impl WorkflowHost for CoreWorkflowHost {
     fn database(&self, owner: WorkflowOwner<'_>) -> Result<Arc<LocalDb>, String> {
         crate::storage::run_db_blocking(|| async {
@@ -82,8 +81,8 @@ impl WorkflowHost for CoreWorkflowHost {
             .map_err(|error| error.to_string())
         })
     }
-    async fn databases(&self) -> Vec<Arc<LocalDb>> {
-        self.0.db.all_dbs().await
+    fn databases<'a>(&'a self) -> BoxFuture<'a, Vec<Arc<LocalDb>>> {
+        Box::pin(self.0.db.all_dbs())
     }
     fn claimed_launch_job_ids(&self) -> HashSet<String> {
         self.0.claimed_launch_job_ids()
@@ -140,29 +139,33 @@ impl WorkflowHost for CoreWorkflowHost {
     fn job_head(&self, job_id: &str) -> Result<String, String> {
         crate::execution::cache::get_job_logical_head_sha(&self.0, job_id)
     }
-    async fn pr_publish_input_revision(
-        &self,
-        action_run_id: &str,
-    ) -> Result<Option<String>, String> {
-        let action =
-            crate::execution::actions::get_action_run_for_orchestrator(&self.0, action_run_id)
-                .await?;
-        crate::execution::actions::pr_publish_input_revision(&self.0, &action).await
+    fn pr_publish_input_revision<'a>(
+        &'a self,
+        action_run_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, String>> {
+        Box::pin(async move {
+            let action =
+                crate::execution::actions::get_action_run_for_orchestrator(&self.0, action_run_id)
+                    .await?;
+            crate::execution::actions::pr_publish_input_revision(&self.0, &action).await
+        })
     }
-    async fn decide(
-        &self,
+    fn decide<'a>(
+        &'a self,
         request: DecisionRequest,
-    ) -> Result<crate::models::decision::Decision, String> {
-        let project_id = execution_project(&self.0, &request.execution_id).await?;
-        self.0
-            .decide(project_id.as_deref(), &request.decision, request.input)
-            .await
-            .map_err(|error| {
-                format!(
-                    "Decision node '{}' could not be answered: {error}",
-                    request.node_name
-                )
-            })
+    ) -> BoxFuture<'a, Result<crate::models::decision::Decision, String>> {
+        Box::pin(async move {
+            let project_id = execution_project(&self.0, &request.execution_id).await?;
+            self.0
+                .decide(project_id.as_deref(), &request.decision, request.input)
+                .await
+                .map_err(|error| {
+                    format!(
+                        "Decision node '{}' could not be answered: {error}",
+                        request.node_name
+                    )
+                })
+        })
     }
     fn lifecycle_message(&self, job_id: &str, run_id: Option<&str>, event: JobEvent) {
         crate::messages::system::emit_job_event(&self.0, job_id, run_id, event);
@@ -252,27 +255,40 @@ impl WorkflowHost for CoreWorkflowHost {
     fn run_error(&self, run_id: &str, error: &str) {
         crate::orchestrator::session::insert_error_event(&self.0, run_id, None, error);
     }
-    async fn checkpoint(
-        &self,
-        job_id: &str,
-        node_name: &str,
-        command: &str,
-    ) -> Result<ExecutedCheckpoint, String> {
-        crate::execution::conditions::execute_programmatic_checkpoint(
-            &self.0, job_id, node_name, command,
+    fn checkpoint<'a>(
+        &'a self,
+        job_id: &'a str,
+        node_name: &'a str,
+        command: &'a str,
+    ) -> BoxFuture<'a, Result<ExecutedCheckpoint, String>> {
+        Box::pin(
+            crate::execution::conditions::execute_programmatic_checkpoint(
+                &self.0, job_id, node_name, command,
+            ),
         )
-        .await
     }
-    async fn execution_snapshot_guard(&self, execution_id: &str) -> Box<dyn std::any::Any + Send> {
-        Box::new(self.0.execution_lock(execution_id).lock_owned().await)
+    fn execution_snapshot_guard<'a>(
+        &'a self,
+        execution_id: &'a str,
+    ) -> BoxFuture<'a, Box<dyn std::any::Any + Send>> {
+        Box::pin(async move {
+            let guard: Box<dyn std::any::Any + Send> =
+                Box::new(self.0.execution_lock(execution_id).lock_owned().await);
+            guard
+        })
     }
-    async fn execute(&self, workload: Workload) -> Result<Option<EffectResult>, String> {
-        if let Some(executor) = self.0.executor.get() {
-            executor.execute(&self.0, workload).await
-        } else {
-            log::error!("No executor configured — cannot execute {workload:?}");
-            Ok(None)
-        }
+    fn execute<'a>(
+        &'a self,
+        workload: Workload,
+    ) -> BoxFuture<'a, Result<Option<EffectResult>, String>> {
+        Box::pin(async move {
+            if let Some(executor) = self.0.executor.get() {
+                executor.execute(&self.0, workload).await
+            } else {
+                log::error!("No executor configured — cannot execute {workload:?}");
+                Ok(None)
+            }
+        })
     }
 }
 fn publish_projection(orch: &Orchestrator, execution_id: &str, outcome: &RecomputeOutcome) {

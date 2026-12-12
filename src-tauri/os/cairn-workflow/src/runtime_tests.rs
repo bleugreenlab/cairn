@@ -1,6 +1,6 @@
 //! Exercises the engine against real schemas while the host only executes workloads.
 use super::*;
-use async_trait::async_trait;
+use crate::runtime::BoxFuture;
 use cairn_db::turso::params;
 use cairn_platform::services::emitter::CapturingEmitter;
 use effects::types::{EffectResult, JobEvent, WorkflowEffect};
@@ -44,7 +44,6 @@ struct Host {
     sweeps: AtomicUsize,
 }
 
-#[async_trait]
 impl WorkflowHost for Host {
     fn database(&self, owner: WorkflowOwner<'_>) -> Result<Arc<LocalDb>, String> {
         if self
@@ -64,8 +63,8 @@ impl WorkflowHost for Host {
         }
         Ok(self.owning.clone())
     }
-    async fn databases(&self) -> Vec<Arc<LocalDb>> {
-        vec![self.owning.clone()]
+    fn databases<'a>(&'a self) -> BoxFuture<'a, Vec<Arc<LocalDb>>> {
+        Box::pin(async move { vec![self.owning.clone()] })
     }
     fn project_default_branches(&self) -> Arc<dyn advancement::ProjectDefaultBranches> {
         advancement::in_tree_defaults()
@@ -87,30 +86,37 @@ impl WorkflowHost for Host {
     fn job_head(&self, _: &str) -> Result<String, String> {
         Ok(self.head.lock().unwrap().clone())
     }
-    async fn pr_publish_input_revision(&self, _: &str) -> Result<Option<String>, String> {
-        let head = self.head.lock().unwrap().clone();
-        if head == "revision-unavailable" {
-            return Err("revision lookup failed".into());
-        }
-        Ok(Some(head))
+    fn pr_publish_input_revision<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, String>> {
+        Box::pin(async move {
+            let head = self.head.lock().unwrap().clone();
+            if head == "revision-unavailable" {
+                return Err("revision lookup failed".into());
+            }
+            Ok(Some(head))
+        })
     }
-    async fn decide(&self, request: DecisionRequest) -> Result<Decision, String> {
-        let answer = self
-            .condition_answer
-            .lock()
-            .unwrap()
-            .clone()
-            .expect("programmatic condition must not request a model");
-        self.condition_requests.lock().unwrap().push(request);
-        let gate = self.condition_gate.lock().unwrap().clone();
-        if let Some(gate) = gate {
-            gate.notified().await;
-        }
-        let during = self.during_condition.lock().unwrap().take();
-        if let Some(sql) = during {
-            self.owning.execute_script(&sql).await.unwrap();
-        }
-        answer
+    fn decide<'a>(&'a self, request: DecisionRequest) -> BoxFuture<'a, Result<Decision, String>> {
+        Box::pin(async move {
+            let answer = self
+                .condition_answer
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("programmatic condition must not request a model");
+            self.condition_requests.lock().unwrap().push(request);
+            let gate = self.condition_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            let during = self.during_condition.lock().unwrap().take();
+            if let Some(sql) = during {
+                self.owning.execute_script(&sql).await.unwrap();
+            }
+            answer
+        })
     }
     fn lifecycle_message(&self, _: &str, _: Option<&str>, _: JobEvent) {}
     fn projection_changed(&self, _: &str, _: &advancement::RecomputeOutcome) {}
@@ -137,65 +143,72 @@ impl WorkflowHost for Host {
     fn run_error(&self, _: &str, _: &str) {
         panic!("no run failure in this fixture")
     }
-    async fn checkpoint(
-        &self,
-        _: &str,
-        _: &str,
-        _: &str,
-    ) -> Result<conditions::ExecutedCheckpoint, String> {
-        self.calls.lock().unwrap().push("checkpoint".into());
-        let gate = self.checkpoint_gate.lock().unwrap().clone();
-        if let Some(gate) = gate {
-            gate.notified().await;
-        }
-        // History resolves the job once before approval resolves it again.
-        if self.fail_approval.swap(false, Ordering::SeqCst) {
-            self.job_database_countdown.store(2, Ordering::SeqCst);
-        }
-        let passed = self.checkpoint_passes.lock().unwrap().remove(0);
-        Ok(conditions::ExecutedCheckpoint {
-            coordinate: self.head.lock().unwrap().clone(),
-            output: conditions::CheckpointRunOutput {
-                passed,
-                exit_code: if passed { 0 } else { 1 },
-                stdout: String::new(),
-                stderr: if passed {
-                    String::new()
-                } else {
-                    "broken check".into()
+    fn checkpoint<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<conditions::ExecutedCheckpoint, String>> {
+        Box::pin(async move {
+            self.calls.lock().unwrap().push("checkpoint".into());
+            let gate = self.checkpoint_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            // History resolves the job once before approval resolves it again.
+            if self.fail_approval.swap(false, Ordering::SeqCst) {
+                self.job_database_countdown.store(2, Ordering::SeqCst);
+            }
+            let passed = self.checkpoint_passes.lock().unwrap().remove(0);
+            Ok(conditions::ExecutedCheckpoint {
+                coordinate: self.head.lock().unwrap().clone(),
+                output: conditions::CheckpointRunOutput {
+                    passed,
+                    exit_code: if passed { 0 } else { 1 },
+                    stdout: String::new(),
+                    stderr: if passed {
+                        String::new()
+                    } else {
+                        "broken check".into()
+                    },
                 },
-            },
+            })
         })
     }
-    async fn execute(&self, workload: Workload) -> Result<Option<EffectResult>, String> {
-        match workload {
-            Workload::Action {
-                action_run_id,
-                execution_id,
-                ..
-            } => {
-                self.calls.lock().unwrap().push("action".into());
-                let gate = self.action_gate.lock().unwrap().clone();
-                if let Some(gate) = gate {
-                    gate.notified().await;
+    fn execute<'a>(
+        &'a self,
+        workload: Workload,
+    ) -> BoxFuture<'a, Result<Option<EffectResult>, String>> {
+        Box::pin(async move {
+            match workload {
+                Workload::Action {
+                    action_run_id,
+                    execution_id,
+                    ..
+                } => {
+                    self.calls.lock().unwrap().push("action".into());
+                    let gate = self.action_gate.lock().unwrap().clone();
+                    if let Some(gate) = gate {
+                        gate.notified().await;
+                    }
+                    let output = self.action_output.lock().unwrap().clone();
+                    self.owning
+                        .execute(
+                            "UPDATE action_runs SET status = 'complete', output = ?2 WHERE id = ?1",
+                            params![action_run_id, output.as_deref()],
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(Some(EffectResult::ActionComplete { execution_id }))
                 }
-                let output = self.action_output.lock().unwrap().clone();
-                self.owning
-                    .execute(
-                        "UPDATE action_runs SET status = 'complete', output = ?2 WHERE id = ?1",
-                        params![action_run_id, output.as_deref()],
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok(Some(EffectResult::ActionComplete { execution_id }))
+                Workload::AgentJobs { jobs, .. } => {
+                    assert_eq!(jobs.len(), 1);
+                    assert_eq!(jobs[0].recipe_node_id.as_deref(), Some("agent"));
+                    self.calls.lock().unwrap().push("agent".into());
+                    Ok(None)
+                }
             }
-            Workload::AgentJobs { jobs, .. } => {
-                assert_eq!(jobs.len(), 1);
-                assert_eq!(jobs[0].recipe_node_id.as_deref(), Some("agent"));
-                self.calls.lock().unwrap().push("agent".into());
-                Ok(None)
-            }
-        }
+        })
     }
 }
 

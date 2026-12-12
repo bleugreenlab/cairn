@@ -7,9 +7,11 @@ use crate::{
     models::ConditionOutcome,
     storage::LocalDb,
 };
-use async_trait::async_trait;
 use cairn_platform::services::emitter::EventEmitter;
 use std::{collections::HashSet, path::Path, sync::Arc};
+
+/// A boxed, sendable future borrowing for `'a`: the object-safe return of an async trait method.
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
 /// The entity whose durable state determines the database for an operation.
 pub enum WorkflowOwner<'a> {
@@ -68,10 +70,9 @@ pub enum ParentResume {
 /// Implementations route entity IDs, run external workloads and publish workflow
 /// facts to the rest of the application. Workflow mutation and effect sequencing
 /// remain in this crate.
-#[async_trait]
 pub trait WorkflowHost: Send + Sync {
     fn database(&self, owner: WorkflowOwner<'_>) -> Result<Arc<LocalDb>, String>;
-    async fn databases(&self) -> Vec<Arc<LocalDb>>;
+    fn databases<'a>(&'a self) -> BoxFuture<'a, Vec<Arc<LocalDb>>>;
     fn claimed_launch_job_ids(&self) -> HashSet<String>;
     fn resolve_coordinate(&self, repository: &Path, branch: &str) -> Result<String, String>;
     /// Resolves the project default a minted job falls back to, through the
@@ -90,17 +91,17 @@ pub trait WorkflowHost: Send + Sync {
     /// branch and logical head). Resolving the head is a jj call, so this is
     /// async: no workflow path holds a runtime worker or the execution
     /// snapshot guard while it answers.
-    async fn pr_publish_input_revision(
-        &self,
-        action_run_id: &str,
-    ) -> Result<Option<String>, String>;
+    fn pr_publish_input_revision<'a>(
+        &'a self,
+        action_run_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, String>>;
     /// Answer a decision node's questions. A refused question is an answer,
     /// not an error; an error means nothing answered (no decision-capable
     /// offer, or the provider failed), and blocks the node with that text.
-    async fn decide(
-        &self,
+    fn decide<'a>(
+        &'a self,
         request: DecisionRequest,
-    ) -> Result<crate::models::decision::Decision, String>;
+    ) -> BoxFuture<'a, Result<crate::models::decision::Decision, String>>;
     fn lifecycle_message(&self, job_id: &str, run_id: Option<&str>, event: JobEvent);
     fn projection_changed(&self, execution_id: &str, outcome: &RecomputeOutcome);
     /// `execution_id` was swept, whether or not any job's status moved: the
@@ -125,24 +126,31 @@ pub trait WorkflowHost: Send + Sync {
     /// batch is now terminal. Self-gating and delivered at most once.
     fn resume_parent(&self, job_id: &str, mode: ParentResume) -> Result<(), String>;
     fn run_error(&self, run_id: &str, error: &str);
-    async fn checkpoint(
-        &self,
-        job_id: &str,
-        node_name: &str,
-        command: &str,
-    ) -> Result<ExecutedCheckpoint, String>;
+    fn checkpoint<'a>(
+        &'a self,
+        job_id: &'a str,
+        node_name: &'a str,
+        command: &'a str,
+    ) -> BoxFuture<'a, Result<ExecutedCheckpoint, String>>;
     /// Actions arrive after their durable dispatch claim and with preflight
     /// complete. Return execution failures as `ActionFailed`, not `Err`: an
     /// error must not strand that claim or follow an external side effect.
     /// Agent handover errors instead return claimed jobs to host settlement.
-    async fn execute(&self, workload: Workload) -> Result<Option<EffectResult>, String>;
+    fn execute<'a>(
+        &'a self,
+        workload: Workload,
+    ) -> BoxFuture<'a, Result<Option<EffectResult>, String>>;
     /// Exclude every other writer of `execution_id`'s snapshot while the DAG is
     /// reduced. The reduction expands delegated packets by rewriting that
     /// snapshot, so a host that also writes packets into it (spawn persistence
     /// and settlement) returns its per-execution lock here. The value is held
     /// for exactly one reduction and dropped before any effect runs.
-    async fn execution_snapshot_guard(&self, _execution_id: &str) -> Box<dyn std::any::Any + Send> {
-        Box::new(())
+    fn execution_snapshot_guard<'a>(
+        &'a self,
+        _execution_id: &'a str,
+    ) -> BoxFuture<'a, Box<dyn std::any::Any + Send>> {
+        let guard: Box<dyn std::any::Any + Send> = Box::new(());
+        Box::pin(std::future::ready(guard))
     }
 }
 

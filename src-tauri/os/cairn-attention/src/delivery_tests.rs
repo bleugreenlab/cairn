@@ -9,7 +9,6 @@ use crate::push::{job_chat_turns_sql, Boundary, Push, Wake};
 use crate::runtime::*;
 use crate::storage::*;
 use crate::wakes::conditions::{ConditionOutcome, WakeCondition};
-use async_trait::async_trait;
 use cairn_db::storage::events::event_fixture::{assistant_read, assistant_text, user_text};
 use cairn_db::turso::params;
 use cairn_domain::{DeliveryUrgency, Message};
@@ -21,54 +20,76 @@ use std::sync::Arc;
 struct Host {
     db: Arc<LocalDb>,
 }
-#[async_trait]
 impl RecipientHost for Host {
-    async fn ensure_thread_session(&self, _: &TrackedConnection, _: &str) -> DbResult<String> {
-        panic!("rendering never opens a thread session")
+    fn ensure_thread_session<'a>(
+        &'a self,
+        _: &'a TrackedConnection,
+        _: &'a str,
+    ) -> BoxFuture<'a, DbResult<String>> {
+        Box::pin(async move { panic!("rendering never opens a thread session") })
     }
-    async fn job_is_fenced(&self, _: &TrackedConnection, _: &str) -> DbResult<bool> {
-        Ok(false)
+    fn job_is_fenced<'a>(
+        &'a self,
+        _: &'a TrackedConnection,
+        _: &'a str,
+    ) -> BoxFuture<'a, DbResult<bool>> {
+        Box::pin(async move { Ok(false) })
     }
-    async fn job_issue_is_resolved(&self, _: &TrackedConnection, _: &str) -> DbResult<bool> {
-        Ok(false)
+    fn job_issue_is_resolved<'a>(
+        &'a self,
+        _: &'a TrackedConnection,
+        _: &'a str,
+    ) -> BoxFuture<'a, DbResult<bool>> {
+        Box::pin(async move { Ok(false) })
     }
 }
-#[async_trait]
 impl AttentionHost for Host {
-    async fn evaluate_condition(&self, _: &WakeCondition) -> ConditionOutcome {
-        panic!("rendering never evaluates a condition")
+    fn evaluate_condition<'a>(&'a self, _: &'a WakeCondition) -> BoxFuture<'a, ConditionOutcome> {
+        Box::pin(async move { panic!("rendering never evaluates a condition") })
     }
-    async fn database_for_issue(&self, _: &str) -> Result<Arc<LocalDb>, String> {
-        Ok(self.db.clone())
+    fn database_for_issue<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Arc<LocalDb>, String>> {
+        Box::pin(async move { Ok(self.db.clone()) })
     }
-    async fn database_for_project(&self, _: &str) -> Arc<LocalDb> {
-        self.db.clone()
+    fn database_for_project<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Arc<LocalDb>> {
+        Box::pin(async move { self.db.clone() })
     }
-    async fn database_for_job(&self, _: &str) -> Result<Arc<LocalDb>, String> {
-        Ok(self.db.clone())
+    fn database_for_job<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Arc<LocalDb>, String>> {
+        Box::pin(async move { Ok(self.db.clone()) })
     }
     fn nudge(&self, _: &str, _: DeliveryUrgency) -> Result<(), String> {
         Ok(())
     }
-    async fn message(&self, _: &LocalDb, _: &str) -> Option<Message> {
-        None
+    fn message<'a>(&'a self, _: &'a LocalDb, _: &'a str) -> BoxFuture<'a, Option<Message>> {
+        Box::pin(async move { None })
     }
-    async fn render_content(&self, _: ContentRequest<'_>) -> Option<String> {
-        None
+    fn render_content<'a>(&'a self, _: ContentRequest<'a>) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move { None })
     }
-    async fn reference(&self, _: &str) -> Option<cairn_common::references::ReferenceEntry> {
-        None
+    fn reference<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> BoxFuture<'a, Option<cairn_common::references::ReferenceEntry>> {
+        Box::pin(async move { None })
     }
-    async fn references_block(&self, _: &str) -> Option<String> {
-        None
+    fn references_block<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move { None })
     }
-    async fn mark_thread_chapter(&self, _: &LocalDb, _: &str, _: &str, _: &str, _: &str) {}
+    fn mark_thread_chapter<'a>(
+        &'a self,
+        _: &'a LocalDb,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {})
+    }
     fn emit_change(&self, _: &str, _: Option<&str>) {}
-    async fn deliver(
-        &self,
-        _: crate::runtime::DeliveryRequest<'_>,
-    ) -> crate::runtime::DeliveryOutcome {
-        panic!("rendering never delivers")
+    fn deliver<'a>(
+        &'a self,
+        _: crate::runtime::DeliveryRequest<'a>,
+    ) -> BoxFuture<'a, crate::runtime::DeliveryOutcome> {
+        Box::pin(async move { panic!("rendering never delivers") })
     }
 }
 

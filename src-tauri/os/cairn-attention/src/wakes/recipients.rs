@@ -783,24 +783,31 @@ mod tests {
     use super::*;
     use crate::delivery::{push_to_audience, AudiencePush, PushContent, PushGuard};
     use crate::push::Boundary;
-    use async_trait::async_trait;
+    use crate::runtime::BoxFuture;
     use std::sync::Arc;
 
     struct Host;
-    #[async_trait]
     impl crate::runtime::RecipientHost for Host {
-        async fn ensure_thread_session(
-            &self,
-            _: &TrackedConnection,
-            thread_id: &str,
-        ) -> DbResult<String> {
-            Ok(format!("{thread_id}-session"))
+        fn ensure_thread_session<'a>(
+            &'a self,
+            _: &'a TrackedConnection,
+            thread_id: &'a str,
+        ) -> BoxFuture<'a, DbResult<String>> {
+            Box::pin(async move { Ok(format!("{thread_id}-session")) })
         }
-        async fn job_is_fenced(&self, _: &TrackedConnection, _: &str) -> DbResult<bool> {
-            Ok(false)
+        fn job_is_fenced<'a>(
+            &'a self,
+            _: &'a TrackedConnection,
+            _: &'a str,
+        ) -> BoxFuture<'a, DbResult<bool>> {
+            Box::pin(async move { Ok(false) })
         }
-        async fn job_issue_is_resolved(&self, _: &TrackedConnection, _: &str) -> DbResult<bool> {
-            Ok(false)
+        fn job_issue_is_resolved<'a>(
+            &'a self,
+            _: &'a TrackedConnection,
+            _: &'a str,
+        ) -> BoxFuture<'a, DbResult<bool>> {
+            Box::pin(async move { Ok(false) })
         }
     }
 

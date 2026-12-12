@@ -41,7 +41,6 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use cairn_common::adjustment::Adjustment;
 use cairn_config::project_source::ConfigRevision;
 use cairn_db::turso::params;
@@ -67,6 +66,9 @@ use crate::models::IssueStatus;
 use crate::orchestrator::Orchestrator;
 use crate::routes::{value_matches, FieldKind, TriggerClause};
 use crate::storage::{DbError, DbResult, LocalDb, RowExt};
+
+/// A boxed, sendable future borrowing for `'a`: the object-safe return of an async trait method.
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
 pub(super) const GATE_CLAUSE_EXAMPLE: &str =
     r#"{"fact":"issue_resolution","issue":"cairn://p/PROJECT/N","resolution":"merged"}"#;
@@ -160,8 +162,6 @@ impl<'a> GateContext<'a> {
 /// Every source implements the same five operations, and that uniformity is
 /// what keeps the vocabulary cheap to extend: adding a fact is writing one impl,
 /// not threading a new case through the sweep, the census, and the scheduler.
-#[allow(clippy::double_must_use)]
-#[async_trait]
 pub trait GateFact: Send + Sync + std::fmt::Debug {
     /// The `fact` key that discriminates this source's clauses.
     fn fact(&self) -> &'static str;
@@ -180,15 +180,18 @@ pub trait GateFact: Send + Sync + std::fmt::Debug {
     fn validate(&self, clause: &TriggerClause) -> Result<(), String>;
 
     /// Is this predicate true right now? Answered by query, never by an event.
-    async fn resolve(&self, ctx: &GateContext<'_>, clause: &TriggerClause)
-        -> DbResult<GateOutcome>;
+    fn resolve<'a>(
+        &'a self,
+        ctx: &'a GateContext<'a>,
+        clause: &'a TriggerClause,
+    ) -> BoxFuture<'a, DbResult<GateOutcome>>;
 
     /// `Some(reason)` when no future event can satisfy this predicate.
-    async fn foreclosed(
-        &self,
-        ctx: &GateContext<'_>,
-        clause: &TriggerClause,
-    ) -> DbResult<Option<String>>;
+    fn foreclosed<'a>(
+        &'a self,
+        ctx: &'a GateContext<'a>,
+        clause: &'a TriggerClause,
+    ) -> BoxFuture<'a, DbResult<Option<String>>>;
 
     /// The census phrase, without an evidence-state suffix.
     fn render(&self, clause: &TriggerClause) -> String;
@@ -507,7 +510,6 @@ const ISSUE_RESOLUTION_FIELDS: &[(&str, FieldKind)] = &[
     ("resolution", FieldKind::Scalar),
 ];
 
-#[async_trait]
 impl GateFact for IssueResolutionFact {
     fn fact(&self) -> &'static str {
         "issue_resolution"
@@ -530,49 +532,53 @@ impl GateFact for IssueResolutionFact {
         validate_enum(clause, "resolution", GATE_RESOLUTIONS)
     }
 
-    async fn resolve(
-        &self,
-        ctx: &GateContext<'_>,
-        clause: &TriggerClause,
-    ) -> DbResult<GateOutcome> {
-        Ok(match issue_resolution_state(ctx, clause).await? {
-            IssueResolutionState::Missing
-            | IssueResolutionState::Unreachable
-            | IssueResolutionState::Live => GateOutcome::NoEvidence,
-            IssueResolutionState::Resolved { matched: true, .. } => GateOutcome::Satisfied,
-            IssueResolutionState::Resolved { matched: false, .. } => GateOutcome::Refuted,
+    fn resolve<'a>(
+        &'a self,
+        ctx: &'a GateContext<'a>,
+        clause: &'a TriggerClause,
+    ) -> BoxFuture<'a, DbResult<GateOutcome>> {
+        Box::pin(async move {
+            Ok(match issue_resolution_state(ctx, clause).await? {
+                IssueResolutionState::Missing
+                | IssueResolutionState::Unreachable
+                | IssueResolutionState::Live => GateOutcome::NoEvidence,
+                IssueResolutionState::Resolved { matched: true, .. } => GateOutcome::Satisfied,
+                IssueResolutionState::Resolved { matched: false, .. } => GateOutcome::Refuted,
+            })
         })
     }
 
-    async fn foreclosed(
-        &self,
-        ctx: &GateContext<'_>,
-        clause: &TriggerClause,
-    ) -> DbResult<Option<String>> {
-        let uri = issue_uri(clause).map_err(DbError::Row)?;
-        Ok(match issue_resolution_state(ctx, clause).await? {
-            // A resolution is a one-way door: an issue that closed without
-            // merging can never become merged, so a gate on `merged` will never
-            // be satisfied and the filing thread should hear about it now.
-            // `done` is worded apart: the work succeeded, but as a report, so
-            // the waiter learns that no code landed rather than that it failed.
-            IssueResolutionState::Resolved {
-                matched: false,
-                actual: "done",
-            } => Some(format!(
-                "{uri} was resolved done with no code landed; a resolution is terminal, so it \
+    fn foreclosed<'a>(
+        &'a self,
+        ctx: &'a GateContext<'a>,
+        clause: &'a TriggerClause,
+    ) -> BoxFuture<'a, DbResult<Option<String>>> {
+        Box::pin(async move {
+            let uri = issue_uri(clause).map_err(DbError::Row)?;
+            Ok(match issue_resolution_state(ctx, clause).await? {
+                // A resolution is a one-way door: an issue that closed without
+                // merging can never become merged, so a gate on `merged` will never
+                // be satisfied and the filing thread should hear about it now.
+                // `done` is worded apart: the work succeeded, but as a report, so
+                // the waiter learns that no code landed rather than that it failed.
+                IssueResolutionState::Resolved {
+                    matched: false,
+                    actual: "done",
+                } => Some(format!(
+                    "{uri} was resolved done with no code landed; a resolution is terminal, so it \
                  can never become {}",
-                field_phrase(clause, "resolution", "resolved")
-            )),
-            IssueResolutionState::Resolved {
-                matched: false,
-                actual,
-            } => Some(format!(
-                "{uri} is {actual}; a resolution is terminal, so it can never become {}",
-                field_phrase(clause, "resolution", "resolved")
-            )),
-            IssueResolutionState::Missing => Some(format!("{uri} no longer exists")),
-            _ => None,
+                    field_phrase(clause, "resolution", "resolved")
+                )),
+                IssueResolutionState::Resolved {
+                    matched: false,
+                    actual,
+                } => Some(format!(
+                    "{uri} is {actual}; a resolution is terminal, so it can never become {}",
+                    field_phrase(clause, "resolution", "resolved")
+                )),
+                IssueResolutionState::Missing => Some(format!("{uri} no longer exists")),
+                _ => None,
+            })
         })
     }
 
@@ -703,7 +709,6 @@ pub struct PrStateFact;
 const PR_STATE_FIELDS: &[(&str, FieldKind)] =
     &[("issue", FieldKind::Scalar), ("state", FieldKind::Scalar)];
 
-#[async_trait]
 impl GateFact for PrStateFact {
     fn fact(&self) -> &'static str {
         "pr_state"
@@ -726,44 +731,49 @@ impl GateFact for PrStateFact {
         validate_enum(clause, "state", GATE_PR_STATES)
     }
 
-    async fn resolve(
-        &self,
-        ctx: &GateContext<'_>,
-        clause: &TriggerClause,
-    ) -> DbResult<GateOutcome> {
-        let Some(status) = pr_status(ctx, clause).await? else {
-            return Ok(GateOutcome::NoEvidence);
-        };
-        Ok(match field_matches(clause, "state", &status) {
-            Some(true) | None => GateOutcome::Satisfied,
-            // An open PR that was asked to be merged is not evidence against
-            // the gate, only evidence it has not happened yet.
-            Some(false) if !pr_status_is_terminal(&status) => GateOutcome::NoEvidence,
-            Some(false) => GateOutcome::Refuted,
+    fn resolve<'a>(
+        &'a self,
+        ctx: &'a GateContext<'a>,
+        clause: &'a TriggerClause,
+    ) -> BoxFuture<'a, DbResult<GateOutcome>> {
+        Box::pin(async move {
+            let Some(status) = pr_status(ctx, clause).await? else {
+                return Ok(GateOutcome::NoEvidence);
+            };
+            Ok(match field_matches(clause, "state", &status) {
+                Some(true) | None => GateOutcome::Satisfied,
+                // An open PR that was asked to be merged is not evidence against
+                // the gate, only evidence it has not happened yet.
+                Some(false) if !pr_status_is_terminal(&status) => GateOutcome::NoEvidence,
+                Some(false) => GateOutcome::Refuted,
+            })
         })
     }
 
-    async fn foreclosed(
-        &self,
-        ctx: &GateContext<'_>,
-        clause: &TriggerClause,
-    ) -> DbResult<Option<String>> {
-        // "No pull request" is silence only while the issue exists to open one.
-        if let Some(reason) = deleted_target(ctx, clause).await? {
-            return Ok(Some(reason));
-        }
-        let Some(status) = pr_status(ctx, clause).await? else {
-            return Ok(None);
-        };
-        if pr_status_is_terminal(&status) && field_matches(clause, "state", &status) == Some(false)
-        {
-            return Ok(Some(format!(
-                "the pull request on {} is {status}, which is terminal; it can never become {}",
-                clause_str(clause, "issue").unwrap_or("?"),
-                field_phrase(clause, "state", "resolved")
-            )));
-        }
-        Ok(None)
+    fn foreclosed<'a>(
+        &'a self,
+        ctx: &'a GateContext<'a>,
+        clause: &'a TriggerClause,
+    ) -> BoxFuture<'a, DbResult<Option<String>>> {
+        Box::pin(async move {
+            // "No pull request" is silence only while the issue exists to open one.
+            if let Some(reason) = deleted_target(ctx, clause).await? {
+                return Ok(Some(reason));
+            }
+            let Some(status) = pr_status(ctx, clause).await? else {
+                return Ok(None);
+            };
+            if pr_status_is_terminal(&status)
+                && field_matches(clause, "state", &status) == Some(false)
+            {
+                return Ok(Some(format!(
+                    "the pull request on {} is {status}, which is terminal; it can never become {}",
+                    clause_str(clause, "issue").unwrap_or("?"),
+                    field_phrase(clause, "state", "resolved")
+                )));
+            }
+            Ok(None)
+        })
     }
 
     fn render(&self, clause: &TriggerClause) -> String {
@@ -824,7 +834,6 @@ const ARTIFACT_CONFIRMED_FIELDS: &[(&str, FieldKind)] = &[
     ("artifact", FieldKind::Scalar),
 ];
 
-#[async_trait]
 impl GateFact for ArtifactConfirmedFact {
     fn fact(&self) -> &'static str {
         "artifact_confirmed"
@@ -847,28 +856,30 @@ impl GateFact for ArtifactConfirmedFact {
         Ok(())
     }
 
-    async fn resolve(
-        &self,
-        ctx: &GateContext<'_>,
-        clause: &TriggerClause,
-    ) -> DbResult<GateOutcome> {
-        let confirmed = confirmed_artifact_types(ctx, clause).await?;
-        let satisfied = confirmed
-            .iter()
-            .any(|kind| field_matches(clause, "artifact", kind).unwrap_or(true));
-        Ok(if satisfied {
-            GateOutcome::Satisfied
-        } else {
-            GateOutcome::NoEvidence
+    fn resolve<'a>(
+        &'a self,
+        ctx: &'a GateContext<'a>,
+        clause: &'a TriggerClause,
+    ) -> BoxFuture<'a, DbResult<GateOutcome>> {
+        Box::pin(async move {
+            let confirmed = confirmed_artifact_types(ctx, clause).await?;
+            let satisfied = confirmed
+                .iter()
+                .any(|kind| field_matches(clause, "artifact", kind).unwrap_or(true));
+            Ok(if satisfied {
+                GateOutcome::Satisfied
+            } else {
+                GateOutcome::NoEvidence
+            })
         })
     }
 
-    async fn foreclosed(
-        &self,
-        ctx: &GateContext<'_>,
-        clause: &TriggerClause,
-    ) -> DbResult<Option<String>> {
-        deleted_target(ctx, clause).await
+    fn foreclosed<'a>(
+        &'a self,
+        ctx: &'a GateContext<'a>,
+        clause: &'a TriggerClause,
+    ) -> BoxFuture<'a, DbResult<Option<String>>> {
+        Box::pin(deleted_target(ctx, clause))
     }
 
     fn render(&self, clause: &TriggerClause) -> String {
@@ -921,7 +932,6 @@ async fn confirmed_artifact_types(
 #[derive(Debug, Clone, Copy)]
 pub struct RequestFact;
 
-#[async_trait]
 impl GateFact for RequestFact {
     fn fact(&self) -> &'static str {
         "request"
@@ -953,77 +963,83 @@ impl GateFact for RequestFact {
         }
     }
 
-    async fn resolve(
-        &self,
-        ctx: &GateContext<'_>,
-        clause: &TriggerClause,
-    ) -> DbResult<GateOutcome> {
-        self.validate(clause).map_err(DbError::Row)?;
-        let Some(id) = gated_request(ctx, clause).await? else {
-            return Ok(request_evidence_outcome(
-                None,
+    fn resolve<'a>(
+        &'a self,
+        ctx: &'a GateContext<'a>,
+        clause: &'a TriggerClause,
+    ) -> BoxFuture<'a, DbResult<GateOutcome>> {
+        Box::pin(async move {
+            self.validate(clause).map_err(DbError::Row)?;
+            let Some(id) = gated_request(ctx, clause).await? else {
+                return Ok(request_evidence_outcome(
+                    None,
+                    clause_str(clause, "outcome") == Some("accepted"),
+                ));
+            };
+            let evidence =
+                cairn_db::storage::requests::request_gate_state(&ctx.orch().db.local, &id).await?;
+            Ok(request_evidence_outcome(
+                evidence.as_ref().map(|value| (value.state, value.accepted)),
                 clause_str(clause, "outcome") == Some("accepted"),
-            ));
-        };
-        let evidence =
-            cairn_db::storage::requests::request_gate_state(&ctx.orch().db.local, &id).await?;
-        Ok(request_evidence_outcome(
-            evidence.as_ref().map(|value| (value.state, value.accepted)),
-            clause_str(clause, "outcome") == Some("accepted"),
-        ))
+            ))
+        })
     }
 
-    async fn foreclosed(
-        &self,
-        ctx: &GateContext<'_>,
-        clause: &TriggerClause,
-    ) -> DbResult<Option<String>> {
-        use cairn_common::requests::RequestState;
-        self.validate(clause).map_err(DbError::Row)?;
-        let named = request_id(clause).map_err(DbError::Row)?;
-        let uri = cairn_uri::CairnResource::Request { id: named }.to_uri();
-        // Propagate unreadable storage: an unavailable database is not a missing
-        // request and must never permanently foreclose a live gate.
-        let id = gated_request(ctx, clause).await?;
-        let evidence = match &id {
-            Some(id) => {
-                cairn_db::storage::requests::request_gate_state(&ctx.orch().db.local, id).await?
-            }
-            None => None,
-        };
-        let accepted = clause_str(clause, "outcome") == Some("accepted");
-        if request_evidence_outcome(
-            evidence.as_ref().map(|value| (value.state, value.accepted)),
-            accepted,
-        ) == GateOutcome::Satisfied
-        {
-            return Ok(None);
-        }
-        Ok(match evidence {
-            None => Some(format!("request {uri} no longer exists")),
-            Some(value)
-                if matches!(
-                    value.state,
-                    RequestState::Declined | RequestState::Withdrawn
-                ) =>
+    fn foreclosed<'a>(
+        &'a self,
+        ctx: &'a GateContext<'a>,
+        clause: &'a TriggerClause,
+    ) -> BoxFuture<'a, DbResult<Option<String>>> {
+        Box::pin(async move {
+            use cairn_common::requests::RequestState;
+            self.validate(clause).map_err(DbError::Row)?;
+            let named = request_id(clause).map_err(DbError::Row)?;
+            let uri = cairn_uri::CairnResource::Request { id: named }.to_uri();
+            // Propagate unreadable storage: an unavailable database is not a missing
+            // request and must never permanently foreclose a live gate.
+            let id = gated_request(ctx, clause).await?;
+            let evidence = match &id {
+                Some(id) => {
+                    cairn_db::storage::requests::request_gate_state(&ctx.orch().db.local, id)
+                        .await?
+                }
+                None => None,
+            };
+            let accepted = clause_str(clause, "outcome") == Some("accepted");
+            if request_evidence_outcome(
+                evidence.as_ref().map(|value| (value.state, value.accepted)),
+                accepted,
+            ) == GateOutcome::Satisfied
             {
-                let id = id.unwrap_or_default();
-                let report = cairn_db::storage::requests::get_request(&ctx.orch().db.local, &id)
-                    .await?
-                    .and_then(|request| request.report);
-                let reason = report
-                    .as_ref()
-                    .and_then(|report| report.get("reason"))
-                    .and_then(Value::as_str);
-                Some(match reason {
-                    Some(reason) => format!(
-                        "request {uri} was {}; recorded reason: {reason:?}",
-                        value.state.as_str()
-                    ),
-                    None => format!("request {uri} was {}", value.state.as_str()),
-                })
+                return Ok(None);
             }
-            _ => None,
+            Ok(match evidence {
+                None => Some(format!("request {uri} no longer exists")),
+                Some(value)
+                    if matches!(
+                        value.state,
+                        RequestState::Declined | RequestState::Withdrawn
+                    ) =>
+                {
+                    let id = id.unwrap_or_default();
+                    let report =
+                        cairn_db::storage::requests::get_request(&ctx.orch().db.local, &id)
+                            .await?
+                            .and_then(|request| request.report);
+                    let reason = report
+                        .as_ref()
+                        .and_then(|report| report.get("reason"))
+                        .and_then(Value::as_str);
+                    Some(match reason {
+                        Some(reason) => format!(
+                            "request {uri} was {}; recorded reason: {reason:?}",
+                            value.state.as_str()
+                        ),
+                        None => format!("request {uri} was {}", value.state.as_str()),
+                    })
+                }
+                _ => None,
+            })
         })
     }
 
@@ -1097,7 +1113,6 @@ pub struct ClockFact;
 
 const CLOCK_FIELDS: &[(&str, FieldKind)] = &[("notBefore", FieldKind::Scalar)];
 
-#[async_trait]
 impl GateFact for ClockFact {
     fn fact(&self) -> &'static str {
         "clock"
@@ -1121,26 +1136,28 @@ impl GateFact for ClockFact {
         not_before(clause).map(|_| ())
     }
 
-    async fn resolve(
-        &self,
-        ctx: &GateContext<'_>,
-        clause: &TriggerClause,
-    ) -> DbResult<GateOutcome> {
-        let at = not_before(clause).map_err(DbError::Row)?;
-        Ok(if ctx.now() >= at {
-            GateOutcome::Satisfied
-        } else {
-            GateOutcome::NoEvidence
+    fn resolve<'a>(
+        &'a self,
+        ctx: &'a GateContext<'a>,
+        clause: &'a TriggerClause,
+    ) -> BoxFuture<'a, DbResult<GateOutcome>> {
+        Box::pin(async move {
+            let at = not_before(clause).map_err(DbError::Row)?;
+            Ok(if ctx.now() >= at {
+                GateOutcome::Satisfied
+            } else {
+                GateOutcome::NoEvidence
+            })
         })
     }
 
     /// The clock NEVER forecloses. Every instant it waits for arrives.
-    async fn foreclosed(
-        &self,
-        _ctx: &GateContext<'_>,
-        _clause: &TriggerClause,
-    ) -> DbResult<Option<String>> {
-        Ok(None)
+    fn foreclosed<'a>(
+        &'a self,
+        _ctx: &'a GateContext<'a>,
+        _clause: &'a TriggerClause,
+    ) -> BoxFuture<'a, DbResult<Option<String>>> {
+        Box::pin(async move { Ok(None) })
     }
 
     fn render(&self, clause: &TriggerClause) -> String {
@@ -1312,7 +1329,6 @@ pub(crate) fn criterion_outcome_for_tests(
     (gate, why.is_some())
 }
 
-#[async_trait]
 impl GateFact for CriterionFact {
     fn fact(&self) -> &'static str {
         "criterion"
@@ -1351,38 +1367,44 @@ impl GateFact for CriterionFact {
         }
     }
 
-    async fn resolve(
-        &self,
-        ctx: &GateContext<'_>,
-        clause: &TriggerClause,
-    ) -> DbResult<GateOutcome> {
-        let outcome = clause_str(clause, "outcome").unwrap_or("answered");
-        Ok(match criteria_evidence(ctx, clause).await? {
-            CriteriaEvidence::Missing | CriteriaEvidence::Unreachable => GateOutcome::NoEvidence,
-            CriteriaEvidence::Present { states, resolved } => {
-                criterion_outcome(outcome, &states, resolved).0
-            }
+    fn resolve<'a>(
+        &'a self,
+        ctx: &'a GateContext<'a>,
+        clause: &'a TriggerClause,
+    ) -> BoxFuture<'a, DbResult<GateOutcome>> {
+        Box::pin(async move {
+            let outcome = clause_str(clause, "outcome").unwrap_or("answered");
+            Ok(match criteria_evidence(ctx, clause).await? {
+                CriteriaEvidence::Missing | CriteriaEvidence::Unreachable => {
+                    GateOutcome::NoEvidence
+                }
+                CriteriaEvidence::Present { states, resolved } => {
+                    criterion_outcome(outcome, &states, resolved).0
+                }
+            })
         })
     }
 
-    async fn foreclosed(
-        &self,
-        ctx: &GateContext<'_>,
-        clause: &TriggerClause,
-    ) -> DbResult<Option<String>> {
-        let uri = issue_uri(clause).map_err(DbError::Row)?;
-        let outcome = clause_str(clause, "outcome").unwrap_or("answered");
-        Ok(match criteria_evidence(ctx, clause).await? {
-            CriteriaEvidence::Missing => Some(format!("{uri} no longer exists")),
-            CriteriaEvidence::Unreachable => None,
-            CriteriaEvidence::Present { states, resolved } => {
-                criterion_outcome(outcome, &states, resolved).1.map(|why| {
-                    match clause_str(clause, "metric") {
-                        Some(metric) => format!("{uri} (criterion on {metric}) {why}"),
-                        None => format!("{uri} {why}"),
-                    }
-                })
-            }
+    fn foreclosed<'a>(
+        &'a self,
+        ctx: &'a GateContext<'a>,
+        clause: &'a TriggerClause,
+    ) -> BoxFuture<'a, DbResult<Option<String>>> {
+        Box::pin(async move {
+            let uri = issue_uri(clause).map_err(DbError::Row)?;
+            let outcome = clause_str(clause, "outcome").unwrap_or("answered");
+            Ok(match criteria_evidence(ctx, clause).await? {
+                CriteriaEvidence::Missing => Some(format!("{uri} no longer exists")),
+                CriteriaEvidence::Unreachable => None,
+                CriteriaEvidence::Present { states, resolved } => {
+                    criterion_outcome(outcome, &states, resolved).1.map(|why| {
+                        match clause_str(clause, "metric") {
+                            Some(metric) => format!("{uri} (criterion on {metric}) {why}"),
+                            None => format!("{uri} {why}"),
+                        }
+                    })
+                }
+            })
         })
     }
 
@@ -1421,7 +1443,6 @@ pub struct TenetVerdictFact;
 const TENET_VERDICT_FIELDS: &[(&str, FieldKind)] =
     &[("tenet", FieldKind::Scalar), ("outcome", FieldKind::Scalar)];
 
-#[async_trait]
 impl GateFact for TenetVerdictFact {
     fn fact(&self) -> &'static str {
         crate::tenets::TENET_GATE_FACT
@@ -1453,43 +1474,49 @@ impl GateFact for TenetVerdictFact {
         validate_enum(clause, "outcome", GATE_TENET_OUTCOMES)
     }
 
-    async fn resolve(
-        &self,
-        ctx: &GateContext<'_>,
-        clause: &TriggerClause,
-    ) -> DbResult<GateOutcome> {
-        use crate::tenets::{TenetLookup, TenetStatus};
-        let TenetLookup::Found(tenet) = tenet_lookup(ctx, clause).await? else {
-            return Ok(GateOutcome::NoEvidence);
-        };
-        let answered = field_matches(clause, "outcome", "answered").unwrap_or(false);
-        Ok(match tenet.status {
-            TenetStatus::Approved | TenetStatus::Superseded if answered => GateOutcome::Satisfied,
-            TenetStatus::Declined => GateOutcome::Refuted,
-            _ => GateOutcome::NoEvidence,
+    fn resolve<'a>(
+        &'a self,
+        ctx: &'a GateContext<'a>,
+        clause: &'a TriggerClause,
+    ) -> BoxFuture<'a, DbResult<GateOutcome>> {
+        Box::pin(async move {
+            use crate::tenets::{TenetLookup, TenetStatus};
+            let TenetLookup::Found(tenet) = tenet_lookup(ctx, clause).await? else {
+                return Ok(GateOutcome::NoEvidence);
+            };
+            let answered = field_matches(clause, "outcome", "answered").unwrap_or(false);
+            Ok(match tenet.status {
+                TenetStatus::Approved | TenetStatus::Superseded if answered => {
+                    GateOutcome::Satisfied
+                }
+                TenetStatus::Declined => GateOutcome::Refuted,
+                _ => GateOutcome::NoEvidence,
+            })
         })
     }
 
-    async fn foreclosed(
-        &self,
-        ctx: &GateContext<'_>,
-        clause: &TriggerClause,
-    ) -> DbResult<Option<String>> {
-        use crate::tenets::{TenetLookup, TenetStatus};
-        let (_, number) = tenet_address(clause).map_err(DbError::Row)?;
-        Ok(match tenet_lookup(ctx, clause).await? {
-            // A verdict is given once, so a declined tenet is never approved.
-            TenetLookup::Found(tenet) if tenet.status == TenetStatus::Declined => {
-                Some(match tenet.comment.as_deref() {
-                    Some(comment) => format!("tenet #{number} declined: {comment}"),
-                    None => format!("tenet #{number} declined, with no comment"),
-                })
-            }
-            TenetLookup::Found(tenet) if tenet.status == TenetStatus::Withdrawn => Some(format!(
-                "tenet #{number} was withdrawn by the thread that proposed it"
-            )),
-            TenetLookup::Missing => Some(format!("tenet #{number} no longer exists")),
-            TenetLookup::Found(_) | TenetLookup::Unreachable => None,
+    fn foreclosed<'a>(
+        &'a self,
+        ctx: &'a GateContext<'a>,
+        clause: &'a TriggerClause,
+    ) -> BoxFuture<'a, DbResult<Option<String>>> {
+        Box::pin(async move {
+            use crate::tenets::{TenetLookup, TenetStatus};
+            let (_, number) = tenet_address(clause).map_err(DbError::Row)?;
+            Ok(match tenet_lookup(ctx, clause).await? {
+                // A verdict is given once, so a declined tenet is never approved.
+                TenetLookup::Found(tenet) if tenet.status == TenetStatus::Declined => {
+                    Some(match tenet.comment.as_deref() {
+                        Some(comment) => format!("tenet #{number} declined: {comment}"),
+                        None => format!("tenet #{number} declined, with no comment"),
+                    })
+                }
+                TenetLookup::Found(tenet) if tenet.status == TenetStatus::Withdrawn => Some(
+                    format!("tenet #{number} was withdrawn by the thread that proposed it"),
+                ),
+                TenetLookup::Missing => Some(format!("tenet #{number} no longer exists")),
+                TenetLookup::Found(_) | TenetLookup::Unreachable => None,
+            })
         })
     }
 
@@ -1593,7 +1620,6 @@ const CHECK_VERDICT_FIELDS: &[(&str, FieldKind)] = &[
     ("verdict", FieldKind::Scalar),
 ];
 
-#[async_trait]
 impl GateFact for CheckVerdictFact {
     fn fact(&self) -> &'static str {
         "check_verdict"
@@ -1621,39 +1647,43 @@ impl GateFact for CheckVerdictFact {
         validate_enum(clause, "verdict", GATE_VERDICTS)
     }
 
-    async fn resolve(
-        &self,
-        ctx: &GateContext<'_>,
-        clause: &TriggerClause,
-    ) -> DbResult<GateOutcome> {
-        let uri = issue_uri(clause).map_err(DbError::Row)?;
-        let check = clause_str(clause, "check")
-            .ok_or_else(|| DbError::Row("check_verdict needs a 'check' field".into()))?;
-        // A coordinate we cannot resolve is an absence of evidence, not a
-        // failure: an issue with no branch yet, a branch that does not resolve,
-        // a commit whose contract does not declare the check. Level resolution
-        // must be total, so the sweep is never poisoned by one gate.
-        let Some(coordinate) = check_verdict_coordinate(ctx, &uri, check).await else {
-            return Ok(GateOutcome::NoEvidence);
-        };
-        check_verdict_evidence(
-            ctx.db_for_issue(&uri).await,
-            &coordinate,
-            clause.get("verdict"),
-        )
-        .map_err(DbError::internal)
+    fn resolve<'a>(
+        &'a self,
+        ctx: &'a GateContext<'a>,
+        clause: &'a TriggerClause,
+    ) -> BoxFuture<'a, DbResult<GateOutcome>> {
+        Box::pin(async move {
+            let uri = issue_uri(clause).map_err(DbError::Row)?;
+            let check = clause_str(clause, "check")
+                .ok_or_else(|| DbError::Row("check_verdict needs a 'check' field".into()))?;
+            // A coordinate we cannot resolve is an absence of evidence, not a
+            // failure: an issue with no branch yet, a branch that does not resolve,
+            // a commit whose contract does not declare the check. Level resolution
+            // must be total, so the sweep is never poisoned by one gate.
+            let Some(coordinate) = check_verdict_coordinate(ctx, &uri, check).await else {
+                return Ok(GateOutcome::NoEvidence);
+            };
+            check_verdict_evidence(
+                ctx.db_for_issue(&uri).await,
+                &coordinate,
+                clause.get("verdict"),
+            )
+            .map_err(DbError::internal)
+        })
     }
 
     /// A check verdict NEVER forecloses. A red is a fact about one tree; a later
     /// commit produces a different tree and can go green.
-    async fn foreclosed(
-        &self,
-        ctx: &GateContext<'_>,
-        clause: &TriggerClause,
-    ) -> DbResult<Option<String>> {
-        // A verdict is produced on the issue's own work, which a deleted issue
-        // will never have again.
-        deleted_target(ctx, clause).await
+    fn foreclosed<'a>(
+        &'a self,
+        ctx: &'a GateContext<'a>,
+        clause: &'a TriggerClause,
+    ) -> BoxFuture<'a, DbResult<Option<String>>> {
+        Box::pin(
+            // A verdict is produced on the issue's own work, which a deleted issue
+            // will never have again.
+            deleted_target(ctx, clause),
+        )
     }
 
     fn render(&self, clause: &TriggerClause) -> String {
@@ -2114,7 +2144,6 @@ pub(crate) mod test_support {
         ("state", FieldKind::Scalar),
     ];
 
-    #[async_trait]
     impl GateFact for DecisionFact {
         fn fact(&self) -> &'static str {
             "decision"
@@ -2136,23 +2165,25 @@ pub(crate) mod test_support {
             Ok(())
         }
 
-        async fn resolve(
-            &self,
-            _ctx: &GateContext<'_>,
-            clause: &TriggerClause,
-        ) -> DbResult<GateOutcome> {
-            Ok(match clause_str(clause, "state") {
-                Some("ratified") => GateOutcome::Satisfied,
-                _ => GateOutcome::NoEvidence,
+        fn resolve<'a>(
+            &'a self,
+            _ctx: &'a GateContext<'a>,
+            clause: &'a TriggerClause,
+        ) -> BoxFuture<'a, DbResult<GateOutcome>> {
+            Box::pin(async move {
+                Ok(match clause_str(clause, "state") {
+                    Some("ratified") => GateOutcome::Satisfied,
+                    _ => GateOutcome::NoEvidence,
+                })
             })
         }
 
-        async fn foreclosed(
-            &self,
-            _ctx: &GateContext<'_>,
-            _clause: &TriggerClause,
-        ) -> DbResult<Option<String>> {
-            Ok(None)
+        fn foreclosed<'a>(
+            &'a self,
+            _ctx: &'a GateContext<'a>,
+            _clause: &'a TriggerClause,
+        ) -> BoxFuture<'a, DbResult<Option<String>>> {
+            Box::pin(async move { Ok(None) })
         }
 
         fn render(&self, clause: &TriggerClause) -> String {

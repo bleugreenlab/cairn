@@ -1,6 +1,5 @@
 //! Host-boundary witnesses against the real migrated schemas.
 use crate::{push, runtime::*, storage::*, wakes::*};
-use async_trait::async_trait;
 use cairn_db::turso::params;
 use cairn_domain::{DeliveryUrgency, Message};
 use conditions::{ConditionOutcome, WakeCondition};
@@ -11,76 +10,100 @@ struct Host {
     delivered: Mutex<Vec<String>>,
     nudges: Mutex<usize>,
 }
-#[async_trait]
 impl RecipientHost for Host {
-    async fn ensure_thread_session(
-        &self,
-        conn: &TrackedConnection,
-        thread_id: &str,
-    ) -> DbResult<String> {
-        // A real write through the supplied connection witnesses that host work
-        // rolls back with attention's transaction, not an independent commit.
-        conn.execute(
-            "INSERT INTO session_attempts(thread_id) VALUES(?1)",
-            params![thread_id],
-        )
-        .await?;
-        Ok("job".into())
+    fn ensure_thread_session<'a>(
+        &'a self,
+        conn: &'a TrackedConnection,
+        thread_id: &'a str,
+    ) -> BoxFuture<'a, DbResult<String>> {
+        Box::pin(async move {
+            // A real write through the supplied connection witnesses that host work
+            // rolls back with attention's transaction, not an independent commit.
+            conn.execute(
+                "INSERT INTO session_attempts(thread_id) VALUES(?1)",
+                params![thread_id],
+            )
+            .await?;
+            Ok("job".into())
+        })
     }
-    async fn job_is_fenced(&self, _: &TrackedConnection, job_id: &str) -> DbResult<bool> {
-        Ok(job_id == "fenced")
+    fn job_is_fenced<'a>(
+        &'a self,
+        _: &'a TrackedConnection,
+        job_id: &'a str,
+    ) -> BoxFuture<'a, DbResult<bool>> {
+        Box::pin(async move { Ok(job_id == "fenced") })
     }
-    async fn job_issue_is_resolved(&self, _: &TrackedConnection, job_id: &str) -> DbResult<bool> {
-        match job_id {
-            "unreadable" => Err(cairn_db::storage::DbError::internal("issue read failed")),
-            other => Ok(other == "resolved"),
-        }
+    fn job_issue_is_resolved<'a>(
+        &'a self,
+        _: &'a TrackedConnection,
+        job_id: &'a str,
+    ) -> BoxFuture<'a, DbResult<bool>> {
+        Box::pin(async move {
+            match job_id {
+                "unreadable" => Err(cairn_db::storage::DbError::internal("issue read failed")),
+                other => Ok(other == "resolved"),
+            }
+        })
     }
 }
-#[async_trait]
 impl AttentionHost for Host {
-    async fn evaluate_condition(&self, _: &WakeCondition) -> ConditionOutcome {
-        ConditionOutcome::Matched {
-            rows: "ready".into(),
-            shown: 1,
-            total: Some(1),
-        }
+    fn evaluate_condition<'a>(&'a self, _: &'a WakeCondition) -> BoxFuture<'a, ConditionOutcome> {
+        Box::pin(async move {
+            ConditionOutcome::Matched {
+                rows: "ready".into(),
+                shown: 1,
+                total: Some(1),
+            }
+        })
     }
-    async fn database_for_issue(&self, _: &str) -> Result<Arc<LocalDb>, String> {
-        Ok(self.db.clone())
+    fn database_for_issue<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Arc<LocalDb>, String>> {
+        Box::pin(async move { Ok(self.db.clone()) })
     }
-    async fn database_for_project(&self, _: &str) -> Arc<LocalDb> {
-        self.db.clone()
+    fn database_for_project<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Arc<LocalDb>> {
+        Box::pin(async move { self.db.clone() })
     }
-    async fn database_for_job(&self, _: &str) -> Result<Arc<LocalDb>, String> {
-        Ok(self.db.clone())
+    fn database_for_job<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Arc<LocalDb>, String>> {
+        Box::pin(async move { Ok(self.db.clone()) })
     }
     fn nudge(&self, _: &str, _: DeliveryUrgency) -> Result<(), String> {
         *self.nudges.lock().unwrap() += 1;
         Err("executor unavailable".into())
     }
-    async fn message(&self, _: &LocalDb, _: &str) -> Option<Message> {
-        panic!("no message rendering expected")
+    fn message<'a>(&'a self, _: &'a LocalDb, _: &'a str) -> BoxFuture<'a, Option<Message>> {
+        Box::pin(async move { panic!("no message rendering expected") })
     }
-    async fn render_content(&self, _: ContentRequest<'_>) -> Option<String> {
-        panic!("no content rendering expected")
+    fn render_content<'a>(&'a self, _: ContentRequest<'a>) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move { panic!("no content rendering expected") })
     }
-    async fn reference(&self, _: &str) -> Option<cairn_common::references::ReferenceEntry> {
-        panic!("no reference resolution expected")
+    fn reference<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> BoxFuture<'a, Option<cairn_common::references::ReferenceEntry>> {
+        Box::pin(async move { panic!("no reference resolution expected") })
     }
-    async fn references_block(&self, _: &str) -> Option<String> {
-        panic!("no reference resolution expected")
+    fn references_block<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move { panic!("no reference resolution expected") })
     }
-    async fn mark_thread_chapter(&self, _: &LocalDb, _: &str, _: &str, _: &str, _: &str) {
-        panic!("no chapter compaction expected")
+    fn mark_thread_chapter<'a>(
+        &'a self,
+        _: &'a LocalDb,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move { panic!("no chapter compaction expected") })
     }
     fn emit_change(&self, _: &str, _: Option<&str>) {}
-    async fn deliver(&self, request: DeliveryRequest<'_>) -> DeliveryOutcome {
-        self.delivered.lock().unwrap().push(request.job_id.into());
-        DeliveryOutcome::Persisted {
-            message_id: request.message_id.unwrap_or("m").to_string(),
-            job_id: request.job_id.to_string(),
-        }
+    fn deliver<'a>(&'a self, request: DeliveryRequest<'a>) -> BoxFuture<'a, DeliveryOutcome> {
+        Box::pin(async move {
+            self.delivered.lock().unwrap().push(request.job_id.into());
+            DeliveryOutcome::Persisted {
+                message_id: request.message_id.unwrap_or("m").to_string(),
+                job_id: request.job_id.to_string(),
+            }
+        })
     }
 }
 async fn fixture() -> (AttentionRuntime, Arc<Host>) {

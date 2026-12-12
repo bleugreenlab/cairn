@@ -1438,8 +1438,8 @@ pub(crate) mod tests {
 
     use crate::routes::FieldKind;
 
+    use crate::execution::gates::vocabulary::BoxFuture;
     use crate::storage::RowExt;
-    use async_trait::async_trait;
     use serde_json::{json, Value};
     fn merged_after(number: i32) -> Value {
         json!([{"fact": "issue_resolution", "issue": format!("cairn://p/prj/{number}"), "resolution": "merged"}])
@@ -2319,7 +2319,6 @@ pub(crate) mod tests {
     /// by the real reuse guard.
     #[derive(Debug)]
     struct PinnedCheckVerdict(CheckVerdictCoordinate);
-    #[async_trait]
     impl GateFact for PinnedCheckVerdict {
         fn fact(&self) -> &'static str {
             CheckVerdictFact.fact()
@@ -2333,28 +2332,30 @@ pub(crate) mod tests {
         fn validate(&self, clause: &TriggerClause) -> Result<(), String> {
             CheckVerdictFact.validate(clause)
         }
-        async fn resolve(
-            &self,
-            ctx: &GateContext<'_>,
-            clause: &TriggerClause,
-        ) -> DbResult<GateOutcome> {
-            let issue = clause
-                .get("issue")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            super::super::vocabulary::check_verdict_evidence(
-                ctx.db_for_issue(issue).await,
-                &self.0,
-                clause.get("verdict"),
-            )
-            .map_err(DbError::internal)
+        fn resolve<'a>(
+            &'a self,
+            ctx: &'a GateContext<'a>,
+            clause: &'a TriggerClause,
+        ) -> BoxFuture<'a, DbResult<GateOutcome>> {
+            Box::pin(async move {
+                let issue = clause
+                    .get("issue")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                super::super::vocabulary::check_verdict_evidence(
+                    ctx.db_for_issue(issue).await,
+                    &self.0,
+                    clause.get("verdict"),
+                )
+                .map_err(DbError::internal)
+            })
         }
-        async fn foreclosed(
-            &self,
-            _ctx: &GateContext<'_>,
-            _clause: &TriggerClause,
-        ) -> DbResult<Option<String>> {
-            Ok(None)
+        fn foreclosed<'a>(
+            &'a self,
+            _ctx: &'a GateContext<'a>,
+            _clause: &'a TriggerClause,
+        ) -> BoxFuture<'a, DbResult<Option<String>>> {
+            Box::pin(async move { Ok(None) })
         }
         fn render(&self, clause: &TriggerClause) -> String {
             CheckVerdictFact.render(clause)
