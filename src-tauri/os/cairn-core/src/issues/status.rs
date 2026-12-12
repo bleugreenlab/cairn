@@ -425,6 +425,11 @@ pub(crate) struct SettlementReport {
     /// vocabulary, for a caller that reports what its resolution stopped.
     #[serde(skip)]
     pub settled: Vec<LiveJob>,
+    /// The lanes a pull request's resolution recorded, as it found them
+    /// before its cascade cancelled the review wave: what an agent's merge
+    /// reply names. Never part of the report's own rendering.
+    #[serde(skip)]
+    pub lanes: Option<crate::pr_data::actions::resolution::LaneSnapshot>,
 }
 
 impl SettlementReport {
@@ -433,6 +438,7 @@ impl SettlementReport {
             resolution,
             resources: Vec::new(),
             settled: Vec::new(),
+            lanes: None,
         }
     }
 
@@ -449,6 +455,7 @@ impl SettlementReport {
                 diagnostic: Some(diagnostic.into()),
             }],
             settled: Vec::new(),
+            lanes: None,
         }
     }
 

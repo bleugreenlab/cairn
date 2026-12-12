@@ -1532,6 +1532,98 @@ async fn merge_pr_for_job_advances_producing_execution() {
         "in-app merge must persist an advance_dag outbox row"
     );
 }
+/// One review lane that no wave ever runs in these fixtures, so it has no
+/// verdict on any head a merge lands.
+const SLOW_LANE_CONFIG: &str = "checks:
+  slow-lane:
+    command: \"true\"
+    when: review
+";
+
+/// One local merge of a fresh project, as an agent or as the operator in the
+/// app: the reply, the operator's notices, the stored lane snapshot, and the
+/// directories the merge ran in.
+async fn merge_attributed(key: &str, agent: bool) -> (String, Vec<String>, String, [TempDir; 3]) {
+    let (temp, db) = common::migrated_db().await;
+    let repo = temp_jj_project();
+    commit_to_project(repo.path(), ".cairn/config.yaml", SLOW_LANE_CONFIG);
+    let project = create_project(&db, key, repo.path().to_str().unwrap()).await;
+    // An in-tree check contract is read only from a trusted project.
+    cairn_core::projects::library_trust::trust_for_test(&db, &project).await;
+    let issue = create_issue(&db, &project, 1).await;
+    let execution = format!("exec-{key}");
+    insert_execution(&db, &execution, &project, &issue).await;
+    let job = create_job_with_execution(&db, &project, &issue, Some(&execution)).await;
+    let mr = create_local_merge_request(&db, &job, &project, &issue).await;
+    let (cfg, orch, _rx) = orchestrator_with_effect_channel(db, MockHttpClient::new()).await;
+    provision_jj_merge(&cfg.path().join("config"), repo.path());
+    let (reply, notices) = if agent {
+        let attribution =
+            actions::PrResolutionAttribution::agent(format!("cairn://p/{key}/1/1/builder"));
+        let reply = actions::merge_pr_for_job(&orch, &job, None, Some(attribution), None)
+            .await
+            .unwrap();
+        (reply, Vec::new())
+    } else {
+        let attribution = actions::PrResolutionAttribution::operator_ui();
+        let merged = actions::merge_pr_for_operator(&orch, &job, None, Some(attribution))
+            .await
+            .unwrap();
+        (merged.reply, merged.notices)
+    };
+    let stored = text_column(
+        &orch.db.local,
+        "SELECT lane_snapshot FROM pr_resolution_attributions WHERE merge_request_id = ?1",
+        &mr,
+    )
+    .await
+    .expect("the merge records its lanes");
+    (reply, notices, stored, [temp, repo, cfg])
+}
+
+/// An agent's merge reply names the applicable review lane the merge left
+/// without a verdict, and why; the operator's merge carries no lane text in
+/// its reply or its notices (tenet 1500). Both record that lane as unverified.
+#[tokio::test]
+async fn only_an_agents_merge_reply_names_its_lanes() {
+    let Some(_bin) = common::jj_bin() else {
+        eprintln!("skipping only_an_agents_merge_reply_names_its_lanes: jj not resolvable");
+        return;
+    };
+    let (agent_reply, _, agent_stored, _agent_dirs) = merge_attributed("lanes-agent", true).await;
+    assert!(
+        agent_reply.starts_with("PR merged successfully"),
+        "{agent_reply}"
+    );
+    assert!(
+        agent_reply.contains("\n- slow-lane: never ran on this head\n"),
+        "{agent_reply}"
+    );
+    assert!(
+        agent_reply.contains("Merged without verdicts from: slow-lane (tenet 1529"),
+        "{agent_reply}"
+    );
+
+    let (operator_reply, notices, operator_stored, _operator_dirs) =
+        merge_attributed("lanes-operator", false).await;
+    assert!(
+        operator_reply.starts_with("PR merged successfully"),
+        "{operator_reply}"
+    );
+    assert!(!operator_reply.contains("Branch lanes"), "{operator_reply}");
+    assert!(!operator_reply.contains("tenet 1529"), "{operator_reply}");
+    assert!(notices.is_empty(), "{notices:?}");
+
+    for stored in [agent_stored, operator_stored] {
+        let snapshot: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(
+            snapshot.get("unverified"),
+            Some(&serde_json::json!(["slow-lane"])),
+            "{stored}"
+        );
+    }
+}
+
 /// Durable admitted work must not turn a public merge into a live-work refusal.
 /// The missing executor deliberately supplies no exit proof: landing succeeds,
 /// cancellation is requested, and the response must still report cleanup pending.

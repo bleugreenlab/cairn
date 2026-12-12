@@ -99,6 +99,11 @@ pub(super) struct DefaultLanding {
     /// the source after it landed. The caller releases it once the merge is
     /// recorded.
     pub reservation: Option<Arc<BranchReservation>>,
+    /// The source head before preparation carried it onto the target: the
+    /// head its owner's lanes judged and its merger decided on. The landing
+    /// consumes the carried head (`source_before`), which no lane has run on
+    /// when the carry rewrote it.
+    pub judged_source: Option<String>,
 }
 
 /// A landing origin accepted, and the journal attempt that recorded its
@@ -1098,6 +1103,7 @@ pub(super) async fn land_on_default(
                 let Landed { commit, published } = *landed;
                 return Ok(DefaultLanding {
                     landed_commit: commit,
+                    judged_source: Some(prospect.prepared.head_before.clone()),
                     plan: prospect.plan,
                     config_notice,
                     published,
@@ -3136,6 +3142,7 @@ impl LandingWorld for GatedLanding<'_> {
             approved_head: head.clone(),
             landing: DefaultLanding {
                 landed_commit: Some(commit),
+                judged_source: Some(prospect.prepared.head_before.clone()),
                 plan: prospect.plan.clone(),
                 config_notice: config_notice.clone(),
                 published: Some(PublishedLanding {

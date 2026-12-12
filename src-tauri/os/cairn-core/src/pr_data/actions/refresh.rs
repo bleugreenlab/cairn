@@ -1820,7 +1820,7 @@ fn render_unbound_section(
         // A local-only change really is an open PR: it merges through the branch
         // store, so the full action set applies.
         PrState::Open => out.push_str(&format!(
-            "\n## actions\n- [merge]({uri}): patch with action:\"merge\" (optional method, default squash; optional precondition:\"pinBump\" lands only a verified upstream tool-pin bump).\n- [close]({uri}): patch with action:\"close\" to abandon this change: it closes the PR, resolves the issue as closed and retires its branch, stopping the issue's live work; the commits stay recoverable from the PR's GitHub ref (refs/pull/N/head), and continuing takes a successor issue. No route sets a PR aside while keeping its issue: every close resolves it.\n- [refresh]({uri}): patch with action:\"refresh\".",
+            "\n## actions\n- [merge]({uri}): patch with action:\"merge\" (optional method, default squash; optional precondition:\"pinBump\" lands only a verified upstream tool-pin bump). {MERGE_PRACTICE}\n- [close]({uri}): patch with action:\"close\" to abandon this change: it closes the PR, resolves the issue as closed and retires its branch, stopping the issue's live work; the commits stay recoverable from the PR's GitHub ref (refs/pull/N/head), and continuing takes a successor issue. No route sets a PR aside while keeping its issue: every close resolves it.\n- [refresh]({uri}): patch with action:\"refresh\".",
             uri = artifact_uri
         )),
         // Nothing is open, so there is nothing to merge. `refresh` is the repair:
@@ -2203,12 +2203,16 @@ pub async fn render_live_pr_section(
     Some(out)
 }
 
+/// Tenet 1529, said where an agent decides to merge. Practice, not a gate: the
+/// merge action neither waits nor refuses for it (tenet 1359).
+const MERGE_PRACTICE: &str = "An agent merges a head only once each branch lane that applies to the change has a verdict on it (tenet 1529): wait with run({commands:[{waitFor:{kind:\"checks\",ref:\"<node>/checks\",on:\"settled\"}}]}) first; a fix for a main red may merge on targeted evidence its merge note names.";
+
 /// The `## actions` block for an open, bound pull request. `publish` is offered
 /// exactly when it is useful: the pull request holds a head the branch has
 /// moved past.
 fn open_pr_actions(uri: &str, offer_publish: bool) -> String {
     let mut actions = format!(
-        "\n## actions\n- [merge]({uri}): patch with action:\"merge\" (optional method, default squash; optional precondition:\"pinBump\" lands only a verified upstream tool-pin bump). e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"merge\",method:\"squash\"}}}}]}})\n- [close]({uri}): patch with action:\"close\" to abandon this change: it closes the PR, resolves the issue as closed (stopping its live work) and retires its branch; the commits stay recoverable from the PR's GitHub ref (refs/pull/N/head), and continuing takes a successor issue. No route sets a PR aside while keeping its issue: every close resolves it. e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"close\"}}}}]}})\n- [refresh]({uri}): patch with action:\"refresh\" to re-fetch live PR state. e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"refresh\"}}}}]}})"
+        "\n## actions\n- [merge]({uri}): patch with action:\"merge\" (optional method, default squash; optional precondition:\"pinBump\" lands only a verified upstream tool-pin bump). {MERGE_PRACTICE} e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"merge\",method:\"squash\"}}}}]}})\n- [close]({uri}): patch with action:\"close\" to abandon this change: it closes the PR, resolves the issue as closed (stopping its live work) and retires its branch; the commits stay recoverable from the PR's GitHub ref (refs/pull/N/head), and continuing takes a successor issue. No route sets a PR aside while keeping its issue: every close resolves it. e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"close\"}}}}]}})\n- [refresh]({uri}): patch with action:\"refresh\" to re-fetch live PR state. e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"refresh\"}}}}]}})"
     );
     if offer_publish {
         actions.push_str(&format!(

@@ -566,12 +566,18 @@ async fn a_local_default_landing_lands_exactly_onto_the_prepared_target() {
         Some(commit.as_str()),
         "the squash re-points the source bookmark onto the landing commit"
     );
+    assert_eq!(
+        landed.judged_source.as_deref(),
+        Some(original_head.as_str()),
+        "the landing names the head its merger decided on, before the carry"
+    );
     // The merge tail's own record of the landing, as `merge_pr_for_job` builds it.
-    crate::pr_data::actions::resolve_pr_node_landed(
+    crate::pr_data::actions::resolve_pr_node_landed_judged(
         &fx.orch,
         "job-src",
         Some(crate::pr_data::actions::PrResolutionAttribution::operator_ui()),
         crate::pr_data::actions::merge::landing_resolution(&landed),
+        landed.judged_source.clone(),
     )
     .await
     .unwrap();
@@ -579,10 +585,17 @@ async fn a_local_default_landing_lands_exactly_onto_the_prepared_target() {
         crate::pr_data::actions::latest_resolution_attribution(&fx.orch.db.local, "mr")
             .await
             .expect("resolution provenance");
+    // No lane can have run on a head the landing created; the lanes are
+    // judged on the head the merger decided on, and the carry is named.
     assert_eq!(
         attribution.lane_snapshot.head.as_deref(),
+        Some(original_head.as_str()),
+        "provenance judges the lanes on the head before the landing's carry"
+    );
+    assert_eq!(
+        attribution.lane_snapshot.landed_head.as_deref(),
         Some(replayed_head.as_str()),
-        "provenance names the replayed head the lanes judged"
+        "and names the replayed head the landing consumed"
     );
     let recorded = |column: &'static str| {
         let db = fx.orch.db.local.clone();

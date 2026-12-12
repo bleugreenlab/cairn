@@ -1125,6 +1125,11 @@ async fn merge_pr_for_job_past_barrier(
     precondition: Option<MergePrecondition>,
     gates: super::merge_metrics::PhaseTimer,
 ) -> Result<String, String> {
+    // Only an agent's reply names the lanes its merge outran; the operator's
+    // merge carries no lane text (tenet 1500).
+    let replies_with_lanes = attribution
+        .as_ref()
+        .is_some_and(|attribution| attribution.actor_kind == "agent");
     // Route to the owning database (team replica or private DB). The merge
     // request, its issue, and the producing job for a team execution all live in
     // the team replica; GitHub credentials stay on the private DB.
@@ -1509,10 +1514,17 @@ async fn merge_pr_for_job_past_barrier(
     // recovers) denies surviving writers, and the issue's cleanup after it may
     // take as long as it takes without holding the target for everyone else.
     let reservation = landing.as_mut().and_then(|landed| landed.reservation.take());
+    // Read before the settlement resolves the merged issue, which may itself
+    // be the incident it repairs.
+    let repairs_main = match (replies_with_lanes, merge_context.issue_id.as_deref()) {
+        (true, Some(issue_id)) => repairs_open_main_incident(&db, issue_id).await,
+        _ => false,
+    };
+    let judged_source = landing.as_ref().and_then(|landed| landed.judged_source.clone());
     let settlement = resolve_pinned_landing(
         orch,
         job_id,
-        resolution_context,
+        resolution_context.with_judged_source(judged_source),
         attribution,
         landing
             .as_ref()
@@ -1528,6 +1540,27 @@ async fn merge_pr_for_job_past_barrier(
         "merge_pr_for_job[{job_id}]: resolve_pr_node took {:?}",
         resolve_started.elapsed()
     );
+    let lanes_paragraph = if replies_with_lanes {
+        let checks = crate::jobs::queries::home_uri_for_job(&db, job_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|node| format!("{node}/checks"));
+        let lanes = settlement.lanes.as_ref().ok_or(if settlement.has_pending() {
+            "the merge's resolution did not complete; its settlement is above"
+        } else {
+            "the merge's resolution recorded no lanes"
+        });
+        Some(super::merge_lanes::merge_lanes_paragraph(
+            lanes,
+            &super::merge_lanes::MergeLaneContext {
+                checks: checks.as_deref(),
+                repairs_main,
+            },
+        ))
+    } else {
+        None
+    };
 
     // Background reconciliation, shared with the GitHub webhook merge path. The
     // local fold already advanced the checkout ref, so reconciliation repairs the
@@ -1544,10 +1577,13 @@ async fn merge_pr_for_job_past_barrier(
         "merge_pr_for_job[{job_id}]: synchronous merge path took {:?} (downstream reconcile deferred)",
         merge_started.elapsed()
     );
-        Ok(with_merge_notice(
-            format!("PR merged successfully\n\n{settlement}"),
-            config_notice.as_deref(),
-        ))
+        let mut reply = format!("PR merged successfully\n\n{settlement}");
+        if let Some(paragraph) = lanes_paragraph {
+            reply.truncate(reply.trim_end().len());
+            reply.push_str("\n\n");
+            reply.push_str(&paragraph);
+        }
+        Ok(with_merge_notice(reply, config_notice.as_deref()))
     }
     .await;
 
@@ -1661,6 +1697,31 @@ pub(super) async fn landing_record(db: &LocalDb, merge_request_id: &str) -> Opti
 fn merge_journal_detail(details: &[Option<&str>]) -> Option<String> {
     let details: Vec<&str> = details.iter().flatten().copied().collect();
     (!details.is_empty()).then(|| details.join("; "))
+}
+
+/// Whether `issue_id` is a main incident's issue, or a child of one: the merge
+/// that repairs main, which tenet 1529 lets land on named targeted evidence.
+/// Only an incident whose issue is still open counts: a closed one is no
+/// longer a red on main. An unreadable answer is `false`, so the reply names
+/// the tenet.
+async fn repairs_open_main_incident(db: &LocalDb, issue_id: &str) -> bool {
+    db.query_opt_i64(
+        concat!(
+            "SELECT 1 FROM main_incidents m JOIN issues i ON i.id = m.issue_id
+              WHERE (m.issue_id = ?1
+                     OR m.issue_id = (SELECT parent_issue_id FROM issues WHERE id = ?1))
+                AND i.closed_at IS NULL AND i.merged_at IS NULL AND i.done_at IS NULL
+                AND i.status NOT IN (",
+            cairn_db::resolved_issue_statuses_sql!(),
+            ")
+              LIMIT 1"
+        ),
+        params![issue_id],
+    )
+    .await
+    .ok()
+    .flatten()
+    .is_some()
 }
 
 /// A merge's reply with a notice the person who merged must read, set apart

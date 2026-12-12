@@ -169,6 +169,7 @@ pub(super) async fn land_on_integration(
                 let Landed { commit, published } = *landed;
                 return Ok(DefaultLanding {
                     landed_commit: commit,
+                    judged_source: Some(prepared.head_before.clone()),
                     plan: bind::BindPlan::default(),
                     config_notice: None,
                     published,

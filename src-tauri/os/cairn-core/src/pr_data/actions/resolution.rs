@@ -47,7 +47,62 @@ pub struct LaneSnapshot {
     pub execution: Option<ExecutionAtResolution>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    /// The head the landing consumed, when it is not `head`: the landing
+    /// carried the judged head onto its target before merging it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub landed_head: Option<String>,
     pub systematic_checks: Vec<LaneAtResolution>,
+    /// The branch lanes (`write` and `review`) that applied to the change and
+    /// had no verdict of their own on the head ([`LaneAtResolution::unverified`]).
+    /// Absent when `unread` is set, and on rows journaled before it was
+    /// recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unverified: Option<Vec<String>>,
+    /// Why the lanes could not be read when the resolution recorded them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread: Option<String>,
+}
+
+/// Why a lane that applied to the change had no verdict of its own on the
+/// head the resolution recorded.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "reason", rename_all = "camelCase")]
+pub enum NoVerdict {
+    /// No run of the lane was planned or submitted for the head.
+    NeverRan,
+    /// Planned or submitted, not yet started.
+    Queued,
+    Running,
+    /// The command ended without a verdict.
+    Ended {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    /// Declared in terms this build cannot run.
+    Unsupported {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+}
+
+/// A lane's red or non-verdict that is main's, not the branch's.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum MainOwn {
+    /// Held by a compile break on main at the branch's base (tenet 1230). The
+    /// detail is the hold's own line, which names the repair incident when
+    /// one is open.
+    BaseCompileHold {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    /// Every failure in the lane is red on main at the branch's base.
+    RedAtBase {
+        base: String,
+        /// The main row's observation the attribution read.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        observation: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
@@ -104,6 +159,13 @@ pub struct LaneAtResolution {
     /// which therefore cannot say whether their resolution cancelled a wave.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancelled_by: Option<String>,
+    /// Why the lane had no verdict of its own. Absent on a lane with a
+    /// verdict, on one whose non-verdict is `main_own`, and on rows journaled
+    /// before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_verdict: Option<NoVerdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_own: Option<MainOwn>,
 }
 
 /// Why a lane the resolution's own cascade cancelled has no observation.
@@ -283,6 +345,27 @@ impl LaneAtResolution {
         !matches!(self.state.as_str(), "pending" | "running")
     }
 
+    /// Whether the lane is one of the branch's own (`write` or `review`) and
+    /// the impact gate kept it for the change.
+    pub(crate) fn applies_to_branch(&self) -> bool {
+        // A lane with no verdict on the merged head applied there, whatever
+        // an older wave's reading in `state` says.
+        matches!(self.when.as_deref(), Some("write" | "review"))
+            && (self.no_verdict.is_some() || self.state != "notApplicable")
+    }
+
+    /// Whether the lane's verdict on the merged head was red: never an older
+    /// wave's reading shown for a lane the merged head has no verdict for.
+    pub(crate) fn red_on_head(&self) -> bool {
+        self.state == "failed" && self.no_verdict.is_none()
+    }
+
+    /// Whether the lane applied to the change and had no verdict of its own:
+    /// a non-verdict that is main's own is not the branch's to answer.
+    pub(crate) fn unverified(&self) -> bool {
+        self.applies_to_branch() && self.no_verdict.is_some() && self.main_own.is_none()
+    }
+
     fn verdict(&self) -> String {
         let mut state = match (self.state.as_str(), self.cancelled_by.as_deref()) {
             ("pending" | "running", Some(attempt)) => format!(
@@ -362,7 +445,28 @@ impl LaneSnapshot {
         Self {
             execution,
             head: json_part(&value, "head"),
+            landed_head: json_part(&value, "landedHead"),
             systematic_checks: json_list(&value, "systematicChecks"),
+            unverified: json_part(&value, "unverified"),
+            unread: json_part(&value, "unread"),
+        }
+    }
+
+    /// The names of the lanes [`LaneAtResolution::unverified`] holds of.
+    pub(crate) fn unverified_lanes(&self) -> Vec<String> {
+        self.systematic_checks
+            .iter()
+            .filter(|lane| lane.unverified())
+            .map(|lane| lane.name.clone())
+            .collect()
+    }
+
+    /// A snapshot whose lanes could not be read, saying why.
+    fn unread(head: Option<String>, reason: String) -> Self {
+        Self {
+            head,
+            unread: Some(reason),
+            ..Self::default()
         }
     }
 }
@@ -418,7 +522,7 @@ fn excerpt(text: &str, bytes: usize) -> String {
     shown
 }
 
-fn short_head(head: &str) -> &str {
+pub(super) fn short_head(head: &str) -> &str {
     head.get(..12).unwrap_or(head)
 }
 
@@ -452,7 +556,11 @@ pub fn render_resolution_provenance(
         attribution.surface
     );
     if let Some(head) = snapshot.head.as_deref() {
-        out.push_str(&format!("Head: `{}`\n", short_head(head)));
+        out.push_str(&format!("Head: `{}`", short_head(head)));
+        if let Some(landed) = snapshot.landed_head.as_deref() {
+            out.push_str(&format!(" (landed as `{}`)", short_head(landed)));
+        }
+        out.push('\n');
     }
     if let Some(execution) = &snapshot.execution {
         let mut line = format!(
@@ -479,9 +587,42 @@ pub fn render_resolution_provenance(
 
     let lanes = &snapshot.systematic_checks;
     let tail = provenance_tail(lanes, links);
-    if lanes.is_empty() {
+    if let Some(reason) = snapshot.unread.as_deref() {
+        out.push_str(&format!(
+            "\nThe check lanes could not be read at resolution: {reason}.\n"
+        ));
+    } else if lanes.is_empty() {
         out.push_str("\nNo check lanes were recorded at resolution.\n");
+    } else if let Some(unverified) = &snapshot.unverified {
+        let applicable = lanes.iter().filter(|lane| lane.applies_to_branch()).count();
+        let main_own = lanes
+            .iter()
+            .filter(|lane| lane.applies_to_branch() && lane.main_own.is_some())
+            .map(|lane| lane.name.clone())
+            .collect::<Vec<_>>();
+        if unverified.is_empty() && main_own.is_empty() {
+            out.push_str(&format!(
+                "\nEvery branch lane that applied ({applicable}) had a verdict at resolution.\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "\n{} of {applicable} branch lanes that applied had no verdict of their own at resolution{}\n",
+                unverified.len(),
+                if unverified.is_empty() {
+                    ".".to_string()
+                } else {
+                    format!(": {}.", bounded_list(unverified))
+                }
+            ));
+        }
+        if !main_own.is_empty() {
+            out.push_str(&format!(
+                "Main's own at resolution: {}.\n",
+                bounded_list(&main_own)
+            ));
+        }
     } else {
+        // Rows journaled before each lane's missing verdict was classified.
         let waiting = lanes
             .iter()
             .filter(|lane| !lane.has_verdict())
@@ -522,10 +663,14 @@ pub fn render_resolution_provenance(
                 .or(snapshot.head.as_deref())
                 .map(|head| format!("`{}`", short_head(head)))
                 .unwrap_or_else(|| "—".to_string());
+            let mut verdict = lane.verdict();
+            if lane.main_own.is_some() {
+                verdict.push_str("; main's own");
+            }
             let row = format!(
                 "| {} | {} | {head} | {} |\n",
                 table_cell(&lane.name),
-                table_cell(&lane.verdict()),
+                table_cell(&verdict),
                 table_cell(&LaneObservation::cell(lane.observation.as_ref()))
             );
             // Rows give way before the failures and links do: whatever is
@@ -759,6 +904,7 @@ async fn lane_snapshot_for_job(
     job_id: &str,
     mr_id: &str,
     landed_source: Option<&str>,
+    judged_source: Option<&str>,
     wave: Option<&ReviewWaveAtResolution>,
 ) -> LaneSnapshot {
     let recorded_head = db
@@ -774,16 +920,92 @@ async fn lane_snapshot_for_job(
     // The head a landing consumed outranks a cached PR head. Never the
     // recorded `merged_source_commit`: that is the cleanup coordinate, a
     // squash the landing moved the source onto, which no lane judged.
-    let head = landed_source.map(str::to_string).or(recorded_head);
+    // The head the merger decided on outranks the one the landing consumed:
+    // a landing that carried the source onto its target consumed a commit
+    // created during the merge, which no lane could have run on.
+    let head = judged_source
+        .or(landed_source)
+        .map(str::to_string)
+        .or(recorded_head);
+    let landed_head = landed_source
+        .filter(|landed| Some(*landed) != head.as_deref())
+        .map(str::to_string);
+    let lanes = bounded_lane_read(
+        LANE_SNAPSHOT_BOUND,
+        head.as_deref(),
+        lanes_at_head(orch, db, job_id, head.as_deref(), wave),
+    )
+    .await;
+    let mut snapshot = match lanes {
+        Ok(systematic_checks) => LaneSnapshot {
+            head,
+            systematic_checks,
+            ..LaneSnapshot::default()
+        },
+        Err(reason) => {
+            log::warn!("PR owner {job_id}: the resolution's lane snapshot is unread: {reason}");
+            LaneSnapshot::unread(head, reason)
+        }
+    };
+    if snapshot.unread.is_none() {
+        snapshot.unverified = Some(snapshot.unverified_lanes());
+    }
+    snapshot.landed_head = landed_head;
+    snapshot.execution = execution_at_resolution(db, job_id).await;
+    snapshot
+}
+
+/// How long a resolution waits to read the lanes it records. The landing is
+/// already authoritative, but the claim, the cascade and the merge's reply
+/// wait on this read. Chosen above the slowest read the orchestrator logged
+/// over eight days (16.4 s of 4,152; p99 4.0 s), so a bound that fires is a
+/// stuck projection rather than a slow one.
+const LANE_SNAPSHOT_BOUND: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// `head` as an unread reason names it.
+fn head_label(head: Option<&str>) -> String {
+    head.map(|head| format!("`{}`", short_head(head)))
+        .unwrap_or_else(|| "the pull request's head".to_string())
+}
+
+/// `read`, or why its lanes are unread when it does not finish within `bound`.
+async fn bounded_lane_read(
+    bound: std::time::Duration,
+    head: Option<&str>,
+    read: impl std::future::Future<Output = Result<Vec<LaneAtResolution>, String>>,
+) -> Result<Vec<LaneAtResolution>, String> {
+    tokio::time::timeout(bound, read).await.unwrap_or_else(|_| {
+        Err(format!(
+            "the lanes on {} could not be read within {bound:?}",
+            head_label(head)
+        ))
+    })
+}
+
+/// Each lane as the resolution found it at `head`, or why the check
+/// projection could not be read.
+async fn lanes_at_head(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    job_id: &str,
+    head: Option<&str>,
+    wave: Option<&ReviewWaveAtResolution>,
+) -> Result<Vec<LaneAtResolution>, String> {
     // The landed head owns its verdicts, including write checks performed
     // after an older review wave began.
-    let statuses = match head.as_deref() {
+    let statuses = match head {
         Some(head) => {
             crate::execution::checks_status::node_check_statuses_at_head(orch, job_id, head).await
         }
         None => crate::execution::checks_status::node_check_statuses(orch, job_id).await,
     }
-    .unwrap_or_default();
+    .ok_or_else(|| {
+        format!(
+            "the check projection for {} could not be read",
+            head_label(head)
+        )
+    })?;
+    let head = head.map(str::to_string);
     // Only review lanes still lacking a verdict may fall back to the retained
     // wave. Its coordinate remains explicit; it never hides a newer verdict.
     let wave_head = wave
@@ -799,42 +1021,123 @@ async fn lane_snapshot_for_job(
     };
     let mut systematic_checks = Vec::with_capacity(statuses.len());
     for status in &statuses {
-        let Some(mut lane) = LaneAtResolution::from_status(status) else {
+        let Some((mut lane, observed)) =
+            lane_on_merged_head(status, wave, wave_head.as_deref(), &wave_statuses)
+        else {
             continue;
         };
-        let mut observed = status;
-        if lane.when.as_deref() == Some("review")
-            && !lane.has_verdict()
-            && wave.is_some_and(|wave| {
-                wave.lanes
-                    .as_ref()
-                    .is_some_and(|names| names.contains(&lane.name))
-            })
-        {
-            if let Some(earlier) = wave_statuses
-                .iter()
-                .find(|earlier| earlier.name == status.name)
-            {
-                if let Some(earlier_lane) = LaneAtResolution::from_status(earlier) {
-                    lane = earlier_lane;
-                    if lane.verified_on.is_none() {
-                        lane.verified_on = wave_head
-                            .as_ref()
-                            .map(|head| LaneHead { head: head.clone() });
-                    }
-                    observed = earlier;
-                }
-            }
-        }
         lane.observation =
             Some(lane_observation(db, observed.observation_id.as_deref(), &lane.state).await);
         systematic_checks.push(lane);
     }
-    LaneSnapshot {
-        execution: execution_at_resolution(db, job_id).await,
-        head,
-        systematic_checks,
+    Ok(systematic_checks)
+}
+
+/// The lane `status` reads on the merged head, and the status its evidence is
+/// cited from. A review lane with no verdict there that the retained wave
+/// planned shows the wave's reading at the wave's own head (`verifiedOn`), for
+/// provenance only: whether the lane had a verdict, and whose a red is, are
+/// always the merged head's, so an older wave's pass or red never answers for
+/// a head it did not judge.
+fn lane_on_merged_head<'a>(
+    status: &'a crate::execution::checks_status::NodeCheckStatus,
+    wave: Option<&ReviewWaveAtResolution>,
+    wave_head: Option<&str>,
+    wave_statuses: &'a [crate::execution::checks_status::NodeCheckStatus],
+) -> Option<(
+    LaneAtResolution,
+    &'a crate::execution::checks_status::NodeCheckStatus,
+)> {
+    let mut lane = LaneAtResolution::from_status(status)?;
+    let review = lane.when.as_deref() == Some("review");
+    let in_wave = |named_only: bool| {
+        review
+            && wave.is_some_and(|wave| match wave.lanes.as_ref() {
+                Some(names) => names.contains(&lane.name),
+                None => !named_only,
+            })
+    };
+    // `wave_head` is set only when the retained wave planned an older head;
+    // its plan says nothing about whether this head's lane is queued.
+    let (no_verdict, main_own) = classify_lane(status, wave_head.is_none() && in_wave(false));
+    let mut observed = status;
+    if !lane.has_verdict() && in_wave(true) {
+        if let Some(earlier) = wave_statuses
+            .iter()
+            .find(|earlier| earlier.name == status.name)
+        {
+            if let Some(mut earlier_lane) = LaneAtResolution::from_status(earlier) {
+                // The lane's cadence and policy are the merged head's; only
+                // its reading and evidence come from the older coordinate.
+                earlier_lane.when = lane.when.take();
+                earlier_lane.policy = lane.policy.take();
+                lane = earlier_lane;
+                if lane.verified_on.is_none() {
+                    lane.verified_on = wave_head.map(|head| LaneHead {
+                        head: head.to_string(),
+                    });
+                }
+                observed = earlier;
+            }
+        }
     }
+    lane.no_verdict = no_verdict;
+    lane.main_own = main_own;
+    Some((lane, observed))
+}
+
+/// Why `status` holds no verdict of the branch's own, and whether its red or
+/// non-verdict is main's. `planned` says the in-flight review wave planned the
+/// lane, which is what tells a queued lane from one that never ran.
+fn classify_lane(
+    status: &crate::execution::checks_status::NodeCheckStatus,
+    planned: bool,
+) -> (Option<NoVerdict>, Option<MainOwn>) {
+    use crate::execution::checks_status::NodeCheckState;
+    if status.is_compile_held() {
+        let detail = status.notice.clone();
+        return (None, Some(MainOwn::BaseCompileHold { detail }));
+    }
+    if status.state == NodeCheckState::Failed {
+        // A lane with no failure the attribution placed on main is not
+        // accounted for by it, however empty its branch-side buckets are.
+        let accounted = status.base_attribution.as_ref().filter(|attribution| {
+            attribution.accounted_by_base()
+                && !(attribution.red_at_base.is_empty()
+                    && attribution.failing_differently.is_empty()
+                    && attribution.intermittent_on_main.is_empty())
+        });
+        if let Some(attribution) = accounted {
+            let main_own = MainOwn::RedAtBase {
+                base: attribution.base.clone(),
+                observation: attribution
+                    .main_row
+                    .as_ref()
+                    .map(|row| row.observation.clone()),
+            };
+            return (None, Some(main_own));
+        }
+    }
+    let no_verdict = match status.state {
+        NodeCheckState::Running => Some(NoVerdict::Running),
+        NodeCheckState::Pending
+            if planned || status.request_id.is_some() || status.progress.is_some() =>
+        {
+            Some(NoVerdict::Queued)
+        }
+        NodeCheckState::Pending => Some(NoVerdict::NeverRan),
+        NodeCheckState::Unverified => Some(NoVerdict::Ended {
+            detail: status
+                .declared_unverified
+                .clone()
+                .or_else(|| status.notice.clone()),
+        }),
+        NodeCheckState::Unsupported => Some(NoVerdict::Unsupported {
+            detail: status.notice.clone(),
+        }),
+        NodeCheckState::Passed | NodeCheckState::Failed | NodeCheckState::NotApplicable => None,
+    };
+    (no_verdict, None)
 }
 
 /// The review wave in flight for `job_id`, which resolving the issue
@@ -881,14 +1184,20 @@ fn record_cancelled_wave(
     planned_lanes: Option<&std::collections::HashSet<String>>,
 ) {
     for lane in &mut snapshot.systematic_checks {
+        // A lane showing an older wave's reading still had no verdict here.
+        let waiting = !lane.has_verdict() || lane.no_verdict.is_some();
         if lane.when.as_deref() == Some("review")
-            && !lane.has_verdict()
+            && waiting
             && planned_lanes.is_none_or(|names| names.contains(&lane.name))
         {
             lane.cancelled_by = Some(attempt.to_string());
-            lane.observation = Some(LaneObservation::Absent {
-                reason: CANCELLED_BY_RESOLUTION.to_string(),
-            });
+            // The older wave's citation stays; only a lane with nothing to
+            // cite says the resolution cancelled it.
+            if !lane.has_verdict() {
+                lane.observation = Some(LaneObservation::Absent {
+                    reason: CANCELLED_BY_RESOLUTION.to_string(),
+                });
+            }
         }
     }
 }
@@ -1186,12 +1495,27 @@ pub(crate) async fn resolve_pr_node_landed(
     attribution: Option<PrResolutionAttribution>,
     landed: Landed<'_>,
 ) -> Result<SettlementReport, String> {
+    resolve_pr_node_landed_judged(orch, owner_id, attribution, landed, None).await
+}
+
+/// [`resolve_pr_node_landed`] with the head the merger decided on, as
+/// `merge_pr_for_job` passes it from the landing's preparation.
+#[cfg(test)]
+pub(crate) async fn resolve_pr_node_landed_judged(
+    orch: &Orchestrator,
+    owner_id: &str,
+    attribution: Option<PrResolutionAttribution>,
+    landed: Landed<'_>,
+    judged_source: Option<String>,
+) -> Result<SettlementReport, String> {
     let result = async {
         let db = crate::execution::routing::routing_db_for_id(&orch.db, owner_id)
             .await
             .map_err(|error| error.to_string())?;
         let context = resolve_merge_mr_context_for_job(&db, owner_id).await?;
-        let pin = capture_landing_resolution(&db, &context).await?;
+        let pin = capture_landing_resolution(&db, &context)
+            .await?
+            .with_judged_source(judged_source);
         resolve_pinned_landing(orch, owner_id, pin, attribution, landed, None).await
     }
     .await;
@@ -1267,6 +1591,7 @@ pub(super) async fn resolve_recovered_landing(
         LandingResolutionContext {
             context,
             generation,
+            judged_source: None,
         },
         Some(attribution),
         landed,
@@ -1324,6 +1649,16 @@ async fn resolve_pr_node_as(
 pub(super) struct LandingResolutionContext {
     context: MergeMrContext,
     generation: Option<i64>,
+    /// The source head the merger decided on, when the landing carried it to
+    /// another before consuming it: what the lane snapshot judges.
+    judged_source: Option<String>,
+}
+
+impl LandingResolutionContext {
+    pub(super) fn with_judged_source(mut self, head: Option<String>) -> Self {
+        self.judged_source = head;
+        self
+    }
 }
 
 pub(super) async fn capture_landing_resolution(
@@ -1345,6 +1680,7 @@ pub(super) async fn capture_landing_resolution(
     Ok(LandingResolutionContext {
         context: context.clone(),
         generation,
+        judged_source: None,
     })
 }
 
@@ -1492,6 +1828,9 @@ async fn resolve_pr_node_in_context(
                 matches!(resolution, PrNodeResolution::Merge)
                     .then_some(landed.consumed_source)
                     .flatten(),
+                matches!(resolution, PrNodeResolution::Merge)
+                    .then(|| pin.as_ref().and_then(|pin| pin.judged_source.as_deref()))
+                    .flatten(),
                 wave_in_flight.as_ref(),
             )
             .await;
@@ -1541,6 +1880,7 @@ async fn resolve_pr_node_in_context(
         .map_err(|e| db_error("Failed to read PR resolution", e))?;
     if stored_status.as_deref() != Some(expected_status) {
         // A late close must not fire the close port of an already merged PR.
+        report.lanes = Some(lane_snapshot);
         return Ok((false, report));
     }
     if pin.is_some() {
@@ -1562,6 +1902,7 @@ async fn resolve_pr_node_in_context(
             .await
             .map_err(|error| error.to_string())?;
         if current.is_none() {
+            report.lanes = Some(lane_snapshot);
             return Ok((claimed, report));
         }
     }
@@ -1581,8 +1922,16 @@ async fn resolve_pr_node_in_context(
     if let (Some(_), Some(wave)) = (issue_to_resolve, wave_in_flight.as_ref()) {
         record_cancelled_wave(&mut lane_snapshot, &wave.attempt, wave.lanes.as_ref());
     }
-    let lane_snapshot = serde_json::to_string(&lane_snapshot)
-        .map_err(|e| format!("Failed to record the lane snapshot: {e}"))?;
+    // The resolution has already happened; a record it cannot write in full
+    // says why rather than failing it.
+    let lane_snapshot_json = serde_json::to_string(&lane_snapshot).unwrap_or_else(|error| {
+        log::error!("PR owner {owner_id}: the lane snapshot could not be serialized: {error}");
+        serde_json::json!({
+            "head": lane_snapshot.head,
+            "unread": format!("the lane snapshot could not be recorded: {error}"),
+        })
+        .to_string()
+    });
     let github_prose = match &resolver {
         Resolver::Observed(prose) => prose.clone(),
         Resolver::Performed(_) | Resolver::Recorded => None,
@@ -1624,7 +1973,7 @@ async fn resolve_pr_node_in_context(
                    AND (actor_kind <> 'unjournaled' OR surface <> 'github-refresh-observation'
                         OR ?6 = 'github-refresh-observation')
              )",
-            params![uuid::Uuid::new_v4().to_string(), mr_id.as_str(), if matches!(resolution, PrNodeResolution::Merge) { "merge" } else { "close" }, attribution.actor_kind, attribution.actor_identity.as_deref(), attribution.surface, lane_snapshot.as_str(), now],
+            params![uuid::Uuid::new_v4().to_string(), mr_id.as_str(), if matches!(resolution, PrNodeResolution::Merge) { "merge" } else { "close" }, attribution.actor_kind, attribution.actor_identity.as_deref(), attribution.surface, lane_snapshot_json.as_str(), now],
         ).await.map_err(|e| db_error("Failed to journal PR resolution attribution", e))?;
     }
 
@@ -1768,6 +2117,7 @@ async fn resolve_pr_node_in_context(
                 .resources,
         );
     }
+    report.lanes = Some(lane_snapshot);
     Ok((claimed, report))
 }
 
@@ -4033,6 +4383,262 @@ mod tests {
         }
     }
 
+    /// Each missing verdict is told apart by why it is missing, and a red or
+    /// hold that is main's own is never the branch's missing verdict.
+    #[test]
+    fn a_lane_without_a_verdict_says_why_and_mains_own_is_set_apart() {
+        use crate::execution::checks_base::{partition, MainRow};
+        use crate::execution::checks_status::{test_status, NodeCheckState};
+        let classify = |status: &crate::execution::checks_status::NodeCheckStatus, planned| {
+            classify_lane(status, planned)
+        };
+        let pending = test_status("rust-tests", "advisory", "review", NodeCheckState::Pending);
+        assert_eq!(classify(&pending, true), (Some(NoVerdict::Queued), None));
+        assert_eq!(classify(&pending, false), (Some(NoVerdict::NeverRan), None));
+        let mut submitted = pending.clone();
+        submitted.request_id = Some("req".to_string());
+        assert_eq!(classify(&submitted, false), (Some(NoVerdict::Queued), None));
+        let running = test_status("rust-tests", "advisory", "review", NodeCheckState::Running);
+        assert_eq!(classify(&running, true), (Some(NoVerdict::Running), None));
+        let mut ended = test_status("lint", "advisory", "review", NodeCheckState::Unverified);
+        ended.declared_unverified = Some("no test ran".to_string());
+        assert_eq!(
+            classify(&ended, false),
+            (
+                Some(NoVerdict::Ended {
+                    detail: Some("no test ran".to_string())
+                }),
+                None
+            )
+        );
+        let passed = test_status("lint", "advisory", "review", NodeCheckState::Passed);
+        assert_eq!(classify(&passed, false), (None, None));
+
+        let mut held = test_status(
+            "rust-lint",
+            "advisory",
+            "review",
+            NodeCheckState::Unverified,
+        );
+        held.failure_kind = Some(
+            crate::execution::checks::CheckFailureKind::BaseCompileHeld
+                .as_str()
+                .into(),
+        );
+        held.notice = Some("held: main does not compile".to_string());
+        assert_eq!(
+            classify(&held, true),
+            (
+                None,
+                Some(MainOwn::BaseCompileHold {
+                    detail: Some("held: main does not compile".to_string())
+                })
+            )
+        );
+
+        let mut red = test_status("rust-tests", "advisory", "review", NodeCheckState::Failed);
+        let mut attribution = partition("base0123456789", "macos", &[], None, None);
+        // An attribution that placed no failure on main accounts for none.
+        red.base_attribution = Some(attribution.clone());
+        assert_eq!(classify(&red, false), (None, None));
+        attribution.red_at_base.push("a::test".to_string());
+        attribution.main_row = Some(MainRow {
+            commit: "base0123456789".to_string(),
+            observation: "cairn://p/cairn/check-observations/7".to_string(),
+            at_base: true,
+            commits_before_base: Some(0),
+        });
+        red.base_attribution = Some(attribution.clone());
+        assert_eq!(
+            classify(&red, false),
+            (
+                None,
+                Some(MainOwn::RedAtBase {
+                    base: "base0123456789".to_string(),
+                    observation: Some("cairn://p/cairn/check-observations/7".to_string()),
+                })
+            )
+        );
+        attribution.green_at_base.push("b::test".to_string());
+        red.base_attribution = Some(attribution);
+        assert_eq!(
+            classify(&red, false),
+            (None, None),
+            "a failure green at base is the branch's"
+        );
+    }
+
+    /// A lane pending on the merged head stays unverified when the retained
+    /// wave read it at an older head: that wave's pass is not a verdict here,
+    /// and its red is not a red here. The older reading is kept, at its own
+    /// head, for provenance.
+    #[test]
+    fn an_older_waves_reading_never_answers_for_the_merged_head() {
+        use crate::execution::checks_status::{test_status, NodeCheckState};
+        let wave = ReviewWaveAtResolution {
+            attempt: "att-old".to_string(),
+            head: Some("0ld0ld0ld0ld0ld0".to_string()),
+            lanes: Some(std::collections::HashSet::from([
+                "rust-tests".to_string(),
+                "lint".to_string(),
+            ])),
+        };
+        let on_head = [
+            test_status("rust-tests", "advisory", "review", NodeCheckState::Pending),
+            test_status("lint", "advisory", "review", NodeCheckState::Pending),
+        ];
+        // `lint` was not a branch lane at the older head: the merged head's
+        // cadence is what counts.
+        let earlier = [
+            test_status("rust-tests", "advisory", "review", NodeCheckState::Passed),
+            test_status("lint", "advisory", "main", NodeCheckState::Failed),
+        ];
+        let lanes = on_head
+            .iter()
+            .map(|status| {
+                lane_on_merged_head(status, Some(&wave), wave.head.as_deref(), &earlier)
+                    .unwrap()
+                    .0
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(lanes[0].state, "passed", "the older reading is kept");
+        assert_eq!(
+            lanes[0].verified_on.as_ref().map(|head| head.head.as_str()),
+            Some("0ld0ld0ld0ld0ld0")
+        );
+        assert_eq!(
+            lanes[0].no_verdict,
+            Some(NoVerdict::NeverRan),
+            "an older head's plan is not this head's queue"
+        );
+        assert_eq!(lanes[1].when.as_deref(), Some("review"));
+        assert!(!lanes[1].red_on_head());
+        let mut snapshot = LaneSnapshot {
+            head: Some("feedfacecafe0123".to_string()),
+            systematic_checks: lanes,
+            ..LaneSnapshot::default()
+        };
+        snapshot.unverified = Some(snapshot.unverified_lanes());
+        record_cancelled_wave(&mut snapshot, "att-old", wave.lanes.as_ref());
+        assert_eq!(
+            snapshot.unverified.as_deref(),
+            Some(&["rust-tests".to_string(), "lint".to_string()][..])
+        );
+        let reply = super::super::merge_lanes::merge_lanes_paragraph(
+            Ok(&snapshot),
+            &super::super::merge_lanes::MergeLaneContext {
+                checks: None,
+                repairs_main: false,
+            },
+        );
+        assert!(
+            reply.contains(
+                "2 of 2 that apply to this change had no verdict.\n\
+                 - rust-tests: never ran on this head (an earlier wave read passed on `0ld0ld0ld0ld`)\n\
+                 - lint: never ran on this head (an earlier wave read failed on `0ld0ld0ld0ld`)"
+            ),
+            "{reply}"
+        );
+        assert!(
+            !reply.contains("was red") && !reply.contains("over reds"),
+            "{reply}"
+        );
+    }
+
+    /// Only branch lanes that applied, lack a verdict and are not main's own
+    /// are unverified, and the stored record keeps every key it was given.
+    #[test]
+    fn the_unverified_lanes_are_the_branchs_own_applicable_ones() {
+        let mut lanes = [
+            ("rust-tests", "review", "pending", Some(NoVerdict::Queued)),
+            ("rust-fmt", "write", "pending", Some(NoVerdict::NeverRan)),
+            ("macos-tests", "main", "pending", Some(NoVerdict::NeverRan)),
+            ("dead-code", "review", "notApplicable", None),
+            ("rust-lint", "review", "unverified", None),
+            ("typecheck", "review", "passed", None),
+        ]
+        .into_iter()
+        .map(|(name, when, state, no_verdict)| {
+            let mut status = crate::execution::checks_status::test_status(
+                name,
+                "advisory",
+                when,
+                crate::execution::checks_status::NodeCheckState::Passed,
+            );
+            status.state = crate::execution::checks_status::NodeCheckState::Passed;
+            let mut lane = LaneAtResolution::from_status(&status).unwrap();
+            lane.state = state.to_string();
+            lane.no_verdict = no_verdict;
+            lane
+        })
+        .collect::<Vec<_>>();
+        lanes[4].main_own = Some(MainOwn::BaseCompileHold { detail: None });
+        let mut snapshot = LaneSnapshot {
+            head: Some("feedfacecafe0123".to_string()),
+            systematic_checks: lanes,
+            ..LaneSnapshot::default()
+        };
+        snapshot.unverified = Some(snapshot.unverified_lanes());
+        assert_eq!(
+            snapshot.unverified.as_deref(),
+            Some(&["rust-tests".to_string(), "rust-fmt".to_string()][..])
+        );
+        let stored = serde_json::to_string(&snapshot).unwrap();
+        assert!(
+            stored.contains(r#""unverified":["rust-tests","rust-fmt"]"#),
+            "{stored}"
+        );
+        assert!(
+            stored.contains(r#""noVerdict":{"reason":"queued"}"#),
+            "{stored}"
+        );
+        assert!(
+            stored.contains(r#""mainOwn":{"kind":"baseCompileHold"}"#),
+            "{stored}"
+        );
+        assert_eq!(LaneSnapshot::parse(&stored), snapshot);
+
+        let rendered =
+            render_resolution_provenance(&attribution_with(snapshot), &ProvenanceLinks::default());
+        assert!(
+            rendered.contains(
+                "2 of 4 branch lanes that applied had no verdict of their own at resolution: rust-tests, rust-fmt."
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("Main's own at resolution: rust-lint."),
+            "{rendered}"
+        );
+    }
+
+    /// A lane read that outruns its bound is recorded as unread, never as a
+    /// snapshot with no lanes, and an unread one stores no `unverified`.
+    #[tokio::test]
+    async fn a_lane_read_past_its_bound_is_unread() {
+        let read = bounded_lane_read(
+            std::time::Duration::from_millis(10),
+            Some("060f1aee6d16cafe"),
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(
+            read,
+            Err("the lanes on `060f1aee6d16` could not be read within 10ms".to_string())
+        );
+        let snapshot =
+            LaneSnapshot::unread(Some("060f1aee6d16cafe".to_string()), read.unwrap_err());
+        let stored = serde_json::to_string(&snapshot).unwrap();
+        assert!(!stored.contains("unverified"), "{stored}");
+        assert_eq!(LaneSnapshot::parse(&stored), snapshot);
+        let rendered =
+            render_resolution_provenance(&attribution_with(snapshot), &ProvenanceLinks::default());
+        assert!(
+            rendered.contains("The check lanes could not be read at resolution: the lanes on"),
+            "{rendered}"
+        );
+    }
+
     /// A review lane still waiting on the wave this resolution cancels is named
     /// as cancelled by it, with the wave's attempt. A lane no wave of this
     /// resolution was running still reads as having had no verdict yet, and
@@ -4041,6 +4647,9 @@ mod tests {
     fn a_lane_the_resolution_cancels_is_named_as_cancelled_not_inapplicable() {
         use crate::execution::checks_status::{test_status, NodeCheckState};
         let mut snapshot = LaneSnapshot {
+            unverified: None,
+            unread: None,
+            landed_head: None,
             execution: None,
             head: Some("feedfacecafe0123".to_string()),
             systematic_checks: [
@@ -4082,6 +4691,9 @@ mod tests {
     #[test]
     fn the_lane_record_keeps_each_lanes_state_and_drops_its_detail() {
         let snapshot = LaneSnapshot {
+            unverified: None,
+            unread: None,
+            landed_head: None,
             execution: Some(ExecutionAtResolution {
                 id: Some("exec-1".to_string()),
                 execution_status: Some("running".to_string()),
@@ -4138,6 +4750,9 @@ mod tests {
     #[test]
     fn provenance_renders_the_lanes_as_a_table_with_links() {
         let attribution = attribution_with(LaneSnapshot {
+            unverified: None,
+            unread: None,
+            landed_head: None,
             execution: Some(ExecutionAtResolution {
                 id: Some("exec-1".to_string()),
                 execution_status: Some("running".to_string()),
@@ -4216,6 +4831,9 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let attribution = attribution_with(LaneSnapshot {
+            unverified: None,
+            unread: None,
+            landed_head: None,
             execution: Some(ExecutionAtResolution {
                 id: Some("exec".to_string()),
                 execution_status: Some("running".to_string()),
@@ -4491,6 +5109,9 @@ mod tests {
         lanes[0].observation = Some(lane_observation(&db, Some("obs-red"), "failed").await);
         lanes[3].observation = Some(lane_observation(&db, None, "pending").await);
         let snapshot = LaneSnapshot {
+            unverified: None,
+            unread: None,
+            landed_head: None,
             execution: None,
             head: Some("feedfacecafe0123".to_string()),
             systematic_checks: lanes,

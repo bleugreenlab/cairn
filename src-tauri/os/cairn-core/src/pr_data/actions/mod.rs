@@ -20,6 +20,7 @@ pub mod forge_wait;
 mod human_approval;
 mod landing_record;
 mod merge;
+mod merge_lanes;
 pub(crate) mod merge_metrics;
 mod opening;
 mod pin_bump;
@@ -73,9 +74,9 @@ pub use refresh::{
     close_pr_for_job, close_pr_with_assessment, refresh_pr_for_job, refresh_pr_for_job_live,
     render_live_pr_section,
 };
-#[cfg(test)]
-pub(crate) use resolution::resolve_pr_node_landed;
 pub use resolution::{
     advance_producing_execution_after_pr_resolution, latest_resolution_attribution,
     resolution_actor_label, resolve_pr_node, Landed, PrResolutionAttribution,
 };
+#[cfg(test)]
+pub(crate) use resolution::{resolve_pr_node_landed, resolve_pr_node_landed_judged};
