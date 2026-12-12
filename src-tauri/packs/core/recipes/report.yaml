@@ -34,8 +34,9 @@ nodes:
           type: string
         body:
           description: >-
-            Report (markdown): what was asked, what was measured or read and
-            how, the evidence with links, the result, and what remains open
+            Report (markdown): what was found, led by the finding, with the
+            source of each claim (what was run, what was read, what is
+            inferred) and what was not settled; shaped by its subject
           type: string
       required:
       - title

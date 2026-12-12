@@ -12,7 +12,7 @@ Where a recipe lives, and which definition of a name is in force, is the library
 
 ## Work whose result is knowledge: `report`
 
-`report` is the pack's default for work that ends in an answer rather than a change. One `report` agent works the issue on its own branch and hands off a `report` artifact (`title`, and a markdown `body`: what was asked, what was measured or read, the evidence with links, the result, what remains open). The artifact's `confirmPolicy` is `user`, so the report waits to be accepted the way a plan does. The agent may run anything, write throwaway scripts and commit scripts and raw evidence to its branch so they stay reachable, but no PR opens. Read `cairn://recipes/report` for the whole file.
+`report` is the pack's default for work that ends in an answer rather than a change. One `report` agent works the issue on its own branch and hands off a `report` artifact (`title`, naming the result, and a markdown `body` that leads with what was found and says where each claim comes from, in whatever shape the subject needs). The artifact's `confirmPolicy` is `user`, so the report waits to be accepted the way a plan does. The agent may run anything, write throwaway scripts and commit scripts and raw evidence to its branch so they stay reachable, but no PR opens. Read `cairn://recipes/report` for the whole file.
 
 Choose `report` over `build` when nobody wants the branch merged: a measurement, a comparison, a question about how the system behaves, an audit or a survey. Choose `build` when the work should land code: a planner reads the code and the filer confirms its plan before a builder implements it. Its exception is `chore`, for mechanical work whose method is already given by what prompted it (a version pin bump, a lint finding that names its fix, a mechanical rename); it skips the planner and the reviewer. When an investigation is expected to end in a fix, file the investigation on `report` and the fix as its own issue once the report says what to change; one issue does not need to do both.
 
@@ -44,7 +44,7 @@ description: One agent measures a quantity on named machines and reports a table
         title:
           type: string
         body:
-          description: 'Report (markdown): method, result, what remains open'
+          description: 'Report (markdown): what the measurements show, and how they were taken'
           type: string
         measurements:
           description: One row per measurement
