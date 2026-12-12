@@ -2431,34 +2431,106 @@ struct Built {
     width: Option<u32>,
 }
 
+/// One batch of the runner build, before it is bound to a commit and cell.
+struct BuildStep {
+    header: &'static str,
+    script: String,
+    env: Vec<(String, String)>,
+    sandbox_mode: ProcessSandboxMode,
+    preview: Option<PreviewSandbox>,
+    timeout_ms: u64,
+}
+
+impl BuildContext<'_> {
+    fn batch(&self, step: BuildStep) -> BatchSpec<'_> {
+        BatchSpec {
+            executor_id: self.executor_id,
+            project_id: self.project_id,
+            repo: self.repo,
+            commit: self.commit,
+            bound: self.bound.cloned(),
+            header: step.header,
+            script: step.script,
+            env: step.env,
+            sandbox_mode: step.sandbox_mode,
+            preview: step.preview,
+            timeout_ms: step.timeout_ms,
+        }
+    }
+}
+
+/// The runner build's batches, in order (`docs/previews.md`, "Runner selection"):
+/// fill the machine's Cargo registry from the checkout's `Cargo.lock` under
+/// the ordinary batch policy, with network, then build confined with none.
+///
+/// The fetch runs no build script, and it runs from main's repository root
+/// (`repo`) against the checkout's manifest: Cargo and rustup read
+/// `.cargo/config.toml` and `rust-toolchain.toml` from the working directory,
+/// so main's pinned toolchain and config apply and the branch's, which could
+/// name a credential provider or a toolchain binary, are never read while the
+/// network is open. Both steps use the executor's own `CARGO_HOME`, so the
+/// registry the fetch fills is the one the confined build reads.
+fn runner_build_steps(repo: &Path, target: &Path) -> [BuildStep; 2] {
+    [
+        BuildStep {
+            header: "preview crate fetch",
+            script: format!(
+                "manifest=\"$PWD/src-tauri/Cargo.toml\" && cd {} && cargo fetch --locked --manifest-path \"$manifest\"",
+                sh_quote(&repo.to_string_lossy())
+            ),
+            env: Vec::new(),
+            sandbox_mode: ProcessSandboxMode::BranchCode,
+            preview: None,
+            timeout_ms: INSTALL_TIMEOUT_MS,
+        },
+        BuildStep {
+            header: "preview runner build",
+            script: "cargo build --manifest-path src-tauri/Cargo.toml -p cairn-orch".into(),
+            env: vec![(
+                "CARGO_TARGET_DIR".into(),
+                target.to_string_lossy().into_owned(),
+            )],
+            sandbox_mode: ProcessSandboxMode::Preview,
+            preview: Some(runner_build_sandbox(target)),
+            timeout_ms: BUILD_TIMEOUT_MS,
+        },
+    ]
+}
+
+/// Whose fault a failed crate fetch is. The fetch runs no branch code, so its
+/// failure is Cairn's (the network, the registry, the machine's toolchain),
+/// except Cargo's own refusal to change a branch's `Cargo.lock` that disagrees
+/// with its manifests. That one reading of output can only move a failure
+/// onto the branch, never off it, and main's own lock is never the branch's.
+fn crate_fetch_result(outcome: BatchOutcome, branch_build: bool) -> Result<(), Failure> {
+    let lock_refused = matches!(
+        &outcome,
+        BatchOutcome::Failed { output } if output.lines().any(|line| {
+            line.starts_with("error:") && line.contains("--locked was passed to prevent this")
+        })
+    );
+    let attribution = if branch_build && lock_refused {
+        Attribution::Branch
+    } else {
+        Attribution::Cairn
+    };
+    process_result(outcome, attribution, "preview crate fetch").map(|_| ())
+}
+
 /// `cargo build -p cairn-orch` into `target`, one preview build at a time,
 /// holding the target's build lock throughout, then evicting old targets.
 async fn build_runner(orch: &Orchestrator, context: BuildContext<'_>) -> Result<Built, Failure> {
     let _one_at_a_time = SERVICE.build.lock().await;
+    let [fetch, compile] = runner_build_steps(context.repo, context.target);
+    let fetched = run_batch(orch, context.batch(fetch)).await;
+    crate_fetch_result(fetched, context.branch_build)?;
     std::fs::create_dir_all(context.target).map_err(|error| {
         cairn_failure(format!("creating {}: {error}", context.target.display()))
     })?;
     let lock = build::acquire_build_lock(context.target)
         .map_err(|error| cairn_failure(error.to_string()))?;
     let started = Instant::now();
-    let target = context.target.to_string_lossy().into_owned();
-    let outcome = run_batch(
-        orch,
-        BatchSpec {
-            executor_id: context.executor_id,
-            project_id: context.project_id,
-            repo: context.repo,
-            commit: context.commit,
-            bound: context.bound.cloned(),
-            header: "preview runner build",
-            script: "cargo build --manifest-path src-tauri/Cargo.toml -p cairn-orch".into(),
-            env: vec![("CARGO_TARGET_DIR".into(), target)],
-            sandbox_mode: ProcessSandboxMode::Preview,
-            preview: Some(runner_build_sandbox(context.target)),
-            timeout_ms: BUILD_TIMEOUT_MS,
-        },
-    )
-    .await;
+    let outcome = run_batch(orch, context.batch(compile)).await;
     let ms = started.elapsed().as_millis() as u64;
     let _ = build::touch_target(context.target);
     drop(lock);
@@ -2483,8 +2555,8 @@ async fn build_runner(orch: &Orchestrator, context: BuildContext<'_>) -> Result<
 }
 
 /// What the runner build may touch: it writes its target and serves nothing,
-/// so it names no port and reaches no socket. Its crates must already be in
-/// the machine's Cargo registry, which it reads and never fills.
+/// so it names no port and reaches no socket. It reads its crates from the
+/// machine's Cargo registry, which the crate fetch before it has filled.
 fn runner_build_sandbox(target: &Path) -> PreviewSandbox {
     PreviewSandbox {
         writable: vec![target.to_string_lossy().into_owned()],

@@ -649,6 +649,79 @@ fn every_preview_step_is_confinable_and_the_portless_ones_reach_no_port() {
     }
 }
 
+/// The runner build's crates come from a networked fetch that runs no branch
+/// code, never from the confined build, which keeps no port and no network.
+#[test]
+fn the_runner_build_fetches_crates_with_network_then_builds_with_none() {
+    use cairn_exec::preview::{preview_confinement, PREVIEWS_DIR};
+    let build_root = Path::new("/b");
+    let previews = build_root.join(PREVIEWS_DIR);
+    let cell = build_root.join("build-slots/cairn/slot-1");
+    let target = build::branch_target(&previews, "agent/cairn-8835-builder-0");
+    let repo = Path::new("/Users/op/projects/cairn");
+    let [fetch, compile] = runner_build_steps(repo, &target);
+
+    assert!(fetch
+        .script
+        .contains("cargo fetch --locked --manifest-path"));
+    assert!(
+        fetch.script.contains("cd '/Users/op/projects/cairn' &&"),
+        "the fetch runs from main's root, away from the branch's cargo config: {}",
+        fetch.script
+    );
+    assert_eq!(fetch.sandbox_mode, ProcessSandboxMode::BranchCode);
+    assert!(fetch.preview.is_none());
+    assert!(
+        cairn_sandbox::Confinement::for_branch_code()
+            .policy()
+            .is_none(),
+        "the ordinary batch policy fences no network"
+    );
+
+    assert!(compile.script.starts_with("cargo build "));
+    assert_eq!(compile.sandbox_mode, ProcessSandboxMode::Preview);
+    let confinement = preview_confinement(compile.preview.as_ref(), &cell, build_root, &[])
+        .expect("the runner build is confinable");
+    assert_eq!(
+        confinement.policy().expect("fenced").reach.network,
+        cairn_sandbox::NetworkScope::Loopback { ports: Vec::new() },
+    );
+}
+
+/// A fetch runs no branch code: only Cargo's refusal to change a branch's
+/// lock is the branch's, and main's lock and every other failure are Cairn's.
+#[test]
+fn only_a_locked_refusal_makes_a_crate_fetch_failure_the_branch_s() {
+    let failed = |output: &str| BatchOutcome::Failed {
+        output: output.into(),
+    };
+    let attribution = |outcome, branch_build| {
+        crate_fetch_result(outcome, branch_build)
+            .unwrap_err()
+            .attribution
+    };
+    let refused = "    Updating `crates-io` index\nerror: cannot update the lock file /b/cell/src-tauri/Cargo.lock because --locked was passed to prevent this\nhelp: to generate the lock file without accessing the network, remove the --locked flag and use --offline instead.";
+    let older_refused = "error: the lock file /b/cell/src-tauri/Cargo.lock needs to be updated but --locked was passed to prevent this";
+    assert_eq!(attribution(failed(refused), true), Attribution::Branch);
+    assert_eq!(
+        attribution(failed(older_refused), true),
+        Attribution::Branch
+    );
+    assert_eq!(attribution(failed(refused), false), Attribution::Cairn);
+    for output in [
+        "error: failed to download from `https://index.crates.io/config.json`\n\nCaused by:\n  [6] Could not resolve hostname",
+        "error: failed to get `serde` as a dependency of package `cairn-core`",
+        "warning: unused manifest key: package.--locked was passed to prevent this\nerror: spurious network error",
+    ] {
+        assert_eq!(attribution(failed(output), true), Attribution::Cairn, "{output}");
+    }
+    assert_eq!(
+        attribution(BatchOutcome::Unavailable("admission refused".into()), true),
+        Attribution::Cairn
+    );
+    assert!(crate_fetch_result(BatchOutcome::Succeeded { width: None }, true).is_ok());
+}
+
 /// Failure attribution is a merge-authority boundary: branch output and exit
 /// status never acquire the authority of an admission refusal or main build.
 #[test]
