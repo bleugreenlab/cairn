@@ -3947,9 +3947,9 @@ async fn render_resource_body(
         }).await?,
         CairnResource::Changed { project, number } => off_frame(|| async move {
             if params.is_empty() {
-                read_issue_changed(db, &project, number).await
+                read_issue_changed(orch, db, &project, number).await
             } else {
-                read_issue_changed_projection(db, &project, number, &params).await
+                read_issue_changed_projection(orch, db, &project, number, &params).await
             }
         }).await?,
         CairnResource::NodeDiff {

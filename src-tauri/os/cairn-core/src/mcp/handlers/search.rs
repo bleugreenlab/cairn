@@ -139,7 +139,7 @@ fn render_selected_tree_grep<'a>(
         ..Default::default()
     };
     for (path, bytes) in files {
-        let mut searcher = build_grep_searcher(payload);
+        let mut searcher = build_grep_searcher(payload, grep_searcher::BinaryDetection::quit(0));
         grep_collect_into(
             &mut searcher,
             matcher,
@@ -632,11 +632,14 @@ pub(crate) fn grep_context_window(payload: &GrepPayload) -> (usize, usize) {
 
 /// Build the searcher (binary detection, line numbers, context window) for a
 /// grep. Shared by the directory walker and the single-file bytes renderer.
-fn build_grep_searcher(payload: &GrepPayload) -> grep_searcher::Searcher {
+fn build_grep_searcher(
+    payload: &GrepPayload,
+    binary_detection: grep_searcher::BinaryDetection,
+) -> grep_searcher::Searcher {
     let mut builder = grep_searcher::SearcherBuilder::new();
     let (before, after) = grep_context_window(payload);
     builder
-        .binary_detection(grep_searcher::BinaryDetection::quit(b'\x00'))
+        .binary_detection(binary_detection)
         .line_number(true)
         .before_context(before)
         .after_context(after);
@@ -1302,7 +1305,13 @@ pub(crate) fn render_single_file_grep(
     label: &str,
     payload: &GrepPayload,
 ) -> Result<GrepWindow, String> {
-    let collected = collect_single_file_grep(bytes, label, payload)?;
+    window_single_file_grep(collect_single_file_grep(bytes, label, payload)?, payload)
+}
+
+fn window_single_file_grep(
+    collected: Vec<GrepLine>,
+    payload: &GrepPayload,
+) -> Result<GrepWindow, String> {
     let output_mode = payload.output_mode.as_deref().unwrap_or("content");
     let show_line_numbers = payload.line_numbers.unwrap_or(true);
     let offset = payload.offset.unwrap_or(0) as usize;
@@ -1330,6 +1339,20 @@ pub(crate) fn collect_single_file_grep(
     label: &str,
     payload: &GrepPayload,
 ) -> Result<Vec<GrepLine>, String> {
+    collect_grep_bytes(
+        bytes,
+        label,
+        payload,
+        grep_searcher::BinaryDetection::quit(0),
+    )
+}
+
+fn collect_grep_bytes(
+    bytes: &[u8],
+    label: &str,
+    payload: &GrepPayload,
+    binary_detection: grep_searcher::BinaryDetection,
+) -> Result<Vec<GrepLine>, String> {
     let output_mode = payload.output_mode.as_deref().unwrap_or("content");
     if !matches!(output_mode, "files_with_matches" | "count" | "content") {
         return Err(format!(
@@ -1338,7 +1361,7 @@ pub(crate) fn collect_single_file_grep(
         ));
     }
     let matcher = build_grep_matcher(payload)?;
-    let mut searcher = build_grep_searcher(payload);
+    let mut searcher = build_grep_searcher(payload, binary_detection);
     let mut collected: Vec<GrepLine> = Vec::new();
     // `files_with_matches` stops at a file's first match, which may lie
     // outside the window while a later one lies inside it; under a window,
@@ -1528,7 +1551,13 @@ pub fn body_grep_payload_with(
 /// text through the same matcher, searcher, and window the single-file path
 /// uses, with path-less output. The window's counts are the body's own.
 pub fn grep_materialized_body(body: &str, payload: &GrepPayload) -> Result<GrepWindow, String> {
-    render_single_file_grep(body.as_bytes(), "", payload)
+    let collected = collect_grep_bytes(
+        body.as_bytes(),
+        "",
+        payload,
+        grep_searcher::BinaryDetection::none(),
+    )?;
+    window_single_file_grep(collected, payload)
 }
 
 /// Engine-level bounds for one filesystem grep walk that the agent-facing
@@ -1677,7 +1706,7 @@ fn grep_collect_tree(
         walker_builder.overrides(overrides);
     }
 
-    let mut searcher = build_grep_searcher(&payload);
+    let mut searcher = build_grep_searcher(&payload, grep_searcher::BinaryDetection::quit(0));
     let (_, after) = grep_context_window(&payload);
     let cap = GrepCap::new(limits.max_per_file, after);
 
@@ -1984,10 +2013,16 @@ mod tests {
 
     #[test]
     fn grep_materialized_body_drops_path_and_counts_matches() {
-        let body = "alpha\nneedle one\ngamma\nneedle two\n";
+        let body = "\0alpha\nneedle one\ngamma\nneedle two\n\0";
         let payload = body_grep_payload(&[qp("grep", "needle")], false)
             .unwrap()
             .unwrap();
+        assert_eq!(
+            render_single_file_grep(body.as_bytes(), "binary", &payload)
+                .unwrap()
+                .match_count,
+            Some(0)
+        );
         let window = grep_materialized_body(body, &payload).unwrap();
         let rendered = window.body;
         assert_eq!(window.match_count, Some(2));

@@ -1,16 +1,18 @@
 //! Layered node workspace diff resource.
 
+use std::collections::HashMap;
+use std::path::Path;
 #[cfg(test)]
-use std::path::Component;
-use std::path::{Path, PathBuf};
+use std::path::{Component, PathBuf};
 
 use cairn_common::query::QueryParam;
 use globset::GlobBuilder;
 
 use super::common::{find_node_job, read_resource};
 use super::files::{
-    dedupe_file_changes_by_path, load_job_file_changes, push_file_change_table, FileChangeRow,
+    binary_change_cell, dedupe_file_changes_by_path, push_file_change_table_with, FileChangeRow,
 };
+use cairn_core::diff::ResolvedNodeRange;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::query::find_query_value;
 use cairn_core::internal::storage::{
@@ -37,13 +39,12 @@ struct DiffRequest<'a> {
     glob: Option<&'a str>,
 }
 
+/// The names a node's diff is labelled with when no range resolves for it.
 #[derive(Debug)]
 struct DiffCoords {
-    execution_id: Option<String>,
-    repo_path: String,
     /// The branch this node's work merges into, as recorded by `base_branch`:
     /// the parent issue's branch for a stacked child, the project default
-    /// otherwise. The live fork point is computed against its current head.
+    /// otherwise.
     base_branch: String,
     branch: Option<String>,
 }
@@ -70,14 +71,16 @@ struct CheckData {
     whitespace_total: usize,
 }
 
+/// Where the symbols view reads a changed file's current content: the resolved
+/// range's own store at its tip, so outlines describe the same commit the
+/// summary and patch do.
 enum DiffContentSource {
     #[cfg(test)]
     Live {
         worktree: PathBuf,
     },
-    Archived {
-        repo_path: PathBuf,
-        pack: Option<(Vec<u8>, Vec<u8>)>,
+    Store {
+        store: Box<ObjectStore>,
         tip_sha: String,
     },
     Unavailable {
@@ -85,46 +88,7 @@ enum DiffContentSource {
     },
 }
 
-enum DiffContentReader<'a> {
-    #[cfg(test)]
-    Live {
-        worktree: &'a Path,
-    },
-    Archived {
-        store: Box<ObjectStore>,
-        tip_sha: &'a str,
-    },
-    Unavailable {
-        reason: String,
-    },
-}
-
 impl DiffContentSource {
-    fn reader(&self) -> DiffContentReader<'_> {
-        match self {
-            #[cfg(test)]
-            Self::Live { worktree } => DiffContentReader::Live { worktree },
-            Self::Archived {
-                repo_path,
-                pack,
-                tip_sha,
-            } => match ObjectStore::new(repo_path, pack.clone()) {
-                Ok(store) => DiffContentReader::Archived {
-                    store: Box::new(store),
-                    tip_sha,
-                },
-                Err(error) => DiffContentReader::Unavailable {
-                    reason: format!("archived source store could not be opened: {error}"),
-                },
-            },
-            Self::Unavailable { reason } => DiffContentReader::Unavailable {
-                reason: reason.clone(),
-            },
-        }
-    }
-}
-
-impl DiffContentReader<'_> {
     fn read_path(&self, path: &str) -> Result<Vec<u8>, String> {
         match self {
             #[cfg(test)]
@@ -140,9 +104,9 @@ impl DiffContentReader<'_> {
                 }
                 read_live_source_no_follow(worktree, relative)
             }
-            Self::Archived { store, tip_sha } => store
+            Self::Store { store, tip_sha } => store
                 .resolve_path_at_commit(tip_sha, path)
-                .map_err(|error| format!("archived source could not be resolved: {error}")),
+                .map_err(|error| format!("source at the range tip could not be resolved: {error}")),
             Self::Unavailable { reason } => Err(reason.clone()),
         }
     }
@@ -240,6 +204,9 @@ struct DiffData {
     branch: Option<String>,
     commits_ahead: Option<i32>,
     rows: Vec<FileChangeRow>,
+    binary: BinarySizes,
+    /// `None` when no range resolved: every view then says the diff is
+    /// unavailable rather than rendering an empty change set.
     patch: Option<String>,
     commits: Option<Vec<DisplayCommit>>,
     check: CheckData,
@@ -280,17 +247,23 @@ pub(super) async fn read_node_diff(
         Err(error) => return Err(error),
     };
 
-    // The live range is jj work and the archived one is an object-store diff;
-    // each source's rows are read in a short read of their own beforehand, so
-    // none of that runs inside a transaction.
-    let mut data = match load_live_data(orch, &coords, limits).await {
-        Some(data) => data,
-        None => match load_archived_data(&db, &coords, request.view == DiffView::Symbols, limits)
-            .await
-        {
-            Some(data) => data,
-            None => load_cache_data(&db, &job_id, &coords).await,
+    // The one range every rendering of "what this node changed" resolves, live
+    // or archived; summary, patch, commits, check, and symbols all read it.
+    let resolved =
+        cairn_core::diff::resolve_node_range(&db, &job_id, &orch.jj_binary_path, &orch.config_dir)
+            .await;
+    let mut data = match resolved {
+        Ok(Some(range)) => match range_data(range, limits) {
+            Ok(data) => data,
+            Err(error) => {
+                unavailable_data(coords, format!("its patch could not be rendered: {error}"))
+            }
         },
+        Ok(None) => unavailable_data(
+            coords,
+            "this node has neither a live branch range nor archived execution history".to_string(),
+        ),
+        Err(error) => unavailable_data(coords, format!("its range could not be resolved: {error}")),
     };
 
     if let Some(pattern) = request.glob {
@@ -371,8 +344,7 @@ async fn load_diff_coords(
 ) -> Result<DiffCoords, String> {
     let mut rows = conn
         .query(
-            "SELECT j.execution_id, p.repo_path,
-                    COALESCE(j.base_branch, p.default_branch, 'main'), j.branch
+            "SELECT COALESCE(j.base_branch, p.default_branch, 'main'), j.branch
              FROM jobs j JOIN projects p ON j.project_id = p.id
              WHERE j.id = ?1 LIMIT 1",
             (job_id,),
@@ -384,23 +356,14 @@ async fn load_diff_coords(
         .await
         .map_err(|error| format!("Failed to load node diff coordinates: {error}"))?
         .ok_or_else(|| "Node diff coordinates were not found".to_string())?;
-    let execution_id = row
-        .opt_text(0)
-        .ok()
-        .flatten()
-        .filter(|value| !value.is_empty());
     let branch = row
-        .opt_text(3)
+        .opt_text(1)
         .ok()
         .flatten()
         .filter(|value| !value.is_empty());
     Ok(DiffCoords {
-        execution_id,
-        repo_path: row
-            .text(1)
-            .map_err(|error| format!("Invalid node diff repo path: {error}"))?,
         base_branch: row
-            .text(2)
+            .text(0)
             .map_err(|error| format!("Invalid node diff base branch: {error}"))?,
         branch,
     })
@@ -413,7 +376,12 @@ async fn load_diff_coords(
 pub(super) struct RangeDiff {
     pub patch: String,
     pub rows: Vec<FileChangeRow>,
+    /// The binary changes among `rows`, keyed by path.
+    pub binary: BinarySizes,
 }
+
+/// A binary change's old and new blob sizes, keyed by path.
+pub(super) type BinarySizes = HashMap<String, (Option<u64>, Option<u64>)>;
 
 /// The patch and per-file rows of `base..tip`, for the paths `include` accepts.
 pub(super) fn diff_data_between(
@@ -423,6 +391,11 @@ pub(super) fn diff_data_between(
     include: &dyn Fn(&str) -> bool,
 ) -> Result<RangeDiff, String> {
     let RangePatch { patch, files } = render_range_patch(store, base, tip, include)?;
+    let binary = files
+        .iter()
+        .filter(|file| file.binary)
+        .map(|file| (file.path.clone(), (file.old_size, file.new_size)))
+        .collect();
     let rows = files
         .into_iter()
         .map(|file| {
@@ -435,137 +408,43 @@ pub(super) fn diff_data_between(
             )
         })
         .collect();
-    Ok(RangeDiff { patch, rows })
+    Ok(RangeDiff {
+        patch,
+        rows,
+        binary,
+    })
 }
 
-async fn load_live_data(
-    orch: &Orchestrator,
-    coords: &DiffCoords,
-    limits: ReadLimits,
-) -> Option<DiffData> {
-    let branch = coords.branch.as_deref()?;
-    let repo = Path::new(&coords.repo_path);
-    let range = match cairn_core::diff::live_branch_range(
-        &orch.jj_binary_path,
-        &orch.config_dir,
-        repo,
+/// Every view's data from the node's one resolved range.
+fn range_data(range: ResolvedNodeRange, limits: ReadLimits) -> Result<DiffData, String> {
+    let ResolvedNodeRange {
+        store,
+        base_sha,
+        tip_sha,
+        integration_target,
         branch,
-        &coords.base_branch,
-    )
-    .await
-    {
-        Ok(range) => range,
-        Err(error) => {
-            log::debug!("node diff has no live range: {error}");
-            return None;
-        }
-    };
-    let (base, tip, base_head) = (range.base, range.tip, range.target_head);
-    let store = ObjectStore::new(repo, None).ok()?;
-    let RangeDiff { patch, rows } = diff_data_between(&store, &base, &tip, &|_| true).ok()?;
-    let commits = list_range_commits(&store, &base, &tip)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|commit| DisplayCommit {
-            commit_id: commit.sha,
-            change_id: None,
-            description: commit.summary,
-            author: commit.author,
-            timestamp: commit.timestamp.to_string(),
-            working_copy: false,
-        })
-        .collect::<Vec<_>>();
-    let (marker_findings, marker_total) = scan_added_lines(
-        &patch,
-        ScanKind::Marker,
-        limits.limit(None, FINDING_CAP, None),
-    );
-    let (whitespace_findings, whitespace_total) = scan_added_lines(
-        &patch,
-        ScanKind::Whitespace,
-        limits.limit(None, FINDING_CAP, None),
-    );
-    let commits_ahead = count_commits_ahead(&store, &base, &tip);
-    Some(DiffData {
-        source_note: None,
-        content_source: DiffContentSource::Archived {
-            repo_path: repo.to_path_buf(),
-            pack: None,
-            tip_sha: tip.clone(),
-        },
-        base_branch: coords.base_branch.clone(),
-        fork_point: Some(base),
-        base_head: Some(base_head),
-        current_revision: Some(tip),
-        branch: coords.branch.clone(),
-        commits_ahead: Some(commits_ahead),
+        target_head,
+    } = range;
+    let RangeDiff {
+        patch,
         rows,
-        patch: Some(patch),
-        commits: Some(commits),
-        check: CheckData {
-            workspace_state: "runner logical head".to_string(),
-            marker_findings,
-            marker_total,
-            whitespace_findings,
-            whitespace_total,
-            ..CheckData::default()
-        },
-    })
-}
-
-/// An execution's archived range endpoints.
-async fn load_archived_range(
-    conn: &cairn_db::storage::TrackedConnection,
-    execution_id: &str,
-) -> Option<(String, String)> {
-    let mut rows = conn
-        .query(
-            "SELECT base_sha, tip_sha FROM execution_history WHERE execution_id = ?1 LIMIT 1",
-            (execution_id,),
-        )
-        .await
-        .ok()?;
-    let row = rows.next().await.ok()??;
-    Some((row.text(0).ok()?, row.text(1).ok()?))
-}
-
-async fn load_archived_data(
-    db: &cairn_core::internal::storage::LocalDb,
-    coords: &DiffCoords,
-    retain_content_source: bool,
-    limits: ReadLimits,
-) -> Option<DiffData> {
-    let execution_id = coords.execution_id.clone()?;
-    let (base, tip) = {
-        let execution_id = execution_id.clone();
-        read_resource(db, move |conn| {
-            Box::pin(async move { Ok(load_archived_range(conn, &execution_id).await) })
-        })
-        .await
-        .ok()??
-    };
-    // Inline or in the content store; a pack the store cannot produce falls
-    // through to the project repository, as reconstruction does.
-    let pack = cairn_core::internal::storage::events::load_execution_pack(db, &execution_id)
-        .await
+        binary,
+    } = diff_data_between(&store, &base_sha, &tip_sha, &|_| true)?;
+    let commits = list_range_commits(&store, &base_sha, &tip_sha)
         .ok()
-        .flatten();
-    let content_source =
-        archived_content_source(&coords.repo_path, &tip, &pack, retain_content_source);
-    let store = ObjectStore::new(Path::new(&coords.repo_path), pack).ok()?;
-    let RangeDiff { patch, rows } = diff_data_between(&store, &base, &tip, &|_| true).ok()?;
-    let commits = list_range_commits(&store, &base, &tip)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|commit| DisplayCommit {
-            commit_id: commit.sha,
-            change_id: None,
-            description: commit.summary,
-            author: commit.author,
-            timestamp: commit.timestamp.to_string(),
-            working_copy: false,
-        })
-        .collect::<Vec<_>>();
+        .map(|commits| {
+            commits
+                .into_iter()
+                .map(|commit| DisplayCommit {
+                    commit_id: commit.sha,
+                    change_id: None,
+                    description: commit.summary,
+                    author: commit.author,
+                    timestamp: commit.timestamp.to_string(),
+                    working_copy: false,
+                })
+                .collect::<Vec<_>>()
+        });
     let (marker_findings, marker_total) = scan_added_lines(
         &patch,
         ScanKind::Marker,
@@ -576,24 +455,34 @@ async fn load_archived_data(
         ScanKind::Whitespace,
         limits.limit(None, FINDING_CAP, None),
     );
-    let commits_ahead = count_commits_ahead(&store, &base, &tip);
-    Some(DiffData {
-        source_note: Some(
-            "Workspace torn down; rendered from archived execution history. Renames may appear as delete + add."
-                .to_string(),
-        ),
-        content_source,
-        base_branch: coords.base_branch.clone(),
-        fork_point: Some(base.clone()),
-        base_head: None,
-        current_revision: Some(tip.clone()),
-        branch: coords.branch.clone(),
+    let commits_ahead = count_commits_ahead(&store, &base_sha, &tip_sha);
+    let archived = target_head.is_none();
+    Ok(DiffData {
+        source_note: archived.then(|| {
+            "Rendered from recorded change history: the branch has no live range of its own."
+                .to_string()
+        }),
+        content_source: DiffContentSource::Store {
+            store: Box::new(store),
+            tip_sha: tip_sha.clone(),
+        },
+        base_branch: integration_target,
+        fork_point: Some(base_sha),
+        base_head: target_head,
+        current_revision: Some(tip_sha),
+        branch,
         commits_ahead: Some(commits_ahead),
         rows,
+        binary,
         patch: Some(patch),
-        commits: Some(commits),
+        commits,
         check: CheckData {
-            workspace_state: "workspace torn down".to_string(),
+            workspace_state: if archived {
+                "unavailable (archived range)"
+            } else {
+                "runner logical head"
+            }
+            .to_string(),
             marker_findings,
             marker_total,
             whitespace_findings,
@@ -603,36 +492,25 @@ async fn load_archived_data(
     })
 }
 
-async fn load_cache_data(
-    db: &cairn_core::internal::storage::LocalDb,
-    job_id: &str,
-    coords: &DiffCoords,
-) -> DiffData {
-    let job_id = job_id.to_owned();
-    let rows = read_resource(db, move |conn| {
-        Box::pin(async move { Ok(load_job_file_changes(conn, &job_id).await) })
-    })
-    .await
-    .unwrap_or_default();
+/// A node with no resolvable range. Its changed files are not guessed from the
+/// write log, whose paths need not match any `base..tip`; the page says the diff
+/// is unavailable and why, labelled with the node's recorded branch names.
+fn unavailable_data(coords: DiffCoords, reason: String) -> DiffData {
     DiffData {
-        source_note: Some(
-            "Legacy cache fallback: patch, commit, revision, conflict, whitespace, and structural symbol views are unavailable because this execution has no archived history."
-                .to_string(),
-        ),
-        content_source: DiffContentSource::Unavailable {
-            reason: "legacy cache records changed paths and counts but no file content".to_string(),
-        },
-        base_branch: coords.base_branch.clone(),
+        source_note: Some(format!("Diff unavailable: {reason}.")),
+        content_source: DiffContentSource::Unavailable { reason },
+        base_branch: coords.base_branch,
         fork_point: None,
         base_head: None,
         current_revision: None,
-        branch: coords.branch.clone(),
+        branch: coords.branch,
         commits_ahead: None,
-        rows,
+        rows: Vec::new(),
+        binary: BinarySizes::new(),
         patch: None,
         commits: None,
         check: CheckData {
-            workspace_state: "unavailable (legacy cache only)".to_string(),
+            workspace_state: "unavailable".to_string(),
             ..CheckData::default()
         },
     }
@@ -691,17 +569,25 @@ fn render_summary(
     if let Some(note) = &data.source_note {
         out.push_str(&format!("\n> {note}\n"));
     }
+    let diff_uri = format!("cairn://p/{project}/{number}/{exec_seq}/{node_id}/diff");
+    if data.patch.is_none() {
+        out.push_str("\nChanged files are unavailable.\n");
+        return out;
+    }
     out.push_str(&format!(
         "\n**{} files, +{} -{}**\n\n",
         rows.len(),
         additions,
         deletions
     ));
-    let diff_uri = format!("cairn://p/{project}/{number}/{exec_seq}/{node_id}/diff");
     if rows.is_empty() {
         out.push_str("No changes in the node range.\n");
     } else {
-        push_file_change_table(&mut out, &rows);
+        push_file_change_table_with(&mut out, &rows, &|path| {
+            data.binary
+                .get(path)
+                .map(|(old, new)| binary_change_cell(*old, *new))
+        });
         out.push_str(&format!(
             "\nUse `{diff_uri}?view=patch&file=PATH` for one file.\n"
         ));
@@ -786,25 +672,6 @@ fn render_patch(
     out
 }
 
-fn archived_content_source(
-    repo_path: &str,
-    tip_sha: &str,
-    pack: &Option<(Vec<u8>, Vec<u8>)>,
-    retain: bool,
-) -> DiffContentSource {
-    if retain {
-        DiffContentSource::Archived {
-            repo_path: PathBuf::from(repo_path),
-            pack: pack.clone(),
-            tip_sha: tip_sha.to_string(),
-        }
-    } else {
-        DiffContentSource::Unavailable {
-            reason: "archived source was not requested for this projection".to_string(),
-        }
-    }
-}
-
 fn filter_diff_data_by_glob(data: &mut DiffData, matcher: &globset::GlobMatcher) {
     data.rows.retain(|row| {
         matcher.is_match(&row.0)
@@ -834,6 +701,10 @@ fn render_symbols(
     if let Some(note) = &data.source_note {
         out.push_str(&format!("> {note}\n\n"));
     }
+    if data.patch.is_none() {
+        out.push_str("Changed files are unavailable, so no outlines were rendered.\n");
+        return out;
+    }
 
     let rows = dedupe_file_changes_by_path(&data.rows);
     if rows.is_empty() {
@@ -841,7 +712,7 @@ fn render_symbols(
         return out;
     }
 
-    let reader = data.content_source.reader();
+    let reader = &data.content_source;
     let mut blocks = Vec::with_capacity(rows.len());
     let mut rendered_count = 0usize;
     for row in rows {
@@ -892,6 +763,10 @@ fn render_check(project: &str, number: i32, node_id: &str, data: &DiffData) -> S
         out.push_str(&format!("> {note}\n\n"));
     }
     out.push_str(&format!("- Working copy: {}\n", data.check.workspace_state));
+    if data.patch.is_none() {
+        out.push_str("- Added-line scans: unavailable\n");
+        return out;
+    }
     if !data.check.dirty_paths.is_empty() {
         for path in &data.check.dirty_paths {
             out.push_str(&format!("  - `{path}`\n"));
@@ -1092,7 +967,8 @@ mod tests {
             branch: Some("agent/cairn-42-builder".to_string()),
             commits_ahead: Some(1),
             rows,
-            patch: None,
+            binary: BinarySizes::new(),
+            patch: Some(String::new()),
             commits: None,
             check: CheckData {
                 workspace_state: "clean".to_string(),
@@ -1124,6 +1000,38 @@ mod tests {
         let base = "cairn://p/cairn/42/7/sibling/diff";
         assert!(rendered.contains(&format!("`{base}?view=patch&file=PATH`")));
         assert!(!rendered.contains("cairn:~/diff"));
+    }
+
+    #[test]
+    fn summary_marks_binary_rows_from_codec_metadata() {
+        let mut data = test_data(
+            DiffContentSource::Unavailable {
+                reason: "test source unavailable".to_string(),
+            },
+            vec![
+                (
+                    "pkg/a.wasm".to_string(),
+                    "modified".to_string(),
+                    Some(0),
+                    Some(0),
+                    None,
+                ),
+                changed("src/lib.rs", "modified", None),
+            ],
+        );
+        data.binary
+            .insert("pkg/a.wasm".to_string(), (Some(42_188), Some(42_496)));
+
+        let rendered = render_summary("cairn", 42, 1, "builder", &data);
+        assert!(
+            rendered.contains("| pkg/a.wasm | modified | binary, 41.2 KiB → 41.5 KiB |"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("| src/lib.rs | modified | +2 -1 |"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("**2 files, +2 -1**"), "{rendered}");
     }
 
     #[test]
@@ -1208,24 +1116,22 @@ mod tests {
     }
 
     #[test]
-    fn archived_content_source_is_retained_only_when_requested() {
-        let pack = Some((vec![1, 2, 3], vec![4, 5]));
-        assert!(matches!(
-            archived_content_source("/repo", "tip", &pack, false),
-            DiffContentSource::Unavailable { .. }
-        ));
-        match archived_content_source("/repo", "tip", &pack, true) {
-            DiffContentSource::Archived {
-                repo_path,
-                pack: retained,
-                tip_sha,
-            } => {
-                assert_eq!(repo_path, PathBuf::from("/repo"));
-                assert_eq!(retained, pack);
-                assert_eq!(tip_sha, "tip");
-            }
-            _ => panic!("symbols view must retain archived source coordinates"),
-        }
+    fn unavailable_range_is_not_rendered_as_an_empty_change_set() {
+        let data = unavailable_data(
+            DiffCoords {
+                base_branch: "main".to_string(),
+                branch: Some("agent/cairn-42-builder".to_string()),
+            },
+            "no range".to_string(),
+        );
+        let summary = render_summary("cairn", 42, 1, "builder", &data);
+        assert!(summary.contains("Diff unavailable: no range."));
+        assert!(summary.contains("Changed files are unavailable."));
+        assert!(!summary.contains("0 files"));
+        assert!(!summary.contains("No changes in the node range"));
+        let check = render_check("cairn", 42, "builder", &data);
+        assert!(check.contains("Added-line scans: unavailable"));
+        assert!(!check.contains("Trailing whitespace on added lines: none"));
     }
 
     #[test]
@@ -1260,9 +1166,8 @@ mod tests {
             rows.clone(),
         );
         let archived = test_data(
-            DiffContentSource::Archived {
-                repo_path: origin.path().to_path_buf(),
-                pack: Some((pack, index)),
+            DiffContentSource::Store {
+                store: Box::new(ObjectStore::new(origin.path(), Some((pack, index))).unwrap()),
                 tip_sha: tip,
             },
             rows,
@@ -1275,18 +1180,19 @@ mod tests {
     }
 
     #[test]
-    fn legacy_cache_symbols_degrade_without_changing_summary() {
+    fn symbols_name_an_unreadable_source_per_file() {
         let rows = vec![changed("src/lib.rs", "modified", None)];
         let data = test_data(
             DiffContentSource::Unavailable {
-                reason: "legacy cache records changed paths and counts but no file content"
-                    .to_string(),
+                reason: "store could not be opened".to_string(),
             },
             rows,
         );
 
         let symbols = render_symbols("cairn", 42, "builder", &data, None);
-        assert!(symbols.contains("source unavailable: legacy cache records"));
+        assert!(symbols.contains(
+            "src/lib.rs\n(no current outline: source unavailable: store could not be opened)"
+        ));
     }
 
     #[test]

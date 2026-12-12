@@ -14,7 +14,7 @@
 use crate::security::broker::github::{AppAuthority, InstallationAuthority, API_BASE};
 use crate::services::{HttpClient, HttpResponse};
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::process::Command;
 
 // Named as it always was at the call sites below; the constant itself now lives
@@ -384,6 +384,10 @@ pub struct PullRequest {
     pub(crate) mergeable_state: Option<String>,
     pub(crate) additions: i32,
     pub(crate) deletions: i32,
+    /// How many files GitHub counts in the pull request. Recorded beside
+    /// `additions` and `deletions` as a cross-check on the store's own count.
+    #[serde(default)]
+    pub(crate) changed_files: Option<i64>,
     pub(crate) merged: bool,
     /// The commit a merged pull request wrote to its base. GitHub also fills
     /// this for an open pull request (a test merge), so it means nothing unless
@@ -450,17 +454,6 @@ pub struct Job {
 pub struct Step {
     pub(crate) name: String,
     pub(crate) conclusion: Option<String>,
-}
-
-#[derive(Debug, Deserialize, Serialize, Clone)]
-pub struct PrFile {
-    pub(crate) filename: String,
-    pub(crate) status: String,
-    pub(crate) additions: i32,
-    pub(crate) deletions: i32,
-    pub(crate) changes: i32,
-    pub(crate) patch: Option<String>,
-    pub(crate) previous_filename: Option<String>,
 }
 
 // ── URL Parsing ─────────────────────────────────────────────────
@@ -655,21 +648,6 @@ pub(crate) async fn fetch_reviews(
 ) -> Result<Vec<Review>, String> {
     let url = format!(
         "{}/repos/{}/{}/pulls/{}/reviews",
-        GITHUB_API_BASE, owner, repo, pr_number
-    );
-    github_get_json(http, auth, &url).await
-}
-
-/// Fetch PR files (changed files with diffs) via REST API.
-pub async fn fetch_pr_files(
-    http: &dyn HttpClient,
-    auth: &InstallationAuthority,
-    owner: &str,
-    repo: &str,
-    pr_number: i32,
-) -> Result<Vec<PrFile>, String> {
-    let url = format!(
-        "{}/repos/{}/{}/pulls/{}/files",
         GITHUB_API_BASE, owner, repo, pr_number
     );
     github_get_json(http, auth, &url).await

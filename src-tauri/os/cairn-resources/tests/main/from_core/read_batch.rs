@@ -297,7 +297,7 @@ async fn read_batch_bare_home_resolves_to_node_summary() {
 #[tokio::test]
 async fn read_batch_project_relative_targets_resolve_against_the_run_project() {
     let orch = seeded_orch().await;
-    seed_home_run(&orch).await;
+    seed_wide_change(&orch).await;
 
     let envelope = read_batch_envelope_for_run(
         &orch,
@@ -312,17 +312,11 @@ async fn read_batch_project_relative_targets_resolve_against_the_run_project() {
     }
     // The collection is the run's project's: its seeded issue is listed.
     assert!(envelope.text.contains("First"), "{}", envelope.text);
-    exec(
-        &orch,
-        "INSERT INTO file_changes(id, job_id, file_path, status, additions, deletions, created_at)
-         VALUES ('fc-relative', 'job-rb', 'src/keep.rs', 'modified', 1, 0, 1)",
-    )
-    .await;
     let envelope = read_batch_envelope_for_run(
         &orch,
         serde_json::json!([
-            "cairn:@/1/changed?grep=keep glob=*.rs",
-            "cairn:@/1/changed?grep=keep&glob=*.rs",
+            "cairn:@/1/changed?grep=change-72 glob=*.txt",
+            "cairn:@/1/changed?grep=change-72&glob=*.txt",
             "cairn:@/issues?grep=First&output_mode=files_with_matches head_limit=1"
         ]),
         Some("run-rb"),
@@ -556,50 +550,256 @@ async fn grep_over_a_resource_body_marks_its_head_limit_window() {
 #[tokio::test]
 async fn grep_over_changed_composes_with_glob_pushdown() {
     let orch = seeded_orch().await;
-    seed_project(&orch).await;
-    exec(
-        &orch,
-        "INSERT INTO issues(id, project_id, number, title, status, created_at, updated_at)
-         VALUES ('issue-rb-1', 'proj-rb', 1, 'First', 'active', 1, 1)",
-    )
-    .await;
-    exec(
-        &orch,
-        "INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)
-         VALUES ('exec-rb', 'recipe', 'issue-rb-1', 'proj-rb', 'running', 1, 1)",
-    )
-    .await;
-    exec(
-        &orch,
-        "INSERT INTO jobs(id, execution_id, issue_id, project_id, node_name, status, created_at, updated_at, uri_segment, branch)
-         VALUES ('job-rb', 'exec-rb', 'issue-rb-1', 'proj-rb', 'Planner', 'complete', 1, 1, 'planner', 'agent/planner')",
-    )
-    .await;
-    exec(
-        &orch,
-        "INSERT INTO file_changes(id, job_id, file_path, status, additions, deletions, created_at)
-         VALUES ('fc-1', 'job-rb', 'src/keep.rs', 'modified', 1, 0, 1)",
-    )
-    .await;
-    exec(
-        &orch,
-        "INSERT INTO file_changes(id, job_id, file_path, status, additions, deletions, created_at)
-         VALUES ('fc-2', 'job-rb', 'notes.md', 'modified', 1, 0, 1)",
-    )
-    .await;
+    seed_wide_change(&orch).await;
 
     let envelope = read_batch_envelope(
         &orch,
-        serde_json::json!(["cairn://p/RB/1/changed?glob=**/*.rs&grep=keep"]),
+        serde_json::json!(["cairn://p/RB/1/changed?glob=change-7?.txt&grep=0"]),
     )
     .await;
 
     let seg = &envelope.segments[0];
     assert_eq!(seg.kind, SegmentKind::Grep);
-    // glob pushdown drops notes.md before grep; only src/keep.rs remains.
+    // glob pushdown keeps change-70..72 before grep; only change-70 matches `0`.
     assert_eq!(seg.match_count, Some(1), "{}", envelope.text);
-    assert!(envelope.text.contains("keep.rs"), "{}", envelope.text);
-    assert!(!envelope.text.contains("notes.md"), "{}", envelope.text);
+    assert!(envelope.text.contains("change-70.txt"), "{}", envelope.text);
+    assert!(
+        !envelope.text.contains("change-00.txt"),
+        "{}",
+        envelope.text
+    );
+}
+
+/// Run `git` in `repo` and return its trimmed stdout.
+fn git(repo: &std::path::Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.com",
+        ])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_string()
+}
+
+/// `job-rb`'s run (node `cairn://p/rb/1/1/builder`) over a repository whose
+/// `base..tip` is core's wide diff fixture: 73 files, a binary at index 36,
+/// and `wide-diff-last-needle` in the last. The range is recorded as execution
+/// `exec-rb`'s archived history, so every node-range reader resolves it from
+/// the repository's objects with no branch store.
+async fn seed_wide_change(orch: &Orchestrator) {
+    let repo = tempfile::tempdir().unwrap().keep();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("README.md"), "fixture\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "base"]);
+    let base = git(&repo, &["rev-parse", "HEAD"]);
+    cairn_core::diff::write_wide_diff_fixture(&repo);
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "tip"]);
+    let tip = git(&repo, &["rev-parse", "HEAD"]);
+
+    seed_home_run_at(orch, repo.to_str().unwrap()).await;
+    exec(
+        orch,
+        format!(
+            "INSERT INTO execution_history(execution_id, base_sha, tip_sha)
+             VALUES ('exec-rb', '{base}', '{tip}')"
+        ),
+    )
+    .await;
+}
+
+async fn seed_wide_pr_artifact(orch: &Orchestrator) {
+    exec(
+        orch,
+        "INSERT INTO merge_requests(id, job_id, project_id, issue_id, title, source_branch, target_branch, status, is_local, opened_at, updated_at)
+         VALUES ('mr-wide', 'job-rb', 'proj-rb', 'issue-rb-1', 'Wide PR', 'agent/builder', 'main', 'merged', 1, 2, 2)",
+    )
+    .await;
+    exec(
+        orch,
+        "INSERT INTO artifacts(id, job_id, artifact_type, data, output_name, created_at, updated_at)
+         VALUES ('art-wide', 'job-rb', 'create-pr', '{\"title\":\"Wide PR\",\"body\":\"Description\"}', 'create-pr', 1, 1)",
+    )
+    .await;
+}
+
+fn fixture_paths(text: &str) -> std::collections::BTreeSet<String> {
+    regex::Regex::new(r"change-\d\d\.txt")
+        .unwrap()
+        .find_iter(text)
+        .map(|found| found.as_str().to_string())
+        .collect()
+}
+
+/// The issue's `/changed` (bare and projected) and its change node's `/diff`
+/// are one set of rows: every file of a change wider than a GitHub page, and
+/// nothing from the per-write log.
+#[tokio::test]
+async fn changed_and_the_node_diff_list_the_same_files() {
+    let orch = seeded_orch().await;
+    seed_wide_change(&orch).await;
+    seed_wide_pr_artifact(&orch).await;
+    exec(
+        &orch,
+        "INSERT INTO file_changes(id, job_id, file_path, status, additions, deletions, created_at)
+         VALUES ('fc-log', 'job-rb', 'only/in-the-write-log.rs', 'modified', 1, 0, 1)",
+    )
+    .await;
+
+    let changed = read_batch_text(&orch, serde_json::json!(["cairn://p/rb/1/changed"])).await;
+    assert!(
+        changed.contains("The issue's net change at `cairn://p/rb/1/1/builder`"),
+        "{changed}"
+    );
+    assert!(changed.contains("**73 files, +7101 -0**"), "{changed}");
+    assert!(
+        changed.contains("| change-36.txt | added | binary, 8 B |"),
+        "{changed}"
+    );
+    assert!(!changed.contains("in-the-write-log"), "{changed}");
+
+    let projected = read_batch_text(
+        &orch,
+        serde_json::json!(["cairn://p/rb/1/changed?output_mode=files_with_matches"]),
+    )
+    .await;
+    let diff = read_batch_text(&orch, serde_json::json!(["cairn://p/rb/1/1/builder/diff"])).await;
+
+    let expected: std::collections::BTreeSet<String> = (0..73)
+        .map(|index| format!("change-{index:02}.txt"))
+        .collect();
+    assert_eq!(fixture_paths(&changed), expected, "{changed}");
+    assert_eq!(fixture_paths(&projected), expected, "{projected}");
+    assert_eq!(fixture_paths(&diff), expected, "{diff}");
+    assert!(diff.contains("**73 files, +7101 -0**"), "{diff}");
+    assert!(
+        diff.contains("| change-36.txt | added | binary, 8 B |"),
+        "{diff}"
+    );
+    let artifact = read_batch_text(
+        &orch,
+        serde_json::json!(["cairn://p/rb/1/1/builder/create-pr"]),
+    )
+    .await;
+    assert!(
+        artifact.contains("### Files (73 changed, +7101 -0"),
+        "{artifact}"
+    );
+    assert_eq!(fixture_paths(&artifact), expected, "{artifact}");
+}
+
+/// The change node is the job presenting the latest merge request, resolved
+/// through a legacy `pr` action run to its parent job, even when that job no
+/// longer records a branch and a newer node has one: its archived range
+/// resolves through its execution.
+#[tokio::test]
+async fn changed_follows_the_merge_request_to_its_presenting_job() {
+    let orch = seeded_orch().await;
+    seed_wide_change(&orch).await;
+    exec(&orch, "UPDATE jobs SET branch = NULL WHERE id = 'job-rb'").await;
+    exec(
+        &orch,
+        "INSERT INTO jobs(id, execution_id, issue_id, project_id, node_name, status, created_at, updated_at, uri_segment, branch)
+         VALUES ('job-newer', 'exec-rb', 'issue-rb-1', 'proj-rb', 'Other', 'complete', 5, 5, 'other', 'agent/other')",
+    )
+    .await;
+    exec(
+        &orch,
+        "INSERT INTO action_runs(id, execution_id, recipe_node_id, action_config_id, issue_id, project_id, status, parent_job_id, created_at)
+         VALUES ('pr-run', 'exec-rb', 'pr', 'builtin:pr', 'issue-rb-1', 'proj-rb', 'complete', 'job-rb', 2)",
+    )
+    .await;
+    exec(
+        &orch,
+        "INSERT INTO merge_requests(id, job_id, project_id, issue_id, title, source_branch, target_branch, status, opened_at, updated_at)
+         VALUES ('mr-rb', 'pr-run', 'proj-rb', 'issue-rb-1', 'PR', 'agent/other', 'main', 'open', 2, 2)",
+    )
+    .await;
+
+    let changed = read_batch_text(&orch, serde_json::json!(["cairn://p/rb/1/changed"])).await;
+    assert!(
+        changed.contains("The issue's net change at `cairn://p/rb/1/1/builder`: head"),
+        "{changed}"
+    );
+    assert!(changed.contains("**73 files"), "{changed}");
+}
+
+/// A grep over the whole patch searches every file's patch, past the binary
+/// in the middle, and finds the line in the last file.
+#[tokio::test]
+async fn whole_patch_grep_finds_the_last_files_line() {
+    let orch = seeded_orch().await;
+    seed_wide_change(&orch).await;
+
+    let envelope = read_batch_envelope(
+        &orch,
+        serde_json::json!(["cairn://p/rb/1/1/builder/diff?view=patch&grep=wide-diff-last-needle"]),
+    )
+    .await;
+    assert_eq!(envelope.segments[0].kind, SegmentKind::Grep);
+    assert_eq!(
+        envelope.segments[0].match_count,
+        Some(1),
+        "{}",
+        envelope.text
+    );
+    assert!(
+        envelope.text.contains("+wide-diff-last-needle"),
+        "{}",
+        envelope.text
+    );
+}
+
+/// A patch longer than one read is paged, and following each `continue:`
+/// footer reaches the last file.
+#[tokio::test]
+async fn following_the_patch_continuation_reaches_the_last_file() {
+    let orch = seeded_orch().await;
+    seed_wide_change(&orch).await;
+    seed_wide_pr_artifact(&orch).await;
+
+    use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};
+    use cairn_common::read::{ReadBatchEnvelope, SegmentKind};
+    use cairn_core::internal::dispatch::dispatch_tool;
+    use cairn_core::internal::mcp::types::McpCallbackRequest;
+
+    let mut target = "cairn://p/rb/1/1/builder/create-pr?diff=full".to_string();
+    for page in 1..100 {
+        let mut payload = serde_json::json!({ "paths": [target], "include_bodies": true });
+        stamp_callback_origin(&mut payload, MODEL_FACING_ORIGIN);
+        let request = McpCallbackRequest {
+            tool: "read_batch".to_string(),
+            payload,
+            ..Default::default()
+        };
+        let content = dispatch_tool(&orch, &request).await.into_inner().content;
+        let envelope: ReadBatchEnvelope =
+            serde_json::from_str(&content).unwrap_or_else(|error| panic!("{error}: {content}"));
+        let segment = &envelope.segments[0];
+        let body = &envelope.bodies.as_ref().unwrap()[0];
+        assert_ne!(segment.kind, SegmentKind::Error, "{target}: {body}");
+        if body.contains("+wide-diff-last-needle") {
+            assert!(page > 1, "the fixture patch must need more than one page");
+            return;
+        }
+        target = segment
+            .continuation
+            .clone()
+            .unwrap_or_else(|| panic!("page {page} has no continuation: {target}"));
+    }
+    panic!("the continuation never reached the last file");
 }
 
 #[tokio::test]

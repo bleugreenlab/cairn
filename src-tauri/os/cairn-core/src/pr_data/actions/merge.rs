@@ -4,12 +4,9 @@
 //! target, never through GitHub's merge API.
 
 use crate::execution::teardown::{cleanup_issue_jobs, TeardownReason, TeardownScope};
-use crate::github::api;
-use crate::github::credentials::get_owner_repo_for_pr;
 use crate::orchestrator::Orchestrator;
 use crate::pr_data::helpers::{
-    assert_main_checkout_clean_for_default_merge, local_pr_files,
-    reconcile_main_checkout_after_merge,
+    assert_main_checkout_clean_for_default_merge, reconcile_main_checkout_after_merge,
 };
 
 /// What the provably-human base-merge policy decides for one merge.
@@ -355,8 +352,7 @@ pub(super) async fn journal_merge_attempt_terminal(
     )
     .await
 }
-use crate::security::broker::github::installation_authority;
-use crate::storage::LocalDb;
+use crate::storage::{LocalDb, NodeDiffFile};
 use cairn_db::models::{HumanBaseMergePolicyReadState, HumanBaseMergePolicyState};
 use cairn_db::turso::params;
 use std::path::Path;
@@ -395,29 +391,154 @@ async fn resolve_file_change_job_id(
     .map_err(|e| db_error("Failed to resolve file-change job owner", e))
 }
 
-/// Store file changes from a merged PR for issue history tracking.
-async fn store_file_changes(
+/// What a landing put on its target, as two commit ids: the target commit the
+/// landing was prepared on (`Publication::target_before`) and the commit it
+/// landed (`Publication::landing_commit`). A squash's landing commit is a child
+/// of `target_before`, and a fast-forward's descends from it, so the tree diff
+/// between them is exactly the change the target received.
+///
+/// Every successful landing journals these in its publication, so the capture
+/// adds nothing to the merge path. They stay valid after the landing moves or
+/// retires the source bookmark, which is what empties a live range read then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandedRange {
+    base: String,
+    tip: String,
+}
+
+impl LandedRange {
+    pub fn new(base: impl Into<String>, tip: impl Into<String>) -> Self {
+        Self {
+            base: base.into(),
+            tip: tip.into(),
+        }
+    }
+
+    fn of(published: &PublishedLanding) -> Self {
+        Self::new(
+            published.publication.target_before.clone(),
+            published.publication.landing_commit.clone(),
+        )
+    }
+}
+
+/// The rows of a landed range, read from the project's object store. The
+/// commits stay readable after the landing: it moves bookmarks, never objects.
+fn render_landed_rows(
+    repo_path: &Path,
+    base: &str,
+    tip: &str,
+) -> Result<Vec<NodeDiffFile>, String> {
+    let store = crate::storage::ObjectStore::new(repo_path, None)?;
+    cairn_codec::diff::render_range_file_diffs_with_patch_budget(&store, base, tip, Some(0))
+        .map(|(files, _)| files)
+}
+
+/// Render a landed range off the async runtime and store its rows as the
+/// merged job's file history. Runs inside the detached post-merge
+/// reconciliation, so neither a slow render nor a failed write reaches the
+/// merge's reply; each failure is logged and skips only the capture.
+async fn capture_landed_files(
     orch: &Orchestrator,
     db: &LocalDb,
+    owner_id: &str,
+    repo_path: &str,
+    range: LandedRange,
+) {
+    let job_id = match resolve_file_change_job_id(db, owner_id).await {
+        Ok(Some(job_id)) => job_id,
+        Ok(None) => {
+            log::warn!("No post-merge file capture for owner {owner_id}: no jobs.id owner found");
+            return;
+        }
+        Err(e) => {
+            log::warn!("No post-merge file capture for owner {owner_id}: {e}");
+            return;
+        }
+    };
+    let repo = std::path::PathBuf::from(repo_path);
+    let LandedRange { base, tip } = range;
+    let (render_base, render_tip) = (base.clone(), tip.clone());
+    let rendered =
+        tokio::task::spawn_blocking(move || render_landed_rows(&repo, &render_base, &render_tip))
+            .await;
+    let files = match rendered {
+        Ok(Ok(files)) => files,
+        Ok(Err(e)) => {
+            log::warn!(
+                "Post-merge file capture for job {job_id} could not render {base}..{tip}: {e}"
+            );
+            return;
+        }
+        Err(e) => {
+            log::warn!("Post-merge file capture for job {job_id} stopped: {e}");
+            return;
+        }
+    };
+    match store_file_changes(db, &job_id, &files).await {
+        Ok(()) => {
+            let _ = orch.services.emitter.emit(
+                "db-change",
+                serde_json::json!({"table": "file_changes", "action": "insert"}),
+            );
+            log::info!(
+                "Stored {} file changes for job {job_id} from {base}..{tip}",
+                files.len()
+            );
+        }
+        Err(e) => log::warn!("Failed to store file changes: {e}"),
+    }
+}
+
+#[derive(Clone)]
+struct LandedFileRow {
+    path: String,
+    status: String,
+    additions: Option<i64>,
+    deletions: Option<i64>,
+    previous_path: Option<String>,
+}
+
+/// Store a merged change's rows for issue history tracking, one per path,
+/// replacing what the job already recorded for that path. A binary file has
+/// no line counts, so its `additions` and `deletions` are NULL.
+async fn store_file_changes(
+    db: &LocalDb,
     job_id: &str,
-    files: &[api::PrFile],
+    files: &[NodeDiffFile],
 ) -> Result<(), String> {
     let job_id = job_id.to_string();
-    let files = files.to_vec();
+    let files: Vec<_> = files
+        .iter()
+        .map(|file| LandedFileRow {
+            path: file.path.clone(),
+            status: file.status.clone(),
+            additions: (!file.binary).then_some(i64::from(file.additions)),
+            deletions: (!file.binary).then_some(i64::from(file.deletions)),
+            previous_path: file.previous_path.clone(),
+        })
+        .collect();
     let now = chrono::Utc::now().timestamp();
 
     db.write(|conn| {
         let job_id = job_id.clone();
         let files = files.clone();
         Box::pin(async move {
-            for file in files {
+            for LandedFileRow {
+                path,
+                status,
+                additions,
+                deletions,
+                previous_path,
+            } in files
+            {
                 let mut rows = conn
                     .query(
                         "SELECT id
                          FROM file_changes
                          WHERE job_id = ?1 AND file_path = ?2
                          LIMIT 1",
-                        params![job_id.as_str(), file.filename.as_str()],
+                        params![job_id.as_str(), path.as_str()],
                     )
                     .await?;
                 let existing_id = crate::storage::next_text(&mut rows, 0).await?;
@@ -429,10 +550,10 @@ async fn store_file_changes(
                          SET status = ?1, additions = ?2, deletions = ?3, previous_path = ?4
                          WHERE id = ?5",
                         params![
-                            file.status.as_str(),
-                            file.additions,
-                            file.deletions,
-                            file.previous_filename.as_deref(),
+                            status.as_str(),
+                            additions,
+                            deletions,
+                            previous_path.as_deref(),
                             existing_id.as_str()
                         ],
                     )
@@ -447,11 +568,11 @@ async fn store_file_changes(
                         params![
                             id.as_str(),
                             job_id.as_str(),
-                            file.filename.as_str(),
-                            file.status.as_str(),
-                            file.additions,
-                            file.deletions,
-                            file.previous_filename.as_deref(),
+                            path.as_str(),
+                            status.as_str(),
+                            additions,
+                            deletions,
+                            previous_path.as_deref(),
                             now
                         ],
                     )
@@ -463,23 +584,17 @@ async fn store_file_changes(
         })
     })
     .await
-    .map_err(|e| db_error("Failed to store file changes", e))?;
-
-    let _ = orch.services.emitter.emit(
-        "db-change",
-        serde_json::json!({"table": "file_changes", "action": "insert"}),
-    );
-
-    Ok(())
+    .map_err(|e| db_error("Failed to store file changes", e))
 }
 
 /// Background post-merge reconciliation shared by the in-app merge
 /// (`merge_pr_for_job`) and the GitHub merge path.
 ///
 /// Runs the side effects that follow a PR landing, in order:
-/// 1. capture the merged file list for issue history,
-/// 2. reconcile the user's main checkout only when the merge advanced the project
+/// 1. reconcile the user's main checkout only when the merge advanced the project
 ///    default branch,
+/// 2. store the merged file list for issue history, rendered from the
+///    [`LandedRange`] the landing journaled (`None` skips it),
 /// 3. tear down the merged issue's worktrees,
 /// 4. refresh the cached PR row.
 ///
@@ -514,11 +629,11 @@ pub async fn reconcile_after_merge(
     orch: Orchestrator,
     db: Arc<LocalDb>,
     ctx: MergeMrContext,
+    landed: Option<LandedRange>,
     checkout_reconciliation: CheckoutReconciliation,
 ) {
     let owner_id = ctx.mr.job_id.clone();
     let repo_path = ctx.mr.repo_path.clone();
-    let pr_number = ctx.mr.github_pr_number;
     let default_branch = ctx.default_branch.clone();
     let target_branch = ctx.target_branch.clone();
     let issue_id = ctx.issue_id.clone();
@@ -529,9 +644,8 @@ pub async fn reconcile_after_merge(
         target_branch
     );
 
-    // 1. Reconcile the user's project checkout FIRST, before the network file
-    //    capture below, so the detach window is bounded by store work rather than
-    //    stretched behind a GitHub round-trip.
+    // 1. Reconcile the user's project checkout FIRST, before the file capture
+    //    below, so the detach window is not stretched behind a range render.
     reconcile_project_checkout(
         &orch,
         &ctx.project_id,
@@ -543,79 +657,11 @@ pub async fn reconcile_after_merge(
     )
     .await;
 
-    let file_change_job_id = match resolve_file_change_job_id(&db, &owner_id).await {
-        Ok(job_id) => job_id,
-        Err(e) => {
-            log::warn!(
-                "Skipping post-merge file capture for owner {}: {}",
-                owner_id,
-                e
-            );
-            None
-        }
-    };
-    if file_change_job_id.is_none() {
-        log::warn!(
-            "Skipping post-merge file capture for owner {}: no jobs.id owner found",
-            owner_id
-        );
-    }
-
-    // 2. Capture file changes for issue history.
-    if let Some(pr_number) = pr_number {
-        match get_owner_repo_for_pr(&ctx.mr.pr_url, &repo_path) {
-            Ok((owner, repo)) => match installation_authority(&orch.db.local, &owner).await {
-                Ok(auth) => {
-                    let http = &*orch.services.http;
-                    match api::fetch_pr_files(http, &auth, &owner, &repo, pr_number).await {
-                        Ok(files) => {
-                            if let Some(file_change_job_id) = file_change_job_id.as_deref() {
-                                let count = files.len();
-                                if let Err(e) =
-                                    store_file_changes(&orch, &db, file_change_job_id, &files).await
-                                {
-                                    log::warn!("Failed to store file changes: {}", e);
-                                } else {
-                                    log::info!(
-                                        "Stored {} file changes for owner {} under job {}",
-                                        count,
-                                        owner_id,
-                                        file_change_job_id
-                                    );
-                                }
-                            }
-                        }
-                        Err(e) => log::warn!("Failed to fetch PR files for history: {}", e),
-                    }
-                }
-                Err(e) => log::warn!("Skipping post-merge file capture (credentials): {}", e),
-            },
-            Err(e) => log::warn!("Skipping post-merge file capture (owner/repo): {}", e),
-        }
-    } else {
-        match local_pr_files(
-            &*orch.services.git,
-            Path::new(&repo_path),
-            &ctx.target_branch,
-            &ctx.source_branch,
-        ) {
-            Ok(files) => {
-                if let Some(file_change_job_id) = file_change_job_id.as_deref() {
-                    if let Err(e) = store_file_changes(&orch, &db, file_change_job_id, &files).await
-                    {
-                        log::warn!("Failed to store local file changes: {}", e);
-                    } else {
-                        log::info!(
-                            "Stored {} local file changes for owner {} under job {}",
-                            files.len(),
-                            owner_id,
-                            file_change_job_id
-                        );
-                    }
-                }
-            }
-            Err(e) => log::warn!("Failed to capture local file changes: {}", e),
-        }
+    // 2. Capture file changes for issue history, before teardown retires the
+    //    branch.
+    match landed {
+        Some(range) => capture_landed_files(&orch, &db, &owner_id, &repo_path, range).await,
+        None => log::warn!("The landing for owner {owner_id} journaled no range; no file capture"),
     }
 
     // 3. Downstream-workspace reconciliation is spawned (not awaited) inside
@@ -1490,6 +1536,7 @@ async fn merge_pr_for_job_past_barrier(
         orch.clone(),
         db,
         merge_context,
+        published.as_ref().map(LandedRange::of),
         CheckoutReconciliation::RepairLocalFold,
     ));
 
@@ -1668,6 +1715,84 @@ mod tests {
         .await
         .unwrap();
         db
+    }
+
+    fn git(repo: &Path, args: &[&str]) -> String {
+        let output = crate::env::git()
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_landed_range_is_captured_after_the_landing_retired_the_branch() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-qm", "base"]);
+        let base = git(repo, &["rev-parse", "HEAD"]);
+        git(repo, &["checkout", "-qb", "feature"]);
+        std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+        std::fs::write(repo.join("logo.bin"), [0u8, 1, 2, 0, 3]).unwrap();
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-qm", "feature"]);
+        let tip = git(repo, &["rev-parse", "HEAD"]);
+        // The landing: the target fast-forwards onto the source, whose bookmark
+        // is then retired, so nothing live still names the range.
+        git(repo, &["checkout", "-q", "main"]);
+        git(repo, &["merge", "-q", "--ff-only", "feature"]);
+        git(repo, &["branch", "-qD", "feature"]);
+
+        let files = render_landed_rows(repo, &base, &tip).unwrap();
+        let db = merge_journal_test_db().await;
+        db.execute(
+            "INSERT INTO jobs (id, project_id, status, created_at, updated_at)
+             VALUES ('job', 'project', 'complete', 1, 1)",
+            (),
+        )
+        .await
+        .unwrap();
+        store_file_changes(&db, "job", &files).await.unwrap();
+        store_file_changes(&db, "job", &files).await.unwrap();
+
+        let rows = db
+            .read(|conn| {
+                Box::pin(async move {
+                    let mut rows = conn
+                        .query(
+                            "SELECT file_path, status, additions, deletions
+                             FROM file_changes WHERE job_id = 'job' ORDER BY file_path",
+                            (),
+                        )
+                        .await?;
+                    let mut out = Vec::new();
+                    while let Some(row) = rows.next().await? {
+                        out.push((row.text(0)?, row.text(1)?, row.opt_i64(2)?, row.opt_i64(3)?));
+                    }
+                    Ok(out)
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("a.txt".into(), "modified".into(), Some(1), Some(1)),
+                ("logo.bin".into(), "added".into(), None, None),
+            ],
+            "one row per path, and a binary file carries no line counts"
+        );
     }
 
     async fn journal_rows(

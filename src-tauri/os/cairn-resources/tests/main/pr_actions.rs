@@ -101,7 +101,6 @@ async fn composed_public_merge(disable_cancel: bool) {
     let http = MockHttpClient::new()
         .respond_to("access_tokens", token_response())
         .respond_to("/git/refs/heads/feature", merge_response(200))
-        .respond_to("/pulls/5/files", files_response())
         .respond_to("/pulls/5/reviews", empty_array_response())
         .respond_to("/check-runs", check_runs_response())
         .respond_to("/pulls/5", pr_response("closed", true));

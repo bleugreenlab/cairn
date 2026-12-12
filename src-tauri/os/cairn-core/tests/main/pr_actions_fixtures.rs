@@ -435,17 +435,6 @@ pub fn check_runs_response() -> HttpResponse {
     )
 }
 
-pub fn files_response() -> HttpResponse {
-    HttpResponse::new(
-        200,
-        serde_json::to_vec(&serde_json::json!([
-            { "filename": "src/lib.rs", "status": "modified", "additions": 10,
-              "deletions": 2, "changes": 12, "patch": "@@ -1 +1 @@\n-old\n+new" }
-        ]))
-        .unwrap(),
-    )
-}
-
 /// A GitHub PUT `/merge` response with the given status. 200 is the success
 /// shape; 405 is GitHub's "not mergeable" refusal.
 pub fn merge_response(status: u16) -> HttpResponse {

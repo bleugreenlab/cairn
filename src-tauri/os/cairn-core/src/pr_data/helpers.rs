@@ -26,6 +26,7 @@ pub(crate) struct ParsedPrDetails {
     pub(crate) mergeable: MergeableState,
     pub(crate) additions: Option<i32>,
     pub(crate) deletions: Option<i32>,
+    pub(crate) changed_files: Option<i64>,
     pub(crate) head_sha: String,
     pub(crate) base_sha: Option<String>,
     /// The commit the merge wrote to the base, for a merged pull request only.
@@ -221,6 +222,7 @@ async fn fetch_pr_via_api_with_backoff(
         mergeable,
         additions: Some(pr.additions),
         deletions: Some(pr.deletions),
+        changed_files: pr.changed_files,
         head_sha: pr.head.sha,
         base_sha: pr.base.map(|base| base.sha).filter(|sha| !sha.is_empty()),
         merge_commit: pr.merge_commit_sha.filter(|_| pr.merged),
@@ -541,14 +543,6 @@ pub enum LeftBehind {
     Unknown(String),
 }
 
-fn run_git(
-    git: &dyn GitClient,
-    repo: &Path,
-    args: &[&str],
-) -> Result<crate::services::GitOutput, String> {
-    git.run(repo, args.iter().map(|arg| arg.to_string()).collect())
-}
-
 /// Compute local mergeability without touching the working tree.
 pub(crate) fn compute_local_mergeable(
     output: Result<crate::services::GitOutput, String>,
@@ -575,41 +569,6 @@ pub(crate) fn merge_tree_conflict_paths(stdout: &str) -> Option<Vec<String>> {
     }
     let paths: Vec<String> = fields.map(str::to_string).collect();
     (!paths.is_empty() && paths.iter().all(|p| !p.is_empty())).then_some(paths)
-}
-
-/// Capture local changed files for a PR-equivalent using git diff --numstat.
-pub(crate) fn local_pr_files(
-    git: &dyn GitClient,
-    repo_path: &Path,
-    target_branch: &str,
-    source_branch: &str,
-) -> Result<Vec<api::PrFile>, String> {
-    // PR semantics: compare the source branch against the merge base with the
-    // target branch, excluding target-only changes that landed after fork.
-    let range = format!("{target_branch}...{source_branch}");
-    let output = run_git(git, repo_path, &["diff", "--numstat", &range])?;
-    if !output.success {
-        return Err(format!("git diff --numstat failed: {}", output.stderr));
-    }
-    let mut files = Vec::new();
-    for line in output.stdout.lines() {
-        let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() < 3 {
-            continue;
-        }
-        let additions = parts[0].parse::<i32>().unwrap_or(0);
-        let deletions = parts[1].parse::<i32>().unwrap_or(0);
-        files.push(api::PrFile {
-            filename: parts[2].to_string(),
-            status: "modified".to_string(),
-            additions,
-            deletions,
-            changes: additions + deletions,
-            patch: None,
-            previous_filename: None,
-        });
-    }
-    Ok(files)
 }
 
 #[cfg(test)]
@@ -640,48 +599,6 @@ pub(crate) mod tests {
             compute_local_mergeable(Err("could not start git".into())),
             MergeableState::Unknown
         );
-    }
-
-    fn git(path: &std::path::Path, args: &[&str]) {
-        let output = crate::env::git()
-            .args(args)
-            .current_dir(path)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    #[test]
-    fn local_pr_files_excludes_target_only_changes_after_fork() {
-        let temp = tempfile::tempdir().unwrap();
-        let repo = temp.path();
-        git(repo, &["init", "-b", "main"]);
-        git(repo, &["config", "user.email", "test@test.com"]);
-        git(repo, &["config", "user.name", "Test User"]);
-
-        std::fs::write(repo.join("file.txt"), "base\n").unwrap();
-        git(repo, &["add", "-A"]);
-        git(repo, &["commit", "-m", "base"]);
-
-        git(repo, &["checkout", "-b", "feature"]);
-        std::fs::write(repo.join("file.txt"), "base\nfeature\n").unwrap();
-        git(repo, &["commit", "-am", "feature"]);
-
-        git(repo, &["checkout", "main"]);
-        std::fs::write(repo.join("file.txt"), "base\ntarget\n").unwrap();
-        git(repo, &["commit", "-am", "target"]);
-
-        let files =
-            local_pr_files(&crate::services::RealGitClient, repo, "main", "feature").unwrap();
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].filename, "file.txt");
-        assert_eq!(files[0].additions, 1);
-        assert_eq!(files[0].deletions, 0);
     }
 
     #[test]

@@ -528,26 +528,70 @@ async fn recorded_landing(db: &LocalDb, mr_id: &str) -> Result<Option<RecordedLa
     let Some((commit, target_branch)) = row else {
         return Ok(None);
     };
-    let intents = db
-        .query_all(
-            "SELECT detail FROM merge_attempt_events
-              WHERE merge_request_id = ?1 AND state = 'executing'
-                AND detail LIKE '{\"publication\":%'",
-            params![mr_id.to_string()],
-            |row| row.text(0),
-        )
-        .await
-        .map_err(|error| format!("the merge journal is unreadable: {error}"))?;
-    let expected_old = intents
-        .iter()
-        .filter_map(|detail| parse_intent(detail))
-        .find(|publication| publication.landing_commit == commit)
+    let expected_old = recorded_publication(db, mr_id, &commit)
+        .await?
         .map(|publication| publication.expected_old);
     Ok(Some(RecordedLanding {
         commit,
         target_branch,
         expected_old,
     }))
+}
+
+async fn recorded_publication(
+    db: &LocalDb,
+    mr_id: &str,
+    commit: &str,
+) -> Result<Option<Publication>, String> {
+    let intents = db
+        .query_all(
+            "SELECT detail FROM merge_attempt_events
+              WHERE merge_request_id = ?1 AND state = 'executing'
+                AND detail LIKE '{\"publication\":%'
+              ORDER BY created_at DESC, rowid DESC",
+            params![mr_id.to_string()],
+            |row| row.text(0),
+        )
+        .await
+        .map_err(|error| format!("the merge journal is unreadable: {error}"))?;
+    Ok(intents
+        .iter()
+        .filter_map(|detail| parse_intent(detail))
+        .find(|publication| publication.landing_commit == commit))
+}
+
+/// The durable target delta of this node's accepted landing. Match the
+/// publication intent to the merge request's recorded commit, not merely to an
+/// attempt that started but may have been refused or superseded.
+pub(crate) async fn recorded_node_landing_range(
+    db: &LocalDb,
+    job_id: &str,
+) -> Result<Option<(String, String, String)>, String> {
+    let landed = db
+        .query_opt(
+            "SELECT m.id, m.merged_commit FROM merge_requests m
+              WHERE m.status = 'merged' AND m.merged_commit IS NOT NULL
+                AND (m.job_id = ?1 OR m.job_id IN (
+                    SELECT id FROM action_runs WHERE parent_job_id = ?1
+                ))
+              ORDER BY m.opened_at DESC, m.id DESC LIMIT 1",
+            params![job_id.to_string()],
+            |row| Ok((row.text(0)?, row.text(1)?)),
+        )
+        .await
+        .map_err(|error| format!("the node's landing is unreadable: {error}"))?;
+    let Some((mr_id, commit)) = landed else {
+        return Ok(None);
+    };
+    Ok(recorded_publication(db, &mr_id, &commit)
+        .await?
+        .map(|publication| {
+            (
+                publication.target_before,
+                publication.landing_commit,
+                publication.target_branch,
+            )
+        }))
 }
 
 fn landing_marker(commit: &str) -> String {
@@ -1929,7 +1973,6 @@ mod tests {
                     json(201, serde_json::json!({"token": "ghs_test", "expires_at": "2099-01-01T00:00:00Z"})),
                 )
                 .respond_to("/pulls/43/reviews", json(200, serde_json::json!([])))
-                .respond_to("/pulls/43/files", json(200, serde_json::json!([])))
                 .respond_to("/check-runs", json(200, serde_json::json!({"check_runs": []})))
                 .respond_to(
                     "comments?per_page",

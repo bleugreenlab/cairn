@@ -893,7 +893,7 @@ async fn read_diff(
         };
         blocking("diff", move || {
             let store = ObjectStore::new(&objects, None)?;
-            let RangeDiff { patch, rows } = diff_data_between(&store, &base, &to_id, &include)?;
+            let RangeDiff { patch, rows, .. } = diff_data_between(&store, &base, &to_id, &include)?;
             Ok(DiffAnswer {
                 base,
                 tip: to_id,

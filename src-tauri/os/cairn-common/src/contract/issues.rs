@@ -376,7 +376,7 @@ pub(crate) const CHANGED_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::Changed,
     uri_template: "cairn://p/{project}/{number}/changed",
     name: "Issue changed files",
-    description: "All files changed across executions for an issue",
+    description: "The issue’s net change: the file rows of its change node’s diff",
     read_projections: &[
         ProjectionSpec {
             key: "glob",

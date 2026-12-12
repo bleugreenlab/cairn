@@ -2165,7 +2165,6 @@ fn github_with_open_pull_request() -> MockHttpClient {
             ),
         )
         .respond_to("/pulls/4242/reviews", json(200, json!([])))
-        .respond_to("/pulls/4242/files", json(200, json!([])))
         .respond_to("/check-runs", json(200, json!({"check_runs": []})))
         .respond_to(
             "/pulls/4242",

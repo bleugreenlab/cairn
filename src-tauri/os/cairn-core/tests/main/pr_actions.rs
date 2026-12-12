@@ -125,7 +125,7 @@ async fn orchestrator_with_http(db: LocalDb, http: MockHttpClient) -> (TempDir, 
 /// commit cannot learn that commit until the store exists.
 async fn orchestrator_with_http_in(
     db: LocalDb,
-    http: MockHttpClient,
+    http: impl Into<Arc<MockHttpClient>>,
     cfg: &TempDir,
 ) -> Orchestrator {
     let mut git = MockGitClient::new();
@@ -135,15 +135,12 @@ async fn orchestrator_with_http_in(
     let db = Arc::new(db);
     let search = Arc::new(SearchIndex::open_or_create(cfg.path().join("search")).unwrap());
     let db_state = Arc::new(DbState::new(db, search));
-    let services = Arc::new(
-        TestServicesBuilder::new()
-            .with_http(http)
-            .with_git(git)
-            .build(),
-    );
+    let mut services = TestServicesBuilder::new().with_git(git);
+    let http: Arc<MockHttpClient> = http.into();
+    services.http = Some(http);
     Orchestrator::builder(
         db_state,
-        services,
+        Arc::new(services.build()),
         cfg.path().join("config"),
         crate::resource_port(),
     )
@@ -400,52 +397,215 @@ async fn refresh_pr_for_job_populates_github_state_fields() {
 }
 #[tokio::test]
 async fn render_live_pr_section_includes_actions_and_honors_diff_full() {
+    wide_artifact_case("open", 73, false).await;
+    wide_artifact_case("open", 70, false).await;
+    wide_artifact_case("merged", 73, true).await;
+    wide_artifact_case("open", 73, true).await;
+}
+
+async fn wide_artifact_case(state: &str, github_count: i64, no_live_range: bool) {
+    let Some(bin) = common::jj_bin() else {
+        return;
+    };
     let (_temp, db) = common::migrated_db().await;
-    let repo = temp_git_repo();
+    let repo = temp_jj_project();
+    let main = common::head_sha(repo.path());
+    // The child starts from the parent issue's work, not from main.
+    commit_to_project(repo.path(), "parent-only.txt", "parent work\n");
+    add_github_origin(repo.path());
     insert_github_app(&db).await;
     let project = create_project(&db, "rv", repo.path().to_str().unwrap()).await;
     let issue = create_issue(&db, &project, 1).await;
-    let job = create_job(&db, &project, &issue).await;
-    let _mr = create_merge_request(&db, &job, &project, &issue, 5).await;
-
+    insert_execution(&db, "exec-wide", &project, &issue).await;
+    let job = create_job_with_execution(&db, &project, &issue, Some("exec-wide")).await;
+    let mr = create_merge_request(&db, &job, &project, &issue, 5).await;
+    let cfg = tempfile::tempdir().unwrap();
+    let config_dir = cfg.path().join("config");
+    let workspace = cfg.path().join("feature");
+    common::provision_jj_workspace(&config_dir, repo.path(), &workspace, "feature");
+    cairn_core::diff::write_wide_diff_fixture(&workspace);
+    jj::seal(
+        &jj::environment(&bin, &config_dir),
+        &workspace,
+        "wide feature",
+        None,
+    )
+    .unwrap();
+    let head = jj_bookmark_commit(&bin, &config_dir, repo.path(), "feature");
+    let base = jj_bookmark_commit(&bin, &config_dir, repo.path(), "main");
+    assert_ne!(base, main);
+    let store = jj::project_store_dir(&config_dir, repo.path());
+    for args in [
+        [
+            "bookmark",
+            "set",
+            "parent",
+            "-r",
+            base.as_str(),
+            "--allow-backwards",
+        ],
+        [
+            "bookmark",
+            "set",
+            "main",
+            "-r",
+            main.as_str(),
+            "--allow-backwards",
+        ],
+    ] {
+        let result = Command::new(&bin)
+            .args(args)
+            .current_dir(&store)
+            .env("JJ_CONFIG", config_dir.join("jj/config.toml"))
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{:?}", result);
+    }
+    db.execute(
+        "UPDATE jobs SET base_branch = 'parent', uri_segment = 'builder' WHERE id = ?1",
+        params![job.as_str()],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "UPDATE merge_requests SET target_branch = 'parent', status = ?1 WHERE id = ?2",
+        params![state, mr.as_str()],
+    )
+    .await
+    .unwrap();
+    if state == "merged" {
+        // Landing can move both bookmarks before teardown records the archive.
+        // The accepted publication still describes the target delta.
+        let result = Command::new(&bin)
+            .args(["bookmark", "set", "parent", "-r", &head])
+            .current_dir(&store)
+            .env("JJ_CONFIG", config_dir.join("jj/config.toml"))
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{:?}", result);
+        db.execute(
+            "INSERT INTO execution_history(execution_id, base_sha, tip_sha) VALUES ('exec-wide', ?1, ?1)",
+            params![head.as_str()],
+        ).await.unwrap();
+        db.execute(
+            "UPDATE merge_requests SET merged_commit = ?1 WHERE id = ?2",
+            params![head.as_str(), mr.as_str()],
+        )
+        .await
+        .unwrap();
+        let journal = serde_json::json!({ "publication": {
+            "targetBranch": "parent",
+            "expectedOld": base,
+            "targetBefore": base,
+            "landingCommit": head,
+            "landingTree": "fixture-tree",
+            "sourceBranch": "feature",
+            "sourceBefore": head,
+            "sourceAfter": head,
+            "shape": "fastForward"
+        }});
+        db.execute(
+            "INSERT INTO merge_attempt_events(event_id, attempt_id, sequence, project_id,
+                merge_request_id, job_id, state, target_ref, source_ref, policy_json, detail, created_at)
+             VALUES ('wide-event', 'wide-attempt', 1, ?1, ?2, ?3, 'executing', 'parent', 'feature', '{}', ?4, 1)",
+            params![project.as_str(), mr.as_str(), job.as_str(), journal.to_string()],
+        ).await.unwrap();
+    } else if no_live_range {
+        db.execute(
+            "UPDATE jobs SET branch = NULL WHERE id = ?1",
+            params![job.as_str()],
+        )
+        .await
+        .unwrap();
+    }
+    let response = serde_json::json!({
+        "title": "My PR",
+        "body": "A description",
+        "state": if state == "merged" { "closed" } else { "open" },
+        "draft": false,
+        "merged": state == "merged",
+        "merge_commit_sha": (state == "merged").then_some(head.as_str()),
+        "head": { "sha": head },
+        "base": { "sha": base },
+        "mergeable": true,
+        "mergeable_state": "clean",
+        "changed_files": github_count,
+        "additions": 7101,
+        "deletions": 0
+    });
     let http = MockHttpClient::new()
         .respond_to("access_tokens", token_response())
         .respond_to("/pulls/5/reviews", empty_array_response())
-        .respond_to("/pulls/5/files", files_response())
         .respond_to("/check-runs", check_runs_response())
-        .respond_to("/pulls/5", pr_response("open", false));
-    let (_cfg, orch) = orchestrator_with_http(db, http).await;
-
+        .respond_to(
+            "/pulls/5",
+            HttpResponse::new(200, serde_json::to_vec(&response).unwrap()),
+        );
+    let http = Arc::new(http);
+    let orch = orchestrator_with_http_in(db, http.clone(), &cfg).await;
     let uri = "cairn://p/rv/1/1/builder/pr";
     let default = actions::render_live_pr_section(&orch, &job, uri, false, None)
         .await
         .expect("PR artifact should yield a section");
-    assert!(default.contains("src/lib.rs"));
-    // Default omits patch text.
+    assert!(!http
+        .requests()
+        .iter()
+        .any(|request| request.url.contains("/pulls/5/files")));
+    assert_eq!(default.contains("## actions"), state == "open", "{default}");
+    if state == "open" && no_live_range {
+        assert!(
+            default.contains("Files: unavailable — no live or archived range"),
+            "{default}"
+        );
+        return;
+    }
+    assert!(
+        default.contains("### Files (73 changed, +7101 -0"),
+        "{default}"
+    );
+    assert!(
+        default.contains("with parent; the same rows as `cairn://p/rv/1/1/builder/diff`"),
+        "{default}"
+    );
+    assert!(!default.contains("parent-only.txt"), "{default}");
     assert!(!default.contains("```diff"));
-
-    let full = actions::render_live_pr_section(&orch, &job, uri, true, None)
+    let cached_range = |patches| {
+        cairn_core::diff::node_cached_diff(
+            &orch.db.local,
+            &job,
+            &orch.jj_binary_path,
+            &orch.config_dir,
+            patches,
+        )
+    };
+    let summary = cached_range(false).await.unwrap().unwrap();
+    let full_range = cached_range(true).await.unwrap().unwrap();
+    assert!(Arc::ptr_eq(&summary, &full_range));
+    assert_eq!(
+        default
+            .lines()
+            .filter(|line| line.starts_with("- change-"))
+            .count(),
+        73
+    );
+    assert_eq!(
+        default.contains("GitHub reports 70 files, +7101 -0"),
+        github_count == 70
+    );
+    assert!(default.contains("### Live PR description\n\nA description"));
+    let full = actions::render_live_pr_section(&orch, &job, uri, true, Some(" \nA description\n "))
         .await
         .unwrap();
-    assert!(full.contains("```diff"));
-    assert!(full.contains("+new"));
-    assert!(default.contains("### Live PR description\n\nA description"));
-    for (artifact_body, visible) in [
-        (Some(" \nA description\n "), false),
-        (Some("A different description"), true),
-        (Some(""), true),
-    ] {
-        let section = actions::render_live_pr_section(&orch, &job, uri, false, artifact_body)
-            .await
-            .unwrap();
-        assert_eq!(
-            section.contains("### Live PR description"),
-            visible,
-            "{section}"
-        );
-        assert_eq!(section.contains("A description"), visible, "{section}");
-        assert!(section.contains("src/lib.rs"), "{section}");
-    }
+    assert!(!full.contains("### Live PR description"));
+    assert_eq!(
+        full.lines()
+            .filter(|line| line.starts_with("#### change-"))
+            .count(),
+        73
+    );
+    assert!(full.contains("#### change-72.txt\n\n```diff"));
+    assert!(full.contains("+wide-diff-last-needle"));
+    assert!(full.contains("Binary files /dev/null and b/change-36.txt differ"));
 }
 /// A merged pull request as GitHub reports it, carrying the merge commit.
 fn merged_pr_response(merge_commit: &str) -> HttpResponse {
@@ -495,7 +655,6 @@ async fn a_merge_made_on_github_resolves_on_refresh_exactly_once() {
     let http = MockHttpClient::new()
         .respond_to("access_tokens", token_response())
         .respond_to("/pulls/43/reviews", empty_array_response())
-        .respond_to("/pulls/43/files", files_response())
         .respond_to("/check-runs", check_runs_response())
         .respond_to("/pulls/43", merged_pr_response("b77e76577b"));
     let (_cfg, orch) = orchestrator_with_http(db, http).await;
@@ -600,7 +759,16 @@ async fn a_merge_made_on_github_resolves_on_refresh_exactly_once() {
 #[tokio::test]
 async fn reconcile_after_merge_for_action_run_owner_stores_files_under_parent_job() {
     let (_temp, db) = common::migrated_db().await;
-    let repo = temp_git_repo();
+    let repo = temp_jj_project();
+    let base = common::head_sha(repo.path());
+    commit_to_project(
+        repo.path(),
+        "landed.txt",
+        "landed
+",
+    );
+    let tip = common::head_sha(repo.path());
+    add_github_origin(repo.path());
     insert_github_app(&db).await;
     let project = create_project(&db, "arf", repo.path().to_str().unwrap()).await;
     let issue = create_issue(&db, &project, 1).await;
@@ -611,7 +779,6 @@ async fn reconcile_after_merge_for_action_run_owner_stores_files_under_parent_jo
 
     let http = MockHttpClient::new()
         .respond_to("access_tokens", token_response())
-        .respond_to("/pulls/5/files", files_response())
         .respond_to("/pulls/5/reviews", empty_array_response())
         .respond_to("/check-runs", check_runs_response())
         .respond_to("/pulls/5", pr_response("closed", true));
@@ -642,6 +809,7 @@ async fn reconcile_after_merge_for_action_run_owner_stores_files_under_parent_jo
         orch.clone(),
         orch.db.local.clone(),
         ctx,
+        Some(actions::LandedRange::new(base, tip)),
         actions::CheckoutReconciliation::RepairLocalFold,
     )
     .await;
@@ -804,7 +972,6 @@ async fn remote_default_branch_merge() {
         .respond_to("access_tokens", token_response())
         // Best-effort source-branch delete + background reconcile endpoints.
         .respond_to("/git/refs/heads/feature", merge_response(200))
-        .respond_to("/pulls/5/files", files_response())
         .respond_to("/pulls/5/reviews", empty_array_response())
         .respond_to("/check-runs", check_runs_response())
         .respond_to("/pulls/5", pr_response("closed", true));
@@ -1080,7 +1247,6 @@ async fn render_live_pr_section_publishes_no_verdict_for_a_conflicted_tip_at_a_s
     let http = MockHttpClient::new()
         .respond_to("access_tokens", token_response())
         .respond_to("/pulls/5/reviews", empty_array_response())
-        .respond_to("/pulls/5/files", files_response())
         .respond_to("/check-runs", check_runs_response())
         // head `abc123` is not the commit the branch holds: the PR is stale.
         .respond_to("/pulls/5", pr_response("open", false));
@@ -1147,7 +1313,6 @@ async fn render_live_pr_section_flags_a_pull_request_behind_its_branch() {
     let http = MockHttpClient::new()
         .respond_to("access_tokens", token_response())
         .respond_to("/pulls/5/reviews", empty_array_response())
-        .respond_to("/pulls/5/files", files_response())
         .respond_to("/check-runs", check_runs_response())
         // mergeable: true, mergeable_state: clean, head.sha: abc123.
         .respond_to("/pulls/5", pr_response("open", false));

@@ -57,6 +57,7 @@ pub(crate) use default_landing::{
     land_request_commit, land_upstream_sync, retire_request_branch, seal_request_edits,
     seal_request_head, RequestCheckout, RequestLandingError, SyncShape,
 };
+pub(crate) use landing_record::recorded_node_landing_range;
 pub use landing_record::{
     reconcile_pending_landings, settle_github_after_landing, GitHubSettlement, LandingRecovery,
 };
@@ -64,8 +65,8 @@ pub(crate) use landing_record::{request_publication_pending, sync_publication_pe
 pub(crate) use merge::merge_response_run;
 pub use merge::{
     merge_pr_for_job, merge_pr_for_job_preserving_run, merge_pr_for_operator,
-    parse_merge_precondition, reconcile_after_merge, CheckoutReconciliation, MergePrecondition,
-    MergeReply,
+    parse_merge_precondition, reconcile_after_merge, CheckoutReconciliation, LandedRange,
+    MergePrecondition, MergeReply,
 };
 pub use readiness::{landing_readiness, LandingReadiness};
 pub use refresh::{

@@ -133,7 +133,6 @@ pub fn github(pulls: Vec<Pull>, listed: &[i32]) -> GitHub {
             ),
         )
         .respond_to("/pulls/43/reviews", json(200, serde_json::json!([])))
-        .respond_to("/pulls/43/files", json(200, serde_json::json!([])))
         .respond_to(
             "/check-runs",
             json(200, serde_json::json!({"check_runs": []})),

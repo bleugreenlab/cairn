@@ -192,6 +192,9 @@ pub struct NodeDiffFile {
     pub additions: u32,
     pub deletions: u32,
     pub patch: String,
+    pub binary: bool,
+    pub old_size: Option<u64>,
+    pub new_size: Option<u64>,
 }
 
 /// Resolve a commit's root tree into a flat name → entry map.
@@ -225,13 +228,18 @@ fn range_changes(
     Ok(changes)
 }
 
-/// One changed path of a [`RangePatch`]: its status and `+`/`-` line counts.
+/// One changed path of a [`RangePatch`]: its status, `+`/`-` line counts, and
+/// for a binary change (whose counts are 0/0) the marker and blob sizes, the
+/// same metadata [`NodeDiffFile`] carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RangeFileSummary {
     pub path: String,
     pub status: String,
     pub additions: u32,
     pub deletions: u32,
+    pub binary: bool,
+    pub old_size: Option<u64>,
+    pub new_size: Option<u64>,
 }
 
 /// A range's unified diff together with its per-file summary, rendered in one
@@ -264,15 +272,18 @@ pub fn render_range_patch(
     let changes = range_changes(store, &base_oid, &tip_oid)?;
     let mut out = RangePatch::default();
     for change in changes.iter().filter(|change| include(&change.path)) {
-        let hunks = change_hunks(store, change)?;
-        let (additions, deletions) = count_changes(&hunks);
-        out.patch.push_str(&file_envelope(change));
-        out.patch.push_str(&hunks);
+        let body = change_hunks(store, change)?;
+        let (additions, deletions) = count_changes(&body.patch);
+        out.patch.push_str(&file_envelope(change, body.binary));
+        out.patch.push_str(&body.patch);
         out.files.push(RangeFileSummary {
             path: change.path.clone(),
             status: change.kind.status().to_string(),
             additions,
             deletions,
+            binary: body.binary,
+            old_size: body.old_size,
+            new_size: body.new_size,
         });
     }
     Ok(out)
@@ -286,16 +297,45 @@ pub fn render_range_file_diffs(
     base_hex: &str,
     tip_hex: &str,
 ) -> Result<Vec<NodeDiffFile>, String> {
+    render_range_file_diffs_with_patch_budget(store, base_hex, tip_hex, None)
+        .map(|(files, _)| files)
+}
+
+/// Render every row, optionally retaining the hunks only if the whole range
+/// fits a cache budget. The returned flag says whether all hunks were kept.
+/// A caller serving a patch passes `None` and gets every hunk.
+pub fn render_range_file_diffs_with_patch_budget(
+    store: &ObjectStore,
+    base_hex: &str,
+    tip_hex: &str,
+    patch_budget: Option<usize>,
+) -> Result<(Vec<NodeDiffFile>, bool), String> {
     let base_oid =
         ObjectId::from_hex(base_hex.as_bytes()).map_err(|e| format!("invalid base sha: {e}"))?;
     let tip_oid =
         ObjectId::from_hex(tip_hex.as_bytes()).map_err(|e| format!("invalid tip sha: {e}"))?;
     let changes = range_changes(store, &base_oid, &tip_oid)?;
-    let mut files = Vec::with_capacity(changes.len());
+    let mut files: Vec<NodeDiffFile> = Vec::with_capacity(changes.len());
+    let mut remaining = patch_budget.unwrap_or(usize::MAX);
+    let mut kept_patches = true;
     for change in &changes {
-        files.push(render_node_diff_file(store, change)?);
+        let mut file = render_node_diff_file(store, change)?;
+        if kept_patches {
+            if let Some(next) = remaining.checked_sub(file.patch.capacity()) {
+                remaining = next;
+            } else {
+                kept_patches = false;
+                for previous in &mut files {
+                    previous.patch = String::new();
+                }
+            }
+        }
+        if !kept_patches {
+            file.patch = String::new();
+        }
+        files.push(file);
     }
-    Ok(files)
+    Ok((files, kept_patches))
 }
 
 /// The paths a range changes, sorted: the tree walk behind
@@ -350,15 +390,18 @@ pub fn count_commits_ahead(store: &ObjectStore, base_hex: &str, tip_hex: &str) -
 }
 
 fn render_node_diff_file(store: &ObjectStore, change: &FileChange) -> Result<NodeDiffFile, String> {
-    let patch = change_hunks(store, change)?;
-    let (additions, deletions) = count_changes(&patch);
+    let body = change_hunks(store, change)?;
+    let (additions, deletions) = count_changes(&body.patch);
     Ok(NodeDiffFile {
         path: change.path.clone(),
         previous_path: None,
         status: change.kind.status().to_string(),
         additions,
         deletions,
-        patch,
+        patch: body.patch,
+        binary: body.binary,
+        old_size: body.old_size,
+        new_size: body.new_size,
     })
 }
 
@@ -518,13 +561,21 @@ fn blob_bytes(store: &ObjectStore, oid: &ObjectId) -> Result<Vec<u8>, String> {
 }
 
 fn render_file_change(store: &ObjectStore, change: &FileChange) -> Result<String, String> {
-    let mut out = file_envelope(change);
-    out.push_str(&change_hunks(store, change)?);
+    let body = change_hunks(store, change)?;
+    let mut out = file_envelope(change, body.binary);
+    out.push_str(&body.patch);
     Ok(out)
 }
 
-/// A change's unified hunks (from its first `@@`), aligned once.
-fn change_hunks(store: &ObjectStore, change: &FileChange) -> Result<String, String> {
+struct ChangeBody {
+    patch: String,
+    binary: bool,
+    old_size: Option<u64>,
+    new_size: Option<u64>,
+}
+
+/// A change's unified hunks, or the binary marker when either side is binary.
+fn change_hunks(store: &ObjectStore, change: &FileChange) -> Result<ChangeBody, String> {
     let old_bytes = match &change.old {
         Some((_, oid)) => blob_bytes(store, oid)?,
         None => Vec::new(),
@@ -533,11 +584,25 @@ fn change_hunks(store: &ObjectStore, change: &FileChange) -> Result<String, Stri
         Some((_, oid)) => blob_bytes(store, oid)?,
         None => Vec::new(),
     };
-    Ok(unified_hunks(&old_bytes, &new_bytes))
+    let binary = [&old_bytes, &new_bytes]
+        .into_iter()
+        .any(|bytes| bytes[..bytes.len().min(8_000)].contains(&0));
+    let patch = if binary {
+        let (old, new) = file_labels(change);
+        format!("Binary files {old} and {new} differ\n")
+    } else {
+        unified_hunks(&old_bytes, &new_bytes)
+    };
+    Ok(ChangeBody {
+        patch,
+        binary,
+        old_size: change.old.as_ref().map(|_| old_bytes.len() as u64),
+        new_size: change.new.as_ref().map(|_| new_bytes.len() as u64),
+    })
 }
 
 /// A change's `diff --git` envelope through its `+++` line.
-fn file_envelope(change: &FileChange) -> String {
+fn file_envelope(change: &FileChange, binary: bool) -> String {
     let old_hex = change
         .old
         .as_ref()
@@ -573,6 +638,14 @@ fn file_envelope(change: &FileChange) -> String {
             ));
         }
     }
+    if !binary {
+        let (old, new) = file_labels(change);
+        out.push_str(&format!("--- {old}\n+++ {new}\n"));
+    }
+    out
+}
+
+fn file_labels(change: &FileChange) -> (String, String) {
     let a_label = match change.kind {
         ChangeKind::Add => "/dev/null".to_string(),
         _ => format!("a/{}", change.path),
@@ -581,9 +654,7 @@ fn file_envelope(change: &FileChange) -> String {
         ChangeKind::Delete => "/dev/null".to_string(),
         _ => format!("b/{}", change.path),
     };
-    out.push_str(&format!("--- {a_label}\n"));
-    out.push_str(&format!("+++ {b_label}\n"));
-    out
+    (a_label, b_label)
 }
 
 /// One aligned diff step over interned line indices.
@@ -999,15 +1070,64 @@ mod tests {
 
         write_file(dir, "edit.txt", b"one\nTWO\nthree\nfour\n");
         write_file(dir, "added.txt", b"new line a\nnew line b\n");
+        write_file(dir, "binary.dat", b"\x00data\n");
         std::fs::remove_file(dir.join("gone.txt")).unwrap();
         let tip = commit_all(dir, "changes");
 
         let store = ObjectStore::new(Path::new(dir), None).unwrap();
         let files = render_range_file_diffs(&store, &base, &tip).unwrap();
+        let (summary, kept_patches) =
+            render_range_file_diffs_with_patch_budget(&store, &base, &tip, Some(1)).unwrap();
+        assert!(!kept_patches);
+        assert_eq!(summary.len(), files.len());
+        for (row, file) in summary.iter().zip(&files) {
+            assert!(row.patch.is_empty());
+            assert_eq!(row.path, file.path);
+            assert_eq!(
+                (row.additions, row.deletions),
+                (file.additions, file.deletions)
+            );
+            assert_eq!(row.binary, file.binary);
+        }
 
         let by_path: std::collections::HashMap<&str, &NodeDiffFile> =
             files.iter().map(|f| (f.path.as_str(), f)).collect();
-        assert_eq!(files.len(), 3, "added, edit, gone");
+        assert_eq!(files.len(), 4, "added, binary, edit, gone");
+
+        let binary = by_path["binary.dat"];
+        assert!(binary.binary);
+        assert_eq!((binary.old_size, binary.new_size), (None, Some(6)));
+        assert_eq!((binary.additions, binary.deletions), (0, 0));
+        assert_eq!(
+            binary.patch,
+            "Binary files /dev/null and b/binary.dat differ\n"
+        );
+        let range = render_range_patch(&store, &base, &tip, &|_| true).unwrap();
+        assert!(!range.patch.contains('\0'));
+        assert!(range.patch.contains(&binary.patch));
+        let summary = range
+            .files
+            .iter()
+            .find(|file| file.path == "binary.dat")
+            .unwrap();
+        assert_eq!(
+            (
+                summary.binary,
+                summary.old_size,
+                summary.new_size,
+                summary.additions,
+                summary.deletions
+            ),
+            (true, None, Some(6), 0, 0)
+        );
+        assert_eq!(
+            range.files.iter().map(|file| file.additions).sum::<u32>(),
+            4
+        );
+        assert_eq!(
+            range.files.iter().map(|file| file.deletions).sum::<u32>(),
+            2
+        );
 
         let added = by_path["added.txt"];
         assert_eq!(added.status, "added");
@@ -1026,7 +1146,7 @@ mod tests {
         // The paths-only walk names exactly the files the rendered diff carries.
         assert_eq!(
             range_changed_paths(&store, &base, &tip).unwrap(),
-            vec!["added.txt", "edit.txt", "gone.txt"]
+            vec!["added.txt", "binary.dat", "edit.txt", "gone.txt"]
         );
     }
     /// LCS length by the full quadratic table: the reference the alignment's

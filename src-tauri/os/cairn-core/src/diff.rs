@@ -10,14 +10,13 @@
 //! [`live_branch_range`] is the one place a rendered diff learns its base, and
 //! every diff surface in the app routes through it.
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 
-use crate::storage::{
-    count_commits_ahead, range_changed_paths, render_range_file_diffs, NodeDiffFile, ObjectStore,
-};
+use crate::storage::{count_commits_ahead, range_changed_paths, NodeDiffFile, ObjectStore};
 use crate::storage::{DbResult, LocalDb, RowExt};
 
 /// Aggregate change counts for a node's branch-coordinate group. `files_changed`
@@ -35,6 +34,9 @@ pub struct ChangeSummary {
 /// A node's resolved `base..tip` diff: per-file hunks plus rolled-up stats.
 #[derive(Debug, Clone)]
 pub struct NodeDiff {
+    pub base_sha: String,
+    pub tip_sha: String,
+    pub integration_target: String,
     pub files: Vec<NodeDiffFile>,
     pub commits_ahead: i32,
     pub total_additions: i32,
@@ -358,14 +360,61 @@ async fn load_execution_history(
 
 /// A node's own work as a store plus the `base..tip` range it occupies: live
 /// from the branch store, or from the archived range pack after teardown.
-/// `Ok(None)` when neither supplies a coherent base/tip pair. Every rendering of
-/// "what this node changed" resolves its range here, so they cannot disagree.
-async fn resolve_node_range(
+pub struct ResolvedNodeRange {
+    pub store: ObjectStore,
+    pub base_sha: String,
+    pub tip_sha: String,
+    pub integration_target: String,
+    pub branch: Option<String>,
+    /// Head of the integration target for a live range; absent for an archive.
+    pub target_head: Option<String>,
+}
+
+struct NodeRangeCoords {
+    repo: PathBuf,
+    pack: Option<(Vec<u8>, Vec<u8>)>,
+    base_sha: String,
+    tip_sha: String,
+    integration_target: String,
+    branch: Option<String>,
+    target_head: Option<String>,
+}
+
+impl NodeRangeCoords {
+    fn open(self) -> Result<ResolvedNodeRange, String> {
+        let store = ObjectStore::new(&self.repo, self.pack)
+            .map_err(|error| format!("building node diff object store: {error}"))?;
+        Ok(ResolvedNodeRange {
+            store,
+            base_sha: self.base_sha,
+            tip_sha: self.tip_sha,
+            integration_target: self.integration_target,
+            branch: self.branch,
+            target_head: self.target_head,
+        })
+    }
+}
+
+/// Resolve the endpoints used by every node diff view. `Ok(None)` means
+/// neither the live branch nor archived history provides a range.
+pub async fn resolve_node_range(
     db: &LocalDb,
     job_id: &str,
     jj_binary_path: &str,
     config_dir: &Path,
-) -> Result<Option<(ObjectStore, String, String)>, String> {
+) -> Result<Option<ResolvedNodeRange>, String> {
+    resolve_node_coordinates(db, job_id, jj_binary_path, config_dir)
+        .await?
+        .map(NodeRangeCoords::open)
+        .transpose()
+}
+
+async fn resolve_node_coordinates(
+    db: &LocalDb,
+    job_id: &str,
+    jj_binary_path: &str,
+    config_dir: &Path,
+) -> Result<Option<NodeRangeCoords>, String> {
     let Some(coords) = load_diff_coords(db, job_id)
         .await
         .map_err(|e| format!("loading node diff coordinates: {e}"))?
@@ -374,45 +423,61 @@ async fn resolve_node_range(
     };
     let repo = Path::new(&coords.repo_path);
     let live = match coords.branch.as_deref() {
-        Some(branch) => {
-            match live_branch_range(
-                jj_binary_path,
-                config_dir,
-                repo,
-                branch,
-                &coords.integration_target,
-            )
-            .await
-            {
-                Ok(range) => Some(range),
-                Err(error) => {
-                    log::debug!("node {job_id} has no live diff range: {error}");
-                    None
-                }
-            }
-        }
-        None => None,
+        Some(branch) => live_branch_range(
+            jj_binary_path,
+            config_dir,
+            repo,
+            branch,
+            &coords.integration_target,
+        )
+        .await
+        .map(Some),
+        None => Ok(None),
     };
 
-    let (store, base_hex, tip_hex) = if let Some(range) = live {
-        let store = ObjectStore::new(repo, None)
-            .map_err(|e| format!("building logical object store: {e}"))?;
-        (store, range.base, range.tip)
+    // Landing can move the branch onto the target before teardown archives it.
+    // An empty live or archived range then says nothing about what landed.
+    let needs_history = !matches!(&live, Ok(Some(range)) if range.base != range.tip);
+    if needs_history {
+        if let Some((base_sha, tip_sha, integration_target)) =
+            crate::pr_data::actions::recorded_node_landing_range(db, job_id).await?
+        {
+            return Ok(Some(NodeRangeCoords {
+                repo: PathBuf::from(coords.repo_path),
+                pack: None,
+                base_sha,
+                tip_sha,
+                integration_target,
+                branch: coords.branch,
+                target_head: None,
+            }));
+        }
+    }
+    let archived = if needs_history {
+        match coords.execution_id.as_deref() {
+            Some(execution_id) => load_execution_history(db, execution_id)
+                .await
+                .map_err(|e| format!("loading execution history: {e}"))?,
+            None => None,
+        }
     } else {
-        let Some(execution_id) = coords.execution_id.clone() else {
-            return Ok(None);
-        };
-        let Some((base, tip, pack)) = load_execution_history(db, &execution_id)
-            .await
-            .map_err(|e| format!("loading execution history: {e}"))?
-        else {
-            return Ok(None);
-        };
-        let store = ObjectStore::new(repo, pack)
-            .map_err(|e| format!("building archived object store: {e}"))?;
-        (store, base, tip)
+        None
     };
-    Ok(Some((store, base_hex, tip_hex)))
+    let (base_sha, tip_sha, pack, target_head) = match (archived, live) {
+        (Some((base, tip, pack)), _) => (base, tip, pack, None),
+        (None, Ok(Some(range))) => (range.base, range.tip, None, Some(range.target_head)),
+        (None, Ok(None)) => return Ok(None),
+        (None, Err(error)) => return Err(error),
+    };
+    Ok(Some(NodeRangeCoords {
+        repo: PathBuf::from(coords.repo_path),
+        pack,
+        base_sha,
+        tip_sha,
+        integration_target: coords.integration_target,
+        branch: coords.branch,
+        target_head,
+    }))
 }
 
 /// The paths a node's own work changes, without rendering any patch: the cheap
@@ -424,12 +489,10 @@ pub async fn node_changed_paths(
     jj_binary_path: &str,
     config_dir: &Path,
 ) -> Result<Option<Vec<String>>, String> {
-    let Some((store, base_hex, tip_hex)) =
-        resolve_node_range(db, job_id, jj_binary_path, config_dir).await?
-    else {
+    let Some(range) = resolve_node_range(db, job_id, jj_binary_path, config_dir).await? else {
         return Ok(None);
     };
-    range_changed_paths(&store, &base_hex, &tip_hex).map(Some)
+    range_changed_paths(&range.store, &range.base_sha, &range.tip_sha).map(Some)
 }
 
 /// Resolve and render a node's own work as a diff. Returns `Ok(None)` when
@@ -441,23 +504,219 @@ pub async fn node_base_tip_diff(
     jj_binary_path: &str,
     config_dir: &Path,
 ) -> Result<Option<NodeDiff>, String> {
-    let Some((store, base_hex, tip_hex)) =
-        resolve_node_range(db, job_id, jj_binary_path, config_dir).await?
+    let Some(range) = resolve_node_coordinates(db, job_id, jj_binary_path, config_dir).await?
     else {
         return Ok(None);
     };
+    tokio::task::spawn_blocking(move || {
+        render_node_range(range.open()?, None).map(|(diff, _)| Some(diff))
+    })
+    .await
+    .map_err(|error| format!("rendering node range: {error}"))?
+}
 
-    let files = render_range_file_diffs(&store, &base_hex, &tip_hex)?;
+fn render_node_range(
+    range: ResolvedNodeRange,
+    patch_budget: Option<usize>,
+) -> Result<(NodeDiff, bool), String> {
+    let (files, has_patches) = cairn_codec::diff::render_range_file_diffs_with_patch_budget(
+        &range.store,
+        &range.base_sha,
+        &range.tip_sha,
+        patch_budget,
+    )?;
     let total_additions = files.iter().map(|f| f.additions as i32).sum();
     let total_deletions = files.iter().map(|f| f.deletions as i32).sum();
-    let commits_ahead = count_commits_ahead(&store, &base_hex, &tip_hex);
+    let commits_ahead = count_commits_ahead(&range.store, &range.base_sha, &range.tip_sha);
 
-    Ok(Some(NodeDiff {
-        files,
-        commits_ahead,
-        total_additions,
-        total_deletions,
-    }))
+    Ok((
+        NodeDiff {
+            base_sha: range.base_sha,
+            tip_sha: range.tip_sha,
+            integration_target: range.integration_target,
+            files,
+            commits_ahead,
+            total_additions,
+            total_deletions,
+        },
+        has_patches,
+    ))
+}
+
+const DIFF_CACHE_BYTES: usize = 128 * 1024 * 1024;
+const DIFF_CACHE_ENTRIES: usize = 64;
+const CACHEABLE_PATCH_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(PartialEq, Eq)]
+struct DiffCacheKey {
+    config_dir: PathBuf,
+    job_id: String,
+    base_sha: String,
+    tip_sha: String,
+    integration_target: String,
+}
+
+struct DiffCacheEntry {
+    key: DiffCacheKey,
+    diff: Arc<NodeDiff>,
+    has_patches: bool,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct DiffCache {
+    entries: VecDeque<DiffCacheEntry>,
+    bytes: usize,
+}
+
+impl DiffCache {
+    fn get(&mut self, key: &DiffCacheKey, want_patches: bool) -> Option<Arc<NodeDiff>> {
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| &entry.key == key && (!want_patches || entry.has_patches))?;
+        let entry = self.entries.remove(index)?;
+        let diff = Arc::clone(&entry.diff);
+        self.entries.push_back(entry);
+        Some(diff)
+    }
+
+    fn insert(&mut self, entry: DiffCacheEntry) {
+        if entry.bytes > DIFF_CACHE_BYTES {
+            return;
+        }
+        if let Some(index) = self.entries.iter().position(|old| old.key == entry.key) {
+            let old = &self.entries[index];
+            if old.has_patches && !entry.has_patches {
+                return;
+            }
+            self.bytes -= old.bytes;
+            self.entries.remove(index);
+        }
+        while self.bytes + entry.bytes > DIFF_CACHE_BYTES
+            || self.entries.len() >= DIFF_CACHE_ENTRIES
+        {
+            if let Some(old) = self.entries.pop_front() {
+                self.bytes -= old.bytes;
+            }
+        }
+        self.bytes += entry.bytes;
+        self.entries.push_back(entry);
+    }
+}
+
+fn cache_entry(key: DiffCacheKey, diff: &Arc<NodeDiff>, has_patches: bool) -> DiffCacheEntry {
+    let bytes = cached_diff_bytes(diff);
+    if bytes > DIFF_CACHE_BYTES && has_patches {
+        // Do not copy the potentially large patch strings when keeping its rows.
+        let summary = NodeDiff {
+            base_sha: diff.base_sha.clone(),
+            tip_sha: diff.tip_sha.clone(),
+            integration_target: diff.integration_target.clone(),
+            files: diff
+                .files
+                .iter()
+                .map(|file| NodeDiffFile {
+                    path: file.path.clone(),
+                    previous_path: file.previous_path.clone(),
+                    status: file.status.clone(),
+                    additions: file.additions,
+                    deletions: file.deletions,
+                    patch: String::new(),
+                    binary: file.binary,
+                    old_size: file.old_size,
+                    new_size: file.new_size,
+                })
+                .collect(),
+            commits_ahead: diff.commits_ahead,
+            total_additions: diff.total_additions,
+            total_deletions: diff.total_deletions,
+        };
+        return DiffCacheEntry {
+            key,
+            bytes: cached_diff_bytes(&summary),
+            diff: Arc::new(summary),
+            has_patches: false,
+        };
+    }
+    DiffCacheEntry {
+        key,
+        diff: Arc::clone(diff),
+        has_patches,
+        bytes,
+    }
+}
+
+fn cached_diff_bytes(diff: &NodeDiff) -> usize {
+    diff.files.capacity() * std::mem::size_of::<NodeDiffFile>()
+        + diff
+            .files
+            .iter()
+            .map(|file| {
+                file.path.capacity()
+                    + file.previous_path.as_ref().map_or(0, String::capacity)
+                    + file.status.capacity()
+                    + file.patch.capacity()
+            })
+            .sum::<usize>()
+}
+
+/// Read shared file rows for an artifact or issue. The resolved commit pair
+/// changes when the head or fork point moves, so there is no freshness clock.
+/// Normal reads retain only rows when the patch exceeds the cache budget;
+/// explicitly requested patches are never subject to that retention budget.
+pub async fn node_cached_diff(
+    db: &LocalDb,
+    job_id: &str,
+    jj_binary_path: &str,
+    config_dir: &Path,
+    want_patches: bool,
+) -> Result<Option<Arc<NodeDiff>>, String> {
+    static CACHE: std::sync::LazyLock<Mutex<DiffCache>> =
+        std::sync::LazyLock::new(|| Mutex::new(DiffCache::default()));
+
+    let Some(range) = resolve_node_coordinates(db, job_id, jj_binary_path, config_dir).await?
+    else {
+        return Ok(None);
+    };
+    let key = DiffCacheKey {
+        config_dir: config_dir.to_path_buf(),
+        job_id: job_id.to_string(),
+        base_sha: range.base_sha.clone(),
+        tip_sha: range.tip_sha.clone(),
+        integration_target: range.integration_target.clone(),
+    };
+    if let Some(diff) = CACHE.lock().unwrap().get(&key, want_patches) {
+        return Ok(Some(diff));
+    }
+    tokio::task::spawn_blocking(move || {
+        let budget = (!want_patches).then_some(CACHEABLE_PATCH_BYTES);
+        let (diff, has_patches) = render_node_range(range.open()?, budget)?;
+        let diff = Arc::new(diff);
+        let entry = cache_entry(key, &diff, has_patches);
+        CACHE.lock().unwrap().insert(entry);
+        Ok(Some(diff))
+    })
+    .await
+    .map_err(|error| format!("rendering cached node range: {error}"))?
+}
+
+/// Write a range fixture whose binary sorts between text files. The last
+/// file carries a unique grep needle, after enough patch lines to require paging.
+#[cfg(feature = "test-utils")]
+pub fn write_wide_diff_fixture(root: &Path) {
+    for index in 0..73 {
+        let path = root.join(format!("change-{index:02}.txt"));
+        let contents = match index {
+            36 => b"\0binary\n".to_vec(),
+            72 => b"wide-diff-last-needle\n".to_vec(),
+            _ => (0..100)
+                .map(|line| format!("fixture {index:02} line {line:03}\n"))
+                .collect::<String>()
+                .into_bytes(),
+        };
+        std::fs::write(path, contents).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -635,7 +894,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn node_base_tip_diff_none_without_a_resolvable_store() {
+        async fn node_diff_and_paths_explain_a_missing_store() {
             let db = migrated_db().await;
             // The repository path points nowhere on disk and there is no
             // execution history, so neither endpoint resolves and the surface
@@ -643,12 +902,12 @@ mod tests {
             seed_worktree_group(&db, "/nonexistent/repo", "agent/test").await;
             let diff = node_base_tip_diff(&db, "owner", "", std::path::Path::new("/tmp"))
                 .await
-                .unwrap();
-            assert!(diff.is_none());
+                .unwrap_err();
+            assert!(diff.contains("no branch store exists"), "{diff}");
             let paths = node_changed_paths(&db, "owner", "", std::path::Path::new("/tmp"))
                 .await
-                .unwrap();
-            assert!(paths.is_none(), "the paths lookup resolves the same range");
+                .unwrap_err();
+            assert_eq!(paths, diff, "the paths lookup resolves the same range");
         }
     }
 }

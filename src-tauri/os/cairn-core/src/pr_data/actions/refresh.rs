@@ -3,12 +3,11 @@
 
 use crate::execution::teardown::{cleanup_issue_jobs, TeardownReason, TeardownScope};
 use crate::github::api;
-use crate::github::api::PrFile;
 use crate::github::credentials::{get_owner_repo, get_owner_repo_for_pr};
 use crate::models::{Check, CheckState, MergeableState, PrCache, PrState};
 use crate::orchestrator::Orchestrator;
 use crate::pr_data::helpers::{
-    compute_checks_status, fetch_checks_via_api, fetch_pr_via_api, local_pr_files, ParsedPrDetails,
+    compute_checks_status, fetch_checks_via_api, fetch_pr_via_api, ParsedPrDetails,
 };
 use crate::pr_data::publication::{
     classify_heads, probe_unbound_publication, publication_summary, short_commit, DiscoveredPr,
@@ -193,6 +192,7 @@ struct PersistedProjection {
     body: Option<String>,
     additions: Option<i32>,
     deletions: Option<i32>,
+    changed_files: Option<i64>,
     checks_status: Option<String>,
     checks_json: Option<String>,
     github_state: Option<String>,
@@ -218,7 +218,8 @@ async fn load_persisted_projection(
             let mut rows = conn
                 .query(
                     "SELECT title, body, additions, deletions, checks_status, checks_json,
-                            github_state, github_review, github_mergeable, github_fetched_at
+                            github_state, github_review, github_mergeable, github_fetched_at,
+                            changed_files
                        FROM merge_requests WHERE id = ?1 LIMIT 1",
                     params![mr_id.as_str()],
                 )
@@ -238,6 +239,7 @@ async fn load_persisted_projection(
                     github_state: row.opt_text(6)?,
                     github_review: row.opt_text(7)?,
                     github_mergeable: row.opt_text(8)?,
+                    changed_files: row.opt_i64(10)?,
                     fetched: fetched_at > 0,
                 },
                 fetched_at,
@@ -279,6 +281,7 @@ async fn update_merge_request_github_cache(
         body: pr_details.body.clone(),
         additions: pr_details.additions,
         deletions: pr_details.deletions,
+        changed_files: pr_details.changed_files,
         checks_status: checks_status.as_ref().map(|status| status.to_string()),
         checks_json: Some(serde_json::to_string(checks).unwrap_or_default()),
         github_state: Some(pr_details.state.to_string()),
@@ -303,6 +306,7 @@ async fn update_merge_request_github_cache(
     let body = pr_details.body.clone();
     let additions = pr_details.additions;
     let deletions = pr_details.deletions;
+    let changed_files = pr_details.changed_files;
     let checks_json = serde_json::to_string(checks).unwrap_or_default();
     let state = pr_details.state.to_string();
     let review_decision = pr_details
@@ -327,8 +331,8 @@ async fn update_merge_request_github_cache(
                  SET title = ?1, body = ?2, additions = ?3, deletions = ?4,
                      checks_status = ?5, checks_json = ?6, github_state = ?7,
                      github_review = ?8, github_mergeable = ?9,
-                     github_fetched_at = ?10, updated_at = ?10
-                 WHERE id = ?11",
+                     github_fetched_at = ?10, updated_at = ?10, changed_files = ?11
+                 WHERE id = ?12",
                 params![
                     title.as_deref().unwrap_or("Untitled"),
                     body.as_deref(),
@@ -340,6 +344,7 @@ async fn update_merge_request_github_cache(
                     review_decision.as_deref(),
                     mergeable.as_str(),
                     now,
+                    changed_files,
                     mr_id.as_str()
                 ],
             )
@@ -494,7 +499,8 @@ pub struct PrSnapshot {
     pub(crate) heads: HeadComparison,
     /// Read through the same store view as `heads`.
     pub(crate) conflict: SourceConflicts,
-    pub(crate) files: Vec<PrFile>,
+    github_head: Option<String>,
+    github_changed_files: Option<i64>,
     /// When this snapshot began reading the world it describes: GitHub for a
     /// bound pull request, origin and the branch store for an unbound change.
     /// Taken before the first read, so it can understate how recent the facts
@@ -1107,7 +1113,8 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
                         conflict: SourceConflicts::Unknown(
                             "no pull request is bound, so its source was not probed".to_string(),
                         ),
-                        files: Vec::new(),
+                        github_head: None,
+                        github_changed_files: None,
                         read_at,
                         observed: None,
                         landing_follow_up: None,
@@ -1240,11 +1247,6 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
         .await
         .unwrap_or_default();
     let checks_status = compute_checks_status(&checks);
-    // Files ride on the same snapshot as everything else the artifact renders, so
-    // the `/pr` read no longer needs a fetch path of its own.
-    let files = api::fetch_pr_files(http, &auth, &owner, &repo, pr_number)
-        .await
-        .unwrap_or_default();
 
     let now = chrono::Utc::now().timestamp();
     let write =
@@ -1316,7 +1318,8 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
         branches,
         heads,
         conflict,
-        files,
+        github_head: Some(pr_details.head_sha),
+        github_changed_files: pr_details.changed_files,
         read_at,
         observed,
         landing_follow_up,
@@ -1377,54 +1380,6 @@ struct UnboundPr {
     source_branch: String,
     /// Why the most recent attempt to open a pull request failed, when it did.
     failure: Option<String>,
-}
-
-/// A change's size and mergeability, or the honest absence of both.
-struct Measurement {
-    additions: Option<i32>,
-    deletions: Option<i32>,
-    mergeable: MergeableState,
-}
-
-impl Measurement {
-    /// Nothing measured. `None` change counts render as "unknown"; a `0` would
-    /// render as "this change is empty", which is a claim.
-    fn unknown() -> Self {
-        Self {
-            additions: None,
-            deletions: None,
-            mergeable: MergeableState::Unknown,
-        }
-    }
-}
-
-/// Measure a change between two resolved commits.
-///
-/// Commits, not branch names: the branch store is the authority for what the
-/// branch holds, and naming the commit makes the measurement reproducible and
-/// makes the two paths (store bookmark, git ref) cross-check rather than share
-/// one point of failure.
-fn measure_change(
-    git: &dyn crate::services::GitClient,
-    repo_path: &str,
-    target_commit: &str,
-    source_commit: &str,
-) -> Measurement {
-    let repo = Path::new(repo_path);
-    match local_pr_files(git, repo, target_commit, source_commit) {
-        Ok(files) => Measurement {
-            additions: Some(files.iter().map(|file| file.additions).sum()),
-            deletions: Some(files.iter().map(|file| file.deletions).sum()),
-            // Mergeability is supplied by the durable exact-pair probe below.
-            mergeable: MergeableState::Unknown,
-        },
-        Err(error) => {
-            log::warn!(
-                "Could not measure the change from {target_commit} to {source_commit}: {error}"
-            );
-            Measurement::unknown()
-        }
-    }
 }
 
 /// Whether a change size and a mergeability verdict computed here would describe
@@ -1557,22 +1512,25 @@ async fn refresh_unbound_pr_for_job(
             source_commit.as_deref(),
         )
     });
-    let measured = match (licensed, source_commit.as_deref(), target_commit.as_deref()) {
-        (true, Some(source), Some(target)) => measure_change(git, &repo_path, target, source),
-        _ => Measurement::unknown(),
-    };
-
-    // An open change's counts are recomputed on every refresh so a rebased or
-    // flattened branch self-corrects; freezing the first value would pin a stale,
-    // possibly pre-conflict-resolution diff forever. A merged or closed change is
-    // not re-measured, so its stored counts stand.
-    let (additions, deletions) = if open {
-        (measured.additions, measured.deletions)
+    let (additions, deletions) = if open && licensed {
+        let diff = match resolve_pr_change_job(db, &mr_context.mr_id).await {
+            Ok(job_id) => read_store_diff(orch, db, &job_id, false).await,
+            Err(error) => Err(error),
+        };
+        match diff {
+            Ok(diff) => (Some(diff.total_additions), Some(diff.total_deletions)),
+            Err(error) => {
+                log::debug!("Could not measure unbound PR: {error}");
+                (None, None)
+            }
+        }
+    } else if open {
+        (None, None)
     } else {
         (additions, deletions)
     };
     let mut conflict_observation = None;
-    let mut mergeable = measured.mergeable;
+    let mut mergeable = MergeableState::Unknown;
     if open && licensed {
         if let (Some(source), Some(base)) = (source_commit.as_deref(), target_commit.as_deref()) {
             match super::conflict_probe::cached_probe(
@@ -1835,9 +1793,8 @@ fn render_unbound_section(
         out.push('\n');
     }
     match (cache.additions, cache.deletions) {
-        (Some(additions), Some(deletions)) => {
+        (Some(_), Some(_)) => {
             out.push_str(&format!("Mergeable: {}\n", cache.mergeable));
-            out.push_str(&format!("Changes: +{} -{}\n", additions, deletions));
         }
         _ if matches!(cache.state, PrState::Open | PrState::Unpublished) => {
             out.push_str(UNVERIFIED_VERDICT_NOTE);
@@ -1875,6 +1832,90 @@ fn render_unbound_section(
         PrState::Merged | PrState::Closed => {}
     }
     out
+}
+
+async fn resolve_pr_change_job(db: &LocalDb, mr_id: &str) -> Result<String, String> {
+    super::context::create_pr_artifact_job_for_merge_request(db, mr_id)
+        .await?
+        .ok_or_else(|| "the merge request has no change node".to_string())
+}
+
+async fn read_store_diff(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    job_id: &str,
+    diff_full: bool,
+) -> Result<Arc<crate::diff::NodeDiff>, String> {
+    crate::diff::node_cached_diff(
+        db,
+        job_id,
+        &orch.jj_binary_path,
+        &orch.config_dir,
+        diff_full,
+    )
+    .await?
+    .ok_or_else(|| "no live or archived range".to_string())
+}
+
+fn binary_file_sizes(file: &cairn_codec::diff::NodeDiffFile) -> String {
+    let size = |bytes: Option<u64>| match bytes {
+        None => "absent".to_string(),
+        Some(bytes) if bytes < 1024 => format!("{bytes} B"),
+        Some(bytes) => format!("{:.1} KiB", bytes as f64 / 1024.0),
+    };
+    format!("binary, {} → {}", size(file.old_size), size(file.new_size))
+}
+
+fn render_store_files(
+    out: &mut String,
+    diff: &Result<Arc<crate::diff::NodeDiff>, String>,
+    diff_uri: Option<&str>,
+    diff_full: bool,
+) {
+    let diff = match diff {
+        Ok(diff) => diff,
+        Err(error) => {
+            let link = diff_uri.map_or_else(String::new, |uri| format!("; read `{uri}`"));
+            out.push_str(&format!("\nFiles: unavailable — {error}{link}\n"));
+            return;
+        }
+    };
+    let link = diff_uri.map_or_else(String::new, |uri| format!("; the same rows as `{uri}`"));
+    out.push_str(&format!(
+        "\n### Files ({} changed, +{} -{}; branch head {} against fork point {} with {}{link})\n\n",
+        diff.files.len(),
+        diff.total_additions,
+        diff.total_deletions,
+        short_commit(&diff.tip_sha),
+        short_commit(&diff.base_sha),
+        diff.integration_target,
+    ));
+    for file in &diff.files {
+        let binary = if file.binary {
+            format!(" ({})", binary_file_sizes(file))
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "- {} (+{} -{}) {}{binary}\n",
+            file.path, file.additions, file.deletions, file.status,
+        ));
+    }
+    if diff_full {
+        out.push_str("\n### Diff\n\n");
+        for file in &diff.files {
+            out.push_str(&format!("#### {}\n\n", file.path));
+            if file.binary {
+                out.push_str(&format!("{}\n\n", binary_file_sizes(file)));
+            }
+            out.push_str(&format!(
+                "```diff\n{}\n```\n\n",
+                file.patch.trim_end_matches('\n')
+            ));
+        }
+    } else {
+        out.push_str("\nFull patch: append `?diff=full` to this URI.\n");
+    }
 }
 
 fn check_icon(state: &CheckState) -> &'static str {
@@ -1922,9 +1963,22 @@ pub async fn render_live_pr_section(
 
     // The snapshot is keyed by the row's owner. `job_id` may be the `pr` action
     // run the node surface addresses, which owns no row of its own.
-    let snapshot = match pr_snapshot_for_job(orch, &mr_context.job_id, None).await {
+    let snapshot = pr_snapshot_for_job(orch, &mr_context.job_id, None).await;
+    let (diff, node) = match resolve_pr_change_job(&db, &mr_context.mr_id).await {
+        Ok(change_job) => (
+            read_store_diff(orch, &db, &change_job, diff_full).await,
+            crate::messages::delivery::node_uri_for_job(&db, &change_job).await,
+        ),
+        Err(error) => (Err(error), None),
+    };
+    let diff_uri = node.as_deref().map(|uri| format!("{uri}/diff"));
+    let snapshot = match snapshot {
         Ok(snapshot) => snapshot,
-        Err(e) => return Some(format!("## Pull Request\n\n(failed to refresh: {e})\n")),
+        Err(error) => {
+            let mut out = format!("## Pull Request\n\n(failed to refresh: {error})\n");
+            render_store_files(&mut out, &diff, diff_uri.as_deref(), diff_full);
+            return Some(out);
+        }
     };
     let mut hydrated_cache = snapshot.cache.clone();
     hydrate_conflict_wake(orch, &mr_context.job_id, &mut hydrated_cache).await;
@@ -1946,6 +2000,13 @@ pub async fn render_live_pr_section(
         {
             out.push_str(&format!("\n\n{note}\n"));
         }
+        if let Ok(diff) = &diff {
+            out.push_str(&format!(
+                "\nChanges: +{} -{}\n",
+                diff.total_additions, diff.total_deletions
+            ));
+        }
+        render_store_files(&mut out, &diff, diff_uri.as_deref(), diff_full);
         return Some(out);
     }
     let pr_number = cache.pr_number.unwrap_or_default();
@@ -1956,7 +2017,6 @@ pub async fn render_live_pr_section(
     let source_conflict = &snapshot.conflict;
     let checks = &cache.checks;
     let checks_status = &cache.checks_status;
-    let files = &snapshot.files;
 
     let mut out = header;
     if let Some(note) = snapshot
@@ -2036,20 +2096,44 @@ pub async fn render_live_pr_section(
             out.push('\n');
         }
     }
-    if source_conflict.tip_conflicted() {
-        // A conflicted TIP inflates the diff GitHub reports; flag it so the
-        // number can't read as a clean, mergeable change.
+    if let Ok(diff) = &diff {
+        let stale = if source_conflict.tip_conflicted() {
+            " (stale — branch tip carries conflicts; resolve before trusting)"
+        } else {
+            ""
+        };
         out.push_str(&format!(
-            "Changes: +{} -{} (stale — branch tip carries conflicts; resolve before trusting)\n",
-            cache.additions.unwrap_or(0),
-            cache.deletions.unwrap_or(0)
+            "Changes: +{} -{}{stale}\n",
+            diff.total_additions, diff.total_deletions
         ));
-    } else {
-        out.push_str(&format!(
-            "Changes: +{} -{}\n",
-            cache.additions.unwrap_or(0),
-            cache.deletions.unwrap_or(0)
-        ));
+        if let Some(head) = snapshot
+            .github_head
+            .as_deref()
+            .filter(|head| !head.is_empty())
+        {
+            if head == diff.tip_sha {
+                if let (Some(count), Some(additions), Some(deletions)) = (
+                    snapshot.github_changed_files,
+                    cache.additions,
+                    cache.deletions,
+                ) {
+                    if (count, additions, deletions)
+                        != (
+                            diff.files.len() as i64,
+                            diff.total_additions,
+                            diff.total_deletions,
+                        )
+                    {
+                        out.push_str(&format!(
+                            "GitHub reports {count} files, +{additions} -{deletions} for head {}\n",
+                            short_commit(head)
+                        ));
+                    }
+                }
+            } else if matches!(cache.state, PrState::Open) {
+                out.push_str("The Files list describes the branch head in the store, not GitHub's published head.\n");
+            }
+        }
     }
     if let (Some(reason), Some(_), PrState::Open | PrState::Unpublished) =
         (source_conflict.unknown(), &source_branches, &cache.state)
@@ -2105,29 +2189,7 @@ pub async fn render_live_pr_section(
         out.push_str(&section);
     }
 
-    if !files.is_empty() {
-        out.push_str("\n### Files\n\n");
-        for f in files {
-            out.push_str(&format!(
-                "- {} (+{} -{}) {}\n",
-                f.filename, f.additions, f.deletions, f.status
-            ));
-        }
-    }
-
-    if diff_full {
-        out.push_str("\n### Diff\n\n");
-        for f in files {
-            if let Some(patch) = f.patch.as_deref() {
-                out.push_str(&format!(
-                    "#### {}\n\n```diff\n{}\n```\n\n",
-                    f.filename, patch
-                ));
-            }
-        }
-    } else if !files.is_empty() {
-        out.push_str("\nFull patch: append `?diff=full` to this URI.\n");
-    }
+    render_store_files(&mut out, &diff, diff_uri.as_deref(), diff_full);
 
     if let Some(note) = cache.conflict_wake.as_deref() {
         out.push_str(&format!("\n{note}\n"));
@@ -2279,7 +2341,7 @@ mod tests {
                     ),
                 )
                 .respond_to("/pulls/5/reviews", response(serde_json::json!([])))
-                .respond_to("/pulls/5/files", response(serde_json::json!([])))
+
                 .respond_to(
                     "/check-runs",
                     response(serde_json::json!({"check_runs":[]})),
