@@ -3221,21 +3221,26 @@ impl CensusApproval {
         self.approver.as_deref().unwrap_or("you")
     }
 
-    /// `plan awaiting you · 3d 2h`, `plan awaiting you · deferred until issue
-    /// … merged · 72d`, `plan awaiting you · 12d · stale`. The age uses the
+    fn is_deferred(&self) -> bool {
+        self.deferred_until.is_some()
+    }
+
+    /// `plan awaiting you · 3d 2h`, `plan deferred until issue … merged · 72d`,
+    /// `plan awaiting you · 12d · stale`. The age uses the
     /// same formatter as `active … ago`; `stale` is factual and last, and never
     /// on a deferred gate, whose cause is its explanation.
     fn facet(&self, now: i64) -> String {
         let waited = now.saturating_sub(self.pending_since).max(0);
         let age = cairn_core::internal::clock::format_elapsed(waited);
-        let head = format!("{} awaiting {}", self.what, self.who());
-        match &self.deferred_until {
-            Some(until) => format!("{head} · deferred until {until} · {age}"),
-            None if waited > cairn_core::internal::execution::approvals::STALE_AFTER_SECS => {
-                format!("{head} · {age} · stale")
-            }
-            None => format!("{head} · {age}"),
+        if let Some(until) = &self.deferred_until {
+            return format!("{} deferred until {until} · {age}", self.what);
         }
+        let stale = if waited > cairn_core::internal::execution::approvals::STALE_AFTER_SECS {
+            " · stale"
+        } else {
+            ""
+        };
+        format!("{} awaiting {} · {age}{stale}", self.what, self.who())
     }
 }
 
@@ -3267,13 +3272,20 @@ impl ChildStatus {
         // The held marker rides on the address line, not the detail block, so
         // a collapsed census that drops detail still says a child is held.
         let held = if self.held.is_empty() { "" } else { " · held" };
-        // An approval waiting on the reader is the same kind of fact as held,
-        // and rides the address line for the same reason.
-        let awaiting = self
-            .approvals
-            .first()
-            .map(|approval| format!(" · awaiting {}", approval.who()))
-            .unwrap_or_default();
+        // The collapsed census keeps the approval marker too. A gate someone
+        // can act on takes precedence over one waiting on a cause.
+        let approval_marker =
+            if let Some(approval) = self.approvals.iter().find(|a| !a.is_deferred()) {
+                format!(" · awaiting {}", approval.who())
+            } else if let Some(until) = self
+                .approvals
+                .first()
+                .and_then(|a| a.deferred_until.as_deref())
+            {
+                format!(" · deferred until {until}")
+            } else {
+                String::new()
+            };
         // A node stopped on a missing output is the same kind of fact again.
         let blocked = self
             .missing_outputs
@@ -3297,7 +3309,7 @@ impl ChildStatus {
             .map(|title| format!(" · report: {}", one_line(title)))
             .unwrap_or_default();
         format!(
-            "- `{}` **{}**{held}{awaiting}{blocked} · {}{report}{failure}\n",
+            "- `{}` **{}**{held}{approval_marker}{blocked} · {}{report}{failure}\n",
             self.uri,
             self.status,
             one_line(&self.title)
@@ -3434,7 +3446,11 @@ fn census_entry(child: &ChildStatus, now: i64, detail: bool) -> String {
     }
     // The one census facet that is an action for the reader: the address to
     // confirm, so approving is a copy rather than a read.
-    for approval in child.approvals.iter().filter(|a| a.approver.is_none()) {
+    for approval in child
+        .approvals
+        .iter()
+        .filter(|a| a.approver.is_none() && !a.is_deferred())
+    {
         out.push_str(&format!("  confirm {}\n", approval.artifact_uri));
     }
     for line in child.held.iter().chain(&child.wont_start) {
@@ -5212,20 +5228,127 @@ mod tests {
         );
     }
 
+    fn assert_deferred_plan_census(content: &str, age: &str) {
+        assert!(
+            content.contains(
+                "- `cairn://p/prj/23` **active** · deferred until issue cairn://p/prj/22 merged · Plan the backoff\n"
+            ),
+            "{content}"
+        );
+        assert!(
+            content.contains(&format!(
+                "  Planner ⏸ · plan deferred until issue cairn://p/prj/22 merged · {age}\n"
+            )),
+            "{content}"
+        );
+        for absent in [
+            "awaiting you",
+            "confirm cairn://p/prj/23/1/planner/plan",
+            "stale",
+        ] {
+            assert!(!content.contains(absent), "{content}");
+        }
+    }
+
     #[tokio::test]
-    async fn a_deferred_approval_reads_like_held_and_is_never_stale() {
+    async fn a_deferred_approval_reads_deferred_not_awaiting_and_is_never_stale() {
         let db = thread_fixture("thread-seed-deferred.db").await;
         let now = NOW + 100 * DAY;
         child_with_pending_plan(&db, now, 72 * DAY, true).await;
         let seed = compose_thread_seed(&db, THREAD_JOB, now).await.unwrap();
+        assert_deferred_plan_census(&seed.content, "72d");
+    }
+
+    #[tokio::test]
+    async fn a_deferral_whose_cause_came_true_reads_awaiting_the_reader_again() {
+        let db = thread_fixture("thread-seed-latched-deferral.db").await;
+        let now = NOW + 100 * DAY;
+        child_with_pending_plan(&db, now, 3 * DAY + 2 * 3600 + 5 * 60, true).await;
+        let seed = compose_thread_seed(&db, THREAD_JOB, now).await.unwrap();
+        assert_deferred_plan_census(&seed.content, "3d 2h 5m");
+
+        // Pin the census's reading of a latched row; the sweep's own tests cover latching.
+        db.execute(
+            "UPDATE ask_conditions
+                SET fired_at = ?1, fired_kind = 'satisfied',
+                    fired_reason = 'all clauses hold', delivered_at = ?1
+              WHERE id = 'c-plan' AND fired_at IS NULL",
+            (now,),
+        )
+        .await
+        .unwrap();
+        let seed = compose_thread_seed(&db, THREAD_JOB, now).await.unwrap();
         assert!(
             seed.content.contains(
-                "  Planner ⏸ · plan awaiting you · deferred until issue cairn://p/prj/22 merged · 72d\n"
+                "- `cairn://p/prj/23` **active** · awaiting you · Plan the backoff\n  \
+                 Planner ⏸ · plan awaiting you · 3d 2h 5m\n  \
+                 confirm cairn://p/prj/23/1/planner/plan\n"
             ),
             "{}",
             seed.content
         );
-        assert!(!seed.content.contains("stale"), "{}", seed.content);
+    }
+
+    #[tokio::test]
+    async fn the_threads_root_read_marks_a_deferred_child_as_the_seed_does() {
+        let db = thread_fixture("thread-root-deferred.db").await;
+        let now = NOW + 100 * DAY;
+        child_with_pending_plan(&db, now, 72 * DAY, true).await;
+        let content = render_root_children(
+            &db,
+            &db.thread_id,
+            "cairn://p/prj/platform",
+            ChildSelection::All,
+            &WorkObserver::nothing(),
+            now,
+        )
+        .await;
+        assert_deferred_plan_census(&content, "72d");
+    }
+
+    #[test]
+    fn the_census_prioritizes_an_undeferred_approval_over_a_deferred_one() {
+        let deferred = CensusApproval {
+            node: "Planner".into(),
+            what: "plan".into(),
+            approver: None,
+            artifact_uri: "cairn://p/prj/23/1/planner/plan".into(),
+            pending_since: NOW,
+            deferred_until: Some("issue cairn://p/prj/22 merged".into()),
+        };
+        let undeferred = CensusApproval {
+            node: "Builder".into(),
+            what: "create-pr".into(),
+            artifact_uri: "cairn://p/prj/23/1/builder/create-pr".into(),
+            deferred_until: None,
+            ..deferred.clone()
+        };
+        let mut child = ChildStatus {
+            uri: "cairn://p/prj/23".into(),
+            title: "Plan the backoff".into(),
+            status: "active".into(),
+            nodes: vec![],
+            failures: vec![],
+            pr: None,
+            checks: vec![],
+            unanswered_questions: 0,
+            last_activity_at: None,
+            resolved_at: None,
+            done_report: None,
+            held: vec![],
+            wont_start: vec![],
+            approvals: vec![deferred, undeferred],
+            missing_outputs: vec![],
+        };
+        assert_eq!(
+            child.census_line(),
+            "- `cairn://p/prj/23` **active** · awaiting you · Plan the backoff\n"
+        );
+        child.approvals[1].deferred_until = Some("issue cairn://p/prj/24 merged".into());
+        assert_eq!(
+            child.census_line(),
+            "- `cairn://p/prj/23` **active** · deferred until issue cairn://p/prj/22 merged · Plan the backoff\n"
+        );
     }
 
     /// A thread child that also has a parent issue is approved by that issue's
