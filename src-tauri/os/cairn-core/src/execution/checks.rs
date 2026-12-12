@@ -2979,8 +2979,12 @@ pub(crate) fn key_base_entries(
         .flatten()
 }
 
+/// `build` is the runner implementation identity the key is made under: the
+/// running build's for every key this process plans or reuses by, an earlier
+/// build's only to find what that build recorded
+/// ([`check_input_hashes_under_build`]).
 #[allow(clippy::too_many_arguments)]
-fn check_command_identity(
+pub(crate) fn check_command_identity(
     check: &CheckCommand,
     selector: &InputSelector,
     entries: Option<&[(String, String)]>,
@@ -2988,6 +2992,7 @@ fn check_command_identity(
     platform: &str,
     toolchain: &str,
     change: CheckChange<'_>,
+    build: &str,
 ) -> String {
     let (os, arch) = platform.split_once('-').unwrap_or((platform, "unknown"));
     let base_findings = base_findings_identity(change);
@@ -3009,7 +3014,7 @@ fn check_command_identity(
             // Projected here as well, so no caller can key a verdict by a
             // recorded-only instrument.
             capabilities: vec![cairn_checkenv::keyed_identity(toolchain)],
-            runner_build_id: Some(cairn_checkenv::implementation_identity().to_string()),
+            runner_build_id: Some(build.to_string()),
             variable_names: crate::execution::check_identity::verdict_environment_names(check),
         },
         |name| std::env::var(name).ok(),
@@ -3027,7 +3032,14 @@ pub(crate) fn check_result_key(
     change: CheckChange<'_>,
 ) -> String {
     check_command_identity(
-        check, selector, entries, tree_hash, platform, toolchain, change,
+        check,
+        selector,
+        entries,
+        tree_hash,
+        platform,
+        toolchain,
+        change,
+        cairn_checkenv::implementation_identity(),
     )
 }
 
@@ -3076,17 +3088,45 @@ pub(crate) fn check_input_hashes(
     tree_hash: &str,
     basis: ChangeBasis<'_>,
 ) -> HashMap<String, String> {
+    check_input_hashes_under_build(
+        checks,
+        inputs,
+        entries,
+        tree_hash,
+        basis,
+        cairn_checkenv::implementation_identity(),
+    )
+}
+
+/// [`check_input_hashes`] as the runner build `build` made them.
+///
+/// Every key names the build that planned it, so a verdict an earlier build
+/// recorded at a head is found again only under the key that build made. The
+/// head projection asks with this to recognise its own evaluations across a
+/// rebuild; nothing plans or reuses by a key it returns.
+pub(crate) fn check_input_hashes_under_build(
+    checks: &HashMap<String, CheckCommand>,
+    inputs: &ResolvedInputs,
+    entries: Option<&[(String, String)]>,
+    tree_hash: &str,
+    basis: ChangeBasis<'_>,
+    build: &str,
+) -> HashMap<String, String> {
+    let platform = check_platform_identity();
     checks
         .iter()
         .map(|(name, check)| {
             (
                 name.clone(),
-                check_input_hash(
+                check_command_identity(
                     check,
                     inputs.for_check(name),
                     entries,
                     tree_hash,
+                    &platform,
+                    check_toolchain_identity(),
                     CheckChange { name, basis },
+                    build,
                 ),
             )
         })
@@ -3375,8 +3415,13 @@ pub(crate) async fn head_verdicts_conn(
         else {
             continue;
         };
-        // The head's own row leads, so it keeps the lane on a tie.
+        // The head's own row leads, so it keeps the lane on a tie. An earlier
+        // build's own row stands only where this build serves nothing: the
+        // verdict this build reuses is the one its next wave reports.
         let candidates = match by_name.remove(name) {
+            Some(own) if own.earlier_build.is_some() => std::iter::once(reused.entry)
+                .chain(own.newer_attempt)
+                .collect(),
             Some(own) => [own.row, reused.entry]
                 .into_iter()
                 .chain(own.newer_attempt)

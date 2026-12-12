@@ -1,5 +1,7 @@
 use crate::config::project_settings::{CheckCommand, CheckPolicy, CheckWhen, UnsupportedCheck};
-use crate::execution::cache::{CheckResultCacheEntry, HeadVerdictKeys, OwnedHeadVerdictKeys};
+use crate::execution::cache::{
+    BuildInputHashes, CheckResultCacheEntry, HeadVerdictKeys, OwnedHeadVerdictKeys,
+};
 use crate::execution::check_evidence::{
     reconcile_evidence, EvidenceInputs, EvidenceReconciliation,
 };
@@ -9,8 +11,8 @@ use crate::execution::check_parsers::{
     VerdictFacts, MAX_FAILURE_NAMES, PLAN_AUDIT_FAILURE_PREFIX,
 };
 use crate::execution::checks::{
-    check_input_hashes, head_verdicts, head_verdicts_conn, load_checks_contract_at_revision,
-    ChangeBasis, CheckFailureKind, CommitChecksContract,
+    check_input_hashes, check_input_hashes_under_build, head_verdicts, head_verdicts_conn,
+    load_checks_contract_at_revision, ChangeBasis, CheckFailureKind, CommitChecksContract,
 };
 use crate::execution::checks_base::{attribute_lanes, failing_tests, BaseAttribution};
 use crate::execution::checks_turn_end::{
@@ -111,6 +113,7 @@ struct RangeKey {
 struct RangeKeys {
     tree_hash: Option<String>,
     input_hashes: HashMap<String, String>,
+    earlier_builds: Vec<BuildInputHashes>,
     applicable_names: Option<HashSet<String>>,
     runner_refusal: Option<String>,
     lint: Option<RangeLintKey>,
@@ -451,6 +454,10 @@ pub(crate) struct LaneRow {
     /// ([`crate::execution::lane_breaker::held_lane_conn`]). A held lane is
     /// rendered as held, never as its last colour.
     pub(crate) held: Option<crate::execution::cache::SuppressedCheck>,
+    /// The runner build that recorded `row`, when it is an earlier build's
+    /// answer at this head standing for a lane this build has not answered
+    /// ([`crate::execution::cache::list_check_results_for_inputs_conn`]).
+    pub(crate) earlier_build: Option<String>,
 }
 
 impl From<CheckResultCacheEntry> for LaneRow {
@@ -459,6 +466,7 @@ impl From<CheckResultCacheEntry> for LaneRow {
             row,
             newer_attempt: None,
             held: None,
+            earlier_build: None,
         }
     }
 }
@@ -500,7 +508,18 @@ pub(crate) fn select_lane_row(
         row,
         newer_attempt,
         held: None,
+        earlier_build: None,
     })
+}
+
+/// The sentence a lane answered by an earlier runner build's row carries: the
+/// verdict is this head's, and this build will not reuse it.
+pub(crate) fn earlier_build_note(lane: &LaneRow) -> Option<String> {
+    let build = lane.earlier_build.as_deref()?;
+    Some(format!(
+        "recorded at this head by an earlier Cairn build ({build}); a verdict is reused only by \
+         the build that recorded it, so a new wave on this head runs the lane again"
+    ))
 }
 
 /// The sentence a lane carries beside its answer when a newer attempt at the
@@ -1708,6 +1727,9 @@ async fn plan_verdict_rows(
         input_hashes: plan.input_hashes.clone(),
         job_id: job_id.to_string(),
         commit_sha: plan.head.clone(),
+        // A plan records its own build's keys and no tree to derive another
+        // build's from; the rows it reads are the ones that build wrote.
+        earlier_builds: Vec::new(),
         expected_toolchain: plan.expected_toolchain.clone(),
         // A plan recorded without provenance predates Workspace execution, so
         // its own head declared the contract it planned.
@@ -2279,6 +2301,7 @@ async fn statuses_at_range(
                             input_hashes: &keys.input_hashes,
                             job_id: &status_job_id,
                             commit_sha: &logical_head,
+                            earlier_builds: &keys.earlier_builds,
                             expected_toolchain: &key.expected_toolchain,
                             governing_revision: &status_contract.governing_revision,
                         }),
@@ -2522,12 +2545,18 @@ fn derive_range_keys(
         },
         None => ChangeBasis::Unknown,
     };
-    let input_hashes = timed(phases, "blocking.input_hashes", || {
+    let hashes_under = |build: &str| {
         let (Some(tree_hash), None) = (&head_tree, &runner_refusal) else {
             return HashMap::new();
         };
-        let mut input_hashes =
-            check_input_hashes(checks, &inputs, entries.as_deref(), tree_hash, basis);
+        let mut input_hashes = check_input_hashes_under_build(
+            checks,
+            &inputs,
+            entries.as_deref(),
+            tree_hash,
+            basis,
+            build,
+        );
         // Workspace lanes are keyed by the sealed effective policy and runner
         // declarations the review wave keys them by; the store revision itself
         // is deliberately not part of the key.
@@ -2542,7 +2571,21 @@ fn derive_range_keys(
             }
         }
         input_hashes
+    };
+    let input_hashes = timed(phases, "blocking.input_hashes", || {
+        hashes_under(cairn_checkenv::implementation_identity())
     });
+    // A rebuild re-keys every check, so the head's own evaluations an earlier
+    // build recorded are found under the keys that build made.
+    let earlier_builds = timed(phases, "blocking.earlier_builds", || {
+        match (&head_tree, &runner_refusal) {
+            (Some(tree_hash), None) => earlier_build_keys(db, project_id, tree_hash, &hashes_under)
+                .inspect_err(|error| log::debug!("check status: {error}"))
+                .ok(),
+            _ => Some(Vec::new()),
+        }
+    });
+    let earlier_builds_read = earlier_builds.is_some();
     let applicable_names = timed(phases, "blocking.applicable", || {
         changed.as_ref().map(|changed| {
             applicable_check_names(checks, &inputs, changed, project_root, workspace)
@@ -2553,17 +2596,40 @@ fn derive_range_keys(
         && (!needs_entries || entries.is_some())
         && !(needs_base_entries && base.is_some() && base_entries.is_none())
         && lint_complete
+        && earlier_builds_read
         && !blobs.any_failed();
     DerivedRange {
         keys: RangeKeys {
             tree_hash: head_tree,
             input_hashes,
+            earlier_builds: earlier_builds.unwrap_or_default(),
             applicable_names,
             runner_refusal,
             lint,
         },
         complete,
     }
+}
+
+/// The keys each earlier runner build that recorded a verdict at `tree_hash`
+/// made for a head's checks, newest build first. `hashes_under` is the
+/// derivation the current build's keys come from, asked under another build,
+/// so an earlier key differs from the current one in the build alone.
+pub(crate) fn earlier_build_keys(
+    db: &Arc<LocalDb>,
+    project_id: &str,
+    tree_hash: &str,
+    hashes_under: impl Fn(&str) -> HashMap<String, String>,
+) -> Result<Vec<BuildInputHashes>, String> {
+    Ok(
+        crate::execution::cache::earlier_builds_at_tree(db.clone(), project_id, tree_hash)?
+            .into_iter()
+            .map(|build| BuildInputHashes {
+                input_hashes: hashes_under(&build),
+                build,
+            })
+            .collect(),
+    )
 }
 
 /// Current evidence has one authority. Missing coordinates or a failed lookup
@@ -2735,7 +2801,11 @@ fn assemble_statuses(
                 );
                 status.verified_on = verified_on.get(&name).cloned();
                 status.base_attribution = attributions.get(&name).cloned();
-                status.notice = newer_attempt_note(lane);
+                let notes: Vec<String> = [newer_attempt_note(lane), earlier_build_note(lane)]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                status.notice = (!notes.is_empty()).then(|| notes.join("; "));
                 if let Some(held) = &lane.held {
                     // Held, not red: the breaker's count is the lane's
                     // suppression, and its sentence says what releases it.
@@ -5424,23 +5494,70 @@ pub(crate) mod complete_input_projection_tests {
             head: &str,
             basis: ChangeBasis<'_>,
         ) -> OwnedHeadVerdictKeys {
-            let entries = tree.entries();
-            let snapshot = TreeSnapshot::new(Some(&entries), tree);
-            let inputs = ResolvedInputs::resolve(&self.checks, &HashMap::new(), &snapshot);
             OwnedHeadVerdictKeys {
                 tree_hash: format!("tree-{head}"),
-                input_hashes: check_input_hashes(
-                    &self.checks,
-                    &inputs,
-                    Some(&entries),
-                    &format!("tree-{head}"),
+                input_hashes: self.hashes_under(
+                    tree,
+                    head,
                     basis,
+                    cairn_checkenv::implementation_identity(),
                 ),
                 job_id: "job-a".into(),
                 commit_sha: head.into(),
+                earlier_builds: Vec::new(),
                 governing_revision: ConfigRevision::InTreeCommit(head.into()),
                 expected_toolchain: self.tools.clone(),
             }
+        }
+
+        /// The keys the runner build `build` makes for `head` at `tree`.
+        fn hashes_under(
+            &self,
+            tree: &TreeFixture,
+            head: &str,
+            basis: ChangeBasis<'_>,
+            build: &str,
+        ) -> HashMap<String, String> {
+            let entries = tree.entries();
+            let snapshot = TreeSnapshot::new(Some(&entries), tree);
+            let inputs = ResolvedInputs::resolve(&self.checks, &HashMap::new(), &snapshot);
+            check_input_hashes_under_build(
+                &self.checks,
+                &inputs,
+                Some(&entries),
+                &format!("tree-{head}"),
+                basis,
+                build,
+            )
+        }
+
+        /// The key `build` makes for this fixture's check at `head` on
+        /// `platform` under `toolchain`.
+        fn key_under(
+            &self,
+            tree: &TreeFixture,
+            head: &str,
+            basis: ChangeBasis<'_>,
+            build: &str,
+            platform: &str,
+            toolchain: &str,
+        ) -> String {
+            let entries = tree.entries();
+            let snapshot = TreeSnapshot::new(Some(&entries), tree);
+            let inputs = ResolvedInputs::resolve(&self.checks, &HashMap::new(), &snapshot);
+            crate::execution::checks::check_command_identity(
+                &self.checks[&self.name],
+                inputs.for_check(&self.name),
+                Some(&entries),
+                &format!("tree-{head}"),
+                platform,
+                toolchain,
+                crate::execution::checks::CheckChange {
+                    name: &self.name,
+                    basis,
+                },
+                build,
+            )
         }
 
         fn environment(&self) -> String {
@@ -5464,6 +5581,24 @@ pub(crate) mod complete_input_projection_tests {
             passed: bool,
             id: &str,
             cadence: &str,
+        ) {
+            self.observe_recorded(
+                head,
+                passed,
+                id,
+                cadence,
+                cairn_checkenv::implementation_identity(),
+            );
+        }
+
+        /// Record a verdict as the runner build `build` recorded it.
+        fn observe_recorded(
+            &self,
+            head: &OwnedHeadVerdictKeys,
+            passed: bool,
+            id: &str,
+            cadence: &str,
+            build: &str,
         ) {
             let input = &head.input_hashes[&self.name];
             record_fresh_check_observation(self.db.clone(), FreshCheckObservationWrite {
@@ -5509,7 +5644,7 @@ pub(crate) mod complete_input_projection_tests {
                 executor_lease_epoch: None,
                 executor_started_at_unix_ms: None,
                 executor_finished_at_unix_ms: None,
-                runner_build_id: Some(cairn_checkenv::implementation_identity().into()),
+                runner_build_id: Some(build.into()),
                 toolchain_fingerprint: Some(self.tools.clone()),
                 output_tail: format!("original evidence on {}", head.commit_sha),
                 target_results_json: Some(r#"{"parser":"tsc","complete":true,"passed":0,"failed":0,"skipped":0,"failures":[]}"#.into()),
@@ -5969,6 +6104,106 @@ pub(crate) mod complete_input_projection_tests {
         }
     }
 
+    /// Cairn rebuilt itself after a head's lane recorded a verdict (cairn/9097).
+    /// Every key names the build that made it, so this build's key no longer
+    /// finds it. Asked again under the key the earlier build made, the head's
+    /// own verdict answers the lane, red or green, and names that build. That
+    /// build's rows from another tree, platform or toolchain do not match, and
+    /// a verdict this build would reuse outranks the earlier one.
+    #[tokio::test]
+    async fn a_verdict_an_earlier_build_recorded_at_the_head_answers_it_after_a_rebuild() {
+        use crate::execution::checks::{check_platform_identity, check_toolchain_identity};
+        let earlier = "source-v1:earlier-build";
+        for passed in [true, false] {
+            let f = Fixture::new("migrations").await;
+            let authored = [changed(ADDED)];
+            let tree = TreeFixture::new().file(ADDED, "branch");
+            let mut head = f.keys(&tree, "head", against(&authored));
+            let template = head.clone();
+            let recorded_at = |at: &str, input_hash: String| OwnedHeadVerdictKeys {
+                tree_hash: format!("tree-{at}"),
+                commit_sha: at.into(),
+                governing_revision: ConfigRevision::InTreeCommit(at.into()),
+                input_hashes: HashMap::from([(f.name.clone(), input_hash)]),
+                ..template.clone()
+            };
+            let foreign = |platform: &str, toolchain: &str| {
+                f.key_under(
+                    &tree,
+                    "head",
+                    against(&authored),
+                    earlier,
+                    platform,
+                    toolchain,
+                )
+            };
+            let earlier_key =
+                f.hashes_under(&tree, "head", against(&authored), earlier)[&f.name].clone();
+            assert_ne!(earlier_key, head.input_hashes[&f.name]);
+            assert_eq!(
+                earlier_key,
+                foreign(&check_platform_identity(), check_toolchain_identity())
+            );
+
+            for (at, key, id) in [
+                ("other", earlier_key.clone(), "other-tree"),
+                (
+                    "head",
+                    foreign("plan9-mips", check_toolchain_identity()),
+                    "other-platform",
+                ),
+                (
+                    "head",
+                    foreign(&check_platform_identity(), "rustc=other;bun=other"),
+                    "other-toolchain",
+                ),
+            ] {
+                f.observe_recorded(&recorded_at(at, key), passed, id, "review", earlier);
+            }
+            let derive = || {
+                earlier_build_keys(&f.db, "project-a", "tree-head", |build| {
+                    f.hashes_under(&tree, "head", against(&authored), build)
+                })
+                .unwrap()
+            };
+            head.earlier_builds = derive();
+            assert_eq!(head.earlier_builds.len(), 1);
+            assert_eq!(f.snapshot(Some(&head), false).verdict(), "incomplete");
+
+            f.observe_recorded(
+                &recorded_at("head", earlier_key),
+                passed,
+                "earlier-verdict",
+                "review",
+                earlier,
+            );
+            head.earlier_builds = derive();
+            let snapshot = f.snapshot(Some(&head), false);
+            assert_eq!(snapshot.verdict(), if passed { "passed" } else { "failed" });
+            let lane = &snapshot.statuses[0];
+            assert_eq!(lane.observation_id.as_deref(), Some("earlier-verdict"));
+            assert!(
+                lane.notice
+                    .as_deref()
+                    .is_some_and(|notice| notice.contains(earlier)),
+                "{:?}",
+                lane.notice
+            );
+
+            let elsewhere = f.keys(
+                &TreeFixture::new()
+                    .file(ADDED, "branch")
+                    .file("README.md", "an unrelated base change"),
+                "elsewhere",
+                against(&authored),
+            );
+            f.observe(&elsewhere, passed, "this-build");
+            let lane = &f.snapshot(Some(&head), false).statuses[0];
+            assert_eq!(lane.observation_id.as_deref(), Some("this-build"));
+            assert_eq!(lane.notice, None);
+        }
+    }
+
     #[tokio::test]
     async fn identical_complete_inputs_reuse_across_source_commits_for_gates_and_waits() {
         for passed in [false, true] {
@@ -6147,6 +6382,7 @@ pub(crate) mod complete_input_projection_tests {
                 .collect(),
             job_id: "job-a".into(),
             commit_sha: commit.into(),
+            earlier_builds: Vec::new(),
             governing_revision: ConfigRevision::InTreeCommit(commit.into()),
             expected_toolchain: f.tools.clone(),
         };
@@ -7378,6 +7614,7 @@ mod moved_wave_projection_tests {
             input_hashes,
             job_id: "job-a".into(),
             commit_sha: head.into(),
+            earlier_builds: Vec::new(),
             governing_revision: ConfigRevision::InTreeCommit(head.into()),
             expected_toolchain: f.tools.clone(),
         }

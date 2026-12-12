@@ -68,7 +68,11 @@ pub(crate) struct CheckResultIdentity {
 
 /// One node head's OWN evaluations: the latest row per check written at this
 /// head's tree for the check's input hash at it, plus infrastructure rows scoped
-/// to this head. Rows another tree wrote are deliberately absent; the
+/// to this head. A check this build holds no answer for is answered by the
+/// newest answer an earlier runner build recorded at the tree under the key it
+/// made ([`HeadVerdictKeys::earlier_builds`]), marked with that build: a
+/// rebuild re-keys every check, and the head's own evaluations must not vanish
+/// with the old keys. Rows another tree wrote are deliberately absent; the
 /// `/checks` projection admits those only through the engine's reuse predicate
 /// ([`crate::execution::checks::head_verdicts`]), never through a weaker rule of
 /// its own.
@@ -110,42 +114,180 @@ pub(crate) async fn list_check_results_for_inputs_conn(
     let sql = head_rows_sql();
     let mut out = Vec::new();
     for (check_name, input_hash) in lanes {
-        let mut rows = conn
-            .query(
-                &sql,
-                params![
-                    project_id,
-                    check_name.as_str(),
-                    input_hash.as_str(),
-                    head.tree_hash,
-                    scope.as_str()
-                ],
-            )
-            .await?;
-        let mut lane = Vec::new();
-        while let Some(row) = rows.next().await? {
-            let entry = row_to_check_result(&row)?;
-            let infrastructure = entry
-                .failure_kind
-                .as_deref()
-                .and_then(crate::execution::checks::CheckFailureKind::from_stored)
-                .is_some_and(crate::execution::checks::CheckFailureKind::is_infrastructure);
-            // Equal code is not equal governing configuration. Another snapshot's
-            // answer enters only through the reuse predicate, never as an own run.
-            if matches!(
-                head.governing_revision,
-                ConfigRevision::WorkspaceCommit { .. }
-            ) && !infrastructure
-                && entry.governing_revision.as_ref() != Some(head.governing_revision)
-            {
-                continue;
-            }
-            lane.push(entry);
+        let rows =
+            own_lane_rows(conn, &sql, project_id, check_name, input_hash, head, &scope).await?;
+        let current = crate::execution::checks_status::select_lane_row(rows);
+        let answered = current.as_ref().is_some_and(|lane| {
+            crate::execution::checks_status::entry_existence(&lane.row).answers_the_lane()
+        });
+        if answered {
+            out.extend(current);
+            continue;
         }
-        out.extend(crate::execution::checks_status::select_lane_row(lane));
+        let earlier = earlier_build_lane(conn, &sql, project_id, check_name, head, &scope).await?;
+        match (earlier, current) {
+            (Some(mut earlier), current)
+                if crate::execution::checks_status::entry_existence(&earlier.row)
+                    .answers_the_lane() =>
+            {
+                // This build's attempt that answered nothing stays visible
+                // beside the earlier answer, as any newer attempt does.
+                earlier.newer_attempt = current
+                    .map(|lane| lane.row)
+                    .filter(|attempt| attempt.ran_at > earlier.row.ran_at);
+                out.push(earlier);
+            }
+            // Neither answered: this build's own attempt speaks for the lane.
+            (_, Some(current)) => out.push(current),
+            (earlier, None) => out.extend(earlier),
+        }
     }
     Ok(out)
 }
+
+/// The lane rows `head` holds at its own tree under one `(check, input hash)`.
+async fn own_lane_rows(
+    conn: &crate::storage::TrackedConnection,
+    sql: &str,
+    project_id: &str,
+    check_name: &str,
+    input_hash: &str,
+    head: HeadVerdictKeys<'_>,
+    scope: &str,
+) -> DbResult<Vec<CheckResultCacheEntry>> {
+    let mut rows = conn
+        .query(
+            sql,
+            params![project_id, check_name, input_hash, head.tree_hash, scope],
+        )
+        .await?;
+    let mut lane = Vec::new();
+    while let Some(row) = rows.next().await? {
+        let entry = row_to_check_result(&row)?;
+        let infrastructure = entry
+            .failure_kind
+            .as_deref()
+            .and_then(crate::execution::checks::CheckFailureKind::from_stored)
+            .is_some_and(crate::execution::checks::CheckFailureKind::is_infrastructure);
+        // Equal code is not equal governing configuration. Another snapshot's
+        // answer enters only through the reuse predicate, never as an own run.
+        if matches!(
+            head.governing_revision,
+            ConfigRevision::WorkspaceCommit { .. }
+        ) && !infrastructure
+            && entry.governing_revision.as_ref() != Some(head.governing_revision)
+        {
+            continue;
+        }
+        lane.push(entry);
+    }
+    Ok(lane)
+}
+
+/// What earlier runner builds recorded for one check at `head`'s own tree: the
+/// newest build's answer, red or green alike, or, when none answered, the
+/// newest build's attempt that produced no verdict.
+///
+/// A row matches only under the key that build made for this head, so it was
+/// evaluated on these inputs, measured against this change, on this platform
+/// and toolchain; only the build differs.
+async fn earlier_build_lane(
+    conn: &crate::storage::TrackedConnection,
+    sql: &str,
+    project_id: &str,
+    check_name: &str,
+    head: HeadVerdictKeys<'_>,
+    scope: &str,
+) -> DbResult<Option<crate::execution::checks_status::LaneRow>> {
+    use crate::execution::checks_status::{entry_existence, select_lane_row};
+    let mut attempt = None;
+    for build in head.earlier_builds {
+        let Some(input_hash) = build.input_hashes.get(check_name) else {
+            continue;
+        };
+        let rows =
+            own_lane_rows(conn, sql, project_id, check_name, input_hash, head, scope).await?;
+        let Some(mut lane) = select_lane_row(rows) else {
+            continue;
+        };
+        lane.earlier_build = Some(build.build.clone());
+        if entry_existence(&lane.row).answers_the_lane() {
+            return Ok(Some(lane));
+        }
+        attempt.get_or_insert(lane);
+    }
+    Ok(attempt)
+}
+
+/// The runner builds other than this one that recorded a verdict row at
+/// `tree_hash`, newest first, at most [`EARLIER_BUILDS_LIMIT`].
+///
+/// It seeks the cache's `(project_id, tree_hash)` index and then each source
+/// observation by its key, so it never walks the observation history.
+pub(crate) fn earlier_builds_at_tree(
+    db: Arc<LocalDb>,
+    project_id: &str,
+    tree_hash: &str,
+) -> Result<Vec<String>, String> {
+    let (project_id, tree_hash) = (project_id.to_string(), tree_hash.to_string());
+    let judged = tree_hash.clone();
+    let current = cairn_checkenv::implementation_identity().to_string();
+    run_checkpoint_cache_db(async move {
+        db.read(move |conn| {
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        &format!(
+                            "SELECT DISTINCT source_observation_id
+                               FROM check_result_cache INDEXED BY idx_check_result_cache_project_tree
+                              WHERE project_id = ?1 AND tree_hash = ?2 AND {}
+                                AND source_observation_id IS NOT NULL",
+                            RowFamily::Verdict.predicate("row_family"),
+                        ),
+                        params![project_id.as_str(), tree_hash.as_str()],
+                    )
+                    .await?;
+                let mut sources = Vec::new();
+                while let Some(row) = rows.next().await? {
+                    sources.push(row.text(0)?);
+                }
+                let mut builds: Vec<(String, i64)> = Vec::new();
+                for source in sources {
+                    let mut rows = conn
+                        .query(
+                            "SELECT runner_build_id, ran_at FROM check_result_observations
+                              WHERE id = ?1 AND runner_build_id IS NOT NULL",
+                            params![source.as_str()],
+                        )
+                        .await?;
+                    let Some(row) = rows.next().await? else {
+                        continue;
+                    };
+                    let (build, ran_at) = (row.text(0)?, row.i64(1)?);
+                    if build == current {
+                        continue;
+                    }
+                    match builds.iter_mut().find(|(known, _)| *known == build) {
+                        Some((_, newest)) => *newest = (*newest).max(ran_at),
+                        None => builds.push((build, ran_at)),
+                    }
+                }
+                builds.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
+                builds.truncate(EARLIER_BUILDS_LIMIT);
+                Ok::<_, crate::storage::DbError>(
+                    builds.into_iter().map(|(build, _)| build).collect(),
+                )
+            })
+        })
+        .await
+        .map_err(|error| format!("Failed to read the builds that judged {judged}: {error}"))
+    })
+}
+
+/// How many earlier runner builds a head projection looks back through. A head
+/// rarely outlives more than a few rebuilds before it moves; each build costs a
+/// key derivation and a lookup per lane still unanswered.
+pub(crate) const EARLIER_BUILDS_LIMIT: usize = 4;
 
 /// `?first, ?first+1, …` for `n` numbered placeholders.
 fn numbered_placeholders(first: usize, n: usize) -> String {
@@ -343,12 +485,25 @@ pub(crate) struct HeadVerdictKeys<'a> {
     /// The head scope infrastructure rows are bound to.
     pub job_id: &'a str,
     pub commit_sha: &'a str,
+    /// The keys earlier runner builds made for this head's checks, newest
+    /// build first. Each finds only what that build recorded at this tree;
+    /// none is a key anything is reused by. Empty where the caller holds no
+    /// tree to derive them from, such as a recorded wave plan.
+    pub earlier_builds: &'a [BuildInputHashes],
     pub governing_revision: &'a ConfigRevision,
     /// The toolchain identity this head's checks expect to run under
     /// (`cairn_checkenv::expected_toolchain_identity_in` at its checkout). A
     /// verdict borrowed from another tree answers only if it was produced
     /// under the same versions of the check's runtime instruments.
     pub expected_toolchain: &'a str,
+}
+
+/// The input hashes one earlier runner build made for a head's checks
+/// ([`crate::execution::checks::check_input_hashes_under_build`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BuildInputHashes {
+    pub build: String,
+    pub input_hashes: std::collections::HashMap<String, String>,
 }
 
 /// [`HeadVerdictKeys`] holding its own copies, for a read whose future must own
@@ -359,6 +514,7 @@ pub(crate) struct OwnedHeadVerdictKeys {
     pub input_hashes: std::collections::HashMap<String, String>,
     pub job_id: String,
     pub commit_sha: String,
+    pub earlier_builds: Vec<BuildInputHashes>,
     pub governing_revision: ConfigRevision,
     pub expected_toolchain: String,
 }
@@ -370,6 +526,7 @@ impl OwnedHeadVerdictKeys {
             input_hashes: &self.input_hashes,
             job_id: &self.job_id,
             commit_sha: &self.commit_sha,
+            earlier_builds: &self.earlier_builds,
             governing_revision: &self.governing_revision,
             expected_toolchain: &self.expected_toolchain,
         }
@@ -383,6 +540,7 @@ impl From<HeadVerdictKeys<'_>> for OwnedHeadVerdictKeys {
             input_hashes: head.input_hashes.clone(),
             job_id: head.job_id.to_string(),
             commit_sha: head.commit_sha.to_string(),
+            earlier_builds: head.earlier_builds.to_vec(),
             governing_revision: head.governing_revision.clone(),
             expected_toolchain: head.expected_toolchain.to_string(),
         }
@@ -6455,6 +6613,7 @@ pub(crate) mod tests {
             input_hashes,
             job_id: job_id.to_string(),
             commit_sha: commit_sha.to_string(),
+            earlier_builds: Vec::new(),
             governing_revision: ConfigRevision::InTreeCommit(commit_sha.into()),
             expected_toolchain: String::new(),
         };
@@ -8723,6 +8882,7 @@ pub(crate) mod tests {
             input_hashes: [("rust".to_string(), "input-rust".to_string())].into(),
             job_id: "job-1".to_string(),
             commit_sha: "commit-1".to_string(),
+            earlier_builds: Vec::new(),
             governing_revision: ConfigRevision::InTreeCommit("commit-1".into()),
             expected_toolchain: String::new(),
         };
@@ -9170,6 +9330,7 @@ pub(crate) mod tests {
                             input_hashes: &input_hashes,
                             job_id: "job-1",
                             commit_sha: "commit",
+                            earlier_builds: &[],
                             governing_revision: &governing,
                             expected_toolchain: "",
                         },

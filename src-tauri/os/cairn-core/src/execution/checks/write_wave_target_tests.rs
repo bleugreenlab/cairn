@@ -549,6 +549,7 @@ async fn an_unrelated_write_requests_a_verdict_when_the_checkout_runtime_refuses
         input_hashes: HashMap::from([("migrations".into(), a_key.clone())]),
         job_id: "job-a".into(),
         commit_sha: head.into(),
+        earlier_builds: Vec::new(),
         governing_revision: cairn_config::project_source::ConfigRevision::InTreeCommit(head.into()),
         expected_toolchain: String::new(),
     };
