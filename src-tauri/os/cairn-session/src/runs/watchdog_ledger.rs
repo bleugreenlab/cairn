@@ -883,6 +883,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_settled_lease_backfill_closes_only_live_leases_on_ended_cairn_turns() {
+        let db = migrated_db().await;
+        seed_identity(&db).await;
+        db.execute_batch(&format!(
+            "{}
+             INSERT INTO jobs (id, project_id, status, created_at, updated_at)
+               VALUES ('job', 'project', 'running', 1, 1);
+             UPDATE runs SET job_id = 'job' WHERE id = 'run';
+             INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, start_reason, created_at, updated_at)
+               VALUES ('turn-complete', 'job', 'session', 'run', 1, 'complete', 'initial', 1, 1),
+                      ('turn-claimed', 'job', 'session', 'run', 2, 'complete', 'initial', 1, 1),
+                      ('turn-running', 'job', 'session', 'run', 3, 'running', 'initial', 1, 1);",
+            cairn_db::storage::TEST_PROJECT_SQL
+        ))
+        .await
+        .unwrap();
+        // The last lease is a Codex one: its provider turn matches no Cairn turn.
+        for turn in [
+            "turn-complete",
+            "turn-claimed",
+            "turn-running",
+            "provider-turn",
+        ] {
+            let armed = arm_watchdog(
+                &db,
+                NewWatchdogLease {
+                    identity: WatchdogIdentity {
+                        run_id: "run".into(),
+                        session_id: "session".into(),
+                        provider_turn_id: turn.into(),
+                        generation: "generation".into(),
+                    },
+                    runner_boot_id: "boot".into(),
+                    phase: WatchdogPhase::PostToolContinuation,
+                    phase_deadline_at: 400,
+                    now: 100,
+                },
+                format!("armed-{turn}"),
+            )
+            .await
+            .unwrap();
+            assert!(armed, "{turn}");
+        }
+        db.execute(
+            "UPDATE codex_watchdog_leases SET state = 'recovery_claimed'
+              WHERE provider_turn_id = 'turn-claimed'",
+            (),
+        )
+        .await
+        .unwrap();
+
+        let backfill = cairn_db::storage::TURSO_MIGRATIONS
+            .iter()
+            .find(|migration| migration.name() == "close_settled_watchdog_leases")
+            .expect("the backfill migration is registered");
+        db.execute_batch(backfill.sql()).await.unwrap();
+
+        let leases = db
+            .query_all(
+                "SELECT provider_turn_id, state, COALESCE(terminal_reason, '')
+                   FROM codex_watchdog_leases ORDER BY provider_turn_id",
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+            )
+            .await
+            .unwrap();
+        let leases: Vec<(&str, &str, &str)> = leases
+            .iter()
+            .map(|(turn, state, reason)| (turn.as_str(), state.as_str(), reason.as_str()))
+            .collect();
+        assert_eq!(
+            leases,
+            [
+                ("provider-turn", "active", ""),
+                ("turn-claimed", "recovery_claimed", ""),
+                ("turn-complete", "disarmed", "turn_settled"),
+                ("turn-running", "active", ""),
+            ]
+        );
+        let closes = db
+            .query_all(
+                "SELECT provider_turn_id, details_json FROM codex_watchdog_lifecycle
+                  WHERE kind = 'disarmed' AND reason = 'turn_settled'",
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(closes.len(), 1, "{closes:?}");
+        assert_eq!(closes[0].0, "turn-complete");
+        assert!(closes[0].1.contains("cairn/9107"), "{closes:?}");
+    }
+
+    #[tokio::test]
     async fn every_typed_lifecycle_kind_and_phase_is_accepted_by_the_schema() {
         let db = migrated_db().await;
         let identity = seed_identity(&db).await;

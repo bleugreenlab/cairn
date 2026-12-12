@@ -187,6 +187,134 @@ pub(crate) fn replace_claude_watchdog_lease(
     Ok(())
 }
 
+/// The provider ended `turn_id`: stop its clock, tombstone it so a lingering
+/// current-turn marker cannot re-arm it, and disarm its lease. The clock lock
+/// is held throughout, as the worker holds it while it decides to re-arm, so
+/// settlement and re-arming never interleave. A slot holding another turn's
+/// lease is left alone, and the disarm is a compare-and-set on a live lease,
+/// so a lease recovery has already claimed is untouched.
+pub(crate) fn settle_claude_watchdog_turn(
+    db: Arc<LocalDb>,
+    progress_watchdog: &Arc<Mutex<ClaudeTurnProgressWatchdog>>,
+    durable_watchdog: &Arc<Mutex<Option<crate::runs::watchdog_ledger::WatchdogIdentity>>>,
+    turn_id: &str,
+    reason: &str,
+) {
+    let Ok(mut clock) = progress_watchdog.lock() else {
+        return;
+    };
+    clock.settle(turn_id, Instant::now());
+    let settled = durable_watchdog.lock().ok().and_then(|mut slot| {
+        slot.as_ref()
+            .is_some_and(|identity| identity.provider_turn_id == turn_id)
+            .then(|| slot.take())
+            .flatten()
+    });
+    if let Some(identity) = settled {
+        disarm_claude_watchdog_lease(db, &identity, reason);
+    }
+    drop(clock);
+}
+
+/// The process a Claude watchdog arms its leases for.
+pub(crate) struct ClaudeWatchdogProcess<'a> {
+    pub run_id: &'a str,
+    pub session_id: Option<&'a str>,
+    pub boot_id: &'a str,
+}
+
+/// What one watchdog poll decided.
+#[derive(Debug, PartialEq)]
+pub(crate) enum ClaudeWatchdogPoll {
+    /// Nothing to act on.
+    Quiet,
+    /// The turn outlasted the clock; this is its lease, read under the same
+    /// clock lock as the decision, so it names exactly the turn that expired.
+    Expired(crate::runs::watchdog_ledger::WatchdogIdentity),
+    /// The turn outlasted the clock but no lease was ever armed for it.
+    Unleased(String),
+}
+
+/// One watchdog poll, under the clock lock: follow the host's current turn,
+/// arm a lease for a turn that lacks one unless the reader settled it, and
+/// decide whether the watched turn's silence has outlasted the clock.
+///
+/// Settlement takes the same lock, so a turn the reader settles first never
+/// expires, and one it settles after this decision loses at the ledger: its
+/// disarm and the worker's expiry are both compare-and-sets on the live lease.
+pub(crate) fn poll_claude_watchdog(
+    clock: &mut ClaudeTurnProgressWatchdog,
+    current_turn: Option<&str>,
+    now: Instant,
+    db: &Arc<LocalDb>,
+    slot: &Arc<Mutex<Option<crate::runs::watchdog_ledger::WatchdogIdentity>>>,
+    process: ClaudeWatchdogProcess<'_>,
+) -> ClaudeWatchdogPoll {
+    let turn_changed = clock.observe_turn(current_turn, now);
+    let durable_missing = slot.lock().map(|slot| slot.is_none()).unwrap_or(true);
+    let settled = current_turn.is_some_and(|turn_id| clock.is_settled(turn_id));
+    if (turn_changed || durable_missing) && !settled {
+        if let (Some(session_id), Some(turn_id)) = (process.session_id, current_turn) {
+            if let Err(error) = replace_claude_watchdog_lease(
+                db.clone(),
+                slot,
+                process.run_id,
+                session_id,
+                turn_id,
+                process.boot_id,
+            ) {
+                log::error!(
+                    "Failed to durably arm Claude watchdog for run {}: {error}",
+                    process.run_id
+                );
+            }
+        }
+    }
+    let Some(turn_id) = clock.expired(now) else {
+        return ClaudeWatchdogPoll::Quiet;
+    };
+    match slot.lock().ok().and_then(|slot| slot.clone()) {
+        Some(identity) if identity.provider_turn_id == turn_id => {
+            ClaudeWatchdogPoll::Expired(identity)
+        }
+        None => ClaudeWatchdogPoll::Unleased(turn_id),
+        Some(other) => {
+            log::error!(
+                "Claude watchdog for run {} expired turn {turn_id} while the lease names turn {}; leaving it",
+                process.run_id,
+                other.provider_turn_id
+            );
+            ClaudeWatchdogPoll::Quiet
+        }
+    }
+}
+
+/// Expire a lease the worker found silent. `Ok(false)` when the lease is no
+/// longer live: the reader settled its turn, or recovery already claimed it.
+pub(crate) fn expire_claude_watchdog_lease(
+    db: Arc<LocalDb>,
+    identity: &crate::runs::watchdog_ledger::WatchdogIdentity,
+    now: i64,
+) -> Result<bool, String> {
+    let expired_identity = identity.clone();
+    let expired_db = db.clone();
+    let expired = run_backend_db(CLAUDE_BACKEND_NAME, async move {
+        crate::runs::watchdog_ledger::expire_watchdog(&expired_db, &expired_identity, now)
+            .await
+            .map_err(|error| error.to_string())
+    })?;
+    if expired {
+        record_claude_watchdog_lifecycle(
+            db,
+            identity,
+            crate::runs::watchdog_ledger::WatchdogLifecycleKind::Expired,
+            None,
+            "no_provider_progress",
+        );
+    }
+    Ok(expired)
+}
+
 pub(crate) fn heartbeat_claude_watchdog_lease(
     db: Arc<LocalDb>,
     identity: &crate::runs::watchdog_ledger::WatchdogIdentity,
@@ -441,6 +569,11 @@ pub(crate) struct ClaudeTurnProgressWatchdog {
     timeout: Duration,
     pending_tool_count: usize,
     fired: bool,
+    // Turns the reader saw the provider end. The host can leave its
+    // current-turn marker on a turn for a moment after the reader settles it,
+    // and a poll that read the marker before settlement can arrive after it;
+    // neither may re-arm the turn. Kept for the life of the process.
+    settled_turns: HashSet<String>,
 }
 
 impl ClaudeTurnProgressWatchdog {
@@ -451,10 +584,29 @@ impl ClaudeTurnProgressWatchdog {
             timeout,
             pending_tool_count: 0,
             fired: false,
+            settled_turns: HashSet::new(),
         }
     }
 
+    /// Record that the provider ended `turn_id`. The clock stops watching it
+    /// if it is the active turn, and never watches it again.
+    pub fn settle(&mut self, turn_id: &str, now: Instant) {
+        self.settled_turns.insert(turn_id.to_owned());
+        if self.active_turn_id.as_deref() == Some(turn_id) {
+            self.observe_turn(None, now);
+        }
+    }
+
+    pub fn is_settled(&self, turn_id: &str) -> bool {
+        self.settled_turns.contains(turn_id)
+    }
+
+    /// Follow the host's current turn; `true` when the watched turn changed.
+    /// A settled turn is ignored and leaves the clock as it is.
     pub fn observe_turn(&mut self, turn_id: Option<&str>, now: Instant) -> bool {
+        if turn_id.is_some_and(|id| self.is_settled(id)) {
+            return false;
+        }
         if self.active_turn_id.as_deref() != turn_id {
             self.active_turn_id = turn_id.map(str::to_owned);
             self.last_forward_progress_at = now;
@@ -1270,80 +1422,57 @@ impl ClaudeRuntime {
                         last_durable_heartbeat = Instant::now();
                     }
                     let current_turn = host.process_state.get_current_turn_id(&run_id);
-                    let expired_turn = watchdog.lock().ok().and_then(|mut guard| {
-                        let now = Instant::now();
-                        let turn_changed = guard.observe_turn(current_turn.as_deref(), now);
-                        let durable_missing = durable_watchdog
-                            .lock()
-                            .map(|guard| guard.is_none())
-                            .unwrap_or(true);
-                        if turn_changed || durable_missing {
-                            if let (Some(session_id), Some(turn_id)) =
-                                (session_id.as_deref(), current_turn.as_deref())
-                            {
-                                match replace_claude_watchdog_lease(
-                                    watchdog_run_db.clone(),
-                                    &durable_watchdog,
-                                    &run_id,
-                                    session_id,
-                                    turn_id,
-                                    &host.boot_id,
-                                ) {
-                                    Ok(()) => {}
-                                    Err(error) => log::error!(
-                                        "Failed to durably arm Claude watchdog for run {run_id}: {error}"
-                                    ),
-                                }
-                            }
-                        }
-                        guard.expired(now)
-                    });
-                    let Some(turn_id) = expired_turn else {
-                        continue;
-                    };
-                    log::error!(
-                        "Claude turn {turn_id} for run {} made no forward progress for {:?}; aborting silent provider process",
-                        &run_id[..run_id.len().min(8)],
-                        CLAUDE_TURN_NO_PROGRESS_TIMEOUT
-                    );
-                    let diagnosis = format!(
-                        "Claude produced no provider progress for {} seconds after the turn started. Cairn detected the wedged process and is attempting recovery.",
-                        CLAUDE_TURN_NO_PROGRESS_TIMEOUT.as_secs()
-                    );
-                    host.host.error(&diagnosis);
-                    let identity = durable_watchdog.lock().ok().and_then(|guard| guard.clone());
-                    let Some(identity) = identity else {
-                        host.host.error("Cairn could not recover the silent Claude turn because its durable watchdog lease was unavailable.",);
-                        break;
-                    };
-                    let wall_now = chrono::Utc::now().timestamp();
-                    let expired_identity = identity.clone();
-                    let expired_db = watchdog_run_db.clone();
-                    match run_backend_db(CLAUDE_BACKEND_NAME, async move {
-                        crate::runs::watchdog_ledger::expire_watchdog(
-                            &expired_db,
-                            &expired_identity,
-                            wall_now,
+                    let poll = watchdog.lock().ok().map(|mut guard| {
+                        poll_claude_watchdog(
+                            &mut guard,
+                            current_turn.as_deref(),
+                            Instant::now(),
+                            &watchdog_run_db,
+                            &durable_watchdog,
+                            ClaudeWatchdogProcess {
+                                run_id: &run_id,
+                                session_id: session_id.as_deref(),
+                                boot_id: &host.boot_id,
+                            },
                         )
-                        .await
-                        .map_err(|error| error.to_string())
-                    }) {
-                        Ok(true) => {
-                            record_claude_watchdog_lifecycle(
-                                watchdog_run_db.clone(),
-                                &identity,
-                                crate::runs::watchdog_ledger::WatchdogLifecycleKind::Expired,
-                                None,
-                                "no_provider_progress",
+                    });
+                    let identity = match poll {
+                        None | Some(ClaudeWatchdogPoll::Quiet) => continue,
+                        Some(ClaudeWatchdogPoll::Unleased(turn_id)) => {
+                            log::error!(
+                                "Claude turn {turn_id} for run {} made no forward progress for {:?} and holds no durable watchdog lease",
+                                &run_id[..run_id.len().min(8)],
+                                CLAUDE_TURN_NO_PROGRESS_TIMEOUT
                             );
+                            host.host.error("Cairn could not recover the silent Claude turn because its durable watchdog lease was unavailable.");
+                            continue;
+                        }
+                        Some(ClaudeWatchdogPoll::Expired(identity)) => identity,
+                    };
+                    let turn_id = identity.provider_turn_id.clone();
+                    let wall_now = chrono::Utc::now().timestamp();
+                    match expire_claude_watchdog_lease(watchdog_run_db.clone(), &identity, wall_now)
+                    {
+                        Ok(true) => {
+                            log::error!(
+                                "Claude turn {turn_id} for run {} made no forward progress for {:?}; aborting silent provider process",
+                                &run_id[..run_id.len().min(8)],
+                                CLAUDE_TURN_NO_PROGRESS_TIMEOUT
+                            );
+                            host.host.error(&format!(
+                                "Claude produced no provider progress for {} seconds after the turn started. Cairn detected the wedged process and is attempting recovery.",
+                                CLAUDE_TURN_NO_PROGRESS_TIMEOUT.as_secs()
+                            ));
                             if let Err(error) = host.host.recover_watchdog(&identity, wall_now) {
                                 log::error!(
                                     "Durable Claude watchdog recovery failed for turn {turn_id}: {error}"
                                 );
                             }
                         }
-                        Ok(false) => log::error!(
-                            "Claude watchdog expiry lost durable lease for turn {turn_id}"
+                        // The reader settled the turn, or recovery claimed its
+                        // lease, after the poll decided: not a silent turn.
+                        Ok(false) => log::info!(
+                            "Claude watchdog expiry for turn {turn_id} found its lease no longer live"
                         ),
                         Err(error) => log::error!(
                             "Failed to persist Claude watchdog expiry for turn {turn_id}: {error}"
@@ -1446,7 +1575,11 @@ impl ClaudeRuntime {
                     if let Ok(mut watchdog) = progress_watchdog.lock() {
                         let now = Instant::now();
                         let current_turn = host.process_state.get_current_turn_id(run_id);
-                        let changed = watchdog.active_turn_id.as_deref() != current_turn.as_deref();
+                        let settled = current_turn
+                            .as_deref()
+                            .is_some_and(|turn_id| watchdog.is_settled(turn_id));
+                        let changed = !settled
+                            && watchdog.active_turn_id.as_deref() != current_turn.as_deref();
                         watchdog.observe_turn(current_turn.as_deref(), now);
                         watchdog.record_forward_progress(now);
                         if changed {
@@ -1990,6 +2123,13 @@ impl ClaudeRuntime {
                         continue;
                     }
 
+                    // The terminal-tool boundary interrupt's ack is the next
+                    // Result after we sent it, whichever path below it takes.
+                    // Consume the expectation once, on any Result, so it can
+                    // never leak into a later turn's outcome or settlement.
+                    let result_ack_pending = matches!(&event, ClaudeEvent::Result { .. })
+                        && std::mem::take(&mut terminal_interrupt_ack_pending);
+
                     if terminal_tool_flag.load(std::sync::atomic::Ordering::Acquire)
                         && matches!(&event, ClaudeEvent::Result { .. })
                     {
@@ -2005,12 +2145,28 @@ impl ClaudeRuntime {
                                     &run_id[..run_id.len().min(8)]
                                 );
                             }
+                            // An acknowledgement of the boundary interrupt ends
+                            // a turn already settled at its handoff; the current
+                            // marker may name a follow-up turn by now.
+                            if !result_ack_pending {
+                                if let Some(turn_id) =
+                                    host.process_state.get_current_turn_id(run_id)
+                                {
+                                    settle_claude_watchdog_turn(
+                                        run_db.clone(),
+                                        &progress_watchdog,
+                                        &durable_watchdog,
+                                        &turn_id,
+                                        "provider_turn_completed",
+                                    );
+                                }
+                            }
 
                             host.host.complete(
                                 claude_result_outcome(*is_error, data),
                                 ClaudeTurnContext {
                                     terminal_tool_completed: true,
-                                    terminal_interrupt_ack_pending,
+                                    terminal_interrupt_ack_pending: result_ack_pending,
                                 },
                             );
                         }
@@ -2283,11 +2439,23 @@ impl ClaudeRuntime {
                         if terminal_rate_limit {
                             evidence.record_terminal_rate_limit();
                         }
-                        // The terminal-tool boundary interrupt's ack is the next
-                        // Result after we sent it. Consume the expectation on any
-                        // Result so it can never leak into a later turn's outcome.
-                        let ack_pending = terminal_interrupt_ack_pending;
-                        terminal_interrupt_ack_pending = false;
+                        let ack_pending = result_ack_pending;
+                        // The provider ended its turn, whatever Cairn makes of
+                        // the Cairn turn. Read the marker before dispatch: the
+                        // host's warm transition clears it. An acknowledgement
+                        // ends a turn already settled at its handoff, and the
+                        // marker may name a follow-up turn by now.
+                        if !ack_pending {
+                            if let Some(turn_id) = host.process_state.get_current_turn_id(run_id) {
+                                settle_claude_watchdog_turn(
+                                    run_db.clone(),
+                                    &progress_watchdog,
+                                    &durable_watchdog,
+                                    &turn_id,
+                                    "provider_turn_completed",
+                                );
+                            }
+                        }
                         if dispatch_claude_result(
                             host.host.as_ref(),
                             *is_error,
@@ -2328,6 +2496,15 @@ impl ClaudeRuntime {
                         // resume before that ack arrives — flag it so the ack is
                         // swallowed rather than crashing the follow-up turn.
                         terminal_interrupt_ack_pending = true;
+                        if let Some(turn_id) = host.process_state.get_current_turn_id(run_id) {
+                            settle_claude_watchdog_turn(
+                                run_db.clone(),
+                                &progress_watchdog,
+                                &durable_watchdog,
+                                &turn_id,
+                                "artifact_handoff",
+                            );
+                        }
                         host.host.artifact_handoff();
                     }
                 }
@@ -2433,6 +2610,26 @@ mod tests {
             Some("turn-1".to_string())
         );
     }
+    #[test]
+    fn a_settled_turn_is_never_watched_again() {
+        let timeout = Duration::from_secs(10);
+        let started = Instant::now();
+        let mut watchdog = ClaudeTurnProgressWatchdog::new(timeout);
+        watchdog.observe_turn(Some("turn-1"), started);
+        watchdog.settle("turn-1", started + Duration::from_secs(1));
+        assert!(!watchdog.observe_turn(Some("turn-1"), started + Duration::from_secs(2)));
+        assert_eq!(watchdog.expired(started + timeout * 3), None);
+
+        assert!(watchdog.observe_turn(Some("turn-2"), started + timeout * 3));
+        // A poll that sampled the settled marker before settlement does not
+        // disturb the turn after it.
+        assert!(!watchdog.observe_turn(Some("turn-1"), started + timeout * 3));
+        assert_eq!(
+            watchdog.expired(started + timeout * 4),
+            Some("turn-2".to_string())
+        );
+    }
+
     #[test]
     fn terminal_api_refusal_is_named_even_when_cli_calls_it_success() {
         let (event, _) = parse_event(
@@ -2690,6 +2887,7 @@ mod depletion_order_tests {
     use super::*;
     use crate::transcripts::stream_store::FinalizedStream;
     use crate::transcripts::TranscriptHost;
+    use cairn_db::storage::RowExt;
 
     // Credit exhaustion arrives as a structured error before a generic 429
     // result; the hold must learn it is credits, not a rolling window that heals.
@@ -2838,6 +3036,75 @@ mod depletion_order_tests {
         .join()
         .expect("reader thread");
         host
+    }
+
+    /// One provider turn that ends in a `result` disarms its lease as the
+    /// provider's end, on the `result` itself, while the host's marker still
+    /// names the turn (this host never clears it), and the watchdog does not
+    /// re-arm it before the reader shuts down.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_ending_in_a_result_leaves_no_live_lease() {
+        let db = Arc::new(cairn_db::storage::migrated_test_db("claude-result-disarms.db").await);
+        db.execute_batch(
+            "INSERT INTO sessions (id, chat_id, backend, status, sequence, created_at, updated_at)
+               VALUES ('sess-1', 'chat', 'claude', 'open', 1, 1, 1);
+             INSERT INTO runs (id, status, session_id, created_at, updated_at, start_mode)
+               VALUES ('run-1', 'live', 'sess-1', 1, 1, 'new');",
+        )
+        .await
+        .unwrap();
+        let host = Arc::new(RecordingHost::default());
+        let process_state = Arc::new(AgentProcessState::default());
+        process_state.processes.lock().unwrap().register(
+            "run-1".to_string(),
+            crate::agent_process::process::RunHandle::test_handle(Some("sess-1"), None),
+        );
+        process_state.set_current_turn_id("run-1", Some("turn-1"));
+        let runtime = ClaudeRuntime {
+            process_state,
+            emitter: Arc::new(cairn_platform::services::emitter::CapturingEmitter::default()),
+            boot_id: "boot".to_string(),
+            host,
+        };
+        let stdout = [
+            r#"{"type":"assistant","uuid":"a1","session_id":"s1","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}"#,
+            r#"{"type":"result","subtype":"success","session_id":"s1","is_error":false,"result":"done"}"#,
+        ]
+        .join("\n")
+            + "\n";
+        let reader_db = db.clone();
+        std::thread::spawn(move || {
+            ClaudeRuntime::reader_thread(
+                &runtime,
+                "run-1",
+                Some("sess-1".to_string()),
+                None,
+                false,
+                Box::new(std::io::Cursor::new(stdout.into_bytes())),
+                None,
+                reader_db,
+            );
+        })
+        .join()
+        .expect("reader thread");
+
+        let leases = db
+            .query_all(
+                "SELECT provider_turn_id, state, COALESCE(terminal_reason, '')
+                   FROM codex_watchdog_leases",
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            leases,
+            [(
+                "turn-1".to_string(),
+                "disarmed".to_string(),
+                "provider_turn_completed".to_string()
+            )]
+        );
     }
 
     async fn run_script(lines: &[&str]) -> Vec<String> {
@@ -3179,5 +3446,466 @@ mod depletion_order_tests {
                 "eof:handled=true:blocking=true",
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod watchdog_settlement_tests {
+    //! The reader settles a turn when the provider ends it: the lease is
+    //! disarmed, and a current-turn marker the host leaves behind cannot re-arm
+    //! it. Settlement never reaches past the turn it names.
+    use super::*;
+    use crate::runs::watchdog_ledger::WatchdogIdentity;
+    use cairn_db::storage::RowExt;
+
+    type Clock = Arc<Mutex<ClaudeTurnProgressWatchdog>>;
+    type Slot = Arc<Mutex<Option<WatchdogIdentity>>>;
+
+    async fn seeded_db(name: &str) -> Arc<LocalDb> {
+        let db = Arc::new(cairn_db::storage::migrated_test_db(name).await);
+        db.execute_batch(
+            "INSERT INTO sessions (id, chat_id, backend, status, sequence, created_at, updated_at)
+               VALUES ('sess-1', 'chat', 'claude', 'open', 1, 1, 1);
+             INSERT INTO runs (id, status, session_id, created_at, updated_at, start_mode)
+               VALUES ('run-1', 'live', 'sess-1', 1, 1, 'new');",
+        )
+        .await
+        .unwrap();
+        db
+    }
+
+    fn poll_decision(
+        clock: &Clock,
+        db: &Arc<LocalDb>,
+        slot: &Slot,
+        turn: &str,
+        at: Instant,
+    ) -> ClaudeWatchdogPoll {
+        poll_claude_watchdog(
+            &mut clock.lock().unwrap(),
+            Some(turn),
+            at,
+            db,
+            slot,
+            ClaudeWatchdogProcess {
+                run_id: "run-1",
+                session_id: Some("sess-1"),
+                boot_id: "boot-1",
+            },
+        )
+    }
+
+    /// The turn a poll expired, if it expired one with its lease in hand.
+    fn poll(
+        clock: &Clock,
+        db: &Arc<LocalDb>,
+        slot: &Slot,
+        turn: &str,
+        at: Instant,
+    ) -> Option<String> {
+        match poll_decision(clock, db, slot, turn, at) {
+            ClaudeWatchdogPoll::Quiet => None,
+            ClaudeWatchdogPoll::Expired(identity) => Some(identity.provider_turn_id),
+            ClaudeWatchdogPoll::Unleased(turn) => panic!("turn {turn} expired with no lease"),
+        }
+    }
+
+    /// The reader settles a turn after the worker decided it was silent but
+    /// before the worker expired its lease. The settlement's disarm wins the
+    /// ledger, the expiry finds no live lease (so no recovery is started), and
+    /// the worker goes on to watch the next turn.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_result_settling_between_the_expiry_decision_and_the_expiry_wins() {
+        let db = seeded_db("claude-settle-races-expiry.db").await;
+        let clock: Clock = Arc::new(Mutex::new(ClaudeTurnProgressWatchdog::new(
+            CLAUDE_TURN_NO_PROGRESS_TIMEOUT,
+        )));
+        let slot: Slot = Arc::new(Mutex::new(None));
+        let (decided, raced, successor) = {
+            let (db, clock, slot) = (db.clone(), clock.clone(), slot.clone());
+            tokio::task::spawn_blocking(move || {
+                let now = Instant::now();
+                assert_eq!(poll(&clock, &db, &slot, "turn-1", now), None);
+                let silent = now + CLAUDE_TURN_NO_PROGRESS_TIMEOUT;
+                let ClaudeWatchdogPoll::Expired(decided) =
+                    poll_decision(&clock, &db, &slot, "turn-1", silent)
+                else {
+                    panic!("turn-1 should have expired");
+                };
+                settle_claude_watchdog_turn(
+                    db.clone(),
+                    &clock,
+                    &slot,
+                    "turn-1",
+                    "provider_turn_completed",
+                );
+                // Wall-clock times past every lease's deadline, so only the
+                // lease's state decides whether an expiry wins.
+                let late = chrono::Utc::now().timestamp() + 3_600;
+                let raced = expire_claude_watchdog_lease(db.clone(), &decided, late).unwrap();
+
+                let next = silent + Duration::from_secs(1);
+                assert_eq!(poll(&clock, &db, &slot, "turn-2", next), None);
+                assert_eq!(slot_turn(&slot).as_deref(), Some("turn-2"));
+                let ClaudeWatchdogPoll::Expired(successor) = poll_decision(
+                    &clock,
+                    &db,
+                    &slot,
+                    "turn-2",
+                    next + CLAUDE_TURN_NO_PROGRESS_TIMEOUT,
+                ) else {
+                    panic!("the successor is watched");
+                };
+                let successor_expired =
+                    expire_claude_watchdog_lease(db.clone(), &successor, late).unwrap();
+                (decided, raced, (successor, successor_expired))
+            })
+            .await
+            .unwrap()
+        };
+        assert_eq!(decided.provider_turn_id, "turn-1");
+        assert!(!raced, "the expiry lost to the settlement");
+        assert_eq!(
+            lease(&db, "turn-1").await,
+            ("disarmed".into(), "provider_turn_completed".into())
+        );
+        assert_eq!(lifecycle_count(&db, "turn-1", "expired").await, 0);
+        let (successor, successor_expired) = successor;
+        assert_eq!(successor.provider_turn_id, "turn-2");
+        assert!(successor_expired);
+        assert_eq!(
+            lease(&db, "turn-2").await,
+            ("expired".into(), String::new())
+        );
+        assert_eq!(lifecycle_count(&db, "turn-2", "expired").await, 1);
+    }
+
+    /// A host whose artifact handoff warms the work turn and starts a
+    /// follow-up on the same process, as a waiting message would. It records,
+    /// for each turn completion, whether it was the handoff's acknowledgement
+    /// and the follow-up lease's state at that moment.
+    struct HandoffHost {
+        process_state: Arc<AgentProcessState>,
+        db: Arc<LocalDb>,
+        // Whether the follow-up starts with the terminal-tool flag cleared (the
+        // acknowledgement takes the ordinary Result path) or still set (it
+        // takes the terminal-tool Result path).
+        clear_flag_at_handoff: bool,
+        completes: Mutex<Vec<(bool, Option<String>)>>,
+    }
+
+    impl HandoffHost {
+        fn terminal_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+            self.process_state
+                .processes
+                .lock()
+                .unwrap()
+                .get("run-1")
+                .unwrap()
+                .terminal_tool_called
+                .clone()
+        }
+    }
+
+    impl crate::transcripts::TranscriptHost for HandoffHost {
+        fn insert_event(&self, event: EventInsert) -> Result<bool, String> {
+            // The agent's terminal tool (a `return`, an artifact write) has
+            // set the flag by the time its result is stored, which the reader
+            // does before it checks for the turn boundary.
+            if event.event_type == "tool_result" {
+                self.terminal_flag().store(true, Ordering::Release);
+            }
+            Ok(true)
+        }
+        fn finalize_stream(
+            &self,
+            _stream_id: &str,
+            _version: i32,
+            _event: Option<TranscriptEvent>,
+            _counts: TokenCounts,
+        ) -> Result<crate::transcripts::stream_store::FinalizedStream, String> {
+            Err("no streaming in this script".to_string())
+        }
+        fn streams_changed(&self, _action: &str) {}
+        fn event_committed(&self, _id: &str, _kind: &str, _data: &str, _counts: TokenCounts) {}
+    }
+
+    impl ClaudeHost for HandoffHost {
+        fn transcripts(&self) -> &dyn crate::transcripts::TranscriptHost {
+            self
+        }
+        fn error(&self, _message: &str) {}
+        fn stop_process(&self) {}
+        fn startup_rejected(&self, _message: &str) {}
+        fn first_output(&self) {}
+        fn initialized(&self) {}
+        fn capture_output(&self, _output: serde_json::Value) {}
+        fn rate_limit(
+            &self,
+            _snapshot: ProviderUsageSnapshot,
+            _info: Option<&RateLimitInfo>,
+        ) -> bool {
+            false
+        }
+        fn provider_limit_result(&self, _report: ProviderLimitReport<'_>) -> bool {
+            false
+        }
+        fn context_snapshot(&self, _snapshot: ContextTokenState) {}
+        fn native_compaction(&self, _compaction: NativeCompaction) {}
+        fn complete(&self, _outcome: ClaudeTurnOutcome, context: ClaudeTurnContext) {
+            let db = self.db.clone();
+            let follow_up = run_backend_db(CLAUDE_BACKEND_NAME, async move {
+                db.query_opt(
+                    "SELECT state FROM codex_watchdog_leases WHERE provider_turn_id = 'turn-2'",
+                    (),
+                    |row| row.text(0),
+                )
+                .await
+                .map_err(|error| error.to_string())
+            })
+            .unwrap();
+            self.completes
+                .lock()
+                .unwrap()
+                .push((context.terminal_interrupt_ack_pending, follow_up));
+        }
+        fn artifact_handoff(&self) {
+            self.process_state
+                .set_current_turn_id("run-1", Some("turn-2"));
+            self.terminal_flag()
+                .store(!self.clear_flag_at_handoff, Ordering::Release);
+        }
+        fn interrupt(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn recover_watchdog(&self, _identity: &WatchdogIdentity, _now: i64) -> Result<(), String> {
+            Ok(())
+        }
+        fn credential_rejected(&self) {}
+        fn credential_acknowledged(&self, _generation: u64) {}
+        fn eof(&self, _report: ClaudeEof) {}
+    }
+
+    /// A terminal tool's boundary interrupt hands the work turn off and a
+    /// follow-up starts on the warm process before the interrupt's
+    /// acknowledging `result` arrives. The acknowledgement settles nothing, in
+    /// whichever Result path it takes, and is consumed there: the follow-up's
+    /// own `result` then settles the follow-up.
+    async fn assert_handoff_ack_leaves_the_follow_up_to_its_own_result(
+        clear_flag_at_handoff: bool,
+    ) {
+        let name = format!("claude-handoff-ack-{clear_flag_at_handoff}.db");
+        let db = seeded_db(&name).await;
+        let process_state = Arc::new(AgentProcessState::default());
+        process_state.processes.lock().unwrap().register(
+            "run-1".to_string(),
+            crate::agent_process::process::RunHandle::test_handle(Some("sess-1"), None),
+        );
+        process_state.set_current_turn_id("run-1", Some("turn-1"));
+        let host = Arc::new(HandoffHost {
+            process_state: process_state.clone(),
+            db: db.clone(),
+            clear_flag_at_handoff,
+            completes: Mutex::new(Vec::new()),
+        });
+        let runtime = ClaudeRuntime {
+            process_state,
+            emitter: Arc::new(cairn_platform::services::emitter::CapturingEmitter::default()),
+            boot_id: "boot".to_string(),
+            host: host.clone(),
+        };
+        let stdout = [
+            r#"{"type":"assistant","uuid":"a1","session_id":"s1","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"mcp__cairn__write","input":{}}]}}"#,
+            r#"{"type":"user","uuid":"u1","session_id":"s1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}"#,
+            r#"{"type":"result","subtype":"error_during_execution","session_id":"s1","is_error":true}"#,
+            r#"{"type":"assistant","uuid":"a2","session_id":"s1","message":{"role":"assistant","content":[{"type":"text","text":"follow-up done"}]}}"#,
+            r#"{"type":"result","subtype":"success","session_id":"s1","is_error":false,"result":"follow-up done"}"#,
+        ]
+        .join("\n")
+            + "\n";
+        let reader_db = db.clone();
+        std::thread::spawn(move || {
+            ClaudeRuntime::reader_thread(
+                &runtime,
+                "run-1",
+                Some("sess-1".to_string()),
+                None,
+                false,
+                Box::new(std::io::Cursor::new(stdout.into_bytes())),
+                None,
+                reader_db,
+            );
+        })
+        .join()
+        .expect("reader thread");
+
+        let completes = host.completes.lock().unwrap().clone();
+        assert_eq!(
+            completes,
+            [
+                (true, Some("active".to_string())),
+                (false, Some("disarmed".to_string())),
+            ],
+            "the acknowledgement leaves the follow-up's lease live and is consumed"
+        );
+        assert_eq!(
+            lease(&db, "turn-1").await,
+            ("disarmed".into(), "artifact_handoff".into())
+        );
+        assert_eq!(
+            lease(&db, "turn-2").await,
+            ("disarmed".into(), "provider_turn_completed".into())
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_handoff_ack_on_the_terminal_tool_path_is_consumed() {
+        assert_handoff_ack_leaves_the_follow_up_to_its_own_result(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_handoff_ack_on_the_ordinary_result_path_is_consumed() {
+        assert_handoff_ack_leaves_the_follow_up_to_its_own_result(true).await;
+    }
+
+    fn slot_turn(slot: &Slot) -> Option<String> {
+        slot.lock()
+            .unwrap()
+            .as_ref()
+            .map(|identity| identity.provider_turn_id.clone())
+    }
+
+    async fn lease(db: &LocalDb, turn: &str) -> (String, String) {
+        db.query_opt(
+            "SELECT state, COALESCE(terminal_reason, '') FROM codex_watchdog_leases
+              WHERE provider_turn_id = ?1",
+            (turn.to_string(),),
+            |row| Ok((row.text(0)?, row.text(1)?)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    async fn lifecycle_count(db: &LocalDb, turn: &str, kind: &str) -> i64 {
+        db.query_opt(
+            "SELECT COUNT(*) FROM codex_watchdog_lifecycle
+              WHERE provider_turn_id = ?1 AND kind = ?2",
+            (turn.to_string(), kind.to_string()),
+            |row| Ok(row.get::<i64>(0)?),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_settled_turn_is_disarmed_and_its_lingering_marker_cannot_rearm_it() {
+        let db = seeded_db("claude-settled-watchdog.db").await;
+        let clock: Clock = Arc::new(Mutex::new(ClaudeTurnProgressWatchdog::new(
+            CLAUDE_TURN_NO_PROGRESS_TIMEOUT,
+        )));
+        let slot: Slot = Arc::new(Mutex::new(None));
+        {
+            let (db, clock, slot) = (db.clone(), clock.clone(), slot.clone());
+            tokio::task::spawn_blocking(move || {
+                let now = Instant::now();
+                assert_eq!(poll(&clock, &db, &slot, "turn-1", now), None);
+                assert_eq!(slot_turn(&slot).as_deref(), Some("turn-1"));
+                settle_claude_watchdog_turn(
+                    db.clone(),
+                    &clock,
+                    &slot,
+                    "turn-1",
+                    "provider_turn_completed",
+                );
+                assert_eq!(slot_turn(&slot), None);
+                for later in [Duration::from_secs(1), CLAUDE_TURN_NO_PROGRESS_TIMEOUT * 2] {
+                    assert_eq!(poll(&clock, &db, &slot, "turn-1", now + later), None);
+                    assert_eq!(slot_turn(&slot), None, "the settled marker re-armed");
+                }
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            lease(&db, "turn-1").await,
+            ("disarmed".into(), "provider_turn_completed".into())
+        );
+        assert_eq!(lifecycle_count(&db, "turn-1", "armed").await, 1);
+        assert_eq!(lifecycle_count(&db, "turn-1", "disarmed").await, 1);
+    }
+
+    /// A late settlement of an earlier turn leaves the next turn's lease and
+    /// clock alone, and a lease recovery has claimed stays recovery's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settlement_reaches_only_the_live_lease_of_the_turn_it_names() {
+        let db = seeded_db("claude-settled-watchdog-scope.db").await;
+        let clock: Clock = Arc::new(Mutex::new(ClaudeTurnProgressWatchdog::new(
+            CLAUDE_TURN_NO_PROGRESS_TIMEOUT,
+        )));
+        let slot: Slot = Arc::new(Mutex::new(None));
+        let now = Instant::now();
+        {
+            let (db, clock, slot) = (db.clone(), clock.clone(), slot.clone());
+            tokio::task::spawn_blocking(move || {
+                assert_eq!(poll(&clock, &db, &slot, "turn-1", now), None);
+                let later = now + Duration::from_secs(1);
+                assert_eq!(poll(&clock, &db, &slot, "turn-2", later), None);
+                settle_claude_watchdog_turn(
+                    db.clone(),
+                    &clock,
+                    &slot,
+                    "turn-1",
+                    "provider_turn_completed",
+                );
+                assert_eq!(slot_turn(&slot).as_deref(), Some("turn-2"));
+                assert_eq!(
+                    poll(
+                        &clock,
+                        &db,
+                        &slot,
+                        "turn-2",
+                        later + CLAUDE_TURN_NO_PROGRESS_TIMEOUT
+                    ),
+                    Some("turn-2".to_string()),
+                    "the next turn's clock kept running"
+                );
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            lease(&db, "turn-1").await,
+            ("disarmed".into(), "provider_turn_replaced".into())
+        );
+        assert_eq!(lease(&db, "turn-2").await, ("active".into(), String::new()));
+
+        db.execute(
+            "UPDATE codex_watchdog_leases SET state = 'recovery_claimed'
+              WHERE provider_turn_id = 'turn-2'",
+            (),
+        )
+        .await
+        .unwrap();
+        {
+            let (db, clock, slot) = (db.clone(), clock.clone(), slot.clone());
+            tokio::task::spawn_blocking(move || {
+                settle_claude_watchdog_turn(
+                    db.clone(),
+                    &clock,
+                    &slot,
+                    "turn-2",
+                    "provider_turn_completed",
+                );
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            lease(&db, "turn-2").await,
+            ("recovery_claimed".into(), String::new())
+        );
+        assert_eq!(lifecycle_count(&db, "turn-2", "disarmed").await, 0);
     }
 }

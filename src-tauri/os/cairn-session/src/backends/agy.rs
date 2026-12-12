@@ -603,11 +603,10 @@ struct TurnWatchdog {
     db: Arc<LocalDb>,
 }
 
+/// The turn clock, whose settled-turn tombstones keep a current-turn marker
+/// the host leaves in place after the reader settles from re-arming a lease.
 struct AgyWatchdogState {
     clock: ClaudeTurnProgressWatchdog,
-    // A host may leave its current-turn marker in place after the reader settles.
-    // Keep tombstones for this process, including across stale poll snapshots.
-    settled_turns: HashSet<String>,
 }
 
 struct WatchdogProcess<'a> {
@@ -630,7 +629,7 @@ impl AgyWatchdogState {
             session_id,
             boot_id,
         } = process;
-        if current_turn.is_some_and(|id| self.settled_turns.contains(id)) {
+        if current_turn.is_some_and(|id| self.clock.is_settled(id)) {
             return None;
         }
         let changed = self.clock.observe_turn(current_turn, now);
@@ -657,7 +656,6 @@ impl TurnWatchdog {
     ) -> Self {
         let state = Arc::new(Mutex::new(AgyWatchdogState {
             clock: ClaudeTurnProgressWatchdog::new(AGY_TURN_NO_PROGRESS_TIMEOUT),
-            settled_turns: HashSet::new(),
         }));
         let lease = Arc::new(Mutex::new(None));
         let alive = Arc::new(AtomicBool::new(true));
@@ -766,11 +764,12 @@ impl TurnWatchdog {
 
     fn turn_settled(&self, turn_id: Option<&str>) {
         if let Ok(mut clock) = self.state.lock() {
+            let now = Instant::now();
             if let Some(turn_id) = turn_id {
-                clock.settled_turns.insert(turn_id.to_string());
+                clock.clock.settle(turn_id, now);
             }
             clock.clock.set_pending_tool_count(0);
-            clock.clock.observe_turn(None, Instant::now());
+            clock.clock.observe_turn(None, now);
             // Always acquire state before lease, just as polling does. Keep state
             // through durable disarm so no poll can replace the lease in between.
             self.disarm("turn_settled");
@@ -908,7 +907,6 @@ mod tests {
         let watchdog = TurnWatchdog {
             state: Arc::new(Mutex::new(AgyWatchdogState {
                 clock: ClaudeTurnProgressWatchdog::new(AGY_TURN_NO_PROGRESS_TIMEOUT),
-                settled_turns: HashSet::new(),
             })),
             lease: lease.clone(),
             alive: Arc::new(AtomicBool::new(true)),

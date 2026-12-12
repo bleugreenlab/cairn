@@ -314,6 +314,10 @@ pub(super) struct CurrentRecoveryTarget {
     pub(super) cairn_turn_id: String,
     pub(super) turn_state: String,
     pub(super) job_status: String,
+    /// The state of the Cairn turn the lease itself names. Claude and
+    /// Antigravity leases name the Cairn turn; a Codex lease names the
+    /// provider's own turn, which no `turns` row carries, so it is `None`.
+    pub(super) lease_turn_state: Option<String>,
 }
 
 pub(crate) const ALREADY_TERMINAL_RECONCILED_REASON: &str =
@@ -602,6 +606,9 @@ fn recover_claimed_watchdog_turn(
     if !recovery_claim_is_owned(db.clone(), identity, claimed_at)? {
         return Ok(ProviderWatchdogRecovery::LostClaim);
     }
+    if let Some(evidence) = lease_turn_ended(identity, &target) {
+        return stand_down_stale_target(db, identity, claimed_at, evidence, &target, &target, now);
+    }
     let settled_without_successor =
         target.turn_state == "complete" && target.job_status == "complete";
     if outage.is_none()
@@ -785,34 +792,15 @@ fn recover_claimed_watchdog_turn(
     };
     if let Some(evidence) = watched_turn_end(orch, identity, &claimed_target, &target) {
         drop(check_guard);
-        record_lifecycle(
-            db.clone(),
-            identity,
-            WatchdogLifecycleKind::TerminalizationSucceeded,
-            Some(TARGET_TURN_COMPLETED_REASON),
-            Some(serde_json::json!({
-                "evidence": evidence,
-                "claimed_turn_id": claimed_target.cairn_turn_id,
-                "current_turn_id": target.cairn_turn_id,
-                "observed_turn_state": target.turn_state,
-                "observed_job_status": target.job_status,
-                "outcome": "stale_target_noop"
-            })),
-            now,
-        );
-        finish_recovery(
+        return stand_down_stale_target(
             db,
             identity,
             claimed_at,
-            true,
-            TARGET_TURN_COMPLETED_REASON,
-            None,
+            evidence,
+            &claimed_target,
+            &target,
             now,
-        )?;
-        return Ok(ProviderWatchdogRecovery::Recovered {
-            reason: TARGET_TURN_COMPLETED_REASON.to_string(),
-            successor: None,
-        });
+        );
     }
     // Reached with a settled turn only when this host holds no process for the
     // run: the kill then has nothing to stop and finalizes the orphaned row.
@@ -1265,20 +1253,85 @@ fn launch_recovery_successor(
     }
 }
 
+/// End a claimed recovery whose turn is already over: nothing is interrupted or
+/// killed and no successor budget is spent.
+fn stand_down_stale_target(
+    db: Arc<LocalDb>,
+    identity: &WatchdogIdentity,
+    claimed_at: i64,
+    evidence: &'static str,
+    claimed: &CurrentRecoveryTarget,
+    current: &CurrentRecoveryTarget,
+    now: i64,
+) -> Result<ProviderWatchdogRecovery, String> {
+    record_lifecycle(
+        db.clone(),
+        identity,
+        WatchdogLifecycleKind::TerminalizationSucceeded,
+        Some(TARGET_TURN_COMPLETED_REASON),
+        Some(serde_json::json!({
+            "evidence": evidence,
+            "claimed_turn_id": claimed.cairn_turn_id,
+            "current_turn_id": current.cairn_turn_id,
+            "observed_turn_state": current.turn_state,
+            "observed_job_status": current.job_status,
+            "lease_turn_state": current.lease_turn_state,
+            "outcome": "stale_target_noop"
+        })),
+        now,
+    );
+    finish_recovery(
+        db,
+        identity,
+        claimed_at,
+        true,
+        TARGET_TURN_COMPLETED_REASON,
+        None,
+        now,
+    )?;
+    Ok(ProviderWatchdogRecovery::Recovered {
+        reason: TARGET_TURN_COMPLETED_REASON.to_string(),
+        successor: None,
+    })
+}
+
+/// What the ledger alone says about a lease that names a Cairn turn (Claude,
+/// Antigravity): that turn has ended, or it is no longer the job's head. Those
+/// providers end the Cairn turn only when the provider ends its own, so
+/// either fact means there is no live provider turn to interrupt. A Codex
+/// lease names the provider's turn and is never judged here.
+fn lease_turn_ended(
+    identity: &WatchdogIdentity,
+    target: &CurrentRecoveryTarget,
+) -> Option<&'static str> {
+    let state = target.lease_turn_state.as_deref()?;
+    if identity.provider_turn_id != target.cairn_turn_id {
+        return Some("lease_turn_not_head");
+    }
+    if !matches!(state, "pending" | "running") {
+        return Some("lease_turn_settled");
+    }
+    None
+}
+
 /// What says the turn a recovery claimed is already over, read at the moment
 /// the recovery would end its process; `None` when nothing does.
 ///
-/// Only a process this host holds can testify about the turn it serves. With
-/// none, the kill that follows has nothing to stop and is what finalizes the
-/// orphaned row, so it is still owed. The provider's own answer outranks
-/// Cairn's turn row and warm state, which are the fallback only when the
-/// provider cannot say.
+/// A lease naming a Cairn turn that has settled needs no process to testify
+/// (see [`lease_turn_ended`]). Otherwise only a process this host holds can
+/// testify about the turn it serves. With none, the kill that follows has
+/// nothing to stop and is what finalizes the orphaned row, so it is still
+/// owed. The provider's own answer outranks Cairn's turn row and warm state,
+/// which are the fallback only when the provider cannot say.
 fn watched_turn_end(
     orch: &Orchestrator,
     identity: &WatchdogIdentity,
     claimed: &CurrentRecoveryTarget,
     current: &CurrentRecoveryTarget,
 ) -> Option<&'static str> {
+    if let Some(evidence) = lease_turn_ended(identity, current) {
+        return Some(evidence);
+    }
     if current.cairn_turn_id != claimed.cairn_turn_id {
         return Some("job_turn_advanced");
     }
@@ -1424,13 +1477,14 @@ pub(super) fn current_recovery_target(
             Box::pin(async move {
                 let mut rows = conn
                     .query(
-                        "SELECT s.job_id, j.current_turn_id, t.state, j.status
+                        "SELECT s.job_id, j.current_turn_id, t.state, j.status, lt.state
                    FROM runs r
                    JOIN sessions s ON s.id = r.session_id
                    JOIN jobs j ON j.id = s.job_id
                    JOIN turns t ON t.id = j.current_turn_id
                    JOIN codex_watchdog_leases w
                      ON w.run_id = r.id AND w.session_id = s.id
+                   LEFT JOIN turns lt ON lt.id = w.provider_turn_id
                   WHERE r.id = ?1 AND s.id = ?2
                     AND w.provider_turn_id = ?3 AND w.generation = ?4
                     AND w.state = 'recovery_claimed' AND w.updated_at = ?5
@@ -1453,6 +1507,7 @@ pub(super) fn current_recovery_target(
                         cairn_turn_id: row.text(1)?,
                         turn_state: row.text(2)?,
                         job_status: row.text(3)?,
+                        lease_turn_state: row.opt_text(4)?,
                     })),
                     None => Ok(None),
                 }

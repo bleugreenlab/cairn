@@ -1934,6 +1934,105 @@ async fn refused_reservation_settles_the_cut_node_after_the_readers_turn_end() {
     .await;
 }
 
+/// A Claude lease names its Cairn turn, which ends only when the provider ends
+/// its own. A claim on a lease whose turn has ended (`settle`) stands down on
+/// the ledger's word alone, before any interrupt, even with the process warm
+/// and registered: nothing is written to the CLI, nothing is killed, and no
+/// successor is reserved.
+async fn assert_claude_lease_on_an_ended_turn_stands_down(
+    name: &str,
+    settle: &str,
+    evidence: &str,
+) {
+    let stdin = ClaudeStdin::default();
+    let lines = stdin.lines.clone();
+    let (orch, identity) = claude_post_tool_fixture(
+        name,
+        Box::new(cairn_models::session::claude::ClaudeControl::new(Box::new(
+            stdin,
+        ))),
+    )
+    .await;
+    orch.db.local.execute_script(settle).await.unwrap();
+
+    let recovery = recover_provider_watchdog(&orch, &identity, 300);
+    assert_eq!(
+        recovery,
+        Ok(ProviderWatchdogRecovery::Recovered {
+            reason: TARGET_TURN_COMPLETED_REASON.to_string(),
+            successor: None,
+        })
+    );
+    assert!(
+        lines.lock().unwrap().is_empty(),
+        "nothing is sent to a provider whose turn ended: {:?}",
+        lines.lock().unwrap()
+    );
+    assert_eq!(orch.process_state.has_process("run"), Some(true));
+    let lease = get_watchdog_lease(&orch.db.local, "run", "session", "turn")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease.state, WatchdogLeaseState::Terminalized);
+    assert_eq!(
+        lease.terminal_reason.as_deref(),
+        Some(TARGET_TURN_COMPLETED_REASON)
+    );
+    let lifecycle = list_watchdog_lifecycle(&orch.db.local, &identity)
+        .await
+        .unwrap();
+    assert!(
+        lifecycle.iter().any(|event| {
+            event.kind == WatchdogLifecycleKind::TerminalizationSucceeded
+                && event
+                    .details_json
+                    .as_deref()
+                    .is_some_and(|details| details.contains(evidence))
+        }),
+        "{lifecycle:?}"
+    );
+    assert!(
+        !lifecycle
+            .iter()
+            .any(|event| event.kind == WatchdogLifecycleKind::SuccessorReserved),
+        "{lifecycle:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claude_lease_on_a_completed_turn_of_an_idle_job_stands_down() {
+    assert_claude_lease_on_an_ended_turn_stands_down(
+        "watchdog-claude-lease-turn-complete",
+        "UPDATE turns SET state = 'complete', ended_at = 200 WHERE id = 'turn';
+         UPDATE jobs SET status = 'idle' WHERE id = 'job';",
+        "lease_turn_settled",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claude_lease_on_a_yielded_turn_stands_down() {
+    assert_claude_lease_on_an_ended_turn_stands_down(
+        "watchdog-claude-lease-turn-yielded",
+        "UPDATE turns SET state = 'yielded', ended_at = 200 WHERE id = 'turn';",
+        "lease_turn_settled",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claude_lease_whose_turn_is_no_longer_the_head_stands_down() {
+    assert_claude_lease_on_an_ended_turn_stands_down(
+        "watchdog-claude-lease-turn-not-head",
+        "UPDATE turns SET state = 'complete', ended_at = 200 WHERE id = 'turn';
+         INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, start_reason, created_at, updated_at)
+           VALUES ('next', 'job', 'session', 'run', 2, 'running', 'follow_up', 201, 201);
+         UPDATE jobs SET current_turn_id = 'next' WHERE id = 'job';",
+        "lease_turn_not_head",
+    )
+    .await;
+}
+
 /// A Claude interrupt that cannot be delivered is not preserved as
 /// uncertain, where nothing would ever end the silent process: recovery falls
 /// back to ending it, and the successor resumes the session.
