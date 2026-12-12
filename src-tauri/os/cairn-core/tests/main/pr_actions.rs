@@ -484,9 +484,12 @@ async fn wide_artifact_case(state: &str, github_count: i64, no_live_range: bool)
             .unwrap();
         assert!(result.status.success(), "{:?}", result);
         db.execute(
-            "INSERT INTO execution_history(execution_id, base_sha, tip_sha) VALUES ('exec-wide', ?1, ?1)",
+            "INSERT INTO execution_history(execution_id, base_sha, tip_sha, pack, pack_idx)
+             VALUES ('exec-wide', ?1, ?1, x'1234', x'abcd')",
             params![head.as_str()],
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         db.execute(
             "UPDATE merge_requests SET merged_commit = ?1 WHERE id = ?2",
             params![head.as_str(), mr.as_str()],
@@ -606,6 +609,59 @@ async fn wide_artifact_case(state: &str, github_count: i64, no_live_range: bool)
     assert!(full.contains("#### change-72.txt\n\n```diff"));
     assert!(full.contains("+wide-diff-last-needle"));
     assert!(full.contains("Binary files /dev/null and b/change-36.txt differ"));
+    if state == "merged" {
+        let preserved = orch
+            .db
+            .local
+            .query_one(
+                "SELECT base_sha, tip_sha, hex(pack), hex(pack_idx) FROM execution_history
+             WHERE execution_id='exec-wide'",
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?, row.text(3)?)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            preserved,
+            (
+                head.clone(),
+                head.clone(),
+                "1234".to_string(),
+                "ABCD".to_string()
+            )
+        );
+
+        // Historical archives can have a usable range even when their merge
+        // record never stored the landing commit.
+        let db = &orch.db.local;
+        db.execute(
+            "UPDATE execution_history SET base_sha = ?1, pack = NULL, pack_idx = NULL
+             WHERE execution_id = 'exec-wide'",
+            params![base.as_str()],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "UPDATE merge_requests SET merged_commit = NULL WHERE id = ?1",
+            params![mr.as_str()],
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "UPDATE jobs SET branch = NULL WHERE id = ?1",
+            params![job.as_str()],
+        )
+        .await
+        .unwrap();
+        let archived =
+            cairn_core::diff::node_base_tip_diff(db, &job, &orch.jj_binary_path, &orch.config_dir)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(archived.base_sha, base);
+        assert_eq!(archived.tip_sha, head);
+        assert_eq!(archived.files.len(), 73);
+    }
 }
 /// A merged pull request as GitHub reports it, carrying the merge commit.
 fn merged_pr_response(merge_commit: &str) -> HttpResponse {

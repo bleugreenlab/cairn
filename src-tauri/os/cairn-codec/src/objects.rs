@@ -354,6 +354,24 @@ impl ObjectStore {
         self.resolve_from_repo(id)
     }
 
+    /// Read the parents from the raw Git object, without ref or replace lookup.
+    pub fn commit_parents(&self, commit_hex: &str) -> Result<Vec<String>, String> {
+        let commit = parse_oid(commit_hex).map_err(|error| error.to_string())?;
+        let (kind, bytes) = self
+            .resolve_object(&commit)
+            .ok_or_else(|| format!("missing commit {commit}"))?;
+        if kind != ObjectKind::Commit {
+            return Err(format!("object {commit} is not a commit"));
+        }
+        let mut iter = CommitRefIter::from_bytes(&bytes, HASH_KIND);
+        iter.tree_id()
+            .map_err(|error| format!("decoding commit {commit}: {error}"))?;
+        Ok(CommitRefIter::from_bytes(&bytes, HASH_KIND)
+            .parent_ids()
+            .map(|parent| parent.to_string())
+            .collect())
+    }
+
     pub fn commit_root_tree(
         &self,
         commit_hex: &str,

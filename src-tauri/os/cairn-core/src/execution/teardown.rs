@@ -6,7 +6,7 @@
 //!
 //! Resolving an issue is also the transcript immutability boundary: before its
 //! branches are deleted, every execution of the issue is archived
-//! ([`crate::archival`]) against its branch's live range. Project deletion and
+//! ([`crate::archival`]) against its landed or live range. Project deletion and
 //! issue deletion skip archival because the rows are deleted with them.
 
 use crate::archival::{ArchiveRange, ArchiveTarget};
@@ -1444,6 +1444,7 @@ fn retirement_refusal(
 
 /// One issue job's archival coordinates.
 struct ArchivalJob {
+    job_id: String,
     execution_id: String,
     project_id: String,
     branch: Option<String>,
@@ -1455,13 +1456,14 @@ async fn load_archival_jobs(db: &LocalDb, issue_id: &str) -> Result<Vec<Archival
     db.query_all(
         "SELECT j.execution_id, j.project_id, j.branch,
                 COALESCE(j.base_branch, p.default_branch, 'main'),
-                COALESCE(p.default_branch, 'main')
+                COALESCE(p.default_branch, 'main'), j.id
          FROM jobs j JOIN projects p ON p.id = j.project_id
          WHERE j.issue_id = ?1 AND j.execution_id IS NOT NULL
-         ORDER BY j.created_at ASC",
+         ORDER BY j.created_at ASC, j.id ASC",
         (issue_id.to_string(),),
         |row| {
             Ok(ArchivalJob {
+                job_id: row.text(5)?,
                 execution_id: row.text(0)?,
                 project_id: row.text(1)?,
                 branch: row.opt_text(2)?.filter(|branch| !branch.is_empty()),
@@ -1478,9 +1480,8 @@ async fn load_archival_jobs(db: &LocalDb, issue_id: &str) -> Result<Vec<Archival
 /// and leaves that execution's rows `full` for the recurring sweep, and never
 /// blocks the branch deletion that follows.
 ///
-/// Each execution is archived with the live range of its jobs' branch when that
-/// branch still resolves. An execution with no branch of its own, or whose
-/// branch no longer resolves, is archived without one (zstd and blobbed only).
+/// A proved landing determines the display pair. Otherwise a nonlanding job
+/// contributes its live range, if available.
 async fn archive_issue_executions(orch: &Orchestrator, db: &LocalDb, issue_id: &str) {
     let jobs = match load_archival_jobs(db, issue_id).await {
         Ok(jobs) => jobs,
@@ -1489,29 +1490,13 @@ async fn archive_issue_executions(orch: &Orchestrator, db: &LocalDb, issue_id: &
             return;
         }
     };
-    type RangeKey = (String, String, String, String);
-    let mut resolved: BTreeMap<RangeKey, Option<ArchiveRange>> = BTreeMap::new();
+    let history = std::sync::Arc::default();
     let mut executions: BTreeMap<String, Vec<ArchiveRange>> = BTreeMap::new();
     for job in jobs {
-        let range = match job.branch {
-            Some(branch) => {
-                let key = (
-                    job.project_id,
-                    branch,
-                    job.integration_target,
-                    job.default_branch,
-                );
-                if !resolved.contains_key(&key) {
-                    let range = resolve_archive_range(orch, &key.0, &key.1, &key.2, &key.3).await;
-                    resolved.insert(key.clone(), range);
-                }
-                resolved[&key].clone()
-            }
-            None => None,
-        };
+        let range = resolve_archive_range(orch, db, &job, std::sync::Arc::clone(&history)).await;
         let ranges = executions.entry(job.execution_id).or_default();
         if let Some(range) = range {
-            if !ranges.iter().any(|seen| seen.branch == range.branch) {
+            if range.landing.is_some() || !ranges.iter().any(|seen| seen.branch == range.branch) {
                 ranges.push(range);
             }
         }
@@ -1541,24 +1526,24 @@ async fn archive_issue_executions(orch: &Orchestrator, db: &LocalDb, issue_id: &
     }
 }
 
-/// The live range of `branch` against `integration_target`, in the project's
-/// local repository on this machine, with the head of `default_branch` as its
-/// durable head. `None` when the branch or the default branch no longer
-/// resolves.
+/// Resolve the landed delta before consulting mutable bookmarks. The
+/// bookmarks still supply replay candidates and the pack's durable exclusion.
 async fn resolve_archive_range(
     orch: &Orchestrator,
-    project_id: &str,
-    branch: &str,
-    integration_target: &str,
-    default_branch: &str,
+    db: &LocalDb,
+    job: &ArchivalJob,
+    history: std::sync::Arc<crate::pr_data::actions::LandingHistoryCache>,
 ) -> Option<ArchiveRange> {
     let repo_path =
-        match crate::projects::crud::resolve_local_repo_path_and_key(&orch.db, project_id).await {
+        match crate::projects::crud::resolve_local_repo_path_and_key(&orch.db, &job.project_id)
+            .await
+        {
             Ok((Some(path), _)) if !path.is_empty() => PathBuf::from(path),
             Ok(_) => {
                 log::info!(
-                "Teardown: no local repository for project {project_id}; archiving without a range"
-            );
+                    "Teardown: no local repository for project {}; archiving without a range",
+                    job.project_id
+                );
                 return None;
             }
             Err(error) => {
@@ -1566,53 +1551,80 @@ async fn resolve_archive_range(
                 return None;
             }
         };
+    let landing = match crate::pr_data::actions::recorded_node_landing_range(
+        db,
+        &job.job_id,
+        &repo_path,
+        &orch.config_dir,
+        history,
+        None,
+    )
+    .await
+    {
+        Ok(crate::pr_data::actions::NodeLanding::Proved(landing)) => Some(landing),
+        Ok(_) => None,
+        Err(error) => {
+            log::warn!(
+                "Teardown: job {} archived without a range: {error}",
+                job.job_id
+            );
+            return None;
+        }
+    };
+    let branch = job
+        .branch
+        .as_deref()
+        .or_else(|| landing.as_ref().map(|range| range.source.as_str()))?;
     let range = match crate::diff::live_branch_range(
         &orch.jj_binary_path,
         &orch.config_dir,
         &repo_path,
         branch,
-        integration_target,
+        &job.integration_target,
     )
     .await
     {
         Ok(range) => range,
         Err(error) => {
-            log::info!(
-                "Teardown: branch `{branch}` has no live range ({error}); archiving without one"
-            );
-            return None;
+            let Some(landing) = landing.as_ref() else {
+                log::info!("Teardown: branch `{branch}` has no live range ({error}); archiving without one");
+                return None;
+            };
+            crate::diff::BranchRange {
+                base: landing.base.clone(),
+                tip: landing.tip.clone(),
+                target_head: landing.tip.clone(),
+            }
         }
     };
-    // A child issue integrates into its parent's agent branch, which is itself
-    // rebased and deleted; only the default branch outlives every agent branch.
-    let durable_head = if integration_target == default_branch {
+    // Only the default branch outlives every agent branch, including a child
+    // issue's integration target. Do not exclude the landed pair's base.
+    let durable_head = if landing.is_none() && job.integration_target == job.default_branch {
         range.target_head.clone()
     } else {
         match crate::diff::live_branch_range(
             &orch.jj_binary_path,
             &orch.config_dir,
             &repo_path,
-            default_branch,
-            default_branch,
+            &job.default_branch,
+            &job.default_branch,
         )
         .await
         {
             Ok(default) => default.tip,
             Err(error) => {
                 log::info!(
-                    "Teardown: default branch `{default_branch}` has no live head ({error}); \
-                     archiving `{branch}` without a range"
+                    "Teardown: default branch `{}` has no live head ({error}); archiving `{branch}` without a range",
+                    job.default_branch
                 );
                 return None;
             }
         }
     };
-    Some(ArchiveRange::from_branch_range(
-        repo_path,
-        branch.to_string(),
-        range,
-        durable_head,
-    ))
+    let mut range =
+        ArchiveRange::from_branch_range(repo_path, branch.to_string(), range, durable_head);
+    range.landing = landing.map(|landing| (job.job_id.clone(), landing));
+    Some(range)
 }
 
 async fn project_process_ids(

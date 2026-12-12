@@ -148,13 +148,23 @@ pub fn jj_bookmark_commit(bin: &str, config_dir: &Path, repo: &Path, bookmark: &
 pub async fn orchestrator_with_http_and_git(
     db: LocalDb,
     http: MockHttpClient,
-    mut git: MockGitClient,
+    git: MockGitClient,
 ) -> (TempDir, Orchestrator) {
+    let cfg = tempfile::tempdir().unwrap();
+    let orch = orchestrator_with_http_and_git_at(db, http, git, &cfg);
+    (cfg, orch)
+}
+
+pub fn orchestrator_with_http_and_git_at(
+    db: LocalDb,
+    http: MockHttpClient,
+    mut git: MockGitClient,
+    cfg: &TempDir,
+) -> Orchestrator {
     git.expect_status()
         .times(0..)
         .returning(|_| Ok(String::new()));
 
-    let cfg = tempfile::tempdir().unwrap();
     let db = Arc::new(db);
     let search = Arc::new(SearchIndex::open_or_create(cfg.path().join("search")).unwrap());
     let db_state = Arc::new(DbState::new(db, search));
@@ -164,14 +174,13 @@ pub async fn orchestrator_with_http_and_git(
             .with_git(git)
             .build(),
     );
-    let orch = Orchestrator::builder(
+    Orchestrator::builder(
         db_state,
         services,
         cfg.path().join("config"),
         crate::resource_port(),
     )
-    .build();
-    (cfg, orch)
+    .build()
 }
 
 pub async fn insert_execution(db: &LocalDb, id: &str, project_id: &str, issue_id: &str) {

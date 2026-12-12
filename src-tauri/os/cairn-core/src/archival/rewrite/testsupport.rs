@@ -172,6 +172,7 @@ pub(crate) fn branch_range(repo: &Path, branch: &str) -> ArchiveRange {
         tip,
         durable_head: target_head.clone(),
         target_head,
+        landing: None,
     }
 }
 

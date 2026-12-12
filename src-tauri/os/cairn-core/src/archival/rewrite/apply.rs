@@ -62,15 +62,19 @@ pub(super) async fn apply(
             let pack_hash = pack_hash.clone();
             Box::pin(async move {
                 conn.execute(
-                    "INSERT OR REPLACE INTO execution_history
-                     (execution_id, base_sha, tip_sha, pack, pack_idx, pack_hash, repository_id)
-                     VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5)",
+                    "INSERT INTO execution_history
+                     (execution_id, base_sha, tip_sha, pack, pack_idx, pack_hash, repository_id,
+                      landing_job_id, landing_target, landing_source_tip, archived_at)
+                     VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5, ?6, ?7, ?8, unixepoch())",
                     (
                         history.execution_id.as_str(),
                         history.base_sha.as_str(),
                         history.tip_sha.as_str(),
                         pack_hash.as_deref(),
                         history.repository_id.as_str(),
+                        history.landing_job_id.as_deref(),
+                        history.landing_target.as_deref(),
+                        history.landing_source_tip.as_deref(),
                     ),
                 )
                 .await?;

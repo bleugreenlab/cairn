@@ -333,3 +333,410 @@ async fn composed_public_merge(disable_cancel: bool) {
         "nothing landed twice"
     );
 }
+
+const ARCHIVE_EXECUTION: &str = "exec-landed-archive";
+const ARCHIVE_EVENT: &str = r#"{"content":[{"type":"text","text":"Changed change.txt"}]}"#;
+const ARCHIVE_DIFF: &str = "cairn://p/archive/1/1/builder/diff?view=patch";
+
+async fn seed_landing_archive_job(
+    db: &cairn_core::internal::storage::LocalDb,
+    repo: &std::path::Path,
+) -> (String, String, String) {
+    let project = create_project(db, "archive", repo.to_str().unwrap()).await;
+    let issue = create_issue(db, &project, 1).await;
+    insert_execution(db, ARCHIVE_EXECUTION, &project, &issue).await;
+    let job = create_job_with_execution(db, &project, &issue, Some(ARCHIVE_EXECUTION)).await;
+    db.execute(
+        "UPDATE jobs SET uri_segment='builder' WHERE id=?1",
+        params![job.as_str()],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO runs(id, job_id, project_id, issue_id, status, created_at, updated_at)
+         VALUES ('run-archive', ?1, ?2, ?3, 'exited', 1, 1)",
+        params![job.as_str(), project.as_str(), issue.as_str()],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "INSERT INTO events(id, run_id, sequence, timestamp, event_type, data, created_at)
+         VALUES ('archive-event', 'run-archive', 1, 1, 'assistant', ?1, 1)",
+        params![ARCHIVE_EVENT],
+    )
+    .await
+    .unwrap();
+    (project, issue, job)
+}
+
+fn archive_git(repo: &std::path::Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn git_patch(repo: &std::path::Path, base: &str, tip: &str) -> String {
+    archive_git(
+        repo,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-color",
+            "--abbrev=7",
+            base,
+            tip,
+        ],
+    )
+}
+
+fn expected_landing_patch(repo: &std::path::Path, base: &str, tip: &str) -> String {
+    let patch = git_patch(repo, base, tip);
+    assert_eq!(
+        patch
+            .lines()
+            .filter(|line| line.starts_with("diff --git "))
+            .collect::<Vec<_>>(),
+        ["diff --git a/change.txt b/change.txt"]
+    );
+    assert!(patch.contains("\n+feature change\n"), "{patch}");
+    patch
+}
+
+async fn assert_landing_patch(
+    orch: &cairn_core::internal::orchestrator::Orchestrator,
+    expected: &str,
+) {
+    use cairn_core::internal::mcp::handlers::read::batch::testing::read_batch_text;
+
+    let read = read_batch_text(orch, serde_json::json!([ARCHIVE_DIFF])).await;
+    let start = read
+        .find("diff --git ")
+        .unwrap_or_else(|| panic!("no patch in /diff:\n{read}"));
+    let patch = read[start..].split("\n\n").next().unwrap();
+    assert_eq!(
+        patch.trim_end_matches('\n'),
+        expected.trim_end_matches('\n'),
+        "{read}"
+    );
+}
+
+async fn assert_landing_history(
+    orch: &cairn_core::internal::orchestrator::Orchestrator,
+    expected_base: &str,
+    expected_tip: &str,
+) {
+    let db = &orch.db.local;
+    let (base, tip) = db
+        .query_one(
+            "SELECT base_sha, tip_sha FROM execution_history WHERE execution_id=?1",
+            params![ARCHIVE_EXECUTION],
+            |row| Ok((row.text(0)?, row.text(1)?)),
+        )
+        .await
+        .expect("issue teardown must write execution_history");
+    assert_eq!(
+        (base.as_str(), tip.as_str()),
+        (expected_base, expected_tip),
+        "the stored history must name the landed delta without the diff fallback"
+    );
+    assert_eq!(
+        text_column(
+            db,
+            "SELECT storage_mode FROM events WHERE id=?1",
+            "archive-event"
+        )
+        .await
+        .as_deref(),
+        Some("zstd"),
+    );
+    let restored = cairn_db::storage::events::history::HistoryReader::new(db)
+        .run_event_by_sequence("run-archive", 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.event.data, ARCHIVE_EVENT);
+}
+
+/// Block the background checkout repair, which runs before archive and branch
+/// retirement. The merge itself only needs the clean-checkout gate to pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn landed_archive_survives_public_landing_teardown() {
+    let Some(bin) = common::jj_bin() else { return };
+    let (_temp, db) = common::migrated_db().await;
+    let repo = temp_jj_project();
+    let (project, issue, job) = seed_landing_archive_job(&db, repo.path()).await;
+    let mr = create_merge_request(&db, &job, &project, &issue, 5).await;
+    db.execute("UPDATE merge_requests SET is_local=1, github_pr_number=NULL, github_pr_url=NULL WHERE id=?1", params![mr.as_str()]).await.unwrap();
+
+    let (repair_entered, repair_started) = tokio::sync::oneshot::channel();
+    let (resume_repair, repair_blocked) = std::sync::mpsc::channel();
+    let mut repair_entered = Some(repair_entered);
+    let mut git = MockGitClient::new();
+    git.expect_run()
+        .withf(|_, args| args == &["symbolic-ref", "--quiet", "HEAD"])
+        .times(1)
+        .returning(move |_, _| {
+            repair_entered.take().unwrap().send(()).unwrap();
+            repair_blocked.recv().map_err(|error| error.to_string())?;
+            Ok(cairn_core::internal::services::GitOutput {
+                success: true,
+                stdout: "refs/heads/main\n".to_string(),
+                stderr: String::new(),
+            })
+        });
+    let (cfg, orch) = orchestrator_with_http_and_git(db, MockHttpClient::new(), git).await;
+    let config = cfg.path().join("config");
+    provision_jj_merge(&config, repo.path());
+    let bookmark = |name| jj_bookmark_commit(&bin, &config, repo.path(), name);
+    let base = bookmark("main");
+    let original_source = bookmark("feature");
+
+    actions::merge_pr_for_job(&orch, &job, None, None, None)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(15), repair_started)
+        .await
+        .expect("background reconciliation did not start")
+        .unwrap();
+    let landed = bookmark("main");
+    assert_ne!(landed, original_source);
+    assert_eq!(
+        bookmark("feature"),
+        landed,
+        "landing advances both bookmarks"
+    );
+    assert_eq!(
+        text_column(&orch.db.local, "SELECT json_extract(detail, '$.publication.targetBefore') FROM merge_attempt_events WHERE merge_request_id=?1 AND state='executing'", &mr).await.as_deref(),
+        Some(base.as_str())
+    );
+    assert_eq!(
+        text_column(
+            &orch.db.local,
+            "SELECT base_sha FROM execution_history WHERE execution_id=?1",
+            ARCHIVE_EXECUTION
+        )
+        .await,
+        None,
+    );
+    let expected = expected_landing_patch(repo.path(), &base, &landed);
+    assert_landing_patch(&orch, &expected).await;
+    resume_repair.send(()).unwrap();
+
+    // The source bookmark's retirement, not elapsed time, proves that the
+    // production reconciliation passed the archive step.
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        while !bookmark("feature").is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the landing did not retire the feature bookmark");
+    assert_landing_history(&orch, &base, &landed).await;
+    assert_landing_patch(&orch, &expected).await;
+}
+
+#[tokio::test]
+async fn landed_archive_survives_external_refresh_and_later_target_advance() {
+    let Some(bin) = common::jj_bin() else { return };
+    let (_temp, db) = common::migrated_db().await;
+    let repo = temp_jj_project();
+    let (_origin_dir, _origin) = add_fetchable_github_origin(repo.path());
+    insert_github_app(&db).await;
+    let (project, issue, job) = seed_landing_archive_job(&db, repo.path()).await;
+    let mr = create_merge_request(&db, &job, &project, &issue, 5).await;
+
+    let cfg = tempfile::tempdir().unwrap();
+    let config = cfg.path().join("config");
+    provision_jj_merge(&config, repo.path());
+    let bookmark = |name| jj_bookmark_commit(&bin, &config, repo.path(), name);
+    let base = bookmark("main");
+    let original_source = bookmark("feature");
+    let record_external_commit = |file: &str, content: &str, message: &str| {
+        std::fs::write(repo.path().join(file), content).unwrap();
+        archive_git(repo.path(), &["add", "--", file]);
+        archive_git(repo.path(), &["commit", "-qm", message]);
+        archive_git(repo.path(), &["push", "-q", "origin", "main"]);
+        let tip = git_rev_parse(repo.path(), "HEAD");
+        let store = jj::project_store_dir(&config, repo.path());
+        jj::import_git(&jj::environment(&bin, &config), &store).unwrap();
+        assert_eq!(bookmark("main"), tip, "store must see the external target");
+        tip
+    };
+
+    let landed = record_external_commit("change.txt", "feature change\n", "GitHub squash");
+    assert_ne!(
+        landed, original_source,
+        "GitHub installs a different commit with the same change"
+    );
+    assert_eq!(
+        archive_git(repo.path(), &["rev-list", "--parents", "-n", "1", &landed]).trim(),
+        format!("{landed} {base}"),
+    );
+    let http = MockHttpClient::new()
+        .respond_to("access_tokens", token_response())
+        .respond_to("/pulls/5/reviews", empty_array_response())
+        .respond_to("/check-runs", check_runs_response())
+        .respond_to(
+            "/pulls/5",
+            cairn_core::internal::services::HttpResponse::new(
+                200,
+                serde_json::to_vec(&serde_json::json!({
+                    "title": "External squash",
+                    "state": "closed",
+                    "draft": false,
+                    "mergeable": null,
+                    "mergeable_state": "unknown",
+                    "additions": 1,
+                    "deletions": 0,
+                    "merged": true,
+                    "merge_commit_sha": landed,
+                    "head": { "sha": original_source },
+                    "base": { "sha": base },
+                }))
+                .unwrap(),
+            ),
+        );
+    let mut git = MockGitClient::new();
+    // The fixture installs and imports each remote update itself. Do not let
+    // refresh's detached fetch race the deliberate second target advance.
+    git.expect_fetch_origin_branch()
+        .returning(|_, _| Err("external target already installed by the fixture".to_string()));
+    git.expect_remote_get_url()
+        .returning(|repo| Ok(archive_git(repo, &["remote", "get-url", "origin"])));
+    git.expect_run()
+        .withf(|_, args| args == &["symbolic-ref", "--quiet", "HEAD"])
+        .returning(|_, _| {
+            Ok(cairn_core::internal::services::GitOutput {
+                success: true,
+                stdout: "refs/heads/main\n".to_string(),
+                stderr: String::new(),
+            })
+        });
+    let orch = orchestrator_with_http_and_git_at(db, http, git, &cfg);
+
+    let cache = actions::refresh_pr_for_job(&orch, &job).await.unwrap();
+    assert_eq!(cache.state.to_string(), "MERGED");
+    assert_eq!(
+        text_column(
+            &orch.db.local,
+            "SELECT merged_commit FROM merge_requests WHERE id=?1",
+            &mr
+        )
+        .await
+        .as_deref(),
+        Some(landed.as_str())
+    );
+    assert_eq!(
+        text_column(
+            &orch.db.local,
+            "SELECT event_id FROM merge_attempt_events WHERE merge_request_id=?1 LIMIT 1",
+            &mr
+        )
+        .await,
+        None,
+        "an observed external squash has no Cairn publication journal",
+    );
+
+    let later =
+        record_external_commit("unrelated.txt", "unrelated target work\n", "advance target");
+    assert_eq!(git_rev_parse(repo.path(), "main^"), landed);
+    assert_ne!(later, landed);
+    assert_eq!(bookmark("feature"), original_source);
+    let expected = expected_landing_patch(repo.path(), &base, &landed);
+    assert_landing_patch(&orch, &expected).await;
+    // A missed teardown can be retried after the sweep has already archived
+    // all full events without having a branch range.
+    let db = &orch.db.local;
+    db.execute(
+        "UPDATE issues SET completed_at=1 WHERE id=?1",
+        params![issue.as_str()],
+    )
+    .await
+    .unwrap();
+    let sweep = cairn_core::archival::sweep::run_archival_sweep(db)
+        .await
+        .unwrap();
+    assert_eq!((sweep.executions, sweep.failed), (1, 0));
+    assert_eq!(
+        text_column(
+            db,
+            "SELECT storage_mode FROM events WHERE id=?1",
+            "archive-event"
+        )
+        .await
+        .as_deref(),
+        Some("zstd"),
+    );
+    assert_eq!(
+        text_column(
+            db,
+            "SELECT base_sha FROM execution_history WHERE execution_id=?1",
+            ARCHIVE_EXECUTION
+        )
+        .await,
+        None,
+    );
+    // Another issue still needs the old source as its PR target. Retirement
+    // must leave that bookmark in place without letting it mask this archive.
+    let dependent_issue = create_issue(db, &project, 2).await;
+    let dependent_job = create_job(db, &project, &dependent_issue).await;
+    let dependent_mr =
+        create_merge_request(db, &dependent_job, &project, &dependent_issue, 6).await;
+    db.execute(
+        "UPDATE merge_requests SET source_branch='dependent', target_branch='feature' WHERE id=?1",
+        params![dependent_mr.as_str()],
+    )
+    .await
+    .unwrap();
+    let ctx = actions::resolve_merge_mr_context_for_job(db, &job)
+        .await
+        .unwrap();
+    // Refresh records the resolution. Reconciliation is the production entry
+    // point that tears down a resolved PR's issue; the landing range is not
+    // passed in here because no Cairn publication produced one.
+    actions::reconcile_after_merge(
+        orch.clone(),
+        orch.db.local.clone(),
+        ctx,
+        None,
+        actions::CheckoutReconciliation::RepairLocalFold,
+    )
+    .await;
+    assert_eq!(bookmark("feature"), original_source);
+    assert_eq!(bookmark("main"), later);
+    assert_landing_history(&orch, &base, &landed).await;
+    let resolved =
+        cairn_core::diff::resolve_node_range(db, &job, &orch.jj_binary_path, &orch.config_dir)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        (resolved.base_sha, resolved.tip_sha),
+        (base.clone(), landed)
+    );
+    assert_landing_patch(&orch, &expected).await;
+
+    // With genuinely new work on that same bookmark, the node is live again.
+    let workspace = config.join("feature-ws");
+    std::fs::write(workspace.join("new-work.txt"), "new feature work\n").unwrap();
+    jj::seal(
+        &jj::environment(&bin, &config),
+        &workspace,
+        "new work on retained bookmark",
+        None,
+    )
+    .unwrap();
+    let new_tip = bookmark("feature");
+    assert_ne!(new_tip, original_source);
+    let live_patch = git_patch(repo.path(), &base, &new_tip);
+    assert!(live_patch.contains("\n+new feature work\n"), "{live_patch}");
+    assert_landing_patch(&orch, &live_patch).await;
+}

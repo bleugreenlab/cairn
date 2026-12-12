@@ -624,7 +624,7 @@ async fn seed_wide_pr_artifact(orch: &Orchestrator) {
     exec(
         orch,
         "INSERT INTO merge_requests(id, job_id, project_id, issue_id, title, source_branch, target_branch, status, is_local, opened_at, updated_at)
-         VALUES ('mr-wide', 'job-rb', 'proj-rb', 'issue-rb-1', 'Wide PR', 'agent/builder', 'main', 'merged', 1, 2, 2)",
+         VALUES ('mr-wide', 'job-rb', 'proj-rb', 'issue-rb-1', 'Wide PR', 'agent/builder', 'main', 'open', 1, 2, 2)",
     )
     .await;
     exec(

@@ -560,38 +560,176 @@ async fn recorded_publication(
         .find(|publication| publication.landing_commit == commit))
 }
 
-/// The durable target delta of this node's accepted landing. Match the
-/// publication intent to the merge request's recorded commit, not merely to an
-/// attempt that started but may have been refused or superseded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NodeLandingRange {
+    pub base: String,
+    pub tip: String,
+    pub target: String,
+    pub source: String,
+    /// The source bookmark that was consumed, even if it was not moved.
+    pub source_tip: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct LandingHistoryCache {
+    targets: std::sync::Mutex<
+        std::collections::HashMap<(std::path::PathBuf, String, String), TargetHistory>,
+    >,
+}
+
+struct TargetHistory {
+    next: Option<String>,
+    seen: std::collections::HashSet<String>,
+}
+
+pub(crate) enum NodeLanding {
+    NotLanded,
+    NewLiveWork,
+    Proved(NodeLandingRange),
+}
+
+/// The target delta of an accepted landing, unless the caller supplied a new
+/// live tip. An error means a landing cannot be proved. A journal entry is
+/// evidence only if it names the exact recorded merged commit.
 pub(crate) async fn recorded_node_landing_range(
     db: &LocalDb,
     job_id: &str,
-) -> Result<Option<(String, String, String)>, String> {
+    repo: &std::path::Path,
+    config_dir: &std::path::Path,
+    history: std::sync::Arc<LandingHistoryCache>,
+    live_tip: Option<&str>,
+) -> Result<NodeLanding, String> {
     let landed = db
         .query_opt(
-            "SELECT m.id, m.merged_commit FROM merge_requests m
-              WHERE m.status = 'merged' AND m.merged_commit IS NOT NULL
-                AND (m.job_id = ?1 OR m.job_id IN (
-                    SELECT id FROM action_runs WHERE parent_job_id = ?1
-                ))
+            "SELECT m.id, m.merged_commit, m.source_branch, m.target_branch,
+                    m.merge_method, m.head_sha, m.project_id = j.project_id,
+                    m.merged_source_commit
+               FROM jobs j JOIN merge_requests m ON
+                    (m.job_id = j.id OR m.job_id IN (
+                        SELECT id FROM action_runs WHERE parent_job_id = j.id
+                    ))
+              WHERE j.id = ?1 AND m.status = 'merged'
               ORDER BY m.opened_at DESC, m.id DESC LIMIT 1",
             params![job_id.to_string()],
-            |row| Ok((row.text(0)?, row.text(1)?)),
+            |row| {
+                Ok((
+                    row.text(0)?,
+                    row.opt_text(1)?,
+                    row.text(2)?,
+                    row.text(3)?,
+                    row.text(4)?,
+                    row.opt_text(5)?,
+                    row.i64(6)? != 0,
+                    row.opt_text(7)?,
+                ))
+            },
         )
         .await
         .map_err(|error| format!("the node's landing is unreadable: {error}"))?;
-    let Some((mr_id, commit)) = landed else {
-        return Ok(None);
+    let Some((mr_id, commit, source, target, method, head, same_project, settled_source)) = landed
+    else {
+        return Ok(NodeLanding::NotLanded);
     };
-    Ok(recorded_publication(db, &mr_id, &commit)
-        .await?
-        .map(|publication| {
-            (
-                publication.target_before,
-                publication.landing_commit,
-                publication.target_branch,
+    if !same_project {
+        return Err(format!("merged request {mr_id} belongs to another project"));
+    }
+    let publication = match commit.as_deref() {
+        Some(commit) => recorded_publication(db, &mr_id, commit).await?,
+        None => None,
+    };
+    if publication
+        .as_ref()
+        .is_some_and(|intent| intent.source_branch != source || intent.target_branch != target)
+    {
+        return Err(format!(
+            "publication for {mr_id} disagrees with its source or target"
+        ));
+    }
+    let source_tip = publication
+        .as_ref()
+        .map(|intent| intent.source_before.clone())
+        .or_else(|| settled_source.clone())
+        .or(head);
+    if let Some(live) = live_tip {
+        if source_tip.as_deref().is_some_and(|source| source != live)
+            && commit.as_deref() != Some(live)
+            && settled_source.as_deref() != Some(live)
+            && publication
+                .as_ref()
+                .is_none_or(|intent| intent.source_after != live)
+        {
+            return Ok(NodeLanding::NewLiveWork);
+        }
+    }
+    let commit =
+        commit.ok_or_else(|| format!("merged request {mr_id} records no merged commit"))?;
+    if publication.is_none() && method != "squash" {
+        return Err(format!(
+            "merged request {mr_id} has no matching publication or recorded squash"
+        ));
+    }
+    let repo_path = crate::jj::project_store_dir(config_dir, repo);
+    let range = tokio::task::spawn_blocking(move || {
+        use cairn_codec::objects::ObjectStore;
+        let _lease = crate::jj::StoreObjectLease::for_store(&repo_path)?;
+        let git_dir = crate::jj::store_git_dir(&repo_path).ok_or_else(|| {
+            format!(
+                "project store {} has no Git backing store",
+                repo_path.display()
             )
+        })?;
+        let store = ObjectStore::new(&git_dir, None)?;
+        let parents = store.commit_parents(&commit)?;
+        let base = if let Some(ref publication) = publication {
+            publication.target_before.clone()
+        } else {
+            let [parent] = parents.as_slice() else {
+                return Err(format!(
+                    "recorded squash {commit} does not have exactly one parent"
+                ));
+            };
+            let target_head = crate::jj::read_local_branch_state(&repo_path, &target)?
+                .bookmark
+                .ok_or_else(|| format!("target bookmark {target} is missing"))?;
+            let mut targets = history
+                .targets
+                .lock()
+                .expect("landing history cache poisoned");
+            let chain = targets
+                .entry((repo_path, target.clone(), target_head.clone()))
+                .or_insert_with(|| TargetHistory {
+                    next: Some(target_head),
+                    seen: Default::default(),
+                });
+            while !chain.seen.contains(&commit) {
+                let Some(next) = chain.next.as_deref() else {
+                    return Err(format!(
+                        "{commit} is not on {target}'s first-parent history"
+                    ));
+                };
+                if chain.seen.len() >= 100_000 {
+                    return Err(format!(
+                        "{target}'s first-parent proof exceeds 100,000 commits"
+                    ));
+                }
+                let previous = store.commit_parents(next)?.into_iter().next();
+                chain.seen.insert(next.to_string());
+                chain.next = previous;
+            }
+            parent.clone()
+        };
+        store.commit_parents(&base)?;
+        Ok(NodeLanding::Proved(NodeLandingRange {
+            base,
+            tip: commit,
+            target,
+            source,
+            source_tip,
         }))
+    })
+    .await
+    .map_err(|error| format!("reading landing objects: {error}"))?;
+    range.map_err(|error| format!("cannot prove landing of {mr_id}: {error}"))
 }
 
 fn landing_marker(commit: &str) -> String {
@@ -2728,6 +2866,184 @@ mod tests {
             "a squash proof judges the preserved history not landed"
         );
         assert_eq!(fx.mr().await.0, "open");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(jj)]
+    async fn a_shared_execution_archives_the_owned_landing_and_packs_child_objects() {
+        use crate::execution::teardown::{cleanup_issue_jobs, TeardownReason, TeardownScope};
+
+        let Some(bin) = crate::jj::tests::jj_bin() else {
+            eprintln!("skipping landing archive: jj not resolvable");
+            return;
+        };
+        let fx = fixture("shared-landing-archive.db").await;
+        let repo = fx._repo.path();
+        crate::jj::tests::init_project(repo);
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        let main = git(&["rev-parse", "main"]);
+        git(&["checkout", "-qb", "integration"]);
+        std::fs::write(repo.join("inherited.txt"), "integration work\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "integration work"]);
+        let before_empty = git(&["rev-parse", "HEAD"]);
+        git(&["commit", "--allow-empty", "-qm", "empty squash"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        for file in ["child-a.txt", "child-b.txt"] {
+            std::fs::write(repo.join(file), format!("{file}\n")).unwrap();
+            git(&["add", file]);
+            git(&["commit", "-qm", file]);
+        }
+        let landed = git(&["rev-parse", "HEAD"]);
+        let tree = git(&["rev-parse", "HEAD^{tree}"]);
+        git(&["branch", "feature"]);
+        git(&["checkout", "-qb", "incidental", "main"]);
+        std::fs::write(repo.join("other.txt"), "incidental work\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "incidental"]);
+        let incidental = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "-q", "main"]);
+
+        let github = World {
+            pr_state: "closed",
+            pr_merged: true,
+            comments: Vec::new(),
+            origin_main: None,
+            commits: Vec::new(),
+        }
+        .github();
+        let orch = fx.orch(&github);
+        let store = crate::jj::project_store_dir(&orch.config_dir, repo);
+        let jj = crate::jj::environment(&bin, &orch.config_dir);
+        crate::jj::ensure_project_store(&jj, &store, repo).unwrap();
+        let db = &fx.db;
+        db.execute_script(format!(
+            "UPDATE issues SET status='merged' WHERE id='issue-gh';
+             UPDATE jobs SET base_branch='integration', created_at=2 WHERE id='job-gh';
+             UPDATE merge_requests SET job_id='ar-gh', target_branch='integration',
+               status='merged', merge_method='merge', merged_commit='{landed}' WHERE id='mr-gh';
+             INSERT INTO jobs(id, project_id, issue_id, execution_id, branch, base_branch, status, created_at, updated_at)
+               VALUES ('empty-job','proj-gh','issue-gh','exec-gh','empty-source','integration','complete',1,1),
+                      ('later-job','proj-gh','issue-gh','exec-gh','incidental','main','complete',3,3);
+             INSERT INTO merge_requests(id, job_id, project_id, issue_id, title, source_branch, target_branch,
+                                        status, merge_method, merged_commit, opened_at, updated_at)
+               VALUES ('empty-mr','empty-job','proj-gh','issue-gh','PR','empty-source','integration',
+                       'merged','squash','{base}',1,1);"
+        )).await.unwrap();
+
+        let publication = Publication {
+            target_branch: "integration".into(),
+            // The expected remote old value is not the pre-publication store base.
+            expected_old: main,
+            target_before: base.clone(),
+            landing_commit: landed.clone(),
+            landing_tree: tree,
+            source_before: landed.clone(),
+            source_after: landed.clone(),
+            shape: PublicationShape::FastForward,
+            ..publication()
+        };
+        fx.journal_intent(&Publication {
+            landing_commit: incidental.clone(),
+            ..publication.clone()
+        })
+        .await;
+        let resolve = || {
+            recorded_node_landing_range(
+                db,
+                fx.job,
+                repo,
+                &orch.config_dir,
+                Default::default(),
+                None,
+            )
+        };
+        assert!(matches!(resolve().await, Err(error) if error.contains("no matching publication")));
+        fx.journal_intent_as("accepted-integration", &publication)
+            .await;
+        assert!(matches!(resolve().await, Ok(NodeLanding::Proved(range))
+            if range.base == base && range.tip == landed));
+
+        db.execute(
+            "UPDATE merge_requests SET merged_commit=?1 WHERE id='empty-mr'",
+            params!["a".repeat(40)],
+        )
+        .await
+        .unwrap();
+        assert!(matches!(recorded_node_landing_range(
+            db, "empty-job", repo, &orch.config_dir, Default::default(), None,
+        ).await, Err(error) if error.contains("missing commit")));
+        db.execute(
+            "UPDATE merge_requests SET merged_commit=?1 WHERE id='empty-mr'",
+            params![base.as_str()],
+        )
+        .await
+        .unwrap();
+
+        // No full events remain. Teardown still writes the proved history and
+        // does not give the later live job or the earlier empty merge ownership.
+        cleanup_issue_jobs(
+            &orch,
+            TeardownScope::Issue("issue-gh".into()),
+            TeardownReason::Merged,
+        )
+        .await
+        .unwrap();
+        let history = db.query_one(
+            "SELECT base_sha, tip_sha, landing_job_id FROM execution_history WHERE execution_id='exec-gh'",
+            (), |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+        ).await.unwrap();
+        assert_eq!(history, (base.clone(), landed.clone(), fx.job.into()));
+        let diff = |job| crate::diff::node_base_tip_diff(db, job, &bin, &orch.config_dir);
+        let child = diff(fx.job).await.unwrap().unwrap();
+        assert_eq!(child.commits_ahead, 2);
+        assert_eq!(
+            child
+                .files
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+            ["child-a.txt", "child-b.txt"]
+        );
+        let empty = diff("empty-job").await.unwrap().unwrap();
+        assert_eq!(
+            (empty.base_sha, empty.tip_sha),
+            (before_empty, base.clone())
+        );
+        assert!(
+            empty.files.is_empty(),
+            "a real empty tree delta is not a missing range"
+        );
+
+        let pack = crate::storage::events::load_execution_pack(db, "exec-gh")
+            .await
+            .unwrap()
+            .unwrap();
+        let empty_repo = tempfile::tempdir().unwrap();
+        crate::jj::tests::git(empty_repo.path(), &["init", "--bare", "-q", "-b", "main"]);
+        let archive =
+            cairn_codec::objects::ObjectStore::new(empty_repo.path(), Some(pack)).unwrap();
+        assert!(
+            archive.commit_parents(&base).is_ok(),
+            "the child base is not excluded by its integration target"
+        );
+        assert!(archive.commit_parents(&landed).is_ok());
+        assert!(
+            archive.commit_parents(&incidental).is_ok(),
+            "other jobs still contribute to the union pack"
+        );
     }
 
     /// A landing recorded while its in-band re-point of children failed leaves

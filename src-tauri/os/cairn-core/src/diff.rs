@@ -7,8 +7,7 @@
 //! fallback from `execution_history`. Executor projections and process
 //! residences are never consulted.
 //!
-//! [`live_branch_range`] is the one place a rendered diff learns its base, and
-//! every diff surface in the app routes through it.
+//! Every node patch surface shares the same live and archived range resolver.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -235,7 +234,7 @@ pub struct BranchRange {
 /// the coordinate a branch was cut at, and they do not track a base advance.
 /// Diffing from a stale one absorbs every commit the target merged in the
 /// meantime, which is how a +350/-62 branch renders as +6k/-3k (CAIRN-3150). No
-/// rendered diff reads those rows; this function is the only base a diff gets.
+/// live diff reads those rows; this function resolves its fork point.
 ///
 /// `integration_target` is what `jobs.base_branch` records. An unresolvable
 /// endpoint is an error, never a silent fall back to a recorded coordinate.
@@ -340,22 +339,35 @@ pub async fn job_range_at_head(
     .map(Some)
 }
 
+struct ArchivedRange {
+    base: String,
+    tip: String,
+    landing_job: Option<String>,
+    landing_target: Option<String>,
+    landing_source_tip: Option<String>,
+}
+
+/// Read coordinates before choosing a range; loading the pack is only necessary
+/// if the archive is selected.
 async fn load_execution_history(
     db: &LocalDb,
     execution_id: &str,
-) -> DbResult<Option<(String, String, Option<(Vec<u8>, Vec<u8>)>)>> {
-    let Some((base_sha, tip_sha)) = db
-        .query_opt(
-            "SELECT base_sha, tip_sha FROM execution_history WHERE execution_id = ?1 LIMIT 1",
-            (execution_id.to_string(),),
-            |row| Ok((row.text(0)?, row.text(1)?)),
-        )
-        .await?
-    else {
-        return Ok(None);
-    };
-    let pack = crate::storage::events::load_execution_pack(db, execution_id).await?;
-    Ok(Some((base_sha, tip_sha, pack)))
+) -> DbResult<Option<ArchivedRange>> {
+    db.query_opt(
+        "SELECT base_sha, tip_sha, landing_job_id, landing_target, landing_source_tip
+           FROM execution_history WHERE execution_id = ?1",
+        (execution_id.to_string(),),
+        |row| {
+            Ok(ArchivedRange {
+                base: row.text(0)?,
+                tip: row.text(1)?,
+                landing_job: row.opt_text(2)?,
+                landing_target: row.opt_text(3)?,
+                landing_source_tip: row.opt_text(4)?,
+            })
+        },
+    )
+    .await
 }
 
 /// A node's own work as a store plus the `base..tip` range it occupies: live
@@ -435,46 +447,111 @@ async fn resolve_node_coordinates(
         None => Ok(None),
     };
 
-    // Landing can move the branch onto the target before teardown archives it.
-    // An empty live or archived range then says nothing about what landed.
-    let needs_history = !matches!(&live, Ok(Some(range)) if range.base != range.tip);
-    if needs_history {
-        if let Some((base_sha, tip_sha, integration_target)) =
-            crate::pr_data::actions::recorded_node_landing_range(db, job_id).await?
-        {
-            return Ok(Some(NodeRangeCoords {
-                repo: PathBuf::from(coords.repo_path),
-                pack: None,
-                base_sha,
-                tip_sha,
-                integration_target,
-                branch: coords.branch,
-                target_head: None,
-            }));
-        }
-    }
-    let archived = if needs_history {
-        match coords.execution_id.as_deref() {
-            Some(execution_id) => load_execution_history(db, execution_id)
-                .await
-                .map_err(|e| format!("loading execution history: {e}"))?,
-            None => None,
-        }
-    } else {
-        None
+    let archived = match coords.execution_id.as_deref() {
+        Some(execution_id) => load_execution_history(db, execution_id)
+            .await
+            .map_err(|e| format!("loading execution history: {e}"))?,
+        None => None,
     };
-    let (base_sha, tip_sha, pack, target_head) = match (archived, live) {
-        (Some((base, tip, pack)), _) => (base, tip, pack, None),
-        (None, Ok(Some(range))) => (range.base, range.tip, None, Some(range.target_head)),
-        (None, Ok(None)) => return Ok(None),
-        (None, Err(error)) => return Err(error),
+    let own_landing = archived
+        .as_ref()
+        .filter(|range| range.landing_job.as_deref() == Some(job_id));
+    let legacy = archived
+        .as_ref()
+        .filter(|range| range.landing_job.is_none());
+    let usable_legacy = legacy.filter(|range| range.base != range.tip);
+    use crate::pr_data::actions::{recorded_node_landing_range, NodeLanding};
+
+    let live_tip = match &live {
+        Ok(Some(range)) if range.base != range.tip => Some(range.tip.as_str()),
+        _ => None,
+    };
+    let (landing, genuinely_live) = if let Some(range) = own_landing {
+        (
+            None,
+            live_tip
+                .zip(range.landing_source_tip.as_deref())
+                .is_some_and(|(tip, source)| tip != range.tip && tip != source),
+        )
+    } else if usable_legacy.is_some() && live_tip.is_none() {
+        // A torn-down legacy archive with a range needs no landing proof.
+        (None, false)
+    } else {
+        // Bridge the interval between landing and teardown, missing history,
+        // and older rows that archived the already-moved bookmark's empty
+        // range. This proof requires the merge record and local Git objects.
+        match recorded_node_landing_range(
+            db,
+            job_id,
+            repo,
+            config_dir,
+            Default::default(),
+            live_tip,
+        )
+        .await
+        {
+            Ok(NodeLanding::NotLanded) => (None, live_tip.is_some()),
+            Ok(NodeLanding::NewLiveWork) => (None, true),
+            Ok(NodeLanding::Proved(range)) => (Some(range), false),
+            Err(_) if usable_legacy.is_some() => (None, false),
+            Err(error) => return Err(error),
+        }
+    };
+    let (base_sha, tip_sha, integration_target, pack, target_head) = if genuinely_live {
+        let Ok(Some(range)) = live else {
+            unreachable!()
+        };
+        (
+            range.base,
+            range.tip,
+            coords.integration_target,
+            None,
+            Some(range.target_head),
+        )
+    } else if let Some(range) = own_landing
+        .or(usable_legacy)
+        .or_else(|| legacy.filter(|_| landing.is_none()))
+    {
+        let pack = crate::storage::events::load_execution_pack(
+            db,
+            coords
+                .execution_id
+                .as_deref()
+                .expect("archive has an execution"),
+        )
+        .await
+        .map_err(|e| format!("loading execution archive pack: {e}"))?;
+        (
+            range.base.clone(),
+            range.tip.clone(),
+            range
+                .landing_target
+                .clone()
+                .unwrap_or(coords.integration_target),
+            pack,
+            None,
+        )
+    } else if let Some(range) = landing {
+        (range.base, range.tip, range.target, None, None)
+    } else {
+        match live {
+            Ok(Some(range)) => (
+                range.base,
+                range.tip,
+                coords.integration_target,
+                None,
+                Some(range.target_head),
+            ),
+            Ok(None) => return Ok(None),
+            Err(error) => return Err(error),
+        }
     };
     Ok(Some(NodeRangeCoords {
         repo: PathBuf::from(coords.repo_path),
         pack,
         base_sha,
         tip_sha,
-        integration_target: coords.integration_target,
+        integration_target,
         branch: coords.branch,
         target_head,
     }))

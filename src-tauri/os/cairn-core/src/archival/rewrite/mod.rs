@@ -51,15 +51,18 @@
 //!   point, head, and integration-target head, resolved by the caller through
 //!   [`crate::diff::live_branch_range`]. An execution spans one branch per node
 //!   (a planner's and a builder's, say), so it is archived with the range of
-//!   every branch that still resolves.
-//! - The **pack** holds every object reachable from any range's `tip` but not
+//!   every branch that still resolves. A proved landing can supply its own
+//!   range even after the source bookmark is gone.
+//! - The **pack** holds every object reachable from the branch tips and proved
+//!   landing endpoints but not
 //!   from the project default branch's head (`durable_head`), so every branch's
 //!   history survives branch deletion and `git gc`. Only the default branch is
 //!   excluded: a child issue's integration target is its parent's agent branch,
 //!   which is rebased and deleted in turn, so the child's pack runs down through
 //!   the parent's commits to the default branch. Empty ranges (true merges,
-//!   commit-less branches) store a NULL pack. `execution_history` keeps one base/tip pair for the
-//!   node-diff fallback: the latest range with commits of its own.
+//!   commit-less branches) store a NULL pack if all objects are durable.
+//!   `execution_history` keeps one display pair: the latest proved landing and
+//!   its job, or, without a landing, the latest branch with commits of its own.
 //! - **Recorded commits are packed too.** A branch is rebased whenever its base
 //!   advances, so by teardown most commits a transcript recorded are no longer
 //!   on it: still in the store, but unreachable once the branch is deleted and
@@ -154,8 +157,8 @@ enum SystemBlobKind {
 /// A builder for one of the two hash-addressed system-event shapes.
 type SystemBlobBuilder = fn(&Event) -> Result<Option<BlobbedShape>, String>;
 
-/// The live range one of an execution's branches occupies, and the repository
-/// its objects resolve from.
+/// One job's replay range and optional proved landing, in the repository
+/// that holds its objects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveRange {
     /// The branch, matched against `jobs.branch` to find which range an event's
@@ -175,6 +178,7 @@ pub struct ArchiveRange {
     /// the branch, and so the only one the pack excludes. It equals
     /// `target_head` unless the integration target is another agent branch.
     pub durable_head: String,
+    pub(crate) landing: Option<(String, crate::pr_data::actions::NodeLandingRange)>,
 }
 
 impl ArchiveRange {
@@ -191,6 +195,7 @@ impl ArchiveRange {
             tip: range.tip,
             target_head: range.target_head,
             durable_head,
+            landing: None,
         }
     }
 }
@@ -199,9 +204,8 @@ impl ArchiveRange {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveTarget {
     pub execution_id: String,
-    /// The live range of each of the execution's branches, oldest job first,
-    /// all in one repository. Empty archives zstd and blobbed shapes only and
-    /// writes no `execution_history`.
+    /// Job ranges, oldest first, all in one repository. With no range the
+    /// writer uses only zstd and blobbed shapes and writes no history pair.
     pub ranges: Vec<ArchiveRange>,
 }
 
@@ -352,7 +356,9 @@ pub async fn archive_execution(
     else {
         return Ok(ArchiveSummary::default());
     };
-    if !loaded.events.iter().any(is_full) {
+    if !loaded.events.iter().any(is_full)
+        && (loaded.has_history || !target.ranges.iter().any(|range| range.landing.is_some()))
+    {
         return Ok(ArchiveSummary::default());
     }
     let ranges = if loaded.has_history && !target.ranges.is_empty() {
@@ -404,13 +410,18 @@ fn is_full(event: &Event) -> bool {
 // Phase A: gather everything via async DB reads (no ObjectStore alive here).
 // ---------------------------------------------------------------------------
 
+struct RunJob {
+    id: String,
+    branch: Option<String>,
+}
+
 struct Loaded {
     execution_id: String,
     repository_id: String,
     /// An earlier archival already wrote this execution's pack.
     has_history: bool,
-    /// Each run's job branch, for runs whose job has one.
-    run_branches: HashMap<String, String>,
+    /// Each run's job identity and optional branch, the replay matching key.
+    run_jobs: HashMap<String, RunJob>,
     /// Every event across all the execution's runs (including sub-agent task
     /// runs) in global chronological order, so interleaved task commits replay
     /// in the order they actually landed on the shared branch.
@@ -537,28 +548,19 @@ async fn load_metadata(
                 .await?
                 .is_some();
 
-            let mut run_branches = HashMap::new();
-            let mut rows = conn
-                .query(
-                    "SELECT r.id, j.branch FROM runs r JOIN jobs j ON r.job_id = j.id
-                     WHERE j.execution_id = ?1 AND j.branch IS NOT NULL AND j.branch != ''",
-                    (execution_id.as_str(),),
-                )
-                .await?;
-            while let Some(row) = rows.next().await? {
-                run_branches.insert(row.text(0)?, row.text(1)?);
-            }
-
+            let mut run_jobs = HashMap::new();
             let mut run_ids = Vec::new();
             let mut rows = conn
                 .query(
-                    "SELECT r.id FROM runs r JOIN jobs j ON r.job_id = j.id
+                    "SELECT r.id, j.id, NULLIF(j.branch, '') FROM runs r JOIN jobs j ON r.job_id = j.id
                      WHERE j.execution_id = ?1 ORDER BY r.id",
                     (execution_id.as_str(),),
                 )
                 .await?;
             while let Some(row) = rows.next().await? {
-                run_ids.push(row.text(0)?);
+                let id = row.text(0)?;
+                run_ids.push(id.clone());
+                run_jobs.insert(id, RunJob { id: row.text(1)?, branch: row.opt_text(2)? });
             }
 
             Ok(Some((
@@ -566,7 +568,7 @@ async fn load_metadata(
                     execution_id,
                     repository_id,
                     has_history,
-                    run_branches,
+                    run_jobs,
                     events: Vec::new(),
                 },
                 run_ids,
@@ -596,6 +598,9 @@ struct ExecHistory {
     base_sha: String,
     tip_sha: String,
     pack: Option<(Vec<u8>, Vec<u8>)>,
+    landing_job_id: Option<String>,
+    landing_target: Option<String>,
+    landing_source_tip: Option<String>,
 }
 
 struct Classified {
@@ -611,7 +616,7 @@ struct Classified {
 struct GitContext<'a> {
     store: ObjectStore,
     ranges: &'a [ArchiveRange],
-    run_branches: &'a HashMap<String, String>,
+    run_jobs: &'a HashMap<String, RunJob>,
     /// Per range, the replay tracker: the commit that branch most plausibly sat
     /// at when a read ran. It starts at the fork point and advances on each
     /// committed write or run on the branch.
@@ -622,10 +627,17 @@ impl GitContext<'_> {
     /// The range a run worked on: its job's branch, or the only range when the
     /// job's branch is unknown.
     fn range_of(&self, run_id: &str) -> Option<usize> {
-        let own = self
-            .run_branches
-            .get(run_id)
-            .and_then(|branch| self.ranges.iter().position(|range| &range.branch == branch));
+        let job = self.run_jobs.get(run_id);
+        let own = job.and_then(|job| {
+            self.ranges
+                .iter()
+                .position(|range| range.landing.as_ref().is_some_and(|(id, _)| id == &job.id))
+                .or_else(|| {
+                    job.branch.as_ref().and_then(|branch| {
+                        self.ranges.iter().position(|range| &range.branch == branch)
+                    })
+                })
+        });
         own.or_else(|| (self.ranges.len() == 1).then_some(0))
     }
 
@@ -660,13 +672,15 @@ impl GitContext<'_> {
 }
 
 /// The range `execution_history` records for the node-diff fallback, which
-/// keeps one base/tip pair per execution: the latest branch with commits of its
-/// own, else the latest branch.
+/// keeps one base/tip pair per execution. The last proved landing owns that
+/// pair, even if a later job had live changes. Without a landing use the last
+/// branch with commits, or the last branch if none have commits.
 fn primary_range(ranges: &[ArchiveRange]) -> &ArchiveRange {
     ranges
         .iter()
         .rev()
-        .find(|range| range.base != range.tip)
+        .find(|range| range.landing.is_some())
+        .or_else(|| ranges.iter().rev().find(|range| range.base != range.tip))
         .unwrap_or(&ranges[ranges.len() - 1])
 }
 
@@ -694,6 +708,12 @@ fn classify(loaded: &Loaded, ranges: &[ArchiveRange]) -> Result<Classified, Stri
     if let Some(first) = ranges.first() {
         let repo_path = &first.repo_path;
         let mut tips: Vec<&str> = ranges.iter().map(|range| range.tip.as_str()).collect();
+        tips.extend(
+            ranges
+                .iter()
+                .filter_map(|range| range.landing.as_ref())
+                .flat_map(|(_, landing)| [landing.base.as_str(), landing.tip.as_str()]),
+        );
         tips.extend(write_commits.values().map(|write| write.commit.as_str()));
         tips.extend(run_commits.values().map(String::as_str));
         tips.sort_unstable();
@@ -711,14 +731,29 @@ fn classify(loaded: &Loaded, ranges: &[ArchiveRange]) -> Result<Classified, Stri
         history = Some(ExecHistory {
             execution_id: loaded.execution_id.clone(),
             repository_id: loaded.repository_id.clone(),
-            base_sha: primary.base.clone(),
-            tip_sha: primary.tip.clone(),
+            base_sha: primary
+                .landing
+                .as_ref()
+                .map_or_else(|| primary.base.clone(), |(_, landing)| landing.base.clone()),
+            tip_sha: primary
+                .landing
+                .as_ref()
+                .map_or_else(|| primary.tip.clone(), |(_, landing)| landing.tip.clone()),
             pack,
+            landing_job_id: primary.landing.as_ref().map(|(job_id, _)| job_id.clone()),
+            landing_target: primary
+                .landing
+                .as_ref()
+                .map(|(_, landing)| landing.target.clone()),
+            landing_source_tip: primary
+                .landing
+                .as_ref()
+                .and_then(|(_, landing)| landing.source_tip.clone()),
         });
         git = Some(GitContext {
             store,
             ranges,
-            run_branches: &loaded.run_branches,
+            run_jobs: &loaded.run_jobs,
             current: ranges.iter().map(|range| range.base.clone()).collect(),
         });
     }
