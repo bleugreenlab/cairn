@@ -1,0 +1,631 @@
+[
+ {
+  "sha": "c38ac079a3186a78b51e7916a8aa8257c71b7d68",
+  "html_url": "https://github.com/cli/cli/commit/c38ac079a3186a78b51e7916a8aa8257c71b7d68",
+  "author": {
+   "name": "Babak K. Shandiz",
+   "date": "2026-12-09T15:48:15Z"
+  },
+  "message": "feat(config): improve token refresh telemetry\n\nReport the wall-clock duration of the token exchange alongside the monotonic one, so a system sleeping mid-exchange shows up, and how long storing the renewed credential takes.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: ac178b5a-5b62-49bd-9e83-4796c7ddec46",
+  "event": "committed"
+ },
+ {
+  "sha": "27123d1cff8253c7aeae0b3178650cf72e53011e",
+  "html_url": "https://github.com/cli/cli/commit/27123d1cff8253c7aeae0b3178650cf72e53011e",
+  "author": {
+   "name": "Babak K. Shandiz",
+   "date": "2026-12-09T15:50:21Z"
+  },
+  "message": "fix(config): check credential storage before refreshing a token\n\nBefore spending a refresh token, check that gh can write to the storage that holds the credential: write a probe entry to the system keyring, or open the hosts file for writing without changing it. Neither check touches the stored credential. If the check fails, for example because a sandbox denies access to the system keyring or the configuration directory, skip the refresh and keep using the current token, like when the state directory is not writable. Previously gh would spend the refresh token and then fail to store the renewed credential, leaving the stored one unusable and requiring a new login.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: ac178b5a-5b62-49bd-9e83-4796c7ddec46",
+  "event": "committed"
+ },
+ {
+  "sha": "7d99b01ea4695078d064455acec084b591a8c5f8",
+  "html_url": "https://github.com/cli/cli/commit/7d99b01ea4695078d064455acec084b591a8c5f8",
+  "author": {
+   "name": "Babak K. Shandiz",
+   "date": "2026-12-10T13:21:35Z"
+  },
+  "message": "feat(config): keep a local log of token refreshes\n\nAppend each step of a token refresh to refresh.log in the state directory,\nso users can share it when a refresh fails. The log stays local, holds no\ntokens or account names, and is capped at 256 KiB by keeping its most recent\nhalf. Successful attempts are kept too, since the last refresh that worked\nhelps explain a later failure. A new attempt also notes when the previous one\nstopped before finishing.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: ac178b5a-5b62-49bd-9e83-4796c7ddec46",
+  "event": "committed"
+ },
+ {
+  "sha": "ef713a9bb161a3e5046f502a1f87208888fec681",
+  "html_url": "https://github.com/cli/cli/commit/ef713a9bb161a3e5046f502a1f87208888fec681",
+  "author": {
+   "name": "Babak K. Shandiz",
+   "date": "2026-12-09T16:12:17Z"
+  },
+  "message": "test(config): check credential storage while the configuration is being written\n\nConfirm on every platform CI runs on that the plaintext storage check passes\nwhile another handle holds hosts.yml open for writing, as when another gh\nprocess is storing its configuration, so a concurrent write alone never\nmakes gh skip a refresh. The test is also a quick way to validate the check\non new platforms or environments.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: ac178b5a-5b62-49bd-9e83-4796c7ddec46",
+  "event": "committed"
+ },
+ {
+  "id": 38899016162,
+  "actor": {
+   "login": "babakks",
+   "type": "User"
+  },
+  "event": "review_requested",
+  "commit_id": null,
+  "created_at": "2026-12-10T14:27:01Z",
+  "review_requester": {
+   "login": "babakks",
+   "type": "User"
+  },
+  "requested_team": {
+   "name": "code reviewers",
+   "id": 3859946,
+   "slug": "code-reviewers",
+   "description": "these people review code",
+   "privacy": "closed",
+   "notification_setting": "notifications_enabled",
+   "html_url": "https://github.com/orgs/cli/teams/code-reviewers",
+   "type": "organization",
+   "organization_id": 59704711,
+   "permission": "Not-Quite-Admin",
+   "permissions": {
+    "admin": false,
+    "maintain": true,
+    "push": true,
+    "triage": true,
+    "pull": true
+   },
+   "access_source": "direct",
+   "parent": null
+  }
+ },
+ {
+  "id": 38899016614,
+  "actor": {
+   "login": "babakks",
+   "type": "User"
+  },
+  "event": "review_requested",
+  "commit_id": null,
+  "created_at": "2026-12-10T14:27:01Z",
+  "review_requester": {
+   "login": "babakks",
+   "type": "User"
+  },
+  "requested_reviewer": {
+   "login": "Copilot",
+   "type": "Bot"
+  }
+ },
+ {
+  "id": 38899016974,
+  "actor": {
+   "login": "babakks",
+   "type": "User"
+  },
+  "event": "review_request_removed",
+  "commit_id": null,
+  "created_at": "2026-12-10T14:27:01Z",
+  "review_requester": {
+   "login": "babakks",
+   "type": "User"
+  },
+  "requested_reviewer": {
+   "login": "Copilot",
+   "type": "Bot"
+  }
+ },
+ {
+  "id": 38899017227,
+  "actor": {
+   "login": "babakks",
+   "type": "User"
+  },
+  "event": "review_requested",
+  "commit_id": null,
+  "created_at": "2026-12-10T14:27:01Z",
+  "review_requester": {
+   "login": "babakks",
+   "type": "User"
+  },
+  "requested_reviewer": {
+   "login": "tidy-dev",
+   "type": "User"
+  }
+ },
+ {
+  "id": 38899018081,
+  "actor": {
+   "login": "babakks",
+   "type": "User"
+  },
+  "event": "mentioned",
+  "commit_id": null,
+  "created_at": "2026-12-10T14:27:02Z"
+ },
+ {
+  "id": 38899018276,
+  "actor": {
+   "login": "babakks",
+   "type": "User"
+  },
+  "event": "subscribed",
+  "commit_id": null,
+  "created_at": "2026-12-10T14:27:02Z"
+ },
+ {
+  "id": 38899050699,
+  "actor": {
+   "login": "babakks",
+   "type": "User"
+  },
+  "event": "review_requested",
+  "commit_id": null,
+  "created_at": "2026-12-10T14:27:19Z",
+  "review_requester": {
+   "login": "babakks",
+   "type": "User"
+  },
+  "requested_reviewer": {
+   "login": "BagToad",
+   "type": "User"
+  }
+ },
+ {
+  "id": 38913120362,
+  "actor": {
+   "login": "babakks",
+   "type": "User"
+  },
+  "event": "review_requested",
+  "commit_id": null,
+  "created_at": "2026-12-10T16:24:59Z",
+  "review_requester": {
+   "login": "babakks",
+   "type": "User"
+  },
+  "requested_reviewer": {
+   "login": "Copilot",
+   "type": "Bot"
+  }
+ },
+ {
+  "id": 38913224325,
+  "actor": {
+   "login": "babakks",
+   "type": "User"
+  },
+  "event": "copilot_work_started",
+  "commit_id": null,
+  "created_at": "2026-12-10T16:25:52Z"
+ },
+ {
+  "id": 6283938487,
+  "user": {
+   "login": "BagToad",
+   "type": "User"
+  },
+  "body": null,
+  "commit_id": "3d83adde9d21a8977c3c6e53ac98344beda1b067",
+  "state": "approved",
+  "html_url": "https://github.com/cli/cli/pull/15310#pullrequestreview-6283938487",
+  "submitted_at": "2026-12-10T16:27:30Z",
+  "updated_at": "2026-12-10T16:27:30Z",
+  "event": "reviewed"
+ },
+ {
+  "id": 38913452214,
+  "actor": {
+   "login": "babakks",
+   "type": "User"
+  },
+  "event": "head_ref_force_pushed",
+  "commit_id": "05a44031db2ad84aaa70ab00c929320bc11cfcef",
+  "created_at": "2026-12-10T16:27:49Z"
+ },
+ {
+  "id": 6284091666,
+  "user": {
+   "login": "Copilot",
+   "type": "Bot"
+  },
+  "body": "<!-- ccr-overview-v2 -->\n\n### 🟡 Changes recommended\n\nThe keyring probe can overwrite a stored token, and a stalled log write can prevent its replacement from being saved after the old refresh token has been invalidated.\n\n<details open>\n<summary><strong>5 open issues</strong></summary>\n\n- <picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://github.githubassets.com/static/images/icons/copilot-code-review/high-v2-dark.svg\"><source media=\"(prefers-color-scheme: light)\" srcset=\"https://github.githubassets.com/static/images/icons/copilot-code-review/high-v2-light.svg\"><img src=\"https://github.githubassets.com/static/images/icons/copilot-code-review/high-v2-light.png\" alt=\"High severity\" width=\"62\" height=\"18\" align=\"texttop\"></picture> [Use a keyring probe service outside the credential namespace](https://github.com/cli/cli/pull/15310#discussion_r4875748395) · New\n- <picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://github.githubassets.com/static/images/icons/copilot-code-review/high-v2-dark.svg\"><source media=\"(prefers-color-scheme: light)\" srcset=\"https://github.githubassets.com/static/images/icons/copilot-code-review/high-v2-light.svg\"><img src=\"https://github.githubassets.com/static/images/icons/copilot-code-review/high-v2-light.png\" alt=\"High severity\" width=\"62\" height=\"18\" align=\"texttop\"></picture> [Save renewed credentials before writing log records](https://github.com/cli/cli/pull/15310#discussion_r4875748739) · New\n- <picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://github.githubassets.com/static/images/icons/copilot-code-review/medium-v2-dark.svg\"><source media=\"(prefers-color-scheme: light)\" srcset=\"https://github.githubassets.com/static/images/icons/copilot-code-review/medium-v2-light.svg\"><img src=\"https://github.githubassets.com/static/images/icons/copilot-code-review/medium-v2-light.png\" alt=\"Medium severity\" width=\"62\" height=\"18\" align=\"texttop\"></picture> [Write a start record before reloading configuration](https://github.com/cli/cli/pull/15310#discussion_r4875748809) · New\n- <picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://github.githubassets.com/static/images/icons/copilot-code-review/medium-v2-dark.svg\"><source media=\"(prefers-color-scheme: light)\" srcset=\"https://github.githubassets.com/static/images/icons/copilot-code-review/medium-v2-light.svg\"><img src=\"https://github.githubassets.com/static/images/icons/copilot-code-review/medium-v2-light.png\" alt=\"Medium severity\" width=\"62\" height=\"18\" align=\"texttop\"></picture> [Bound log growth when the refresh lock is unavailable](https://github.com/cli/cli/pull/15310#discussion_r4875748885) · New\n- <picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"https://github.githubassets.com/static/images/icons/copilot-code-review/medium-v2-dark.svg\"><source media=\"(prefers-color-scheme: light)\" srcset=\"https://github.githubassets.com/static/images/icons/copilot-code-review/medium-v2-light.svg\"><img src=\"https://github.githubassets.com/static/images/icons/copilot-code-review/medium-v2-light.png\" alt=\"Medium severity\" width=\"62\" height=\"18\" align=\"texttop\"></picture> [Synchronize log appends with trimming and inspection](https://github.com/cli/cli/pull/15310#discussion_r4875748969) · New\n</details>\n\n<details>\n<summary><strong>What changed in this PR</strong></summary>\n\nThis PR builds on the sandbox fix for [#14844](https://github.com/cli/cli/issues/14844). It makes `gh` check credential storage before exchanging a refresh token, reducing the risk that a sandbox leaves the stored login unusable.\n\n**Changes:**\n- Checks the keyring or `hosts.yml` before the exchange. If the check fails, `gh` warns the user and keeps using the current access token.\n- Adds an opt-in local `refresh.log` to help diagnose failed or interrupted refreshes.\n- Adds telemetry for storage checks, credential saves, and wall-clock exchange time.\n\n| File | Description |\r\n| ---- | ----------- |\r\n| `pkg/​cmd/​root/​help_topic.go` | Documents `GH_REFRESH_LOG` and its precedence. |\r\n| `pkg/​cmd/​config/​list/​list_test.go` | Verifies that `gh config list` shows logging disabled by default. |\r\n| `pkg/​cmd/​auth/​refresh/​refresh.go` | Updates the comment explaining skipped refreshes. |\r\n| `pkg/​auth/​credential.go` | Documents unwritable credential storage as a reason to skip refresh. |\r\n| `internal/​gh/​gh.go` | Updates the corresponding refresh status comment. |\r\n| `internal/​config/​test.go` | Keeps test logs out of the user's state directory. |\r\n| `internal/​config/​refreshable.go` | Checks storage before exchanging tokens and records refresh steps. |\r\n| `internal/​config/​refreshable_test.go` | Tests denied writes and concurrent access to `hosts.yml`. |\r\n| `internal/​config/​refreshable_telemetry.go` | Adds refresh timings and a storage-unwritable outcome. |\r\n| `internal/​config/​refreshable_telemetry_test.go` | Verifies telemetry when the storage check fails. |\r\n| `internal/​config/​refreshable_log.go` | Implements opt-in logging, trimming, and interruption detection. |\r\n| `internal/​config/​refreshable_log_test.go` | Tests log settings, refresh outcomes, interruption detection, and trimming. |\r\n| `internal/​config/​config.go` | Registers the global `refresh_log` setting. |\r\n| `internal/​config/​auth_config_test.go` | Gives auth tests a temporary refresh log path. |\n</details>\n\n<sub>Review effort: Balanced</sub>",
+  "commit_id": "05a44031db2ad84aaa70ab00c929320bc11cfcef",
+  "state": "commented",
+  "html_url": "https://github.com/cli/cli/pull/15310#pullrequestreview-6284091666",
+  "submitted_at": "2026-12-10T16:36:06Z",
+  "updated_at": "2026-12-10T16:36:06Z",
+  "event": "reviewed"
+ },
+ {
+  "sha": "5932ad5f157ee2af680bddfa999a96b2c0007495",
+  "html_url": "https://github.com/cli/cli/commit/5932ad5f157ee2af680bddfa999a96b2c0007495",
+  "author": {
+   "name": "Babak K. Shandiz",
+   "date": "2026-12-10T16:23:16Z"
+  },
+  "message": "feat(config): keep the local refresh log only at a configured path\n\ngh now writes the refresh log only when the user sets a path, either\nwith the GH_REFRESH_LOG_PATH environment variable or with the global\nrefresh_log_path configuration. The environment variable takes\nprecedence when it is not empty. An existing directory holds the log\nin a refresh.log file inside it; any other path is used as the log\nfile itself.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: ac178b5a-5b62-49bd-9e83-4796c7ddec46",
+  "event": "committed"
+ },
+ {
+  "sha": "e3f44610b318b180ab8bab388317ebce3a06f990",
+  "html_url": "https://github.com/cli/cli/commit/e3f44610b318b180ab8bab388317ebce3a06f990",
+  "author": {
+   "name": "Babak K. Shandiz",
+   "date": "2026-12-10T16:23:31Z"
+  },
+  "message": "fix(config): leave the host out of refresh log entries\n\nThe refresh log is meant to be shared when reporting a problem, so it\nshould reveal as little as possible about the user's setup. The host\nname can point to a private GitHub Enterprise instance and is not\nneeded to diagnose a refresh.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: ac178b5a-5b62-49bd-9e83-4796c7ddec46",
+  "event": "committed"
+ },
+ {
+  "id": 38914454699,
+  "actor": {
+   "login": "babakks",
+   "type": "User"
+  },
+  "event": "head_ref_force_pushed",
+  "commit_id": "e3f44610b318b180ab8bab388317ebce3a06f990",
+  "created_at": "2026-12-10T16:36:27Z"
+ },
+ {
+  "id": 6284186089,
+  "user": {
+   "login": "BagToad",
+   "type": "User"
+  },
+  "body": null,
+  "commit_id": "e3f44610b318b180ab8bab388317ebce3a06f990",
+  "state": "approved",
+  "html_url": "https://github.com/cli/cli/pull/15310#pullrequestreview-6284186089",
+  "submitted_at": "2026-12-10T16:41:36Z",
+  "updated_at": "2026-12-10T16:41:36Z",
+  "event": "reviewed"
+ },
+ {
+  "sha": "a04a65e4206ba1a65df759b6d68a9e3abdad80e5",
+  "html_url": "https://github.com/cli/cli/commit/a04a65e4206ba1a65df759b6d68a9e3abdad80e5",
+  "author": {
+   "name": "Babak K. Shandiz",
+   "date": "2026-12-10T16:55:51Z"
+  },
+  "message": "fix(config): stop capping the refresh log size\n\nThe log is now opt-in and lives at a path the user chooses, so gh no\nlonger trims it. To find the last event of an earlier attempt, gh reads\nonly the end of the file, so a long log is never read whole.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: ac178b5a-5b62-49bd-9e83-4796c7ddec46",
+  "event": "committed"
+ },
+ {
+  "sha": "75b3e0f265a382a523df6079cd0af0008a8a2aa1",
+  "html_url": "https://github.com/cli/cli/commit/75b3e0f265a382a523df6079cd0af0008a8a2aa1",
+  "author": {
+   "name": "Babak K. Shandiz",
+   "date": "2026-12-10T17:01:45Z"
+  },
+  "message": "fix(config): log the start of a refresh before reloading the configuration\n\nA refresh reloaded the configuration before logging its start, so a\nfailed reload left an end line without a start. The next attempt then\ntook that end as the last event and missed an earlier attempt that was\ncut short. The refresh now takes the lock, logs its start and only then\nreloads, so a failed reload ends like any other attempt.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: ac178b5a-5b62-49bd-9e83-4796c7ddec46",
+  "event": "committed"
+ },
+ {
+  "sha": "827545033682f7ccfb24f136a3efe7056f2331e2",
+  "html_url": "https://github.com/cli/cli/commit/827545033682f7ccfb24f136a3efe7056f2331e2",
+  "author": {
+   "name": "Babak K. Shandiz",
+   "date": "2026-12-10T17:01:46Z"
+  },
+  "message": "fix(config): check for an interrupted refresh attempt without the refresh lock\n\nNow that the refresh log is opt-in, look for an earlier attempt that\nwas cut short even when gh could not take the refresh lock. The last\nline may then belong to another gh process that is still refreshing,\nwhich the lock state logged with each start makes visible.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: ac178b5a-5b62-49bd-9e83-4796c7ddec46",
+  "event": "committed"
+ },
+ {
+  "sha": "cf883f7aa55705e81cedc8cdea8adadf2a2a3bfa",
+  "html_url": "https://github.com/cli/cli/commit/cf883f7aa55705e81cedc8cdea8adadf2a2a3bfa",
+  "author": {
+   "name": "Babak K. Shandiz",
+   "date": "2026-12-10T17:05:29Z"
+  },
+  "message": "refactor(config): stop looking for interrupted attempts in the refresh log\n\nThe refresh log is opt-in and read by people, who can already see an\nattempt without an end line, and the pid of each line tells concurrent\nprocesses apart. Without the refresh lock, the check could also mistake\na refresh still in progress for an interrupted one. gh now only appends\nto the log and never reads it.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: ac178b5a-5b62-49bd-9e83-4796c7ddec46",
+  "event": "committed"
+ },
+ {
+  "id": 6285061564,
+  "user": {
+   "login": "BagToad",
+   "type": "User"
+  },
+  "body": null,
+  "commit_id": "cf883f7aa55705e81cedc8cdea8adadf2a2a3bfa",
+  "state": "approved",
+  "html_url": "https://github.com/cli/cli/pull/15310#pullrequestreview-6285061564",
+  "submitted_at": "2026-12-10T17:40:37Z",
+  "updated_at": "2026-12-10T17:40:37Z",
+  "event": "reviewed"
+ },
+ {
+  "id": 38921823645,
+  "actor": {
+   "login": "babakks",
+   "type": "User"
+  },
+  "event": "merged",
+  "commit_id": "402901daf95f1035868ff9b3ca73ed4e5a9c9e5c",
+  "created_at": "2026-12-10T17:45:27Z"
+ },
+ {
+  "id": 38921823890,
+  "actor": {
+   "login": "babakks",
+   "type": "User"
+  },
+  "event": "closed",
+  "commit_id": null,
+  "created_at": "2026-12-10T17:45:27Z",
+  "state_reason": null,
+  "intent": null
+ },
+ {
+  "id": 38921829733,
+  "actor": {
+   "login": "babakks",
+   "type": "User"
+  },
+  "event": "head_ref_deleted",
+  "commit_id": null,
+  "created_at": "2026-12-10T17:45:31Z"
+ },
+ {
+  "actor": {
+   "login": "BrewTestBot",
+   "type": "User"
+  },
+  "created_at": "2026-12-10T23:35:17Z",
+  "updated_at": "2026-12-10T23:35:17Z",
+  "source": {
+   "type": "issue",
+   "issue": {
+    "html_url": "https://github.com/Homebrew/homebrew-core/pull/331248",
+    "id": 6932948403,
+    "number": 331248,
+    "title": "gh 2.107.0",
+    "user": {
+     "login": "BrewTestBot",
+     "type": "User"
+    },
+    "labels": [
+     {
+      "id": 351929703,
+      "name": "go",
+      "color": "bfe5bf",
+      "default": false,
+      "description": "Go use is a significant feature of the PR or issue",
+      "archived_at": null,
+      "archived_by": null
+     },
+     {
+      "id": 2983832093,
+      "name": "bump-formula-pr",
+      "color": "606060",
+      "default": false,
+      "description": "PR was created using `brew bump-formula-pr`",
+      "archived_at": null,
+      "archived_by": null
+     },
+     {
+      "id": 5278102982,
+      "name": "CI-published-bottle-commits",
+      "color": "0E8A16",
+      "default": false,
+      "description": "The commits for the built bottles have been pushed to the PR branch.",
+      "archived_at": null,
+      "archived_by": null
+     }
+    ],
+    "state": "closed",
+    "locked": false,
+    "assignees": [],
+    "milestone": null,
+    "comments": 1,
+    "created_at": "2026-12-10T23:35:15Z",
+    "updated_at": "2026-12-11T02:32:52Z",
+    "closed_at": "2026-12-11T02:32:50Z",
+    "assignee": null,
+    "type": null,
+    "active_lock_reason": null,
+    "draft": false,
+    "repository": {
+     "full_name": "Homebrew/homebrew-core"
+    },
+    "pull_request": {
+     "html_url": "https://github.com/Homebrew/homebrew-core/pull/331248",
+     "merged_at": "2026-12-11T02:32:50Z"
+    },
+    "body": "Created by `brew bump`\n\n---\n\nCreated with `brew bump-formula-pr`.<details>\n  <summary>release notes</summary>\n  <pre>## Create SHA-256 repositories\n\nGitHub now supports SHA-256 Git repositories in [public preview](https://github.blog/changelog/2026-12-03-sha-256-git-repositories-are-now-in-public-preview/) on github.com and GHE.com. Use the new `--hash-algorithm` flag when creating a repository or extension:\n\n```shell\n# Create a repository that uses SHA-256 object IDs\ngh repo create my-project --private --hash-algorithm sha256\n\n# Create an extension repository that uses SHA-256 object IDs\ngh extension create --hash-algorithm sha256 my-extension\n```\n\n`gh repo create --source` now preserves the local repository's object format, and `gh pr create --fill` supports 64-character SHA-256 commit IDs.\n\n## Attach files to pull request reviews\n\n`gh pr review` now accepts `--attach` for images and videos:\n\n```shell\n# Request changes with an attached screenshot\ngh pr review 123 --request-changes --attach './login.png#The login error state'\n```\n\nRepeat `--attach` to upload multiple files.\n\n## What's Changed\n\n### ✨ Features\n\n* Add SHA-256 repository support to `gh repo create`, `gh extension create`, and `gh pr create` by @babakks in [#15235](https://github.com/cli/cli/pull/15235)\n* Add `--attach` to `gh pr review` by @BagToad in [#15238](https://github.com/cli/cli/pull/15238)\n\n### 🐛 Fixes\n\n* fix(pr diff): restore separators between filtered `--exclude` sections by @tidy-dev in [#15288](https://github.com/cli/cli/pull/15288)\n* fix(auth): check credential storage before refreshing a token and add opt-in local refresh logging by @babakks in [#15310](https://github.com/cli/cli/pull/15310)\n\n### 📚 Docs & Chores\n\n* Install lint and `cli-exercise` prerequisites in Copilot setup steps by @tidy-dev in [#15232](https://github.com/cli/cli/pull/15232)\n* Split the `gh` agent skill into on-demand reference files by @BagToad in [#15276](https://github.com/cli/cli/pull/15276)\n* Add the `repo-hillclimb` skill for review-driven guidance updates by @BagToad in [#15296](https://github.com/cli/cli/pull/15296)\n\n### :dependabot: Dependencies\n\n* chore(deps): update transitive npm dependencies in `cli-exercise` and `evals` by @BagToad in [#15239](https://github.com/cli/cli/pull/15239)\n* chore(deps): bump `cross-spawn` from 7.0.6 to 7.1.2 in `cli-exercise` by @niik in [#15279](https://github.com/cli/cli/pull/15279)\n* chore(deps): bump `actions/setup-node` from 7.1.0 to 7.2.0 by @dependabot in [#15281](https://github.com/cli/cli/pull/15281)\n* chore(deps): bump `golang.org/x/crypto` from 0.59.0 to 0.60.0 by @dependabot in [#15294](https://github.com/cli/cli/pull/15294)\n* chore(deps): bump Go from 1.27.4 to 1.27.5 by @github-actions[bot] in [#15306](https://github.com/cli/cli/pull/15306)\n* chore(deps): bump `golang.org/x/sys` from 0.50.0 to 0.51.0 by @dependabot in [#15302](https://github.com/cli/cli/pull/15302)\n\n**Full Changelog**: https://github.com/cli/cli/compare/v2.106.1...v2.107.0\n</pre>\n  <p>View the full release notes at <a href=\"https://github.com/cli/cli/releases/tag/v2.107.0\">https://github.com/cli/cli/releases/tag/v2.107.0</a>.</p>\n</details>\n<hr>",
+    "state_reason": null
+   }
+  },
+  "event": "cross-referenced"
+ },
+ {
+  "actor": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "created_at": "2026-12-11T07:10:07Z",
+  "updated_at": "2026-12-11T07:10:07Z",
+  "source": {
+   "type": "issue",
+   "issue": {
+    "html_url": "https://github.com/harder/gh-skillview/issues/186",
+    "id": 6939172846,
+    "number": 186,
+    "title": "GitHub CLI v2.107.0 compatibility review",
+    "user": {
+     "login": "github-actions[bot]",
+     "type": "Bot"
+    },
+    "labels": [
+     {
+      "id": 12544426705,
+      "name": "critical-dependency",
+      "color": "B60205",
+      "default": false,
+      "description": "Upstream release requiring SkillView compatibility review",
+      "archived_at": null,
+      "archived_by": null
+     }
+    ],
+    "state": "open",
+    "locked": false,
+    "assignees": [
+     {
+      "login": "harder",
+      "type": "User"
+     }
+    ],
+    "milestone": null,
+    "comments": 1,
+    "created_at": "2026-12-11T07:10:06Z",
+    "updated_at": "2026-12-11T07:10:49Z",
+    "closed_at": null,
+    "assignee": {
+     "login": "harder",
+     "type": "User"
+    },
+    "type": null,
+    "status": {
+     "id": 3,
+     "name": "Todo",
+     "category": "planned"
+    },
+    "active_lock_reason": null,
+    "repository": {
+     "full_name": "harder/gh-skillview"
+    },
+    "body": "[GitHub CLI v2.107.0](https://github.com/cli/cli/releases/tag/v2.107.0) is available. SkillView currently requires **gh 2.102.0+**.\n\n- [Upstream release notes](https://github.com/cli/cli/releases/tag/v2.107.0)\n- Run the required contract tests against gh 2.102.0 and 2.107.0.\n- Compare `gh skill --help`, search/preview/install/update/list flags, and JSON output with SkillView's adapters.\n- Diff `gh skill install --help` agent selectors against `InstallAgentCatalog` and its tests.\n- Check extension launch, `GH_PATH`, authentication, install defaults, and any release-note changes to `gh skill`.\n- Update the minimum only when a needed behavior requires it.\n\n### Release overview\n- No security section identified in the published notes.\n* Add SHA-256 repository support to `gh repo create`, `gh extension create`, and `gh pr create` by babakks in [#15235](https://github.com/cli/cli/pull/15235)\n* Add `--attach` to `gh pr review` by BagToad in [#15238](https://github.com/cli/cli/pull/15238)\n* fix(pr diff): restore separators between filtered `--exclude` sections by tidy-dev in [#15288](https://github.com/cli/cli/pull/15288)\n* fix(auth): check credential storage before refreshing a token and add opt-in local refresh logging by babakks in [#15310](https://github.com/cli/cli/pull/15310)\n* Install lint and `cli-exercise` prerequisites in Copilot setup steps by tidy-dev in [#15232](https://github.com/cli/cli/pull/15232)\n* Split the `gh` agent skill into on-demand reference files by BagToad in [#15276](https://github.com/cli/cli/pull/15276)\n* Add the `repo-hillclimb` skill for review-driven guidance updates by BagToad in [#15296](https://github.com/cli/cli/pull/15296)\n\n### Skill-related release notes\nNo directly relevant entry was found in the published release notes; inspect the upstream diff.\n\n### Compatibility status\n**Needs verification.** The scheduled contract tests cover command shape and key flags, not every interactive search/install path. Copilot will add a separate evidence-based assessment; validate it with tests and human review.\n\nSuggested checks from release notes:\n- `gh skill` subcommands, agent selectors, and install defaults\n- JSON inventory/search output and parser fixtures\n- extension launch, `GH_PATH`, authentication, and subprocess selection",
+    "state_reason": null
+   }
+  },
+  "event": "cross-referenced"
+ },
+ {
+  "actor": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "created_at": "2026-12-11T12:15:35Z",
+  "updated_at": "2026-12-11T12:15:35Z",
+  "source": {
+   "type": "issue",
+   "issue": {
+    "html_url": "https://github.com/progamesigner/sleipnir/pull/88",
+    "id": 6944288445,
+    "number": 88,
+    "title": "chore(deps): update 4 dependencies (uv, GitHub CLI, Moshi, and more)",
+    "user": {
+     "login": "github-actions[bot]",
+     "type": "Bot"
+    },
+    "labels": [],
+    "state": "closed",
+    "locked": false,
+    "assignees": [],
+    "milestone": null,
+    "comments": 0,
+    "created_at": "2026-12-11T12:15:33Z",
+    "updated_at": "2026-12-11T12:15:40Z",
+    "closed_at": "2026-12-11T12:15:38Z",
+    "assignee": null,
+    "type": null,
+    "active_lock_reason": null,
+    "draft": false,
+    "repository": {
+     "full_name": "progamesigner/sleipnir"
+    },
+    "pull_request": {
+     "html_url": "https://github.com/progamesigner/sleipnir/pull/88",
+     "merged_at": "2026-12-11T12:15:38Z"
+    },
+    "body": "Update **4 pinned dependencies** in `versions`.\n\nMerging this PR triggers the image publish workflow on main. Existing pods are not restarted by this updater.\n\n| Dependency | Current | Proposed | Change | Source |\n| --- | --- | --- | --- | --- |\n| uv | `0.13.13` | `0.13.14` | patch | [Upstream](https://github.com/astral-sh/uv/releases/tag/0.13.14) |\n| GitHub CLI | `2.106.1` | `2.107.0` | minor | [Upstream](https://github.com/cli/cli/releases/tag/v2.107.0) |\n| Moshi | `0.4.78` | `0.4.79` | patch | [Upstream](https://cdn.getmoshi.app/hook/latest/version.txt) |\n| Docker | `29.10.1` | `29.10.2` | patch | [Upstream](https://github.com/moby/moby/releases/tag/docker-v29.10.2) |\n\n### Review\n\n- [ ] Check upstream notes for compatibility changes and required configuration.\n- [ ] Confirm the proposed versions, then merge when ready.\n- [ ] Check the image publish result after merging.\n\nVersion lookup succeeded. The proposed image has not been built or validated by this updater.\n\n### Release notes\n\nUpstream notes are reproduced without AI rewriting. Missing notes and lookup limits are marked below.\n\n<details>\n<summary>uv: 0.13.13 → 0.13.14</summary>\n\n[Upstream source](https://github.com/astral-sh/uv/releases/tag/0.13.14)\n\n0.13.14: ## Release Notes\n\nReleased on 2026-12-10.\n\n### Enhancements\n\n- Suggest `uv init` when a project command cannot find `pyproject.toml` ([astral-sh/uv#23580](https://github.com/astral-sh/uv/pull/23580))\n- Suggest the appropriate `uv tool install` command when an upgrade cannot repair a tool ([astral-sh/uv#23594](https://github.com/astral-sh/uv/pull/23594))\n\n### Preview features\n\n- Generate and upload PyPI Publish attestations during trusted publishing with the `pypi-attestations` preview feature ([astral-sh/uv#23422](https://github.com/astral-sh/uv/pull/23422), [astral-sh/uv#23423](https://github.com/astral-sh/uv/pull/23423), [astral-sh/uv#23424](https://github.com/astral-sh/uv/pull/23424), [astral-sh/uv#23425](https://github.com/astral-sh/uv/pull/23425), [astral-sh/uv#23427](https://github.com/astral-sh/uv/pull/23427), [astral-sh/uv#23431](https://github.com/astral-sh/uv/pull/23431))\n- Configure when `uv publish` generates attestations ([astral-sh/uv#23428](https://github.com/astral-sh/uv/pull/23428))\n- Preserve machine-readable output across color and quiet terminal settings ([astral-sh/uv#23520](https://github.com/astral-sh/uv/pull/23520))\n- Check upstream indexes directly when publishing through configured proxy indexes ([astral-sh/uv#23536](https://github.com/astral-sh/uv/pull/23536))\n- Use current proxy-index configuration instead of saved proxy settings when upgrading tools ([astral-sh/uv#23544](https://github.com/astral-sh/uv/pull/23544))\n- Accurately distinguish lockfile and environment creations, updates, and replacements in `uv sync` reports ([astral-sh/uv#23624](https://github.com/astral-sh/uv/pull/23624), [astral-sh/uv#23627](https://github.com/astral-sh/uv/pull/23627))\n\n### Configuration\n\n- Warn about and skip unknown configuration keys while continuing to apply recognized settings ([astral-sh/uv#23446](https://github.com/astral-sh/uv/pull/23446), [astral-sh/uv#23453](https://github.com/astral-sh/uv/pull/23453))\n\n### Bug fixes\n\n- Respect external constraints when `uv add` resolves again after adding version bounds ([astral-sh/uv#23668](https://github.com/astral-sh/uv/pull/23668))\n- Prevent failed Git cache initialization from writing dependency refs into the surrounding project repository ([astral-sh/uv#23595](https://github.com/astral-sh/uv/pull/23595))\n- Avoid writing dependencies with impossible markers after resolver forks are merged ([astral-sh/uv#23541](https://github.com/astral-sh/uv/pull/23541))\n- Ignore explicit index pins that cannot apply to the project's supported Python versions ([astral-sh/uv#23637](https://github.com/astral-sh/uv/pull/23637))\n- Reject overlapping source markers even when the conflicting declarations are not adjacent ([astral-sh/uv#23631](https://github.com/astral-sh/uv/pull/23631))\n- Keep inferred dependency-group conflicts in a stable order so unchanged lockfiles remain valid ([astral-sh/uv#23561](https://github.com/astral-sh/uv/pull/23561))\n- Report required environment creation or replacement in `uv sync --check` ([astral-sh/uv#23588](https://github.com/astral-sh/uv/pull/23588))\n- Report filesystem errors while inspecting local build sources instead of treating the sources as missing ([astral-sh/uv#23628](https://github.com/astral-sh/uv/pull/23628))\n- Show server error messages when JSON content types include parameters or a resumed wheel download fails ([astral-sh/uv#23577](https://github.com/astral-sh/uv/pull/23577), [astral-sh/uv#23578](https://github.com/astral-sh/uv/pull/23578))\n- Exit with code `2` when a distribution download fails mid-stream ([astral-sh/uv#23657](https://github.com/astral-sh/uv/pull/23657))\n- Exit with code `1` for wheel format errors during installation ([astral-sh/uv#23613](https://github.com/astral-sh/uv/pull/23613))\n- Return a failure status when removing a managed Python installation fails ([astral-sh/uv#23587](https://github.com/astral-sh/uv/pull/23587))\n- Use the interpreter discovery exit code for `uv python find --script` ([astral-sh/uv#23\n\n*Notes are truncated. See the upstream source for the full text.*\n\n</details>\n\n<details>\n<summary>GitHub CLI: 2.106.1 → 2.107.0</summary>\n\n[Upstream source](https://github.com/cli/cli/releases/tag/v2.107.0)\n\n2.107.0: ## Create SHA-256 repositories\n\nGitHub now supports SHA-256 Git repositories in [public preview](https://github.blog/changelog/2026-12-03-sha-256-git-repositories-are-now-in-public-preview/) on github.com and GHE.com. Use the new `--hash-algorithm` flag when creating a repository or extension:\n\n```shell\n# Create a repository that uses SHA-256 object IDs\ngh repo create my-project --private --hash-algorithm sha256\n\n# Create an extension repository that uses SHA-256 object IDs\ngh extension create --hash-algorithm sha256 my-extension\n```\n\n`gh repo create --source` now preserves the local repository's object format, and `gh pr create --fill` supports 64-character SHA-256 commit IDs.\n\n## Attach files to pull request reviews\n\n`gh pr review` now accepts `--attach` for images and videos:\n\n```shell\n# Request changes with an attached screenshot\ngh pr review 123 --request-changes --attach './login.png#The login error state'\n```\n\nRepeat `--attach` to upload multiple files.\n\n## What's Changed\n\n### ✨ Features\n\n* Add SHA-256 repository support to `gh repo create`, `gh extension create`, and `gh pr create` by @​babakks in [#15235](https://github.com/cli/cli/pull/15235)\n* Add `--attach` to `gh pr review` by @​BagToad in [#15238](https://github.com/cli/cli/pull/15238)\n\n### 🐛 Fixes\n\n* fix(pr diff): restore separators between filtered `--exclude` sections by @​tidy-dev in [#15288](https://github.com/cli/cli/pull/15288)\n* fix(auth): check credential storage before refreshing a token and add opt-in local refresh logging by @​babakks in [#15310](https://github.com/cli/cli/pull/15310)\n\n### 📚 Docs & Chores\n\n* Install lint and `cli-exercise` prerequisites in Copilot setup steps by @​tidy-dev in [#15232](https://github.com/cli/cli/pull/15232)\n* Split the `gh` agent skill into on-demand reference files by @​BagToad in [#15276](https://github.com/cli/cli/pull/15276)\n* Add the `repo-hillclimb` skill for review-driven guidance updates by @​BagToad in [#15296](https://github.com/cli/cli/pull/15296)\n\n### :dependabot: Dependencies\n\n* chore(deps): update transitive npm dependencies in `cli-exercise` and `evals` by @​BagToad in [#15239](https://github.com/cli/cli/pull/15239)\n* chore(deps): bump `cross-spawn` from 7.0.6 to 7.1.2 in `cli-exercise` by @​niik in [#15279](https://github.com/cli/cli/pull/15279)\n* chore(deps): bump `actions/setup-node` from 7.1.0 to 7.2.0 by @​dependabot in [#15281](https://github.com/cli/cli/pull/15281)\n* chore(deps): bump `golang.org/x/crypto` from 0.59.0 to 0.60.0 by @​dependabot in [#15294](https://github.com/cli/cli/pull/15294)\n* chore(deps): bump Go from 1.27.4 to 1.27.5 by @​github-actions[bot] in [#15306](https://github.com/cli/cli/pull/15306)\n* chore(deps): bump `golang.org/x/sys` from 0.50.0 to 0.51.0 by @​dependabot in [#15302](https://github.com/cli/cli/pull/15302)\n\n**Full Changelog**: https://github.com/cli/cli/compare/v2.106.1...v2.107.0\n\nhttps://github.com/cli/cli/releases/tag/v2.107.0\n\n</details>\n\n<details>\n<summary>Moshi: 0.4.78 → 0.4.79</summary>\n\n[Upstream source](https://cdn.getmoshi.app/hook/latest/version.txt)\n\n0.4.79: Release notes unavailable; inspect source link.\nhttps://cdn.getmoshi.app/hook/latest/version.txt\n\n</details>\n\n<details>\n<summary>Docker: 29.10.1 → 29.10.2</summary>\n\n[Upstream source](https://github.com/moby/moby/releases/tag/docker-v29.10.2)\n\n29.10.2: ## 29.10.2\r\n\r\nFor a full list of pull requests and changes in this release, refer to the relevant GitHub milestones:\r\n\r\n- [docker/cli, 29.10.2 milestone](https://github.com/docker/cli/issues?q=is%3Aclosed+milestone%3A29.10.2)\r\n- [moby/moby, 29.10.2 milestone](https://github.com/moby/moby/issues?q=is%3Aclosed+milestone%3A29.10.2)\r\n\r\n### Security\r\n\r\n- **CVE-2026-115540** Fix Windows junction handling in scoped path resolution by updating `moby/sys/symlink` to v0.3.1. [GHSA-336h-j2jj-g2qg](https://github.com/moby/sys/security/advisories/GHSA-336h-j2jj-g2qg). [moby/moby#54427](https://github.com/moby/moby/pull/54427), [docker/cli#7602](https://github.com/docker/cli/pull/7602)\r\n- Enable hybrid post-quantum TLS key exchange by default for connections made by the Docker CLI. [docker/cli#7581](https://github.com/docker/cli/pull/7581)\r\n- Update Go runtime to [1.27.5](https://go.dev/doc/devel/release#go1.27.5). [moby/moby#54394](https://github.com/moby/moby/pull/54394), [docker/cli#7583](https://github.com/docker/cli/pull/7583)\r\n- Update `golang.org/x/crypto` to v0.60.0, which includes security fixes for SSH certificate validation and sanitization of peer-controlled strings. [moby/moby#54401](https://github.com/moby/moby/pull/54401)\r\n- Update `golang.org/x/net` to v0.64.0. [moby/moby#54401](https://github.com/moby/moby/pull/54401), [docker/cli#7589](https://github.com/docker/cli/pull/7589)\r\n  - **CVE-2026-97044** Fix excessive CPU usage when converting Unicode hostnames to ASCII. [GHSA-h87h-c7mg-j78c](https://github.com/advisories/GHSA-h87h-c7mg-j78c)\r\n  - **CVE-2026-97047** Fix excessive CPU usage when processing HTTP/2 trailers. [GHSA-2r57-3jv8-m8j5](https://github.com/advisories/GHSA-2r57-3jv8-m8j5)\r\n- Update gRPC to v1.85.1, which includes a security fix for a resource leak when rejecting RPCs through a server-side tap handler. [moby/moby#54415](https://github.com/moby/moby/pull/54415)\r\n- Update BuildKit to [v0.35.2](https://github.com/moby/buildkit/releases/tag/v0.35.2), which includes fixes for the following vulnerabilities. [moby/moby#54425](https://github.com/moby/moby/pull/54425)\r\n  - **CVE-2026-147367** Prevent temporary file writes outside the BuildKit state directory during local source transfers. [GHSA-43mw-2ggh-m759](https://github.com/moby/buildkit/security/advisories/GHSA-43mw-2ggh-m759)\r\n  - **CVE-2026-147368** Prevent writes outside the BuildKit state directory through invalid local source entries. [GHSA-vwjg-v86h-w7hx](https://github.com/moby/buildkit/security/advisories/GHSA-vwjg-v86h-w7hx)\r\n  - **CVE-2026-147362** Prevent daemon crashes caused by invalid frontend source policies. [GHSA-5xgc-gv33-27m7](https://github.com/moby/buildkit/security/advisories/GHSA-5xgc-gv33-27m7)\r\n  - **CVE-2026-147363** Prevent daemon crashes when decoding malformed protobuf map entries. [GHSA-jhrp-65gh-wmqg](https://github.com/moby/buildkit/security/advisories/GHSA-jhrp-65gh-wmqg)\r\n  - **CVE-2026-147364** Prevent daemon crashes when processing invalid OpenTelemetry trace data. [GHSA-8xhm-pfx2-vgm2](https://github.com/moby/buildkit/security/advisories/GHSA-8xhm-pfx2-vgm2)\r\n  - **CVE-2026-147365** Prevent build cache poisoning caused by ambiguous Git references. [GHSA-2mhm-hpgm-wp93](https://github.com/moby/buildkit/security/advisories/GHSA-2mhm-hpgm-wp93)\r\n  - **CVE-2026-147366** Prevent build cache poisoning and incorrect signature verification caused by inconsistent Git tag metadata. [GHSA-9524-c648-7r6j](https://github.com/moby/buildkit/security/advisories/GHSA-9524-c648-7r6j)\r\n  - **CVE-2026-147369** Prevent daemon crashes caused by invalid LLB mount operations. [GHSA-629v-58qm-3gw6](https://github.com/moby/buildkit/security/advisories/GHSA-629v-58qm-3gw6)\r\n  - **CVE-2026-148832** Reject unsigned content appended to signed Git tag messages. [GHSA-q3w6-f9jc-6rqw](https://github.com/moby/buildkit/security/advisories/GHSA-q3w6-f9jc-6rqw)\r\n\r\n### Bug fixes and enhancements\r\n\r\n- Fix error reporting for failed HTTP connection upgra\n\n*Notes are truncated. See the upstream source for the full text.*\n\n</details>\n\n<details>\n<summary>Update policy and provenance</summary>\n\n- Only `versions` changes. Major upgrades and prereleases are excluded.\n- Runtime and kubectl minor series remain pinned; devcontainers and VS Code CLI use fixed commits.\n- Agent entries set to `latest` stay unchanged and are reinstalled by their image build stages.\n- Source lookup failures prevent partial updates. This updater never merges or deploys.\n\nInputs outside this update:\n\n- apt packages and transitive dependencies.\n- PHP helper scripts fetched from master and Node signing keys fetched from main.\n- runtime dotfiles, extensions and persistent tool directories.\n\nBase: [`c7f3bb3`](https://github.com/progamesigner/sleipnir/commit/c7f3bb3b742de0ea423c22baf29b18aaf882328a)\n\nRun: [GitHub Actions](https://github.com/progamesigner/sleipnir/actions/runs/48780611327)\n\n</details>\n",
+    "state_reason": null
+   }
+  },
+  "event": "cross-referenced"
+ },
+ {
+  "actor": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "created_at": "2026-12-11T12:18:24Z",
+  "updated_at": "2026-12-11T12:18:24Z",
+  "source": {
+   "type": "issue",
+   "issue": {
+    "html_url": "https://github.com/roworu/rpm-repo/pull/13",
+    "id": 6944338451,
+    "number": 13,
+    "title": "update packages to latest upstream releases",
+    "user": {
+     "login": "github-actions[bot]",
+     "type": "Bot"
+    },
+    "labels": [],
+    "state": "closed",
+    "locked": false,
+    "assignees": [],
+    "milestone": null,
+    "comments": 2,
+    "created_at": "2026-12-11T12:18:22Z",
+    "updated_at": "2026-12-11T19:54:26Z",
+    "closed_at": "2026-12-11T17:09:53Z",
+    "assignee": null,
+    "type": null,
+    "active_lock_reason": null,
+    "draft": false,
+    "repository": {
+     "full_name": "roworu/rpm-repo"
+    },
+    "pull_request": {
+     "html_url": "https://github.com/roworu/rpm-repo/pull/13",
+     "merged_at": "2026-12-11T17:09:53Z"
+    },
+    "body": null,
+    "state_reason": null
+   }
+  },
+  "event": "cross-referenced"
+ },
+ {
+  "actor": {
+   "login": "Vegaxys",
+   "type": "User"
+  },
+  "created_at": "2026-12-11T15:09:22Z",
+  "updated_at": "2026-12-11T15:09:22Z",
+  "source": {
+   "type": "issue",
+   "issue": {
+    "html_url": "https://github.com/Vegaxys/Vegit/pull/3",
+    "id": 6947588807,
+    "number": 3,
+    "title": "Review pull requests in the app and explain why the list says 404",
+    "user": {
+     "login": "Vegaxys",
+     "type": "User"
+    },
+    "labels": [],
+    "state": "closed",
+    "locked": false,
+    "assignees": [],
+    "milestone": null,
+    "comments": 0,
+    "created_at": "2026-12-11T15:09:21Z",
+    "updated_at": "2026-12-11T15:14:44Z",
+    "closed_at": "2026-12-11T15:14:44Z",
+    "assignee": null,
+    "type": null,
+    "active_lock_reason": null,
+    "draft": false,
+    "repository": {
+     "full_name": "Vegaxys/Vegit"
+    },
+    "pull_request": {
+     "html_url": "https://github.com/Vegaxys/Vegit/pull/3",
+     "merged_at": "2026-12-11T15:14:44Z"
+    },
+    "body": "## Code review in the pull request view\n\n**Files changed** was a plain list of paths. It is now a code review:\n\n- File list on the left, grouped by folder, with status (A/M/D/R), comment threads and a \"viewed\" tick; a click scrolls to the file.\n- One card per file with its diff, **Split** or **Unified**, a **Viewed** checkbox (folds the file, counts in \"x / n files viewed\"), fold / unfold all. Diffs over 600 lines stay folded until asked for.\n- Click a line to comment under it: **Add single comment** (sent now) or **Start a review / Add to review** (kept pending). **± Suggest a change** inserts a GitHub `suggestion` block with the exact line text (tabs kept).\n- Existing threads show under their line with replies and a **Reply…** box; threads on lines changed since are listed as outdated.\n- **Finish review**: summary + Comment / Approve / Request changes, sending the pending line comments together.\n- \"Review changes\" in the header, \"Review code and suggest changes\" / \"Submit a review\" in the side panel.\n- Text being written is only dropped once GitHub accepted it.\n\n## Why the pull request list said 404\n\nAn SSH key only covers fetch and push; pull requests go through GitHub's web API, which needs a token, and GitHub answers 404 for a private repository it can't see.\n\n- The API falls back to the GitHub CLI's token (`gh auth token`) when git has no HTTPS sign-in.\n- The token is kept across same-host redirects, so renamed / moved repositories no longer turn into a 404.\n- The 404 message says whether the sign-in or the repository is the problem; the Access window says an SSH key isn't enough for pull requests.\n\n## Checks\n\n- `cargo test`: 67 passed (new: 404 wording, `patch_line`, comment anchors).\n- Read path checked against real public pull requests (nodegit/nodegit#1993, cli/cli#15310 with 13 line comments).\n- Posting comments and reviews was not exercised against GitHub.\n- Screenshot mode: `VEGIT_PREVIEW_QUICK=prview VEGIT_PR_PAGE=3` (see README).\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n",
+    "state_reason": null
+   }
+  },
+  "event": "cross-referenced"
+ }
+]

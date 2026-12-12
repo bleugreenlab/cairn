@@ -1,0 +1,152 @@
+[
+ {
+  "sha": "c5d0b638c26014cde8bcc91664bb848dcc994150",
+  "html_url": "https://github.com/jundot/omlx/commit/c5d0b638c26014cde8bcc91664bb848dcc994150",
+  "author": {
+   "name": "bleugreen",
+   "date": "2026-11-26T23:49:29Z"
+  },
+  "message": "perf(deepseek_v41): verify only the drafts likely to survive (single request)\n\nA single request now drafts its whole DSpark block every cycle and verifies the\nleading drafts whose cumulative acceptance estimate clears the cost of a verify\nrow. The estimate is a logistic fit on each draft's top log-probability, so the\nverify width depends only on the drafts, never on timing. Batched requests keep\nthe batch policy.",
+  "event": "committed"
+ },
+ {
+  "sha": "e27d9969106bfe754ca3bb4013077845ad0e16fd",
+  "html_url": "https://github.com/jundot/omlx/commit/e27d9969106bfe754ca3bb4013077845ad0e16fd",
+  "author": {
+   "name": "bleugreen",
+   "date": "2026-11-29T02:17:07Z"
+  },
+  "message": "fix(deepseek_v41): keep the block-size clamp of the draft depth as it was",
+  "event": "committed"
+ },
+ {
+  "sha": "f36bdaf7af20b7219f3e033c5d250965f449634c",
+  "html_url": "https://github.com/jundot/omlx/commit/f36bdaf7af20b7219f3e033c5d250965f449634c",
+  "author": {
+   "name": "bleugreen",
+   "date": "2026-11-29T03:21:41Z"
+  },
+  "message": "fix(deepseek_v41): clip to the kept drafts before a cluster shares the cycle's tokens\n\nThe leader clipped its block after sharing it, so follower ranks verified the whole\nblock against the leader's shorter one. test_cluster_lightning_mtp_matches_greedy_decoding\n(slow) caught it.",
+  "event": "committed"
+ },
+ {
+  "sha": "6419d3d4a9eff242dad5417fba6083206f740d1b",
+  "html_url": "https://github.com/jundot/omlx/commit/6419d3d4a9eff242dad5417fba6083206f740d1b",
+  "author": {
+   "name": "bleugreen",
+   "date": "2026-11-29T03:25:52Z"
+  },
+  "message": "perf(deepseek_v41): requests sharing a verify forward bring blocks of their own width\n\nmtp_verify_rows takes one block per request and the blocks may differ in length: every\ntoken is a row of its own through the fused layers. The batch step no longer clips all\nrequests to one width. At draft time the host's keep rule shares the forward's draft rows\namong the requests, likeliest drafts first; the batch policy still picks the draft depth\nand parks MTP when ordinary decode wins.",
+  "event": "committed"
+ },
+ {
+  "sha": "3aaa92b5f9b87852235164e628e1746fd97f7725",
+  "html_url": "https://github.com/jundot/omlx/commit/3aaa92b5f9b87852235164e628e1746fd97f7725",
+  "author": {
+   "name": "bleugreen",
+   "date": "2026-11-29T04:17:37Z"
+  },
+  "message": "perf(mtp): read the acceptance of requests verified together in one host transfer\n\nEach request of a shared verify forward synced its own acceptance packet. They now\ntravel as one flat array (the blocks may differ in width), for greedy and sampling\nrequests alike; a greedy request without drafts takes its token from the same packet.",
+  "event": "committed"
+ },
+ {
+  "sha": "ee0e88802571adb4e870fdc830d3ade452a99cd3",
+  "html_url": "https://github.com/jundot/omlx/commit/ee0e88802571adb4e870fdc830d3ade452a99cd3",
+  "author": {
+   "name": "bleugreen",
+   "date": "2026-11-29T23:08:25Z"
+  },
+  "message": "perf(deepseek_v41): a sampling fit of the keep rule where requests share a forward\n\nThe keep rule read each position's highest draft log-probability through a fit made on\ngreedy drafts. A sampled token is often not the likeliest one, and it is accepted with\nprobability min(1, p/q) rather than on a match. Requests that share a verify forward now\npass the drafted token's log-probability and whether they sample, and sampling requests\nget their own fit. One request alone keeps the greedy reading: over 24 sampled runs per\nbuild the sampling fit made no measurable difference there (114.1 vs 112.0 tok/s, sd 6.5).",
+  "event": "committed"
+ },
+ {
+  "sha": "aa0140a360601c008709bf79a8e815755b2b6a17",
+  "html_url": "https://github.com/jundot/omlx/commit/aa0140a360601c008709bf79a8e815755b2b6a17",
+  "author": {
+   "name": "bleugreen",
+   "date": "2026-11-29T22:19:58Z"
+  },
+  "message": "perf(mtp): draft at most twice a request's share of a shared verify forward",
+  "event": "committed"
+ },
+ {
+  "sha": "2afbef6df7e62cd947653dbba0b0ec6c326004e0",
+  "html_url": "https://github.com/jundot/omlx/commit/2afbef6df7e62cd947653dbba0b0ec6c326004e0",
+  "author": {
+   "name": "bleugreen",
+   "date": "2026-11-30T00:48:21Z"
+  },
+  "message": "fix(mtp): hosts without ragged verify keep equal-width shared forwards\n\nERNIE 5.5's mtp_verify_rows takes blocks of one width stacked. Only a host that\ndeclares mtp_verify_rows_ragged gets one block per request, and only a host with\na keep rule gets the wider batch depth cap.",
+  "event": "committed"
+ },
+ {
+  "sha": "71c2ff8d068ff81f7f1bd45a4d564e36079e06ad",
+  "html_url": "https://github.com/jundot/omlx/commit/71c2ff8d068ff81f7f1bd45a4d564e36079e06ad",
+  "author": {
+   "name": "bleugreen",
+   "date": "2026-11-30T01:09:15Z"
+  },
+  "message": "fix(mtp): hosts without ragged verify clip to a shared window again\n\nOnly a host whose shared verify takes blocks of any width skips the clip; ERNIE 5.5\nverifies blocks of one width, so unequal blocks must be clipped to share a forward.",
+  "event": "committed"
+ },
+ {
+  "sha": "edffaa9a7659ef4817932e7e42170eb2c3ca0d6d",
+  "html_url": "https://github.com/jundot/omlx/commit/edffaa9a7659ef4817932e7e42170eb2c3ca0d6d",
+  "author": {
+   "name": "bleugreen",
+   "date": "2026-11-30T01:56:57Z"
+  },
+  "message": "perf(mtp): blocks too wide for a shared verify forward are trimmed to fit it\n\nA request that verified alone drafted without the others, so its block and theirs could\nexceed the forward's rows; it was then left to verify alone again and stayed apart, two\nforwards a cycle. The widest blocks now give up their last drafts until all fit.",
+  "event": "committed"
+ },
+ {
+  "sha": "9b9fef5cf8af9afa90b4edc23adccb7221d11bfc",
+  "html_url": "https://github.com/jundot/omlx/commit/9b9fef5cf8af9afa90b4edc23adccb7221d11bfc",
+  "author": {
+   "name": "bleugreen",
+   "date": "2026-11-30T07:30:09Z"
+  },
+  "message": "Merge upstream main into perf/deepseek-v41-ragged",
+  "event": "committed"
+ },
+ {
+  "sha": "75bdd57c1a163fa3c1312d35d6feb1d527d58302",
+  "html_url": "https://github.com/jundot/omlx/commit/75bdd57c1a163fa3c1312d35d6feb1d527d58302",
+  "author": {
+   "name": "bleugreen",
+   "date": "2026-11-30T01:41:55Z"
+  },
+  "message": "perf(mtp): copied drafts join the ranking that shares a verify forward's rows\n\nA request copying from its context was clipped to the batch depth and its whole copy\nwas charged against the other requests' rows. A copied token now enters the keep rule\nas a near-certain draft, so a copy takes the rows it is worth and the forward stays\nwithin its 16.",
+  "event": "committed"
+ },
+ {
+  "sha": "4f82c364c8a0224b72a2d445930d5e66e0819b93",
+  "html_url": "https://github.com/jundot/omlx/commit/4f82c364c8a0224b72a2d445930d5e66e0819b93",
+  "author": {
+   "name": "bleugreen",
+   "date": "2026-12-05T16:42:42Z"
+  },
+  "message": "Merge upstream/main into perf/deepseek-v41-ragged",
+  "event": "committed"
+ },
+ {
+  "sha": "32537a48159395804ebd18290bd79bf7ce28f228",
+  "html_url": "https://github.com/jundot/omlx/commit/32537a48159395804ebd18290bd79bf7ce28f228",
+  "author": {
+   "name": "bleugreen",
+   "date": "2026-12-07T00:02:00Z"
+  },
+  "message": "refactor(deepseek_v41): trim ragged-verify docstrings, comments, and test imports",
+  "event": "committed"
+ },
+ {
+  "sha": "cc1271edfaaf7197f019a74cd8221c0405b50157",
+  "html_url": "https://github.com/jundot/omlx/commit/cc1271edfaaf7197f019a74cd8221c0405b50157",
+  "author": {
+   "name": "bleugreen",
+   "date": "2026-12-08T18:48:24Z"
+  },
+  "message": "Merge upstream/main into perf/deepseek-v41-ragged",
+  "event": "committed"
+ }
+]

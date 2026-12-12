@@ -1,0 +1,15 @@
+{
+ "_source": "GitHub's documented primary rate-limit answer (docs.github.com/rest/using-the-rest-api/rate-limits-for-the-rest-api), not recorded live: recording it means spending the machine's shared budget",
+ "status": 403,
+ "headers": {
+  "x-ratelimit-limit": "60",
+  "x-ratelimit-remaining": "0",
+  "x-ratelimit-used": "60",
+  "x-ratelimit-reset": "1797076800",
+  "x-ratelimit-resource": "core"
+ },
+ "body": {
+  "message": "API rate limit exceeded for 203.0.113.7. (But here's the good news: Authenticated requests get a higher rate limit. Check out the documentation for more details.)",
+  "documentation_url": "https://docs.github.com/rest/overview/resources-in-the-rest-api#rate-limiting"
+ }
+}

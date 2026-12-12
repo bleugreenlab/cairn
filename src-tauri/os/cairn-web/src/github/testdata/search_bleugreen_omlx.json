@@ -1,0 +1,605 @@
+{
+ "total_count": 21,
+ "incomplete_results": false,
+ "items": [
+  {
+   "html_url": "https://github.com/jundot/omlx/pull/6210",
+   "id": 6861105270,
+   "number": 6210,
+   "title": "fix(mtp): skip the batched draft when no row has a draft job",
+   "user": {
+    "login": "bleugreen",
+    "type": "User"
+   },
+   "labels": [],
+   "state": "closed",
+   "locked": false,
+   "assignees": [],
+   "milestone": null,
+   "comments": 0,
+   "created_at": "2026-12-08T02:37:09Z",
+   "updated_at": "2026-12-08T06:34:27Z",
+   "closed_at": "2026-12-08T06:34:26Z",
+   "assignee": null,
+   "type": null,
+   "active_lock_reason": null,
+   "draft": false,
+   "pull_request": {
+    "html_url": "https://github.com/jundot/omlx/pull/6210",
+    "merged_at": "2026-12-08T06:34:26Z"
+   },
+   "state_reason": null
+  },
+  {
+   "html_url": "https://github.com/jundot/omlx/pull/6203",
+   "id": 6859533324,
+   "number": 6203,
+   "title": "perf(speculative): vectorize sampled draft verification across the requests of a batch",
+   "user": {
+    "login": "bleugreen",
+    "type": "User"
+   },
+   "labels": [],
+   "state": "open",
+   "locked": false,
+   "assignees": [],
+   "milestone": null,
+   "comments": 0,
+   "created_at": "2026-12-08T00:45:58Z",
+   "updated_at": "2026-12-08T00:48:18Z",
+   "closed_at": null,
+   "assignee": null,
+   "type": null,
+   "active_lock_reason": null,
+   "draft": false,
+   "pull_request": {
+    "html_url": "https://github.com/jundot/omlx/pull/6203",
+    "merged_at": null
+   },
+   "state_reason": null
+  },
+  {
+   "html_url": "https://github.com/jundot/omlx/pull/6199",
+   "id": 6858146582,
+   "number": 6199,
+   "title": "perf(qwen4): fused batched GDN verify with per-row deferred rollback",
+   "user": {
+    "login": "bleugreen",
+    "type": "User"
+   },
+   "labels": [],
+   "state": "closed",
+   "locked": false,
+   "assignees": [],
+   "milestone": null,
+   "comments": 1,
+   "created_at": "2026-12-07T23:07:43Z",
+   "updated_at": "2026-12-09T08:55:14Z",
+   "closed_at": "2026-12-09T08:51:18Z",
+   "assignee": null,
+   "type": null,
+   "active_lock_reason": null,
+   "draft": false,
+   "pull_request": {
+    "html_url": "https://github.com/jundot/omlx/pull/6199",
+    "merged_at": "2026-12-09T08:51:18Z"
+   },
+   "state_reason": null
+  },
+  {
+   "html_url": "https://github.com/jundot/omlx/pull/6042",
+   "id": 6816173409,
+   "number": 6042,
+   "title": "perf(qwen4): raise batched GDN decode cap from 16 to 64 rows",
+   "user": {
+    "login": "bleugreen",
+    "type": "User"
+   },
+   "labels": [],
+   "state": "closed",
+   "locked": false,
+   "assignees": [],
+   "milestone": null,
+   "comments": 2,
+   "created_at": "2026-12-05T19:00:48Z",
+   "updated_at": "2026-12-06T07:00:13Z",
+   "closed_at": "2026-12-06T07:00:13Z",
+   "assignee": null,
+   "type": null,
+   "active_lock_reason": null,
+   "draft": false,
+   "pull_request": {
+    "html_url": "https://github.com/jundot/omlx/pull/6042",
+    "merged_at": "2026-12-06T07:00:13Z"
+   },
+   "state_reason": null
+  },
+  {
+   "html_url": "https://github.com/jundot/omlx/pull/6041",
+   "id": 6816168646,
+   "number": 6041,
+   "title": "perf(m5): add 6-bit affine support to NAX sorted gather_qmm",
+   "user": {
+    "login": "bleugreen",
+    "type": "User"
+   },
+   "labels": [],
+   "state": "closed",
+   "locked": false,
+   "assignees": [],
+   "milestone": null,
+   "comments": 2,
+   "created_at": "2026-12-05T19:00:22Z",
+   "updated_at": "2026-12-06T06:45:51Z",
+   "closed_at": "2026-12-06T06:45:50Z",
+   "assignee": null,
+   "type": null,
+   "active_lock_reason": null,
+   "draft": false,
+   "pull_request": {
+    "html_url": "https://github.com/jundot/omlx/pull/6041",
+    "merged_at": "2026-12-06T06:45:50Z"
+   },
+   "state_reason": null
+  },
+  {
+   "html_url": "https://github.com/jundot/omlx/pull/6031",
+   "id": 6813864823,
+   "number": 6031,
+   "title": "perf(qwen4): fused hyper-connection verify above 16 rows for multi-request verify",
+   "user": {
+    "login": "bleugreen",
+    "type": "User"
+   },
+   "labels": [],
+   "state": "closed",
+   "locked": false,
+   "assignees": [],
+   "milestone": null,
+   "comments": 0,
+   "created_at": "2026-12-05T15:50:57Z",
+   "updated_at": "2026-12-06T07:14:18Z",
+   "closed_at": "2026-12-06T07:14:17Z",
+   "assignee": null,
+   "type": null,
+   "active_lock_reason": null,
+   "draft": false,
+   "pull_request": {
+    "html_url": "https://github.com/jundot/omlx/pull/6031",
+    "merged_at": "2026-12-06T07:14:17Z"
+   },
+   "state_reason": null
+  },
+  {
+   "html_url": "https://github.com/jundot/omlx/pull/5994",
+   "id": 6807278801,
+   "number": 5994,
+   "title": "perf(qwen moe): wider verify window and sorted NAX from 1 pair per expert for multi-request verify",
+   "user": {
+    "login": "bleugreen",
+    "type": "User"
+   },
+   "labels": [],
+   "state": "open",
+   "locked": false,
+   "assignees": [],
+   "milestone": null,
+   "comments": 2,
+   "created_at": "2026-12-05T05:37:26Z",
+   "updated_at": "2026-12-08T02:33:09Z",
+   "closed_at": null,
+   "assignee": null,
+   "type": null,
+   "active_lock_reason": null,
+   "draft": false,
+   "pull_request": {
+    "html_url": "https://github.com/jundot/omlx/pull/5994",
+    "merged_at": null
+   },
+   "state_reason": null
+  },
+  {
+   "html_url": "https://github.com/jundot/omlx/pull/5797",
+   "id": 6710351890,
+   "number": 5797,
+   "title": "perf(hy4): short-verify expert fusion and LayerStack for oQh affine experts",
+   "user": {
+    "login": "bleugreen",
+    "type": "User"
+   },
+   "labels": [],
+   "state": "closed",
+   "locked": false,
+   "assignees": [],
+   "milestone": null,
+   "comments": 0,
+   "created_at": "2026-12-01T01:43:24Z",
+   "updated_at": "2026-12-02T05:38:25Z",
+   "closed_at": "2026-12-02T05:38:25Z",
+   "assignee": null,
+   "type": null,
+   "active_lock_reason": null,
+   "draft": false,
+   "pull_request": {
+    "html_url": "https://github.com/jundot/omlx/pull/5797",
+    "merged_at": "2026-12-02T05:38:25Z"
+   },
+   "state_reason": null
+  },
+  {
+   "html_url": "https://github.com/jundot/omlx/pull/5793",
+   "id": 6708583269,
+   "number": 5793,
+   "title": "perf(inkling2): fused NAX expert kernel and a lower NAX switch point for batched forwards on M5",
+   "user": {
+    "login": "bleugreen",
+    "type": "User"
+   },
+   "labels": [],
+   "state": "open",
+   "locked": false,
+   "assignees": [],
+   "milestone": null,
+   "comments": 1,
+   "created_at": "2026-11-30T23:33:22Z",
+   "updated_at": "2026-12-07T00:29:45Z",
+   "closed_at": null,
+   "assignee": null,
+   "type": null,
+   "active_lock_reason": null,
+   "draft": false,
+   "pull_request": {
+    "html_url": "https://github.com/jundot/omlx/pull/5793",
+    "merged_at": null
+   },
+   "state_reason": null
+  },
+  {
+   "html_url": "https://github.com/jundot/omlx/pull/5791",
+   "id": 6706756999,
+   "number": 5791,
+   "title": "perf(inkling2): packed prefill for concurrent requests, bit-identical to single-request chunks",
+   "user": {
+    "login": "bleugreen",
+    "type": "User"
+   },
+   "labels": [],
+   "state": "open",
+   "locked": false,
+   "assignees": [],
+   "milestone": null,
+   "comments": 1,
+   "created_at": "2026-11-30T21:36:00Z",
+   "updated_at": "2026-12-05T16:50:26Z",
+   "closed_at": null,
+   "assignee": null,
+   "type": null,
+   "active_lock_reason": null,
+   "draft": false,
+   "pull_request": {
+    "html_url": "https://github.com/jundot/omlx/pull/5791",
+    "merged_at": null
+   },
+   "state_reason": null
+  },
+  {
+   "html_url": "https://github.com/jundot/omlx/pull/5780",
+   "id": 6691149419,
+   "number": 5780,
+   "title": "perf(deepseek_v41): packed prefill, ordered Engram carry reads and a quantized wo_a",
+   "user": {
+    "login": "bleugreen",
+    "type": "User"
+   },
+   "labels": [],
+   "state": "open",
+   "locked": false,
+   "assignees": [],
+   "milestone": null,
+   "comments": 3,
+   "created_at": "2026-11-30T07:25:41Z",
+   "updated_at": "2026-12-05T16:50:27Z",
+   "closed_at": null,
+   "assignee": null,
+   "type": null,
+   "active_lock_reason": null,
+   "draft": false,
+   "pull_request": {
+    "html_url": "https://github.com/jundot/omlx/pull/5780",
+    "merged_at": null
+   },
+   "state_reason": null
+  },
+  {
+   "html_url": "https://github.com/jundot/omlx/pull/5779",
+   "id": 6686424934,
+   "number": 5779,
+   "title": "perf(deepseek_v41): let a verbatim context copy fill a 16-row verify",
+   "user": {
+    "login": "bleugreen",
+    "type": "User"
+   },
+   "labels": [],
+   "state": "closed",
+   "locked": false,
+   "assignees": [],
+   "milestone": null,
+   "comments": 0,
+   "created_at": "2026-11-30T00:45:23Z",
+   "updated_at": "2026-11-30T05:52:45Z",
+   "closed_at": "2026-11-30T05:52:45Z",
+   "assignee": null,
+   "type": null,
+   "active_lock_reason": null,
+   "draft": false,
+   "pull_request": {
+    "html_url": "https://github.com/jundot/omlx/pull/5779",
+    "merged_at": "2026-11-30T05:52:45Z"
+   },
+   "state_reason": null
+  },
+  {
+   "html_url": "https://github.com/jundot/omlx/pull/5777",
+   "id": 6685548813,
+   "number": 5777,
+   "title": "perf(deepseek_v41): requests sharing a verify forward bring blocks of their own width",
+   "user": {
+    "login": "bleugreen",
+    "type": "User"
+   },
+   "labels": [],
+   "state": "open",
+   "locked": false,
+   "assignees": [],
+   "milestone": null,
+   "comments": 0,
+   "created_at": "2026-11-29T23:21:28Z",
+   "updated_at": "2026-12-08T18:50:41Z",
+   "closed_at": null,
+   "assignee": null,
+   "type": null,
+   "active_lock_reason": null,
+   "draft": false,
+   "pull_request": {
+    "html_url": "https://github.com/jundot/omlx/pull/5777",
+    "merged_at": null
+   },
+   "state_reason": null
+  },
+  {
+   "html_url": "https://github.com/jundot/omlx/pull/5766",
+   "id": 6676734586,
+   "number": 5766,
+   "title": "perf(deepseek_v41): M5 NAX decode and verify kernels, one-pass sparse attention",
+   "user": {
+    "login": "bleugreen",
+    "type": "User"
+   },
+   "labels": [],
+   "state": "closed",
+   "locked": false,
+   "assignees": [],
+   "milestone": null,
+   "comments": 0,
+   "created_at": "2026-11-29T08:43:09Z",
+   "updated_at": "2026-11-29T12:45:53Z",
+   "closed_at": "2026-11-29T12:45:53Z",
+   "assignee": null,
+   "type": null,
+   "active_lock_reason": null,
+   "draft": false,
+   "pull_request": {
+    "html_url": "https://github.com/jundot/omlx/pull/5766",
+    "merged_at": "2026-11-29T12:45:53Z"
+   },
+   "state_reason": null
+  },
+  {
+   "html_url": "https://github.com/jundot/omlx/pull/5688",
+   "id": 6638149385,
+   "number": 5688,
+   "title": "perf(deepseek_v41): verify only the drafts likely to survive (single request)",
+   "user": {
+    "login": "bleugreen",
+    "type": "User"
+   },
+   "labels": [],
+   "state": "open",
+   "locked": false,
+   "assignees": [],
+   "milestone": null,
+   "comments": 0,
+   "created_at": "2026-11-27T01:38:31Z",
+   "updated_at": "2026-12-08T18:50:41Z",
+   "closed_at": null,
+   "assignee": null,
+   "type": null,
+   "active_lock_reason": null,
+   "draft": false,
+   "pull_request": {
+    "html_url": "https://github.com/jundot/omlx/pull/5688",
+    "merged_at": null
+   },
+   "state_reason": null
+  },
+  {
+   "html_url": "https://github.com/jundot/omlx/pull/5651",
+   "id": 6607104373,
+   "number": 5651,
+   "title": "perf(deepseek_v41): batch the DSpark draft stages across requests, also when sampling",
+   "user": {
+    "login": "bleugreen",
+    "type": "User"
+   },
+   "labels": [
+    {
+     "id": 12545628350,
+     "name": "planned",
+     "color": "6f42c1",
+     "default": false,
+     "description": "Accepted and planned",
+     "archived_at": null,
+     "archived_by": null
+    }
+   ],
+   "state": "closed",
+   "locked": false,
+   "assignees": [],
+   "milestone": null,
+   "comments": 1,
+   "created_at": "2026-11-25T14:45:01Z",
+   "updated_at": "2026-11-26T03:41:06Z",
+   "closed_at": "2026-11-26T03:41:06Z",
+   "assignee": null,
+   "type": null,
+   "active_lock_reason": null,
+   "draft": false,
+   "pull_request": {
+    "html_url": "https://github.com/jundot/omlx/pull/5651",
+    "merged_at": "2026-11-26T03:41:06Z"
+   },
+   "state_reason": null
+  },
+  {
+   "html_url": "https://github.com/jundot/omlx/pull/5555",
+   "id": 6551181146,
+   "number": 5555,
+   "title": "perf(deepseek_v41): decode 2-bit affine codes two at a time through a half2",
+   "user": {
+    "login": "bleugreen",
+    "type": "User"
+   },
+   "labels": [],
+   "state": "closed",
+   "locked": false,
+   "assignees": [],
+   "milestone": null,
+   "comments": 0,
+   "created_at": "2026-11-23T02:44:53Z",
+   "updated_at": "2026-11-24T05:48:59Z",
+   "closed_at": "2026-11-24T05:48:58Z",
+   "assignee": null,
+   "type": null,
+   "active_lock_reason": null,
+   "draft": false,
+   "pull_request": {
+    "html_url": "https://github.com/jundot/omlx/pull/5555",
+    "merged_at": "2026-11-24T05:48:58Z"
+   },
+   "state_reason": null
+  },
+  {
+   "html_url": "https://github.com/jundot/omlx/pull/5549",
+   "id": 6548659862,
+   "number": 5549,
+   "title": "perf(deepseek_v41): batch the indexer across a decode batch (query projection, scoring, selection)",
+   "user": {
+    "login": "bleugreen",
+    "type": "User"
+   },
+   "labels": [],
+   "state": "closed",
+   "locked": false,
+   "assignees": [],
+   "milestone": null,
+   "comments": 0,
+   "created_at": "2026-11-22T22:31:31Z",
+   "updated_at": "2026-11-24T09:17:16Z",
+   "closed_at": "2026-11-24T09:17:15Z",
+   "assignee": null,
+   "type": null,
+   "active_lock_reason": null,
+   "draft": false,
+   "pull_request": {
+    "html_url": "https://github.com/jundot/omlx/pull/5549",
+    "merged_at": "2026-11-24T09:17:15Z"
+   },
+   "state_reason": null
+  },
+  {
+   "html_url": "https://github.com/jundot/omlx/pull/5527",
+   "id": 6539958524,
+   "number": 5527,
+   "title": "perf(deepseek_v41): default the adaptive MTP depth ceiling to the DSpark block size",
+   "user": {
+    "login": "bleugreen",
+    "type": "User"
+   },
+   "labels": [],
+   "state": "closed",
+   "locked": false,
+   "assignees": [],
+   "milestone": null,
+   "comments": 0,
+   "created_at": "2026-11-22T07:48:04Z",
+   "updated_at": "2026-11-22T17:36:48Z",
+   "closed_at": "2026-11-22T17:36:48Z",
+   "assignee": null,
+   "type": null,
+   "active_lock_reason": null,
+   "draft": false,
+   "pull_request": {
+    "html_url": "https://github.com/jundot/omlx/pull/5527",
+    "merged_at": "2026-11-22T17:36:48Z"
+   },
+   "state_reason": null
+  },
+  {
+   "html_url": "https://github.com/jundot/omlx/pull/5525",
+   "id": 6539191537,
+   "number": 5525,
+   "title": "perf(deepseek_v41): read 2/4-bit affine codes in place, 16 per lane at 2 bits",
+   "user": {
+    "login": "bleugreen",
+    "type": "User"
+   },
+   "labels": [],
+   "state": "closed",
+   "locked": false,
+   "assignees": [],
+   "milestone": null,
+   "comments": 0,
+   "created_at": "2026-11-22T06:11:27Z",
+   "updated_at": "2026-11-22T17:36:32Z",
+   "closed_at": "2026-11-22T17:36:32Z",
+   "assignee": null,
+   "type": null,
+   "active_lock_reason": null,
+   "draft": false,
+   "pull_request": {
+    "html_url": "https://github.com/jundot/omlx/pull/5525",
+    "merged_at": "2026-11-22T17:36:32Z"
+   },
+   "state_reason": null
+  },
+  {
+   "html_url": "https://github.com/jundot/omlx/pull/5395",
+   "id": 6460835713,
+   "number": 5395,
+   "title": "perf(deepseek_v4): materialize cache arrays without blocking the decode loop",
+   "user": {
+    "login": "bleugreen",
+    "type": "User"
+   },
+   "labels": [],
+   "state": "closed",
+   "locked": false,
+   "assignees": [],
+   "milestone": null,
+   "comments": 0,
+   "created_at": "2026-11-18T05:42:15Z",
+   "updated_at": "2026-11-19T15:07:27Z",
+   "closed_at": "2026-11-19T15:07:27Z",
+   "assignee": null,
+   "type": null,
+   "active_lock_reason": null,
+   "draft": false,
+   "pull_request": {
+    "html_url": "https://github.com/jundot/omlx/pull/5395",
+    "merged_at": "2026-11-19T15:07:27Z"
+   },
+   "state_reason": null
+  }
+ ],
+ "search_type": "lexical"
+}

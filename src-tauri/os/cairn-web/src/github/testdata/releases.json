@@ -1,0 +1,1264 @@
+[
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.177.3",
+  "id": 478976751,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.177.3",
+  "target_commitish": "main",
+  "name": "0.177.3",
+  "draft": false,
+  "immutable": false,
+  "prerelease": false,
+  "created_at": "2026-12-11T21:28:50Z",
+  "updated_at": "2026-12-11T23:28:18Z",
+  "published_at": "2026-12-11T23:26:08Z",
+  "assets": [
+   {
+    "id": 867725292,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2693,
+    "download_count": 110,
+    "created_at": "2026-12-11T23:28:11Z",
+    "updated_at": "2026-12-11T23:28:11Z"
+   },
+   {
+    "id": 867711189,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350875,
+    "download_count": 122,
+    "created_at": "2026-12-11T23:23:53Z",
+    "updated_at": "2026-12-11T23:23:54Z"
+   }
+  ],
+  "body": "## New Features\n\n- GPT-6.3 Astra is now the default model in the bundled catalog and is available on Amazon Bedrock and Google Vertex AI. (#67276)\n\n## Bug Fixes\n\n- Hide unsupported Persistent reasoning options on Bedrock and Vertex AI, and Fast mode on Vertex AI. (#67276)\n\n## Changelog\n\nFull Changel"
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.177.1",
+  "id": 477730322,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.177.1",
+  "target_commitish": "main",
+  "name": "0.177.1",
+  "draft": false,
+  "immutable": false,
+  "prerelease": false,
+  "created_at": "2026-12-11T02:33:28Z",
+  "updated_at": "2026-12-11T05:55:21Z",
+  "published_at": "2026-12-11T05:52:49Z",
+  "assets": [
+   {
+    "id": 863950699,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2693,
+    "download_count": 121,
+    "created_at": "2026-12-11T05:55:08Z",
+    "updated_at": "2026-12-11T05:55:09Z"
+   },
+   {
+    "id": 863937160,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350872,
+    "download_count": 111,
+    "created_at": "2026-12-11T05:50:26Z",
+    "updated_at": "2026-12-11T05:50:27Z"
+   }
+  ],
+  "body": "\n\n## Changelog\n\nFull Changelog: https://github.com/openai/codex/compare/rust-v0.177.0...rust-v0.177.1\n\n\n\n"
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.176.1",
+  "id": 477686533,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.176.1",
+  "target_commitish": "main",
+  "name": "0.176.1",
+  "draft": false,
+  "immutable": false,
+  "prerelease": false,
+  "created_at": "2026-12-11T03:04:01Z",
+  "updated_at": "2026-12-11T04:48:01Z",
+  "published_at": "2026-12-11T04:46:14Z",
+  "assets": [
+   {
+    "id": 863763409,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2693,
+    "download_count": 17,
+    "created_at": "2026-12-11T04:47:55Z",
+    "updated_at": "2026-12-11T04:47:56Z"
+   },
+   {
+    "id": 863755129,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350874,
+    "download_count": 17,
+    "created_at": "2026-12-11T04:44:50Z",
+    "updated_at": "2026-12-11T04:44:51Z"
+   }
+  ],
+  "body": "\n\n## Changelog\n\nFull Changelog: https://github.com/openai/codex/compare/rust-v0.176.0...rust-v0.176.1\n\n\n\n"
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.178.0-alpha.3",
+  "id": 477627883,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.178.0-alpha.3",
+  "target_commitish": "main",
+  "name": "0.178.0-alpha.3",
+  "draft": false,
+  "immutable": false,
+  "prerelease": true,
+  "created_at": "2026-12-11T01:38:42Z",
+  "updated_at": "2026-12-11T03:26:11Z",
+  "published_at": "2026-12-11T03:19:47Z",
+  "assets": [
+   {
+    "id": 863525147,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2757,
+    "download_count": 45,
+    "created_at": "2026-12-11T03:26:03Z",
+    "updated_at": "2026-12-11T03:26:04Z"
+   },
+   {
+    "id": 863511432,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350870,
+    "download_count": 44,
+    "created_at": "2026-12-11T03:21:30Z",
+    "updated_at": "2026-12-11T03:21:30Z"
+   }
+  ],
+  "body": "Release 0.178.0-alpha.3\n\n"
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.177.0",
+  "id": 477503919,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.177.0",
+  "target_commitish": "main",
+  "name": "0.177.0",
+  "draft": false,
+  "immutable": false,
+  "prerelease": false,
+  "created_at": "2026-12-10T22:03:52Z",
+  "updated_at": "2026-12-11T00:33:58Z",
+  "published_at": "2026-12-11T00:32:06Z",
+  "assets": [
+   {
+    "id": 863011638,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2693,
+    "download_count": 57,
+    "created_at": "2026-12-11T00:33:50Z",
+    "updated_at": "2026-12-11T00:33:51Z"
+   },
+   {
+    "id": 862998750,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350871,
+    "download_count": 75,
+    "created_at": "2026-12-11T00:29:40Z",
+    "updated_at": "2026-12-11T00:29:41Z"
+   }
+  ],
+  "body": "## New Features\n\n- Search installed ChatGPT plugins with `/plugins` in Cloud and mention them using autocomplete. (#66558, #66567, #66589)\n- Switch between conversations, side chats, and Command Center tasks while preserving live output and editor state. (#66555, #66565, #66586, #66599)\n- Use numeri",
+  "mentions_count": 15
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.178.0-alpha.2",
+  "id": 477481075,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.178.0-alpha.2",
+  "target_commitish": "main",
+  "name": "0.178.0-alpha.2",
+  "draft": false,
+  "immutable": false,
+  "prerelease": true,
+  "created_at": "2026-12-10T21:23:32Z",
+  "updated_at": "2026-12-11T00:03:17Z",
+  "published_at": "2026-12-10T23:58:17Z",
+  "assets": [
+   {
+    "id": 862914371,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2757,
+    "download_count": 15,
+    "created_at": "2026-12-11T00:03:02Z",
+    "updated_at": "2026-12-11T00:03:02Z"
+   },
+   {
+    "id": 862902783,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350875,
+    "download_count": 17,
+    "created_at": "2026-12-10T23:59:11Z",
+    "updated_at": "2026-12-10T23:59:11Z"
+   }
+  ],
+  "body": "Release 0.178.0-alpha.2\n\n"
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.178.0-alpha.1",
+  "id": 477045199,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.178.0-alpha.1",
+  "target_commitish": "main",
+  "name": "0.178.0-alpha.1",
+  "draft": false,
+  "immutable": false,
+  "prerelease": true,
+  "created_at": "2026-12-10T15:23:53Z",
+  "updated_at": "2026-12-10T17:37:29Z",
+  "published_at": "2026-12-10T17:31:44Z",
+  "assets": [
+   {
+    "id": 861502401,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2757,
+    "download_count": 18,
+    "created_at": "2026-12-10T17:37:23Z",
+    "updated_at": "2026-12-10T17:37:23Z"
+   },
+   {
+    "id": 861484959,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350870,
+    "download_count": 18,
+    "created_at": "2026-12-10T17:33:23Z",
+    "updated_at": "2026-12-10T17:33:24Z"
+   }
+  ],
+  "body": "Release 0.178.0-alpha.1\n\n"
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.177.0-alpha.7",
+  "id": 476531203,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.177.0-alpha.7",
+  "target_commitish": "main",
+  "name": "0.177.0-alpha.7",
+  "draft": false,
+  "immutable": false,
+  "prerelease": true,
+  "created_at": "2026-12-10T09:51:00Z",
+  "updated_at": "2026-12-10T11:00:49Z",
+  "published_at": "2026-12-10T10:56:12Z",
+  "assets": [
+   {
+    "id": 859964175,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2757,
+    "download_count": 17,
+    "created_at": "2026-12-10T11:00:41Z",
+    "updated_at": "2026-12-10T11:00:41Z"
+   },
+   {
+    "id": 859952172,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350870,
+    "download_count": 18,
+    "created_at": "2026-12-10T10:57:11Z",
+    "updated_at": "2026-12-10T10:57:12Z"
+   }
+  ],
+  "body": "Release 0.177.0-alpha.7\n\n"
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.177.0-alpha.6",
+  "id": 476381293,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.177.0-alpha.6",
+  "target_commitish": "main",
+  "name": "0.177.0-alpha.6",
+  "draft": false,
+  "immutable": false,
+  "prerelease": true,
+  "created_at": "2026-12-10T07:35:35Z",
+  "updated_at": "2026-12-10T08:48:59Z",
+  "published_at": "2026-12-10T08:44:07Z",
+  "assets": [
+   {
+    "id": 859479045,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2757,
+    "download_count": 13,
+    "created_at": "2026-12-10T08:48:54Z",
+    "updated_at": "2026-12-10T08:48:54Z"
+   },
+   {
+    "id": 859464584,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350872,
+    "download_count": 16,
+    "created_at": "2026-12-10T08:45:14Z",
+    "updated_at": "2026-12-10T08:45:15Z"
+   }
+  ],
+  "body": "Release 0.177.0-alpha.6\n\n"
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.177.0-alpha.5",
+  "id": 476207817,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.177.0-alpha.5",
+  "target_commitish": "main",
+  "name": "0.177.0-alpha.5",
+  "draft": false,
+  "immutable": false,
+  "prerelease": true,
+  "created_at": "2026-12-10T04:10:37Z",
+  "updated_at": "2026-12-10T05:22:29Z",
+  "published_at": "2026-12-10T05:18:30Z",
+  "assets": [
+   {
+    "id": 858816902,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2757,
+    "download_count": 12,
+    "created_at": "2026-12-10T05:22:24Z",
+    "updated_at": "2026-12-10T05:22:24Z"
+   },
+   {
+    "id": 858806497,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350871,
+    "download_count": 14,
+    "created_at": "2026-12-10T05:19:25Z",
+    "updated_at": "2026-12-10T05:19:26Z"
+   }
+  ],
+  "body": "Release 0.177.0-alpha.5\n\n"
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.177.0-alpha.4",
+  "id": 476096844,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.177.0-alpha.4",
+  "target_commitish": "main",
+  "name": "0.177.0-alpha.4",
+  "draft": false,
+  "immutable": false,
+  "prerelease": true,
+  "created_at": "2026-12-10T01:16:09Z",
+  "updated_at": "2026-12-10T02:44:29Z",
+  "published_at": "2026-12-10T02:40:24Z",
+  "assets": [
+   {
+    "id": 858346564,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2757,
+    "download_count": 11,
+    "created_at": "2026-12-10T02:44:20Z",
+    "updated_at": "2026-12-10T02:44:20Z"
+   },
+   {
+    "id": 858337095,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350869,
+    "download_count": 11,
+    "created_at": "2026-12-10T02:41:13Z",
+    "updated_at": "2026-12-10T02:41:14Z"
+   }
+  ],
+  "body": "Release 0.177.0-alpha.4\n\n"
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.177.0-alpha.2.1",
+  "id": 476214103,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.177.0-alpha.2.1",
+  "target_commitish": "main",
+  "name": "0.177.0-alpha.2.1",
+  "draft": false,
+  "immutable": false,
+  "prerelease": true,
+  "created_at": "2026-12-10T03:32:53Z",
+  "updated_at": "2026-12-10T05:34:54Z",
+  "published_at": "2026-12-10T05:27:36Z",
+  "assets": [
+   {
+    "id": 858853812,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2773,
+    "download_count": 8,
+    "created_at": "2026-12-10T05:34:44Z",
+    "updated_at": "2026-12-10T05:34:44Z"
+   },
+   {
+    "id": 858837693,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350870,
+    "download_count": 9,
+    "created_at": "2026-12-10T05:29:19Z",
+    "updated_at": "2026-12-10T05:29:19Z"
+   }
+  ],
+  "body": "Release 0.177.0-alpha.2.1\n\n"
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.175.0",
+  "id": 474571381,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.175.0",
+  "target_commitish": "main",
+  "name": "0.175.0",
+  "draft": false,
+  "immutable": false,
+  "prerelease": false,
+  "created_at": "2026-12-09T00:10:35Z",
+  "updated_at": "2026-12-09T01:56:07Z",
+  "published_at": "2026-12-09T01:53:45Z",
+  "assets": [
+   {
+    "id": 853230156,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2693,
+    "download_count": 240,
+    "created_at": "2026-12-09T01:55:56Z",
+    "updated_at": "2026-12-09T01:55:57Z"
+   },
+   {
+    "id": 853220557,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350870,
+    "download_count": 149,
+    "created_at": "2026-12-09T01:52:28Z",
+    "updated_at": "2026-12-09T01:52:29Z"
+   }
+  ],
+  "body": "## New Features\n\n- Run Cloud tasks from scripts with `codex exec --cloud`, resume existing Cloud threads, and stream results as JSON. (#65586)\n- `/diff` now shows staged, unstaged, and untracked changes across the entire worktree, even from a subdirectory. (#65094, #65211)\n- Set `tui.max_conversatio",
+  "mentions_count": 54
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.177.0-alpha.3",
+  "id": 475762740,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.177.0-alpha.3",
+  "target_commitish": "main",
+  "name": "0.177.0-alpha.3",
+  "draft": false,
+  "immutable": false,
+  "prerelease": true,
+  "created_at": "2026-12-09T17:34:27Z",
+  "updated_at": "2026-12-09T20:19:12Z",
+  "published_at": "2026-12-09T20:14:09Z",
+  "assets": [
+   {
+    "id": 857086369,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2757,
+    "download_count": 16,
+    "created_at": "2026-12-09T20:18:58Z",
+    "updated_at": "2026-12-09T20:18:58Z"
+   },
+   {
+    "id": 857071151,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350871,
+    "download_count": 17,
+    "created_at": "2026-12-09T20:15:11Z",
+    "updated_at": "2026-12-09T20:15:11Z"
+   }
+  ],
+  "body": "Release 0.177.0-alpha.3\n\n"
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.177.0-alpha.2",
+  "id": 475117575,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.177.0-alpha.2",
+  "target_commitish": "main",
+  "name": "0.177.0-alpha.2",
+  "draft": false,
+  "immutable": false,
+  "prerelease": true,
+  "created_at": "2026-12-09T10:47:36Z",
+  "updated_at": "2026-12-09T12:09:32Z",
+  "published_at": "2026-12-09T11:59:20Z",
+  "assets": [
+   {
+    "id": 855224836,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2757,
+    "download_count": 20,
+    "created_at": "2026-12-09T12:09:25Z",
+    "updated_at": "2026-12-09T12:09:25Z"
+   },
+   {
+    "id": 855194869,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350869,
+    "download_count": 20,
+    "created_at": "2026-12-09T12:01:52Z",
+    "updated_at": "2026-12-09T12:01:53Z"
+   }
+  ],
+  "body": "Release 0.177.0-alpha.2\n\n"
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.177.0-alpha.1",
+  "id": 474548591,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.177.0-alpha.1",
+  "target_commitish": "main",
+  "name": "0.177.0-alpha.1",
+  "draft": false,
+  "immutable": false,
+  "prerelease": true,
+  "created_at": "2026-12-09T00:11:40Z",
+  "updated_at": "2026-12-09T01:24:32Z",
+  "published_at": "2026-12-09T01:18:10Z",
+  "assets": [
+   {
+    "id": 853135983,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2757,
+    "download_count": 27,
+    "created_at": "2026-12-09T01:24:25Z",
+    "updated_at": "2026-12-09T01:24:25Z"
+   },
+   {
+    "id": 853119455,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350871,
+    "download_count": 30,
+    "created_at": "2026-12-09T01:19:41Z",
+    "updated_at": "2026-12-09T01:19:41Z"
+   }
+  ],
+  "body": "Release 0.177.0-alpha.1\n\n"
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.176.0-alpha.45",
+  "id": 474541364,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.176.0-alpha.45",
+  "target_commitish": "main",
+  "name": "0.176.0-alpha.45",
+  "draft": false,
+  "immutable": false,
+  "prerelease": true,
+  "created_at": "2026-12-09T00:01:37Z",
+  "updated_at": "2026-12-09T01:13:21Z",
+  "published_at": "2026-12-09T01:08:10Z",
+  "assets": [
+   {
+    "id": 853100009,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2765,
+    "download_count": 17,
+    "created_at": "2026-12-09T01:13:12Z",
+    "updated_at": "2026-12-09T01:13:13Z"
+   },
+   {
+    "id": 853088255,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350872,
+    "download_count": 18,
+    "created_at": "2026-12-09T01:09:27Z",
+    "updated_at": "2026-12-09T01:09:27Z"
+   }
+  ],
+  "body": "Release 0.176.0-alpha.45\n\n"
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.176.0-alpha.10.1",
+  "id": 475781746,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.176.0-alpha.10.1",
+  "target_commitish": "main",
+  "name": "0.176.0-alpha.10.1",
+  "draft": false,
+  "immutable": false,
+  "prerelease": true,
+  "created_at": "2026-12-09T18:01:43Z",
+  "updated_at": "2026-12-09T20:35:46Z",
+  "published_at": "2026-12-09T20:29:58Z",
+  "assets": [
+   {
+    "id": 857147634,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2781,
+    "download_count": 7,
+    "created_at": "2026-12-09T20:35:36Z",
+    "updated_at": "2026-12-09T20:35:37Z"
+   },
+   {
+    "id": 857131880,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350873,
+    "download_count": 8,
+    "created_at": "2026-12-09T20:30:55Z",
+    "updated_at": "2026-12-09T20:30:56Z"
+   }
+  ],
+  "body": "Release 0.176.0-alpha.10.1\n\n"
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.176.0-alpha.44",
+  "id": 474236761,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.176.0-alpha.44",
+  "target_commitish": "main",
+  "name": "0.176.0-alpha.44",
+  "draft": false,
+  "immutable": false,
+  "prerelease": true,
+  "created_at": "2026-12-08T17:37:44Z",
+  "updated_at": "2026-12-08T19:41:08Z",
+  "published_at": "2026-12-08T19:36:00Z",
+  "assets": [
+   {
+    "id": 852002679,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2765,
+    "download_count": 23,
+    "created_at": "2026-12-08T19:40:53Z",
+    "updated_at": "2026-12-08T19:40:54Z"
+   },
+   {
+    "id": 851986653,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350870,
+    "download_count": 23,
+    "created_at": "2026-12-08T19:36:58Z",
+    "updated_at": "2026-12-08T19:36:59Z"
+   }
+  ],
+  "body": "Release 0.176.0-alpha.44\n\n"
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.176.0-alpha.43",
+  "id": 474036020,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.176.0-alpha.43",
+  "target_commitish": "main",
+  "name": "0.176.0-alpha.43",
+  "draft": false,
+  "immutable": false,
+  "prerelease": true,
+  "created_at": "2026-12-08T15:15:52Z",
+  "updated_at": "2026-12-08T16:52:53Z",
+  "published_at": "2026-12-08T16:45:47Z",
+  "assets": [
+   {
+    "id": 851372005,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2765,
+    "download_count": 19,
+    "created_at": "2026-12-08T16:52:42Z",
+    "updated_at": "2026-12-08T16:52:43Z"
+   },
+   {
+    "id": 851352831,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350874,
+    "download_count": 19,
+    "created_at": "2026-12-08T16:47:40Z",
+    "updated_at": "2026-12-08T16:47:40Z"
+   }
+  ],
+  "body": "Release 0.176.0-alpha.43\n\n"
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.176.0-alpha.42",
+  "id": 473817463,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.176.0-alpha.42",
+  "target_commitish": "main",
+  "name": "0.176.0-alpha.42",
+  "draft": false,
+  "immutable": false,
+  "prerelease": true,
+  "created_at": "2026-12-08T12:57:16Z",
+  "updated_at": "2026-12-08T14:06:13Z",
+  "published_at": "2026-12-08T14:00:05Z",
+  "assets": [
+   {
+    "id": 850726945,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2765,
+    "download_count": 16,
+    "created_at": "2026-12-08T14:06:00Z",
+    "updated_at": "2026-12-08T14:06:00Z"
+   },
+   {
+    "id": 850709414,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350870,
+    "download_count": 16,
+    "created_at": "2026-12-08T14:01:20Z",
+    "updated_at": "2026-12-08T14:01:20Z"
+   }
+  ],
+  "body": "Release 0.176.0-alpha.42\n\n"
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.176.0-alpha.41",
+  "id": 473679453,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.176.0-alpha.41",
+  "target_commitish": "main",
+  "name": "0.176.0-alpha.41",
+  "draft": false,
+  "immutable": false,
+  "prerelease": true,
+  "created_at": "2026-12-08T10:17:36Z",
+  "updated_at": "2026-12-08T12:18:38Z",
+  "published_at": "2026-12-08T12:09:01Z",
+  "assets": [
+   {
+    "id": 850328879,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2765,
+    "download_count": 14,
+    "created_at": "2026-12-08T12:18:25Z",
+    "updated_at": "2026-12-08T12:18:25Z"
+   },
+   {
+    "id": 850300975,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350869,
+    "download_count": 15,
+    "created_at": "2026-12-08T12:11:01Z",
+    "updated_at": "2026-12-08T12:11:01Z"
+   }
+  ],
+  "body": "Release 0.176.0-alpha.41\n\n"
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.176.0-alpha.40",
+  "id": 473407523,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.176.0-alpha.40",
+  "target_commitish": "main",
+  "name": "0.176.0-alpha.40",
+  "draft": false,
+  "immutable": false,
+  "prerelease": true,
+  "created_at": "2026-12-08T06:44:35Z",
+  "updated_at": "2026-12-08T08:12:11Z",
+  "published_at": "2026-12-08T08:06:30Z",
+  "assets": [
+   {
+    "id": 849453056,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2765,
+    "download_count": 15,
+    "created_at": "2026-12-08T08:12:05Z",
+    "updated_at": "2026-12-08T08:12:05Z"
+   },
+   {
+    "id": 849438745,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350870,
+    "download_count": 19,
+    "created_at": "2026-12-08T08:08:05Z",
+    "updated_at": "2026-12-08T08:08:06Z"
+   }
+  ],
+  "body": "Release 0.176.0-alpha.40\n\n"
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.176.0-alpha.39",
+  "id": 473225260,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.176.0-alpha.39",
+  "target_commitish": "main",
+  "name": "0.176.0-alpha.39",
+  "draft": false,
+  "immutable": false,
+  "prerelease": true,
+  "created_at": "2026-12-08T02:57:12Z",
+  "updated_at": "2026-12-08T04:16:16Z",
+  "published_at": "2026-12-08T04:11:42Z",
+  "assets": [
+   {
+    "id": 848692130,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2765,
+    "download_count": 15,
+    "created_at": "2026-12-08T04:16:07Z",
+    "updated_at": "2026-12-08T04:16:08Z"
+   },
+   {
+    "id": 848681548,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350872,
+    "download_count": 18,
+    "created_at": "2026-12-08T04:12:41Z",
+    "updated_at": "2026-12-08T04:12:41Z"
+   }
+  ],
+  "body": "Release 0.176.0-alpha.39\n\n"
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.175.0-alpha.28.1",
+  "id": 474483647,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.175.0-alpha.28.1",
+  "target_commitish": "main",
+  "name": "0.175.0-alpha.28.1",
+  "draft": false,
+  "immutable": false,
+  "prerelease": true,
+  "created_at": "2026-12-08T21:22:01Z",
+  "updated_at": "2026-12-08T23:53:09Z",
+  "published_at": "2026-12-08T23:48:24Z",
+  "assets": [
+   {
+    "id": 852855290,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2781,
+    "download_count": 3,
+    "created_at": "2026-12-08T23:52:55Z",
+    "updated_at": "2026-12-08T23:52:56Z"
+   },
+   {
+    "id": 852843979,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350870,
+    "download_count": 5,
+    "created_at": "2026-12-08T23:49:13Z",
+    "updated_at": "2026-12-08T23:49:14Z"
+   }
+  ],
+  "body": "Release 0.175.0-alpha.28.1\n\n"
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.176.0-alpha.38",
+  "id": 473101357,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.176.0-alpha.38",
+  "target_commitish": "main",
+  "name": "0.176.0-alpha.38",
+  "draft": false,
+  "immutable": false,
+  "prerelease": true,
+  "created_at": "2026-12-07T23:25:08Z",
+  "updated_at": "2026-12-08T01:17:11Z",
+  "published_at": "2026-12-08T01:13:03Z",
+  "assets": [
+   {
+    "id": 848153829,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2765,
+    "download_count": 11,
+    "created_at": "2026-12-08T01:17:04Z",
+    "updated_at": "2026-12-08T01:17:04Z"
+   },
+   {
+    "id": 848143998,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350869,
+    "download_count": 13,
+    "created_at": "2026-12-08T01:13:57Z",
+    "updated_at": "2026-12-08T01:13:57Z"
+   }
+  ],
+  "body": "Release 0.176.0-alpha.38\n\n"
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.176.0-alpha.37",
+  "id": 472979722,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.176.0-alpha.37",
+  "target_commitish": "main",
+  "name": "0.176.0-alpha.37",
+  "draft": false,
+  "immutable": false,
+  "prerelease": true,
+  "created_at": "2026-12-07T21:30:31Z",
+  "updated_at": "2026-12-07T22:42:28Z",
+  "published_at": "2026-12-07T22:36:11Z",
+  "assets": [
+   {
+    "id": 847690429,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2765,
+    "download_count": 12,
+    "created_at": "2026-12-07T22:42:20Z",
+    "updated_at": "2026-12-07T22:42:21Z"
+   },
+   {
+    "id": 847676161,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350872,
+    "download_count": 13,
+    "created_at": "2026-12-07T22:37:53Z",
+    "updated_at": "2026-12-07T22:37:54Z"
+   }
+  ],
+  "body": "Release 0.176.0-alpha.37\n\n"
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.176.0-alpha.36",
+  "id": 472838877,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.176.0-alpha.36",
+  "target_commitish": "main",
+  "name": "0.176.0-alpha.36",
+  "draft": false,
+  "immutable": false,
+  "prerelease": true,
+  "created_at": "2026-12-07T19:10:46Z",
+  "updated_at": "2026-12-07T20:24:30Z",
+  "published_at": "2026-12-07T20:20:11Z",
+  "assets": [
+   {
+    "id": 847232531,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2765,
+    "download_count": 14,
+    "created_at": "2026-12-07T20:24:23Z",
+    "updated_at": "2026-12-07T20:24:23Z"
+   },
+   {
+    "id": 847221735,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350873,
+    "download_count": 14,
+    "created_at": "2026-12-07T20:21:08Z",
+    "updated_at": "2026-12-07T20:21:09Z"
+   }
+  ],
+  "body": "Release 0.176.0-alpha.36\n\n"
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.176.0-alpha.35",
+  "id": 472392939,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.176.0-alpha.35",
+  "target_commitish": "main",
+  "name": "0.176.0-alpha.35",
+  "draft": false,
+  "immutable": false,
+  "prerelease": true,
+  "created_at": "2026-12-07T13:03:48Z",
+  "updated_at": "2026-12-07T14:16:38Z",
+  "published_at": "2026-12-07T14:10:42Z",
+  "assets": [
+   {
+    "id": 845874107,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2765,
+    "download_count": 17,
+    "created_at": "2026-12-07T14:16:25Z",
+    "updated_at": "2026-12-07T14:16:25Z"
+   },
+   {
+    "id": 845857018,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350870,
+    "download_count": 17,
+    "created_at": "2026-12-07T14:12:13Z",
+    "updated_at": "2026-12-07T14:12:14Z"
+   }
+  ],
+  "body": "Release 0.176.0-alpha.35\n\n"
+ },
+ {
+  "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.176.0-alpha.34",
+  "id": 472303676,
+  "author": {
+   "login": "github-actions[bot]",
+   "type": "Bot"
+  },
+  "tag_name": "rust-v0.176.0-alpha.34",
+  "target_commitish": "main",
+  "name": "0.176.0-alpha.34",
+  "draft": false,
+  "immutable": false,
+  "prerelease": true,
+  "created_at": "2026-12-07T11:57:19Z",
+  "updated_at": "2026-12-07T13:05:51Z",
+  "published_at": "2026-12-07T13:00:12Z",
+  "assets": [
+   {
+    "id": 845599064,
+    "name": "argument-comment-lint",
+    "label": "",
+    "content_type": "application/octet-stream",
+    "state": "uploaded",
+    "size": 2765,
+    "download_count": 11,
+    "created_at": "2026-12-07T13:05:37Z",
+    "updated_at": "2026-12-07T13:05:37Z"
+   },
+   {
+    "id": 845584015,
+    "name": "argument-comment-lint-aarch64-apple-darwin.tar.gz",
+    "label": "",
+    "content_type": "application/x-gtar",
+    "state": "uploaded",
+    "size": 3350870,
+    "download_count": 11,
+    "created_at": "2026-12-07T13:01:19Z",
+    "updated_at": "2026-12-07T13:01:19Z"
+   }
+  ],
+  "body": "Release 0.176.0-alpha.34\n\n"
+ }
+]

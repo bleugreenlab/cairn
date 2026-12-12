@@ -10,9 +10,14 @@
 //!
 //! [`Mode`] is the one switch between the whole page and its main content;
 //! each consumer picks its own default.
+//!
+//! Site readers live here too: [`github`] answers GitHub's pull request,
+//! issue, listing and release pages from the site's public API, because the
+//! same content scraped as HTML is mostly site chrome.
 
 mod classify;
 mod extract;
+pub mod github;
 
 pub use classify::{page_kind, PageKind, ShellReason, NOSCRIPT_MAX_CHARS, SHELL_MAX_CHARS};
 pub use extract::{html_to_markdown, without_noise, Page};

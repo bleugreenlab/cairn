@@ -20,6 +20,13 @@
 //! worth rendering in the desktop's private webview. Pack providers never
 //! escalate: the operator chose them, and the ones that render do so on their
 //! own side. PDF targets are handled by [`super::pdf`], not here.
+//!
+//! A GitHub pull request, issue, listing or release address is answered by
+//! [`cairn_web::github`] before any provider: a provider is the operator's
+//! choice of scraper, and the reader does not scrape, it reads GitHub's own
+//! data. `?full` skips it. When the API cannot answer, the read takes the
+//! ordinary path with a line saying why above it; a private or missing
+//! repository is an `Err` naming the `gh` command a run request can use.
 
 use cairn_packs::provider::http::{self, HttpAdapter, Inputs, MarkdownFailure, ResponseMapping};
 use cairn_packs::provider::{Adapter, CredentialKind, Slot};
@@ -35,6 +42,35 @@ use crate::web_providers::{self, McpOutcome, Resolved, LIBRARY_LOCATION};
 /// `mode` reaches every path that converts HTML itself; a provider that
 /// returns its own markdown decides its own extraction.
 pub(crate) async fn read_fetch_markdown(
+    orch: &Orchestrator,
+    target: &str,
+    mode: cairn_web::Mode,
+) -> Result<String, String> {
+    let Some(address) = github_address(target, mode) else {
+        return provider_fetch(orch, target, mode).await;
+    };
+    let unavailable = match cairn_web::github::read(&address, cairn_web::github::API_BASE).await {
+        Ok(text) => return Ok(text),
+        Err(cairn_web::github::Failure::NotFound(guidance)) => return Err(guidance),
+        Err(cairn_web::github::Failure::Unavailable(line)) => line,
+    };
+    match provider_fetch(orch, target, mode).await {
+        Ok(page) => Ok(format!("{unavailable}\n\n{page}")),
+        Err(error) => Err(format!("{unavailable}\n{error}")),
+    }
+}
+
+/// The GitHub reader's address for `target`, unless the read asked for the
+/// whole page.
+fn github_address(target: &str, mode: cairn_web::Mode) -> Option<cairn_web::github::Address> {
+    match mode {
+        cairn_web::Mode::Main => cairn_web::github::Address::parse(target),
+        cairn_web::Mode::Full => None,
+    }
+}
+
+/// The page path: the selected provider, or the built-in fetch.
+async fn provider_fetch(
     orch: &Orchestrator,
     target: &str,
     mode: cairn_web::Mode,
@@ -396,6 +432,15 @@ mod tests {
             }
         }
         case
+    }
+
+    /// `?full` means the page, so it is the way past the GitHub reader.
+    #[test]
+    fn a_full_read_of_a_github_address_takes_the_page_path() {
+        let pull = "https://github.com/jundot/omlx/pull/5777";
+        assert!(github_address(pull, cairn_web::Mode::Main).is_some());
+        assert!(github_address(pull, cairn_web::Mode::Full).is_none());
+        assert!(github_address("https://example.com/pull/1", cairn_web::Mode::Main).is_none());
     }
 
     /// What an agent read from each captured response before the port is what

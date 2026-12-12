@@ -2,7 +2,7 @@
 name = "cairn-web"
 version.workspace = true
 edition = "2021"
-description = "Cairn's page-to-markdown pipeline: the plain HTTP fetch, content-type gating, PDF text, main-content extraction and HTML to markdown"
+description = "Cairn's page-to-markdown pipeline: the plain HTTP fetch, content-type gating, PDF text, main-content extraction, HTML to markdown, and site readers that answer from a site's public API"
 license = "BUSL-1.1"
 
 # Pure pipeline: no Tauri, no orchestrator, no configuration or credentials.
@@ -10,9 +10,18 @@ license = "BUSL-1.1"
 # the built-in fetch, the shared browser's read and a rendered fetch share.
 [dependencies]
 cairn-tls = { path = "../cairn-tls" }
+# The GitHub reader's rate-limit reset, shown in local time.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # A Rust port of Mozilla Readability: picks a page's main content before
 # conversion. Its `dom_query` re-export is the DOM the extraction edits.
 dom_smoothie = "0.20"
 htmd = "0.5"
 pdf-extract = "0.12"
+percent-encoding = "2"
 reqwest = { version = "0.12", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+url = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }

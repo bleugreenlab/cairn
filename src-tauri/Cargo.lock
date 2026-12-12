@@ -1748,10 +1748,16 @@ name = "cairn-web"
 version = "0.14.0"
 dependencies = [
  "cairn-tls",
+ "chrono",
  "dom_smoothie",
  "htmd",
  "pdf-extract",
+ "percent-encoding",
  "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
 ]
 
 [[package]]
