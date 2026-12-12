@@ -37,8 +37,8 @@ pub(crate) const REQUESTS_CONTRACT: ResourceContract = ResourceContract {
             KeySpec::new("rotate", KeyType::Bool, "secret_slot: replace a filled slot's value (default false: a filled, matching slot is reported as it is)"),
             KeySpec::new("waiting", KeyType::Array(&KeyType::Str), "canonical issue or thread URIs; defaults to your issue or thread"),
             KeySpec::new("wait", KeyType::Bool, "whether this call holds for the outcome; default true for fenced_command"),
-            KeySpec::new("target", KeyType::Str, "rebuild and lift_drain only: kind-specific target"),
-            KeySpec::new("requirements", KeyType::Object, "{commits:[...]} for rebuild")
+            KeySpec::new("target", KeyType::Str, "lift_drain only: the canonical executor URI (cairn://executors/<name>)"),
+            KeySpec::new("requirements", KeyType::Object, "rebuild: {commits:[...]}, up to 100 commits on main the build must contain, each a full id, a unique prefix (the 12-character id Cairn prints), or any revision vcs/* to= accepts (a branch, a node URI); stored as full ids. Omitted, main as it is now")
                 .with_nested(&[KeySpec::new("commits", KeyType::Array(&KeyType::Str), "")], true),
         ],
         label: "file or join an operator request",

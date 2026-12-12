@@ -138,6 +138,30 @@ async fn ancestry_reports_fork_point_containment_and_both_counts() {
     assert!(!capped.behind.capped);
 }
 
+/// The candidates an ambiguous prefix could mean are every visible commit
+/// under it, in either case.
+#[tokio::test]
+async fn commits_with_prefix_names_every_visible_commit_under_it() {
+    let f = fixture().await;
+    let path = f.dir.path();
+    let (shown, total) = commits_with_prefix(path, &f.c2[..12].to_ascii_uppercase(), 5, LIMIT)
+        .await
+        .unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(shown[0].commit_id, f.c2);
+    assert_eq!(shown[0].subject(), "c2: rewrite half of a");
+    let known = [&f.c0, &f.c1, &f.c2, &f.f1, &f.f2, &f.merge];
+    for id in known {
+        let prefix = &id[..1];
+        let (shown, total) = commits_with_prefix(path, prefix, 20, LIMIT).await.unwrap();
+        assert_eq!(total, shown.len());
+        assert!(shown.iter().all(|info| info.commit_id.starts_with(prefix)));
+        for expected in known.iter().filter(|known| known.starts_with(prefix)) {
+            assert!(shown.iter().any(|info| &&info.commit_id == expected));
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_unknown_commit_is_an_error_not_a_panic() {
     let f = fixture().await;

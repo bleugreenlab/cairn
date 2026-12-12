@@ -136,6 +136,17 @@ impl SourceStore for FixedSource {
             main_commit: commit('b'),
         })
     }
+    async fn resolve_commit(
+        &self,
+        _: &Orchestrator,
+        _: &Source,
+        revision: &str,
+    ) -> Result<String, CommitRefusal> {
+        [commit('a'), commit('b'), commit('c')]
+            .into_iter()
+            .find(|known| known.starts_with(revision))
+            .ok_or_else(|| CommitRefusal::Unresolvable(format!("unknown commit {revision}")))
+    }
     async fn contains(
         &self,
         _: &Orchestrator,

@@ -34,7 +34,8 @@ use crate::orchestrator::Orchestrator;
 use crate::security::Sanitizer;
 use crate::storage::RowExt;
 use crate::threads::headlines;
-use registry::{ActorFacts, ConsumerReport, RequestConsumer};
+use cairn_common::adjustment::Adjustment;
+use registry::{ActorFacts, CommitRefusal, ConsumerReport, RequestConsumer};
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
@@ -360,6 +361,102 @@ fn commit_id(commit: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
+/// The most commits one rebuild filing may require.
+const MAX_REQUIRED_COMMITS: usize = 100;
+
+const RESOLVED_COMMIT: &str =
+    "a rebuild stores each required commit as the full id its revision named on main when filed";
+
+/// How many of an ambiguous prefix's candidates a refusal lists.
+const CANDIDATES_LISTED: usize = 5;
+
+/// A rebuild's required commits as the full ids they name now, each reachable
+/// on `main`, with one adjustment for every entry not written as that full
+/// id. Each entry goes through the consumer's resolver, so a prefix, a branch
+/// or a node URI means what `vcs/*` would read it as, and is frozen at filing:
+/// a later commit sharing a prefix cannot change what was required.
+async fn resolve_required_commits(
+    orch: &Orchestrator,
+    adapter: &dyn RequestConsumer,
+    main: &str,
+    entries: &[String],
+) -> Result<(Vec<String>, Vec<Adjustment>), String> {
+    if entries.len() > MAX_REQUIRED_COMMITS {
+        return Err(format!(
+            "rebuild requirements.commits names {} commits; at most {MAX_REQUIRED_COMMITS} may be required",
+            entries.len()
+        ));
+    }
+    let mut resolved = Vec::with_capacity(entries.len());
+    let mut adjustments = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let location = format!("requirements.commits[{index}]");
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return Err(format!(
+                "rebuild `{location}` is empty; name a commit on main by its id, a prefix of it, or a branch"
+            ));
+        }
+        // Hex is case-free; a branch name is not, so only an id is lowercased.
+        let revision = if trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            trimmed.to_ascii_lowercase()
+        } else {
+            trimmed.to_string()
+        };
+        let commit = adapter
+            .resolve_commit(orch, &revision)
+            .await
+            .map_err(|refusal| match refusal {
+                CommitRefusal::Ambiguous { candidates, total } => {
+                    let listed = candidates
+                        .iter()
+                        .take(CANDIDATES_LISTED)
+                        .map(|(id, subject)| format!("{} \"{subject}\"", short_id(id)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let unlisted = total.saturating_sub(candidates.len().min(CANDIDATES_LISTED));
+                    let more = if unlisted > 0 {
+                        format!(" and {unlisted} more")
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "rebuild `{location}` `{entry}` is a prefix {total} commits share: {listed}{more}; name one with more characters"
+                    )
+                }
+                CommitRefusal::Unresolvable(why) => {
+                    format!("rebuild `{location}` `{entry}` names no commit: {why}")
+                }
+            })?;
+        adapter
+            .contains_commits(orch, main, std::slice::from_ref(&commit))
+            .await
+            .map_err(|why| {
+                format!(
+                    "rebuild refuses unlanded requirement `{location}` `{entry}`: commit {commit} exists but is not reachable on main ({}); a rebuild builds main, so it can require only a landed commit ({why})",
+                    short_id(main)
+                )
+            })?;
+        if commit != *entry {
+            adjustments.push(Adjustment::new(
+                location,
+                format!("`{entry}`"),
+                format!("`{commit}`"),
+                RESOLVED_COMMIT,
+            ));
+        }
+        resolved.push(commit);
+    }
+    resolved.sort();
+    resolved.dedup();
+    Ok((resolved, adjustments))
+}
+
+/// The 12-character form Cairn prints a commit id in.
+fn short_id(id: &str) -> &str {
+    id.get(..12).unwrap_or(id)
+}
+
 fn required_text<'a>(value: &'a Option<String>, name: &str) -> Result<&'a str, String> {
     value
         .as_deref()
@@ -489,6 +586,7 @@ pub(crate) async fn file_for(
                     created: false,
                     origin_uri,
                     wake_destination,
+                    adjustments: Vec::new(),
                 });
             }
             Some(slot)
@@ -506,7 +604,18 @@ pub(crate) async fn file_for(
     };
     let facts = adapter.facts(orch, None, target_text.as_deref()).await?;
     let install = orch.anon_device_manager.device_id();
-    let mut explicit_requirements = input.requirements.clone();
+    let mut requirements = input.requirements;
+    let mut adjustments = Vec::new();
+    // Resolved before the filing identity is taken, so a prefix and the full
+    // id it names are one filing.
+    if input.kind == RequestKind::Rebuild && !requirements.commits.is_empty() {
+        let main = required_text(&facts.main_commit, "main commit")?;
+        let (commits, adjusted) =
+            resolve_required_commits(orch, adapter.as_ref(), main, &requirements.commits).await?;
+        requirements.commits = commits;
+        adjustments = adjusted;
+    }
+    let mut explicit_requirements = requirements.clone();
     explicit_requirements.commits.sort();
     explicit_requirements.commits.dedup();
     let filing = match &slot {
@@ -532,10 +641,10 @@ pub(crate) async fn file_for(
                 created: false,
                 origin_uri,
                 wake_destination,
+                adjustments,
             });
         }
     }
-    let mut requirements = input.requirements;
     let (target, identity, key, minimum, mut normalized) = match input.kind {
         RequestKind::Rebuild => {
             if target_text.is_some() {
@@ -543,28 +652,13 @@ pub(crate) async fn file_for(
                     "rebuild has no target; use requirements.commits for verification".into(),
                 );
             }
+            // A bare rebuild requires main as it is now; named commits were
+            // resolved and checked against main above.
             if requirements.commits.is_empty() {
                 requirements
                     .commits
                     .push(required_text(&facts.main_commit, "main commit")?.to_string());
             }
-            if requirements.commits.len() > 100
-                || !requirements.commits.iter().all(|commit| commit_id(commit))
-            {
-                return Err("rebuild requirements.commits must contain at most 100 full lowercase commit ids already reachable on main".into());
-            }
-            requirements.commits.sort();
-            requirements.commits.dedup();
-            let main = required_text(&facts.main_commit, "main commit")?;
-            adapter
-                .contains_commits(orch, main, &requirements.commits)
-                .await
-                .map_err(|error| {
-                    format!(
-                        "rebuild refuses unlanded requirements [{}]: {error}",
-                        requirements.commits.join(", ")
-                    )
-                })?;
             (
                 None,
                 install.clone(),
@@ -669,6 +763,7 @@ pub(crate) async fn file_for(
     // A concurrent join invalidates this refresh rather than letting older
     // actor facts describe the newer card.
     filed.request = require_request(orch, &filed.request.id).await?;
+    filed.adjustments = adjustments;
     Ok(filed)
 }
 

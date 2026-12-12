@@ -356,6 +356,52 @@ pub async fn contains(
     .await
 }
 
+/// The visible commits whose ids begin with `prefix`, so a caller whose
+/// resolver found the prefix ambiguous can name what it could mean: up to
+/// `shown` of them in walk order (newest first), with how many match in all.
+/// Hidden commits are not walked; the resolver's ambiguity can include them.
+pub async fn commits_with_prefix(
+    repository_path: &Path,
+    prefix: &str,
+    shown: usize,
+    limit: Duration,
+) -> Result<(Vec<CommitInfo>, usize), HistoryError> {
+    let prefix = prefix.trim().to_ascii_lowercase();
+    with_repo(repository_path, move |repo| async move {
+        let started = Instant::now();
+        if prefix.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let heads: Vec<CommitId> = repo.view().heads().iter().cloned().collect();
+        let revset = ResolvedRevsetExpression::commits(heads)
+            .ancestors()
+            .minus(&ResolvedRevsetExpression::root())
+            .evaluate(repo.as_ref())
+            .map_err(repository_error)?;
+        let mut stream = revset.stream();
+        let mut matched = Vec::new();
+        let mut total = 0;
+        let mut walked = 0usize;
+        while let Some(item) = stream.next().await {
+            let id = item.map_err(repository_error)?;
+            walked += 1;
+            if walked.is_multiple_of(4096) {
+                check_deadline(started, limit)?;
+            }
+            if !id.hex().starts_with(&prefix) {
+                continue;
+            }
+            total += 1;
+            if matched.len() < shown {
+                let commit = repo.store().get_commit(&id).map_err(repository_error)?;
+                matched.push(CommitInfo::of(&commit));
+            }
+        }
+        Ok((matched, total))
+    })
+    .await
+}
+
 /// Count `::include ~ ::exclude`, stopping at `cap`.
 async fn count_exclusive(
     repo: &dyn Repo,

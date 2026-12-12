@@ -96,6 +96,12 @@ pub fn split_filing(payload: &Value) -> Result<ParsedFiling, String> {
     })
 }
 
+/// The adjustments the payload was parsed with, then those the filing path
+/// made while resolving it.
+fn all_adjustments(filed: &FiledOperatorRequest, parsed: &[Adjustment]) -> Vec<Adjustment> {
+    parsed.iter().chain(&filed.adjustments).cloned().collect()
+}
+
 /// The applied-change summary for a filing, waiting or not, with each
 /// adjustment its payload was read with on the lines after it.
 pub fn filed_summary(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -> String {
@@ -105,7 +111,7 @@ pub fn filed_summary(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -
             if filed.created { "Filed" } else { "Joined" },
             filed.request.uri
         ),
-        adjustments,
+        &all_adjustments(filed, adjustments),
     )
 }
 
@@ -181,7 +187,10 @@ pub fn filed_reply(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -> 
         ),
         _ => format!("it has already settled; read {uri} for its outcome."),
     };
-    let text = cairn_common::adjustment::with_summary(format!("{head}: {body}"), adjustments);
+    let text = cairn_common::adjustment::with_summary(
+        format!("{head}: {body}"),
+        &all_adjustments(filed, adjustments),
+    );
     let mut data = request_data(request);
     data["joined"] = Value::Bool(!filed.created);
     (text, data)

@@ -15,6 +15,20 @@ fn commit(letter: char) -> String {
     letter.to_string().repeat(40)
 }
 
+/// The commit the harness thread's verbatim filing named by its printed id.
+const PRINTED: &str = "93c7ec699fc2";
+fn printed_commit() -> String {
+    format!("{PRINTED}{}", "d".repeat(28))
+}
+/// Two commits off main that share the prefix `abcdef`.
+fn shared(digit: char) -> String {
+    format!("abcdef{}", digit.to_string().repeat(34))
+}
+/// Main's linear history, oldest first; main itself is `b`.
+fn history() -> [String; 4] {
+    [commit('a'), printed_commit(), commit('b'), commit('c')]
+}
+
 /// Only this cfg(test) module registers simulated physical actors.
 struct TestConsumer {
     kind: RequestKind,
@@ -104,8 +118,8 @@ impl RequestConsumer for TestConsumer {
         candidate: &str,
         required: &[String],
     ) -> Result<(), String> {
-        // A deterministic three-commit linear history: a <- b <- c.
-        let history = [commit('a'), commit('b'), commit('c')];
+        // A deterministic linear history: a <- printed <- b <- c.
+        let history = history();
         let tip = history
             .iter()
             .position(|c| c == candidate)
@@ -116,6 +130,35 @@ impl RequestConsumer for TestConsumer {
             }
         }
         Ok(())
+    }
+    /// Prefix resolution over the history and two off-main commits that share
+    /// a prefix; `main` names main's commit.
+    async fn resolve_commit(
+        &self,
+        _: &Orchestrator,
+        revision: &str,
+    ) -> Result<String, CommitRefusal> {
+        if revision == "main" {
+            return Ok(self.facts.lock().unwrap().main_commit.clone().unwrap());
+        }
+        let matching: Vec<String> = history()
+            .into_iter()
+            .chain([shared('0'), shared('1')])
+            .filter(|id| id.starts_with(revision))
+            .collect();
+        match matching.as_slice() {
+            [] => Err(CommitRefusal::Unresolvable(format!(
+                "Could not resolve branch ref '{revision}' to a commit"
+            ))),
+            [one] => Ok(one.clone()),
+            many => Err(CommitRefusal::Ambiguous {
+                candidates: many
+                    .iter()
+                    .map(|id| (id.clone(), format!("subject {}", &id[..7])))
+                    .collect(),
+                total: many.len(),
+            }),
+        }
     }
     async fn executor_target(&self, _: &Orchestrator, uri: &str) -> Result<ExecutorTarget, String> {
         if uri != "cairn://executors/machine" {
@@ -637,6 +680,115 @@ async fn rebuild_requirements_are_fixed_and_unlanded_commits_are_refused() {
             .commits,
         vec![commit('b')]
     );
+}
+
+/// The harness thread's filing of 2026-12-11, verbatim: a rebuild naming a
+/// merged commit by the 12-character id Cairn prints is filed with the full
+/// id stored, and the reply says what the entry became.
+#[tokio::test]
+async fn a_printed_commit_id_is_stored_as_its_full_id_and_the_reply_says_so() {
+    let orch = fixture().await;
+    register(&orch, RequestKind::Rebuild);
+    let parsed = wait::split_filing(&json!({
+        "kind": "rebuild",
+        "requirements": {"commits": [PRINTED]},
+        "rationale": "make the merged fix live",
+    }))
+    .unwrap();
+    let filed = file(&orch, &callback("run"), parsed.input).await.unwrap();
+    let stored = get(&orch, &filed.request.id).await.unwrap().unwrap();
+    assert_eq!(
+        stored.requesters[0].requirements.commits,
+        vec![printed_commit()]
+    );
+    let (text, _) = wait::filed_reply(&filed, &parsed.adjustments);
+    assert!(
+        text.contains(&format!(
+            "Adjusted: `requirements.commits[0]` `{PRINTED}` \u{2192} `{}`",
+            printed_commit()
+        )),
+        "{text}"
+    );
+
+    // Uppercase hex is an id, lowercased; a branch is any revision vcs/*
+    // reads. A full lowercase id needs no adjustment.
+    let orch = fixture().await;
+    register(&orch, RequestKind::Rebuild);
+    let mut ask = input(RequestKind::Rebuild, None, "other forms");
+    ask.requirements.commits = vec![PRINTED.to_uppercase(), "main".into(), commit('a')];
+    let filed = file(&orch, &callback("run"), ask).await.unwrap();
+    let stored = get(&orch, &filed.request.id).await.unwrap().unwrap();
+    assert_eq!(
+        stored.requesters[0].requirements.commits,
+        vec![printed_commit(), commit('a'), commit('b')]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+    );
+    let entries: Vec<&str> = filed
+        .adjustments
+        .iter()
+        .map(|adjustment| adjustment.location.as_str())
+        .collect();
+    assert_eq!(
+        entries,
+        ["requirements.commits[0]", "requirements.commits[1]"]
+    );
+}
+
+/// What a rebuild requirement still cannot be, each refusal naming the entry,
+/// and nothing filed.
+#[tokio::test]
+async fn a_rebuild_requirement_that_is_not_one_commit_on_main_is_refused_by_entry() {
+    let orch = fixture().await;
+    register(&orch, RequestKind::Rebuild);
+    let refusal = |commits: Vec<String>| {
+        let orch = &orch;
+        async move {
+            let mut ask = input(RequestKind::Rebuild, None, "refused");
+            ask.requirements.commits = commits;
+            file(orch, &callback("run"), ask).await.unwrap_err()
+        }
+    };
+
+    let ambiguous = refusal(vec![commit('a'), "abcdef".into()]).await;
+    for expected in [
+        "`requirements.commits[1]` `abcdef`",
+        "2 commits share",
+        &shared('0')[..12],
+        &shared('1')[..12],
+        "\"subject abcdef0\"",
+    ] {
+        assert!(ambiguous.contains(expected), "{expected}: {ambiguous}");
+    }
+
+    let absent = refusal(vec!["deadbeefdead".into()]).await;
+    assert!(
+        absent.contains("`requirements.commits[0]` `deadbeefdead` names no commit"),
+        "{absent}"
+    );
+
+    let unlanded = refusal(vec![commit('c')[..12].to_string()]).await;
+    assert!(
+        unlanded.contains(&format!(
+            "`requirements.commits[0]` `{}`: commit {} exists but is not reachable on main",
+            &commit('c')[..12],
+            commit('c')
+        )),
+        "{unlanded}"
+    );
+
+    let too_many = refusal(vec![commit('a'); 101]).await;
+    assert!(
+        too_many.contains("names 101 commits; at most 100"),
+        "{too_many}"
+    );
+
+    assert!(list(&orch, RequestFilter::default(), None)
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 /// Request 64 (2026-12-08): a rebuild card filed overnight kept its 17-hour-old
@@ -3195,6 +3347,7 @@ mod fenced_command_acceptance {
             created: true,
             origin_uri: filer.uri,
             wake_destination: filer.home.clone(),
+            adjustments: Vec::new(),
         };
         let (text, data) = wait::filed_reply(&filed, &[]);
         let uri = &filed.request.uri;

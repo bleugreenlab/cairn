@@ -78,6 +78,21 @@ pub(crate) struct ExecutorTarget {
     pub drain_key: String,
 }
 
+/// Why a revision a request names could not be taken as one commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CommitRefusal {
+    /// A prefix several commits share: up to a few of them as (full id,
+    /// subject), and how many share it in all. Only the macOS rebuild
+    /// consumer's resolver constructs it; filing reads it on every platform.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Ambiguous {
+        candidates: Vec<(String, String)>,
+        total: usize,
+    },
+    /// The revision names no commit in the store, with the resolver's reason.
+    Unresolvable(String),
+}
+
 /// A report is checked by the consumer against decisive physical evidence
 /// before the primitive persists an outcome. It is not an agent JSON patch.
 pub(crate) struct ConsumerReport {
@@ -123,6 +138,20 @@ pub(crate) trait RequestConsumer: Send + Sync {
         candidate: &str,
         required: &[String],
     ) -> Result<(), String>;
+    /// The full commit id `revision` names now in the store requests of this
+    /// kind are judged against, by the resolver `?branch=` and `vcs/*` use: a
+    /// full id, an unambiguous prefix, a branch or a node URI. Only a kind
+    /// that takes commits overrides it.
+    async fn resolve_commit(
+        &self,
+        _orch: &Orchestrator,
+        _revision: &str,
+    ) -> Result<String, CommitRefusal> {
+        Err(CommitRefusal::Unresolvable(format!(
+            "{} takes no commits",
+            self.kind()
+        )))
+    }
     async fn executor_target(
         &self,
         orch: &Orchestrator,

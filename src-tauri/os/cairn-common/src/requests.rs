@@ -871,6 +871,10 @@ pub struct FiledOperatorRequest {
     /// Where the request's outcome wakes the filer.
     #[serde(default)]
     pub wake_destination: String,
+    /// What the filing path read differently from how it was written (a
+    /// rebuild requirement resolved to its full id), for the filer's reply.
+    #[serde(skip)]
+    pub adjustments: Vec<crate::adjustment::Adjustment>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestOutbox {
