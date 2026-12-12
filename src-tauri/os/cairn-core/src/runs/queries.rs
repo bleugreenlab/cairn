@@ -259,6 +259,16 @@ pub fn resume_jobs_interrupted_by_restart(
     orch: &crate::orchestrator::Orchestrator,
     boot_at: i64,
 ) -> RestartResumeSummary {
+    if orch.startup_readiness.is_ready() {
+        let recovery = orch.clone();
+        if let Err(error) = crate::storage::run_db_blocking(move || async move {
+            crate::mcp::handlers::permission::recover_batch_permission_answers(&recovery, boot_at)
+                .await
+                .map_err(|error| error.to_string())
+        }) {
+            log::warn!("Could not recover recorded batch permission answers: {error}");
+        }
+    }
     let summary = restart_resume_pass(orch, boot_at);
     launch_installed_replacements(orch);
     orch.mark_restart_resume_pass_over();

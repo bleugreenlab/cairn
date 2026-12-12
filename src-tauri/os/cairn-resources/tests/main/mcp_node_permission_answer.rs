@@ -874,6 +874,99 @@ const THREAD_FILED: Filing = Filing {
     creator_job: Some("other-job"),
 };
 
+/// Exercise the resource boundary at the point where a batch has already
+/// suspended and released its inline waiter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parent_thread_permission_patch_continues_a_parked_batch_with_its_denial() {
+    const PARENT: &str = "cairn://p/tpa/other";
+    const NOTE: &str = "Write it under $TMPDIR instead.";
+    let (temp, db) = common::migrated_db().await;
+    let db = Arc::new(db);
+    insert_filed_permission_fixture(&db, None, THREAD_FILED).await;
+    fixture_sql(
+        &db,
+        r#"UPDATE sessions SET status = 'open', backend_id = 'handle-1' WHERE id = 'session-1';
+         INSERT INTO turns (id, session_id, run_id, job_id, sequence, state, yield_reason,
+                            start_reason, created_at, updated_at)
+         VALUES ('turn-pred', 'session-1', 'run-1', 'job-1', 1, 'yielded', 'permission',
+                 'user_message', 1, 1);
+         UPDATE jobs SET current_turn_id = 'turn-pred' WHERE id = 'job-1';
+         UPDATE permission_requests SET turn_id = 'turn-pred', tool_name = 'run',
+            tool_input = json_set(tool_input, '$.verb', 'run', '$.request.tool', 'run',
+                                  '$.request.payload', json('{"commands":[{"command":"echo test"}]}'))
+         WHERE id = 'perm-row-1'"#,
+    )
+    .await;
+    let orch = orchestrator(&temp, db.clone());
+    let delivered = common::register_recording_process(&orch, "run-1", "session-1");
+    orch.process_state.transition_to_warm("run-1");
+
+    let reply = handle_write(
+        &orch,
+        &change_request_as(
+            "run-other",
+            permission_patch(
+                "cairn://p/tpa/1/1/builder/permissions/perm-1",
+                json!({"decision": "deny", "message": NOTE}),
+            ),
+        ),
+    )
+    .await;
+    assert_eq!(perm_status(&db).await.as_deref(), Some("denied"), "{reply}");
+    assert_resolution_actor(&db, "perm-row-1", PARENT, "run-other").await;
+
+    let response = db
+        .query_one(
+            "SELECT response FROM permission_requests WHERE id = 'perm-row-1'
+             AND resolution_surface = 'resource_patch' AND resume_error IS NULL",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap();
+    let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(response["message"], NOTE);
+    assert_eq!(response["deniedBy"], PARENT);
+
+    let results = db
+        .query_all(
+            "SELECT turn_id, data FROM events WHERE run_id = 'run-1'
+             AND event_type = 'tool_result' AND json_extract(data, '$.toolUseId') = 'toolu-perm'",
+            (),
+            |row| Ok((row.text(0)?, row.text(1)?)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0].0, "turn-pred");
+    let result: serde_json::Value = serde_json::from_str(&results[0].1).unwrap();
+    assert_eq!(result["isError"], true);
+    let content = result["toolResult"].as_str().unwrap();
+    assert!(
+        content.contains(NOTE) && content.contains(PARENT),
+        "{content}"
+    );
+
+    let successors = db
+        .query_all(
+            "SELECT id, state, run_id FROM turns WHERE predecessor_id = 'turn-pred'",
+            (),
+            |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(successors.len(), 1, "{successors:?}");
+    let (turn, state, run) = &successors[0];
+    assert_eq!(state, "running");
+    assert_eq!(run, "run-1");
+    assert_eq!(
+        orch.process_state.get_current_turn_id("run-1").as_deref(),
+        Some(turn.as_str())
+    );
+    let prompt = String::from_utf8_lossy(&delivered.lock().unwrap()).into_owned();
+    assert!(prompt.contains(NOTE) && prompt.contains(PARENT), "{prompt}");
+}
+
 #[tokio::test]
 async fn unrelated_thread_cannot_answer_even_with_forged_parent_payload_then_parent_can_deny() {
     let (temp, db) = common::migrated_db().await;

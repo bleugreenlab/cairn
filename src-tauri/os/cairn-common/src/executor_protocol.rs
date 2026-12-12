@@ -11409,6 +11409,13 @@ pub struct LearnedResourceEstimate {
 /// consumer's withdrawal before granting an outstanding offer. It answers a
 /// withdrawn offer with the existing Lost response; no executor reads a new
 /// frame or field, so older executors handle this runner's replies unchanged.
+///
+/// cairn/9123 does not move the number. [`RunnerCallback::SandboxDenied`]
+/// carries the optional stream ID of the denied item. An older runner ignores
+/// it. An older executor omits it: an inline approval still answers the
+/// waiting executor, and a new runner can correlate a parked one-item call.
+/// A parked multi-item call cannot be replayed without the ID. No existing
+/// field changes meaning.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 199;
 
 /// The version `build.rs` derived from the paragraphs above
@@ -32638,6 +32645,9 @@ pub struct SandboxDenialEvidence {
 pub enum RunnerCallback {
     SandboxDenied {
         runner_context_id: String,
+        /// The denied item in the originating run batch; absent on older executors.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream_id: Option<String>,
         command: String,
         cwd: String,
         denial: SandboxDenial,
@@ -34125,6 +34135,7 @@ mod tests {
                 correlation_id: "denial".into(),
                 callback: RunnerCallback::SandboxDenied {
                     runner_context_id: "ctx".into(),
+                    stream_id: Some("tool:1".into()),
                     command: "touch /outside".into(),
                     cwd: "/tmp/worktree".into(),
                     denial: SandboxDenial::Path("/outside".into()),

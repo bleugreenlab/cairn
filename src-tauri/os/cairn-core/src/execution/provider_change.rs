@@ -153,7 +153,11 @@ pub async fn apply_for_job(
     // failure is reported but not returned: the edit did happen, and saying it
     // failed would send the operator to repair state that is already correct.
     if let Some(run_id) = active_run_id.as_deref() {
-        crate::orchestrator::lifecycle::stop_active_turn_for_run(orch, run_id, true);
+        crate::orchestrator::lifecycle::stop_active_turn_for_run(
+            orch,
+            run_id,
+            crate::orchestrator::lifecycle::ExternalStop::ProviderChange,
+        );
         if let Err(error) = crate::orchestrator::lifecycle::kill_session_with_reason(
             orch,
             run_id,

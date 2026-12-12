@@ -235,6 +235,16 @@ pub fn register_recording_process(
     run_id: &str,
     session_id: &str,
 ) -> Arc<std::sync::Mutex<Vec<u8>>> {
+    register_recording_process_for_job(orch, run_id, session_id, "job-1")
+}
+
+/// [`register_recording_process`] for a run owned by `job_id`.
+pub fn register_recording_process_for_job(
+    orch: &Orchestrator,
+    run_id: &str,
+    session_id: &str,
+    job_id: &str,
+) -> Arc<std::sync::Mutex<Vec<u8>>> {
     let delivered = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut processes = orch.process_state.processes.lock().unwrap();
     let handle = cairn_core::internal::agent_process::process::RunHandle::new(
@@ -245,7 +255,7 @@ pub fn register_recording_process(
             ))),
         ))),
         Some(session_id.to_string()),
-        Some("job-1".to_string()),
+        Some(job_id.to_string()),
     );
     processes.register(run_id.to_string(), handle);
     delivered
@@ -293,7 +303,62 @@ pub fn attach_test_executor(orch: &Orchestrator) {
         true,
         "test-executor",
         Vec::new(),
-        AdmissionLimits::default(),
+        TestExecutorOptions::default(),
+    );
+}
+
+/// A batch a scripted machine was granted, as it ran.
+#[derive(Clone, Debug)]
+pub struct ScriptedGrant {
+    /// The batch's runner callback context, live until the hook returns.
+    pub runner_context_id: String,
+    /// Each item's stream id, in order.
+    pub stream_ids: Vec<String>,
+    /// Each item's program and arguments, space-joined, in order.
+    pub commands: Vec<String>,
+}
+
+/// What a scripted machine does once a granted batch has run: given the
+/// batch and the outcome the executor produced, return the outcome the
+/// machine reports.
+pub type AfterRun = Arc<
+    dyn Fn(
+            ScriptedGrant,
+            cairn_common::executor_protocol::CellOutcome,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = cairn_common::executor_protocol::CellOutcome>
+                    + Send,
+            >,
+        > + Send
+        + Sync,
+>;
+
+/// [`attach_test_executor`] whose batches run with no OS confinement, so a
+/// fenced batch can run from inside a Cairn worktree fence, and whose every
+/// batch with a runner context passes through `after_run` before its result
+/// is sent.
+///
+/// This is how a test raises what the executor raises mid-item without the
+/// kernel refusing anything: the hook calls `Fleet::handle_runner_callback`
+/// with the live context, exactly as `cairn-exec` does after a denied attempt,
+/// and reports the item the way `cairn-exec` reports that callback's answer.
+/// Offer, claim, grant, the run itself, context revocation and the result
+/// frame are the production test machine's. It serves no lineage callback
+/// socket, which a sealed temp path too long for a socket address cannot hold,
+/// so its items cannot call back into the runner themselves.
+pub fn attach_scripted_test_executor(orch: &Orchestrator, after_run: AfterRun) {
+    attach_executor(
+        orch,
+        attached_executor_home(orch),
+        None,
+        true,
+        "test-executor",
+        Vec::new(),
+        TestExecutorOptions {
+            after_run: Some(after_run),
+            ..TestExecutorOptions::default()
+        },
     );
 }
 
@@ -312,10 +377,13 @@ pub fn attach_capacity_limited_test_executor(
         true,
         "test-executor",
         Vec::new(),
-        AdmissionLimits {
-            memory_budget_bytes: Some(memory_budget_bytes),
-            max_queue_entries,
-            ..AdmissionLimits::default()
+        TestExecutorOptions {
+            admission: AdmissionLimits {
+                memory_budget_bytes: Some(memory_budget_bytes),
+                max_queue_entries,
+                ..AdmissionLimits::default()
+            },
+            ..TestExecutorOptions::default()
         },
     );
 }
@@ -358,7 +426,7 @@ pub fn attach_isolated_test_executor_as(
         false,
         executor_id,
         vec![project_id],
-        AdmissionLimits::default(),
+        TestExecutorOptions::default(),
     )
 }
 
@@ -539,7 +607,12 @@ impl Drop for LiveResident {
 }
 
 impl TestMcpRelay {
-    fn start(orch: &Orchestrator, executor_id: &'static str, generation: Arc<AtomicU64>) -> Self {
+    fn start(
+        orch: &Orchestrator,
+        executor_id: &'static str,
+        generation: Arc<AtomicU64>,
+        lineage_socket: bool,
+    ) -> Self {
         let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .expect("bind the test executor's callback relay");
         listener
@@ -574,7 +647,11 @@ impl TestMcpRelay {
             let _ = axum::serve(listener, router).await;
         });
         #[cfg(unix)]
-        callback_socket::serve(&relay);
+        if lineage_socket {
+            callback_socket::serve(&relay);
+        }
+        #[cfg(not(unix))]
+        let _ = lineage_socket;
         relay
     }
 
@@ -1179,6 +1256,12 @@ impl cairn_exec::machine::MachineProbe for MeasuredTestMachine {
     }
 }
 
+#[derive(Default)]
+struct TestExecutorOptions {
+    admission: AdmissionLimits,
+    after_run: Option<AfterRun>,
+}
+
 fn attach_executor(
     orch: &Orchestrator,
     executor_home: PathBuf,
@@ -1186,7 +1269,10 @@ fn attach_executor(
     colocated: bool,
     executor_id: &'static str,
     projects_served: Vec<String>,
-    admission: AdmissionLimits,
+    TestExecutorOptions {
+        admission,
+        after_run,
+    }: TestExecutorOptions,
 ) -> ExecutorPool {
     let projects_served = Arc::new(projects_served);
     let core_pool = orch.fleet.clone();
@@ -1197,7 +1283,7 @@ fn attach_executor(
     let callback_orch = orch.clone();
     let resident_event_pool = core_pool.clone();
     let resident_event_generation = generation.clone();
-    let relay = TestMcpRelay::start(orch, executor_id, generation.clone());
+    let relay = TestMcpRelay::start(orch, executor_id, generation.clone(), after_run.is_none());
     let resident_relay = relay.clone();
     // The binary establishes its kernel lineage at startup; without it a
     // process the kernel withholds makes every cell's cleanup unknown. The
@@ -1421,11 +1507,44 @@ fn attach_executor(
                     let relay = relay.clone();
                     let warm_roots = warm_roots.clone();
                     let current = current.clone();
+                    let after_run = after_run.clone();
                     cairn_common::task::spawn(async move {
                         let request_id = request.request_id.clone();
                         let attempt_id = request.attempt_id.clone();
+                        if after_run.is_some() {
+                            if let Some(batch) = batch.as_mut() {
+                                batch.sandbox_mode = Default::default();
+                                batch.containment = None;
+                                for item in &mut batch.items {
+                                    item.sandbox_mode = None;
+                                }
+                            }
+                        }
+                        let grant = batch.as_ref().and_then(|batch| {
+                            Some(ScriptedGrant {
+                                runner_context_id: batch.runner_context_id.clone()?,
+                                stream_ids: batch
+                                    .items
+                                    .iter()
+                                    .map(|item| item.stream_id.clone())
+                                    .collect(),
+                                commands: batch
+                                    .items
+                                    .iter()
+                                    .map(|item| {
+                                        std::iter::once(item.program.as_str())
+                                            .chain(item.args.iter().map(String::as_str))
+                                            .collect::<Vec<_>>()
+                                            .join(" ")
+                                    })
+                                    .collect(),
+                            })
+                        });
                         let context = relay.admit(batch.as_mut(), &request_id, &attempt_id);
-                        let outcome = executor_pool.run_granted(request, batch).await;
+                        let mut outcome = executor_pool.run_granted(request, batch).await;
+                        if let (Some(after_run), Some(grant)) = (after_run, grant) {
+                            outcome = after_run(grant, outcome).await;
+                        }
                         drop(context);
                         // The link handler revokes a batch's callback contexts
                         // when its result arrives, before applying the result.

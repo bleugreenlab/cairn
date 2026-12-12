@@ -753,6 +753,32 @@ async fn load_successor_turn(
 /// means delivered, even when the serving process has already ended the turn
 /// or reads as `Busy`. The compare-and-set on `pending` is belt and braces; the
 /// lock is what keeps a launch out of its start window while this decides.
+pub(super) async fn settle_failed_host_wait_driver(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    job_id: &str,
+    turn_id: &str,
+    kind: HostWaitKind,
+) {
+    match settle_undriven_successor_locked(
+        orch,
+        db,
+        job_id,
+        turn_id,
+        &kind.end_reason().to_string(),
+    ) {
+        Ok(true) => {
+            let change = crate::notify::turn_db_change_for_id(db, turn_id, "update").await;
+            let _ = orch.services.emitter.emit("db-change", change);
+        }
+        Ok(false) => {}
+        Err(error) => log::warn!(
+            "Failed to settle undriven {} successor {turn_id}: {error}",
+            kind.label()
+        ),
+    }
+}
+
 fn settle_undriven_successor_locked(
     orch: &Orchestrator,
     owning_db: &LocalDb,

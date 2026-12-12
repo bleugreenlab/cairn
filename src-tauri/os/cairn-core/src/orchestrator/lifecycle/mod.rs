@@ -97,8 +97,9 @@ pub use stop::{
     live_run_id_for_job, operator_stop_job, operator_stop_run, resolution_exit_reason,
     stop_active_turn_for_run, stop_agents_for_host_shutdown, stop_call, stop_job,
     stop_job_for_resolution, stop_job_for_resolution_preserving_run, stop_session, stop_workflow,
-    suspend_run_for_durable_wait, suspend_run_for_durable_wait_after_handoff, HostShutdownStops,
-    ParkSlots, StopOrigin, TerminalPolicy, RUNNER_SHUTDOWN_EXIT_REASON, SUSPEND_HANDOFF_GRACE,
+    suspend_run_for_durable_wait, suspend_run_for_durable_wait_after_handoff, ExternalStop,
+    HostShutdownStops, ParkSlots, StopOrigin, TerminalPolicy, RUNNER_SHUTDOWN_EXIT_REASON,
+    SUSPEND_HANDOFF_GRACE,
 };
 #[cfg(test)]
 pub(crate) use unanswered_calls::{

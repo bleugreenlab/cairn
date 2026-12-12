@@ -109,6 +109,9 @@ pub enum WithdrawalCause {
     OperatorCompact,
     /// The operator stopped the job whose turn raised the ask.
     OperatorStop,
+    /// The operator moved the job to another provider, which closed the
+    /// session whose turn raised the ask.
+    ProviderChange,
     IssueMerged,
     IssueClosed,
     IssueDone,
@@ -149,6 +152,9 @@ impl WithdrawalCause {
                 "the operator compacted the session that raised it, which stopped that session"
             }
             Self::OperatorStop => "the operator stopped the work that raised it",
+            Self::ProviderChange => {
+                "the operator moved its session to another provider, which stopped that session"
+            }
             Self::IssueMerged => "its issue was merged",
             Self::IssueClosed => "its issue was closed",
             Self::IssueDone => "its issue was resolved done",
@@ -183,6 +189,7 @@ mod withdrawal_cause_tests {
             ("context_dropped", WithdrawalCause::ContextDropped),
             ("operator_compact", WithdrawalCause::OperatorCompact),
             ("operator_stop", WithdrawalCause::OperatorStop),
+            ("provider_change", WithdrawalCause::ProviderChange),
             ("superseded", WithdrawalCause::Superseded),
             ("retracted", WithdrawalCause::Retracted),
         ] {
@@ -331,6 +338,69 @@ pub(crate) fn recovered_permission_answer(
     Ok(answer)
 }
 
+struct InlinePermissionAnswer {
+    response: String,
+    session_grant: Option<(String, String)>,
+}
+
+impl From<String> for InlinePermissionAnswer {
+    fn from(response: String) -> Self {
+        Self {
+            response,
+            session_grant: None,
+        }
+    }
+}
+
+/// Live receivers for the exact request attached to a fenced batch's call.
+#[derive(Default)]
+pub(crate) struct BatchPermissionWaiters(
+    std::sync::Mutex<
+        std::collections::HashMap<String, tokio::sync::oneshot::Sender<InlinePermissionAnswer>>,
+    >,
+);
+
+impl BatchPermissionWaiters {
+    fn register<'a>(&'a self, id: &'a str) -> BatchPermissionWait<'a> {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.0.lock().unwrap().insert(id.to_string(), sender);
+        BatchPermissionWait {
+            waiters: self,
+            id,
+            receiver,
+        }
+    }
+
+    fn deliver(&self, id: &str, answer: InlinePermissionAnswer) -> bool {
+        // Send inside the critical section: a budget expiry that loses the
+        // removal race must see the answer in its receiver before returning.
+        self.0
+            .lock()
+            .unwrap()
+            .remove(id)
+            .is_some_and(|sender| sender.send(answer).is_ok())
+    }
+}
+
+struct BatchPermissionWait<'a> {
+    waiters: &'a BatchPermissionWaiters,
+    id: &'a str,
+    receiver: tokio::sync::oneshot::Receiver<InlinePermissionAnswer>,
+}
+
+impl BatchPermissionWait<'_> {
+    fn relinquish(&mut self) -> Option<InlinePermissionAnswer> {
+        self.waiters.0.lock().unwrap().remove(self.id);
+        self.receiver.try_recv().ok()
+    }
+}
+
+impl Drop for BatchPermissionWait<'_> {
+    fn drop(&mut self) {
+        self.waiters.0.lock().unwrap().remove(self.id);
+    }
+}
+
 /// Shared suspend primitive for permission requests — the legacy tool prompt and
 /// the worktree fence both route through here.
 ///
@@ -383,6 +453,11 @@ pub(crate) async fn await_permission_decision(
     // is the load-bearing recovery; this is defensive at capture time.
     let process_turn_id = orch.process_state.get_current_turn_id(run_id);
     let tool_input_json = serde_json::to_string(tool_input).unwrap_or_default();
+    let batch_crossing = parse_crossing_detail(&tool_input_json)
+        .as_ref()
+        .is_some_and(CrossingDetail::is_batch);
+    let mut batch_wait =
+        batch_crossing.then(|| orch.batch_permission_waiters.register(&request_id));
 
     let (yielded_turn, perm_segment, current_turn_id) = match orch
         .db
@@ -493,15 +568,30 @@ pub(crate) async fn await_permission_decision(
                     super::durable_suspend::RelinquishOutcome::Absent
                     | super::durable_suspend::RelinquishOutcome::Transferred => {}
                     super::durable_suspend::RelinquishOutcome::AlreadyClaimed => {
-                        return Err(DbError::internal(
-                            "outer wait already owns permission continuation",
-                        ));
+                        let inherited = match current_turn_id.as_deref() {
+                            Some(turn_id) if batch_crossing => {
+                                super::durable_suspend::inherits_batch_permission_transfer(
+                                    conn,
+                                    &run_id,
+                                    &tool_use_id,
+                                    turn_id,
+                                )
+                                .await?
+                            }
+                            _ => false,
+                        };
+                        if !inherited {
+                            return Err(DbError::internal(
+                                "outer wait already owns permission continuation",
+                            ));
+                        }
                     }
                 }
 
                 let yielded_turn = if let Some(ref turn_id) = current_turn_id {
                     match yield_turn_for_host(conn, turn_id, TurnYieldReason::Permission).await {
                         Ok(yielded) => yielded,
+                        Err(e) if batch_crossing => return Err(e),
                         Err(e) => {
                             log::warn!("Failed to yield turn {} for permission: {}", turn_id, e);
                             false
@@ -543,7 +633,7 @@ pub(crate) async fn await_permission_decision(
     };
 
     // The handoff may have closed while the row was being stored.
-    if let Some(cause) = handoff.observed() {
+    if let (None, Some(cause)) = (&batch_wait, handoff.observed()) {
         return withdraw_inline_wait(
             orch,
             run_id,
@@ -598,41 +688,49 @@ pub(crate) async fn await_permission_decision(
     )
     .await;
 
-    // Subscribe to permission responses broadcast channel
     let mut rx = orch.permission_responses.subscribe();
-    let request_id_clone = request_id.clone();
-
-    // Short inline fast-path; on expiry/close the run durably suspends below.
-    let answer = async {
-        loop {
-            match rx.recv().await {
-                Ok((resp_request_id, response_json)) => {
-                    if resp_request_id == request_id_clone {
-                        return Ok(response_json);
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    return Err("Channel closed");
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-            }
-        }
-    };
-    tokio::pin!(answer);
     // Parks before the host could answer the call at its own deadline.
     let budget = tokio::time::sleep(crate::dispatch::inline_wait_budget(handoff.budget()));
     tokio::pin!(budget);
     enum Woke {
-        Answer(Result<String, &'static str>),
+        Answer(Result<InlinePermissionAnswer, &'static str>),
         Budget,
         Closed(HandoffClosed),
     }
     // An answer that is already here wins over everything else.
-    let woke = tokio::select! {
-        biased;
-        answer = &mut answer => Woke::Answer(answer),
-        cause = handoff.closed() => Woke::Closed(cause),
-        _ = &mut budget => Woke::Budget,
+    let woke = {
+        let answer = async {
+            if let Some(wait) = batch_wait.as_mut() {
+                return (&mut wait.receiver)
+                    .await
+                    .map_err(|_| "Batch answer channel closed");
+            }
+            loop {
+                match rx.recv().await {
+                    Ok((id, response)) if id == request_id => return Ok(response.into()),
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        return Err("Channel closed");
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            answer = answer => Woke::Answer(answer),
+            cause = handoff.closed() => Woke::Closed(cause),
+            _ = &mut budget => Woke::Budget,
+        }
+    };
+    let woke = match woke {
+        Woke::Budget | Woke::Closed(_) => match batch_wait
+            .as_mut()
+            .and_then(BatchPermissionWait::relinquish)
+        {
+            Some(response) => Woke::Answer(Ok(response)),
+            None => woke,
+        },
+        woke => woke,
     };
     // Closure never suspends. Re-read it on every path that would, so a
     // handoff that closed in the same instant as the budget is not parked.
@@ -656,9 +754,11 @@ pub(crate) async fn await_permission_decision(
             )
             .await
         }
-        Woke::Answer(Ok(response)) => {
-            // `record_permission_response` minted this answer's successor
-            // (pending) before it broadcast; the inline waiter is the one owner
+        Woke::Answer(Ok(InlinePermissionAnswer {
+            response,
+            session_grant,
+        })) => {
+            // The answer recorded its pending successor before sending the reply; the inline waiter is the one owner
             // that starts it, because this process continues the provider turn.
             if let Some(ref pred_turn_id) = current_turn_id {
                 if let Err(error) = start_inline_host_wait_successor(
@@ -698,6 +798,9 @@ pub(crate) async fn await_permission_decision(
                         "The permission answer ({answer}) was recorded, but this inline call no longer owns its continuation: {error}. {carried}"
                     ));
                 }
+            }
+            if let Some((session, key)) = session_grant {
+                orch.containment_grants.grant_crossing(&session, &key);
             }
             PermissionWait::Decided(response)
         }
@@ -1038,7 +1141,7 @@ async fn withdraw_inline_wait(
     predecessor_turn_id: Option<&str>,
     cause: HandoffClosed,
 ) -> PermissionWait {
-    match withdraw_permission_request(
+    let outcome = withdraw_permission_request(
         orch,
         run_id,
         request_id,
@@ -1047,8 +1150,29 @@ async fn withdraw_inline_wait(
         cause.into(),
         HandBackPolicy::Resume,
     )
-    .await
-    {
+    .await;
+    if matches!(
+        outcome,
+        Ok(Withdrawal::NotPending)
+            | Ok(Withdrawal::Withdrawn {
+                hand_back: HandBack::ProviderTurnEnded { .. },
+                ..
+            })
+    ) {
+        if let Ok(record) = get_permission_request_record(&orch.db.local, request_id).await {
+            if parse_crossing_detail(&record.tool_input)
+                .as_ref()
+                .is_some_and(CrossingDetail::is_batch)
+                && (matches!(record.status.as_str(), "allowed" | "denied")
+                    || matches!(outcome, Ok(Withdrawal::Withdrawn { .. })))
+            {
+                // The durable owner delivers the answer/withdrawal, not this
+                // closing callback. Send only the batch control marker.
+                return PermissionWait::Suspended;
+            }
+        }
+    }
+    match outcome {
         Ok(Withdrawal::Withdrawn { .. }) => PermissionWait::Withdrawn(cause.into()),
         // An answer landed in the same instant. Its own resume carries it, as
         // for any answer that arrives after its inline waiter has gone.
@@ -1063,6 +1187,73 @@ async fn withdraw_inline_wait(
             ))
         }
     }
+}
+
+/// Close only permissions owned by the stopped batch calls, naming `cause` on
+/// each withdrawn card. Independent asks and provider-native permissions do not
+/// belong to this cancellation.
+///
+/// An answered card's unstarted successor ends `user_stop` whatever the cause:
+/// a provider change is the operator's edit and ends its turns so too, as
+/// `kill_cut_off_reason` records.
+pub(crate) async fn stop_batch_permissions_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    run_id: &str,
+    now: i64,
+    cause: WithdrawalCause,
+) -> DbResult<()> {
+    let response = withdrawn_response_json(cause);
+    let mut requests = conn
+        .query(
+            concat!(
+                "UPDATE permission_requests AS pr
+             SET status = 'withdrawn', response = ?2, responded_at = ?3
+             WHERE pr.run_id = ?1 AND pr.status = 'pending' AND ",
+                cairn_db::batch_fence_permission_sql!(),
+                " RETURNING id"
+            ),
+            params![run_id, response, now],
+        )
+        .await?;
+    let mut ids = Vec::new();
+    while let Some(row) = requests.next().await? {
+        ids.push(row.text(0)?);
+    }
+    drop(requests);
+    for id in ids {
+        let _ = cairn_db::stored_status::notifications::permission_closed(conn, &id, now).await?;
+    }
+
+    // An answer may already have won the card's CAS without driving its turn.
+    // Stop and record the competing terminal disposition before the park can
+    // release that driver. Never cancel a newer or running successor here.
+    let mut successors = conn
+        .query(
+            concat!(
+                "UPDATE turns AS t SET state = 'cancelled', end_reason = 'user_stop',
+                ended_at = ?2, updated_at = ?2
+             WHERE t.state = 'pending' AND t.run_id IS NULL AND EXISTS (
+                SELECT 1 FROM permission_requests pr WHERE pr.run_id = ?1 AND ",
+                cairn_db::batch_permission_owns_successor_sql!(),
+                "
+             )
+             RETURNING id"
+            ),
+            params![run_id, now],
+        )
+        .await?;
+    let mut turns = Vec::new();
+    while let Some(row) = successors.next().await? {
+        turns.push(row.text(0)?);
+    }
+    drop(successors);
+    for id in turns {
+        use cairn_db::stored_status::{jobs, notifications};
+        let _ = notifications::turn_state_written(conn, &id, notifications::FailureOwner::Operator)
+            .await?;
+        let _ = jobs::set_head_turn_at(conn, &id, jobs::HeadTurn::Idle, now).await?;
+    }
+    Ok(())
 }
 
 /// What [`withdraw_permission_request`] did.
@@ -1168,9 +1359,24 @@ pub(crate) async fn withdraw_permission_request(
                     i64::from(now),
                 )
                 .await?;
-                let restored_outer_wait =
+                let inherited = match predecessor.as_deref() {
+                    Some(turn_id) => {
+                        super::durable_suspend::inherits_batch_permission_transfer(
+                            conn,
+                            &run_id,
+                            &tool_use_id,
+                            turn_id,
+                        )
+                        .await?
+                    }
+                    None => false,
+                };
+                let restored_outer_wait = if policy == HandBackPolicy::Resume && !inherited {
                     super::durable_suspend::reclaim_from_inner_wait(conn, &run_id, &tool_use_id)
-                        .await?;
+                        .await?
+                } else {
+                    false
+                };
 
                 let job_id = {
                     let mut rows = conn
@@ -1201,7 +1407,9 @@ pub(crate) async fn withdraw_permission_request(
                     None => HandBack::NoTurn,
                     Some(_) if policy == HandBackPolicy::None => HandBack::Settled,
                     Some(turn_id) => {
-                        if turn_held_by_another_wait(conn, turn_id, &request_id).await? {
+                        if (!provider_turn_open && restored_outer_wait)
+                            || turn_held_by_another_wait(conn, turn_id, &request_id).await?
+                        {
                             HandBack::HeldByAnotherWait
                         } else if provider_turn_open {
                             conn.execute(
@@ -1255,6 +1463,57 @@ pub(crate) async fn withdraw_permission_request(
             .await;
     let _ = emitter.emit("db-change", change);
     if let Some(turn_id) = predecessor_turn_id {
+        if let HandBack::ProviderTurnEnded {
+            job_id: Some(job_id),
+            successor,
+        } = hand_back
+        {
+            if let Ok(record) = get_permission_request_record(&orch.db.local, request_id).await {
+                if parse_crossing_detail(&record.tool_input)
+                    .as_ref()
+                    .is_some_and(CrossingDetail::is_batch)
+                    && successor.resumes_job()
+                {
+                    let db = &orch.db.local;
+                    let session_id = db
+                        .query_opt_text(
+                            "SELECT session_id FROM runs WHERE id = ?1 AND session_id IS NOT NULL",
+                            (run_id.to_string(),),
+                        )
+                        .await?;
+                    let resume = PermissionResponseResume {
+                        run_id: run_id.to_string(),
+                        session_id: session_id.clone(),
+                        issue_id: None,
+                        predecessor_turn_id: Some(turn_id.to_string()),
+                        successor: Some(successor.clone()),
+                        job_id: Some(job_id.clone()),
+                        duplicate: false,
+                        withdrawn_notice: None,
+                    };
+                    let result = if let Some(session_id) = session_id {
+                        finish_resume(
+                            orch,
+                            db,
+                            &record,
+                            &resume,
+                            &session_id,
+                            job_id,
+                            (withdrawn_continuation_notice(cause), true),
+                            None,
+                        )
+                        .await
+                    } else {
+                        Err("the withdrawn permission's run had no session".into())
+                    };
+                    if let Err(error) = result {
+                        record_permission_driver_failure(orch, db, request_id, &resume, &error)
+                            .await;
+                    }
+                    return Ok(withdrawal);
+                }
+            }
+        }
         match hand_back {
             HandBack::Unyielded => {
                 orch.process_state.begin_turn(run_id, turn_id);
@@ -2219,8 +2478,12 @@ struct CrossingDetail {
     descriptor: String,
     /// Human-readable crossing summary (used in the deny message).
     summary: String,
-    /// The originating verb request, re-dispatched verbatim on a slow-path allow.
+    /// The originating verb request, kept intact for item correlation.
     request: McpCallbackRequest,
+    /// The exact denied run item. Legacy rows can omit this only when the
+    /// original call has exactly one item.
+    #[serde(default)]
+    item_stream_id: Option<String>,
     /// Origin marker for background terminal fence prompts, which should not
     /// resume/re-dispatch an agent turn when answered.
     #[serde(default)]
@@ -2242,6 +2505,10 @@ pub(crate) fn parses_as_crossing(tool_input: &str) -> Option<String> {
 }
 
 impl CrossingDetail {
+    fn is_batch(&self) -> bool {
+        self.verb == "run" && !self.is_terminal_origin()
+    }
+
     fn is_terminal_origin(&self) -> bool {
         self.origin.as_deref() == Some("terminal")
     }
@@ -2922,6 +3189,14 @@ async fn resolve_permission_request_impl(
         None
     };
 
+    let receipt = cairn_db::models::ResolutionReceipt {
+        id: Some(resolution_id.clone()),
+        surface: resolution_surface.clone(),
+        provider: resolution_provider.clone(),
+        conversation: resolution_conversation.clone(),
+        actor: resolution_actor.clone(),
+        resolved_at: i64::from(now) * 1000,
+    };
     let mut resume = record_permission_response_with(
         &owning_db,
         request_id,
@@ -2931,6 +3206,7 @@ async fn resolve_permission_request_impl(
         allow_all_plan
             .as_ref()
             .map(|plan| (plan.execution_id.clone(), plan.snapshot_json.clone())),
+        Some(receipt.clone()),
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -2953,16 +3229,6 @@ async fn resolve_permission_request_impl(
         if let Some(approval) = answer.operator_approval() {
             apply_allow_all(orch, &owning_db, request_id, plan, approval).await;
         }
-    }
-
-    if !resume.duplicate {
-        owning_db
-            .execute(
-                "UPDATE permission_requests SET resolution_id = ?2, resolution_surface = ?3, resolution_provider = ?4, resolution_conversation = ?5, resolution_actor = ?6 WHERE id = ?1",
-                params![request_id.to_string(), resolution_id.clone(), resolution_surface.clone(), resolution_provider.clone(), resolution_conversation.clone(), resolution_actor.clone()],
-            )
-            .await
-            .map_err(|error| error.to_string())?;
     }
 
     if !resume.duplicate && matches!(decision, PermissionDecision::Deny) {
@@ -3070,11 +3336,51 @@ async fn resolve_permission_request_impl(
         });
     }
 
+    let batch_crossing = crossing.as_ref().is_some_and(CrossingDetail::is_batch);
+    // Snapshot the live-wait state before broadcasting. The broadcast can wake
+    // an inline waiter immediately; that waiter then transitions the process out
+    // of `AwaitingHost` while this resolver is still running. If we checked after
+    // the send, the slow-path guard could misread the inline wakeup as a durable
+    // suspend and try to resume the same permission a second time.
+    let inline_waiter_was_present = if batch_crossing {
+        let session_grant = if matches!(decision, PermissionDecision::Allow)
+            && matches!(scope, PermissionScope::Session)
+        {
+            resume.session_id.clone().zip(
+                crossing
+                    .as_ref()
+                    .and_then(CrossingDetail::session_key)
+                    .map(str::to_owned),
+            )
+        } else {
+            None
+        };
+        !resume.duplicate
+            && orch.batch_permission_waiters.deliver(
+                request_id,
+                InlinePermissionAnswer {
+                    response: response_json.clone(),
+                    session_grant,
+                },
+            )
+    } else {
+        orch.process_state
+            .is_awaiting_host(&resume.run_id, resume.predecessor_turn_id.as_deref())
+    };
+    let should_resume =
+        should_resume_permission_response(crossing.as_ref(), &resume, inline_waiter_was_present);
+    // A batch crossing hands its grant and reply to an explicit owner: the
+    // registered inline waiter, or the durable driver that resumes the job.
+    // Without either, the answer takes the ordinary path below.
+    let batch_owned = batch_crossing && (inline_waiter_was_present || should_resume);
+
     // Containment session bookkeeping (only on allow + session). Authority
     // requests are excluded on purpose: their reuse is the journaled grant, not
     // a containment grant. The grant is held for the requesting run's session
     // and answers no other.
     if authority.is_none()
+        && !batch_owned
+        && !resume.duplicate
         && matches!(decision, PermissionDecision::Allow)
         && matches!(scope, PermissionScope::Session)
     {
@@ -3105,32 +3411,9 @@ async fn resolve_permission_request_impl(
         orch.wake_for_issue(issue_id).await;
     }
 
-    // Snapshot the live-wait state before broadcasting. The broadcast can wake
-    // an inline waiter immediately; that waiter then transitions the process out
-    // of `AwaitingHost` while this resolver is still running. If we checked after
-    // the send, the slow-path guard could misread the inline wakeup as a durable
-    // suspend and try to resume the same permission a second time.
-    let inline_waiter_was_present = orch
-        .process_state
-        .is_awaiting_host(&resume.run_id, resume.predecessor_turn_id.as_deref());
-    // Slow path: no inline waiter was present before the answer was broadcast,
-    // so the run durably suspended and must be resumed from the stored response.
-    let should_resume =
-        should_resume_permission_response(crossing.as_ref(), &resume, inline_waiter_was_present);
-
-    // Broadcast: wakes a handler still in its inline wait (fast path).
-    //
-    // A grant that failed to persist rides along as `grantError` rather than
-    // flipping the answer to a deny. The operator DID allow it — recording the
-    // answer as a refusal would be a lie in the durable row — but the waiter has
-    // to learn that the approval did not take effect, or it would report
-    // "requires operator approval" a moment after the operator approved.
-    //
-    // A waiter that wakes here although this answer resumes the run (its
-    // process was replaced, so none awaited the answer) learns that too: the
-    // resume below carries the act to the job, and the waiter must not also
-    // tell the job it was not performed.
-    if !resume.duplicate {
+    // Provider prompts, non-batch crossings and unowned batch answers use the
+    // native broadcast.
+    if !resume.duplicate && !batch_owned {
         let broadcast_json = match mint_failure.as_deref() {
             None => response_json.clone(),
             Some(error) => with_grant_error(&response_json, error),
@@ -3158,15 +3441,62 @@ async fn resolve_permission_request_impl(
     }
 
     if should_resume {
-        let receipt = cairn_db::models::ResolutionReceipt {
-            id: Some(resolution_id.clone()),
-            surface: resolution_surface.clone(),
-            provider: resolution_provider.clone(),
-            conversation: resolution_conversation.clone(),
-            actor: resolution_actor.clone(),
-            resolved_at: now as i64 * 1000,
-        };
-        if let Err(e) = resume_suspended_permission(
+        let park_owner = batch_crossing
+            .then_some(resume.predecessor_turn_id.as_deref())
+            .flatten()
+            .and_then(|turn_id| {
+                orch.process_state
+                    .capture_turn_owner(&resume.run_id, turn_id)
+            })
+            .filter(|owner| !owner.accounting_only());
+        if let Some(owner) = park_owner {
+            let orch = orch.clone();
+            let run_id = resume.run_id.clone();
+            let issue_id = resume.issue_id.clone();
+            let driver = orch.clone();
+            crate::orchestrator::lifecycle::suspend_owned_run_after_handoff_then(
+                &orch,
+                &run_id,
+                "permission_wait_suspended",
+                Some(owner),
+                move |parked| async move {
+                    let result = match parked {
+                        Ok(()) => {
+                            resume_suspended_permission(
+                                &driver,
+                                &owning_db,
+                                &record,
+                                &resume,
+                                &response_json,
+                                crossing.as_ref(),
+                                authority.as_ref(),
+                                mint_failure.as_deref(),
+                                decision,
+                                scope,
+                                &receipt,
+                            )
+                            .await
+                        }
+                        Err(error) => {
+                            Err(format!("could not park permission predecessor: {error}"))
+                        }
+                    };
+                    if let Err(error) = result {
+                        record_permission_driver_failure(
+                            &driver, &owning_db, &record.id, &resume, &error,
+                        )
+                        .await;
+                    }
+                },
+            );
+            return Ok(ResolveOutcome {
+                duplicate: false,
+                issue_id,
+                withdrawn: None,
+                prior: None,
+            });
+        }
+        if let Err(error) = resume_suspended_permission(
             orch,
             &owning_db,
             &record,
@@ -3181,7 +3511,7 @@ async fn resolve_permission_request_impl(
         )
         .await
         {
-            log::warn!("Failed to resume after permission {}: {}", request_id, e);
+            record_permission_driver_failure(orch, &owning_db, request_id, &resume, &error).await;
         }
     } else if !resume.duplicate
         && !inline_waiter_was_present
@@ -3198,6 +3528,13 @@ async fn resolve_permission_request_impl(
         // but its run stays parked. Logged at warn so a recurrence is
         // diagnosable from logs, not just a live DB peek. An open provider turn
         // is not this: its live poll receives the broadcast.
+        if batch_crossing {
+            let error = format!(
+                "no successor turn was available for the suspended batch: {:?}",
+                resume.successor
+            );
+            record_permission_driver_failure(orch, &owning_db, request_id, &resume, &error).await;
+        }
         log::warn!(
             "permission {request_id}: durably suspended but no successor turn was created \
              (predecessor turn missing); run {} may stay parked. job_id={:?}",
@@ -3426,6 +3763,29 @@ fn should_resume_permission_response(
         && !inline_waiter_was_present
 }
 
+async fn record_permission_driver_failure(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    request_id: &str,
+    resume: &PermissionResponseResume,
+    error: &str,
+) {
+    if let (Some(job_id), Some(HostWaitSuccessor::Successor { turn_id, .. })) =
+        (resume.job_id.as_deref(), resume.successor.as_ref())
+    {
+        super::host_wait_successor::settle_failed_host_wait_driver(
+            orch,
+            db,
+            job_id,
+            turn_id,
+            HostWaitKind::Permission,
+        )
+        .await;
+    }
+    record_resume_error(orch, db, HostWaitKind::Permission, request_id, error).await;
+    log::warn!("Failed to resume after permission {request_id}: {error}");
+}
+
 /// Resume a run that durably suspended on a permission request.
 ///
 /// Stores a synthetic tool_result for the originating call's `tool_use_id` and
@@ -3447,6 +3807,9 @@ async fn resume_suspended_permission(
     resolution: &cairn_db::models::ResolutionReceipt,
 ) -> Result<(), String> {
     let Some(session_id) = resume.session_id.as_deref() else {
+        if crossing.is_some_and(CrossingDetail::is_batch) {
+            return Err("the suspended batch no longer has a session for its result".into());
+        }
         log::warn!(
             "permission {}: skipping durable resume — run {} has no session_id; \
              the run will not be resumed",
@@ -3456,6 +3819,9 @@ async fn resume_suspended_permission(
         return Ok(());
     };
     let Some(job_id) = resume.job_id.as_deref() else {
+        if crossing.is_some_and(CrossingDetail::is_batch) {
+            return Err("the suspended batch no longer has a job to continue".into());
+        }
         log::warn!(
             "permission {}: skipping durable resume — request on run {} has no owning \
              job; the run will not be resumed",
@@ -3464,6 +3830,28 @@ async fn resume_suspended_permission(
         );
         return Ok(());
     };
+
+    if crossing.is_some_and(CrossingDetail::is_batch) {
+        let stopped = owning_db
+            .query_opt_i64(
+                "SELECT 1 FROM runs r LEFT JOIN turns t ON t.id = ?2
+             WHERE r.id = ?1 AND (r.exit_reason = 'user_stop'
+                OR t.end_reason = 'user_stop'
+                OR EXISTS (SELECT 1 FROM turns s WHERE s.id = ?3 AND s.state = 'cancelled'))",
+                params![
+                    resume.run_id.as_str(),
+                    resume.predecessor_turn_id.as_deref(),
+                    resume.successor_turn_id()
+                ],
+            )
+            .await
+            .map_err(|error| {
+                format!("could not revalidate the permission continuation: {error}")
+            })?;
+        if stopped.is_some() {
+            return Err("the asking run stopped before the permission could continue".into());
+        }
+    }
 
     // An authority allow re-drives the verb with the minted grant already on
     // disk, so the re-check finds it. Unlike a fence allow there is nothing
@@ -3488,7 +3876,7 @@ async fn resume_suspended_permission(
                     ),
                     true,
                 ),
-                resolution,
+                Some(resolution),
             )
             .await;
         }
@@ -3526,7 +3914,7 @@ async fn resume_suspended_permission(
             session_id,
             job_id,
             (content, is_error),
-            resolution,
+            Some(resolution),
         )
         .await;
     }
@@ -3535,9 +3923,39 @@ async fn resume_suspended_permission(
         Some(detail) => match decision {
             PermissionDecision::Deny => (denial_text(&detail.summary, response_json), true),
             PermissionDecision::Allow => {
+                let selected = if detail.is_batch() {
+                    let Some(selected) = super::run::fenced_item_selection(
+                        &detail.request,
+                        detail.item_stream_id.as_deref(),
+                    ) else {
+                        return finish_resume(
+                            orch,
+                            owning_db,
+                            record,
+                            resume,
+                            session_id,
+                            job_id,
+                            (
+                                "Approved, but the denied item could not be identified safely. No items were rerun. Inspect existing effects before retrying the item alone.".into(),
+                                true,
+                            ),
+                            Some(resolution),
+                        )
+                        .await;
+                    };
+                    Some(selected)
+                } else {
+                    None
+                };
                 // A `once` grant answers the stored call alone, and only while
                 // it is re-dispatched. A `session` grant was already recorded
-                // for this run's session by the caller.
+                // for this run's session by the caller, except for batch
+                // crossings, which install it only once the driver is eligible.
+                if detail.is_batch() && matches!(scope, PermissionScope::Session) {
+                    if let Some(key) = detail.session_key() {
+                        orch.containment_grants.grant_crossing(session_id, key);
+                    }
+                }
                 let approved_call = matches!(scope, PermissionScope::Once)
                     .then(|| {
                         detail
@@ -3546,21 +3964,38 @@ async fn resume_suspended_permission(
                     })
                     .flatten()
                     .map(|(key, call)| orch.containment_grants.admit_once(call, key));
-                let reply = re_dispatch_verb(orch, detail).await;
-                drop(approved_call);
-                // If the re-dispatched verb tripped ANOTHER ungranted crossing
-                // it durably re-suspended the run on a fresh pending request.
-                // That request's own answer drives the next resume — do not
-                // attach the (suspend-marker) result or continue the run here,
-                // which would hand the agent a misleading result and race the
-                // new request's resume.
-                if has_pending_permission_request(owning_db, &resume.run_id)
-                    .await
-                    .map_err(|error| format!("Could not check pending permission waits: {error}"))?
-                {
-                    return Ok(());
+                if let Some(selected) = selected {
+                    let output = re_dispatch_output(orch, &detail.verb, &selected.request).await;
+                    drop(approved_call);
+                    match super::run::BatchAnswer::from_envelope(output).into_permission_reply() {
+                        Some((mut text, is_error)) => {
+                            if let Some(note) = selected.partial_note() {
+                                text.push_str("\n\n");
+                                text.push_str(&note);
+                            }
+                            (text, is_error)
+                        }
+                        None => return Ok(()),
+                    }
+                } else {
+                    let reply = re_dispatch_verb(orch, detail).await;
+                    drop(approved_call);
+                    // If the re-dispatched verb tripped ANOTHER ungranted crossing
+                    // it durably re-suspended the run on a fresh pending request.
+                    // That request's own answer drives the next resume — do not
+                    // attach the (suspend-marker) result or continue the run here,
+                    // which would hand the agent a misleading result and race the
+                    // new request's resume.
+                    if has_pending_permission_request(owning_db, &resume.run_id)
+                        .await
+                        .map_err(|error| {
+                            format!("Could not check pending permission waits: {error}")
+                        })?
+                    {
+                        return Ok(());
+                    }
+                    reply
                 }
-                reply
             }
         },
         // Legacy/Codex prompt: the decision JSON is the prompt call's result.
@@ -3575,9 +4010,143 @@ async fn resume_suspended_permission(
         session_id,
         job_id,
         (content, is_error),
-        resolution,
+        Some(resolution),
     )
     .await
+}
+
+/// Continue a permission the previous host answered but did not get as far
+/// as starting. The transcript is the result ledger. Once an approval is
+/// recorded, absence of a result does not prove the command never ran.
+pub(crate) async fn recover_batch_permission_answers(
+    orch: &Orchestrator,
+    boot_at: i64,
+) -> DbResult<()> {
+    let db = &orch.db.local;
+    let pending = db
+        .query_all(
+            concat!(
+                "SELECT pr.id, pr.run_id, pr.turn_id, r.session_id, t.job_id, t.id,
+                    pr.resolution_id, pr.resolution_surface, pr.resolution_provider,
+                    pr.resolution_conversation, pr.resolution_actor, pr.responded_at
+             FROM jobs j JOIN turns t ON t.id = j.current_turn_id
+             JOIN permission_requests pr ON pr.job_id = j.id
+             JOIN runs r ON r.id = pr.run_id
+             WHERE t.state = 'pending' AND t.started_at IS NULL AND pr.responded_at < ?1
+               AND r.session_id IS NOT NULL AND COALESCE(r.exit_reason, '') <> 'user_stop'
+               AND ",
+                cairn_db::batch_permission_owns_successor_sql!(),
+                " AND NOT EXISTS (
+                     SELECT 1 FROM permission_requests later
+                     WHERE later.run_id = pr.run_id AND later.tool_use_id = pr.tool_use_id
+                       AND later.turn_id = t.id AND later.rowid > pr.rowid
+                 )
+                 AND NOT EXISTS (
+                     SELECT 1 FROM permission_requests waiting
+                     WHERE waiting.run_id = pr.run_id AND waiting.tool_use_id = pr.tool_use_id
+                       AND waiting.status = 'pending' AND waiting.turn_id = t.id
+                 )
+             ORDER BY pr.responded_at, pr.id"
+            ),
+            (boot_at,),
+            |row| {
+                Ok((
+                    row.text(0)?,
+                    row.text(1)?,
+                    row.text(2)?,
+                    row.text(3)?,
+                    row.text(4)?,
+                    row.text(5)?,
+                    cairn_db::models::ResolutionReceipt {
+                        id: row.opt_text(6)?,
+                        surface: row.opt_text(7)?.unwrap_or_else(|| "unknown".to_string()),
+                        provider: row.opt_text(8)?,
+                        conversation: row.opt_text(9)?,
+                        actor: row.opt_text(10)?,
+                        resolved_at: row.i64(11)? * 1000,
+                    },
+                ))
+            },
+        )
+        .await?;
+
+    for (id, run_id, predecessor, session_id, job_id, turn_id, receipt) in pending {
+        let record = get_permission_request_record(db, &id).await?;
+        let Some(crossing) =
+            parse_crossing_detail(&record.tool_input).filter(CrossingDetail::is_batch)
+        else {
+            continue;
+        };
+        let resume = PermissionResponseResume {
+            run_id,
+            session_id: Some(session_id.clone()),
+            job_id: Some(job_id.clone()),
+            predecessor_turn_id: Some(predecessor),
+            issue_id: None,
+            successor: Some(HostWaitSuccessor::Successor {
+                turn_id: turn_id.clone(),
+                inserted: false,
+                state: TurnState::Pending,
+            }),
+            duplicate: false,
+            withdrawn_notice: None,
+        };
+        // Whether the call has a result and whether that result's text is
+        // still inline are separate questions: archival keeps a `tool_result`
+        // row's `toolUseId` but moves `toolResult` out of `data`. A row
+        // whose text is gone still answers the call, so it must never be
+        // answered again.
+        let existing = db
+            .query_all(
+                "SELECT json_extract(data, '$.toolResult') FROM events
+             WHERE run_id = ?1 AND event_type = 'tool_result'
+               AND json_extract(data, '$.toolUseId') = ?2
+             ORDER BY sequence DESC LIMIT 1",
+                params![resume.run_id.as_str(), record.tool_use_id.as_str()],
+                |row| row.opt_text(0),
+            )
+            .await?
+            .into_iter()
+            .next();
+        if let Some(stored) = existing {
+            let content = stored.unwrap_or_else(|| {
+                "This call's result was recorded before Cairn restarted and has since been archived. Cairn did not deliver or rerun it again.".to_string()
+            });
+            continue_into_host_wait_successor(
+                orch,
+                db,
+                &HostWaitAnswer::permission(&id),
+                &job_id,
+                &turn_id,
+                &content,
+            )
+            .await;
+            continue;
+        }
+        let text = if record.status == "denied" {
+            denial_text(
+                &crossing.summary,
+                record.response.as_deref().unwrap_or("{}"),
+            )
+        } else {
+            "This batch was approved before Cairn restarted, but its execution outcome is unknown. Cairn did not rerun it. Check the target before retrying.".to_string()
+        };
+        if let Err(error) = finish_resume(
+            orch,
+            db,
+            &record,
+            &resume,
+            &session_id,
+            &job_id,
+            (text, true),
+            Some(&receipt),
+        )
+        .await
+        {
+            record_permission_driver_failure(orch, db, &id, &resume, &error).await;
+        }
+    }
+    Ok(())
 }
 
 /// Attach the synthetic tool result to the call the agent is waiting on and
@@ -3597,7 +4166,7 @@ async fn finish_resume(
     session_id: &str,
     job_id: &str,
     result: (String, bool),
-    resolution: &cairn_db::models::ResolutionReceipt,
+    resolution: Option<&cairn_db::models::ResolutionReceipt>,
 ) -> Result<(), String> {
     let (content, is_error) = result;
     let now = chrono::Utc::now().timestamp() as i32;
@@ -3610,7 +4179,7 @@ async fn finish_resume(
         is_error,
         now,
         resume.predecessor_turn_id.as_deref(),
-        Some(resolution),
+        resolution,
     )?;
 
     match resume.successor.as_ref() {
@@ -4026,7 +4595,16 @@ pub async fn record_permission_response(
     response_json: &str,
     responded_at: i32,
 ) -> DbResult<PermissionResponseResume> {
-    record_permission_response_with(db, request_id, status, response_json, responded_at, None).await
+    record_permission_response_with(
+        db,
+        request_id,
+        status,
+        response_json,
+        responded_at,
+        None,
+        None,
+    )
+    .await
 }
 
 /// [`record_permission_response`], also writing an execution snapshot
@@ -4039,6 +4617,7 @@ async fn record_permission_response_with(
     response_json: &str,
     responded_at: i32,
     snapshot_write: Option<(String, String)>,
+    receipt: Option<cairn_db::models::ResolutionReceipt>,
 ) -> DbResult<PermissionResponseResume> {
     let request_id = request_id.to_string();
     let status = status.to_string();
@@ -4049,6 +4628,7 @@ async fn record_permission_response_with(
             let status = status.clone();
             let response_json = response_json.clone();
             let snapshot_write = snapshot_write.clone();
+            let receipt = receipt.clone();
             Box::pin(async move {
                 let mut rows = conn
                     .query(
@@ -4119,20 +4699,30 @@ async fn record_permission_response_with(
                     conn.execute(
                         "
                         UPDATE permission_requests
-                        SET status = ?2, response = ?3, responded_at = ?4
+                        SET status = ?2, response = ?3, responded_at = ?4,
+                            turn_id = COALESCE(turn_id, ?5)
                         WHERE id = ?1 AND status = 'pending'
                         ",
                         params![
                             request_id.as_str(),
                             status.as_str(),
                             response_json.as_str(),
-                            responded_at
+                            responded_at,
+                            predecessor_turn_id.as_deref()
                         ],
                     )
                     .await?
                         == 0
                 };
                 if !duplicate {
+                    if let Some(receipt) = receipt {
+                        conn.execute(
+                            "UPDATE permission_requests SET resolution_id = ?2, resolution_surface = ?3,
+                             resolution_provider = ?4, resolution_conversation = ?5, resolution_actor = ?6
+                             WHERE id = ?1",
+                            params![request_id.as_str(), receipt.id, receipt.surface, receipt.provider, receipt.conversation, receipt.actor],
+                        ).await?;
+                    }
                     let _ = cairn_db::stored_status::notifications::permission_closed(
                         conn,
                         &request_id,

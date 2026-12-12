@@ -3751,7 +3751,11 @@ async fn owned_failure_drains_write_without_launch_lock_and_blocks_retry() {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         stop_session_internal(&writer_orch, "run-drain", StopReason::OperatorStop).unwrap();
-        super::stop::stop_active_turn_for_run(&writer_orch, "run-drain", true);
+        super::stop::stop_active_turn_for_run(
+            &writer_orch,
+            "run-drain",
+            super::stop::ExternalStop::Operator,
+        );
         finalize_run(&writer_orch, "run-drain", RunStatus::Exited);
         finalize_run(&writer_orch, "run-drain", RunStatus::Crashed);
         assert!(writer_orch.has_terminal_completion_claim("run-drain"));
@@ -3774,7 +3778,11 @@ async fn owned_failure_drains_write_without_launch_lock_and_blocks_retry() {
         finalize_run(&writer_orch, "run-drain", RunStatus::Exited);
         finalize_run(&writer_orch, "run-drain", RunStatus::Crashed);
         stop_session_internal(&writer_orch, "run-drain", StopReason::OperatorStop).unwrap();
-        super::stop::stop_active_turn_for_run(&writer_orch, "run-drain", true);
+        super::stop::stop_active_turn_for_run(
+            &writer_orch,
+            "run-drain",
+            super::stop::ExternalStop::Operator,
+        );
         stop_job(&writer_orch, "job-drain").unwrap();
         assert!(
             writer_orch.has_terminal_completion_claim("run-drain"),

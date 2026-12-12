@@ -176,8 +176,17 @@ pub(crate) async fn answered_or_actively_owned_ids(
     ids_closed_by(
         db,
         run_id,
-        "SELECT tool_use_id FROM agent_waits
-         WHERE run_id = ?1 AND state IN ('pending', 'resolving')",
+        concat!(
+            "SELECT tool_use_id FROM agent_waits
+             WHERE run_id = ?1 AND state IN ('pending', 'resolving')
+             UNION ALL SELECT pr.tool_use_id FROM permission_requests pr
+             WHERE pr.run_id = ?1 AND ",
+            cairn_db::batch_fence_permission_sql!(),
+            " AND (pr.status = 'pending' OR EXISTS (
+                SELECT 1 FROM turns t WHERE t.state = 'pending' AND ",
+            cairn_db::batch_permission_owns_successor_sql!(),
+            "))"
+        ),
     )
     .await
 }

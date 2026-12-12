@@ -192,6 +192,8 @@ pub struct Crossing {
     /// Where the denied item ran, for the `fenced_command` request a refusal
     /// that no approval can answer offers instead. `None` offers nothing.
     offer: Option<RequestOffer>,
+    /// The stream of the exact denied run item, not the enclosing batch.
+    item_stream_id: Option<String>,
 }
 
 /// What a refused `run` crossing needs to offer the operator request.
@@ -218,6 +220,7 @@ impl Crossing {
             reported: None,
             unapprovable: None,
             offer: None,
+            item_stream_id: None,
         }
     }
 
@@ -232,6 +235,7 @@ impl Crossing {
             reported: None,
             unapprovable: None,
             offer: None,
+            item_stream_id: None,
         }
     }
 
@@ -256,6 +260,7 @@ impl Crossing {
             reported: None,
             unapprovable: None,
             offer: None,
+            item_stream_id: None,
         }
     }
 
@@ -275,6 +280,7 @@ impl Crossing {
             reported: None,
             unapprovable: None,
             offer: None,
+            item_stream_id: None,
         }
     }
 
@@ -332,6 +338,14 @@ impl Crossing {
             reported: None,
             unapprovable: Some(NO_PATH_RECOVERED.to_string()),
             offer: None,
+            item_stream_id: None,
+        }
+    }
+
+    pub(crate) fn with_item_stream(self, item_stream_id: Option<String>) -> Self {
+        Self {
+            item_stream_id,
+            ..self
         }
     }
 
@@ -544,18 +558,33 @@ pub(crate) async fn raise_fence_with_handoff(
         .clone()
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
-    // Embed the originating request (with the resolved run_id) so resume
-    // can re-dispatch the exact verb call.
+    // Retain the original call as evidence. On durable approval the stream
+    // selector is checked against it again before any item is re-dispatched.
     let mut embedded = request.clone();
     embedded.run_id = Some(run_id.to_string());
     embedded.tool_use_id = Some(tool_use_id.clone());
 
+    let mut summary = crossing.summary.clone();
+    if crossing.verb == "run" {
+        let note = match super::run::fenced_item_selection(
+            &embedded,
+            crossing.item_stream_id.as_deref(),
+        ) {
+            Some(selection) => selection.partial_note(),
+            None => Some("If this call suspends, Cairn cannot identify the item to rerun safely. An approval after suspension will not rerun the batch.".into()),
+        };
+        if let Some(note) = note {
+            summary.push_str("\n\n");
+            summary.push_str(&note);
+        }
+    }
     let tool_input = serde_json::json!({
         "kind": crossing.kind.tag(),
         "verb": crossing.verb,
         "descriptor": crossing.descriptor,
-        "summary": crossing.summary,
+        "summary": summary,
         "request": embedded,
+        "item_stream_id": crossing.item_stream_id,
     });
 
     match await_permission_decision(
@@ -938,7 +967,7 @@ mod tests {
             run_id: Some("run-1".to_string()),
             tool: "run".to_string(),
             tool_use_id: Some("tool-1".to_string()),
-            payload: serde_json::json!({}),
+            payload: serde_json::json!({"commands": [{"command": "touch /outside/x"}]}),
             origin: None,
         }
     }

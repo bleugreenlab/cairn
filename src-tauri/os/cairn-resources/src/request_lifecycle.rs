@@ -7,7 +7,9 @@
 //! (`agent_waits`) by wait id and tool call id; the detached batch
 //! (`run_batch_detached`) and adopted results (`run_batch_adopted_outcomes`)
 //! by request id; the placement journal (`execution_queue`, in the runner's
-//! own store) by request, entry and attempt id; and the run itself (`runs`).
+//! own store) by request, entry and attempt id; the permission an item
+//! suspended on (`permission_requests`) by run and tool call id; and the run
+//! itself (`runs`).
 //! This resolves whichever id it is given to the request it names, gathers
 //! every row the request has, and reads one lifecycle from them. Every stage
 //! names the table it came from, and nothing is read from the log. Every
@@ -577,6 +579,27 @@ struct RunRow {
     exited_ms: Option<i64>,
 }
 
+/// A permission raised under the request's tool call, with the
+/// `permission_response` turn that continues the turn it was raised in.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct PermissionRow {
+    id: String,
+    status: String,
+    /// `permission_requests.created_at` and `responded_at` are unix seconds;
+    /// these are milliseconds.
+    created_ms: i64,
+    responded_ms: Option<i64>,
+    /// Why driving the answer's continuation failed, when it did.
+    resume_error: Option<String>,
+    successor_turn_id: Option<String>,
+    successor_state: Option<String>,
+    /// When the successor actually started (`turns.started_at`, seconds, as
+    /// milliseconds). A successor that ended without one never ran.
+    successor_started_ms: Option<i64>,
+    successor_end_reason: Option<String>,
+}
+
 /// One check lane attempt, from `check_lane_adoptions` and its waiters.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -606,6 +629,7 @@ struct Facts {
     adopted: Vec<AdoptedRow>,
     journal: Vec<JournalRow>,
     run: Option<RunRow>,
+    permissions: Vec<PermissionRow>,
     /// The first runner start after the request was received.
     restart_ms: Option<i64>,
 }
@@ -770,6 +794,11 @@ async fn gather(
     )
     .await?;
     let run_id = run_id.or_else(|| wait.as_ref().map(|wait| wait.run_id.clone()));
+    let tool_use_id = tool_use_id.or_else(|| wait.as_ref().map(|wait| wait.tool_use_id.clone()));
+    let permissions = match (run_id.as_deref(), tool_use_id.as_deref()) {
+        (Some(run_id), Some(tool_use_id)) => permissions(db, run_id, tool_use_id).await?,
+        _ => Vec::new(),
+    };
     let adopted = db
         .query_all(
             "SELECT attempt_id, machine, state, received_ms, settled_ms FROM run_batch_adopted_outcomes WHERE request_id=?1",
@@ -838,8 +867,71 @@ async fn gather(
         adopted,
         journal,
         run,
+        permissions,
         restart_ms,
     })
+}
+
+/// The permissions raised under one tool call, oldest first, each with the
+/// `permission_response` turn that continues the turn it was raised in.
+async fn permissions(
+    db: &LocalDb,
+    run_id: &str,
+    tool_use_id: &str,
+) -> Result<Vec<PermissionRow>, String> {
+    let rows = db
+        .query_all(
+            "SELECT id, status, created_at, responded_at, turn_id, resume_error FROM permission_requests \
+             WHERE run_id=?1 AND tool_use_id=?2 ORDER BY created_at",
+            params![run_id.to_owned(), tool_use_id.to_owned()],
+            |row| {
+                Ok((
+                    PermissionRow {
+                        id: row.text(0)?,
+                        status: row.text(1)?,
+                        created_ms: row.i64(2)? * 1000,
+                        responded_ms: row.opt_i64(3)?.map(|seconds| seconds * 1000),
+                        resume_error: row.opt_text(5)?,
+                        successor_turn_id: None,
+                        successor_state: None,
+                        successor_started_ms: None,
+                        successor_end_reason: None,
+                    },
+                    row.opt_text(4)?,
+                ))
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut permissions = Vec::with_capacity(rows.len());
+    for (mut permission, turn_id) in rows {
+        if let Some(turn_id) = turn_id {
+            let successor = db
+                .query_opt(
+                    "SELECT id, state, started_at, end_reason FROM turns INDEXED BY idx_turns_predecessor_id \
+                     WHERE predecessor_id=?1 AND start_reason='permission_response' ORDER BY created_at LIMIT 1",
+                    params![turn_id],
+                    |row| {
+                        Ok((
+                            row.text(0)?,
+                            row.text(1)?,
+                            row.opt_i64(2)?,
+                            row.opt_text(3)?,
+                        ))
+                    },
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            if let Some((id, state, started_at, end_reason)) = successor {
+                permission.successor_turn_id = Some(id);
+                permission.successor_state = Some(state);
+                permission.successor_started_ms = started_at.map(|seconds| seconds * 1000);
+                permission.successor_end_reason = end_reason;
+            }
+        }
+        permissions.push(permission);
+    }
+    Ok(permissions)
 }
 
 /// The request's check lane attempts, with their waiters and the observation
@@ -1067,6 +1159,7 @@ struct RequestLifecycle {
     live: Option<Live>,
     progress: Option<String>,
     run: Option<RunRow>,
+    permissions: Vec<PermissionRow>,
     actions: Vec<String>,
 }
 
@@ -1151,6 +1244,11 @@ fn derive_end(facts: &Facts, context: &Context) -> EndFact {
         source,
         quoted: abandoned_wait.clone(),
     };
+    // Before the recorded end: a row recorded `answered` with the
+    // item-suspension marker reads as its hand-off, never as a result.
+    if let Some(end) = handoff_end(facts, context) {
+        return end;
+    }
     let ledger = facts.ledger.as_ref();
     if let Some(row) = ledger {
         let at = row.ended_ms;
@@ -1459,6 +1557,126 @@ fn derive_end(facts: &Facts, context: &Context) -> EndFact {
     )
 }
 
+/// The end of a call whose item suspended on a permission. Its reply was the
+/// item-suspension marker, which is transport control and never the batch's
+/// result: the permission owns the call, and its answer continuing the turn
+/// is the end. A call that hands off records no end (it ends like a park);
+/// one recorded before that reads `answered`, and is told apart by a
+/// permission under its tool call that was still unanswered when the call
+/// answered. `responded_at` is whole seconds, so an answer in the same second
+/// as the reply reads as having come first and the row keeps `answered`:
+/// that second cannot be split, and a real result is never relabelled.
+///
+/// The continuation is delivered only once its `permission_response` turn
+/// has a `started_at`. A successor that reached any other state without
+/// starting (stopped, refused when its result could not be stored) never
+/// ran, and a recorded `resume_error` says why driving it failed.
+fn handoff_end(facts: &Facts, context: &Context) -> Option<EndFact> {
+    let row = facts.ledger.as_ref()?;
+    // Raised by this call: a re-driven call under the same tool call raises
+    // its own card later, and only the first one at or after its receipt is
+    // the one its reply handed off to.
+    let raised_by_call =
+        |permission: &&PermissionRow| permission.created_ms + 999 >= row.received_ms;
+    let (permission, marker_ms) = match row.end.as_deref() {
+        None if !context.in_flight => (facts.permissions.iter().find(raised_by_call)?, None),
+        Some("answered") => {
+            let answered = row.ended_ms?;
+            let permission =
+                facts
+                    .permissions
+                    .iter()
+                    .filter(raised_by_call)
+                    .find(|permission| {
+                        permission.created_ms <= answered
+                            && !matches!(permission.responded_ms, Some(at) if at <= answered)
+                    })?;
+            (permission, Some(answered))
+        }
+        _ => return None,
+    };
+    let opening = match marker_ms {
+        Some(at) => format!(
+            "its call answered at {} with the item-suspension marker, not a result: its item handed the call to permission `{}`, filed at {}",
+            clock(at),
+            permission.id,
+            clock(permission.created_ms)
+        ),
+        None => format!(
+            "its item handed the call to permission `{}`, filed at {}",
+            permission.id,
+            clock(permission.created_ms)
+        ),
+    };
+    let status = permission.status.as_str();
+    if status == "pending" {
+        return Some(ended(
+            "open",
+            format!("{opening}; the permission is pending, and its answer continues the call"),
+            None,
+            "run_batch_requests, permission_requests",
+        ));
+    }
+    let answered = format!(
+        "{opening}; {status} at {}",
+        clock_of(permission.responded_ms)
+    );
+    let refused = |sentence: String, source: &'static str| EndFact {
+        quoted: permission.resume_error.clone(),
+        ..ended("lost", sentence, None, source)
+    };
+    Some(
+        match (
+            permission.successor_turn_id.as_deref(),
+            permission.successor_state.as_deref(),
+            permission.successor_started_ms,
+        ) {
+            (Some(turn), _, Some(started)) => ended(
+                "delivered",
+                format!(
+                    "{answered}, and the answer continued job `{}` as turn `{turn}`, started at {}",
+                    row.job_id,
+                    clock(started)
+                ),
+                Some(started),
+                "run_batch_requests, permission_requests, turns",
+            ),
+            (Some(turn), Some(state), None) if state != "pending" => EndFact {
+                quoted: permission
+                    .resume_error
+                    .clone()
+                    .or_else(|| permission.successor_end_reason.clone()),
+                ..ended(
+                    "lost",
+                    format!("{answered}, and its continuation turn `{turn}` ended `{state}` without starting"),
+                    None,
+                    "run_batch_requests, permission_requests, turns",
+                )
+            },
+            (Some(turn), _, None) if permission.resume_error.is_some() => refused(
+                format!("{answered}, and driving its continuation turn `{turn}` failed"),
+                "run_batch_requests, permission_requests, turns",
+            ),
+            (Some(turn), _, None) => ended(
+                "open",
+                format!("{answered}, and its continuation turn `{turn}` has not started"),
+                None,
+                "run_batch_requests, permission_requests, turns",
+            ),
+            (None, _, _) if permission.resume_error.is_some() => refused(
+                format!("{answered}, and its continuation could not be driven"),
+                "run_batch_requests, permission_requests",
+            ),
+            (None, _, _) => ended(
+                "open",
+                format!("{answered}, and no `permission_response` turn continues it"),
+                None,
+                "run_batch_requests, permission_requests",
+            ),
+        },
+    )
+}
+
 fn unique(values: impl Iterator<Item = String>) -> Vec<String> {
     let mut seen = BTreeSet::new();
     values.filter(|value| seen.insert(value.clone())).collect()
@@ -1603,6 +1821,7 @@ fn build(
         live: context.live.clone(),
         progress: context.progress.clone(),
         run: facts.run,
+        permissions: facts.permissions,
         actions,
     }
 }
@@ -1912,6 +2131,40 @@ fn render(lifecycle: &RequestLifecycle) -> String {
 
     if let Some(progress) = &lifecycle.progress {
         lines.push(format!("Progress: {progress}."));
+    }
+
+    if !lifecycle.permissions.is_empty() {
+        heading(&mut lines, "Permissions (`permission_requests`)");
+        for permission in &lifecycle.permissions {
+            let answered = permission
+                .responded_ms
+                .map(|at| format!(", answered {}", clock(at)))
+                .unwrap_or_default();
+            let continued = match (
+                &permission.successor_turn_id,
+                &permission.successor_state,
+                permission.successor_started_ms,
+            ) {
+                (Some(turn), Some(state), Some(started)) => format!(
+                    "; continued by turn `{turn}` ({state}), started {}",
+                    clock(started)
+                ),
+                (Some(turn), Some(state), None) => {
+                    format!("; continuation turn `{turn}` ({state}) never started")
+                }
+                _ => String::new(),
+            };
+            let continued = match &permission.resume_error {
+                Some(error) => format!("{continued}; resume error: {error}"),
+                None => continued,
+            };
+            lines.push(format!(
+                "- `{}`: {}, filed {}{answered}{continued}",
+                permission.id,
+                permission.status,
+                clock(permission.created_ms)
+            ));
+        }
     }
 
     if let Some(run) = &lifecycle.run {

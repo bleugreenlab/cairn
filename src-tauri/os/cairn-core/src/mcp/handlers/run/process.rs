@@ -537,8 +537,17 @@ pub(crate) async fn run_one(
                     command,
                     reported.as_deref(),
                 )
+                .with_item_stream(Some(tool_use_id.to_string()))
                 .offering_request(crate::fleet::desktop_executor(), declared_check);
-                match fence::raise_fence(orch, &run_id, fence_mode, request, crossing).await {
+                // This stream ID was generated locally from the batch namespace.
+                // A transport without a tool-use ID uses that same local namespace.
+                let mut origin = request.clone();
+                if origin.tool_use_id.is_none() {
+                    origin.tool_use_id = tool_use_id
+                        .rsplit_once(':')
+                        .map(|(call, _)| call.to_owned());
+                }
+                match fence::raise_fence(orch, &run_id, fence_mode, &origin, crossing).await {
                     fence::FenceDecision::Allow => {
                         let grant = match (denied_path, &rerun) {
                             (Some(path), CrossingRerun::Widened { access }) => {

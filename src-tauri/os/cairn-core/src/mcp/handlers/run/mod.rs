@@ -118,24 +118,16 @@ fn batch_is_suspended(outcomes: &[ItemOutcome]) -> bool {
     outcomes.iter().any(|outcome| outcome.suspended)
 }
 
+/// The transcript event that issued this batch, by the provider id the call
+/// already carries. It never claims one itself: [`correlate_batch_call`] has
+/// settled the id before the batch task starts, and a batch it could not
+/// correlate must not pay that bounded retry a second time.
 async fn run_transcript_event_uri(
-    orch: &Orchestrator,
     db: &crate::storage::LocalDb,
     context: &crate::mcp::handlers::RunContext,
-    transport_tool_use_id: Option<&str>,
-    payload: &serde_json::Value,
+    tool_use_id: &str,
 ) -> Option<String> {
-    let tool_use_id = match transport_tool_use_id {
-        Some(id) => id.to_string(),
-        None => {
-            let turn_id =
-                super::durable_suspend::suspending_turn_id(orch, db, &context.run_id).await?;
-            match claim_batch_tool_use_id(db, &context.run_id, &turn_id, payload).await {
-                Claim::One(id) => id,
-                Claim::None | Claim::Ambiguous(_) => return None,
-            }
-        }
-    };
+    let tool_use_id = tool_use_id.to_string();
     let run_id = context.run_id.clone();
     let sequence = db
         .read(|conn| {
@@ -7687,6 +7679,134 @@ pub async fn handle_run(orch: &Orchestrator, request: &McpCallbackRequest) -> St
     run_reply_with_adjustments(reply, &adjustments)
 }
 
+/// Identify the denied operation against its normalized original call. Do not
+/// match command text: two items can run the same command with different settings.
+pub(super) fn fenced_item_selection(
+    request: &McpCallbackRequest,
+    stream_id: Option<&str>,
+) -> Option<FencedItemSelection> {
+    if request.tool != "run" {
+        return None;
+    }
+    let (mut payload, _) = cairn_common::run_grammar::normalize_run_input(&request.payload).ok()?;
+    let items = payload.get_mut("commands")?.as_array_mut()?;
+    let count = items.len();
+    let index = match stream_id {
+        Some(stream_id) => {
+            let index = checks::run_item_index(stream_id)?;
+            if run_item_stream_id(request.tool_use_id.as_deref()?, index) != stream_id {
+                return None;
+            }
+            index
+        }
+        None if count == 1 => 0,
+        None => return None,
+    };
+    let item = items.get(index)?.clone();
+    let parsed: RunItem = serde_json::from_value(item.clone()).ok()?;
+    if [parsed.command, parsed.code, parsed.target]
+        .iter()
+        .filter(|source| source.is_some())
+        .count()
+        != 1
+    {
+        return None;
+    }
+    *items = vec![item];
+    // Publication belongs to the original batch. A single item cannot satisfy
+    // a commit request that covered siblings as well.
+    let withheld_commit = if count > 1 {
+        let call = payload.as_object_mut()?;
+        call.remove("conflict_markers_reason");
+        call.remove("commit_msg")
+            .is_some_and(|value| !value.is_null())
+    } else {
+        false
+    };
+    let mut request = request.clone();
+    request.payload = payload;
+    Some(FencedItemSelection {
+        request,
+        index,
+        count,
+        withheld_commit,
+    })
+}
+
+pub(super) struct FencedItemSelection {
+    pub(super) request: McpCallbackRequest,
+    index: usize,
+    count: usize,
+    withheld_commit: bool,
+}
+
+impl FencedItemSelection {
+    pub(super) fn partial_note(&self) -> Option<String> {
+        (self.count > 1).then(|| {
+            let item = self.index + 1;
+            let count = self.count;
+            let publication = if self.withheld_commit {
+                " The original batch's requested commit is not published by this replay."
+            } else {
+                ""
+            };
+            format!(
+                "Approval of a parked run reruns only item {item} of {count}. Other items may already have run and will not be rerun.{publication}"
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_fenced_replay_selects_by_stream_not_command_and_withholds_batch_publication() {
+    let first = serde_json::json!({"command": "same", "timeout": 1});
+    let denied = serde_json::json!({"command": "same", "timeout": 2});
+    let last = serde_json::json!({"command": "other"});
+    let mut original = McpCallbackRequest {
+        tool: "run".into(),
+        tool_use_id: Some("call:one".into()),
+        payload: serde_json::json!({
+            "commands": [first, denied, last],
+            "executor": {"name": "fixed"},
+            "sequential": true,
+            "commit_msg": "publish both",
+            "conflict_markers_reason": "fixture",
+        }),
+        ..Default::default()
+    };
+    let selected = fenced_item_selection(&original, Some("call:one:1")).unwrap();
+    assert_eq!(selected.request.tool_use_id, original.tool_use_id);
+    assert_eq!(
+        selected.request.payload,
+        serde_json::json!({
+            "commands": [denied],
+            "executor": {"name": "fixed"},
+            "sequential": true,
+        })
+    );
+    assert!(selected.withheld_commit);
+    assert_eq!(original.payload["commands"].as_array().unwrap().len(), 3);
+
+    for stream in [
+        None,
+        Some("other:1"),
+        Some("call:one:01"),
+        Some("call:one:3"),
+        Some("call:one:check-1"),
+    ] {
+        assert!(
+            fenced_item_selection(&original, stream).is_none(),
+            "{stream:?}"
+        );
+    }
+    original.payload["commands"] = serde_json::json!([denied]);
+    let legacy = fenced_item_selection(&original, None).unwrap();
+    assert_eq!(legacy.request.payload, original.payload);
+    original.payload["commands"] = serde_json::json!([{}]);
+    assert!(fenced_item_selection(&original, None).is_none());
+}
+
 /// A stated `admission.class` only ever raises what an item's command
 /// classifies as (cairn/8888), so one at or below it states nothing: it is
 /// taken off the item, with the admission when nothing else is stated, and
@@ -7899,6 +8019,8 @@ async fn handle_normalized_run(
         return run_envelope(result, Vec::new());
     }
 
+    let correlated = correlate_batch_call(orch, request).await;
+    let request = correlated.as_ref().unwrap_or(request);
     let deadlines = CallDeadlines::for_request(arrival, request);
     if let Some(refusal) = reissue_refusal(orch, request).await {
         answer_timeline::set_outcome(AnswerOutcome::Refused);
@@ -8178,17 +8300,12 @@ async fn prepare_and_run_batch(
                 .ok(),
         });
     }
-    let transcript_event_uri = match (run_context.as_ref(), run_db.as_deref()) {
-        (Some(context), Some(db)) => {
-            run_transcript_event_uri(
-                orch,
-                db,
-                context,
-                request.tool_use_id.as_deref(),
-                &request.payload,
-            )
-            .await
-        }
+    let transcript_event_uri = match (
+        run_context.as_ref(),
+        run_db.as_deref(),
+        request.tool_use_id.as_deref(),
+    ) {
+        (Some(context), Some(db), Some(id)) => run_transcript_event_uri(db, context, id).await,
         _ => None,
     };
 
@@ -11537,6 +11654,30 @@ fn reacquire_after_superseded(
 /// answered twice. So the claim is exclusive (unanswered, unclaimed invocations
 /// only) and a tie refuses to claim at all, which costs that batch its suspension
 /// and costs no call a wrong answer.
+async fn correlate_batch_call(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+) -> Option<McpCallbackRequest> {
+    if request.tool_use_id.is_some() {
+        return None;
+    }
+    let (context, db) = super::run_context::lookup_run_routed(&orch.db, request)
+        .await
+        .ok()?;
+    let turn_id = super::durable_suspend::suspending_turn_id(orch, &db, &context.run_id).await?;
+    let Claim::One(id) =
+        claim_batch_tool_use_id(&db, &context.run_id, &turn_id, &request.payload).await
+    else {
+        return None;
+    };
+    // The stream, batch ledger, outer wait and a fence permission that takes
+    // over the call must all use the same provider ID. Correlate before any
+    // item can run rather than only when the batch reaches its inline limit.
+    let mut request = request.clone();
+    request.tool_use_id = Some(id);
+    Some(request)
+}
+
 pub(super) async fn claim_batch_tool_use_id(
     db: &crate::storage::LocalDb,
     run_id: &str,
@@ -12982,6 +13123,12 @@ impl BatchAnswer {
         }
     }
 
+    /// A fence rerun pays the original call's result debt only if the batch
+    /// actually completed. An inner suspension transfers that debt again.
+    pub(super) fn into_permission_reply(self) -> Option<(String, bool)> {
+        (!self.item_suspended).then_some((self.resume_text, self.is_error))
+    }
+
     /// The answer for a batch task that ended without producing one.
     fn task_failed() -> Self {
         Self::from_envelope(
@@ -13333,7 +13480,13 @@ fn spawn_parked_resolver(
         }
         // The item's permission request owns the continuation. Never resolve the
         // outer batch wait with a marker that could become a model-facing result.
+        // The ledger keeps no end for the call: the permission's answer is it.
+        // The wait the permission took over no longer holds the branch, so the
+        // replay deferred behind it is served here, as every other exit does.
         if answer.item_suspended {
+            if record.condition.holds_branch() {
+                crate::orchestrator::base_advance::on_branch_hold_released(&orch, &record.job_id);
+            }
             return;
         }
         // A permission that took this call over but did not suspend the item is
@@ -14068,6 +14221,20 @@ impl CallAnswer {
     async fn answer(&mut self, answer: BatchAnswer) -> String {
         use crate::mcp::handlers::durable_suspend::{self, HeldDelivery};
 
+        // An item that suspended handed the call to its own wait (a fence
+        // permission, an MCP continuation), so this reply is the suspension
+        // marker, not the batch's result. The call has not ended: like a
+        // park, the request ledger records no end for it, and the inner
+        // wait's answer is what continues the turn.
+        let handed_off = answer.item_suspended;
+        let ended = |outcome: AnswerOutcome| {
+            if handed_off {
+                AnswerOutcome::Parked
+            } else {
+                outcome
+            }
+        };
+
         // A held call learns that its turn yielded from its own record
         // (`HeldDelivery::TurnYielded`); an unheld one asks the turn.
         let answer = if self.held.is_none()
@@ -14120,7 +14287,7 @@ impl CallAnswer {
             .await;
         }
         let Some(held) = self.held.take() else {
-            return self.finish(AnswerOutcome::Answered, answer.envelope);
+            return self.finish(ended(AnswerOutcome::Answered), answer.envelope);
         };
         // On its own task, so a delivery that outlives the answer deadline
         // still lands instead of being dropped mid-write.
@@ -14131,7 +14298,7 @@ impl CallAnswer {
         let delivered = tokio::time::timeout_at(self.deadlines.answer, delivery).await;
         match delivered {
             Ok(Ok(Ok(HeldDelivery::Delivered))) => {
-                self.finish(AnswerOutcome::Held, answer.envelope)
+                self.finish(ended(AnswerOutcome::Held), answer.envelope)
             }
             Ok(Ok(Ok(HeldDelivery::TurnYielded))) => {
                 // A sibling call parked this turn while this one was held, so
@@ -14166,9 +14333,15 @@ impl CallAnswer {
                                 &held.record.job_id,
                             );
                         }
-                        self.finish(AnswerOutcome::Held, answer.envelope)
+                        self.finish(ended(AnswerOutcome::Held), answer.envelope)
                     }
                 }
+            }
+            Ok(Ok(Ok(HeldDelivery::Gone))) if handed_off => {
+                // The item's own wait took the record over and owns the
+                // call. Settling the record later as delivered on this socket
+                // would claim the marker answered it.
+                self.finish(AnswerOutcome::Parked, answer.envelope)
             }
             Ok(Ok(Ok(HeldDelivery::Gone))) => {
                 // An item's permission may have taken the record over and be
@@ -14188,7 +14361,7 @@ impl CallAnswer {
                     held.record.id
                 );
                 retry_held_delivery(&self.orch, held);
-                self.finish(AnswerOutcome::Held, answer.envelope)
+                self.finish(ended(AnswerOutcome::Held), answer.envelope)
             }
             Ok(Err(error)) => {
                 log::warn!(
@@ -14196,14 +14369,14 @@ impl CallAnswer {
                     held.record.id
                 );
                 retry_held_delivery(&self.orch, held);
-                self.finish(AnswerOutcome::Held, answer.envelope)
+                self.finish(ended(AnswerOutcome::Held), answer.envelope)
             }
             Err(_) => {
                 log::warn!(
                     "held run batch {} was still recording its inline answer at its answer deadline; it lands when the write does",
                     held.record.id
                 );
-                self.finish(AnswerOutcome::Held, answer.envelope)
+                self.finish(ended(AnswerOutcome::Held), answer.envelope)
             }
         }
     }
@@ -18347,7 +18520,11 @@ pub(crate) mod host_batch_tests {
             "the rest of the batch is still running"
         );
 
-        crate::orchestrator::lifecycle::stop_active_turn_for_run(&orch, "run-1", true);
+        crate::orchestrator::lifecycle::stop_active_turn_for_run(
+            &orch,
+            "run-1",
+            crate::orchestrator::lifecycle::ExternalStop::Operator,
+        );
         eventually(Duration::from_secs(5), || async {
             was(&tool.abandoned).then_some(())
         })

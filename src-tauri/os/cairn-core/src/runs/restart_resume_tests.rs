@@ -353,6 +353,17 @@ pub async fn settlement(db: &LocalDb, turn: &str) -> String {
     .await
     .expect("turn exists")
 }
+async fn await_permission_successor_start(db: &LocalDb, successor: &str) {
+    // The recording provider can observe the prompt before the start is persisted.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while settlement(db, successor).await != "running/-" {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the successor actually started");
+}
+
 /// Turns a launch on this host minted for `job` (seeded turns predate boot).
 pub async fn launched_turns(db: &LocalDb, job: &str) -> Vec<(String, String)> {
     let job = job.to_string();
@@ -2991,7 +3002,11 @@ async fn a_stop_and_the_kill_after_it_answer_each_call_once() {
 
     let stopper = orch.clone();
     tokio::task::spawn_blocking(move || {
-        crate::orchestrator::lifecycle::stop_active_turn_for_run(&stopper, "r-js", true)
+        crate::orchestrator::lifecycle::stop_active_turn_for_run(
+            &stopper,
+            "r-js",
+            crate::orchestrator::lifecycle::ExternalStop::Operator,
+        )
     })
     .await
     .unwrap();
@@ -3043,4 +3058,500 @@ async fn a_shutdown_kill_leaves_its_calls_to_the_boot_sweep() {
     .await;
 
     assert!(results_for(&db, "toolu_shut").await.is_empty());
+}
+/// The state a batch item's sandbox refusal leaves once the turn has durably
+/// suspended on it: the head turn `yielded` for the permission, the outer batch
+/// wait handed over to it, the call's `tool_use` recorded with no result, and
+/// the card pending on the predecessor host's run. No process survives.
+async fn seed_pending_batch_permission(db: &LocalDb, job: &str, turn: &str, tool_use_id: &str) {
+    seed_turn(
+        db,
+        turn,
+        job,
+        Some(&format!("r-{job}")),
+        1,
+        "yielded",
+        "initial",
+        None,
+    )
+    .await;
+    db.execute(
+        "UPDATE turns SET yield_reason = 'permission' WHERE id = ?1",
+        params![turn],
+    )
+    .await
+    .unwrap();
+    seed_calls(
+        db,
+        job,
+        turn,
+        2,
+        serde_json::json!([{
+            "id": tool_use_id,
+            "name": "mcp__cairn__run",
+            "input": {"commands": [{"command": "touch /host/guarded"}]}
+        }]),
+    )
+    .await;
+    let condition = serde_json::json!({
+        "kind": "run_batch",
+        "request_id": format!("req-{job}"),
+        "commits": false,
+        "label": "touch /host/guarded",
+        "host": true
+    })
+    .to_string();
+    db.execute(
+        "INSERT INTO agent_waits(id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,deadline_ms,kind,state,resolution_json,resolved_at,created_at)
+         VALUES('outer-' || ?1, ?1, 'r-' || ?1, 's-' || ?1, ?2, ?3, ?4, NULL, 'run_batch', 'resolved', ?5, 1, 1)",
+        params![
+            job,
+            turn,
+            tool_use_id,
+            condition,
+            crate::mcp::handlers::durable_suspend::TRANSFERRED_OUTCOME
+        ],
+    )
+    .await
+    .unwrap();
+    let crossing = serde_json::json!({
+        "kind": "shell",
+        "verb": "run",
+        "descriptor": "touch /host/guarded",
+        "summary": "a command the sandbox refused",
+        "request": {
+            "cwd": "/wt",
+            "run_id": format!("r-{job}"),
+            "tool": "run",
+            "payload": {"commands": [{"command": "touch /host/guarded"}]},
+            "tool_use_id": tool_use_id
+        }
+    })
+    .to_string();
+    db.execute(
+        "INSERT INTO permission_requests(id,run_id,job_id,tool_use_id,tool_name,tool_input,status,created_at,turn_id,uri_segment)
+         VALUES('perm-' || ?1, 'r-' || ?1, ?1, ?2, 'run', ?3, 'pending', 1, ?4, 'perm-1')",
+        params![job, tool_use_id, crossing, turn],
+    )
+    .await
+    .unwrap();
+    cairn_db::stored_status::jobs::seed_from_sources_for_test(db)
+        .await
+        .unwrap();
+}
+/// Everything boot could have done to a call a pending permission owns: nothing.
+async fn assert_permission_untouched(
+    db: &LocalDb,
+    job: &str,
+    turn: &str,
+    tool_use_id: &str,
+    at: &str,
+) {
+    assert_eq!(
+        text(
+            db,
+            "SELECT status FROM permission_requests WHERE id = 'perm-' || ?1",
+            job
+        )
+        .await
+        .as_deref(),
+        Some("pending"),
+        "{at}: the card stays answerable"
+    );
+    assert_eq!(
+        text(
+            db,
+            "SELECT state || '/' || COALESCE(yield_reason, '-') || '/' || COALESCE(end_reason, '-') FROM turns WHERE id = ?1",
+            turn
+        )
+        .await
+        .as_deref(),
+        Some("yielded/permission/-"),
+        "{at}: the head stays yielded for its permission"
+    );
+    assert!(
+        results_for(db, tool_use_id).await.is_empty(),
+        "{at}: boot answers nothing for a call its permission owns"
+    );
+    assert!(
+        launched_turns(db, job).await.is_empty(),
+        "{at}: boot mints no competing continuation"
+    );
+    assert_eq!(launched_runs(db, job).await, 0, "{at}: and starts no run");
+    assert_eq!(
+        text(db, "SELECT state || '/' || COALESCE(resolution_json, '-') FROM agent_waits WHERE id = 'outer-' || ?1", job)
+            .await
+            .as_deref(),
+        Some(format!(
+            "resolved/{}",
+            crate::mcp::handlers::durable_suspend::TRANSFERRED_OUTCOME
+        ))
+        .as_deref(),
+        "{at}: the handed-over batch wait is not reclaimed"
+    );
+}
+/// Plan 9123 step 5: the host restarts while a batch item's sandbox refusal
+/// waits on its card, and no process is left to receive an answer. Neither the
+/// stale-run sweep, the wait reconciler, the post-readiness resume, nor a DAG
+/// advance of the execution answers the call, reruns the command, or launches a
+/// continuation: the pending card stays the call's one owner. A denial that
+/// arrives afterwards is delivered exactly once, as a failed result for the
+/// original call carrying the note, in one started `permission_response`
+/// successor on a fresh run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pending_batch_permission_survives_a_restart_and_a_later_denial_resumes_once() {
+    use crate::mcp::handlers::permission::{
+        resolve_permission_request, testing::desktop_approval, PermissionAnswer, PermissionDecision,
+    };
+    const NOTE: &str = "write it under $TMPDIR instead";
+    let (orch, db, prompts, _backend) = host_with("restart-pending-permission", true).await;
+    seed_node_job(&db, "jp", 1, "active").await;
+    seed_pending_batch_permission(&db, "jp", "turn-jp", "toolu-guarded").await;
+
+    reconcile(&orch).await;
+    assert_eq!(
+        text(&db, "SELECT status FROM runs WHERE id = ?1", "r-jp")
+            .await
+            .as_deref(),
+        Some("crashed"),
+        "the predecessor host's run is settled"
+    );
+    assert_permission_untouched(&db, "jp", "turn-jp", "toolu-guarded", "stale-run sweep").await;
+
+    // Before readiness, then after it, in the order startup runs them.
+    assert_eq!(resume(&orch).await, super::RestartResumeSummary::default());
+    orch.mark_startup_recovery_ready();
+    crate::mcp::handlers::durable_suspend::reconcile(&orch).await;
+    assert_permission_untouched(&db, "jp", "turn-jp", "toolu-guarded", "wait reconcile").await;
+    let summary = resume(&orch).await;
+    assert_eq!(summary.selected, 0, "{summary:?}");
+    assert_permission_untouched(&db, "jp", "turn-jp", "toolu-guarded", "restart resume").await;
+    let claimed = crate::execution::advancement::advance_execution_with_actions(&orch, "exec-jp")
+        .await
+        .unwrap();
+    assert!(
+        claimed.is_empty(),
+        "the DAG must not relaunch a job its pending permission owns: {claimed:?}"
+    );
+    assert_permission_untouched(&db, "jp", "turn-jp", "toolu-guarded", "DAG advance").await;
+    assert!(prompts.lock().unwrap().is_empty());
+
+    resolve_permission_request(
+        &orch,
+        "perm-jp",
+        PermissionAnswer::from_operator(PermissionDecision::Deny, desktop_approval())
+            .with_note(NOTE),
+    )
+    .await
+    .expect("the card is still answerable after the restart");
+
+    assert_eq!(
+        text(
+            &db,
+            "SELECT status FROM permission_requests WHERE id = ?1",
+            "perm-jp"
+        )
+        .await
+        .as_deref(),
+        Some("denied")
+    );
+    let results = results_for(&db, "toolu-guarded").await;
+    assert_eq!(
+        results.len(),
+        1,
+        "one result for the refused call: {results:?}"
+    );
+    assert_eq!(results[0]["isError"], true, "{:?}", results[0]);
+    let result_text = results[0]["toolResult"].to_string();
+    assert!(
+        result_text.contains(NOTE),
+        "the denial carries its note: {result_text}"
+    );
+    let successors = launched_turns(&db, "jp").await;
+    assert_eq!(successors.len(), 1, "one continuation: {successors:?}");
+    assert_eq!(successors[0].1, "permission_response");
+    assert_eq!(
+        text(
+            &db,
+            "SELECT predecessor_id FROM turns WHERE id = ?1",
+            &successors[0].0
+        )
+        .await
+        .as_deref(),
+        Some("turn-jp")
+    );
+    await_prompts(&prompts, 1).await;
+    assert_eq!(launched_runs(&db, "jp").await, 1, "on one fresh run");
+    await_permission_successor_start(&db, &successors[0].0).await;
+
+    // A later boot finds the call answered and its continuation already owned.
+    crate::mcp::handlers::durable_suspend::reconcile(&orch).await;
+    assert_eq!(resume(&orch).await.admitted, 0);
+    assert_eq!(results_for(&db, "toolu-guarded").await.len(), 1);
+    assert_eq!(launched_turns(&db, "jp").await.len(), 1);
+    assert_eq!(prompts.lock().unwrap().len(), 1);
+}
+/// How far the previous host got with an answered batch permission before it
+/// died: the answer and its pending `permission_response` successor are
+/// recorded, and the call's result either is or is not.
+enum AnsweredBeforeRestart {
+    /// Denied, with no result stored.
+    Denied,
+    /// Approved, re-executed, and its real result stored.
+    ApprovedWithResult(&'static str),
+    /// Approved, with no result: the command may or may not have run.
+    ApprovedOutcomeUnknown,
+    /// Approved, re-executed, and its result stored, then archived: the row
+    /// keeps its `toolUseId` while `toolResult` leaves `data`.
+    ApprovedWithArchivedResult,
+}
+/// Seed the pending card, record `answer` the way the resolver's transaction
+/// does (answer plus successor, one commit, before boot), and hand back the
+/// successor that transaction minted.
+async fn seed_answered_batch_permission(
+    db: &LocalDb,
+    job: &str,
+    tool_use_id: &str,
+    answer: &AnsweredBeforeRestart,
+    note: &str,
+) -> String {
+    let turn = format!("turn-{job}");
+    seed_pending_batch_permission(db, job, &turn, tool_use_id).await;
+    let (status, response) = match answer {
+        AnsweredBeforeRestart::Denied => (
+            "denied",
+            serde_json::json!({"behavior": "deny", "message": note, "deniedBy": "the operator"})
+                .to_string(),
+        ),
+        _ => (
+            "allowed",
+            serde_json::json!({"behavior": "allow"}).to_string(),
+        ),
+    };
+    let resume = crate::mcp::handlers::permission::record_permission_response(
+        db,
+        &format!("perm-{job}"),
+        status,
+        &response,
+        100,
+    )
+    .await
+    .unwrap();
+    assert!(!resume.duplicate);
+    let successor = resume
+        .successor_turn_id()
+        .expect("the answer mints its successor in the same commit")
+        .to_string();
+    if let AnsweredBeforeRestart::ApprovedWithResult(content) = answer {
+        db.execute(
+            "INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,parent_tool_use_id,created_at)
+             VALUES('e-result-' || ?1,'r-' || ?1,'s-' || ?1,?2,3,3,'tool_result',?3,NULL,3)",
+            params![
+                job,
+                turn.as_str(),
+                serde_json::json!({
+                    "eventType": "tool_result",
+                    "sessionId": format!("s-{job}"),
+                    "isError": false,
+                    "toolUseId": tool_use_id,
+                    "toolResult": content,
+                })
+                .to_string()
+            ],
+        )
+        .await
+        .unwrap();
+    }
+    if let AnsweredBeforeRestart::ApprovedWithArchivedResult = answer {
+        db.execute(
+            "INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,parent_tool_use_id,created_at)
+             VALUES('e-result-' || ?1,'r-' || ?1,'s-' || ?1,?2,3,3,'tool_result',?3,NULL,3)",
+            params![
+                job,
+                turn.as_str(),
+                serde_json::json!({
+                    "eventType": "tool_result",
+                    "archived": "zstd",
+                    "toolUseId": tool_use_id,
+                })
+                .to_string()
+            ],
+        )
+        .await
+        .unwrap();
+    }
+    successor
+}
+/// `state/start_reason/predecessor` of one turn.
+async fn turn_shape(db: &LocalDb, turn: &str) -> String {
+    text(
+        db,
+        "SELECT state || '/' || start_reason || '/' || COALESCE(predecessor_id, '-') FROM turns WHERE id = ?1",
+        turn,
+    )
+    .await
+    .expect("turn exists")
+}
+/// Every turn of `job` other than the seeded predecessor.
+async fn turns_after_predecessor(db: &LocalDb, job: &str) -> Vec<String> {
+    let job = job.to_string();
+    db.read(move |conn| {
+        let job = job.clone();
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT id FROM turns WHERE job_id = ?1 AND id != 'turn-' || ?1 ORDER BY sequence",
+                    params![job.as_str()],
+                )
+                .await?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next().await? {
+                out.push(row.get::<String>(0)?);
+            }
+            Ok(out)
+        })
+    })
+    .await
+    .unwrap()
+}
+/// Plan 9123 step 5, answered half: the previous host recorded the answer and
+/// its successor, then died before driving it. Boot keeps that exact successor
+/// through the stale-run sweep, leaves it alone until readiness, then starts it
+/// once with one result for the original call. Returns that result.
+async fn assert_answered_permission_recovers_once(
+    name: &str,
+    answer: AnsweredBeforeRestart,
+) -> (serde_json::Value, String) {
+    const NOTE: &str = "write it under $TMPDIR instead";
+    let (orch, db, prompts, _backend) = host_with(name, true).await;
+    seed_node_job(&db, "ja", 1, "active").await;
+    let successor = seed_answered_batch_permission(&db, "ja", "toolu-guarded", &answer, NOTE).await;
+    assert_eq!(
+        turn_shape(&db, &successor).await,
+        "pending/permission_response/turn-ja"
+    );
+    let results_before = results_for(&db, "toolu-guarded").await.len();
+
+    reconcile(&orch).await;
+    assert_eq!(
+        text(&db, "SELECT status FROM runs WHERE id = ?1", "r-ja")
+            .await
+            .as_deref(),
+        Some("crashed")
+    );
+    assert_eq!(
+        turn_shape(&db, &successor).await,
+        "pending/permission_response/turn-ja",
+        "the stale-run sweep keeps the answer's exact successor"
+    );
+    crate::mcp::handlers::durable_suspend::reconcile(&orch).await;
+    assert_eq!(resume(&orch).await, super::RestartResumeSummary::default());
+    assert_eq!(
+        turn_shape(&db, &successor).await,
+        "pending/permission_response/turn-ja",
+        "nothing drives the successor before readiness"
+    );
+    assert_eq!(
+        results_for(&db, "toolu-guarded").await.len(),
+        results_before
+    );
+    assert!(prompts.lock().unwrap().is_empty());
+
+    orch.mark_startup_recovery_ready();
+    let summary = resume(&orch).await;
+    assert_eq!(
+        summary.selected, 0,
+        "the restart resume must not compete with the answer: {summary:?}"
+    );
+    await_prompts(&prompts, 1).await;
+    assert_eq!(
+        turns_after_predecessor(&db, "ja").await,
+        vec![successor.clone()],
+        "the answer's own successor is the one continuation"
+    );
+    await_permission_successor_start(&db, &successor).await;
+    assert_eq!(launched_runs(&db, "ja").await, 1);
+    let results = results_for(&db, "toolu-guarded").await;
+    assert_eq!(results.len(), 1, "one result for the call: {results:?}");
+    assert_eq!(
+        db.query_opt_i64("SELECT COUNT(*) FROM run_batch_requests", ())
+            .await
+            .unwrap(),
+        Some(0),
+        "recovery never re-dispatches the batch"
+    );
+    assert_eq!(
+        text(
+            &db,
+            "SELECT COALESCE(resume_error, '-') FROM permission_requests WHERE id = ?1",
+            "perm-ja"
+        )
+        .await
+        .as_deref(),
+        Some("-")
+    );
+
+    // A second pass, as a later boot would make, finds nothing owed.
+    crate::mcp::handlers::durable_suspend::reconcile(&orch).await;
+    assert_eq!(resume(&orch).await, super::RestartResumeSummary::default());
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(results_for(&db, "toolu-guarded").await.len(), 1);
+    assert_eq!(turns_after_predecessor(&db, "ja").await, vec![successor]);
+    assert_eq!(prompts.lock().unwrap().len(), 1);
+    let prompt = prompts.lock().unwrap()[0].clone();
+    (results[0].clone(), prompt)
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_denial_recorded_before_a_restart_is_delivered_once_into_its_successor() {
+    let (result, _) = assert_answered_permission_recovers_once(
+        "restart-answered-denial",
+        AnsweredBeforeRestart::Denied,
+    )
+    .await;
+    assert_eq!(result["isError"], true, "{result}");
+    let body = result["toolResult"].to_string();
+    assert!(body.contains("Denied by the operator"), "{body}");
+    assert!(body.contains("write it under $TMPDIR instead"), "{body}");
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approved_result_stored_before_a_restart_is_not_answered_again() {
+    const REAL: &str = "the approved batch's real result";
+    let (result, _) = assert_answered_permission_recovers_once(
+        "restart-answered-with-result",
+        AnsweredBeforeRestart::ApprovedWithResult(REAL),
+    )
+    .await;
+    assert_eq!(
+        result["toolResult"], REAL,
+        "the stored result stands: {result}"
+    );
+    assert_eq!(result["isError"], false);
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approval_with_no_recorded_outcome_is_reported_unknown_and_not_replayed() {
+    let (result, _) = assert_answered_permission_recovers_once(
+        "restart-answered-unknown",
+        AnsweredBeforeRestart::ApprovedOutcomeUnknown,
+    )
+    .await;
+    assert_eq!(result["isError"], true, "{result}");
+    let body = result["toolResult"].to_string();
+    assert!(body.contains("outcome is unknown"), "{body}");
+    assert!(body.contains("did not rerun"), "{body}");
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_archived_result_stored_before_a_restart_is_not_answered_again() {
+    let (result, prompt) = assert_answered_permission_recovers_once(
+        "restart-answered-archived",
+        AnsweredBeforeRestart::ApprovedWithArchivedResult,
+    )
+    .await;
+    assert_eq!(
+        result["archived"], "zstd",
+        "the archived result stands as the call's one answer: {result}"
+    );
+    assert!(
+        prompt.contains("has since been archived"),
+        "the continuation is told the result exists without a new one: {prompt}"
+    );
 }

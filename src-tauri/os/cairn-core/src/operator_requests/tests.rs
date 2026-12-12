@@ -7615,9 +7615,13 @@ mod outcome_delivery {
             .await
             .unwrap();
         park(&orch, &filed.request.id, "pending").await;
-        durable_suspend::cancel_run_waits_for_stop(&orch.db.local, "run")
-            .await
-            .unwrap();
+        durable_suspend::cancel_run_waits_for_stop(
+            &orch.db.local,
+            "run",
+            crate::mcp::handlers::permission::WithdrawalCause::OperatorStop,
+        )
+        .await
+        .unwrap();
         let card = get(&orch, &filed.request.id).await.unwrap().unwrap();
         assert!(!card.requesters[0].answered_by_call);
 

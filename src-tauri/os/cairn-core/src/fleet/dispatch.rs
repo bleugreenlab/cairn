@@ -2997,7 +2997,11 @@ impl Fleet {
                 &runner_context_id,
                 &format!("{}:{}", request.request_id, request.attempt_id),
                 RunnerCallbackContext {
-                    request: Some(batch.request.clone()),
+                    request: Some({
+                        let mut origin = batch.request.clone();
+                        origin.tool_use_id = Some(batch.tool_use_id.clone());
+                        origin
+                    }),
                     run_context: batch.run_context.clone(),
                     check_status_board: None,
                     run_batch_request_id: Some(request.request_id.clone()),
@@ -3359,6 +3363,7 @@ impl Fleet {
                 RunnerCallbackResult::Completed
             }
             RunnerCallback::SandboxDenied {
+                stream_id,
                 command,
                 denial,
                 reported_denial,
@@ -3410,7 +3415,8 @@ impl Fleet {
                     &command,
                     &command,
                     reported_denial.as_deref(),
-                );
+                )
+                .with_item_stream(stream_id);
                 // The binding names the executor that ran the item, so a
                 // refusal can offer running it there once by request.
                 if let Some(binding) = context.executor_binding.as_ref() {
@@ -5684,7 +5690,7 @@ pub(super) fn serialize_process_batch(
         items.push(ProcessBatchItem {
             stated_admission,
             header,
-            stream_id: format!("{}:{index}", batch.tool_use_id),
+            stream_id: crate::mcp::handlers::run::run_item_stream_id(&batch.tool_use_id, index),
             execution,
             program,
             args,

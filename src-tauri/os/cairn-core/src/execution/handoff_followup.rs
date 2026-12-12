@@ -73,6 +73,38 @@
 //! (its verification) runs owes nothing either: the trial's settlement wakes
 //! it with what to do next. That fact lives in the private database, so it is
 //! asked before the owning database's predicate ([`trial_running`]).
+//!
+//! ## Two halves of "wakes by itself"
+//!
+//! The predicate is the union of two different facts. What the job *awaits*
+//! (a wait, a question, a permission, a started sub-task, a check request of
+//! its own, an armed wake) is work outside its turn whose own settlement wakes
+//! it, however long that takes. What Cairn *owes* it and has not carried yet (a
+//! queued message, an owed result) is a delivery that should resume it now.
+//! For a turn end both mean the same thing, so [`will_wake_by_itself`] reads
+//! them together. They part ways once time has passed: an owed delivery still
+//! uncarried long after it was due is a symptom, not a reason to wait.
+//!
+//! ## A yielded head nothing drives
+//!
+//! The same facts answer the converse question about a suspended job: a
+//! self-suspended head turn must have something that will continue it. Either
+//! the job still awaits something, a successor turn has started, a launch is
+//! in flight, or the yield is under a recorded intentional disposition (an
+//! active hold, an operator stop or park, a terminal job). A head that has
+//! none of these [`STRANDED_YIELD_SECS`] after the thing it waited on settled
+//! is stranded: cairn/9072's batch permission was denied, its
+//! `permission_response` successor was minted two seconds later, and that
+//! successor sat pending for an hour and a half with its run still live.
+//!
+//! [`stranded_yielded_heads`] reads that shape, a pending successor that never
+//! started counting the same as none, and [`sweep_stranded_yields`] records
+//! each episode once as a `yielded_head_stranded` runner event naming the
+//! predecessor and successor turns, so a metric can count them. It is
+//! detection only: nothing here starts, wakes, or replays anything, because a
+//! blanket continuation from this vantage could rerun work whose outcome is
+//! unknown. A watchdog-cut turn (`interrupted`, cairn/9108) is not a yield and
+//! never reaches it.
 
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
@@ -189,20 +221,12 @@ pub(crate) fn steer_text(artifact_name: Option<&str>) -> String {
     )
 }
 
-/// Something durable that will wake the job by itself. Each arm is a fact the
-/// node is waiting on, never a guess about whether it is still working. An
-/// owed-result notice counts while it is inside the horizon the delivery path
-/// still carries it in.
-static SELF_SUSPENDED_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    let owed = crate::messages::side_channel::OWED_RESULT_SOURCE_KINDS
-        .map(|kind| format!("'{kind}'"))
-        .join(", ");
+/// What job `?1` awaits: work outside its turn whose own settlement wakes it.
+/// Each arm is a fact the node is waiting on, never a guess about whether it
+/// is still working.
+static AWAITED_ARMS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
-        "SELECT 1 WHERE
-       EXISTS (SELECT 1 FROM queued_messages WHERE job_id = ?1 AND delivered_at IS NULL)
-       OR EXISTS (SELECT 1 FROM agent_waits WHERE job_id = ?1 AND state IN ('pending', 'resolving'))
-       OR EXISTS (SELECT 1 FROM suppressed_wakes WHERE job_id = ?1 AND delivered_at IS NULL
-                   AND created_at > ?2 AND source_kind IN ({owed}))
+        "(EXISTS (SELECT 1 FROM agent_waits WHERE job_id = ?1 AND state IN ('pending', 'resolving'))
        OR EXISTS (SELECT 1 FROM prompts p JOIN runs r ON r.id = p.run_id
                    WHERE r.job_id = ?1 AND p.response IS NULL AND p.withdrawn_at IS NULL)
        OR EXISTS (SELECT 1 FROM permission_requests pr LEFT JOIN runs r ON r.id = pr.run_id
@@ -213,13 +237,45 @@ static SELF_SUSPENDED_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::ne
                      AND EXISTS (SELECT 1 FROM turns t WHERE t.job_id = task.id))
        OR EXISTS (SELECT 1 FROM check_requests
                    WHERE requester_job_id = ?1 AND cadence = '{requested}'
-                     AND state IN {open})
-     LIMIT 1",
+                     AND state IN {open}))",
         pending_permission = cairn_db::pending_permission_sql!(),
         requested = crate::execution::checks::requests::REQUESTED_CADENCE,
         open = crate::execution::checks::requests::OPEN_STATES,
     )
 });
+
+/// What Cairn owes job `?1` and has not carried yet: delivery resumes it. An
+/// owed-result notice counts while it is inside the horizon (`?2`, its
+/// earliest `created_at`) the delivery path still carries it in.
+static UNDELIVERED_ARMS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let owed = crate::messages::side_channel::OWED_RESULT_SOURCE_KINDS
+        .map(|kind| format!("'{kind}'"))
+        .join(", ");
+    format!(
+        "(EXISTS (SELECT 1 FROM queued_messages WHERE job_id = ?1 AND delivered_at IS NULL)
+       OR EXISTS (SELECT 1 FROM suppressed_wakes WHERE job_id = ?1 AND delivered_at IS NULL
+                   AND created_at > ?2 AND source_kind IN ({owed})))"
+    )
+});
+
+/// Something durable that will wake the job by itself: either half.
+static SELF_SUSPENDED_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "SELECT 1 WHERE {} OR {} LIMIT 1",
+        AWAITED_ARMS.as_str(),
+        UNDELIVERED_ARMS.as_str()
+    )
+});
+
+static AWAITED_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("SELECT 1 WHERE {} LIMIT 1", AWAITED_ARMS.as_str()));
+
+static UNDELIVERED_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("SELECT 1 WHERE {} LIMIT 1", UNDELIVERED_ARMS.as_str()));
+
+fn notice_cutoff(now: i64) -> i64 {
+    now - crate::orchestrator::wakes::NOTICE_DELIVERY_HORIZON_SECS
+}
 
 /// Whether something durable will wake job `job_id` by itself, so a turn that
 /// ended without its handoff is not the end of the story.
@@ -227,8 +283,7 @@ pub(crate) async fn will_wake_by_itself(
     conn: &crate::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<bool> {
-    let cutoff =
-        chrono::Utc::now().timestamp() - crate::orchestrator::wakes::NOTICE_DELIVERY_HORIZON_SECS;
+    let cutoff = notice_cutoff(chrono::Utc::now().timestamp());
     if conn
         .query_first_row(SELF_SUSPENDED_SQL.as_str(), params![job_id, cutoff])
         .await?
@@ -237,6 +292,255 @@ pub(crate) async fn will_wake_by_itself(
         return Ok(true);
     }
     armed_wake_outstanding(conn, job_id).await
+}
+
+/// Whether job `job_id` awaits something whose settlement wakes it: the
+/// awaited half of [`will_wake_by_itself`], with the armed wakes.
+pub(crate) async fn awaits_something(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+) -> DbResult<bool> {
+    if conn
+        .query_first_row(AWAITED_SQL.as_str(), params![job_id])
+        .await?
+        .is_some()
+    {
+        return Ok(true);
+    }
+    armed_wake_outstanding(conn, job_id).await
+}
+
+/// Whether Cairn owes job `job_id` a delivery it has not carried yet: the
+/// undelivered half of [`will_wake_by_itself`].
+async fn owes_delivery(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+    now: i64,
+) -> DbResult<bool> {
+    Ok(conn
+        .query_first_row(
+            UNDELIVERED_SQL.as_str(),
+            params![job_id, notice_cutoff(now)],
+        )
+        .await?
+        .is_some())
+}
+
+/// How long a self-suspended head may stand with nothing driving it, counted
+/// from when the last thing it waited on settled, before it reads stranded.
+/// Every owner that continues a yield (a wait's resolver, an answered
+/// permission's successor driver, the idle flush, a hold's release) acts well
+/// inside this; it is also the checkpoint the continuation-miss metric uses.
+pub(crate) const STRANDED_YIELD_SECS: i64 = 600;
+
+/// The runner event one stranded episode records, once per predecessor turn.
+pub(crate) const STRANDED_YIELD_EVENT: &str = "yielded_head_stranded";
+
+/// One self-suspended head turn that nothing is continuing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StrandedYield {
+    pub(crate) job_id: String,
+    /// The yielded turn: the job's head, or the predecessor of its head.
+    pub(crate) predecessor_turn_id: String,
+    pub(crate) yield_reason: String,
+    pub(crate) run_id: Option<String>,
+    pub(crate) run_status: Option<String>,
+    pub(crate) run_exit_reason: Option<String>,
+    /// The pending successor heading the job, minted and never started; `None`
+    /// when no successor was minted at all.
+    pub(crate) successor_turn_id: Option<String>,
+    /// When the last thing the head waited on settled: the yield itself, the
+    /// successor's minting, a permission answer, or a wait's resolution.
+    pub(crate) owed_since: i64,
+    /// A queued message or owed result stands undelivered beside it.
+    pub(crate) undelivered: bool,
+}
+
+impl StrandedYield {
+    /// The predecessor run's ending, which separates a continuation lost while
+    /// its process lived (cairn/9072's shape) from one lost with its process.
+    pub(crate) fn exit_class(&self) -> String {
+        match (&self.run_status, &self.run_exit_reason) {
+            (None, _) => "no_run".to_string(),
+            (Some(_), Some(reason)) => format!("exited:{reason}"),
+            (Some(status), None) => format!("run_{status}"),
+        }
+    }
+}
+
+/// Every non-terminal job whose head is a self-suspended turn, or a pending
+/// successor of one, with no started successor, no running turn, no active
+/// hold, and no operator stop or park on it. What it awaits and when it became
+/// owed are judged per row afterwards.
+static STRANDED_CANDIDATES_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let reasons = crate::messages::delivery::SELF_SUSPEND_REASONS
+        .map(|reason| format!("'{reason}'"))
+        .join(", ");
+    format!(
+        "SELECT j.id, p.id, p.yield_reason, p.run_id, r.status, r.exit_reason,
+                CASE WHEN head.id <> p.id THEN head.id END,
+                max(COALESCE(p.ended_at, p.updated_at),
+                    CASE WHEN head.id <> p.id THEN head.created_at ELSE 0 END,
+                    COALESCE((SELECT max(pr.responded_at) FROM permission_requests pr
+                               WHERE pr.turn_id = p.id), 0),
+                    COALESCE((SELECT max(w.resolved_at) FROM agent_waits w
+                               WHERE w.predecessor_turn_id = p.id), 0) / 1000)
+           FROM jobs j
+           JOIN turns head ON head.id = j.current_turn_id
+           JOIN turns p ON p.id = CASE head.state WHEN 'yielded' THEN head.id
+                                                  WHEN 'pending' THEN head.predecessor_id END
+           LEFT JOIN runs r ON r.id = p.run_id
+          WHERE j.status NOT IN ('failed', 'cancelled', 'complete')
+            AND p.job_id = j.id
+            AND p.state = 'yielded'
+            AND p.yield_reason IN ({reasons})
+            AND COALESCE(p.end_reason, '') <> 'user_stop'
+            AND COALESCE(r.exit_reason, '') <> 'user_stop'
+            AND NOT EXISTS (SELECT 1 FROM turns s
+                             WHERE s.predecessor_id = p.id AND s.started_at IS NOT NULL)
+            AND NOT EXISTS (SELECT 1 FROM turns live
+                             WHERE live.job_id = j.id AND live.state = 'running')
+            AND NOT EXISTS (SELECT 1 FROM provider_limit_holds h
+                             WHERE h.job_id = j.id AND h.state = 'active')
+            AND NOT EXISTS (SELECT 1 FROM task_parks tp
+                             WHERE tp.job_id = j.id AND tp.turn_id IN (p.id, head.id))
+          ORDER BY j.id"
+    )
+});
+
+/// The self-suspended heads in `db` that nothing has continued for
+/// [`STRANDED_YIELD_SECS`]. `claimed` is the set of jobs with a launch in
+/// flight, held in memory, so it is passed in.
+pub(crate) async fn stranded_yielded_heads(
+    db: &crate::storage::LocalDb,
+    claimed: &std::collections::HashSet<String>,
+    now: i64,
+) -> DbResult<Vec<StrandedYield>> {
+    let claimed = claimed.clone();
+    db.read(move |conn| {
+        Box::pin(async move {
+            let mut rows = conn.query(STRANDED_CANDIDATES_SQL.as_str(), ()).await?;
+            let mut candidates = Vec::new();
+            while let Some(row) = rows.next().await? {
+                candidates.push(StrandedYield {
+                    job_id: row.text(0)?,
+                    predecessor_turn_id: row.text(1)?,
+                    yield_reason: row.text(2)?,
+                    run_id: row.opt_text(3)?,
+                    run_status: row.opt_text(4)?,
+                    run_exit_reason: row.opt_text(5)?,
+                    successor_turn_id: row.opt_text(6)?,
+                    owed_since: row.i64(7)?,
+                    undelivered: false,
+                });
+            }
+            drop(rows);
+            let mut stranded = Vec::new();
+            for mut candidate in candidates {
+                if claimed.contains(&candidate.job_id)
+                    || candidate.owed_since > now - STRANDED_YIELD_SECS
+                    || awaits_something(conn, &candidate.job_id).await?
+                {
+                    continue;
+                }
+                candidate.undelivered = owes_delivery(conn, &candidate.job_id, now).await?;
+                stranded.push(candidate);
+            }
+            Ok(stranded)
+        })
+    })
+    .await
+}
+
+/// Record each stranded episode once, as a runner event keyed by its
+/// predecessor turn, and return the ones recorded now.
+pub(crate) async fn record_stranded_yields(
+    db: &crate::storage::LocalDb,
+    runner_incarnation: &str,
+    stranded: Vec<StrandedYield>,
+    now: i64,
+) -> DbResult<Vec<StrandedYield>> {
+    let mut recorded = Vec::new();
+    for episode in stranded {
+        let detail = serde_json::json!({
+            "job_id": episode.job_id,
+            "predecessor_turn_id": episode.predecessor_turn_id,
+            "yield_reason": episode.yield_reason,
+            "run_id": episode.run_id,
+            "run_status": episode.run_status,
+            "run_exit_reason": episode.run_exit_reason,
+            "exit_class": episode.exit_class(),
+            "successor_turn_id": episode.successor_turn_id,
+            "owed_since": episode.owed_since,
+            "stranded_for_s": now - episode.owed_since,
+            "undelivered": episode.undelivered,
+        });
+        let saved = db
+            .execute(
+                "INSERT INTO runner_events(id, runner_incarnation, kind, occurred_at_ms, detail_json)
+                 SELECT ?1, ?2, ?3, ?4, ?5
+                  WHERE NOT EXISTS (
+                    SELECT 1 FROM runner_events WHERE kind = ?3
+                       AND json_extract(detail_json, '$.predecessor_turn_id') = ?6)",
+                params![
+                    uuid::Uuid::now_v7().to_string(),
+                    runner_incarnation,
+                    STRANDED_YIELD_EVENT,
+                    now * 1000,
+                    detail.to_string(),
+                    episode.predecessor_turn_id.as_str()
+                ],
+            )
+            .await?;
+        if saved > 0 {
+            recorded.push(episode);
+        }
+    }
+    Ok(recorded)
+}
+
+/// The periodic pass: this host's private database, after this process's
+/// restart resume has had its chance, the same scope and gate as the other
+/// stranded-work sweeps. Observation only.
+pub(crate) async fn sweep_stranded_yields(orch: &Orchestrator) -> usize {
+    if !orch.restart_resume_pass_over() {
+        return 0;
+    }
+    let now = chrono::Utc::now().timestamp();
+    let db = &orch.db.local;
+    let stranded = match stranded_yielded_heads(db, &orch.claimed_launch_job_ids(), now).await {
+        Ok(stranded) => stranded,
+        Err(error) => {
+            log::error!("stranded-yield sweep failed to read heads: {error}");
+            return 0;
+        }
+    };
+    if stranded.is_empty() {
+        return 0;
+    }
+    let incarnation = orch.fleet.runner_incarnation().unwrap_or("embedded");
+    let recorded = match record_stranded_yields(db, incarnation, stranded, now).await {
+        Ok(recorded) => recorded,
+        Err(error) => {
+            log::error!("stranded-yield sweep failed to record: {error}");
+            return 0;
+        }
+    };
+    for episode in &recorded {
+        log::warn!(
+            "yielded head stranded: job {} turn {} ({}) has had nothing driving it for {}s; \
+             successor {}, run {} {}, undelivered {}",
+            episode.job_id,
+            episode.predecessor_turn_id,
+            episode.yield_reason,
+            now - episode.owed_since,
+            episode.successor_turn_id.as_deref().unwrap_or("none"),
+            episode.run_id.as_deref().unwrap_or("none"),
+            episode.exit_class(),
+            episode.undelivered,
+        );
+    }
+    recorded.len()
 }
 
 /// The unmuted wakes armed for job `job_id`: the ones its agent made, and the

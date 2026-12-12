@@ -317,12 +317,32 @@ fn park_queue_boundary_for_hold(
     Ok(yielded)
 }
 
-pub fn stop_active_turn_for_run(orch: &Orchestrator, run_id: &str, cancel_owned_waits: bool) {
-    // A durable self-suspend already yielded on its own wait; only external
-    // Stop cancels that wait and relabels its turn as user_stop.
-    if !cancel_owned_waits {
-        return;
+/// Who ended a run from outside its own turn. Both cancel the run's own waits
+/// and settle its live turn `user_stop` (a provider change is the operator's
+/// edit, as [`kill_cut_off_reason`] records); the cause is what a withdrawn
+/// batch permission tells its reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalStop {
+    /// The operator's Stop.
+    Operator,
+    /// The operator moved the job to another provider, closing its session.
+    ProviderChange,
+}
+
+impl ExternalStop {
+    fn withdrawal_cause(self) -> crate::mcp::handlers::permission::WithdrawalCause {
+        use crate::mcp::handlers::permission::WithdrawalCause;
+        match self {
+            Self::Operator => WithdrawalCause::OperatorStop,
+            Self::ProviderChange => WithdrawalCause::ProviderChange,
+        }
     }
+}
+
+/// End `run_id`'s live turn for a stop from outside it: cancel the waits the
+/// run owns and relabel its turn `user_stop`. A durable self-suspend never comes
+/// here; it already yielded on its own wait.
+pub fn stop_active_turn_for_run(orch: &Orchestrator, run_id: &str, stop: ExternalStop) {
     let job_id = job_id_for_run(orch, run_id);
     let launch_lock = job_id.as_deref().map(|id| orch.job_launch_lock(id));
     let (identity, owner, turn_id) = {
@@ -342,7 +362,7 @@ pub fn stop_active_turn_for_run(orch: &Orchestrator, run_id: &str, cancel_owned_
             .or_else(|| active_turn_id_for_run(orch, run_id));
         (identity, owner, turn_id)
     };
-    cancel_owned_waits_for_run(orch, run_id);
+    cancel_owned_waits_for_run(orch, run_id, stop);
     let Some(turn_id) = turn_id else {
         return;
     };
@@ -382,8 +402,9 @@ pub fn stop_active_turn_for_run(orch: &Orchestrator, run_id: &str, cancel_owned_
     }
 }
 
-fn cancel_owned_waits_for_run(orch: &Orchestrator, run_id: &str) {
+fn cancel_owned_waits_for_run(orch: &Orchestrator, run_id: &str, stop: ExternalStop) {
     orch.write_stops.raise(run_id);
+    let cause = stop.withdrawal_cause();
     let cancelled = run_db_blocking({
         let dbs = orch.db.clone();
         let run_id = run_id.to_string();
@@ -391,7 +412,8 @@ fn cancel_owned_waits_for_run(orch: &Orchestrator, run_id: &str) {
             let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
                 .await
                 .map_err(|error| error.to_string())?;
-            crate::mcp::handlers::durable_suspend::cancel_run_waits_for_stop(&db, &run_id).await
+            crate::mcp::handlers::durable_suspend::cancel_run_waits_for_stop(&db, &run_id, cause)
+                .await
         }
     });
     match cancelled {
@@ -865,6 +887,8 @@ fn park_owned_turn_launch_locked(
         return Ok(false);
     }
     // Do not restake a wait resolved during handoff or overwrite operator Stop.
+    // Accounting is already retired, so an interrupt the transport refuses must
+    // not abandon the park half-done: the call it parks still resumes.
     if let Err(error) = crate::backends::stdin::send_interrupt(
         &orch.process_state,
         run_id,
@@ -1684,6 +1708,30 @@ pub(crate) fn cancel_open_input_and_live_turns_for_job(
                         &process_state,
                     )
                     .await?;
+                    let mut permission_runs = conn
+                        .query(
+                            concat!(
+                                "SELECT DISTINCT pr.run_id FROM permission_requests pr
+                                 WHERE pr.job_id = ?1 AND pr.status = 'pending' AND ",
+                                cairn_db::batch_fence_permission_sql!()
+                            ),
+                            (job_id.as_str(),),
+                        )
+                        .await?;
+                    let mut runs = Vec::new();
+                    while let Some(row) = permission_runs.next().await? {
+                        runs.push(row.text(0)?);
+                    }
+                    drop(permission_runs);
+                    for run_id in runs {
+                        crate::mcp::handlers::permission::stop_batch_permissions_conn(
+                            conn,
+                            &run_id,
+                            now,
+                            crate::mcp::handlers::permission::WithdrawalCause::OperatorStop,
+                        )
+                        .await?;
+                    }
                     // A claimed terminal-completion turn is left running, so only
                     // the turns this cancels can stop heading the job as running.
                     let mut rows = conn
@@ -1931,11 +1979,12 @@ fn stop_session_with_pause_intent(
             if let Some(job_id) = job_id_for_run(orch, run_id) {
                 cancel_provider_holds(orch, &job_id)?;
             }
-            cancel_owned_waits_for_run(orch, run_id);
+            cancel_owned_waits_for_run(orch, run_id, ExternalStop::Operator);
             settle_active_turn(orch, run_id);
         }
         StopReason::Message => settle_active_turn(orch, run_id),
-        StopReason::Park(_) => stop_active_turn_for_run(orch, run_id, false),
+        // A durable self-suspend already yielded on its own wait.
+        StopReason::Park(_) => {}
     }
     let settle_turn = !matches!(reason, StopReason::Park(_));
     let guard = launch_lock

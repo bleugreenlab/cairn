@@ -115,6 +115,7 @@ async fn raise_denial(
                     &orch,
                     RunnerCallback::SandboxDenied {
                         runner_context_id: "ctx".into(),
+                        stream_id: Some(format!("{TOOL_USE}:0")),
                         command: format!("cat {path}"),
                         cwd: "/tmp/worktree".into(),
                         denial: SandboxDenial::Path(path),
@@ -219,6 +220,112 @@ async fn executor_fence_wait_suspends_with_the_marker_and_raises_one_permission(
     assert!(orch.park_slots.armed(RUN), "the budget path parks the turn");
 }
 
+#[tokio::test(start_paused = true)]
+async fn relayed_batch_denial_during_park_grace_continues_the_original_call() {
+    let orch = fence_orchestrator(false).await;
+    let delivered = register_recording_provider(&orch);
+    let task = raise_denial(&orch, "/outside/guarded-test-file", CrossingAccess::Write).await;
+    assert_eq!(task.await.unwrap(), RunnerCallbackResult::Suspended);
+    assert!(orch.park_slots.armed(RUN));
+
+    // Keep Tokio from automatically advancing the grace timer while the
+    // database resolves the permission. The callback has already returned.
+    let answer = async {
+        let (request_id, status, _) = permission(&orch).await;
+        assert_eq!(status, "pending");
+        resolve_permission_request(
+            &orch,
+            &request_id,
+            parent_answer(PermissionDecision::Deny).with_note("use the temporary file instead"),
+        )
+        .await
+        .unwrap();
+    };
+    tokio::pin!(answer);
+    loop {
+        tokio::select! {
+            () = &mut answer => break,
+            () = tokio::task::yield_now() => {}
+        }
+    }
+    assert_eq!(permission(&orch).await.1, "denied");
+    assert_eq!(turn_count(&orch).await, 2, "the answer minted a successor");
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    // Wait at the observable boundary, not for an assumed disk-write delay.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let result = orch
+                .db
+                .local
+                .query_one(
+                    "SELECT COUNT(*) FROM events WHERE event_type = 'tool_result'
+                       AND json_extract(data, '$.toolUseId') = ?1
+                       AND json_extract(data, '$.isError') = 1",
+                    (TOOL_USE,),
+                    |row| row.i64(0),
+                )
+                .await
+                .unwrap();
+            let started = orch.db.local.query_opt_text(
+                "SELECT id FROM turns WHERE predecessor_id = ?1 AND start_reason = 'permission_response'
+                   AND started_at IS NOT NULL",
+                (TURN,),
+            ).await.unwrap();
+            let prompt_received = String::from_utf8_lossy(&delivered.lock().unwrap())
+                .contains("use the temporary file instead");
+            if let Some(id) = started.filter(|_| result == 1 && prompt_received) {
+                assert_eq!(orch.process_state.get_current_turn_id(RUN).as_deref(), Some(id.as_str()));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the stored denial must produce the original call's tool result");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_denial_with_no_storable_result_settles_its_successor() {
+    let orch = fence_orchestrator(false).await;
+    let task = raise_denial(&orch, "/outside/guarded-test-file", CrossingAccess::Write).await;
+    assert_eq!(task.await.unwrap(), RunnerCallbackResult::Suspended);
+    let (id, _, _) = permission(&orch).await;
+    orch.db
+        .local
+        .execute_script(
+            "CREATE TRIGGER reject_permission_result BEFORE INSERT ON events
+         WHEN NEW.event_type = 'tool_result'
+         BEGIN SELECT RAISE(ABORT, 'test refused the result'); END;",
+        )
+        .await
+        .unwrap();
+    let delivered = register_recording_provider(&orch);
+    orch.process_state.transition_to_warm(RUN);
+
+    resolve_permission_request(&orch, &id, parent_answer(PermissionDecision::Deny))
+        .await
+        .unwrap();
+    let state = orch
+        .db
+        .local
+        .query_opt_text("SELECT state FROM turns WHERE predecessor_id = ?1", (TURN,))
+        .await
+        .unwrap();
+    let error = orch
+        .db
+        .local
+        .query_opt_text(
+            "SELECT resume_error FROM permission_requests WHERE status = 'denied'",
+            (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(state.as_deref(), Some("cancelled"));
+    assert!(error.unwrap().contains("test refused the result"));
+    assert!(delivered.lock().unwrap().is_empty());
+}
+
 /// The executor's denylist is the executor's: a key on a remote machine is
 /// on no list this runner holds, so the operator gate cannot rest on the
 /// runner's list. The relayed read carries the sensitive-read kind through
@@ -277,6 +384,7 @@ async fn a_relayed_git_index_write_with_a_recovered_path_is_refused() {
             &orch,
             RunnerCallback::SandboxDenied {
                 runner_context_id: "ctx".into(),
+                stream_id: None,
                 command: " git mv src-tauri/a src-tauri/b && git status --short | head".into(),
                 cwd: "/tmp/worktree".into(),
                 denial: SandboxDenial::Path(
@@ -327,6 +435,7 @@ async fn a_relayed_denial_with_no_bounded_rerun_is_refused_without_a_permission(
                 &orch,
                 RunnerCallback::SandboxDenied {
                     runner_context_id: "ctx".into(),
+                    stream_id: None,
                     // Positional arguments make the launcher's script
                     // unreadable, so this stays unrecognized.
                     command: " sh -c 'git mv \"$1\" b' _ a".into(),
@@ -549,6 +658,71 @@ async fn withdrawal_after_a_transferred_outer_wait_restores_it() {
     assert_eq!(turn_state(&orch).await, "yielded");
 }
 
+#[tokio::test(start_paused = true)]
+async fn another_crossing_in_an_approved_batch_inherits_the_held_call() {
+    let orch = fence_orchestrator(false).await;
+    orch.db
+        .local
+        .execute(
+            "INSERT INTO agent_waits(
+             id, job_id, run_id, session_id, predecessor_turn_id, tool_use_id,
+             condition_json, state, created_at
+         ) VALUES ('outer-wait', 'job-1', ?1, 'session-1', ?2, ?3,
+             '{\"kind\":\"run_batch\",\"request_id\":\"request-1\",\"commits\":false}',
+             'pending', 1)",
+            (RUN, TURN, TOOL_USE),
+        )
+        .await
+        .unwrap();
+
+    let first = raise_denial(&orch, "/outside/first-test-file", CrossingAccess::Write).await;
+    assert_eq!(first.await.unwrap(), RunnerCallbackResult::Suspended);
+    let (first_id, _, _) = permission(&orch).await;
+    let accepted = crate::mcp::handlers::permission::record_permission_response(
+        &orch.db.local,
+        &first_id,
+        "allowed",
+        r#"{"behavior":"allow"}"#,
+        100,
+    )
+    .await
+    .unwrap();
+    let successor_id = accepted.successor_turn_id().expect("one pending successor");
+
+    // The approved operation reaches a second path before its result exists.
+    let second = raise_denial(&orch, "/outside/second-test-file", CrossingAccess::Write).await;
+    assert_eq!(second.await.unwrap(), RunnerCallbackResult::Suspended);
+    let (id, turn_id) = orch
+        .db
+        .local
+        .query_one(
+            "SELECT id, turn_id FROM permission_requests WHERE status = 'pending'",
+            (),
+            |row| Ok((row.text(0)?, row.text(1)?)),
+        )
+        .await
+        .unwrap();
+    assert_ne!(id, first_id);
+    assert_eq!(turn_id, successor_id);
+    assert_eq!(turn_count(&orch).await, 2);
+
+    let delivered = register_recording_provider(&orch);
+    orch.process_state.transition_to_warm(RUN);
+    resolve_permission_request(
+        &orch,
+        &id,
+        parent_answer(PermissionDecision::Deny).with_note("second path denied"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(turn_count(&orch).await, 2);
+    assert_eq!(
+        orch.process_state.get_current_turn_id(RUN).as_deref(),
+        Some(successor_id)
+    );
+    assert!(String::from_utf8_lossy(&delivered.lock().unwrap()).contains("second path denied"));
+}
+
 /// Stdin of a warm process, recording every prompt it is sent.
 struct RecordingStdin(Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -563,16 +737,7 @@ impl std::io::Write for RecordingStdin {
     }
 }
 
-/// The provider turn ends while the fence wait is inline (the warm process
-/// goes idle), so nothing holds the yielded turn when the batch settles.
-/// Withdrawal continues it through the single successor owner: exactly one
-/// `permission_response` successor, started on the warm process, which is
-/// told the permission was withdrawn. A late answerer's notice ("no turn
-/// was started") would be false in the turn it is delivered in. Withdrawing
-/// the same request again, or answering it late, continues nothing further.
-#[tokio::test(start_paused = true)]
-async fn withdrawal_after_the_provider_turn_ended_continues_into_one_successor() {
-    let orch = fence_orchestrator(false).await;
+fn register_recording_provider(orch: &Orchestrator) -> Arc<std::sync::Mutex<Vec<u8>>> {
     let delivered = Arc::new(std::sync::Mutex::new(Vec::new()));
     orch.process_state
         .register_process(
@@ -590,6 +755,20 @@ async fn withdrawal_after_the_provider_turn_ended_continues_into_one_successor()
         )
         .unwrap();
     orch.process_state.begin_turn(RUN, TURN);
+    delivered
+}
+
+/// The provider turn ends while the fence wait is inline (the warm process
+/// goes idle), so nothing holds the yielded turn when the batch settles.
+/// Withdrawal continues it through the single successor owner: exactly one
+/// `permission_response` successor, started on the warm process, which is
+/// told the permission was withdrawn. A late answerer's notice ("no turn
+/// was started") would be false in the turn it is delivered in. Withdrawing
+/// the same request again, or answering it late, continues nothing further.
+#[tokio::test(start_paused = true)]
+async fn withdrawal_after_the_provider_turn_ended_continues_into_one_successor() {
+    let orch = fence_orchestrator(false).await;
+    let delivered = register_recording_provider(&orch);
     let turns_before = turn_count(&orch).await;
 
     let task = raise(&orch).await;
@@ -598,8 +777,22 @@ async fn withdrawal_after_the_provider_turn_ended_continues_into_one_successor()
     tokio::time::sleep(Duration::from_secs(10)).await;
     orch.fleet
         .settle_runner_contexts_for_request("request-1", "attempt-1");
-    assert_withdrawn_reply(&task.await.unwrap());
+    assert_eq!(task.await.unwrap(), RunnerCallbackResult::Suspended);
     assert_withdrawn_with(&orch, "batch_settled").await;
+    let transcript = orch
+        .db
+        .local
+        .query_all(
+            "SELECT json_extract(data, '$.toolResult') FROM events
+         WHERE event_type = 'tool_result' AND json_extract(data, '$.toolUseId') = ?1
+           AND json_extract(data, '$.isError') = 1",
+            (TOOL_USE,),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(transcript.len(), 1);
+    assert!(transcript[0].contains("withdrawn before it was answered"));
 
     let successors = orch
         .db

@@ -681,7 +681,245 @@ const LOOKUPS: &[(&str, usize)] = &[
     ("SELECT id FROM check_result_observations WHERE project_id=?1 AND public_handle=?2", 2),
     ("SELECT public_handle FROM check_result_observations WHERE id=?1", 1),
     ("SELECT occurred_at_ms FROM runner_events WHERE kind='runner_started' AND occurred_at_ms > ?1 ORDER BY occurred_at_ms LIMIT 1", 1),
+    ("SELECT id, status, created_at, responded_at, turn_id, resume_error FROM permission_requests WHERE run_id=?1 AND tool_use_id=?2 ORDER BY created_at", 2),
+    ("SELECT id, state, started_at, end_reason FROM turns INDEXED BY idx_turns_predecessor_id WHERE predecessor_id=?1 AND start_reason='permission_response' ORDER BY created_at LIMIT 1", 1),
 ];
+
+/// File the permission an item of the batch suspended on, under its call.
+async fn file_permission(db: &LocalDb, tool_use_id: &str, created_at: i64) {
+    db.execute(
+        "INSERT INTO permission_requests (id, run_id, tool_use_id, tool_name, tool_input, status, created_at, turn_id) \
+         VALUES ('perm-1', 'run', ?1, 'run', '{}', 'pending', ?2, 'turn')",
+        (tool_use_id, created_at),
+    )
+    .await
+    .unwrap();
+}
+
+async fn answer_permission(db: &LocalDb, status: &str, responded_at: i64) {
+    db.execute(
+        "UPDATE permission_requests SET status=?1, responded_at=?2 WHERE id='perm-1'",
+        (status, responded_at),
+    )
+    .await
+    .unwrap();
+}
+
+/// Mint the `permission_response` successor of the call's turn, not started.
+async fn continue_into(db: &LocalDb, state: &str) {
+    db.execute(
+        "INSERT INTO turns (id, session_id, run_id, job_id, sequence, state, start_reason, predecessor_id, created_at, updated_at) \
+         VALUES ('successor', 'sess', 'run', 'job', 2, ?1, 'permission_response', 'turn', 2, 2)",
+        (state,),
+    )
+    .await
+    .unwrap();
+}
+
+/// A batch whose item suspended on a fence permission replies with the
+/// item-suspension marker and records no end. Held (its outer wait was
+/// transferred to the permission) or unheld (it never had one), it reads as
+/// handed to the permission until that answer continues the turn, never as
+/// delivered by the marker or by the transferred wait, and never as lost to a
+/// restart while the permission still owns it.
+#[tokio::test]
+async fn a_call_handed_to_its_items_permission_reads_the_permission_until_it_continues() {
+    for held in [false, true] {
+        let db = fixture(&format!("lifecycle-handoff-{held}.db")).await;
+        seed::seed(&db, REQUEST, "toolu_fence", "job", "run", "p", 1_000_000).await;
+        if held {
+            db.execute_script(format!(
+                r#"INSERT INTO agent_waits (id, job_id, run_id, session_id, predecessor_turn_id, tool_use_id, condition_json, state, resolution_json, created_at, resolved_at)
+                   VALUES ('wait-held', 'job', 'run', 'sess', 'turn', 'toolu_fence', '{{"kind":"run_batch","request_id":"{REQUEST}"}}', 'resolved', '{{"outcome":"transferred_to_inner_wait"}}', 1000500, 1001000);"#
+            ))
+            .await
+            .unwrap();
+        }
+        file_permission(&db, "toolu_fence", 1_001).await;
+
+        let pending = lifecycle(&db, REQUEST, &context()).await;
+        assert_eq!(pending.end.kind, "open", "held={held}: {:?}", pending.end);
+        assert!(
+            pending.end.sentence.contains("permission `perm-1`")
+                && pending.end.sentence.contains("pending"),
+            "held={held}: {}",
+            pending.end.sentence
+        );
+        let restarted = Context {
+            incarnation: Some("incarnation-2".into()),
+            ..context()
+        };
+        assert_eq!(
+            lifecycle(&db, REQUEST, &restarted).await.end.kind,
+            "open",
+            "held={held}: a restart leaves the pending permission the owner"
+        );
+        let in_flight = Context {
+            in_flight: true,
+            ..context()
+        };
+        assert_eq!(
+            lifecycle(&db, REQUEST, &in_flight).await.end.kind,
+            "still_running",
+            "held={held}: a call that has not replied yet is still its batch's"
+        );
+
+        answer_permission(&db, "denied", 6_454).await;
+        let stranded = lifecycle(&db, REQUEST, &context()).await;
+        assert_eq!(stranded.end.kind, "open", "held={held}: {:?}", stranded.end);
+        assert!(
+            stranded.end.sentence.contains("denied")
+                && stranded
+                    .end
+                    .sentence
+                    .contains("no `permission_response` turn continues it"),
+            "held={held}: {}",
+            stranded.end.sentence
+        );
+
+        db.execute(
+            "UPDATE permission_requests SET resume_error='its result could not be stored' WHERE id='perm-1'",
+            (),
+        )
+        .await
+        .unwrap();
+        let undriven = lifecycle(&db, REQUEST, &context()).await;
+        assert_eq!(undriven.end.kind, "lost", "held={held}: {:?}", undriven.end);
+        assert_eq!(
+            undriven.end.quoted.as_deref(),
+            Some("its result could not be stored"),
+            "held={held}"
+        );
+        db.execute(
+            "UPDATE permission_requests SET resume_error=NULL WHERE id='perm-1'",
+            (),
+        )
+        .await
+        .unwrap();
+
+        continue_into(&db, "pending").await;
+        let minted = lifecycle(&db, REQUEST, &context()).await;
+        assert_eq!(minted.end.kind, "open", "held={held}: {:?}", minted.end);
+        assert!(
+            minted
+                .end
+                .sentence
+                .contains("turn `successor` has not started"),
+            "held={held}: {}",
+            minted.end.sentence
+        );
+
+        // A successor stopped before it ran is not a delivery, whatever
+        // state it reached.
+        db.execute(
+            "UPDATE turns SET state='cancelled', end_reason='stopped' WHERE id='successor'",
+            (),
+        )
+        .await
+        .unwrap();
+        let stopped = lifecycle(&db, REQUEST, &context()).await;
+        assert_eq!(stopped.end.kind, "lost", "held={held}: {:?}", stopped.end);
+        assert!(
+            stopped
+                .end
+                .sentence
+                .contains("turn `successor` ended `cancelled` without starting"),
+            "held={held}: {}",
+            stopped.end.sentence
+        );
+        assert_eq!(
+            stopped.end.quoted.as_deref(),
+            Some("stopped"),
+            "held={held}"
+        );
+
+        db.execute(
+            "UPDATE turns SET state='running', end_reason=NULL, started_at=6455 WHERE id='successor'",
+            (),
+        )
+        .await
+        .unwrap();
+        let continued = lifecycle(&db, REQUEST, &context()).await;
+        assert_eq!(continued.end.kind, "delivered", "held={held}");
+        assert_eq!(continued.end.at_ms, Some(6_455_000), "held={held}");
+        assert!(
+            continued.end.sentence.contains("as turn `successor`"),
+            "held={held}: {}",
+            continued.end.sentence
+        );
+        let text = render(&continued);
+        assert!(
+            text.contains("## Permissions (`permission_requests`)")
+                && text.contains("- `perm-1`: denied, filed")
+                && text.contains("continued by turn `successor` (running), started"),
+            "held={held}: {text}"
+        );
+
+        // The successor re-drives the call and its item raises a second
+        // card under the same tool call, from inside that successor. The
+        // original call's hand-off is still the first card, continued.
+        db.execute(
+            "INSERT INTO permission_requests (id, run_id, tool_use_id, tool_name, tool_input, status, created_at, turn_id) \
+             VALUES ('perm-2', 'run', 'toolu_fence', 'run', '{}', 'pending', 6456, 'successor')",
+            (),
+        )
+        .await
+        .unwrap();
+        let resuspended = lifecycle(&db, REQUEST, &context()).await;
+        assert_eq!(resuspended.end.kind, "delivered", "held={held}");
+        assert!(
+            resuspended.end.sentence.contains("permission `perm-1`"),
+            "held={held}: {}",
+            resuspended.end.sentence
+        );
+        assert_eq!(resuspended.permissions.len(), 2, "held={held}");
+    }
+}
+
+/// The specimen: a call recorded `answered` when it replied with the marker,
+/// while its permission was still unanswered, reads as that marker. A call
+/// whose permission was answered before it replied carried a real result.
+#[tokio::test]
+async fn a_call_recorded_answered_with_the_marker_reads_as_its_hand_off() {
+    let db = fixture("lifecycle-handoff-answered.db").await;
+    seed::seed(&db, REQUEST, "toolu_fence", "job", "run", "p", 1_000_000).await;
+    file_permission(&db, "toolu_fence", 1_001).await;
+    seed::seed_end(&db, REQUEST, End::Answered, None, 1_002_000).await;
+    answer_permission(&db, "denied", 6_454).await;
+
+    let marker = lifecycle(&db, REQUEST, &context()).await;
+    assert!(
+        marker
+            .end
+            .sentence
+            .contains("with the item-suspension marker, not a result")
+            && !marker.end.sentence.contains("answered on its call"),
+        "{}",
+        marker.end.sentence
+    );
+    assert_eq!(marker.end.kind, "open");
+
+    // Answered a second before the call replied: the reply carried its
+    // re-driven result.
+    answer_permission(&db, "allowed", 1_001).await;
+    let real = lifecycle(&db, REQUEST, &context()).await;
+    assert_eq!(real.end.kind, "delivered");
+    assert!(
+        real.end.sentence.starts_with("answered on its call"),
+        "{}",
+        real.end.sentence
+    );
+
+    // Answered in the same whole second the call replied (1_002_000 ms):
+    // `responded_at` cannot order the two, so the recorded answer stands.
+    answer_permission(&db, "denied", 1_002).await;
+    let same_second = lifecycle(&db, REQUEST, &context()).await;
+    assert!(
+        same_second.end.sentence.starts_with("answered on its call"),
+        "{}",
+        same_second.end.sentence
+    );
+}
 
 #[tokio::test]
 async fn every_lookup_searches_an_index() {

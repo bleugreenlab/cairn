@@ -2143,7 +2143,11 @@ pub(super) mod background_completion_tests {
         // The parked call returned without the result, as a real park does.
         super::mark_owed_by_notice(&orch, vec![("j-c1".into(), "pkt-1".into())]);
 
-        crate::orchestrator::lifecycle::stop_active_turn_for_run(&orch, "run-parent", true);
+        crate::orchestrator::lifecycle::stop_active_turn_for_run(
+            &orch,
+            "run-parent",
+            crate::orchestrator::lifecycle::ExternalStop::Operator,
+        );
         assert_eq!(state_of_turn(&orch.db.local, ANCHOR).await, "cancelled");
         assert_eq!(
             orch.db

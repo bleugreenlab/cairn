@@ -2469,7 +2469,7 @@ async fn reconcile_stale_runs_db(
             // that run is crashed, the same boot must see and cancel the turn.
             let mut rows = conn
                 .query(
-                    "SELECT t.id, t.job_id
+                    concat!("SELECT t.id, t.job_id
                      FROM turns t
                      WHERE t.state = 'pending'
                        AND t.run_id IS NULL
@@ -2485,7 +2485,11 @@ async fn reconcile_stale_runs_db(
                        AND NOT EXISTS (
                            SELECT 1 FROM message_replacements m
                            WHERE m.new_turn_id = t.id AND m.stage = 'installed'
-                       )",
+                       )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM permission_requests pr
+                           WHERE ", cairn_db::batch_permission_owns_successor_sql!(), "
+                       )"),
                     params![boot_at],
                 )
                 .await?;

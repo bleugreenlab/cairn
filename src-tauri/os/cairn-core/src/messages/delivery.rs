@@ -394,11 +394,18 @@ pub(crate) fn head_turn_active_sync(db: &LocalDb, job_id: &str) -> bool {
 /// `execution/delegation/runtime/resume.rs`) before extending.
 /// `safety_pause` is deliberately absent: it has no live writer, and a
 /// historical turn carrying it must not hold messages forever.
+/// The `turns.yield_reason`s of a turn that suspended itself on something it
+/// waits for, as opposed to one that was set aside by someone else.
+pub(crate) const SELF_SUSPEND_REASONS: [&str; 5] = [
+    "user_input",
+    "permission",
+    "dependency_wait",
+    "wait",
+    "provider_limit",
+];
+
 fn is_self_suspend_reason(reason: &str) -> bool {
-    matches!(
-        reason,
-        "user_input" | "permission" | "dependency_wait" | "wait" | "provider_limit"
-    )
+    SELF_SUSPEND_REASONS.contains(&reason)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

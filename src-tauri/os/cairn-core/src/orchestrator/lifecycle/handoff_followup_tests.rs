@@ -448,7 +448,7 @@ fn job_wait_readers_share_the_permission_predicate() {
     for (source, reader, predicate) in [
         (
             include_str!("../../execution/handoff_followup.rs"),
-            "static SELF_SUSPENDED_SQL",
+            "static AWAITED_ARMS",
             "cairn_db::pending_permission_sql!()",
         ),
         (
@@ -644,4 +644,210 @@ async fn an_armed_wake_that_cannot_fire_does_not_exempt_the_node() {
         );
         assert_eq!(steers(&orch).await.len(), 1, "{case}");
     }
+}
+
+/// The cairn/9072 rows: the builder's batch yielded on its own permission,
+/// the permission was denied at 1000, and its `permission_response` successor
+/// was minted at 1002 and never started while the run stayed live.
+const DENIED_WITH_PENDING_SUCCESSOR: &str =
+    "UPDATE turns SET state = 'yielded', yield_reason = 'permission', ended_at = 100
+      WHERE id = 'turn-1';
+     INSERT INTO permission_requests(id, run_id, job_id, tool_use_id, tool_name, tool_input,
+                                     status, created_at, responded_at, turn_id)
+       VALUES ('perm', 'run-b', 'j-builder', 'tu', 'run', '{}', 'denied', 90, 1000, 'turn-1');
+     INSERT INTO turns(id, session_id, job_id, sequence, predecessor_id, state, start_reason,
+                       created_at, updated_at)
+       VALUES ('turn-2', 'session-b', 'j-builder', 2, 'turn-1', 'pending', 'permission_response',
+               1002, 1002);
+     UPDATE jobs SET current_turn_id = 'turn-2' WHERE id = 'j-builder';";
+
+const OWED_AT: i64 = 1002;
+const CHECKPOINT: i64 = OWED_AT + crate::execution::handoff_followup::STRANDED_YIELD_SECS;
+
+async fn stranded_at(
+    orch: &Orchestrator,
+    claimed: &[&str],
+    now: i64,
+) -> Vec<crate::execution::handoff_followup::StrandedYield> {
+    let claimed = claimed.iter().map(|job| job.to_string()).collect();
+    crate::execution::handoff_followup::stranded_yielded_heads(&orch.db.local, &claimed, now)
+        .await
+        .unwrap()
+}
+
+/// The specimen reads stranded at the ten-minute checkpoint and not a second
+/// before, naming its predecessor, its never-started successor and its live
+/// run; a yield with no successor minted at all reads the same way. Recording
+/// it twice stores one event.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yielded_head_nothing_continues_reads_stranded_once() {
+    use crate::execution::handoff_followup::{
+        record_stranded_yields, StrandedYield, STRANDED_YIELD_EVENT,
+    };
+    let orch = fixture("stranded-yield-specimen.db").await;
+    orch.db
+        .local
+        .execute_script(DENIED_WITH_PENDING_SUCCESSOR)
+        .await
+        .unwrap();
+    assert!(stranded_at(&orch, &[], CHECKPOINT - 1).await.is_empty());
+    let stranded = stranded_at(&orch, &[], CHECKPOINT).await;
+    let specimen = StrandedYield {
+        job_id: BUILDER.into(),
+        predecessor_turn_id: "turn-1".into(),
+        yield_reason: "permission".into(),
+        run_id: Some("run-b".into()),
+        run_status: Some("live".into()),
+        run_exit_reason: None,
+        successor_turn_id: Some("turn-2".into()),
+        owed_since: OWED_AT,
+        undelivered: false,
+    };
+    assert_eq!(stranded, vec![specimen.clone()]);
+    assert_eq!(specimen.exit_class(), "run_live");
+
+    for _ in 0..2 {
+        let recorded = record_stranded_yields(&orch.db.local, "inc", stranded.clone(), CHECKPOINT)
+            .await
+            .unwrap();
+        assert!(recorded.len() <= 1);
+    }
+    assert_eq!(
+        text(
+            &orch,
+            &format!(
+                "SELECT COUNT(*) || ' ' || json_extract(detail_json, '$.successor_turn_id')
+                        || ' ' || json_extract(detail_json, '$.stranded_for_s')
+                   FROM runner_events WHERE kind = '{STRANDED_YIELD_EVENT}'
+                    AND json_extract(detail_json, '$.predecessor_turn_id') = 'turn-1'"
+            )
+        )
+        .await
+        .as_deref(),
+        Some("1 turn-2 600")
+    );
+
+    let orch = fixture("stranded-yield-no-successor.db").await;
+    orch.db
+        .local
+        .execute_script(
+            "UPDATE turns SET state = 'yielded', yield_reason = 'permission', ended_at = 100
+              WHERE id = 'turn-1';
+             INSERT INTO permission_requests(id, run_id, job_id, tool_use_id, tool_name,
+                                             tool_input, status, created_at, responded_at, turn_id)
+               VALUES ('perm', 'run-b', 'j-builder', 'tu', 'run', '{}', 'denied', 90, 1000, 'turn-1');",
+        )
+        .await
+        .unwrap();
+    let stranded = stranded_at(&orch, &[], 1600).await;
+    assert_eq!(
+        stranded
+            .iter()
+            .map(|s| (s.owed_since, s.successor_turn_id.clone()))
+            .collect::<Vec<_>>(),
+        vec![(1000, None)]
+    );
+}
+
+/// A yielded head with an owner is not stranded: a live wait or permission,
+/// an intentional hold, an operator stop, a started or launching continuation,
+/// a terminal job. Nor is a turn the watchdog cut (cairn/9108), which did not
+/// yield. Each case starts from the specimen, which reads stranded on its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_yielded_head_with_an_owner_is_not_stranded() {
+    let cases: [(&str, &str, &[&str]); 8] = [
+        (
+            "a wait still pending on it",
+            "INSERT INTO agent_waits(id, job_id, run_id, session_id, predecessor_turn_id, tool_use_id,
+                                     condition_json, state, created_at)
+               VALUES ('wait', 'j-builder', 'run-b', 'session-b', 'turn-1', 'tu2', '{}', 'pending', 1)",
+            &[],
+        ),
+        (
+            "a fresh permission card still pending",
+            "INSERT INTO permission_requests(id, run_id, job_id, tool_use_id, tool_name, tool_input,
+                                             status, created_at, turn_id)
+               VALUES ('perm2', 'run-b', 'j-builder', 'tu2', 'run', '{}', 'pending', 1001, 'turn-1')",
+            &[],
+        ),
+        (
+            "an intentional hold",
+            "INSERT INTO provider_limit_holds(id, job_id, run_id, turn_id, backend, boundary_source,
+                                              state, created_at, updated_at, kind)
+               VALUES ('hold', 'j-builder', 'run-b', 'turn-1', 'claude', 'queue', 'active', 1, 1,
+                       'yield')",
+            &[],
+        ),
+        (
+            "the operator's stop",
+            "UPDATE runs SET status = 'exited', exit_reason = 'user_stop' WHERE id = 'run-b'",
+            &[],
+        ),
+        (
+            "a provider continuation that started",
+            "UPDATE turns SET state = 'running', run_id = 'run-b', started_at = 1003
+              WHERE id = 'turn-2'",
+            &[],
+        ),
+        ("a launch in flight", "SELECT 1", &[BUILDER]),
+        (
+            "a terminal job",
+            "UPDATE jobs SET status = 'cancelled' WHERE id = 'j-builder'",
+            &[],
+        ),
+        (
+            "a turn the watchdog cut",
+            "UPDATE jobs SET current_turn_id = 'turn-1' WHERE id = 'j-builder';
+             DELETE FROM turns WHERE id = 'turn-2';
+             UPDATE turns SET state = 'interrupted', yield_reason = NULL,
+                              end_reason = 'watchdog_recovery'
+              WHERE id = 'turn-1';",
+            &[],
+        ),
+    ];
+    for (index, (case, sql, claimed)) in cases.into_iter().enumerate() {
+        let orch = fixture(&format!("stranded-yield-owned-{index}.db")).await;
+        orch.db
+            .local
+            .execute_script(DENIED_WITH_PENDING_SUCCESSOR)
+            .await
+            .unwrap();
+        assert_eq!(stranded_at(&orch, &[], CHECKPOINT).await.len(), 1, "{case}");
+        orch.db.local.execute_script(sql).await.unwrap();
+        assert!(
+            stranded_at(&orch, claimed, CHECKPOINT).await.is_empty(),
+            "{case}"
+        );
+    }
+}
+
+/// An owed result still undelivered past the checkpoint is the symptom, not an
+/// owner: the head still reads stranded, flagged as owing a delivery.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undelivered_owed_result_does_not_excuse_a_stranded_head() {
+    let orch = fixture("stranded-yield-undelivered.db").await;
+    orch.db
+        .local
+        .execute_script(DENIED_WITH_PENDING_SUCCESSOR)
+        .await
+        .unwrap();
+    let now = chrono::Utc::now().timestamp();
+    orch.db
+        .local
+        .execute(
+            "INSERT INTO suppressed_wakes(id, subscription_id, job_id, source_kind, source_ref,
+                                          fact_kind, occurrences, content, created_at, updated_at)
+             VALUES ('owed', NULL, ?1, ?2, 'batch', ?3, 1, 'denied', ?4, ?4)",
+            params![
+                BUILDER,
+                crate::orchestrator::wakes::SOURCE_KIND_RUN_BATCH,
+                crate::orchestrator::wakes::FACT_KIND_MESSAGE,
+                now
+            ],
+        )
+        .await
+        .unwrap();
+    let stranded = stranded_at(&orch, &[], now.max(CHECKPOINT)).await;
+    assert_eq!(stranded.len(), 1);
+    assert!(stranded[0].undelivered);
 }

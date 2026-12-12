@@ -814,6 +814,7 @@ impl OrchestratorBuilder {
                 crate::mcp::handlers::read::overlay::ProjectOverlayRegistry::default(),
             ),
             park_slots: Arc::new(crate::orchestrator::lifecycle::ParkSlots::default()),
+            batch_permission_waiters: Arc::default(),
             open_run_calls: Arc::default(),
             resolution_responses: Arc::default(),
             approval_keys: Arc::default(),
@@ -1541,6 +1542,8 @@ pub struct Orchestrator {
     /// several of its calls at once is interrupted once, after the last of them
     /// has had its handoff grace. Shared across clones behind the `Arc`.
     pub(crate) park_slots: Arc<crate::orchestrator::lifecycle::ParkSlots>,
+    pub(crate) batch_permission_waiters:
+        Arc<crate::mcp::handlers::permission::BatchPermissionWaiters>,
     /// The `run` calls still waiting on their batches that an escalated
     /// message may answer early. Shared across clones behind the `Arc`.
     pub(crate) open_run_calls: Arc<crate::mcp::handlers::run::OpenRunCalls>,
@@ -4479,6 +4482,9 @@ impl Orchestrator {
                 // Likewise a child whose one restart resume did not take: some of
                 // those refusals leave no row to fire from.
                 crate::orchestrator::lifecycle::sweep_unresumed_children(&orch).await;
+                // A self-suspended head whose continuation was lost has no
+                // edge left either; this only records it (cairn/9123).
+                crate::execution::handoff_followup::sweep_stranded_yields(&orch).await;
                 // A session's containment grants end with it, whichever writer
                 // closed it.
                 crate::mcp::handlers::permission::containment_grants::prune_ended_sessions(&orch)

@@ -185,6 +185,33 @@ macro_rules! permission_owns_wait_sql {
     };
 }
 
+/// Whether `pr` is an agent's fenced run batch, not a terminal permission
+/// or a provider-native prompt. Legacy tool inputs can be non-JSON.
+#[macro_export]
+macro_rules! batch_fence_permission_sql {
+    () => {
+        "(CASE WHEN json_valid(pr.tool_input) THEN
+          json_extract(pr.tool_input, '$.verb') IS 'run' AND
+          json_type(pr.tool_input, '$.descriptor') IS 'text' AND
+          json_type(pr.tool_input, '$.request') IS 'object' AND
+          json_extract(pr.tool_input, '$.origin') IS NOT 'terminal' ELSE 0 END)"
+    };
+}
+
+/// An answered batch permission still owns its unstarted response turn.
+/// Aliases: `pr` for the permission and `t` for the response turn.
+#[macro_export]
+macro_rules! batch_permission_owns_successor_sql {
+    () => {
+        concat!(
+            "t.start_reason = 'permission_response' AND pr.job_id = t.job_id
+             AND pr.turn_id IN (t.predecessor_id, t.id)
+             AND pr.status IN ('allowed', 'denied') AND pr.resume_error IS NULL AND ",
+            $crate::batch_fence_permission_sql!()
+        )
+    };
+}
+
 /// True when permission request `pr` is still a card the operator can decide.
 #[macro_export]
 macro_rules! pending_permission_card_sql {

@@ -303,6 +303,34 @@ pub async fn relinquish_to_inner_wait(
     }
 }
 
+/// The outer wait already transferred this call to an earlier permission.
+/// Only a fresh fence crossing in that approved operation's exact unstarted
+/// response turn may inherit the transfer. No other settled wait can be reused.
+pub(super) async fn inherits_batch_permission_transfer(
+    conn: &cairn_db::storage::TrackedConnection,
+    run_id: &str,
+    tool_use_id: &str,
+    successor_id: &str,
+) -> DbResult<bool> {
+    let mut rows = conn
+        .query(
+            concat!(
+                "SELECT 1 FROM agent_waits w JOIN turns t ON t.id = ?3
+             JOIN jobs j ON j.id = t.job_id AND j.current_turn_id = t.id
+             JOIN permission_requests pr ON pr.run_id = w.run_id AND pr.tool_use_id = w.tool_use_id
+             WHERE w.run_id = ?1 AND w.tool_use_id = ?2
+               AND w.state = 'resolved' AND w.resolution_json = ?4
+               AND w.successor_turn_id IS NULL AND w.result_stored_at IS NULL
+               AND t.state = 'pending' AND pr.status = 'allowed' AND ",
+                cairn_db::batch_permission_owns_successor_sql!(),
+                " LIMIT 1"
+            ),
+            params![run_id, tool_use_id, successor_id, TRANSFERRED_OUTCOME],
+        )
+        .await?;
+    Ok(rows.next().await?.is_some())
+}
+
 /// Whether an external stop cancelled this suspension. A stop marks the row
 /// and nothing else (`orchestrator::lifecycle::stop`), so a resolver holding
 /// work only it can end looks here. An unreadable row reads as not cancelled:
@@ -2269,8 +2297,9 @@ async fn cancel_abandoned(db: &LocalDb, id: &str, cause: AbandonCause) -> Result
 pub(crate) const STOPPED_WHILE_RUNNING: &str = "its run was stopped while the batch ran";
 
 /// Cancel every active wait of `run_id` for an external stop (an operator
-/// Stop, a provider change), in one write that first converts each run batch
-/// on a machine into a `running` detached row.
+/// Stop, a provider change), in one write that first withdraws the run's batch
+/// permissions naming `cause` and converts each run batch on a machine into a
+/// `running` detached row.
 ///
 /// Cancelling the wait ends only the call's interest in the batch. Its process
 /// stops later, when the fleet's `Cancel` reaches its machine, and a provider
@@ -2281,18 +2310,18 @@ pub(crate) const STOPPED_WHILE_RUNNING: &str = "its run was stopped while the ba
 /// Commitless machine batches also keep their row, without holding the branch:
 /// their result delivery and reissue exclusion still outlive the cancelled call.
 /// Host batches end with their process and need no surviving machine record.
-pub(crate) async fn cancel_run_waits_for_stop(db: &LocalDb, run_id: &str) -> Result<(), String> {
+pub(crate) async fn cancel_run_waits_for_stop(
+    db: &LocalDb,
+    run_id: &str,
+    cause: super::permission::WithdrawalCause,
+) -> Result<(), String> {
     let run_id = run_id.to_string();
     db.write(|c| {
         let run_id = run_id.clone();
         Box::pin(async move {
-            cancel_run_waits_conn(
-                c,
-                &run_id,
-                STOPPED_WHILE_RUNNING,
-                chrono::Utc::now().timestamp_millis(),
-            )
-            .await
+            let now = chrono::Utc::now().timestamp_millis();
+            super::permission::stop_batch_permissions_conn(c, &run_id, now / 1000, cause).await?;
+            cancel_run_waits_conn(c, &run_id, STOPPED_WHILE_RUNNING, now).await
         })
     })
     .await
@@ -6431,9 +6460,13 @@ mod tests {
         }
         insert(&orch.db.local, &verdict_only).await.unwrap();
 
-        cancel_run_waits_for_stop(&orch.db.local, "run-1")
-            .await
-            .unwrap();
+        cancel_run_waits_for_stop(
+            &orch.db.local,
+            "run-1",
+            super::super::permission::WithdrawalCause::OperatorStop,
+        )
+        .await
+        .unwrap();
         assert_eq!(wait_state(&orch).await, "cancelled");
         assert_eq!(active_wait_count(&orch).await, 0);
 
@@ -10304,7 +10337,11 @@ mod tests {
         // An external stop cancels the wait and terminalizes the predecessor.
         // Because deferral created no successor-shaped state, there is nothing
         // for cancellation to strand or accidentally start.
-        crate::orchestrator::lifecycle::stop_active_turn_for_run(&orch, "run-1", true);
+        crate::orchestrator::lifecycle::stop_active_turn_for_run(
+            &orch,
+            "run-1",
+            crate::orchestrator::lifecycle::ExternalStop::Operator,
+        );
         assert_eq!(
             wait_state(&orch).await,
             "cancelled",
