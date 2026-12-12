@@ -23,6 +23,14 @@
 //! applicable write-cadence suite is filed at the carried head through the
 //! same seam, where a lane whose inputs the replay did not change is answered
 //! from the ledger without running.
+//!
+//! A handoff owes its head those lanes too, when nothing else will answer
+//! them: each applicable write lane the node's `/checks` reads as absent at
+//! the head is filed beside the handoff wave, with the carried cadence. The
+//! common cause is Cairn rebuilding itself after a main advance: the runner
+//! implementation identity is part of every input hash, so the verdicts a
+//! carry recorded under the previous build stop answering, and no commit
+//! follows to re-run a write lane.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -38,7 +46,8 @@ use super::requests::{self, CheckRequestAnswer, CheckRequestRow, CheckRequestSpe
 
 /// The `cadence` a handoff lane's row is filed with.
 pub(crate) const HANDOFF: &str = "handoff";
-/// The `cadence` a carried head's write lane is filed with.
+/// The `cadence` a write lane owed at a head no write wave answered is filed
+/// with: a carried head's, or a handed-off head's that reads it absent.
 pub(crate) const CARRIED: &str = "carried";
 
 /// The requester label a cadence's rows carry, `handoff:<node home>`: who the
@@ -134,12 +143,15 @@ pub(crate) enum Armed {
     /// The requests filed at `head`, the older-head lanes it cancelled, the
     /// suites whose newest lane was already at `head`, and the suites whose
     /// running older-head lane was kept because its inputs did not change.
+    /// `owed` is what a handoff filed beside its wave: the write lanes the
+    /// head read as absent ([`owed_write_lanes`]).
     Wave {
         head: String,
         filed: Vec<FiledRequest>,
         superseded: Vec<String>,
         already: Vec<String>,
         kept: Vec<String>,
+        owed: Vec<FiledRequest>,
     },
 }
 
@@ -155,18 +167,26 @@ impl Armed {
                 superseded,
                 already,
                 kept,
-            } => format!(
-                "at {}: filed [{}], superseded {}, already at this head [{}], kept running [{}]",
-                short(head),
-                filed
-                    .iter()
-                    .map(|request| request.suite.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                superseded.len(),
-                already.join(", "),
-                kept.join(", "),
-            ),
+                owed,
+            } => {
+                let suites = |requests: &[FiledRequest]| {
+                    requests
+                        .iter()
+                        .map(|request| request.suite.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                format!(
+                    "at {}: filed [{}], superseded {}, already at this head [{}], kept running \
+                     [{}], owed write lanes filed [{}]",
+                    short(head),
+                    suites(filed),
+                    superseded.len(),
+                    already.join(", "),
+                    kept.join(", "),
+                    suites(owed),
+                )
+            }
         }
     }
 }
@@ -214,11 +234,100 @@ async fn arm(orch: &Orchestrator, job_id: &str, when: CheckWhen) -> Result<Armed
     )
     .await
     .ok_or_else(|| format!("the checks contract at {head} is unreadable"))?;
-    let (suites, cadence) = match when {
-        CheckWhen::Handoff => (handoff_suites(&checks, applicable.as_ref()), HANDOFF),
-        _ => (carried_head_suites(&checks, applicable.as_ref()), CARRIED),
+    if when != CheckWhen::Handoff {
+        let suites = carried_head_suites(&checks, applicable.as_ref());
+        return file_wave(
+            orch,
+            &db,
+            &coords,
+            job_id,
+            &head,
+            &suites,
+            CARRIED,
+            Refile::Open,
+        )
+        .await;
+    }
+    let suites = handoff_suites(&checks, applicable.as_ref());
+    let mut armed = file_wave(
+        orch,
+        &db,
+        &coords,
+        job_id,
+        &head,
+        &suites,
+        HANDOFF,
+        Refile::Open,
+    )
+    .await?;
+    let owed = match crate::execution::checks_status::node_check_statuses(orch, job_id).await {
+        Some(statuses) => owed_write_lanes(
+            &statuses,
+            crate::execution::checks_status::WaveCadence::of(orch, job_id),
+        ),
+        None => Vec::new(),
     };
-    file_wave(orch, &db, &coords, job_id, &head, &suites, cadence).await
+    if owed.is_empty() {
+        return Ok(armed);
+    }
+    // The projection found no answer at this head for each of these, so a
+    // lane recorded here earlier answers nothing current.
+    if let Armed::Wave {
+        filed, superseded, ..
+    } = file_wave(
+        orch,
+        &db,
+        &coords,
+        job_id,
+        &head,
+        &owed,
+        CARRIED,
+        Refile::Recorded,
+    )
+    .await?
+    {
+        if let Armed::Wave {
+            owed,
+            superseded: all,
+            ..
+        } = &mut armed
+        {
+            *owed = filed;
+            all.extend(superseded);
+        }
+    }
+    Ok(armed)
+}
+
+/// The write lanes a handoff owes its head: each applicable write lane that
+/// reads as absent, holding no answer from this build with no wave of its
+/// cadence in flight. Pure, so the selection is tested.
+pub(crate) fn owed_write_lanes(
+    statuses: &[crate::execution::checks_status::NodeCheckStatus],
+    cadence: crate::execution::checks_status::WaveCadence,
+) -> Vec<String> {
+    use crate::execution::checks_status::{lane_existence, LaneExistence};
+    let mut names: Vec<String> = statuses
+        .iter()
+        .filter(|status| {
+            status.when == CheckWhen::Write.as_str()
+                && lane_existence(status, cadence) == Some(LaneExistence::Absent)
+        })
+        .map(|status| status.name.clone())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Which of a suite's lanes already at the head stop a wave filing another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refile {
+    /// An open lane or a recorded one: the head has, or will have, its answer.
+    Open,
+    /// Only an open lane. A caller that already knows the head holds no
+    /// current answer for the suite files again over a recorded lane, whose
+    /// verdict no longer answers (one an earlier Cairn build recorded).
+    Recorded,
 }
 
 /// What a wave does for one suite.
@@ -243,17 +352,19 @@ pub(crate) enum SuitePlan<'a> {
 /// Decide one suite from the cadence's earlier rows for the job (newest
 /// first). `inputs_changed(commit)` answers whether the suite's inputs differ
 /// between `commit` and `head`; a lane on no resolved commit counts as changed.
+/// `refile` says whether a lane recorded at the head stops a new one.
 /// Pure, so each case is tested.
 pub(crate) fn plan_suite<'a>(
     rows: &'a [CheckRequestRow],
     suite: &str,
     head: &str,
+    refile: Refile,
     inputs_changed: impl Fn(&str) -> bool,
 ) -> SuitePlan<'a> {
     let mut of_suite = rows.iter().filter(|row| row.suite == suite);
     if of_suite.clone().next().is_some_and(|newest| {
         newest.commit_sha.as_deref() == Some(head)
-            && (newest.is_open() || newest.state == "recorded")
+            && (newest.is_open() || (refile == Refile::Open && newest.state == "recorded"))
     }) {
         return SuitePlan::AlreadyAtHead;
     }
@@ -275,6 +386,7 @@ pub(crate) fn plan_suite<'a>(
 /// is already at `head`; otherwise one request at `head`, after cancelling the
 /// open lanes of older heads whose inputs for that suite changed. An open
 /// older lane whose inputs did not change is kept instead of restarted.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn file_wave(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -283,6 +395,7 @@ pub(crate) async fn file_wave(
     head: &str,
     suites: &[String],
     cadence: &'static str,
+    refile: Refile,
 ) -> Result<Armed, String> {
     let earlier = requests::requests_of_cadence(db, job_id, cadence, 200).await?;
     // Which suites' inputs changed between each open older head and this one,
@@ -310,7 +423,7 @@ pub(crate) async fn file_wave(
     let (mut filed, mut superseded, mut already, mut kept) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for suite in suites {
-        let supersede = match plan_suite(&earlier, suite, head, |commit| {
+        let supersede = match plan_suite(&earlier, suite, head, refile, |commit| {
             inputs_changed(suite, commit)
         }) {
             SuitePlan::AlreadyAtHead => {
@@ -366,6 +479,7 @@ pub(crate) async fn file_wave(
         superseded,
         already,
         kept,
+        owed: Vec::new(),
     })
 }
 

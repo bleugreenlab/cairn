@@ -83,15 +83,61 @@ fn a_handoff_on_a_head_whose_lane_is_open_or_recorded_files_nothing() {
             open_row("older", "rust-tests", Some("old"), "running"),
         ];
         assert_eq!(
-            plan_suite(&rows, "rust-tests", "new", changed),
+            plan_suite(&rows, "rust-tests", "new", Refile::Open, changed),
             SuitePlan::AlreadyAtHead,
             "{state}"
         );
     }
     let rows = vec![open_row("died", "rust-tests", Some("new"), "failed")];
     assert_eq!(
-        plan_suite(&rows, "rust-tests", "new", changed),
+        plan_suite(&rows, "rust-tests", "new", Refile::Open, changed),
         SuitePlan::File { supersede: vec![] }
+    );
+}
+
+/// A caller that already knows the head holds no current answer for a suite
+/// (a write lane `/checks` reads as absent) files again over a lane recorded
+/// at the head, whose verdict an earlier Cairn build keyed, but never beside
+/// one still open there.
+#[test]
+fn a_lane_owed_at_the_head_refiles_over_a_recorded_lane_but_not_an_open_one() {
+    let changed = |_: &str| true;
+    let recorded = vec![open_row("earlier-build", "w", Some("new"), "recorded")];
+    assert_eq!(
+        plan_suite(&recorded, "w", "new", Refile::Recorded, changed),
+        SuitePlan::File { supersede: vec![] }
+    );
+    let open = vec![open_row("queued", "w", Some("new"), "queued")];
+    assert_eq!(
+        plan_suite(&open, "w", "new", Refile::Recorded, changed),
+        SuitePlan::AlreadyAtHead
+    );
+}
+
+/// A handoff owes its head exactly the write lanes that read as absent: not a
+/// write lane with a verdict, one a write wave in flight will answer, one the
+/// change does not select, nor a lane of any other cadence.
+#[test]
+fn a_handoff_owes_only_the_write_lanes_its_head_reads_as_absent() {
+    use crate::execution::checks_status::{test_status, NodeCheckState, WaveCadence};
+    let statuses = [
+        test_status("w-absent", "advisory", "write", NodeCheckState::Pending),
+        test_status("w-passed", "advisory", "write", NodeCheckState::Passed),
+        test_status(
+            "w-excluded",
+            "advisory",
+            "write",
+            NodeCheckState::NotApplicable,
+        ),
+        test_status("r-absent", "advisory", "review", NodeCheckState::Pending),
+    ];
+    assert_eq!(
+        owed_write_lanes(&statuses, WaveCadence::default()),
+        vec!["w-absent"]
+    );
+    assert!(
+        owed_write_lanes(&statuses, WaveCadence::writing_for_test()).is_empty(),
+        "a write wave in flight will answer it"
     );
 }
 
@@ -107,7 +153,9 @@ fn a_newer_head_supersedes_an_older_lane_only_when_its_inputs_changed() {
         open_row("settled", "rust-tests", Some("old-a"), "recorded"),
         open_row("sibling", "rust-lint", Some("old-a"), "running"),
     ];
-    let SuitePlan::File { supersede } = plan_suite(&rows, "rust-tests", "new", |_| true) else {
+    let SuitePlan::File { supersede } =
+        plan_suite(&rows, "rust-tests", "new", Refile::Open, |_| true)
+    else {
         panic!("changed inputs file a new lane");
     };
     assert_eq!(ids(&supersede), vec!["changed", "unresolved"]);
@@ -116,7 +164,9 @@ fn a_newer_head_supersedes_an_older_lane_only_when_its_inputs_changed() {
         open_row("same-inputs", "rust-tests", Some("old-b"), "running"),
         open_row("changed", "rust-tests", Some("old-a"), "queued"),
     ];
-    match plan_suite(&rows, "rust-tests", "new", |commit| commit == "old-a") {
+    match plan_suite(&rows, "rust-tests", "new", Refile::Open, |commit| {
+        commit == "old-a"
+    }) {
         SuitePlan::Keep { running, supersede } => {
             assert_eq!(running.id, "same-inputs");
             assert_eq!(ids(&supersede), vec!["changed"]);
@@ -273,9 +323,12 @@ async fn fixture(bin: &str) -> Fixture {
 /// The arming seam, end to end through the request seam: a PR-artifact write
 /// by a PR-shipping job files one handoff lane per handoff suite at the job's
 /// logical head and supersedes the lane an earlier handoff left open on an
-/// older head whose inputs differ; a second write on the same head files and
-/// cancels nothing; a base-advance replay files the carried head's write
-/// lanes and no handoff suite; and a job whose node ships no PR arms nothing.
+/// older head whose inputs differ. No write wave answered this head, so its
+/// write lanes read as absent and the handoff files them beside its wave,
+/// with the carried cadence. A second write on the same head files and
+/// cancels nothing; a base-advance replay at that head finds its write lanes
+/// already filed and arms no handoff suite; and a job whose node ships no PR
+/// arms nothing.
 #[tokio::test]
 async fn a_pr_artifact_write_arms_one_handoff_wave_and_a_replay_arms_none() {
     let Some(bin) = crate::jj::testing::jj_bin() else {
@@ -293,13 +346,14 @@ async fn a_pr_artifact_write_arms_one_handoff_wave_and_a_replay_arms_none() {
         .await
         .unwrap();
 
-    let (head, filed, superseded) = match arm_on_pr_artifact(orch, "j").await.unwrap() {
+    let (head, filed, superseded, owed) = match arm_on_pr_artifact(orch, "j").await.unwrap() {
         Armed::Wave {
             head,
             filed,
             superseded,
+            owed,
             ..
-        } => (head, filed, superseded),
+        } => (head, filed, superseded, owed),
         other => panic!("a PR-shipping job's artifact write arms a wave: {other:?}"),
     };
     assert_eq!(head, f.agent, "at the job's logical head");
@@ -308,6 +362,20 @@ async fn a_pr_artifact_write_arms_one_handoff_wave_and_a_replay_arms_none() {
         vec!["heavy"],
         "one lane per handoff suite, and no write or review suite"
     );
+    assert_eq!(
+        owed.iter().map(|r| r.suite.as_str()).collect::<Vec<_>>(),
+        vec!["a-lane", "b-lane"],
+        "the head's absent write lanes are owed at handoff"
+    );
+    for request in &owed {
+        requests::forget_driver_for_test(&request.id);
+        let row = load_request(&f.local, "p", &request.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.cadence.as_deref(), Some(CARRIED));
+        assert_eq!(row.commit_sha.as_deref(), Some(f.agent.as_str()));
+    }
     let lane = load_request(&f.local, "p", &filed[0].id)
         .await
         .unwrap()
@@ -335,6 +403,7 @@ async fn a_pr_artifact_write_arms_one_handoff_wave_and_a_replay_arms_none() {
             filed,
             superseded,
             already,
+            owed,
             ..
         } => {
             let lane = load_request(&f.local, "p", &lane.id)
@@ -342,6 +411,7 @@ async fn a_pr_artifact_write_arms_one_handoff_wave_and_a_replay_arms_none() {
                 .unwrap()
                 .unwrap();
             assert!(filed.is_empty(), "nothing filed: {filed:?} ({lane:?})");
+            assert!(owed.is_empty(), "owed lanes still open: {owed:?}");
             assert!(superseded.is_empty(), "nothing cancelled: {superseded:?}");
             assert_eq!(already, vec!["heavy"]);
         }
@@ -358,13 +428,18 @@ async fn a_pr_artifact_write_arms_one_handoff_wave_and_a_replay_arms_none() {
     );
 
     let before = f.rows_of("j").await.len();
-    let Armed::Wave { filed, .. } = file_carried_head_lanes(orch, "j").await.unwrap() else {
+    let Armed::Wave { filed, already, .. } = file_carried_head_lanes(orch, "j").await.unwrap()
+    else {
         panic!("a replayed PR-shipping job owes its carried head's write lanes");
     };
+    assert!(
+        filed.is_empty(),
+        "the handoff already filed them: {filed:?}"
+    );
     assert_eq!(
-        filed.iter().map(|r| r.suite.as_str()).collect::<Vec<_>>(),
+        already,
         vec!["a-lane", "b-lane"],
-        "a base-advance replay arms no handoff suite"
+        "a base-advance replay arms only write lanes, never a handoff suite"
     );
     let handoff_rows = f
         .rows_of("j")
@@ -376,7 +451,7 @@ async fn a_pr_artifact_write_arms_one_handoff_wave_and_a_replay_arms_none() {
         handoff_rows, 2,
         "still only `older` and the one handoff lane"
     );
-    assert_eq!(f.rows_of("j").await.len(), before + 2);
+    assert_eq!(f.rows_of("j").await.len(), before);
 
     assert!(matches!(
         arm_on_pr_artifact(orch, "x").await.unwrap(),
