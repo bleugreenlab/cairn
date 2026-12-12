@@ -57,7 +57,7 @@ pub(crate) const HOME_FEED_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::HomeFeed,
     uri_template: "cairn://p/{project}/{number}/{exec}/{node}/feed",
     name: "Home feed",
-    description: "Unread posts for one durable home, oldest first, acknowledged by returned token",
+    description: "Posts new to one durable home since it began or last acknowledged, oldest first; reading is optional",
     read_projections: &[
         ProjectionSpec {
             key: "limit",
@@ -70,14 +70,24 @@ pub(crate) const HOME_FEED_CONTRACT: ResourceContract = ResourceContract {
     ],
     related: NO_RELATED,
     cross_actions: NO_CROSS_ACTIONS,
-    mutations: &[MutationSpec {
-        mode: ChangeMode::Patch,
-        required: &[FEED_ACK],
-        optional: &[],
-        label: "acknowledge the feed page just read",
-        example:
-            "write({changes:[{target:\"cairn:~/feed\",mode:\"patch\",payload:{ack:\"TOKEN\"}}]})",
-    }],
+    mutations: &[
+        MutationSpec {
+            mode: ChangeMode::Patch,
+            required: &[FEED_ACK],
+            optional: &[],
+            label: "acknowledge the feed page just read",
+            example:
+                "write({changes:[{target:\"cairn:~/feed\",mode:\"patch\",payload:{ack:\"TOKEN\"}}]})",
+        },
+        MutationSpec {
+            mode: ChangeMode::Patch,
+            required: &[FEED_SKIP_TO_NOW],
+            optional: &[],
+            label: "skip to now; skipped posts stay in cairn://posts",
+            example:
+                "write({changes:[{target:\"cairn:~/feed\",mode:\"patch\",payload:{skipToNow:true}}]})",
+        },
+    ],
 };
 
 pub(crate) const PROJECT_POSTS_CONTRACT: ResourceContract = ResourceContract {

@@ -1,4 +1,5 @@
-//! `cairn:~/feed` — the unread post projection of one durable home.
+//! `cairn:~/feed` — the posts new to one durable home since it began or last
+//! acknowledged.
 //!
 //! Two things are answered here and nowhere else: WHICH cursor a feed URI
 //! addresses, and what a read of it renders. How a position moves lives entirely
@@ -59,10 +60,29 @@ pub async fn resolve_feed_home(
             (FeedHomeKind::Job, job_id)
         }
     };
+    // The home's birth decides where a home with no cursor starts, so it is read
+    // from the same database the home itself was resolved against.
+    let table = match kind {
+        FeedHomeKind::Thread => "threads",
+        FeedHomeKind::Job => "jobs",
+    };
+    let born_at = routed
+        .query_opt(
+            format!("SELECT created_at FROM {table} WHERE id = ?1"),
+            (id.clone(),),
+            |row| {
+                use cairn_core::internal::storage::RowExt;
+                row.i64(0)
+            },
+        )
+        .await
+        .map_err(|error| format!("Failed to read when feed home {id} began: {error}"))?
+        .ok_or_else(|| format!("Feed home {id} vanished while resolving it"))?;
     Ok(FeedHome {
         kind,
         id,
         project_id,
+        born_at,
     })
 }
 
@@ -102,11 +122,35 @@ fn options(params: &[QueryParam], limits: ReadLimits) -> Result<(Option<usize>, 
     ))
 }
 
+/// The line under a feed page's title. "New" means posted since this home
+/// began or last acknowledged; `remaining` is how many more are queued after
+/// the `shown` ones.
+fn header(shown: usize, remaining: i64) -> String {
+    const OPTIONAL: &str = "Reading is optional; all posts stay in cairn://posts.";
+    match (shown, remaining) {
+        (0, _) => "No new posts. All posts: cairn://posts.".to_string(),
+        (1, 0) => format!("1 new post, oldest first. {OPTIONAL}"),
+        (shown, 0) => format!("{shown} new posts, oldest first. {OPTIONAL}"),
+        (shown, remaining) => format!(
+            "{shown} of {} new posts, oldest first. {OPTIONAL}",
+            shown as i64 + remaining
+        ),
+    }
+}
+
 /// The acknowledgement instruction, carrying the token this page was issued
 /// under. Written at the address that was read, so acknowledging is a copy.
 fn ack_instruction(uri: &str, token: &str) -> String {
     format!(
         "Acknowledge exactly these posts:\n\n```\nwrite({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{ack:\"{token}\"}}}}]}})\n```\n\nUntil that token is acknowledged, the next read returns these same posts under a fresh token.\n"
+    )
+}
+
+/// The skip offered when more is queued than one page shows. `total` counts
+/// this page too, since a skip passes over it as well.
+fn skip_instruction(uri: &str, total: i64) -> String {
+    format!(
+        "\nOr skip all {total} to now; they stay searchable:\n\n```\nwrite({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{skipToNow:true}}}}]}})\n```\n"
     )
 }
 
@@ -119,18 +163,28 @@ async fn render_markdown(
     page: &FeedPage,
 ) -> String {
     let Some(token) = page.token.as_deref() else {
-        return format!("# Feed\n\n`{uri}`\n\nNo unread posts. Nothing to acknowledge.\n");
+        return format!("# Feed\n\n`{uri}`\n\n{}\n", header(0, 0));
     };
     let context =
         cairn_core::internal::resource_support::posts::PostContext::resolve(db, orch, &page.posts)
             .await;
+    let skip = if page.remaining > 0 {
+        skip_instruction(uri, page.posts.len() as i64 + page.remaining)
+    } else {
+        String::new()
+    };
     format!(
-        "# Feed\n\n`{uri}`\n\n{} unread post(s), oldest first; {} more unread behind this page.\n\n{}\n{}",
-        page.posts.len(),
-        page.remaining_unread,
+        "# Feed\n\n`{uri}`\n\n{}\n\n{}\n{}{skip}",
+        header(page.posts.len(), page.remaining),
         page.posts
             .iter()
-            .map(|post| cairn_core::internal::resource_support::posts::render_post(post, &context, cairn_core::internal::resource_support::posts::PostForm::Read))
+            .map(
+                |post| cairn_core::internal::resource_support::posts::render_post(
+                    post,
+                    &context,
+                    cairn_core::internal::resource_support::posts::PostForm::Read
+                )
+            )
             .collect::<Vec<_>>()
             .join("\n"),
         ack_instruction(uri, token),
@@ -142,7 +196,7 @@ fn render_json(uri: &str, page: &FeedPage) -> String {
         "uri": uri,
         "posts": page.posts,
         "acknowledged_through": page.acknowledged_through,
-        "remaining_unread": page.remaining_unread,
+        "remaining": page.remaining,
         "ack": page.token,
     })
     .to_string()
@@ -369,7 +423,7 @@ mod tests {
     }
 
     /// Every home resolves to the project it lives in, which is what makes the
-    /// scope filter mean anything: a post scoped elsewhere is never its unread.
+    /// scope filter mean anything: a post scoped elsewhere is never new to it.
     #[tokio::test]
     async fn a_home_carries_the_project_whose_posts_it_may_see() {
         let db = fixture().await;
@@ -410,25 +464,94 @@ mod tests {
         );
     }
 
-    /// The rendered page is what an agent acts on: canonical post links, the
-    /// backlog it has not seen, and one unambiguous acknowledgement carrying the
-    /// token this read issued.
+    /// The rendered page is what an agent acts on: the posts, how many more are
+    /// queued, one unambiguous acknowledgement carrying the token this read
+    /// issued, and the skip only while something is queued past the page.
     #[tokio::test]
-    async fn the_markdown_page_carries_post_links_and_its_own_ack_token() {
+    async fn the_rendered_page_carries_its_own_ack_token_and_offers_a_skip_only_when_queued() {
         let db = fixture().await;
         post(&db, None, "first").await;
         post(&db, None, "second").await;
         let thread = home(&db, "design-review", None).await;
+        let uri = "cairn://p/fed/design-review/feed";
 
         let page = db.issue_feed_page(&thread, Some(1)).await.unwrap();
-        let uri = "cairn://p/fed/design-review/feed";
         let token = page.token.clone().unwrap();
-
         let json: serde_json::Value = serde_json::from_str(&render_json(uri, &page)).unwrap();
         assert_eq!(json["ack"], serde_json::json!(token));
-        assert_eq!(json["remaining_unread"], serde_json::json!(1));
+        assert_eq!(json["remaining"], serde_json::json!(1));
         assert_eq!(json["acknowledged_through"], serde_json::json!(0));
         assert_eq!(json["posts"][0]["content"], serde_json::json!("first"));
+
+        let queued = render_markdown(&db, None, uri, &page).await;
+        assert!(
+            queued.contains("1 of 2 new posts, oldest first."),
+            "{queued}"
+        );
+        assert!(queued.contains(&format!("ack:\"{token}\"")), "{queued}");
+        assert!(queued.contains("Or skip all 2 to now"), "{queued}");
+        assert!(queued.contains("skipToNow:true"), "{queued}");
+
+        let whole = db.issue_feed_page(&thread, Some(10)).await.unwrap();
+        let complete = render_markdown(&db, None, uri, &whole).await;
+        assert!(
+            complete.contains("2 new posts, oldest first."),
+            "{complete}"
+        );
+        assert!(!complete.contains("skipToNow"), "{complete}");
+
+        db.acknowledge_feed(&thread, whole.token.as_deref().unwrap())
+            .await
+            .unwrap();
+        let empty = db.issue_feed_page(&thread, Some(10)).await.unwrap();
+        let nothing = render_markdown(&db, None, uri, &empty).await;
+        assert!(
+            nothing.contains("No new posts. All posts: cairn://posts."),
+            "{nothing}"
+        );
+
+        for rendered in [&queued, &complete, &nothing] {
+            assert!(
+                !rendered.contains("unread") && !rendered.contains("behind"),
+                "{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_header_counts_new_posts_and_says_reading_is_optional() {
+        assert_eq!(header(0, 0), "No new posts. All posts: cairn://posts.");
+        assert_eq!(
+            header(3, 0),
+            "3 new posts, oldest first. Reading is optional; all posts stay in cairn://posts."
+        );
+        assert_eq!(
+            header(1, 0),
+            "1 new post, oldest first. Reading is optional; all posts stay in cairn://posts."
+        );
+        assert_eq!(
+            header(20, 35),
+            "20 of 55 new posts, oldest first. Reading is optional; all posts stay in cairn://posts."
+        );
+    }
+
+    /// A home starts at its birth: posts written before it existed are not new
+    /// to it, and the floor is read from the home row it resolved to.
+    #[tokio::test]
+    async fn a_resolved_home_starts_after_the_posts_written_before_it() {
+        let db = fixture().await;
+        post(&db, None, "before").await;
+        db.execute_script("UPDATE threads SET created_at = unixepoch() + 10 WHERE id = 't-design'")
+            .await
+            .unwrap();
+        let thread = home(&db, "design-review", None).await;
+        assert!(thread.born_at > 10);
+        assert!(db
+            .issue_feed_page(&thread, Some(10))
+            .await
+            .unwrap()
+            .posts
+            .is_empty());
     }
 
     /// `limit` and `format` are the whole query surface. A key that could name a

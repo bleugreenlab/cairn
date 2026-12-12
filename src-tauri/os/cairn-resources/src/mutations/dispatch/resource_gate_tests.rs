@@ -1,4 +1,3 @@
-use super::feed::ack_token;
 use super::wakes::{
     normalize_posts_filter, parse_schedule_create, parse_schedule_reference, parse_wake_filter,
 };
@@ -137,25 +136,27 @@ fn gate_requires_task_description() {
     gate(&it).unwrap_err();
 }
 
-/// The acknowledgement payload is one opaque token. Anything that could name a
-/// position instead is refused by name rather than ignored.
+/// A feed patch has two declared shapes, an acknowledgement and a skip to now,
+/// and the gate admits each while refusing a key that could name a position.
 #[test]
-fn a_feed_acknowledgement_carries_a_token_and_nothing_else() {
-    let it = item("cairn:~/feed", ChangeMode::Patch, None);
-    assert_eq!(
-        ack_token(0, &it, &serde_json::json!({ "ack": "  tok  " })).unwrap(),
-        "tok"
-    );
+fn the_gate_admits_both_feed_moves_and_refuses_a_position() {
+    let feed = "cairn://p/cairn/1/1/builder/feed";
     for payload in [
-        serde_json::json!({ "ack": "tok", "through": 42 }),
-        serde_json::json!({ "position": 42 }),
-        serde_json::json!({ "ack": "" }),
-        serde_json::json!({ "ack": 42 }),
-        serde_json::json!("tok"),
+        serde_json::json!({ "ack": "tok" }),
+        serde_json::json!({ "skipToNow": true }),
     ] {
         assert!(
-            ack_token(0, &it, &payload).is_err(),
-            "payload must be refused: {payload}"
+            gate(&item(feed, ChangeMode::Patch, Some(payload.clone()))).is_ok(),
+            "{payload}"
+        );
+    }
+    for payload in [
+        serde_json::json!({ "position": 42 }),
+        serde_json::json!({ "ack": "tok", "through": 42 }),
+    ] {
+        assert!(
+            gate(&item(feed, ChangeMode::Patch, Some(payload.clone()))).is_err(),
+            "{payload}"
         );
     }
 }

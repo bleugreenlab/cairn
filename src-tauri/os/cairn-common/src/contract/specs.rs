@@ -1312,6 +1312,11 @@ pub(crate) const FEED_ACK: KeySpec = KeySpec::new(
     KeyType::Str,
     "the acknowledgement token this home's last feed read returned; a position cannot be named",
 );
+pub(crate) const FEED_SKIP_TO_NOW: KeySpec = KeySpec::new(
+    "skipToNow",
+    KeyType::Bool,
+    "true: move this home's position to the newest post it can see; do not combine with ack",
+);
 
 pub(crate) const MESSAGE_APPEND: MutationSpec = MutationSpec {
     mode: ChangeMode::Append,

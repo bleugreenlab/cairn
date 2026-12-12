@@ -1,14 +1,16 @@
-//! Home-bound feed cursors: the unread projection, the issuance a read records,
-//! and the acknowledgement that advances a position.
+//! Home-bound feed cursors: the projection of posts new to a home, the issuance
+//! a read records, and the two ways a position moves.
 //!
-//! The position is server-owned end to end. A read returns an opaque token; the
-//! only thing an acknowledgement may carry is that token, and the only place it
-//! can move the position to is the highest post id the server recorded having
-//! shown on that token. There is no shape of caller input that names a post id,
-//! so a caller cannot skip unread posts by asking to.
+//! The position is server-owned end to end. A home with no row starts at its
+//! birth floor, so a home never inherits the history written before it existed.
+//! A read returns an opaque token, and an acknowledgement carrying it moves the
+//! position to the highest post id the server recorded having shown on that
+//! token. The only other movement is a skip to now, which takes the position to
+//! the newest post the home can see at the moment of the skip. There is no shape
+//! of caller input that names a post id.
 
 use super::posts::{map_post, visible_to_project, POST_COLUMNS};
-use super::{DbError, DbResult, LocalDb, RowExt};
+use super::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use crate::models::Post;
 use turso::params;
 
@@ -45,26 +47,30 @@ impl FeedHomeKind {
     }
 }
 
-/// One durable home, resolved: the `(kind, id)` its cursor is keyed by plus the
-/// project whose scoped posts it may see. Workspace posts are visible to every
-/// home; a project's posts are visible only to homes inside it.
+/// One durable home, resolved: the `(kind, id)` its cursor is keyed by, the
+/// project whose scoped posts it may see, and when the home came into being.
+/// Workspace posts are visible to every home; a project's posts are visible only
+/// to homes inside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeedHome {
     pub kind: FeedHomeKind,
     pub id: String,
     pub project_id: String,
+    /// The home row's `created_at`, in unix seconds. A home without a cursor
+    /// row starts after every post written before this second.
+    pub born_at: i64,
 }
 
-/// One page of unread posts and the token that acknowledges exactly it.
+/// One page of new posts and the token that acknowledges exactly it.
 #[derive(Debug, Clone)]
 pub struct FeedPage {
-    /// The contiguous unread prefix, oldest first. Never skips an older unread
-    /// post to show a newer one.
+    /// The contiguous prefix of new posts, oldest first. Never skips an older
+    /// new post to show a newer one.
     pub posts: Vec<Post>,
     /// The position this page was read from: every post shown has a greater id.
     pub acknowledged_through: i64,
-    /// Unread posts still queued behind this page.
-    pub remaining_unread: i64,
+    /// New posts still queued after this page.
+    pub remaining: i64,
     /// The acknowledgement token. `None` exactly when nothing was shown — an
     /// empty feed issues nothing, so there is no token that could advance a
     /// position past posts no one saw.
@@ -78,6 +84,74 @@ pub enum FeedAck {
     Advanced { from: i64, to: i64 },
     AlreadyAcknowledged { at: i64 },
     Rejected(String),
+}
+
+/// What a skip to now did: the position moved from `from` to `to`, passing over
+/// `skipped` posts visible to the home. `skipped == 0` means it was already at
+/// now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeedSkip {
+    pub from: i64,
+    pub to: i64,
+    pub skipped: i64,
+}
+
+/// Where `home` stands: its row's position and the nonce that last advanced it,
+/// or, for a home with no row, its birth floor.
+///
+/// The birth floor is the newest post written strictly before the home was
+/// born, so a post written in the same second as the home counts as new. It is
+/// the one answer to "where does a home start", for a read and a skip alike, and
+/// the first write of a row persists it, so it is evaluated once per home.
+async fn starting_position(
+    conn: &TrackedConnection,
+    home: &FeedHome,
+) -> DbResult<(i64, Option<String>)> {
+    let mut rows = conn
+        .query(
+            "SELECT acknowledged_post_id, acknowledged_nonce FROM feed_cursors
+             WHERE home_kind = ?1 AND home_id = ?2",
+            params![home.kind.as_str(), home.id.as_str()],
+        )
+        .await?;
+    if let Some(row) = rows.next().await? {
+        return Ok((row.i64(0)?, row.opt_text(1)?));
+    }
+    drop(rows);
+    let mut rows = conn
+        .query(
+            "SELECT COALESCE(MAX(id), 0) FROM posts WHERE created_at < ?1",
+            params![home.born_at],
+        )
+        .await?;
+    let floor = rows
+        .next()
+        .await?
+        .ok_or_else(|| DbError::internal("feed birth floor returned no row"))?
+        .i64(0)?;
+    Ok((floor, None))
+}
+
+/// Posts visible to `project_id` with an id in `(after, through]`.
+async fn count_visible(
+    conn: &TrackedConnection,
+    project_id: &str,
+    after: i64,
+    through: i64,
+) -> DbResult<i64> {
+    let mut rows = conn
+        .query(
+            &format!(
+                "SELECT COUNT(*) FROM posts WHERE id > ?1 AND id <= ?3 AND {}",
+                visible_to_project(2)
+            ),
+            params![after, project_id, through],
+        )
+        .await?;
+    rows.next()
+        .await?
+        .ok_or_else(|| DbError::internal("feed count returned no row"))?
+        .i64(0)
 }
 
 /// Choose an issuance nonce that cannot be confused with the one that last
@@ -140,7 +214,7 @@ fn nonce_matches(issued: &str, presented: &str) -> bool {
 }
 
 impl LocalDb {
-    /// Read `home`'s contiguous unread prefix and record the issuance that
+    /// Read `home`'s contiguous prefix of new posts and record the issuance that
     /// acknowledges it.
     ///
     /// The page and the issuance are written in one transaction, so a token
@@ -148,35 +222,28 @@ impl LocalDb {
     /// crash between this read and its acknowledgement replays the identical
     /// rows under a fresh token: delivery is at-least-once by construction.
     ///
-    /// `limit: None` issues the whole unread prefix as one page.
+    /// Every read records `last_read_at` and how many new posts it found
+    /// (`last_read_new`), an empty one included, so whether a home looks at its
+    /// feed and how much it finds there are stored facts.
+    ///
+    /// `limit: None` issues the whole prefix as one page.
     pub async fn issue_feed_page(
         &self,
         home: &FeedHome,
         limit: Option<usize>,
     ) -> DbResult<FeedPage> {
         let limit = super::sql_limit(limit.map(|limit| limit.max(1)));
-        let kind = home.kind.as_str();
-        let id = home.id.clone();
-        let project_id = home.project_id.clone();
+        let home = home.clone();
         self.write(move |conn| {
-            let (id, project_id) = (id.clone(), project_id.clone());
+            let home = home.clone();
             Box::pin(async move {
+                let kind = home.kind.as_str();
+                let (id, project_id) = (home.id.as_str(), home.project_id.as_str());
                 // The acknowledged nonce is read alongside the position because the
                 // issuance minted below must not repeat it — see `issuance_nonce`.
-                let mut rows = conn
-                    .query(
-                        "SELECT acknowledged_post_id, acknowledged_nonce FROM feed_cursors
-                         WHERE home_kind = ?1 AND home_id = ?2",
-                        params![kind, id.as_str()],
-                    )
-                    .await?;
-                let (position, acknowledged_nonce) = match rows.next().await? {
-                    Some(row) => (row.i64(0)?, row.opt_text(1)?),
-                    None => (0, None),
-                };
-                drop(rows);
+                let (position, acknowledged_nonce) = starting_position(conn, &home).await?;
 
-                // Unread is a position question AND a jurisdiction question: the
+                // New is a position question AND a jurisdiction question: the
                 // second half is the corpus predicate every posts surface shares,
                 // not a rule the feed keeps for itself.
                 let page_sql = format!(
@@ -186,7 +253,7 @@ impl LocalDb {
                     visible_to_project(2)
                 );
                 let mut rows = conn
-                    .query(&page_sql, params![position, project_id.as_str(), limit])
+                    .query(&page_sql, params![position, project_id, limit])
                     .await?;
                 let mut posts = Vec::new();
                 while let Some(row) = rows.next().await? {
@@ -195,34 +262,35 @@ impl LocalDb {
                 drop(rows);
 
                 // Nothing shown means nothing to acknowledge. Minting a token
-                // here would advertise an advancement that covers no post.
+                // here would advertise an advancement that covers no post. The
+                // row is still written: it persists the birth floor and records
+                // that the home looked. Any outstanding issuance is left alone.
                 let Some(issued_through) = posts.last().map(|post| post.id) else {
+                    conn.execute(
+                        "INSERT INTO feed_cursors(
+                             home_kind, home_id, acknowledged_post_id,
+                             last_read_at, last_read_new, updated_at)
+                         VALUES (?1, ?2, ?3, unixepoch(), 0, unixepoch())
+                         ON CONFLICT(home_kind, home_id) DO UPDATE SET
+                             last_read_at = excluded.last_read_at,
+                             last_read_new = 0,
+                             updated_at = excluded.updated_at",
+                        params![kind, id, position],
+                    )
+                    .await?;
                     return Ok(FeedPage {
                         posts,
                         acknowledged_through: position,
-                        remaining_unread: 0,
+                        remaining: 0,
                         token: None,
                     });
                 };
 
                 // The backlog count must stand on the same predicate as the page
-                // it reports behind, or a home is told about posts it will never
+                // it reports ahead of, or a home is told about posts it will never
                 // be shown.
-                let mut rows = conn
-                    .query(
-                        &format!(
-                            "SELECT COUNT(*) FROM posts WHERE id > ?1 AND {}",
-                            visible_to_project(2)
-                        ),
-                        params![issued_through, project_id.as_str()],
-                    )
-                    .await?;
-                let remaining_unread = rows
-                    .next()
-                    .await?
-                    .ok_or_else(|| DbError::internal("feed backlog count returned no row"))?
-                    .i64(0)?;
-                drop(rows);
+                let remaining = count_visible(conn, project_id, issued_through, i64::MAX).await?;
+                let found = posts.len() as i64 + remaining;
 
                 // Four bytes of entropy as four words: 32 bits, chosen for what the
                 // token costs an agent to carry rather than for cryptographic
@@ -241,22 +309,79 @@ impl LocalDb {
                 conn.execute(
                     "INSERT INTO feed_cursors(
                          home_kind, home_id, acknowledged_post_id,
-                         last_issued_nonce, last_issued_through, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, unixepoch())
+                         last_issued_nonce, last_issued_through,
+                         last_read_at, last_read_new, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, unixepoch(), ?6, unixepoch())
                      ON CONFLICT(home_kind, home_id) DO UPDATE SET
                          last_issued_nonce = excluded.last_issued_nonce,
                          last_issued_through = excluded.last_issued_through,
+                         last_read_at = excluded.last_read_at,
+                         last_read_new = excluded.last_read_new,
                          updated_at = excluded.updated_at",
-                    params![kind, id.as_str(), position, nonce.as_str(), issued_through],
+                    params![kind, id, position, nonce.as_str(), issued_through, found],
                 )
                 .await?;
 
                 Ok(FeedPage {
                     posts,
                     acknowledged_through: position,
-                    remaining_unread,
+                    remaining,
                     token: Some(nonce),
                 })
+            })
+        })
+        .await
+    }
+
+    /// Move `home`'s position to now: the newest post visible to it at this
+    /// moment.
+    ///
+    /// The caller declares that it passes over everything queued; it never
+    /// names where "now" is, so this is no more a way to name a position than an
+    /// acknowledgement is. Which callers may skip a given home is decided above
+    /// storage. The outstanding issuance is cleared, so a token from an earlier
+    /// read is stale afterwards. The acknowledged nonce is kept, so a retried
+    /// acknowledgement of an earlier page still replays as the success it was.
+    ///
+    /// A skip is not a read: `last_read_at` and `last_read_new` are left as the
+    /// last read wrote them, so the two always describe the same read.
+    pub async fn skip_feed_to_now(&self, home: &FeedHome) -> DbResult<FeedSkip> {
+        let home = home.clone();
+        self.write(move |conn| {
+            let home = home.clone();
+            Box::pin(async move {
+                let (from, _) = starting_position(conn, &home).await?;
+                let mut rows = conn
+                    .query(
+                        &format!(
+                            "SELECT COALESCE(MAX(id), 0) FROM posts WHERE {}",
+                            visible_to_project(1)
+                        ),
+                        params![home.project_id.as_str()],
+                    )
+                    .await?;
+                let newest = rows
+                    .next()
+                    .await?
+                    .ok_or_else(|| DbError::internal("feed newest post returned no row"))?
+                    .i64(0)?;
+                drop(rows);
+                // Monotonic: a skip never moves a position backwards.
+                let to = from.max(newest);
+                let skipped = count_visible(conn, &home.project_id, from, to).await?;
+                conn.execute(
+                    "INSERT INTO feed_cursors(
+                         home_kind, home_id, acknowledged_post_id, updated_at)
+                     VALUES (?1, ?2, ?3, unixepoch())
+                     ON CONFLICT(home_kind, home_id) DO UPDATE SET
+                         acknowledged_post_id = excluded.acknowledged_post_id,
+                         last_issued_nonce = NULL,
+                         last_issued_through = NULL,
+                         updated_at = excluded.updated_at",
+                    params![home.kind.as_str(), home.id.as_str(), to],
+                )
+                .await?;
+                Ok(FeedSkip { from, to, skipped })
             })
         })
         .await
@@ -321,7 +446,7 @@ impl LocalDb {
                     .filter(|(nonce, _)| nonce_matches(nonce, &token))
                 {
                     // Monotonic, and bounded by what this token actually showed:
-                    // posts that arrived after the issuance stay unread.
+                    // posts that arrived after the issuance stay new.
                     let advanced = position.max(through);
                     // The issuance is CONSUMED here, which is the third leg of the
                     // invariant: minting excludes the acknowledged nonce, reading
@@ -447,11 +572,13 @@ mod tests {
         .id
     }
 
+    /// Homes born at the epoch, so every post a test writes is new to them.
     fn thread_home(id: &str) -> FeedHome {
         FeedHome {
             kind: FeedHomeKind::Thread,
             id: id.to_string(),
             project_id: PROJECT.to_string(),
+            born_at: 0,
         }
     }
 
@@ -460,7 +587,32 @@ mod tests {
             kind: FeedHomeKind::Job,
             id: id.to_string(),
             project_id: PROJECT.to_string(),
+            born_at: 0,
         }
+    }
+
+    async fn created_at(db: &LocalDb, post_id: i64) -> i64 {
+        db.query_opt(
+            "SELECT created_at FROM posts WHERE id = ?1",
+            (post_id,),
+            |row| row.i64(0),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    /// `(last_read_at, last_read_new)` for a home's row.
+    async fn last_read(db: &LocalDb, home: &FeedHome) -> (Option<i64>, Option<i64>) {
+        db.query_opt(
+            "SELECT last_read_at, last_read_new FROM feed_cursors
+             WHERE home_kind = ?1 AND home_id = ?2",
+            (home.kind.as_str().to_string(), home.id.clone()),
+            |row| Ok((row.opt_i64(0)?, row.opt_i64(1)?)),
+        )
+        .await
+        .unwrap()
+        .unwrap_or((None, None))
     }
 
     fn ids(page: &FeedPage) -> Vec<i64> {
@@ -530,7 +682,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ids(&page), vec![workspace, own]);
-        assert_eq!(page.remaining_unread, 0);
+        assert_eq!(page.remaining, 0);
     }
 
     /// Repeated read+ack past the page size delivers every post exactly once, in
@@ -552,7 +704,7 @@ mod tests {
                 break;
             };
             assert!(page.posts.len() <= 2, "a page never exceeds its limit");
-            remaining_seen.push(page.remaining_unread);
+            remaining_seen.push(page.remaining);
             seen.extend(ids(&page));
             db.acknowledge_feed(&home, &token).await.unwrap();
         }
@@ -824,8 +976,8 @@ mod tests {
         );
     }
 
-    /// An empty feed mints nothing. There is no token, no cursor row, and
-    /// nothing an acknowledgement could advance.
+    /// An empty feed mints nothing: there is no token and nothing an
+    /// acknowledgement could advance. The read itself is still recorded.
     #[tokio::test]
     async fn an_empty_feed_issues_no_advancement() {
         let db = fixture("feed-empty.db").await;
@@ -834,11 +986,15 @@ mod tests {
         let page = db.issue_feed_page(&home, Some(10)).await.unwrap();
         assert!(page.posts.is_empty());
         assert_eq!(page.token, None);
-        assert_eq!(page.remaining_unread, 0);
+        assert_eq!(page.remaining, 0);
         assert_eq!(
-            db.query_opt("SELECT COUNT(*) FROM feed_cursors", (), |row| row.i64(0))
-                .await
-                .unwrap(),
+            db.query_opt(
+                "SELECT COUNT(*) FROM feed_cursors WHERE last_issued_nonce IS NOT NULL",
+                (),
+                |row| row.i64(0)
+            )
+            .await
+            .unwrap(),
             Some(0),
             "reading an empty feed records no issuance"
         );
@@ -846,6 +1002,278 @@ mod tests {
             db.acknowledge_feed(&home, "anything").await.unwrap(),
             FeedAck::Rejected(_)
         ));
+    }
+
+    /// A home starts at its birth floor: the posts written before it existed
+    /// are not new to it, and the first one written after is.
+    #[tokio::test]
+    async fn a_home_born_after_posts_sees_none_of_them() {
+        let db = fixture("feed-born-after.db").await;
+        let mut last = 0;
+        for index in 0..3 {
+            last = post(&db, None, &format!("history {index}")).await;
+        }
+        let home = FeedHome {
+            born_at: created_at(&db, last).await + 1,
+            ..thread_home("newborn")
+        };
+
+        let page = db.issue_feed_page(&home, Some(10)).await.unwrap();
+        assert!(page.posts.is_empty());
+        assert_eq!(page.token, None);
+        assert_eq!(position(&db, &home).await, last, "the floor is persisted");
+
+        let fresh = post(&db, None, "after birth").await;
+        assert_eq!(
+            ids(&db.issue_feed_page(&home, Some(10)).await.unwrap()),
+            vec![fresh]
+        );
+    }
+
+    /// A post written in the same second the home was born counts as new: the
+    /// floor stops strictly before `born_at`.
+    #[tokio::test]
+    async fn a_post_in_the_home_s_birth_second_is_new() {
+        let db = fixture("feed-birth-second.db").await;
+        let first = post(&db, None, "same second").await;
+        let home = FeedHome {
+            born_at: created_at(&db, first).await,
+            ..thread_home("t")
+        };
+        assert_eq!(
+            ids(&db.issue_feed_page(&home, Some(10)).await.unwrap()),
+            vec![first]
+        );
+    }
+
+    /// A skip moves the position to the newest post the home can see, counts
+    /// only those posts, stales any outstanding token, and leaves later posts
+    /// new.
+    #[tokio::test]
+    async fn skipping_brings_a_home_to_now() {
+        let db = fixture("feed-skip.db").await;
+        post(&db, None, "workspace").await;
+        post(&db, Some(PROJECT), "ours").await;
+        let theirs = post(&db, Some(OTHER_PROJECT), "not ours").await;
+        let home = thread_home("t");
+
+        let stale = db
+            .issue_feed_page(&home, Some(1))
+            .await
+            .unwrap()
+            .token
+            .unwrap();
+        let read = last_read(&db, &home).await;
+        assert_eq!(read.1, Some(2));
+        assert_eq!(
+            db.skip_feed_to_now(&home).await.unwrap(),
+            FeedSkip {
+                from: 0,
+                to: 2,
+                skipped: 2
+            },
+            "another project's post is neither counted nor the target"
+        );
+        assert!(matches!(
+            db.acknowledge_feed(&home, &stale).await.unwrap(),
+            FeedAck::Rejected(_)
+        ));
+        assert_eq!(position(&db, &home).await, 2);
+        assert_eq!(
+            last_read(&db, &home).await,
+            read,
+            "a skip is not a read: the last read's time and count stay paired"
+        );
+
+        assert_eq!(
+            db.skip_feed_to_now(&home).await.unwrap(),
+            FeedSkip {
+                from: 2,
+                to: 2,
+                skipped: 0
+            }
+        );
+        let fresh = post(&db, None, "after the skip").await;
+        assert!(fresh > theirs);
+        assert_eq!(
+            ids(&db.issue_feed_page(&home, Some(10)).await.unwrap()),
+            vec![fresh]
+        );
+
+        // A home with no row starts the skip from its birth floor.
+        let newborn = FeedHome {
+            born_at: created_at(&db, fresh).await + 1,
+            ..job_home("newborn")
+        };
+        assert_eq!(
+            db.skip_feed_to_now(&newborn).await.unwrap(),
+            FeedSkip {
+                from: fresh,
+                to: fresh,
+                skipped: 0
+            }
+        );
+        assert_eq!(
+            last_read(&db, &newborn).await,
+            (None, None),
+            "a skip without any read records no read"
+        );
+    }
+
+    /// Neither an acknowledged page nor a skipped stretch is ever shown again.
+    #[tokio::test]
+    async fn an_acknowledged_page_never_reappears() {
+        let db = fixture("feed-no-reappear.db").await;
+        for index in 0..4 {
+            post(&db, None, &format!("post {index}")).await;
+        }
+        let home = thread_home("t");
+
+        let page = db.issue_feed_page(&home, Some(2)).await.unwrap();
+        db.acknowledge_feed(&home, page.token.as_deref().unwrap())
+            .await
+            .unwrap();
+        let next = db.issue_feed_page(&home, Some(10)).await.unwrap();
+        assert!(ids(&next).iter().all(|id| !ids(&page).contains(id)));
+        assert_eq!(ids(&next), vec![3, 4]);
+
+        db.skip_feed_to_now(&home).await.unwrap();
+        assert!(db
+            .issue_feed_page(&home, Some(10))
+            .await
+            .unwrap()
+            .posts
+            .is_empty());
+    }
+
+    /// Every read records when it happened and how many new posts it found, the
+    /// empty read included.
+    #[tokio::test]
+    async fn a_read_records_when_and_how_much_it_found() {
+        let db = fixture("feed-telemetry.db").await;
+        let home = thread_home("t");
+
+        db.issue_feed_page(&home, Some(10)).await.unwrap();
+        let (at, found) = last_read(&db, &home).await;
+        assert!(at.is_some());
+        assert_eq!(found, Some(0));
+
+        for index in 0..3 {
+            post(&db, None, &format!("post {index}")).await;
+        }
+        db.issue_feed_page(&home, Some(1)).await.unwrap();
+        assert_eq!(last_read(&db, &home).await.1, Some(3));
+    }
+
+    /// The migration brings every existing home to now: rows behind it move,
+    /// a thread and a live job without rows get one at now, a finished job gets
+    /// none, and `updated_at` keeps saying when the row last changed by use.
+    #[tokio::test]
+    async fn the_migration_moves_existing_homes_to_now() {
+        use crate::storage::{MigrationRunner, TURSO_MIGRATIONS};
+        let temp = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("feed-now.turso.db"))
+            .await
+            .unwrap();
+        let name = "feed_starts_at_now";
+        let before: Vec<_> = TURSO_MIGRATIONS
+            .iter()
+            .take_while(|migration| migration.name() != name)
+            .copied()
+            .collect();
+        let migration = *TURSO_MIGRATIONS
+            .iter()
+            .find(|migration| migration.name() == name)
+            .expect("feed_starts_at_now is in the lineage");
+        MigrationRunner::new(before).run(&db).await.unwrap();
+        db.execute_script(
+            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES('p', 'default', 'P', 'p', '/tmp/p', 1, 1);
+             INSERT INTO threads(id, project_id, name, created_at, updated_at)
+               VALUES('t-cursorless', 'p', 'cursorless', 1, 1);
+             INSERT INTO jobs(id, project_id, status, created_at, updated_at)
+               VALUES('j-running', 'p', 'running', 1, 1), ('j-done', 'p', 'complete', 1, 1);",
+        )
+        .await
+        .unwrap();
+        let newest = FEED_PAGE_DEFAULT as i64 + 5;
+        for index in 0..newest {
+            post(&db, None, &format!("post {index}")).await;
+        }
+        // `j-behind` has 24 newer posts, past one page; `j-near` has 2.
+        db.execute_script(
+            "INSERT INTO feed_cursors(home_kind, home_id, acknowledged_post_id, updated_at)
+               VALUES('thread', 't-never', 0, 7);
+             INSERT INTO feed_cursors(home_kind, home_id, acknowledged_post_id,
+                                      last_issued_nonce, last_issued_through, acknowledged_nonce, updated_at)
+               VALUES('job', 'j-behind', 1, 'a b c d', 2, 'e f g h', 9),
+                     ('job', 'j-near', 23, 'i j k l', 25, NULL, 11);",
+        )
+        .await
+        .unwrap();
+
+        MigrationRunner::new(vec![migration])
+            .run(&db)
+            .await
+            .unwrap();
+
+        let rows = db
+            .query_all(
+                "SELECT home_kind || ':' || home_id, acknowledged_post_id, last_issued_nonce,
+                        acknowledged_nonce, updated_at, last_read_at
+                 FROM feed_cursors ORDER BY home_kind, home_id",
+                (),
+                |row| {
+                    Ok((
+                        row.text(0)?,
+                        row.i64(1)?,
+                        row.opt_text(2)?,
+                        row.opt_text(3)?,
+                        row.i64(4)?,
+                        row.opt_i64(5)?,
+                    ))
+                },
+            )
+            .await
+            .unwrap();
+        let homes: Vec<&str> = rows.iter().map(|row| row.0.as_str()).collect();
+        assert_eq!(
+            homes,
+            vec![
+                "job:j-behind",
+                "job:j-near",
+                "job:j-running",
+                "thread:t-cursorless",
+                "thread:t-never"
+            ],
+            "a finished job gets no row"
+        );
+        let near = &rows[1];
+        assert_eq!(
+            (near.1, near.2.as_deref(), near.5),
+            (23, Some("i j k l"), Some(11)),
+            "a home within one page keeps its place and its issuance"
+        );
+        assert!(
+            rows.iter()
+                .filter(|row| row.0 != "job:j-near")
+                .all(|row| row.1 == newest),
+            "{rows:?}"
+        );
+        let behind = &rows[0];
+        assert_eq!(behind.2, None, "the outstanding issuance is cleared");
+        assert_eq!(
+            behind.3.as_deref(),
+            Some("e f g h"),
+            "a replay still replays"
+        );
+        assert_eq!(
+            (behind.4, behind.5),
+            (9, Some(9)),
+            "a read row is backfilled"
+        );
+        let never = &rows[4];
+        assert_eq!((never.4, never.5), (7, None), "an unread row is not");
     }
 
     /// The page size is bounded on both ends, so neither a zero nor an enormous

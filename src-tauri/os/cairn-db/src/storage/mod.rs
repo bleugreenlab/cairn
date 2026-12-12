@@ -83,7 +83,9 @@ pub use fact_log::{
     PASSIVE_CAMP_FACT_REF_PREFIX,
 };
 pub use failed_dependencies::{failed_dependency_candidates, failed_dependency_candidates_conn};
-pub use feed::{FeedAck, FeedHome, FeedHomeKind, FeedPage, FEED_PAGE_DEFAULT, FEED_PAGE_MAX};
+pub use feed::{
+    FeedAck, FeedHome, FeedHomeKind, FeedPage, FeedSkip, FEED_PAGE_DEFAULT, FEED_PAGE_MAX,
+};
 pub use fold::{fold_if_due, FoldTally};
 pub use fold_health::{
     degraded_reason, FoldBlocker, FoldEdge, FoldHealthSnapshot, FoldStreak, FoldsFailingClause,

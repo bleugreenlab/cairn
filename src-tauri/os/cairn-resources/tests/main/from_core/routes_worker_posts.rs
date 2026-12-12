@@ -229,7 +229,7 @@ async fn the_home_feed_reads_and_acknowledges_posts_written_through_the_log() {
         page.posts.iter().map(|p| p.id).collect::<Vec<_>>()
     };
     assert_eq!(shown(&first), ids[..2]);
-    assert_eq!(first.remaining_unread, 1);
+    assert_eq!(first.remaining, 1);
     let again = db.issue_feed_page(&home, Some(2)).await.unwrap();
     assert_eq!(
         shown(&again),
