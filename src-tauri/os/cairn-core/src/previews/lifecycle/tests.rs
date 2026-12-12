@@ -168,14 +168,17 @@ fn the_newest_finished_seed_is_the_one_a_preview_runs_over() {
 }
 
 #[test]
-fn dependency_manifests_are_the_package_files_and_the_lock() {
+fn dependency_manifests_are_the_package_files_and_every_lock() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     for (path, body) in [
         ("package.json", "{}"),
         ("bun.lock", "lock"),
         ("packages/ui/package.json", "{\"name\":\"ui\"}"),
+        ("api/package.json", "{\"name\":\"api\"}"),
+        ("api/bun.lock", "api lock"),
         ("node_modules/react/package.json", "{}"),
+        ("node_modules/react/bun.lock", "{}"),
         ("src/App.tsx", "x"),
     ] {
         let path = root.join(path);
@@ -185,9 +188,37 @@ fn dependency_manifests_are_the_package_files_and_the_lock() {
     let manifests = dependency_manifests(root);
     assert_eq!(
         manifests.keys().cloned().collect::<Vec<_>>(),
-        vec!["bun.lock", "package.json", "packages/ui/package.json"]
+        vec![
+            "api/bun.lock",
+            "api/package.json",
+            "bun.lock",
+            "package.json",
+            "packages/ui/package.json"
+        ]
     );
     assert_eq!(node_modules_dirs(root), vec![PathBuf::from("node_modules")]);
+}
+
+/// A root postinstall that runs `cd api && bun install --frozen-lockfile`
+/// reaches `api/bun.lock` in the confined, offline install, so the networked
+/// fill installs at every lockfile, not only the root's.
+#[test]
+fn the_cache_fill_installs_at_every_lockfile() {
+    let manifests: BTreeMap<String, Vec<u8>> = [
+        "package.json",
+        "bun.lock",
+        "api/package.json",
+        "api/bun.lock",
+        "packages/ui/package.json",
+    ]
+    .into_iter()
+    .map(|path| (path.to_string(), Vec::new()))
+    .collect();
+    assert_eq!(
+        dependency_cache_script(Path::new("/deps/p1"), &manifests),
+        "cd '/deps/p1/api' && bun install --frozen-lockfile --ignore-scripts && \
+         cd '/deps/p1' && bun install --frozen-lockfile --ignore-scripts"
+    );
 }
 
 fn test_orchestrator(db: LocalDb, jj: Option<String>) -> (Orchestrator, tempfile::TempDir) {

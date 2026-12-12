@@ -133,6 +133,20 @@ impl OperatorAct {
             grant_record: GrantRecord::AlreadyGranted,
         }
     }
+
+    /// [`Self::for_test`] as the named cell of an attempt.
+    #[cfg(test)]
+    pub(crate) fn for_test_cell(
+        act: FencedCommandAct,
+        cell_request_id: &str,
+        cell_attempt_id: &str,
+    ) -> Self {
+        Self {
+            cell_request_id: cell_request_id.into(),
+            cell_attempt_id: cell_attempt_id.into(),
+            ..Self::for_test(act)
+        }
+    }
 }
 
 /// How a run request's result names the confinement a run ran under.

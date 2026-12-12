@@ -370,13 +370,12 @@ fn skipped_dir(name: &str) -> bool {
     name == "node_modules" || name == "target" || name.starts_with('.')
 }
 
-/// A checkout's dependency manifests: every `package.json` outside
-/// `node_modules`, and the root `bun.lock`, by path relative to `root`.
+/// A checkout's dependency manifests: every `package.json` and `bun.lock`
+/// outside `node_modules`, by path relative to `root`. A nested `bun.lock`
+/// belongs to a separate install a lifecycle script may run (`cd api && bun
+/// install`), so it is staged and cached like the root's.
 pub fn dependency_manifests(root: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut found = BTreeMap::new();
-    if let Ok(lock) = std::fs::read(root.join("bun.lock")) {
-        found.insert("bun.lock".to_string(), lock);
-    }
     let mut pending = vec![(root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = pending.pop() {
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -388,7 +387,7 @@ pub fn dependency_manifests(root: &Path) -> BTreeMap<String, Vec<u8>> {
                 if depth < 6 && !skipped_dir(&name) {
                     pending.push((entry.path(), depth + 1));
                 }
-            } else if name == "package.json" {
+            } else if name == "package.json" || name == "bun.lock" {
                 if let (Ok(relative), Ok(bytes)) = (
                     entry.path().strip_prefix(root).map(Path::to_path_buf),
                     std::fs::read(entry.path()),
@@ -415,6 +414,30 @@ fn node_modules_dirs(root: &Path) -> Vec<PathBuf> {
                 .then(|| package.join("node_modules"))
         })
         .collect()
+}
+
+/// The networked cache fill: a scripts-off `bun install` in every staged
+/// directory holding a `bun.lock`, so an install a lifecycle script starts
+/// against a nested lockfile finds its tarballs in the cache too when the
+/// confined step runs it without network.
+fn dependency_cache_script(staged: &Path, manifests: &BTreeMap<String, Vec<u8>>) -> String {
+    manifests
+        .keys()
+        .filter_map(|path| {
+            if path == "bun.lock" {
+                Some(staged.to_path_buf())
+            } else {
+                path.strip_suffix("/bun.lock").map(|dir| staged.join(dir))
+            }
+        })
+        .map(|dir| {
+            format!(
+                "cd {} && bun install --frozen-lockfile --ignore-scripts",
+                sh_quote(&dir.to_string_lossy())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" && ")
 }
 
 fn sh_quote(value: &str) -> String {
@@ -2507,11 +2530,19 @@ async fn install_dependencies(
     for existing in node_modules_dirs(cell) {
         let _ = std::fs::remove_dir_all(cell.join(existing));
     }
-    if branch_manifests == dependency_manifests(&resolved.repo)
-        && clone_main_node_modules(&resolved.repo, cell)
-    {
+    let inputs_are_mains = branch_manifests == dependency_manifests(&resolved.repo);
+    if inputs_are_mains && clone_main_node_modules(&resolved.repo, cell) {
         return Ok(());
     }
+    // The manifests and lockfiles are branch input even though the cache fill
+    // disables scripts, so a failure is the branch's. When they equal main's,
+    // main's own inputs fail the same way and the failure is Cairn's. Decided
+    // from the manifests read here, never from the processes' output.
+    let attribution = if inputs_are_mains {
+        Attribution::Cairn
+    } else {
+        Attribution::Branch
+    };
 
     let cache = root.join("bun-cache");
     let staged = root.join("deps").join(id);
@@ -2540,10 +2571,7 @@ async fn install_dependencies(
             commit: &resolved.head,
             bound: Some(fence.clone()),
             header: "preview dependency cache",
-            script: format!(
-                "cd {} && bun install --frozen-lockfile --ignore-scripts",
-                sh_quote(&staged.to_string_lossy())
-            ),
+            script: dependency_cache_script(&staged, &branch_manifests),
             env: vec![cache_env.clone()],
             sandbox_mode: ProcessSandboxMode::BranchCode,
             preview: None,
@@ -2552,9 +2580,7 @@ async fn install_dependencies(
     )
     .await;
     let _ = std::fs::remove_dir_all(&staged);
-    // The manifests and lockfile are branch input even though scripts are
-    // disabled here. Invalid input must not be attributed to Cairn.
-    process_result(filled, Attribution::Branch, "preview dependency cache")?;
+    process_result(filled, attribution, "preview dependency cache")?;
     let installed = run_batch(
         orch,
         BatchSpec {
@@ -2573,7 +2599,7 @@ async fn install_dependencies(
         },
     )
     .await;
-    process_result(installed, Attribution::Branch, "preview dependency install").map(|_| ())
+    process_result(installed, attribution, "preview dependency install").map(|_| ())
 }
 
 fn commit_has_path(repo: &Path, commit: &str, path: &str) -> Result<bool, String> {

@@ -1,5 +1,12 @@
-//! Request-store claims own raw operator executions and their unacknowledged
+//! Request-store claims own operator executions and their unacknowledged
 //! results. A link disappearing is not evidence that an accepted command died.
+//!
+//! Every operator act is owned while the process that submitted it runs, a
+//! `lands` act included: its runs wait out a closed link for the machine's own
+//! outcome or its loss exactly as a raw act's do. Only raw acts are preloaded
+//! across a runner restart. A `lands` act's runs belong to the loop that seals
+//! and lands their deltas, which a restart ends, so its recovery reads the
+//! landing (`recover_lands`) rather than a cell.
 use super::*;
 use crate::operator_requests::fenced_command::{GrantMarker, GrantRecord};
 use crate::storage::RowExt;
@@ -32,6 +39,11 @@ struct OperatorClaim {
     executor_id: String,
     awaiting_account: bool,
     generation: Option<u64>,
+    /// The cell attempt of the act's later run, once one was registered: the
+    /// rerun with no sandbox, or a `lands` act's run on a moved tip. `None`
+    /// reads as the rerun, which is all a reloaded claim can have.
+    later: Option<String>,
+    /// Whether the later run is the active cell.
     rerun: bool,
     first: Option<CellOutcome>,
     second: Option<CellOutcome>,
@@ -53,19 +65,29 @@ pub(crate) enum OperatorActRecovery {
     RunnerStopping,
 }
 
-fn identities(attempt: &str) -> [RequestIdentity; 2] {
-    let request = format!("fenced_command:{attempt}");
-    [
-        (request.clone(), attempt.into()),
-        (request, format!("{attempt}-unsandboxed")),
-    ]
+fn request_id(attempt: &str) -> String {
+    format!("fenced_command:{attempt}")
+}
+
+impl OperatorClaim {
+    /// The attempt's first cell and its later one.
+    fn cells(&self, attempt: &str) -> [RequestIdentity; 2] {
+        let later = self
+            .later
+            .clone()
+            .unwrap_or_else(|| format!("{attempt}-unsandboxed"));
+        [
+            (request_id(attempt), attempt.into()),
+            (request_id(attempt), later),
+        ]
+    }
 }
 
 impl OperatorAdoptions {
     fn claim_for(&self, key: &RequestIdentity) -> Option<&OperatorClaim> {
         let attempt = key.0.strip_prefix("fenced_command:")?;
         let claim = self.acts.get(attempt)?;
-        identities(attempt).contains(key).then_some(claim)
+        claim.cells(attempt).contains(key).then_some(claim)
     }
 
     fn register(&mut self, attempt: &str, executor_id: &str, reloaded: bool) -> &mut OperatorClaim {
@@ -78,6 +100,7 @@ impl OperatorAdoptions {
                 executor_id: executor_id.into(),
                 awaiting_account: reloaded && gone.is_none(),
                 generation: None,
+                later: None,
                 rerun: false,
                 first: None,
                 second: None,
@@ -206,31 +229,42 @@ impl Fleet {
             .map(|c| c.executor_id.clone())
     }
 
-    pub(super) fn register_operator_act(
+    /// Own the act's cell from before its grant, so a fallback the runner
+    /// raises once the grant crossed is answered by the machine
+    /// ([`Self::await_operator_act_cell`]). A cell other than the attempt's
+    /// first becomes the later run; a `lands` act registers each run on a
+    /// moved tip in turn, and the one it replaces was already read, so its
+    /// held result is acknowledged here.
+    pub(crate) fn register_operator_act(
         &self,
         act: &crate::operator_requests::fenced_command::OperatorAct,
     ) {
-        if act
-            .act()
-            .declaration
-            .as_ref()
-            .is_some_and(|d| d.lands.is_some())
-        {
-            return;
-        }
         let Some(attempt) = act.cell_request_id().strip_prefix("fenced_command:") else {
             return;
         };
-        let mut state = self.operator_adoptions.lock().unwrap();
-        let claim = state.register(attempt, &act.act().executor_id, false);
-        if act.cell_attempt_id() == format!("{attempt}-unsandboxed") && !claim.rerun {
+        let cell = act.cell_attempt_id();
+        let superseded = {
+            let mut state = self.operator_adoptions.lock().unwrap();
+            let claim = state.register(attempt, &act.act().executor_id, false);
+            if cell == attempt || claim.later.as_deref() == Some(cell) {
+                return;
+            }
+            let superseded = claim
+                .second
+                .take()
+                .map(|_| (claim.executor_id.clone(), claim.cells(attempt)[1].clone()));
+            claim.later = Some(cell.into());
             claim.rerun = true;
             claim.generation = None;
             claim.partial_output.clear();
+            superseded
+        };
+        if let Some((executor_id, key)) = superseded {
+            self.send_result_ack(&executor_id, &key.0, &key.1);
         }
     }
 
-    pub(super) fn operator_act_granted(&self, key: &RequestIdentity, generation: u64) {
+    pub(crate) fn operator_act_granted(&self, key: &RequestIdentity, generation: u64) {
         let Some(attempt) = key.0.strip_prefix("fenced_command:") else {
             return;
         };
@@ -367,7 +401,7 @@ impl Fleet {
 
     /// A live queue may stop waiting when a link closes. The request claim
     /// remains the owner; wait for an actual result, positive loss, or shutdown.
-    pub(super) async fn await_operator_act_cell(
+    pub(crate) async fn await_operator_act_cell(
         &self,
         key: &RequestIdentity,
         fallback: CellOutcome,
@@ -421,7 +455,8 @@ impl Fleet {
             .acts
             .remove(attempt_id);
         if let Some(claim) = claim {
-            for (key, received) in identities(attempt_id)
+            for (key, received) in claim
+                .cells(attempt_id)
                 .into_iter()
                 .zip([claim.first.is_some(), claim.second.is_some()])
             {
@@ -439,7 +474,7 @@ impl Fleet {
             .acts
             .iter()
             .filter(|(_, claim)| claim.executor_id == executor_id)
-            .map(|(attempt, _)| identities(attempt)[0].0.clone())
+            .map(|(attempt, _)| request_id(attempt))
             .collect()
     }
 
@@ -447,7 +482,7 @@ impl Fleet {
     pub fn operator_act_state(&self, attempt_id: &str) -> Option<serde_json::Value> {
         let state = self.operator_adoptions.lock().unwrap();
         let claim = state.acts.get(attempt_id)?;
-        let cell = &identities(attempt_id)[usize::from(claim.rerun)];
+        let cell = &claim.cells(attempt_id)[usize::from(claim.rerun)];
         Some(serde_json::json!({
             "state": if claim.awaiting_account { "awaiting_executor_account" }
                 else if claim.gone.is_some() { "gone" }
@@ -477,7 +512,7 @@ impl Fleet {
             if claim.executor_id != executor_id {
                 continue;
             }
-            let keys = identities(attempt);
+            let keys = claim.cells(attempt);
             let rerun_seen =
                 listed.contains(&keys[1]) || completed.contains(&keys[1]) || claim.second.is_some();
             claim.rerun |= rerun_seen;
@@ -512,7 +547,7 @@ impl Fleet {
         }
     }
 
-    pub(super) fn operator_machine_lost(&self, executor_id: &str, evidence: &str) {
+    pub(crate) fn operator_machine_lost(&self, executor_id: &str, evidence: &str) {
         let mut state = self.operator_adoptions.lock().unwrap();
         state.changed.notify_waiters();
         state
@@ -547,7 +582,7 @@ impl Fleet {
             return;
         };
         if claim.executor_id == executor_id
-            && identities(attempt).contains(key)
+            && claim.cells(attempt).contains(key)
             && (if key.1 == attempt {
                 claim.first.is_none()
             } else {
@@ -591,6 +626,8 @@ pub(super) async fn preload(
                     let Some(accepted) = &attempt.acceptance.fenced_command else {
                         continue;
                     };
+                    // A `lands` act's recovery reads its landing, not a cell
+                    // (see the module doc).
                     if accepted
                         .act
                         .declaration
@@ -625,6 +662,13 @@ pub(super) async fn preload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn identities(attempt: &str) -> [RequestIdentity; 2] {
+        [
+            (request_id(attempt), attempt.into()),
+            (request_id(attempt), format!("{attempt}-unsandboxed")),
+        ]
+    }
 
     fn fleet(reloaded: bool) -> Fleet {
         let fleet = Fleet::default();
@@ -820,6 +864,68 @@ mod tests {
         assert!(stopped.elapsed() <= STOPPING_MARK_FENCE);
         // A wait that finishes is still answered after the stop.
         assert_eq!(fleet.bounded_cleanup(async { 7 }).await, Some(7));
+    }
+
+    /// A `lands` act's run on a moved tip becomes the claim's later cell, in
+    /// place of the run before it, and is answered by the machine after its
+    /// link closes exactly as the first run is.
+    #[tokio::test(start_paused = true)]
+    async fn each_later_run_of_an_act_is_owned_in_turn() {
+        let fleet = Fleet::default();
+        let act = cairn_common::requests::FencedCommandAct {
+            executor_id: "executor".into(),
+            device_id: "device".into(),
+            project_id: "project".into(),
+            branch: "agent/x".into(),
+            commit: "a".repeat(40),
+            cwd: String::new(),
+            command: "make lock".into(),
+            timeout_ms: 60_000,
+            node: "cairn://p/p/1/1/builder".into(),
+            sandbox: None,
+            declaration: None,
+        };
+        let register = |cell: &str| {
+            fleet.register_operator_act(
+                &crate::operator_requests::fenced_command::OperatorAct::for_test_cell(
+                    act.clone(),
+                    &request_id("attempt"),
+                    cell,
+                ),
+            );
+            (request_id("attempt"), cell.to_string())
+        };
+        let first = register("attempt");
+        fleet.operator_act_granted(&first, 1);
+        fleet.hold_operator_act_result(&first, "executor", &result(&first));
+        let run2 = register("attempt-run2");
+        fleet.operator_act_granted(&run2, 1);
+        fleet.hold_operator_act_result(&run2, "executor", &result(&run2));
+        let run3 = register("attempt-run3");
+        assert!(fleet.owns_operator_act(&first));
+        assert!(fleet.owns_operator_act(&run3));
+        assert!(!fleet.owns_operator_act(&run2));
+        assert!(!fleet.owns_operator_act(&identities("attempt")[1]));
+        assert_eq!(
+            fleet.operator_act_state("attempt").unwrap()["cell_attempt_id"],
+            "attempt-run3"
+        );
+
+        // Refused before its grant, the runner's own answer stands.
+        let refused = executor_unavailable("not placed".into());
+        assert_eq!(
+            fleet.await_operator_act_cell(&run3, refused.clone()).await,
+            refused
+        );
+        fleet.operator_act_granted(&run3, 1);
+        let adopted = fleet.await_operator_act_cell(&run3, executor_unavailable("closed".into()));
+        tokio::pin!(adopted);
+        assert!(futures_util::poll!(adopted.as_mut()).is_pending());
+        let outcome = result(&run3);
+        fleet.hold_operator_act_result(&run3, "executor", &outcome);
+        assert_eq!(adopted.await, outcome);
+        fleet.finish_operator_act("attempt");
+        assert!(!fleet.owns_operator_act(&run3));
     }
 
     #[test]

@@ -3,6 +3,11 @@
 //! one intent at a time and a command may run for hours. The attempt settles
 //! once, from the cell outcome, through the primitive's checked report.
 //!
+//! While its runner runs, every act's cell is owned by the fleet's operator
+//! adoptions from before its grant, a `lands` act's runs included: a cell
+//! whose link closes after the grant waits for the machine's own outcome or
+//! its loss, and never reads as not run (`Fleet::await_operator_act_cell`).
+//!
 //! Raw acts retain executor custody across runner restarts. Reconciliation
 //! consumes the existing cell's outcome, waits while its executor is away, and
 //! reports an inconclusive result only on evidence that the cell is gone. It
@@ -432,9 +437,9 @@ fn unavailable(reason: &CellUnavailableReason, diagnostic: &str) -> Observed {
         // Refused before the act's own process: in placement, admission,
         // provisioning, materialization, setup or the spawn itself. A
         // `Deadline` or `ExecutorUnavailable` the runner raises after a grant
-        // never reaches a raw act: once its grant crosses, the fleet answers
-        // it with the machine's own outcome or with its loss
-        // (`Fleet::await_operator_act_cell`).
+        // never reaches an operator act, raw or `lands`: once its grant
+        // crosses, the fleet answers it with the machine's own outcome or
+        // with its loss (`Fleet::await_operator_act_cell`).
         Reason::Deadline { .. }
         | Reason::Provisioning
         | Reason::Checkout
@@ -1661,9 +1666,7 @@ impl FencedCommandConsumer {
                     }
                 };
                 context.report(orch, &receipt_id(&attempt_id), report).await?;
-                if !lands(&accepted.act) {
-                    orch.fleet.finish_operator_act(&attempt_id);
-                }
+                orch.fleet.finish_operator_act(&attempt_id);
                 Ok(())
             }
             .await;
@@ -1902,14 +1905,15 @@ impl RequestConsumer for FencedCommandConsumer {
                     Some(_) if orch.fleet.runner_stopping_since().is_some() => {
                         tracing::info!(attempt = %attempt_id, "fenced_command lands attempt left claimed: the runner is stopping");
                     }
-                    Some(report) => {
-                        if let Err(error) = context
-                            .report(&orch, &receipt_id(&attempt_id), report)
-                            .await
-                        {
+                    Some(report) => match context
+                        .report(&orch, &receipt_id(&attempt_id), report)
+                        .await
+                    {
+                        Ok(()) => orch.fleet.finish_operator_act(&attempt_id),
+                        Err(error) => {
                             tracing::warn!(attempt = %attempt_id, %error, "fenced_command lands outcome could not be reported; reconciliation will settle it");
                         }
-                    }
+                    },
                     None => {
                         tracing::warn!(attempt = %attempt_id, end = ?outcome.end, "fenced_command lands attempt left claimed for reconciliation");
                     }
@@ -2355,6 +2359,83 @@ mod tests {
             unclean(&Observed::Unknown("lost".into()), "device-1"),
             Some(LandsEnd::Inconclusive(_))
         ));
+    }
+
+    /// A `lands` run's cell is owned from before its grant, as a raw act's
+    /// is: a result channel that closes after the grant waits for the
+    /// machine, and the machine's loss settles the attempt inconclusive,
+    /// never "nothing ran". Refused before its grant, the same fallback still
+    /// settles it failed with nothing run.
+    #[tokio::test(start_paused = true)]
+    async fn a_lands_run_whose_link_closes_after_its_grant_is_never_nothing_ran() {
+        let mut accepted = accepted();
+        accepted.act.declaration = Some(cairn_common::requests::DeclaredAct {
+            name: "bump-lock".into(),
+            label: "Bump the lockfile".into(),
+            consequence: "commits Cargo.lock to main".into(),
+            params: Vec::new(),
+            defined_by_commit: "d".repeat(40),
+            declaration_digest: "e".repeat(64),
+            lands: Some(cairn_common::requests::DeclaredLands {
+                paths: vec!["Cargo.lock".into()],
+                message: "Bump Cargo.lock".into(),
+            }),
+            then: None,
+            action: None,
+        });
+        assert!(lands(&accepted.act));
+        let fleet = crate::fleet::Fleet::default();
+        let cell = |attempt: &str, cell: &str| {
+            let act = OperatorAct::for_test_cell(accepted.act.clone(), &receipt_id(attempt), cell);
+            fleet.register_operator_act(&act);
+            (receipt_id(attempt), cell.to_string())
+        };
+        let channel_closed = || CellOutcome::Unavailable {
+            reason: CellUnavailableReason::ExecutorUnavailable,
+            diagnostic: "executor exec-1 (generation 4): result channel closed".into(),
+        };
+        let settle = |outcome: &CellOutcome, attempt: &str| {
+            let observed = observe(outcome);
+            let end = unclean(&observed, &accepted.act.device_id).unwrap();
+            let outcome = LandsOutcome {
+                observed: Some(observed),
+                runs: 1,
+                end,
+                notes: Vec::new(),
+            };
+            lands_report(&outcome, &accepted, "mac", attempt).unwrap()
+        };
+
+        let refused = cell("refused", "refused");
+        let report = settle(
+            &fleet
+                .await_operator_act_cell(&refused, channel_closed())
+                .await,
+            "refused",
+        );
+        assert_eq!(report.outcome, RequestAttemptOutcome::Failed);
+        assert!(read(&report).detail.unwrap().contains("nothing ran: "));
+        fleet.finish_operator_act("refused");
+
+        // The first run answered; the tip moved, so a second run is sent.
+        let first = cell("att", "att");
+        fleet.operator_act_granted(&first, 4);
+        let second = cell("att", "att-run2");
+        fleet.operator_act_granted(&second, 4);
+        let adopted = fleet.await_operator_act_cell(&second, channel_closed());
+        tokio::pin!(adopted);
+        assert!(futures_util::poll!(adopted.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        assert!(futures_util::poll!(adopted.as_mut()).is_pending());
+        fleet.operator_machine_lost("exec-1", "executor exec-1 was removed by the operator");
+        let report = settle(&adopted.await, "att");
+        assert_eq!(report.outcome, RequestAttemptOutcome::Inconclusive);
+        let detail = read(&report).detail.unwrap();
+        assert!(detail.contains("removed by the operator"), "{detail}");
+        assert!(!detail.contains("nothing ran"), "{detail}");
+        assert!(fleet.operator_act_state("att").is_some());
+        fleet.finish_operator_act("att");
+        assert!(fleet.operator_act_state("att").is_none());
     }
 
     /// A landed act reports its commit as the built commit, which is what the

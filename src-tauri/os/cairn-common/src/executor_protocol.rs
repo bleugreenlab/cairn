@@ -11395,6 +11395,15 @@ pub struct LearnedResourceEstimate {
 /// would neither serve nor report, and as a requester it drops its routes and
 /// never registers a proof key. Neither role is given to it.
 /// Older executors: gated by [`PeerFeature::ObjectPlaneMirror`].
+///
+/// cairn/8864 does not move the number. Operator requests that land a commit
+/// are now owned by the runner's operator adoptions while their runner runs,
+/// as raw ones already were: a run whose result channel closes after its grant
+/// waits for the machine's resent Result or its loss, and each run's
+/// ResultAck is withheld until the attempt's report commits or a later run
+/// replaces it. Existing Result resends and acknowledgements carry all of it;
+/// no frame, field, launch policy or executor obligation changes, so an older
+/// executor gets nothing wrong talking to this runner.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 199;
 
 /// The version `build.rs` derived from the paragraphs above
