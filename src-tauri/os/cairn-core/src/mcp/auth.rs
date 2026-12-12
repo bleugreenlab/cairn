@@ -681,6 +681,13 @@ mod tests {
             // unchanged, and returns only the runner's payload. Its test names
             // the header only to assert it is sent.
             "src-tauri/src/commands/served_api.rs",
+            // Fence widening and execution-agent edits: main-webview only
+            // (`require_operator_webview` before anything else). Widening an
+            // accepted command and editing an execution agent forward fixed
+            // arguments through `invoke_as_operator` and return only the
+            // runner's payload; narrowing goes through plain `invoke`. The
+            // module never reads the credential.
+            "src-tauri/src/commands/fence.rs",
             // The dev-instance launch route: checks the header the operator's own
             // shell sends. Runs in the runner, and answers with no credential.
             "src-tauri/cairn-transport/src/routes/dev_instances.rs",
