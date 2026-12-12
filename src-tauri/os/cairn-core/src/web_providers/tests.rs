@@ -627,7 +627,7 @@ async fn a_search_with_a_blank_required_option_sends_nothing() {
     store_credential(&config, "wp-required", "api-key", "rq-Lm62Kp").unwrap();
     let orch = orchestrator(&config).await;
 
-    crate::mcp::handlers::search_web::search_web(&orch, "rust")
+    crate::mcp::handlers::search_web::search_web(&orch, None, "rust")
         .await
         .unwrap();
 }

@@ -176,9 +176,10 @@ therefore fills a placeholder only for a key the scope and grant admit
 Both modes page in records. `offset` and `limit` choose the page (hits for
 `q=`, rows for `sql=`), the reply reports whether more follow, and a reply the
 read budget cuts continues at the first hit or row it did not show, never a
-line count further on. A ranked page re-ranks from the top, so model-facing
-`q=` pages at most 900 hits deep; a `sql=` page re-runs the statement and skips `offset`
-rows before hydrating only the page.
+line count further on. A live ranked page re-ranks from the top, so model-facing
+`q=` pages at most 900 hits deep; but a search's own next page continues its
+kept ranking (see "Kept searches") rather than searching again. A `sql=` page
+re-runs the statement and skips `offset` rows before hydrating only the page.
 
 A model-facing read returns 50 SQL rows by default and 200 at most, or 20
 ranked hits by default and 100 at most. Each `hits()` call contributes at most
@@ -201,6 +202,71 @@ callers using installation credentials, including relayed processes without a
 run, can search thread rows because those credentials allow direct reads of
 thread databases. Every body, snippet and row the reader hydrates passes
 through the secret scrubber before it is rendered.
+
+A kept search (`cairn://searches/<id>`) adds no access rule. Whoever could run
+the search in its scope can read its record, and nobody else gains anything:
+the reader's grant applies to every kept row, so a kind it excludes keeps its
+rank as `(hidden: not readable by this client)`; an outside client is refused
+a record whose scope it could not search (a web search, for one); and a record
+whose project has been deleted reads as gone.
+
+### Kept searches
+
+Every ranked read (`q=`) is kept as a dated, addressed record,
+`cairn://searches/<id>`, and its reply names it (`kept at
+cairn://searches/12`). A search ranks at least 100 places deep whatever page it
+shows, and keeps those top 100 as an ordered list of addresses with their kind,
+so the record answers "what did that search return" after the session that ran
+it is rebuilt, and can be handed to a sub-agent as is. The reply's next page
+continues at the record (`cairn://searches/12?limit=20&offset=20`) instead of
+ranking again, so page 2 is ranks 21 to 40 of the same ranking even if the
+corpus changed in between. Any page that starts inside the kept ranks
+continues at the record, however the read budget cut it; past the kept ranks
+the record says so and offers a fresh search with that offset. Reading the
+scope again with the same `q=` is a new search with a new id.
+
+No result text is kept. A result's address is its only identity: reading a
+kept search renders each address with its title and date as they are now,
+found from the address alone with keyed lookups: a post or post comment by the
+index key its id determines, anything else by its project key, at most two
+thread lookups for a thread-shaped path, and a seek on the address the
+metadata file stores (`project_id, uri_base, uri_tail`, through
+`search_documents_uri`). Nothing enumerates projects or threads. An outside
+client's listing omits the searches whose record it may not read (web
+searches). An index
+rebuild therefore changes nothing a kept search shows, and a result whose
+document is gone keeps its rank and reads `(gone: no longer indexed)`. A
+renamed thread or project changes its documents' addresses, so a result kept
+under the old name reads as gone. There is no excerpt: the record is a list to
+navigate, and the reader opens an address for its text. Its header names the
+query, scope, mode, when it ran and by which home ("the operator" for a
+run-less read), and how many of its ranked places were kept; `offset` and
+`limit` page the kept rows with a live search's defaults.
+
+A web search (`cairn://websearch`) is kept the same way: its scrubbed query,
+as every kept search holds, and each result as its URL alone. No provider
+title or snippet is stored, so a kept web result renders as its URL marked as
+external; there is no local document to supply a current title. `sql=` statements are not ranked lists and are not kept, nor is
+the desktop palette's search-as-you-type. Directory grep is not kept: it runs
+about twenty times as often as ranked search, has no result cap during the
+walk, and a plain `file:dir?grep=` pins no commit, so a kept line number would
+point at text that moves.
+
+`cairn:~/searches` (canonically `cairn://p/P/N/E/NODE/searches`, or a
+thread's `cairn://p/P/THREAD/searches`) lists a home's searches newest first;
+`cairn://searches` lists every one, narrowed by `project=KEY`, `node=URI`, or
+`contains=` (a substring of the query; `q=` is reserved for ranking).
+
+The orchestrator remembers each run's last eight kept searches for two hours,
+as their results' addresses. When the same run then reads one of those
+addresses (in any page or view of it, canonical or home-relative), the read
+marks that result `opened_at` with its rank; an open seen before the search's
+record has committed is held and written, with its first time, when it does. A
+sub-agent's reads are its own
+run and do not count, and the memory does not survive an orchestrator restart,
+so opens after one go unseen. `bench/search-latency/stored.ts` answers, from
+the two tables, which searches led to an open and at what rank, which led to
+none, and which were asked again in other words.
 
 The retired spellings (`cairn://p/PROJECT?search=`, `cairn://posts?search=`,
 `/issues?search=`) are refused with a message naming the search resource.
@@ -660,17 +726,29 @@ read's timing record keeps it.
 ### Measuring latency by phase
 
 Every ranked read of a search resource writes one `search_reads` row
-(`search::reads`): its scope kind, whether it was lexical or blended, the
-milliseconds of each phase it reached (text lane, the wait before the query
-embed, the embed, the resident vectors, the scan, resolving hits, fusion, and
-the total), whether its vector read was cold, whether a background embedding
-request was in flight when the query was sent, the lane's decline if any, and
-how many places it ranked. A phase the read never reached is NULL. The row
-names no project and holds no query text, so it says how long search takes and
-never what anyone searched for. Its `caller` is an opaque handle on the reading
-run (a truncated SHA-256 of the run id), enough to tell one caller's reads from
-another's without naming the run. The write is spawned off the read's path: a
-failed write costs a log line, never a search. Rows are evicted after 30 days.
+(`search::reads`), the same row that keeps the search (see "Kept searches"),
+so its timings and its identity cannot disagree: its scope kind, whether it was
+lexical or blended, the milliseconds of each phase it reached (text lane, the
+wait before the query embed, the embed, the resident vectors, the scan,
+resolving hits, fusion, and the total), whether its vector read was cold,
+whether a background embedding request was in flight when the query was sent,
+the lane's decline if any, and how many places it ranked. A phase the read
+never reached is NULL. Beside the timings it keeps the run and job, the scope's
+project and address, the query (scrubbed of registered secrets) and its
+lowercased, whitespace-collapsed key, the filters, how many results it kept,
+and for a blended read the query embedding with its model and width. Its
+`caller` is an opaque handle on the reading run (a truncated SHA-256 of the run
+id), which a bench filters its own rows by. The id is minted in memory before
+the reply renders, out of blocks of 256 reserved first in
+`search_id_watermark`, so an address once published is never minted again,
+not after a restart, a failed write, or retention emptying the table. A search
+never waits on a database write: blocks are reserved by a background task, at
+boot and again when 64 ids are left, and a search that finds no reserved id
+free (the write path stalled) answers unkept, without an address. The record's
+write is spawned off the read's path too: a failed write costs a log line,
+never a search, and a later read of that id says it was not kept. Both tables are install-local
+telemetry, never exported or indexed, and evicted after 30 days, results in
+pages before their search row.
 
 `bench/search-latency/run.ts` reads the evaluation set through the running app
 at each query's own scope and at workspace scope, lexical and blended, warm and

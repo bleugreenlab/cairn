@@ -48,6 +48,7 @@ pub const RESERVED_NODE_SEGMENTS: &[&str] = &[
     "annotations",
     "symbols",
     "search",
+    "searches",
     "rebase",
     "preview",
     "db",
@@ -762,6 +763,15 @@ pub enum CairnResource {
     /// task beneath it) searches its issue; a thread session, addressed at the
     /// reserved `(0, 0, thread-name)` coordinate, searches its thread.
     JobSearch {
+        project: String,
+        number: i32,
+        exec_seq: i32,
+        node_id: String,
+        task_name: Option<String>,
+    },
+    /// The searches a home's own run made, newest first: each a
+    /// [`Self::StoredSearch`]. Addressed exactly as [`Self::JobSearch`] is.
+    NodeSearches {
         project: String,
         number: i32,
         exec_seq: i32,
@@ -1625,6 +1635,13 @@ pub enum CairnResource {
     },
     /// The same search across every project (`?project=KEY` narrows it).
     WorkspaceSearch,
+    /// One kept search (`cairn://searches/<id>`): its query, scope, time and
+    /// ranked result addresses as they were when it ran.
+    StoredSearch {
+        id: i64,
+    },
+    /// Every kept search, newest first.
+    Searches,
     /// External MCP gateway family.
     ///
     /// - `cairn://mcp` → `{ server: None, resource: None }` (list servers)
@@ -1737,6 +1754,7 @@ impl CairnResource {
             Self::TaskArtifact { .. } => ResourceKind::TaskArtifact,
             Self::JobTodos { .. } => ResourceKind::JobTodos,
             Self::JobSearch { .. } => ResourceKind::JobSearch,
+            Self::NodeSearches { .. } => ResourceKind::NodeSearches,
             Self::HomeFeed { .. } => ResourceKind::HomeFeed,
             Self::NodeTasks { .. } => ResourceKind::NodeTasks,
             Self::NodeCalls { .. } => ResourceKind::NodeCalls,
@@ -1827,6 +1845,8 @@ impl CairnResource {
             Self::WebSearch => ResourceKind::WebSearch,
             Self::ProjectSearch { .. } => ResourceKind::ProjectSearch,
             Self::WorkspaceSearch => ResourceKind::WorkspaceSearch,
+            Self::StoredSearch { .. } => ResourceKind::StoredSearch,
+            Self::Searches => ResourceKind::Searches,
             Self::Mcp { .. } => ResourceKind::Mcp,
             Self::Packs => ResourceKind::Packs,
             Self::Pack { .. } => ResourceKind::Pack,

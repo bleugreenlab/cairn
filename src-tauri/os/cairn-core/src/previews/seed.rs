@@ -379,6 +379,8 @@ const OPERATIONAL: &[&str] = &[
     "runtime_admission_requests",
     "search_outbox",
     "search_reads",
+    "search_results",
+    "search_id_watermark",
     "service_log",
     "service_schedules",
     "storage_census",

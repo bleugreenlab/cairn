@@ -1417,6 +1417,7 @@ pub(crate) async fn produce(
         images: Vec::new(),
         failed: false,
         adjustments: Vec::new(),
+        continue_at: None,
         elapsed: None,
         notes: Vec::new(),
     };
@@ -1595,6 +1596,7 @@ async fn read_collection(
         images: Vec::new(),
         failed: false,
         adjustments: Vec::new(),
+        continue_at: None,
         elapsed: None,
         notes: Vec::new(),
     })

@@ -1123,6 +1123,12 @@ fn smaller_record_limit(
 /// delivers none of its records, so its continuation keeps the page's start
 /// and lowers `limit`: following it delivers each record once, on the first
 /// page small enough to fit whole.
+/// The address a record page continues at: the one its producer named, else
+/// the one that was read.
+fn continuation_target(meta: &SegmentMeta) -> &str {
+    meta.continue_at.as_deref().unwrap_or(&meta.uri)
+}
+
 fn uncounted_record_footer(uri: &str, noun: &str, smaller_limit: Option<usize>) -> Footer {
     match smaller_limit {
         Some(limit) => Footer::continuing(
@@ -1173,7 +1179,7 @@ fn oversized_unit_segment(
             format!(
                 "[{noun} {position}: this one alone exceeds the read budget, so it is shown only in part; continue reads from the next — "
             ),
-            target_with_query_param(&meta.uri, "offset", next),
+            target_with_query_param(continuation_target(&meta), "offset", next),
         )
     } else {
         Footer {
@@ -1246,7 +1252,7 @@ fn render_record_segment<'t>(
             text.push('\n');
             text.push_str(cut.body);
         }
-        let footer = uncounted_record_footer(&meta.uri, &noun, smaller_limit);
+        let footer = uncounted_record_footer(continuation_target(&meta), &noun, smaller_limit);
         text.push('\n');
         text.push_str(&footer.text);
         meta.continuation = footer.continuation;
@@ -1306,7 +1312,13 @@ fn render_record_segment<'t>(
     meta.continuation = None;
     if more {
         if let Some(noun) = meta.unit_noun.as_deref() {
-            let footer = record_footer(&meta.uri, meta.offset, shown, meta.total_units, noun);
+            let footer = record_footer(
+                continuation_target(&meta),
+                meta.offset,
+                shown,
+                meta.total_units,
+                noun,
+            );
             text.push('\n');
             text.push_str(&footer.text);
             meta.continuation = footer.continuation;
@@ -3179,6 +3191,32 @@ mod tests {
             );
             assert!(reads > 1, "{name}: the first page was meant to be cut");
         }
+    }
+
+    /// A final page whose producer names a continuation address (a search
+    /// continuing in its kept record) continues there when the budget cuts
+    /// it, from the first record it did not deliver, never at the read
+    /// address.
+    #[test]
+    fn a_budget_cut_final_page_continues_at_the_address_its_producer_names() {
+        let mut segment = paged_records(
+            "cairn://p/X/search?q=quill&limit=20",
+            15,
+            false,
+            Framing::OneLine,
+        );
+        assert!(!segment.meta.more_records, "the page holds every record");
+        segment.meta.continue_at = Some("cairn://searches/7?limit=20".to_string());
+        let out = render_segment(segment, 250);
+        let next = out.meta.continuation.expect("the cut page continues");
+        let delivered = out.text.matches("unit-").count();
+        assert!(delivered > 0 && delivered < 15, "{}", out.text);
+        assert_eq!(
+            next,
+            format!("cairn://searches/7?limit=20&offset={delivered}"),
+            "{}",
+            out.text
+        );
     }
 
     /// A unit larger than the whole budget is shown in part, named as

@@ -326,6 +326,8 @@ impl CairnResource {
             Self::Help => "Help".to_string(),
             Self::WebSearch => "Web search".to_string(),
             Self::WorkspaceSearch => "Search".to_string(),
+            Self::StoredSearch { id } => format!("Search #{id}"),
+            Self::Searches => "Searches".to_string(),
             Self::Mcp { server, resource } => match (server, resource) {
                 (Some(server), Some(resource)) => format!("MCP {server} / {resource}"),
                 (Some(server), None) => format!("MCP {server}"),
@@ -1047,6 +1049,17 @@ impl CairnResource {
                 ctx,
                 Job::maybe_task(project, *number, *exec_seq, node_id, task_name),
                 Some("search".to_string()),
+            ),
+            Self::NodeSearches {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                task_name,
+            } => self.job(
+                ctx,
+                Job::maybe_task(project, *number, *exec_seq, node_id, task_name),
+                Some("searches".to_string()),
             ),
             Self::HomeFeed {
                 project,

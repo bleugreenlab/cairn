@@ -231,6 +231,7 @@ async fn render_node_eras_page(
         more: false,
         prelude_lines: Some(prelude_lines),
         unit_ends: None,
+        continue_at: None,
     })
 }
 

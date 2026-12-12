@@ -337,6 +337,7 @@ fn the_one_normalizer_answers_what_each_side_used_to_know_alone() {
         // Write knew these; read read them as artifact names.
         ("tasks", ResourceKind::NodeTasks),
         ("todos", ResourceKind::JobTodos),
+        ("searches", ResourceKind::NodeSearches),
         ("questions", ResourceKind::ThreadQuestions),
         ("task/probe", ResourceKind::Task),
         ("task/probe/return", ResourceKind::TaskArtifact),

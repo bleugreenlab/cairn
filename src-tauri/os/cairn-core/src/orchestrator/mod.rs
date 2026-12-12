@@ -871,6 +871,7 @@ impl OrchestratorBuilder {
             embed_gate: Arc::new(EmbedGate::default()),
             embed_space: Arc::new(SpaceState::default()),
             semantic_search: std::sync::OnceLock::new(),
+            search_records: Arc::default(),
             anon_device_manager,
             account_manager: self.account_manager,
             notifier: self.notifier,
@@ -1830,6 +1831,8 @@ pub struct Orchestrator {
     embed_space: Arc<SpaceState>,
     /// Search's semantic lane: the resident copy of the span vectors it scans.
     semantic_search: std::sync::OnceLock<Arc<SemanticSearch>>,
+    /// Kept searches: the id minter and each run's recent search results.
+    search_records: Arc<crate::search::SearchRecords>,
 
     // === Team connection state (multi-team) ===
     /// Multi-team manager: handles DB-backed team configs, JWT refresh, credential resolution
@@ -2904,6 +2907,12 @@ impl Orchestrator {
             .get_or_init(|| Arc::new(SemanticSearch::new()))
     }
 
+    /// Kept searches: the id a search is minted under, and the results each
+    /// run's recent searches returned, which its later reads are matched to.
+    pub(crate) fn search_records(&self) -> &Arc<crate::search::SearchRecords> {
+        &self.search_records
+    }
+
     /// Start the process-lifetime workers that hold this orchestrator: thread-era
     /// summary upgrades, tenet evidence evaluation, the wake-condition
     /// evaluator, the inference act side, and placement's model pass, and
@@ -2934,6 +2943,7 @@ impl Orchestrator {
         crate::orchestrator::inference_control::spawn_deployment_control(self.clone());
         crate::fleet::models::spawn(self.clone());
         crate::judgment::token_forecast::worker::spawn(self.clone());
+        self.search_records.reserve_ahead(&self.db.local);
         let orch = self.clone();
         self.spawn_detached(async move {
             let mut ticks = tokio::time::interval(std::time::Duration::from_secs(60));

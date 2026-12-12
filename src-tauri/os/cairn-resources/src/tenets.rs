@@ -185,6 +185,7 @@ pub(crate) async fn collection_page(
         more: false,
         prelude_lines: None,
         unit_ends,
+        continue_at: None,
     };
     if json {
         let body = serde_json::to_string(&views).map_err(|error| error.to_string())?;

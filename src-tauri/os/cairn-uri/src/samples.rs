@@ -460,6 +460,13 @@ resource_samples! {
         node_id: node(),
         task_name: None,
     } => Parser,
+    NodeSearches {
+        project: project(),
+        number: 42,
+        exec_seq: 2,
+        node_id: node(),
+        task_name: Some(task()),
+    } => Parser,
 
     // ---- Contextual registries ----
     Packs {} => Parser,
@@ -609,6 +616,8 @@ resource_samples! {
     Help {} => Parser,
     WebSearch {} => Parser,
     WorkspaceSearch {} => Parser,
+    StoredSearch { id: 42 } => Parser,
+    Searches {} => Parser,
     ProjectSearch { project: project() } => Parser,
     Mcp { server: Some("turso".to_string()), resource: Some("execute_query".to_string()) } => Parser,
 }

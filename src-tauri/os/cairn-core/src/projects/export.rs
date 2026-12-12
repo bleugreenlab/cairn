@@ -169,6 +169,8 @@ const EXPORT_KEYED: &[(&str, &str)] = &[];
 /// while the export does not.
 const EXPORT_EXCLUDED: &[(&str, &str)] = &[
     ("object_grant_events", "install-local authorization evidence about this runner's object grants and mirrors, evicted after 14 days"),
+    ("search_reads", "install-local search telemetry and stored searches (cairn/9051): addressed by this runner's own ids, evicted after 30 days"),
+    ("search_results", "the result addresses of this runner's stored searches, evicted with them after 30 days"),
     ("upstream_sync_episodes", "this runner's record of its own attempts to sync the fork with upstream: the next poll derives a blocked sync again, and the Sync with upstream issue it opened travels as an issue"),
     ("previews", "this runner's branch previews: processes, ports and paths on its own colocated executor, stopped at its next boot"),
     ("preview_events", "the transition history of this runner's branch previews, which do not travel"),

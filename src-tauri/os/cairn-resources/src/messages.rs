@@ -117,6 +117,7 @@ fn message_page(
         more: false,
         prelude_lines: None,
         unit_ends: Some(unit_ends),
+        continue_at: None,
     }
 }
 

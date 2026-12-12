@@ -51,6 +51,9 @@ pub struct RenderedResource {
     /// `Adjusted:` line each (`cairn_common::adjustment`); the read batch shows
     /// them under the segment's header.
     pub adjustments: Vec<String>,
+    /// `Record`: the address the continuation reads instead of the read
+    /// address (`RecordPage::continue_at`).
+    pub continue_at: Option<String>,
     /// How long the producer took, for one that states it; the read batch
     /// shows it in the segment header's suffix.
     pub elapsed: Option<std::time::Duration>,
@@ -84,6 +87,7 @@ impl RenderedResource {
             images: Vec::new(),
             failed: false,
             adjustments: Vec::new(),
+            continue_at: None,
             elapsed: None,
             notes: Vec::new(),
         }
@@ -135,6 +139,7 @@ impl RenderedResource {
             images: Vec::new(),
             failed: false,
             adjustments: Vec::new(),
+            continue_at: None,
             elapsed: None,
             notes: Vec::new(),
         }
@@ -160,6 +165,7 @@ impl RenderedResource {
             images: Vec::new(),
             failed: false,
             adjustments: Vec::new(),
+            continue_at: page.continue_at,
             elapsed: None,
             notes: Vec::new(),
         }
@@ -191,6 +197,7 @@ impl RenderedResource {
             images: Vec::new(),
             failed: false,
             adjustments: Vec::new(),
+            continue_at: None,
             elapsed: None,
             notes: Vec::new(),
         }

@@ -733,6 +733,27 @@ pub fn build_job_search_uri(
     }
 }
 
+/// The searches a home's run made. Composes like [`build_job_search_uri`].
+pub fn build_node_searches_uri(
+    project: &str,
+    number: i32,
+    exec_seq: i32,
+    node_id: &str,
+    task_name: Option<&str>,
+) -> String {
+    match task_name {
+        Some(task_name) => {
+            build_task_subresource_uri(project, number, exec_seq, node_id, task_name, "searches")
+        }
+        None => build_node_subresource_uri(project, number, exec_seq, node_id, "searches"),
+    }
+}
+
+/// One kept search's address.
+pub fn build_stored_search_uri(id: i64) -> String {
+    format!("cairn://searches/{id}")
+}
+
 pub fn build_project_search_uri(project: &str) -> String {
     format!("{}/search", build_project_uri(project))
 }
@@ -1730,6 +1751,15 @@ impl CairnResource {
                 node_id,
                 task_name,
             } => build_job_search_uri(project, *number, *exec_seq, node_id, task_name.as_deref()),
+            Self::NodeSearches {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                task_name,
+            } => {
+                build_node_searches_uri(project, *number, *exec_seq, node_id, task_name.as_deref())
+            }
             Self::HomeFeed {
                 project,
                 number,
@@ -2044,6 +2074,8 @@ impl CairnResource {
             Self::WebSearch => "cairn://websearch".to_string(),
             Self::ProjectSearch { project } => build_project_search_uri(project),
             Self::WorkspaceSearch => "cairn://search".to_string(),
+            Self::StoredSearch { id } => build_stored_search_uri(*id),
+            Self::Searches => "cairn://searches".to_string(),
             Self::Mcp { server, resource } => {
                 let mut s = "cairn://mcp".to_string();
                 if let Some(server) = server {

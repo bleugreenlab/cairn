@@ -20,8 +20,14 @@ use crate::web_providers::choices::{self, Gap};
 use crate::web_providers::{self, Resolved, LIBRARY_LOCATION};
 
 /// Run a web search for `query` through the selected provider and return a
-/// rendered ranked list.
-pub async fn search_web(orch: &Orchestrator, query: &str) -> Result<String, String> {
+/// rendered ranked list. The list is kept as `cairn://searches/<id>` (each
+/// result's URL, nothing else) under `run_id`'s run.
+pub async fn search_web(
+    orch: &Orchestrator,
+    run_id: Option<&str>,
+    query: &str,
+) -> Result<String, String> {
+    let started = std::time::Instant::now();
     let mut active = match web_providers::resolve(&orch.config_dir, Slot::WebSearch) {
         Resolved::Unconfigured => {
             return Ok(no_provider_message(&web_providers::offered_labels(
@@ -88,7 +94,53 @@ pub async fn search_web(orch: &Orchestrator, query: &str) -> Result<String, Stri
         return Err(http_error_message(label, status.as_u16(), &body));
     }
     let results = http::map_search(mapping, &body).map_err(|e| shape_error(label, &e, &body))?;
-    Ok(render(label, query, &results))
+    let kept = keep(orch, run_id, query, &results, started).await;
+    Ok(render(label, query, &results, kept))
+}
+
+/// Keep the result list as a search record, returning its id.
+async fn keep(
+    orch: &Orchestrator,
+    run_id: Option<&str>,
+    query: &str,
+    results: &[SearchHit],
+    started: std::time::Instant,
+) -> Option<i64> {
+    use crate::search::reads::{self, Mode, SearchRecord, SearchTiming, StoredResult};
+    let records = orch.search_records();
+    let id = records.mint(&orch.db.local)?;
+    let kept: Vec<StoredResult> = results
+        .iter()
+        .take(reads::STORED_DEPTH)
+        .map(|hit| StoredResult {
+            uri: hit.url.clone(),
+            kind: "web".to_string(),
+        })
+        .collect();
+    if let Some(run_id) = run_id {
+        records.remember(run_id, id, &kept);
+    }
+    let timing = SearchTiming::starting_at(started);
+    reads::record(
+        orch.db.local.clone(),
+        records.clone(),
+        SearchRecord {
+            id,
+            created_at: reads::now_ms(),
+            scope_kind: "web",
+            mode: Mode::Web,
+            total_ms: timing.total_ms(),
+            hits: results.len(),
+            run_id: run_id.map(str::to_string),
+            project_id: None,
+            scope_uri: "cairn://websearch".to_string(),
+            query: query.to_string(),
+            filters: String::new(),
+            results: kept,
+            timing,
+        },
+    );
+    Some(id)
 }
 
 fn shape_error(label: &str, error: &str, body: &str) -> String {
@@ -109,13 +161,15 @@ fn truncate(s: &str, max: usize) -> String {
 }
 
 /// Render results as a ranked `title · url · snippet` markdown list.
-fn render(label: &str, query: &str, results: &[SearchHit]) -> String {
+fn render(label: &str, query: &str, results: &[SearchHit], kept: Option<i64>) -> String {
     if results.is_empty() {
         return format!("Web search for \"{query}\" via {label} returned no results.");
     }
     let mut out = format!(
-        "Web search · \"{query}\" · via {label} · {} result(s)\n\n",
-        results.len()
+        "Web search · \"{query}\" · via {label} · {} result(s){}\n\n",
+        results.len(),
+        kept.map(|id| format!(" · kept at {}", cairn_uri::build_stored_search_uri(id)))
+            .unwrap_or_default()
     );
     for (i, r) in results.iter().enumerate() {
         out.push_str(&format!("{}. {}\n   {}\n", i + 1, r.title, r.url));

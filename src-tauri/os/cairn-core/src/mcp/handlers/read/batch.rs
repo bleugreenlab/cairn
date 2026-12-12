@@ -110,6 +110,53 @@ pub enum Composed {
     },
 }
 
+/// Mark each result of `run_id`'s recent searches that this read opened
+/// (`search_results.opened_at`). A run that has not searched costs one map
+/// miss; a home-relative target is resolved against the run's home first, so
+/// `cairn:~/chat/turn/3` and its canonical address match alike.
+pub(crate) async fn mark_opened_results(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    run_id: &str,
+    segments: &[ReadSegment],
+) {
+    use crate::resource_support::home::{is_home_relative_target, resolve_home_relative_against};
+    use crate::search::reads;
+    let records = orch.search_records();
+    if !records.searched(run_id) {
+        return;
+    }
+    let mut home: Option<Option<String>> = None;
+    for segment in segments {
+        if segment.meta.kind == SegmentKind::Error {
+            continue;
+        }
+        let mut uri = segment.meta.uri.clone();
+        if is_home_relative_target(&uri) {
+            if home.is_none() {
+                home = Some(
+                    crate::mcp::handlers::run_context::deictic_home_uri(&orch.db, request)
+                        .await
+                        .ok(),
+                );
+            }
+            let Some(Some(home_uri)) = &home else {
+                continue;
+            };
+            match resolve_home_relative_against(home_uri, &uri) {
+                Some(resolved) => uri = resolved,
+                None => continue,
+            }
+        }
+        let at = reads::now_ms();
+        if let Some((search_id, rank)) =
+            records.note_open(run_id, &reads::normalise_for_match(&uri), at)
+        {
+            reads::mark_opened(orch.db.local.clone(), search_id, rank, at);
+        }
+    }
+}
+
 /// Compose `paths` into one envelope: produce every segment, apply the
 /// affordance collapse, promote images, and assemble under `options.budget`.
 /// `read` serializes the envelope; a `run` item served as a read renders it
@@ -148,6 +195,7 @@ pub async fn compose_read(
                 log::info!("read_error: run={} target={}", run_id, segment.meta.uri);
             }
         }
+        mark_opened_results(orch, request, run_id, &segments).await;
     }
 
     // Only model-facing reads collapse affordances. Code under the same run
@@ -715,7 +763,12 @@ fn target_family(target: &str) -> &'static str {
         | Kind::ProjectVcsLog
         | Kind::ProjectVcsBlame => "vcs",
         Kind::WebSearch => "websearch",
-        Kind::ProjectSearch | Kind::WorkspaceSearch | Kind::JobSearch => "search",
+        Kind::ProjectSearch
+        | Kind::WorkspaceSearch
+        | Kind::JobSearch
+        | Kind::StoredSearch
+        | Kind::Searches
+        | Kind::NodeSearches => "search",
         Kind::Db | Kind::DbTable | Kind::DbRow => "db",
         Kind::Mcp => "mcp",
         _ => "cairn",
@@ -1058,6 +1111,7 @@ async fn produce_resource_segment_at(
             meta.unit_noun = rendered.unit_noun.map(str::to_string);
             meta.record_prelude_lines = rendered.record_prelude_lines;
             meta.more_records = rendered.more_records;
+            meta.continue_at = rendered.continue_at;
             meta.unit_ends = rendered.unit_ends;
             meta.offset = rendered.offset.unwrap_or(0).max(0) as usize;
             meta.limit = rendered.limit;

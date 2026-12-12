@@ -241,6 +241,7 @@ pub(super) async fn posts_page(
         more,
         prelude_lines: None,
         unit_ends,
+        continue_at: None,
     })
 }
 

@@ -282,6 +282,8 @@ impl CairnResource {
             | Self::Help
             | Self::WebSearch
             | Self::WorkspaceSearch
+            | Self::StoredSearch { .. }
+            | Self::Searches
             | Self::Mcp { .. } => self.read(),
 
             // ---- Project ----
@@ -649,6 +651,7 @@ impl CairnResource {
             | Self::TaskMessages { .. }
             | Self::JobTodos { .. }
             | Self::JobSearch { .. }
+            | Self::NodeSearches { .. }
             | Self::HomeFeed { .. } => self.read(),
         }
     }

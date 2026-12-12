@@ -113,19 +113,20 @@ pub struct SearchDocumentMeta {
     pub parties: Vec<MetaParty>,
 }
 
-/// Which artifact a metadata row is a version of. A stored URI is relative to
-/// its base, so two projects' issue 7 store the same tail, as do two threads'
-/// artifacts: the project, and for a thread-relative URI the thread, complete
-/// the identity.
+/// Where a metadata row is stored: the address a reader renders, split as the
+/// row stores it. A stored URI is relative to its base, so two projects' issue
+/// 7 store the same tail, as do two threads' artifacts: the project, and for a
+/// thread-relative URI the thread, complete the identity. Every version of an
+/// artifact shares one.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ArtifactAddress {
+pub struct DocumentAddress {
     pub project_id: String,
     pub thread_id: Option<String>,
     pub uri_base: String,
     pub uri_tail: String,
 }
 
-impl ArtifactAddress {
+impl DocumentAddress {
     pub fn of(row: &SearchDocumentMeta) -> Self {
         Self {
             project_id: row.project_id.clone(),
@@ -385,9 +386,9 @@ pub(super) async fn rows_by_key(
 /// `search_documents_uri` per artifact.
 pub(super) async fn newest_artifact_versions(
     db: &LocalDb,
-    artifacts: &[ArtifactAddress],
-) -> DbResult<HashMap<ArtifactAddress, i64>> {
-    let artifacts: BTreeSet<ArtifactAddress> = artifacts.iter().cloned().collect();
+    artifacts: &[DocumentAddress],
+) -> DbResult<HashMap<DocumentAddress, i64>> {
+    let artifacts: BTreeSet<DocumentAddress> = artifacts.iter().cloned().collect();
     db.read(|conn| {
         let artifacts = artifacts.clone();
         Box::pin(async move {
@@ -416,6 +417,50 @@ pub(super) async fn newest_artifact_versions(
                 }
             }
             Ok(newest)
+        })
+    })
+    .await
+}
+
+/// The newest row stored at each address, one seek of `search_documents_uri`
+/// each: what a kept search result's address names now. An address with no
+/// row is absent from the map.
+pub(super) async fn newest_at(
+    db: &LocalDb,
+    addresses: &[DocumentAddress],
+) -> DbResult<HashMap<DocumentAddress, SearchDocumentMeta>> {
+    let addresses: BTreeSet<DocumentAddress> = addresses.iter().cloned().collect();
+    db.read(|conn| {
+        let addresses = addresses.clone();
+        Box::pin(async move {
+            let mut found = HashMap::with_capacity(addresses.len());
+            for address in addresses {
+                let mut rows = conn
+                    .query(
+                        &format!(
+                            "SELECT {META_COLUMNS} FROM search_documents
+                              WHERE project_id = ?1 AND uri_base = ?2 AND uri_tail = ?3
+                                AND (?4 IS NULL OR thread_id = ?4)
+                              ORDER BY created_at DESC LIMIT 1"
+                        ),
+                        turso::params![
+                            address.project_id.as_str(),
+                            address.uri_base.as_str(),
+                            address.uri_tail.as_str(),
+                            address.thread_id.as_deref()
+                        ],
+                    )
+                    .await?;
+                let row = match rows.next().await? {
+                    Some(row) => Some(SearchDocumentMeta::from_row(&row)?),
+                    None => None,
+                };
+                drop(rows);
+                if let Some(row) = row {
+                    found.insert(address, row);
+                }
+            }
+            Ok(found)
         })
     })
     .await

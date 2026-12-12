@@ -163,7 +163,10 @@ pub fn paging(kind: ResourceKind) -> Paging {
         | K::ProjectEventFeedback
         | K::ProjectSearch
         | K::WorkspaceSearch
-        | K::JobSearch => Paging::Records,
+        | K::JobSearch
+        | K::StoredSearch
+        | K::Searches
+        | K::NodeSearches => Paging::Records,
         K::Changed
         | K::HomeFeed
         | K::ProjectPages
@@ -219,6 +222,10 @@ pub struct RecordPage {
     /// the framing for records that span several lines. A renderer builds it
     /// with [`record_end`] after writing each record.
     pub unit_ends: Option<Vec<usize>>,
+    /// The address this page's continuation reads instead of the one that
+    /// was read: a search continues in its kept record, never by searching
+    /// again. `None` continues the read address.
+    pub continue_at: Option<String>,
 }
 
 /// The body line a record just written to the end of `body` ends on: call it

@@ -27,7 +27,9 @@ macro_rules! search_description {
              would: an outside client's grant excludes thread_row (cairn/8011).\n\
              q= ranks lexically, two lines per hit (uri, kind, time, role, turn span, then an \
              excerpt), and adjacent turns of one conversation merge into one hit. Add &semantic to \
-             fuse in the meaning lane (about 1 s slower).\n\
+             fuse in the meaning lane (about 1 s slower). Each q= search is kept: its reply names \
+             cairn://searches/N, which reads the same ranked addresses later, and its next page \
+             continues that ranking rather than searching again.\n\
              sql= runs one read-only SELECT or WITH (EXPLAIN allowed) over three views and nothing \
              else (live application state is cairn://db?sql=):\n\
              documents(key, uri, kind, project, issue, node, turn, thread, role, title, body, \
@@ -154,6 +156,94 @@ pub(crate) const JOB_SEARCH_CONTRACT: ResourceContract = ResourceContract {
          from an issue node or task, that issue's history."
     ),
     read_projections: search_projections!(),
+    related: NO_RELATED,
+    cross_actions: NO_CROSS_ACTIONS,
+    mutations: NO_MUTATIONS,
+};
+
+const STORED_SEARCH_PROJECTIONS: &[ProjectionSpec] = &[
+    ProjectionSpec {
+        key: "offset",
+        values: "kept results to skip; the reply names the next page",
+    },
+    ProjectionSpec {
+        key: "limit",
+        values: "kept results per page (default 20, max 100)",
+    },
+];
+
+pub(crate) const STORED_SEARCH_CONTRACT: ResourceContract = ResourceContract {
+    kind: ResourceKind::StoredSearch,
+    uri_template: "cairn://searches/{id}",
+    name: "Kept search",
+    description: "One search as it ran: its query, scope, mode, time and searcher, then its \
+         ranked result addresses in their kept order (the top 100). The ranking is as it was then; \
+         each address's title and date are read now, so a result whose document is gone keeps \
+         its rank and says so. No result text is kept: open an address to read it. Reading the \
+         search's scope again with the same q= is a new search with a new address. A web search \
+         (cairn://websearch) is kept the same way, as its URLs alone, with no provider text. Kept 30 \
+         days.",
+    read_projections: STORED_SEARCH_PROJECTIONS,
+    related: NO_RELATED,
+    cross_actions: NO_CROSS_ACTIONS,
+    mutations: NO_MUTATIONS,
+};
+
+const SEARCHES_PROJECTIONS: &[ProjectionSpec] = &[
+    ProjectionSpec {
+        key: "project",
+        values: "KEY: searches in one project's scopes",
+    },
+    ProjectionSpec {
+        key: "node",
+        values: "node, task or thread URI: the searches its run made",
+    },
+    ProjectionSpec {
+        key: "contains",
+        values: "TEXT: searches whose query contains it (a substring, not a search)",
+    },
+    ProjectionSpec {
+        key: "offset",
+        values: "searches to skip; the reply names the next page",
+    },
+    ProjectionSpec {
+        key: "limit",
+        values: "searches per page (default 50, max 200)",
+    },
+];
+
+pub(crate) const SEARCHES_CONTRACT: ResourceContract = ResourceContract {
+    kind: ResourceKind::Searches,
+    uri_template: "cairn://searches",
+    name: "Kept searches",
+    description: "Every kept search, newest first: its address, query, scope, mode, searcher, \
+         time and how many results were kept. Each line opens at cairn://searches/N.",
+    read_projections: SEARCHES_PROJECTIONS,
+    related: NO_RELATED,
+    cross_actions: NO_CROSS_ACTIONS,
+    mutations: NO_MUTATIONS,
+};
+
+const NODE_SEARCHES_PROJECTIONS: &[ProjectionSpec] = &[
+    ProjectionSpec {
+        key: "offset",
+        values: "searches to skip; the reply names the next page",
+    },
+    ProjectionSpec {
+        key: "limit",
+        values: "searches per page (default 50, max 200)",
+    },
+];
+
+pub(crate) const NODE_SEARCHES_CONTRACT: ResourceContract = ResourceContract {
+    kind: ResourceKind::NodeSearches,
+    uri_template: "cairn://p/{project}/{number}/{exec}/{node}/searches",
+    name: "Home searches",
+    description: "The searches this home's run made (cairn:~/searches, on a thread too: \
+         cairn://p/{project}/{thread}/searches), newest first, each at \
+         its kept address cairn://searches/N: a list to come back to after a rebuilt session or to \
+         hand to a sub-agent.",
+    read_projections: NODE_SEARCHES_PROJECTIONS,
     related: NO_RELATED,
     cross_actions: NO_CROSS_ACTIONS,
     mutations: NO_MUTATIONS,

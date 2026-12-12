@@ -1,0 +1,1011 @@
+//! Kept searches: `cairn://searches/<id>`, the `cairn://searches` listing,
+//! and a home's own listing (`cairn:~/searches`).
+//!
+//! A kept search reads its ranking as it was when it ran and never searches
+//! again. Each result is an address and nothing else; its title and date are
+//! read now, found from the address alone with keyed lookups ([`Resolver`]):
+//! a post by the index key its id determines, anything else by a seek on the
+//! address the metadata row stores (`SearchIndex::documents_at`). A result
+//! whose document is gone keeps its rank and says so, and an index rebuild
+//! changes nothing it shows.
+//!
+//! Visibility is a plain read's: reads are workspace-open, so whoever could
+//! run the search in its scope can read its record. The reader's
+//! [`SearchGrant`] applies to every row, so a kind it excludes keeps its rank
+//! as hidden, and an outside client is refused a record whose scope it could
+//! not have searched.
+
+use std::collections::HashMap;
+
+use cairn_common::query::QueryParam;
+use cairn_db::storage::{DocumentAddress, SearchDocumentMeta};
+use cairn_db::turso::Value;
+use cairn_uri::{build_stored_search_uri, CairnResource};
+
+use super::grant::{self, SearchGrant};
+use super::reads;
+use super::resource::{format_time, parse_limit, parse_offset};
+use crate::mcp::types::McpCallbackRequest;
+use crate::orchestrator::Orchestrator;
+use crate::resource_support::paging::{record_end, ReadLimits, RecordPage};
+use crate::storage::{LocalDb, RowExt};
+
+/// A kept search's results per page by default, and at most: a live
+/// search's.
+const DEFAULT_RESULTS: usize = 20;
+const MAX_RESULTS: usize = 100;
+/// Searches per listing page by default, and at most.
+const DEFAULT_SEARCHES: usize = 50;
+const MAX_SEARCHES: usize = 200;
+
+const STORED_KEYS: &[&str] = &["offset", "limit"];
+const LISTING_KEYS: &[&str] = &["project", "node", "contains", "offset", "limit"];
+const NODE_LISTING_KEYS: &[&str] = &["offset", "limit"];
+
+/// One page of a kept-search resource.
+pub async fn page(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    resource: &CairnResource,
+    params: &[QueryParam],
+) -> Result<RecordPage, String> {
+    let address = resource.to_uri();
+    let allowed = match resource {
+        CairnResource::StoredSearch { .. } => STORED_KEYS,
+        CairnResource::Searches => LISTING_KEYS,
+        CairnResource::NodeSearches { .. } => NODE_LISTING_KEYS,
+        other => return Err(format!("{} is not a kept-search resource", other.to_uri())),
+    };
+    if let Some(unknown) = params.iter().find(|p| !allowed.contains(&p.key.as_str())) {
+        return Err(format!(
+            "'{}' is not a key of {address}; it takes {}",
+            unknown.key,
+            allowed.join(", ")
+        ));
+    }
+    let limits = ReadLimits::for_request(request);
+    let db = &orch.db.local;
+    match resource {
+        CairnResource::StoredSearch { id } => stored(orch, request, *id, params, limits).await,
+        CairnResource::Searches => {
+            let mut filter = Listing::default();
+            if let Some(key) = param(params, "project") {
+                let (id, _) = super::resource::project_by_key(db, key.trim()).await?;
+                filter.project_id = Some(id);
+            }
+            if let Some(node) = param(params, "node") {
+                let listing = format!("{}/searches", node.trim().trim_end_matches('/'));
+                match cairn_uri::parse_uri(&listing) {
+                    Some(node @ CairnResource::NodeSearches { .. }) => {
+                        filter.job_id = Some(job_of(db, &node).await?);
+                    }
+                    _ => return Err(format!("node={node} is not a node, task or thread address")),
+                }
+            }
+            filter.text = param(params, "contains").map(|text| text.trim().to_string());
+            listing(orch, request, &address, filter, params, limits, true).await
+        }
+        CairnResource::NodeSearches { .. } => {
+            let filter = Listing {
+                job_id: Some(job_of(db, resource).await?),
+                ..Listing::default()
+            };
+            listing(orch, request, &address, filter, params, limits, false).await
+        }
+        _ => unreachable!("refused above"),
+    }
+}
+
+fn param<'a>(params: &'a [QueryParam], key: &str) -> Option<&'a str> {
+    params
+        .iter()
+        .find(|p| p.key == key)
+        .map(|p| p.value.as_str())
+}
+
+/// The job a `NodeSearches` address names.
+async fn job_of(db: &LocalDb, resource: &CairnResource) -> Result<String, String> {
+    let CairnResource::NodeSearches {
+        project,
+        number,
+        exec_seq,
+        node_id,
+        task_name,
+    } = resource
+    else {
+        return Err(format!("{} names no home", resource.to_uri()));
+    };
+    crate::resource_support::node_owner::resolve_node_or_task_job_id_for_read(
+        db,
+        project,
+        *number,
+        *exec_seq,
+        node_id,
+        task_name.as_deref(),
+    )
+    .await
+}
+
+/// One `search_reads` row as a kept search shows it.
+struct Kept {
+    id: i64,
+    created_at: i64,
+    scope_kind: String,
+    mode: String,
+    hits: i64,
+    run_id: Option<String>,
+    project_id: Option<String>,
+    scope_uri: Option<String>,
+    query: Option<String>,
+    filters: Option<String>,
+    stored: Option<i64>,
+}
+
+const KEPT_COLUMNS: &str = "id, created_at, scope_kind, mode, hits, run_id, project_id, \
+     scope_uri, query, filters, stored";
+
+fn kept_row(row: &cairn_db::turso::Row) -> crate::storage::DbResult<Kept> {
+    Ok(Kept {
+        id: row.i64(0)?,
+        created_at: row.i64(1)?,
+        scope_kind: row.text(2)?,
+        mode: row.text(3)?,
+        hits: row.i64(4)?,
+        run_id: row.opt_text(5)?,
+        project_id: row.opt_text(6)?,
+        scope_uri: row.opt_text(7)?,
+        query: row.opt_text(8)?,
+        filters: row.opt_text(9)?,
+        stored: row.opt_i64(10)?,
+    })
+}
+
+impl Kept {
+    /// The address that runs this search again: a new search, a new id.
+    fn afresh(&self) -> Option<String> {
+        let scope = self.scope_uri.as_deref()?;
+        let query = self.query.as_deref()?;
+        let separator = if scope.contains('?') { '&' } else { '?' };
+        let mut uri = format!("{scope}{separator}q={query}");
+        if let Some(filters) = self.filters.as_deref().filter(|f| !f.is_empty()) {
+            uri.push('&');
+            uri.push_str(filters);
+        }
+        Some(uri)
+    }
+}
+
+/// Who searched: the home of the run, "the operator" for a run-less read.
+async fn searcher(db: &LocalDb, run_id: Option<&str>) -> String {
+    match run_id {
+        None => "the operator".to_string(),
+        Some(run_id) => crate::mcp::handlers::run_context::lookup_home_uri_by_run_id(db, run_id)
+            .await
+            .unwrap_or_else(|_| "a run that is gone".to_string()),
+    }
+}
+
+/// `3 h`, `2 d`: how long ago `created_ms` was.
+fn age(created_ms: i64) -> String {
+    let seconds = (reads::now_ms() - created_ms).max(0) / 1_000;
+    match seconds {
+        s if s < 60 => format!("{s} s"),
+        s if s < 3_600 => format!("{} min", s / 60),
+        s if s < 86_400 => format!("{} h", s / 3_600),
+        s => format!("{} d", s / 86_400),
+    }
+}
+
+async fn stored(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    id: i64,
+    params: &[QueryParam],
+    limits: ReadLimits,
+) -> Result<RecordPage, String> {
+    let db = &orch.db.local;
+    let address = build_stored_search_uri(id);
+    let limit = parse_limit(params, limits, DEFAULT_RESULTS, MAX_RESULTS)?;
+    let offset = parse_offset(params, None, "")?;
+    let kept = db
+        .query_all(
+            format!("SELECT {KEPT_COLUMNS} FROM search_reads WHERE id = ?1"),
+            vec![Value::Integer(id)],
+            kept_row,
+        )
+        .await
+        .map_err(|error| format!("Failed to read {address}: {error}"))?
+        .into_iter()
+        .next();
+    let Some(kept) = kept else {
+        return Err(missing(db, orch, id).await);
+    };
+    let Some(scope_uri) = kept.scope_uri.clone() else {
+        return Err(format!(
+            "search #{id} was recorded before searches were kept: it has timings but no \
+             query or results"
+        ));
+    };
+    if let Some(origin) = request.api_client() {
+        if let Some(refusal) =
+            crate::mcp::api_client::origin_read_target_refusal(origin, &scope_uri)
+        {
+            return Err(refusal);
+        }
+    }
+    if let Some(project_id) = kept.project_id.as_deref() {
+        let exists = db
+            .query_all(
+                "SELECT 1 FROM projects WHERE id = ?1",
+                vec![Value::Text(project_id.to_string())],
+                |row| row.i64(0),
+            )
+            .await
+            .map_err(|error| format!("Failed to read {address}: {error}"))?;
+        if exists.is_empty() {
+            return Err(format!(
+                "search #{id} searched {scope_uri}, whose project no longer exists"
+            ));
+        }
+    }
+    reads::count_reread(db.clone(), id);
+
+    let wanted = limit.map_or(i64::MAX, |limit| limit as i64);
+    let rows = db
+        .query_all(
+            "SELECT rank, uri, kind, opened_at FROM search_results \
+             WHERE search_id = ?1 AND rank > ?2 ORDER BY rank LIMIT ?3",
+            vec![
+                Value::Integer(id),
+                Value::Integer(offset as i64),
+                Value::Integer(wanted),
+            ],
+            |row| {
+                Ok(Row {
+                    rank: row.i64(0)?,
+                    uri: row.text(1)?,
+                    kind: row.text(2)?,
+                    opened: row.opt_i64(3)?.is_some(),
+                })
+            },
+        )
+        .await
+        .map_err(|error| format!("Failed to read {address}'s results: {error}"))?;
+    let stored = kept.stored.unwrap_or(0).max(0) as usize;
+    let documents = current_documents(orch, &rows).await?;
+    let grant = grant::for_caller(request);
+
+    let who = searcher(db, kept.run_id.as_deref()).await;
+    let mut out = format!(
+        "search #{id} · \"{}\" in {scope_uri} · {} · taken {} ({} ago) by {who} · {stored} of {} kept",
+        kept.query.as_deref().unwrap_or_default(),
+        kept.mode,
+        format_time(kept.created_at / 1_000),
+        age(kept.created_at),
+        kept.hits,
+    );
+    if let Some(filters) = kept.filters.as_deref().filter(|f| !f.is_empty()) {
+        out.push_str(&format!(" · {filters}"));
+    }
+    out.push_str(if kept.scope_kind == "web" {
+        "\nThe ranking is the engine's, as it was then; each result is kept as its URL alone."
+    } else {
+        "\nThe ranking is as it was then; titles and dates are as they are now."
+    });
+    let mut unit_ends = Vec::with_capacity(rows.len());
+    for row in &rows {
+        out.push('\n');
+        out.push_str(&render_row(row, documents.get(&row.uri), &grant));
+        unit_ends.push(record_end(&out));
+    }
+    if rows.is_empty() && stored > 0 && offset >= stored {
+        out.push_str(&format!(
+            "\nOnly {stored} results were kept; offset {offset} is past them."
+        ));
+        if let Some(afresh) = kept.afresh() {
+            out.push_str(&format!(" Run afresh from there: {afresh}&offset={offset}"));
+        }
+    }
+    if let Some(afresh) = kept.afresh() {
+        out.push_str(&format!("\n\nrun afresh (a new search): {afresh}"));
+    }
+    if let Ok(home) = crate::mcp::handlers::run_context::lookup_home_uri_by_run_id(
+        db,
+        kept.run_id.as_deref().unwrap_or_default(),
+    )
+    .await
+    {
+        out.push_str(&format!("\nthe same home's searches: {home}/searches"));
+    }
+    out.push('\n');
+    Ok(RecordPage {
+        body: out,
+        noun: "results",
+        offset,
+        limit,
+        shown: rows.len(),
+        total: Some(stored),
+        more: false,
+        prelude_lines: None,
+        unit_ends: Some(unit_ends),
+        continue_at: None,
+    })
+}
+
+/// Why `id` has no record: it never landed, or it is unknown or evicted.
+async fn missing(db: &LocalDb, orch: &Orchestrator, id: i64) -> String {
+    let highest = db
+        .query_all("SELECT MAX(id) FROM search_reads", (), |row| row.opt_i64(0))
+        .await
+        .ok()
+        .and_then(|rows| rows.into_iter().next().flatten())
+        .unwrap_or(0);
+    let minted = orch.search_records().minted().unwrap_or(0);
+    if id > highest && id <= minted {
+        format!("search #{id} was not kept: its record failed to write (or is still being written)")
+    } else {
+        format!("search #{id} is not kept: no search had that id, or it was evicted after 30 days")
+    }
+}
+
+/// One kept result.
+struct Row {
+    rank: i64,
+    uri: String,
+    kind: String,
+    opened: bool,
+}
+
+fn render_row(row: &Row, document: Option<&SearchDocumentMeta>, grant: &SearchGrant) -> String {
+    let rank = row.rank;
+    if grant.excludes(&row.kind) {
+        return format!("{rank}. (hidden: not readable by this client)");
+    }
+    let opened = if row.opened { " · opened" } else { "" };
+    if row.kind == "web" {
+        return format!("{rank}. {}   web · external text{opened}", row.uri);
+    }
+    match document {
+        Some(document) => {
+            let title = document
+                .title
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut facets = vec![row.kind.clone()];
+            if !title.is_empty() {
+                facets.push(title);
+            }
+            facets.push(format_time(document.created_at));
+            format!("{rank}. {}   {}{opened}", row.uri, facets.join(" · "))
+        }
+        None => format!(
+            "{rank}. {}   {} · (gone: no longer indexed){opened}",
+            row.uri, row.kind
+        ),
+    }
+}
+
+/// Each result address's document as it is now, found from the address alone.
+async fn current_documents(
+    orch: &Orchestrator,
+    rows: &[Row],
+) -> Result<HashMap<String, SearchDocumentMeta>, String> {
+    let mut resolver = Resolver {
+        db: &orch.db.local,
+        projects: HashMap::new(),
+        threads: HashMap::new(),
+    };
+    let mut by_key: Vec<(String, String)> = Vec::new();
+    let mut by_address: Vec<(String, Vec<DocumentAddress>)> = Vec::new();
+    for row in rows.iter().filter(|row| row.kind != "web") {
+        match resolver.locate(&row.uri).await? {
+            Located::Key(key) => by_key.push((row.uri.clone(), key)),
+            Located::At(addresses) => by_address.push((row.uri.clone(), addresses)),
+        }
+    }
+    let index = &orch.db.search_index;
+    let keys: Vec<String> = by_key.iter().map(|(_, key)| key.clone()).collect();
+    let keyed = index
+        .document_metadata(&keys)
+        .await
+        .map_err(|error| format!("Search metadata lookup failed: {error}"))?;
+    let all: Vec<DocumentAddress> = by_address
+        .iter()
+        .flat_map(|(_, addresses)| addresses.iter().cloned())
+        .collect();
+    let found = index
+        .documents_at(&all)
+        .await
+        .map_err(|error| format!("Search metadata lookup failed: {error}"))?;
+    let mut out = HashMap::new();
+    for (uri, key) in by_key {
+        if let Some(document) = keyed.get(&key) {
+            out.insert(uri, document.clone());
+        }
+    }
+    for (uri, addresses) in by_address {
+        if let Some(document) = addresses.iter().find_map(|address| found.get(address)) {
+            out.insert(uri, document.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// Where a result's document is stored: by its index key, for a post or post
+/// comment, whose key is a function of its address; else at these stored
+/// addresses, most specific first.
+enum Located {
+    Key(String),
+    At(Vec<DocumentAddress>),
+}
+
+/// Maps a result address to where its document is stored with keyed lookups
+/// only: one per project key and at most two per thread-shaped path, each
+/// remembered for the page. Nothing enumerates projects or threads.
+struct Resolver<'a> {
+    db: &'a LocalDb,
+    projects: HashMap<String, Option<String>>,
+    threads: HashMap<(String, String), Option<String>>,
+}
+
+impl Resolver<'_> {
+    async fn locate(&mut self, uri: &str) -> Result<Located, String> {
+        use crate::models::SearchContentType;
+        let Some(rest) = uri.strip_prefix("cairn://p/") else {
+            return Ok(match cairn_uri::parse_uri(uri) {
+                Some(CairnResource::Post { id }) => Located::Key(cairn_db::storage::source_key(
+                    &SearchContentType::Post,
+                    &id.to_string(),
+                )),
+                Some(CairnResource::PostComment { comment_id, .. }) => {
+                    Located::Key(cairn_db::storage::source_key(
+                        &SearchContentType::PostComment,
+                        &comment_id.to_string(),
+                    ))
+                }
+                _ => Located::At(Vec::new()),
+            });
+        };
+        let key = rest.split(['/', '?']).next().unwrap_or_default();
+        let Some(project_id) = self.project(key).await? else {
+            return Ok(Located::At(Vec::new()));
+        };
+        let prefix = format!("cairn://p/{key}");
+        let tail = &uri[prefix.len()..];
+        let path = tail.split('?').next().unwrap_or_default();
+        let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        let mut out = Vec::new();
+        // A thread is named by its first segment, or a child by two; an issue
+        // number never names one.
+        let homes: Vec<cairn_uri::ThreadHome> = match segments.as_slice() {
+            [first, ..] if first.parse::<u64>().is_ok() => Vec::new(),
+            [first, second, ..] => vec![
+                cairn_uri::ThreadHome::nested(first.to_string(), second.to_string()),
+                cairn_uri::ThreadHome::top(first.to_string()),
+            ],
+            [first] => vec![cairn_uri::ThreadHome::top(first.to_string())],
+            [] => Vec::new(),
+        };
+        for home in homes {
+            if let Some(thread_id) = self.thread(&project_id, &home).await? {
+                let thread_prefix = format!("{prefix}/{}", home.path());
+                if let Some(thread_tail) = uri.strip_prefix(&thread_prefix) {
+                    out.push(DocumentAddress {
+                        project_id: project_id.clone(),
+                        thread_id: Some(thread_id),
+                        uri_base: "thread".to_string(),
+                        uri_tail: thread_tail.to_string(),
+                    });
+                }
+            }
+        }
+        out.push(DocumentAddress {
+            project_id,
+            thread_id: None,
+            uri_base: "project".to_string(),
+            uri_tail: tail.to_string(),
+        });
+        Ok(Located::At(out))
+    }
+
+    async fn project(&mut self, key: &str) -> Result<Option<String>, String> {
+        if let Some(found) = self.projects.get(key) {
+            return Ok(found.clone());
+        }
+        let found = super::resource::project_by_key(self.db, key)
+            .await
+            .ok()
+            .map(|(id, _)| id);
+        self.projects.insert(key.to_string(), found.clone());
+        Ok(found)
+    }
+
+    async fn thread(
+        &mut self,
+        project_id: &str,
+        home: &cairn_uri::ThreadHome,
+    ) -> Result<Option<String>, String> {
+        let cache_key = (project_id.to_string(), home.path());
+        if let Some(found) = self.threads.get(&cache_key) {
+            return Ok(found.clone());
+        }
+        let found = crate::threads::thread_id_in_project(self.db, project_id, home)
+            .await
+            .map_err(|error| format!("Failed to resolve a kept result's thread: {error}"))?;
+        self.threads.insert(cache_key, found.clone());
+        Ok(found)
+    }
+}
+
+/// Which searches a listing shows.
+#[derive(Default)]
+struct Listing {
+    project_id: Option<String>,
+    job_id: Option<String>,
+    /// A substring of the query.
+    text: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn listing(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    address: &str,
+    filter: Listing,
+    params: &[QueryParam],
+    limits: ReadLimits,
+    name_searcher: bool,
+) -> Result<RecordPage, String> {
+    let db = &orch.db.local;
+    let limit = parse_limit(params, limits, DEFAULT_SEARCHES, MAX_SEARCHES)?;
+    let offset = parse_offset(params, None, "")?;
+    let mut clauses = vec!["scope_uri IS NOT NULL".to_string()];
+    // A listing shows only the searches whose record this reader may read:
+    // an outside client is refused a web search's record (its scope is not
+    // readable without a run), so it never sees one listed either.
+    if request.api_client().is_some() {
+        clauses.push("scope_kind <> 'web'".to_string());
+    }
+    let mut values = Vec::new();
+    if let Some(job_id) = filter.job_id {
+        values.push(Value::Text(job_id));
+        clauses.push(format!("job_id = ?{}", values.len()));
+    }
+    if let Some(project_id) = filter.project_id {
+        values.push(Value::Text(project_id));
+        clauses.push(format!("project_id = ?{}", values.len()));
+    }
+    if let Some(text) = filter.text.filter(|text| !text.is_empty()) {
+        values.push(Value::Text(text.to_lowercase()));
+        clauses.push(format!("instr(lower(query), ?{}) > 0", values.len()));
+    }
+    let fetch = limit.map_or(i64::MAX, |limit| limit as i64 + 1);
+    values.push(Value::Integer(fetch));
+    values.push(Value::Integer(offset as i64));
+    let sql = format!(
+        "SELECT {KEPT_COLUMNS} FROM search_reads WHERE {} \
+         ORDER BY created_at DESC, id DESC LIMIT ?{} OFFSET ?{}",
+        clauses.join(" AND "),
+        values.len() - 1,
+        values.len()
+    );
+    let mut rows = db
+        .query_all(sql, values, kept_row)
+        .await
+        .map_err(|error| format!("Failed to read {address}: {error}"))?;
+    let more = limit.is_some_and(|limit| rows.len() > limit);
+    if let Some(limit) = limit {
+        rows.truncate(limit);
+    }
+    let mut out = format!("kept searches, newest first ({address})");
+    let mut unit_ends = Vec::with_capacity(rows.len());
+    for kept in &rows {
+        let mut line = format!(
+            "\n{}   \"{}\" in {} · {} · {} · {} of {} kept",
+            build_stored_search_uri(kept.id),
+            kept.query.as_deref().unwrap_or_default(),
+            kept.scope_uri.as_deref().unwrap_or_default(),
+            kept.mode,
+            format_time(kept.created_at / 1_000),
+            kept.stored.unwrap_or(0),
+            kept.hits,
+        );
+        if name_searcher {
+            line.push_str(&format!(
+                " · by {}",
+                searcher(db, kept.run_id.as_deref()).await
+            ));
+        }
+        out.push_str(&line);
+        unit_ends.push(record_end(&out));
+    }
+    if rows.is_empty() {
+        out.push_str("\nNo kept searches match.");
+    }
+    out.push('\n');
+    Ok(RecordPage {
+        body: out,
+        noun: "searches",
+        offset,
+        limit,
+        shown: rows.len(),
+        total: None,
+        more,
+        prelude_lines: None,
+        unit_ends: Some(unit_ends),
+        continue_at: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::DbState;
+    use crate::services::testing::TestServicesBuilder;
+    use cairn_common::read::{NaturalUnit, ReadSegment, SegmentKind, SegmentMeta};
+    use cairn_db::storage::SearchIndex;
+    use std::sync::Arc;
+
+    fn request(run_id: &str) -> McpCallbackRequest {
+        McpCallbackRequest {
+            cwd: "/tmp".to_string(),
+            run_id: Some(run_id.to_string()),
+            tool: "read".to_string(),
+            payload: serde_json::Value::Null,
+            tool_use_id: None,
+            callback_id: None,
+            thread_id: None,
+            answer_bound_ms: None,
+            origin: None,
+        }
+    }
+
+    fn params(query: &str) -> Vec<QueryParam> {
+        cairn_common::query::parse_query_params(query).unwrap()
+    }
+
+    /// The rank lines of a stored page: `N. uri ...`.
+    fn ranks(body: &str) -> Vec<String> {
+        body.lines()
+            .filter(|line| {
+                line.split_once(". ")
+                    .is_some_and(|(n, _)| n.parse::<u32>().is_ok())
+            })
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Poll `sql` until it returns a row, as the record is written off the
+    /// search's path.
+    async fn eventually<T: Send + 'static>(
+        db: &LocalDb,
+        sql: &str,
+        map: impl Fn(&cairn_db::turso::Row) -> crate::storage::DbResult<T> + Send + Clone + 'static,
+    ) -> Vec<T> {
+        for _ in 0..300 {
+            let rows = db.query_all(sql, (), map.clone()).await.unwrap();
+            if !rows.is_empty() {
+                return rows;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("no rows for {sql}");
+    }
+
+    /// A ranked search keeps one record with its ordered result addresses and
+    /// no text; its stored address reads the same ranking twice and after the
+    /// corpus changes, page 2 continues it, a later read by the same run marks
+    /// the result it opened, and a document that is gone keeps its rank.
+    #[tokio::test]
+    async fn a_search_is_kept_read_back_unchanged_and_marked_where_it_was_opened() {
+        let config = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_migrated_for_test(config.path().join("stored.db"))
+            .await
+            .unwrap();
+        db.execute_script(
+            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('w', 'W', 1, 1);
+             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES ('pa', 'w', 'A', 'a', '/tmp/a', 1, 1);
+             INSERT INTO issues(id, project_id, number, title, created_at, updated_at)
+               VALUES ('i7', 'pa', 7, 'quill feathers', 1, 1),
+                      ('i8', 'pa', 8, 'quill pens quill', 2, 2),
+                      ('i9', 'pa', 9, 'quill ink', 3, 3);",
+        )
+        .await
+        .unwrap();
+        let index = Arc::new(SearchIndex::open_or_create(config.path().join("index")).unwrap());
+        index.rebuild(&db).await.unwrap();
+        let db = Arc::new(db);
+        let orch = Orchestrator::builder(
+            Arc::new(DbState::new(db.clone(), index.clone())),
+            Arc::new(TestServicesBuilder::new().build()),
+            config.path().to_path_buf(),
+            crate::resource_support::testing::port(),
+        )
+        .build();
+        orch.search_records().reserved(&db).await;
+        let project_search = CairnResource::ProjectSearch {
+            project: "a".to_string(),
+        };
+
+        let live = super::super::resource::page(
+            &orch,
+            &request("run-1"),
+            &project_search,
+            &params("q=quill&limit=1"),
+        )
+        .await
+        .unwrap();
+        let id: i64 = live
+            .body
+            .split("kept at cairn://searches/")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|id| id.parse().ok())
+            .unwrap_or_else(|| panic!("{}", live.body));
+        assert_eq!(
+            live.continue_at.as_deref(),
+            Some(format!("cairn://searches/{id}?limit=1").as_str()),
+            "page 2 continues the kept ranking"
+        );
+
+        let record = eventually(
+            &db,
+            "SELECT query, query_key, scope_uri, stored, run_id FROM search_reads",
+            |row| {
+                Ok((
+                    row.text(0)?,
+                    row.text(1)?,
+                    row.text(2)?,
+                    row.i64(3)?,
+                    row.opt_text(4)?,
+                ))
+            },
+        )
+        .await;
+        assert_eq!(
+            record,
+            vec![(
+                "quill".to_string(),
+                "quill".to_string(),
+                "cairn://p/a/search".to_string(),
+                3,
+                Some("run-1".to_string())
+            )]
+        );
+        let kept: Vec<(i64, String)> = db
+            .query_all(
+                "SELECT rank, uri FROM search_results ORDER BY rank",
+                (),
+                |row| Ok((row.i64(0)?, row.text(1)?)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(kept.len(), 3);
+        assert!(
+            live.body.contains(&format!("1. {}", kept[0].1)),
+            "the reply's first hit is rank 1: {}",
+            live.body
+        );
+
+        let stored = CairnResource::StoredSearch { id };
+        let read = |query: &'static str| {
+            let orch = &orch;
+            let stored = &stored;
+            async move {
+                page(orch, &request("run-2"), stored, &params(query))
+                    .await
+                    .unwrap()
+                    .body
+            }
+        };
+        let first = ranks(&read("").await);
+        assert_eq!(first.len(), 3, "{first:?}");
+        for (line, (rank, uri)) in first.iter().zip(&kept) {
+            assert!(
+                line.starts_with(&format!("{rank}. {uri}   issue · quill")),
+                "{line}"
+            );
+        }
+        assert_eq!(ranks(&read("").await), first, "the same twice");
+        assert_eq!(
+            ranks(&read("offset=1&limit=1").await),
+            vec![first[1].clone()],
+            "page 2 of the record is rank 2"
+        );
+
+        // A later read of rank 2 by the searching run, with a page key, marks
+        // that rank opened; another run's read marks nothing.
+        let segment = |uri: String| ReadSegment {
+            body: String::new(),
+            affordance: None,
+            images: Vec::new(),
+            history: None,
+            meta: SegmentMeta::new(uri, SegmentKind::Resource, NaturalUnit::Line),
+        };
+        let opened_uri = format!("{}?offset=3", kept[1].1);
+        crate::mcp::handlers::read::batch::mark_opened_results(
+            &orch,
+            &request("run-2"),
+            "run-2",
+            &[segment(opened_uri.clone())],
+        )
+        .await;
+        crate::mcp::handlers::read::batch::mark_opened_results(
+            &orch,
+            &request("run-1"),
+            "run-1",
+            &[segment(opened_uri)],
+        )
+        .await;
+        let opened = eventually(
+            &db,
+            "SELECT rank FROM search_results WHERE opened_at IS NOT NULL",
+            |row| row.i64(0),
+        )
+        .await;
+        assert_eq!(opened, vec![2]);
+
+        // The corpus changes: a new matching issue, and one kept result's
+        // issue is gone. The record keeps its ranking; a fresh search differs.
+        db.execute_script(
+            "INSERT INTO issues(id, project_id, number, title, created_at, updated_at)
+               VALUES ('i10', 'pa', 10, 'quill quill quill quill', 4, 4);
+             DELETE FROM issues WHERE id = 'i9';",
+        )
+        .await
+        .unwrap();
+        index.rebuild(&db).await.unwrap();
+        let after = ranks(&read("").await);
+        assert_eq!(after.len(), 3);
+        let gone_rank = kept
+            .iter()
+            .position(|(_, uri)| uri == "cairn://p/a/9")
+            .unwrap();
+        for (index, line) in after.iter().enumerate() {
+            if index == gone_rank {
+                assert!(line.contains("(gone: no longer indexed)"), "{line}");
+                assert!(
+                    line.starts_with(&format!("{}. cairn://p/a/9", index + 1)),
+                    "{line}"
+                );
+            } else {
+                assert!(line.starts_with(&first[index][..first[index].find("   ").unwrap()]));
+            }
+        }
+        let fresh = super::super::resource::page(
+            &orch,
+            &request("run-1"),
+            &project_search,
+            &params("q=quill"),
+        )
+        .await
+        .unwrap();
+        assert!(fresh.body.contains("cairn://p/a/10"), "{}", fresh.body);
+        assert!(
+            !fresh.body.contains(&format!("cairn://searches/{id} ")),
+            "a fresh search is a new id"
+        );
+    }
+
+    /// An outside client may not read a kept web search, so it never sees one
+    /// listed either; a local caller sees and reads both.
+    #[tokio::test]
+    async fn an_outside_client_neither_lists_nor_reads_a_kept_web_search() {
+        let config = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_migrated_for_test(config.path().join("client.db"))
+            .await
+            .unwrap();
+        db.execute_script(
+            "INSERT INTO search_reads (id, created_at, scope_kind, mode, total_ms, cold, \
+               background_in_flight, hits, scope_uri, query, query_key, filters, stored)
+             VALUES (1, 1, 'web', 'web', 1, 0, 0, 1, 'cairn://websearch', 'rust async', \
+                     'rust async', '', 1),
+                    (2, 2, 'workspace', 'lexical', 1, 0, 0, 0, 'cairn://search', \
+                     'quill', 'quill', '', 0);
+             INSERT INTO search_results (search_id, rank, uri, kind)
+             VALUES (1, 1, 'https://example.com/a', 'web');",
+        )
+        .await
+        .unwrap();
+        let index = Arc::new(SearchIndex::open_or_create(config.path().join("index")).unwrap());
+        let db = Arc::new(db);
+        let orch = Orchestrator::builder(
+            Arc::new(DbState::new(db.clone(), index)),
+            Arc::new(TestServicesBuilder::new().build()),
+            config.path().to_path_buf(),
+            crate::resource_support::testing::port(),
+        )
+        .build();
+        let (_, appearance) = crate::mcp::handlers::run_context::AuthenticatedAgent {
+            home: "cairn://p/cairn/harness".into(),
+            run_id: "r".into(),
+            job_id: "j".into(),
+        }
+        .appearance(1)
+        .unwrap();
+        let mut client = request("unused");
+        client.run_id = None;
+        client.origin = Some(cairn_common::protocol::DispatchOrigin::ApiClient(Box::new(
+            cairn_common::protocol::ApiClientOrigin {
+                client_id: "external".into(),
+                label: "External".into(),
+                appearance,
+            },
+        )));
+        let mut operator = request("unused");
+        operator.run_id = None;
+
+        let listed = |request: McpCallbackRequest| {
+            let orch = &orch;
+            async move {
+                page(orch, &request, &CairnResource::Searches, &[])
+                    .await
+                    .unwrap()
+                    .body
+            }
+        };
+        let for_client = listed(client.clone()).await;
+        assert!(!for_client.contains("cairn://searches/1 "), "{for_client}");
+        assert!(for_client.contains("cairn://searches/2 "), "{for_client}");
+        let for_operator = listed(operator.clone()).await;
+        assert!(
+            for_operator.contains("cairn://searches/1 "),
+            "{for_operator}"
+        );
+
+        let web = CairnResource::StoredSearch { id: 1 };
+        assert!(page(&orch, &client, &web, &[]).await.is_err());
+        let read = page(&orch, &operator, &web, &[]).await.unwrap().body;
+        assert!(
+            read.contains("1. https://example.com/a   web · external text"),
+            "{read}"
+        );
+    }
+
+    /// The kept filters read back as the same filters when the search is run
+    /// afresh, a value holding `%`, `&` or a space included.
+    #[test]
+    fn kept_filters_round_trip_through_the_run_afresh_address() {
+        let original = vec![
+            QueryParam {
+                key: "thread".into(),
+                value: "50% & more".into(),
+            },
+            QueryParam {
+                key: "kind".into(),
+                value: "post,issue".into(),
+            },
+        ];
+        let kept = super::super::resource::canonical_filters(&original, true);
+        let reread = params(&kept);
+        let value = |key: &str| {
+            reread
+                .iter()
+                .find(|p| p.key == key)
+                .map(|p| p.value.clone())
+        };
+        assert_eq!(value("thread").as_deref(), Some("50% & more"), "{kept}");
+        assert_eq!(value("kind").as_deref(), Some("post,issue"), "{kept}");
+        assert!(reread.iter().any(|p| p.key == "semantic"), "{kept}");
+    }
+
+    #[test]
+    fn a_kind_the_reader_cannot_search_keeps_its_rank_as_hidden() {
+        let row = Row {
+            rank: 4,
+            uri: "cairn://p/a/harness/db/notes/1".to_string(),
+            kind: "thread_row".to_string(),
+            opened: false,
+        };
+        let client = SearchGrant {
+            excluded_kinds: vec![grant::THREAD_ROW_KIND],
+        };
+        assert_eq!(
+            render_row(&row, None, &client),
+            "4. (hidden: not readable by this client)"
+        );
+        assert!(render_row(&row, None, &SearchGrant::default()).contains("gone"));
+    }
+}

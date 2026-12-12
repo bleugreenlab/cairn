@@ -28,9 +28,12 @@ pub mod catalog;
 #[cfg(test)]
 mod eval;
 pub(crate) mod grant;
-mod reads;
+pub(crate) mod reads;
 pub mod resource;
 mod sql;
+pub mod stored;
+
+pub use reads::SearchRecords;
 
 /// Refuse a `?sql=` statement a search read would refuse, without running it.
 pub(crate) fn validate_sql(sql: &str) -> Result<(), String> {

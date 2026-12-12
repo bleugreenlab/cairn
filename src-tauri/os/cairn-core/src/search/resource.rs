@@ -14,13 +14,13 @@ use std::time::Instant;
 
 use cairn_common::query::QueryParam;
 use cairn_db::storage::{
-    ArtifactAddress, QueryTerms, SearchDocumentMeta, SearchIndex, SearchIndexHit,
+    DocumentAddress, QueryTerms, SearchDocumentMeta, SearchIndex, SearchIndexHit,
 };
 use cairn_db::turso::Value;
 use cairn_uri::{build_project_uri, build_thread_uri, parse_uri, CairnResource, NodeAddress};
 
 use super::grant::{self, SearchGrant};
-use super::reads::{self, Mode, SearchRead, SearchTiming};
+use super::reads::{self, Mode, SearchRecord, SearchTiming, StoredResult, STORED_DEPTH};
 use super::{candidate_limit, merge_adjacent_turns, SemanticLane, SPAN_ACCRUAL};
 use crate::embeddings::turns::elapsed_ms;
 use crate::mcp::types::McpCallbackRequest;
@@ -240,8 +240,12 @@ pub async fn page(
             super::sql::run(orch, request, &scope, &grant, sql, params, started).await
         }
         (Some(query), None) => {
+            let scope_uri = match param(params, "project") {
+                Some(key) if workspace => format!("{address}?project={}", key.trim()),
+                _ => address.clone(),
+            };
             ranked(
-                orch, request, &scope, &grant, query, params, limits, started,
+                orch, request, &scope, &scope_uri, &grant, query, params, limits, started,
             )
             .await
         }
@@ -306,7 +310,7 @@ pub(super) fn parse_limit(
     }
 }
 
-async fn project_by_key(db: &LocalDb, key: &str) -> Result<(String, String), String> {
+pub(super) async fn project_by_key(db: &LocalDb, key: &str) -> Result<(String, String), String> {
     let rows = db
         .query_all(
             "SELECT id, key FROM projects WHERE LOWER(key) = LOWER(?1) LIMIT 1",
@@ -744,10 +748,10 @@ pub(super) async fn lexical(
         .document_metadata(&keys)
         .await
         .map_err(|error| format!("Search metadata lookup failed: {error}"))?;
-    let artifacts: Vec<ArtifactAddress> = rows
+    let artifacts: Vec<DocumentAddress> = rows
         .values()
         .filter(|row| row.kind == "artifact")
-        .map(ArtifactAddress::of)
+        .map(DocumentAddress::of)
         .collect();
     let newest_versions = index
         .newest_artifact_versions(&artifacts)
@@ -807,7 +811,7 @@ fn places(
     rows: &HashMap<String, SearchDocumentMeta>,
     names: &Names,
     counted: u64,
-    newest_versions: &HashMap<ArtifactAddress, i64>,
+    newest_versions: &HashMap<DocumentAddress, i64>,
 ) -> Vec<Place> {
     let mut out = Vec::new();
     let mut conversations: HashMap<String, Vec<Member<'_>>> = HashMap::new();
@@ -840,7 +844,7 @@ fn places(
     for members in artifacts.into_values() {
         let newest = members.first().and_then(|member| {
             newest_versions
-                .get(&ArtifactAddress::of(member.row))
+                .get(&DocumentAddress::of(member.row))
                 .copied()
         });
         out.extend(Place::versions(&members.iter().collect::<Vec<_>>(), newest));
@@ -902,10 +906,10 @@ async fn newest_by_key(
     index: &SearchIndex,
     rows: &HashMap<String, SearchDocumentMeta>,
 ) -> Result<HashMap<String, i64>, String> {
-    let artifacts: Vec<ArtifactAddress> = rows
+    let artifacts: Vec<DocumentAddress> = rows
         .values()
         .filter(|row| row.kind == "artifact")
-        .map(ArtifactAddress::of)
+        .map(DocumentAddress::of)
         .collect();
     let newest = index
         .newest_artifact_versions(&artifacts)
@@ -917,7 +921,7 @@ async fn newest_by_key(
             (row.kind == "artifact")
                 .then(|| {
                     newest
-                        .get(&ArtifactAddress::of(row))
+                        .get(&DocumentAddress::of(row))
                         .map(|time| (key.clone(), *time))
                 })
                 .flatten()
@@ -974,6 +978,7 @@ async fn ranked(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     scope: &Scope,
+    scope_uri: &str,
     grant: &SearchGrant,
     query: &str,
     params: &[QueryParam],
@@ -992,8 +997,14 @@ async fn ranked(
          since=, issue=, thread=) instead of paging deeper",
     )?;
     // One place past the page says whether more follow; a read with no limit
-    // wants every place.
-    let wanted = limit.map(|limit| offset.saturating_add(limit).saturating_add(1));
+    // wants every place. A search ranks at least as deep as it keeps, so its
+    // later pages read from the record.
+    let wanted = limit.map(|limit| {
+        offset
+            .saturating_add(limit)
+            .saturating_add(1)
+            .max(STORED_DEPTH)
+    });
     let semantic = cairn_common::query::parse_flag(
         params
             .iter()
@@ -1050,6 +1061,8 @@ async fn ranked(
         .min(places.len());
     let more = places.len() > end;
     let page = &places[offset.min(places.len())..end];
+    let records = orch.search_records();
+    let id = records.mint(&orch.db.local);
     let (body, unit_ends) = render_places(
         query,
         scope,
@@ -1057,24 +1070,57 @@ async fn ranked(
         offset,
         semantic,
         rule.as_deref(),
+        id,
         started,
     );
-    reads::record(
-        orch.db.local.clone(),
-        SearchRead {
-            created_at: reads::now_ms(),
-            scope_kind: scope.kind(),
-            mode: if semantic {
-                Mode::Blended
-            } else {
-                Mode::Lexical
+    let results: Vec<StoredResult> = places
+        .iter()
+        .take(STORED_DEPTH)
+        .map(|place| StoredResult {
+            uri: place.uri.clone(),
+            kind: place.kind.clone(),
+        })
+        .collect();
+    // A page that starts within the kept ranking continues there, wherever the
+    // read budget cuts it, a final page included (the renderer emits a
+    // continuation only when one is due, and then names this); past the kept
+    // ranks, the record says so and offers a fresh search rather than quietly
+    // ranking again.
+    let continue_at = match (id, limit) {
+        (Some(id), Some(limit)) if offset < results.len() => Some(format!(
+            "{}?limit={limit}",
+            cairn_uri::build_stored_search_uri(id)
+        )),
+        _ => None,
+    };
+    if let Some(id) = id {
+        if let Some(run_id) = request.run_id.as_deref() {
+            records.remember(run_id, id, &results);
+        }
+        reads::record(
+            orch.db.local.clone(),
+            records.clone(),
+            SearchRecord {
+                id,
+                created_at: reads::now_ms(),
+                scope_kind: scope.kind(),
+                mode: if semantic {
+                    Mode::Blended
+                } else {
+                    Mode::Lexical
+                },
+                total_ms: timing.total_ms(),
+                hits: places.len(),
+                run_id: request.run_id.clone(),
+                project_id: scope.project.as_ref().map(|(id, _)| id.clone()),
+                scope_uri: scope_uri.to_string(),
+                query: query.to_string(),
+                filters: canonical_filters(params, semantic),
+                results,
+                timing,
             },
-            total_ms: timing.total_ms(),
-            hits: places.len(),
-            caller: reads::caller_of(request.run_id.as_deref()),
-            timing,
-        },
-    );
+        );
+    }
     Ok(RecordPage {
         body,
         noun: "hits",
@@ -1085,11 +1131,36 @@ async fn ranked(
         more,
         prelude_lines: None,
         unit_ends: Some(unit_ends),
+        continue_at,
     })
 }
 
+/// A ranked read's filters as a canonical, encoded query string, in
+/// [`FILTER_KEYS`] order with `semantic` last: `kind=post&since=2026-12-01&semantic`.
+/// Appended to the scope address it reads back as the same filters.
+pub(super) fn canonical_filters(params: &[QueryParam], semantic: bool) -> String {
+    let filters: Vec<QueryParam> = FILTER_KEYS
+        .iter()
+        .filter_map(|key| {
+            param(params, key).map(|value| QueryParam {
+                key: (*key).to_string(),
+                value: value.trim().to_string(),
+            })
+        })
+        .collect();
+    let mut out = cairn_common::query::encode_query_params(&filters);
+    if semantic {
+        if !out.is_empty() {
+            out.push('&');
+        }
+        out.push_str("semantic");
+    }
+    out
+}
+
 /// The page's text, numbered from `offset + 1`, and the body line each hit
-/// ends on.
+/// ends on. `kept` is the search's id when it is kept.
+#[allow(clippy::too_many_arguments)]
 fn render_places(
     query: &str,
     scope: &Scope,
@@ -1097,17 +1168,20 @@ fn render_places(
     offset: usize,
     semantic: bool,
     rule: Option<&str>,
+    kept: Option<i64>,
     started: Instant,
 ) -> (String, Vec<usize>) {
     let scrubber = Scrubber::new();
     let mut out = format!(
-        "{} hit{} for \"{query}\" in {}{} · {} ms{}",
+        "{} hit{} for \"{query}\" in {}{} · {} ms{}{}",
         places.len(),
         if places.len() == 1 { "" } else { "s" },
         scope.label,
         rule.map(|rule| format!(" · {rule}")).unwrap_or_default(),
         started.elapsed().as_millis(),
-        if semantic { " · semantic" } else { "" }
+        if semantic { " · semantic" } else { "" },
+        kept.map(|id| format!(" · kept at {}", cairn_uri::build_stored_search_uri(id)))
+            .unwrap_or_default()
     );
     let mut unit_ends = Vec::with_capacity(places.len());
     for (index, place) in places.iter().enumerate() {
@@ -1225,7 +1299,7 @@ mod local_time_tests {
             threads: HashMap::new(),
         };
         let newest = HashMap::from([(
-            ArtifactAddress {
+            DocumentAddress {
                 project_id: "p".to_string(),
                 thread_id: None,
                 uri_base: "project".to_string(),
@@ -1241,7 +1315,17 @@ mod local_time_tests {
             thread_id: None,
             issue: None,
         };
-        render_places("plan", &scope, &places, 0, false, None, Instant::now()).0
+        render_places(
+            "plan",
+            &scope,
+            &places,
+            0,
+            false,
+            None,
+            None,
+            Instant::now(),
+        )
+        .0
     }
 
     #[test]
@@ -1377,6 +1461,7 @@ mod local_time_tests {
             crate::resource_support::testing::port(),
         )
         .build();
+        orch.search_records().reserved(&db).await;
         let request = McpCallbackRequest {
             cwd: "/tmp".to_string(),
             run_id: Some("run-bench".to_string()),

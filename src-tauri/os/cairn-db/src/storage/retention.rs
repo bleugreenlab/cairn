@@ -298,10 +298,18 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // Authorization evidence, but evicted at 14 days rather than kept like
     // `authorization_events`: a grant lives ten minutes.
     evict("object_grant_events", Eviction::ObjectGrantEvents).budget(256),
-    // Ranked search telemetry (cairn/9031): a narrow row per search read, so
-    // its size follows search traffic. Kept 30 days, enough for a week's
-    // percentiles and the success windows read from it.
+    // Stored searches (cairn/9031, cairn/9051): one row per ranked or web
+    // search, with its phases, its query and, when blended, its query vector
+    // (dims x 4 bytes), and up to 100 result addresses in `search_results`
+    // (about 90 bytes each, so about 9 KB a search). Both follow search
+    // traffic and are kept 30 days, enough for a week's percentiles, the
+    // success windows read from them, and a stored search's useful life.
     evict("search_reads", Eviction::SearchReads).budget(64),
+    evict("search_results", Eviction::SearchReads).budget(64),
+    keep(
+        "search_id_watermark",
+        "one row: the highest search id ever reserved, so a kept search's address is never minted twice",
+    ),
     // An issue's success criteria (cairn/8651): a handful per issue, each
     // carrying its baseline and verdict as numbers, kept for the life of the
     // issue with no eviction, so calibration can be read over all of them.
@@ -1160,6 +1168,10 @@ pub(crate) const OBJECT_GRANT_EVENT_WALK: &str = "SELECT id FROM object_grant_ev
 /// `created_at` index alone (it carries the rowid).
 pub(crate) const SEARCH_READ_WALK: &str = "SELECT id FROM search_reads \
      WHERE created_at < ?1 ORDER BY created_at LIMIT ?2";
+/// Up to `?2` of one search's kept results, a seek on the primary key's
+/// `search_id` prefix.
+pub(crate) const SEARCH_RESULT_ROWS: &str =
+    "SELECT rowid FROM search_results WHERE search_id = ?1 LIMIT ?2";
 
 /// Ad-hoc identities' profiles last updated before the cutoff, as a seek on
 /// the primary key's `(identity_version, command_identity)` prefix.
@@ -1329,7 +1341,8 @@ pub enum Eviction {
     /// `object_grant_events` rows that occurred more than
     /// [`OBJECT_GRANT_EVENT_AGE_S`] ago, every kind alike.
     ObjectGrantEvents,
-    /// `search_reads` rows written more than [`SEARCH_READ_AGE_S`] ago.
+    /// `search_reads` rows written more than [`SEARCH_READ_AGE_S`] ago, with
+    /// their `search_results`.
     SearchReads,
     /// `run_queue` rows whose execution, in this database, stopped being live
     /// (superseded, withdrawn, or its issue merged or closed) more than an hour
@@ -1463,7 +1476,7 @@ impl Eviction {
             Eviction::ResolvedNotifications => &["operator_notifications"],
             Eviction::OldMetricReadings => &["metric_readings"],
             Eviction::ObjectGrantEvents => &["object_grant_events"],
-            Eviction::SearchReads => &["search_reads"],
+            Eviction::SearchReads => &["search_reads", "search_results"],
             Eviction::FinishedRunQueueEntries => &["run_queue"],
             Eviction::GoneResolutionCleanups => &["resolution_cleanups"],
             Eviction::EndedPinMoves => &["inference_pin_moves"],
@@ -2544,19 +2557,63 @@ async fn select_old_object_grant_events(db: &LocalDb, now: i64) -> DbResult<Sele
     })
 }
 
-/// `now` is seconds; `search_reads.created_at` is milliseconds.
+/// Old searches and their kept results, at most [`PAGE_ROWS`] rows in all. A
+/// search row is deleted only in the page that deletes its last results; one
+/// with more results than fit is trimmed and revisited first on the next page,
+/// since it is still the oldest. `now` is seconds; `search_reads.created_at`
+/// is milliseconds.
 async fn select_old_search_reads(db: &LocalDb, now: i64) -> DbResult<Selection> {
     let cutoff_ms = (now - SEARCH_READ_AGE_S).saturating_mul(1_000);
-    let rowids = db
-        .query_all(SEARCH_READ_WALK, (cutoff_ms, PAGE_ROWS as i64), |row| {
-            row.i64(0)
+    db.read(move |conn| {
+        Box::pin(async move {
+            let mut searches = Vec::new();
+            let mut rows = conn
+                .query(SEARCH_READ_WALK, (cutoff_ms, PAGE_ROWS as i64))
+                .await?;
+            while let Some(row) = rows.next().await? {
+                searches.push(row.i64(0)?);
+            }
+            drop(rows);
+            let walked_all = searches.len() < PAGE_ROWS;
+            let mut results: Vec<i64> = Vec::new();
+            let mut emptied: Vec<i64> = Vec::new();
+            let mut full = false;
+            for id in searches {
+                let room = PAGE_ROWS - results.len() - emptied.len();
+                if room == 0 {
+                    full = true;
+                    break;
+                }
+                let mut found = Vec::new();
+                let mut result_rows = conn.query(SEARCH_RESULT_ROWS, (id, room as i64)).await?;
+                while let Some(row) = result_rows.next().await? {
+                    found.push(row.i64(0)?);
+                }
+                drop(result_rows);
+                let all = found.len() < room;
+                results.extend(found);
+                if all {
+                    emptied.push(id);
+                } else {
+                    full = true;
+                    break;
+                }
+            }
+            let mut deletes = Vec::new();
+            if !results.is_empty() {
+                deletes.push(("search_results", results));
+            }
+            if !emptied.is_empty() {
+                deletes.push(("search_reads", emptied));
+            }
+            Ok(Selection {
+                deletes,
+                done: !full && walked_all,
+                ..Selection::default()
+            })
         })
-        .await?;
-    Ok(Selection {
-        done: rowids.len() < PAGE_ROWS,
-        deletes: vec![("search_reads", rowids)],
-        ..Selection::default()
     })
+    .await
 }
 
 /// Aged ad-hoc profiles, at most [`PAGE_ROWS`] rows across both tables.

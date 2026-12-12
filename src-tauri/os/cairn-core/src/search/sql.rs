@@ -1300,6 +1300,7 @@ async fn run_statement(
         more: page.more,
         prelude_lines: None,
         unit_ends: Some(unit_ends),
+        continue_at: None,
     })
 }
 

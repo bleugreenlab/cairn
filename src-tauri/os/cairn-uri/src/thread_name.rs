@@ -85,6 +85,7 @@ pub const RESERVED_THREAD_SEGMENTS: &[&str] = &[
     "rebase",
     "repl",
     "search",
+    "searches",
     "services",
     "symbols",
     "task",

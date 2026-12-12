@@ -562,6 +562,7 @@ pub(crate) async fn list_page(
         more: !rows.is_empty() && query.limit == Some(rows.len()),
         prelude_lines: None,
         unit_ends: Some(unit_ends),
+        continue_at: None,
     })
 }
 
@@ -1045,6 +1046,7 @@ pub(crate) async fn feedback_page(
         more: false,
         prelude_lines: None,
         unit_ends: Some(ends),
+        continue_at: None,
     })
 }
 

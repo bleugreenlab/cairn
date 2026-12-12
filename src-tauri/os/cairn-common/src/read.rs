@@ -552,6 +552,11 @@ pub struct SegmentMeta {
     /// carry a newline, which splits the footer across physical lines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation: Option<String>,
+    /// The address a `Record` page's continuation reads instead of
+    /// [`Self::uri`]: a search continues in its kept record
+    /// (`cairn://searches/<id>`) rather than by searching again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continue_at: Option<String>,
     pub truncated: bool,
     /// True when a sub-line character fallback was used (single-huge-line case).
     pub char_continuation: bool,
@@ -602,6 +607,7 @@ impl SegmentMeta {
             reread_smaller: false,
             revision: None,
             continuation: None,
+            continue_at: None,
             truncated: false,
             char_continuation: false,
             image_count: 0,

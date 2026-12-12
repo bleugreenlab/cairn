@@ -240,7 +240,7 @@ async fn artifact_bodies_labels_verdicts_and_assistant_turns_are_indexed() {
     assert_eq!(first.uri_tail, second.uri_tail);
     assert_eq!(first.uri_tail, "/7/1/builder/artifact");
     let newest = index
-        .newest_artifact_versions(&[documents::ArtifactAddress::of(&first)])
+        .newest_artifact_versions(&[documents::DocumentAddress::of(&first)])
         .await
         .unwrap();
     assert_eq!(newest.values().copied().collect::<Vec<_>>(), [7]);

@@ -32,7 +32,7 @@ mod coverage_tests;
 mod documents;
 
 pub use documents::{
-    ArtifactAddress, SearchDocumentMeta, SEARCH_MIGRATIONS, SEARCH_SCHEMA_VERSION,
+    DocumentAddress, SearchDocumentMeta, SEARCH_MIGRATIONS, SEARCH_SCHEMA_VERSION,
 };
 use documents::{Locator, MetaChange};
 
@@ -666,12 +666,24 @@ impl SearchIndex {
     /// against.
     pub async fn newest_artifact_versions(
         &self,
-        artifacts: &[ArtifactAddress],
-    ) -> DbResult<HashMap<ArtifactAddress, i64>> {
+        artifacts: &[DocumentAddress],
+    ) -> DbResult<HashMap<DocumentAddress, i64>> {
         if artifacts.is_empty() {
             return Ok(HashMap::new());
         }
         documents::newest_artifact_versions(&*self.metadata_db().await?, artifacts).await
+    }
+
+    /// The newest document stored at each address: a kept search result's
+    /// title, kind and date as they are now, looked up by its address alone.
+    pub async fn documents_at(
+        &self,
+        addresses: &[DocumentAddress],
+    ) -> DbResult<HashMap<DocumentAddress, SearchDocumentMeta>> {
+        if addresses.is_empty() {
+            return Ok(HashMap::new());
+        }
+        documents::newest_at(&*self.metadata_db().await?, addresses).await
     }
 
     pub async fn rebuild(&self, db: &LocalDb) -> DbResult<usize> {

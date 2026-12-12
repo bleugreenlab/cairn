@@ -423,6 +423,7 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
 /// the sweep empties.
 #[cfg(all(test, feature = "test-utils"))]
 const SWEEP_EXCLUDED: &[(&str, &str)] = &[
+    ("search_reads", "install-local search telemetry and kept searches, evicted after 30 days together with their search_results (which have no foreign key to it, so sweeping it alone would orphan them)"),
     ("issue_endorsements", "ended stamps retain endorsement history; sweep_project_with_route releases deleted targets and thread pools before sweeping their owners"),
     ("issue_endorsement_events", "immutable endorsement audit, including the release events written before project deletion"),
     ("request_requesters", "install-local operator authorization evidence, which must not be deleted with a project"),

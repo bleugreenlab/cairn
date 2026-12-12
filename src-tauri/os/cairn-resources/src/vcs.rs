@@ -1222,6 +1222,7 @@ async fn log_record_page(
         more: page.more,
         prelude_lines,
         unit_ends: None,
+        continue_at: None,
     };
     if query.json {
         let body = serde_json::to_string_pretty(&serde_json::json!({
@@ -1561,6 +1562,7 @@ fn render_blame(
         more: false,
         prelude_lines,
         unit_ends: None,
+        continue_at: None,
     };
     if query.json {
         let lines: Vec<_> = window

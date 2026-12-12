@@ -213,6 +213,7 @@ pub(super) async fn read_node_rebase_page(
         more: false,
         prelude_lines: None,
         unit_ends: None,
+        continue_at: None,
     }))
 }
 

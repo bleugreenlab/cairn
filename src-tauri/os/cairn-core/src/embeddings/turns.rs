@@ -1772,6 +1772,18 @@ pub struct LaneTiming {
     /// was sent.
     pub background_in_flight: bool,
     pub decline: Option<Decline>,
+    /// The query's embedding and the space it is in, once it embedded: a
+    /// stored search keeps it, so later analysis can tell a query asked
+    /// again in other words without embedding it again.
+    pub query_vector: Option<QueryVector>,
+}
+
+/// One embedded query and the model space it was embedded in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryVector {
+    pub values: Vec<f32>,
+    pub model: String,
+    pub dims: u32,
 }
 
 /// Whole milliseconds since `since`.
@@ -1921,6 +1933,11 @@ impl SemanticSearch {
                     timing.decline = Some(Decline::Failed);
                     return None;
                 };
+                timing.query_vector = Some(QueryVector {
+                    values: vector.clone(),
+                    model: embedded.model.clone(),
+                    dims: embedded.dims,
+                });
                 (vector, space)
             }
             Ok(Err(failure)) => {

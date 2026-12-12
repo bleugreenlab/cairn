@@ -159,6 +159,7 @@ async fn every_selection_and_delete_seeks() {
         "{plan:#?}"
     );
     assert_seeks(&db, SEARCH_READ_WALK, 2, "idx_search_reads_created").await;
+    assert_seeks(&db, SEARCH_RESULT_ROWS, 2, "search_results").await;
     let plan = query_plan(&db, SEARCH_READ_WALK, 2).await;
     assert!(
         !plan.iter().any(|line| crate::storage::plan_has_sort(line)),
@@ -1772,6 +1773,50 @@ async fn search_reads_go_after_thirty_days_in_pages() {
         .await
         .unwrap();
     assert_eq!(kept, 3);
+}
+
+/// An old search's kept results go in pages of at most [`PAGE_ROWS`], and the
+/// search row goes only in the page that deletes its last result; a young
+/// search keeps all of its results.
+#[tokio::test]
+async fn retention_evicts_searches_and_their_results_in_pages() {
+    let (_temp, db) = private_db().await;
+    insert_search_reads(&db, 3, NOW - SEARCH_READ_AGE_S - 1).await;
+    insert_search_reads(&db, 1, NOW - SEARCH_READ_AGE_S + 1).await;
+    // 300 results under each search: 1,200 rows, 900 of them expired.
+    db.execute_script(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+         INSERT INTO search_results (search_id, rank, uri, kind)
+         SELECT s.id, n.i, 'cairn://p/a/' || n.i, 'issue' FROM search_reads s, n",
+    )
+    .await
+    .unwrap();
+    let report = run(&db, UNBOUNDED, &[Eviction::SearchReads]).await;
+    let rule = &report.rules[0];
+    assert!(rule.error.is_none(), "{report}");
+    assert_eq!(rule.rows, 900 + 3, "{report}");
+    assert!(rule.max_page_rows <= PAGE_ROWS, "{report}");
+    assert!(rule.pages >= 2, "{report}");
+    let left: (i64, i64) = db
+        .query_one(
+            "SELECT (SELECT count(*) FROM search_reads), (SELECT count(*) FROM search_results)",
+            (),
+            |row| Ok((row.i64(0)?, row.i64(1)?)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(left, (1, 300));
+    // No result outlives its search.
+    let orphans: i64 = db
+        .query_one(
+            "SELECT count(*) FROM search_results r \
+             WHERE NOT EXISTS (SELECT 1 FROM search_reads s WHERE s.id = r.search_id)",
+            (),
+            |row| row.i64(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(orphans, 0);
 }
 
 #[tokio::test]
