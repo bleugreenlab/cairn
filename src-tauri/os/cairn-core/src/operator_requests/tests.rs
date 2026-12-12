@@ -8308,6 +8308,9 @@ mod security_key_acceptance {
                 (file_machine_lift(orch).await, consumer)
             }
             RequestKind::SecretSlot => unreachable!("a slot is supplied, never accepted"),
+            RequestKind::CreateThread => {
+                unreachable!("a requested thread is filed by its collection append")
+            }
         }
     }
 

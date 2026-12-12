@@ -39,8 +39,8 @@ async fn fixture() -> (
 }
 
 /// A normal authenticated CLI write must fit on a Tokio runtime worker's stack.
-/// This is the one-item project-thread creation that once overflowed it before
-/// resource dispatch.
+/// This is the one-item project-thread append that once overflowed it before
+/// resource dispatch; it now files the request for the operator to accept.
 #[tokio::test]
 async fn authenticated_resource_only_thread_creation_completes() {
     let (_temp, db, orch, _repo) = common::project_resource_fixture(PROJECT).await;
@@ -52,15 +52,15 @@ async fn authenticated_resource_only_thread_creation_completes() {
         json!([{
             "target": format!("cairn://p/{PROJECT}/threads"),
             "mode": "append",
-            "payload": { "name": "created-from-write" }
+            "payload": { "name": "created-from-write", "jurisdiction": "Writes from the CLI" }
         }]),
         Some(RUN),
     )
     .await;
 
     assert!(
-        result.contains("created-from-write"),
-        "the resource write must reach thread creation instead of overflowing: {result}"
+        result.contains("is with the operator"),
+        "the resource write must reach the thread request instead of overflowing: {result}"
     );
 }
 

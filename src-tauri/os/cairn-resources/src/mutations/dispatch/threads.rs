@@ -5,7 +5,6 @@ use super::append_payload;
 use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
-use cairn_db::models::CreateThread;
 use cairn_uri::thread_name::validate_thread_name;
 use cairn_uri::CairnResource;
 
@@ -1245,19 +1244,38 @@ pub(super) async fn dispatch(
             }
         }
         (CairnResource::ThreadChildren { project, home }, ChangeMode::Append) => {
-            return create_child_thread(orch, request, index, item, dry_run, project, home)
-                .await
-                .map(Some);
+            return create_child_thread(
+                orch,
+                request,
+                index,
+                item,
+                dry_run,
+                project,
+                home,
+                applied_data,
+            )
+            .await
+            .map(Some);
         }
+        // An agent asking for a top-level thread files a request; the thread
+        // exists only once the operator accepts it (tenet 1527). The operator
+        // creates threads directly through the app.
         (CairnResource::ProjectThreads { project }, ChangeMode::Append) => {
             let payload = append_payload(index, item)?;
             let name = payload_non_empty_str(payload, "name", &[])
                 .ok_or_else(|| build_failure(index, item, "payload.name is required"))?;
             validate_thread_name(name).map_err(|e| build_failure(index, item, e))?;
-            let jurisdiction = payload
+            let charter = payload
                 .get("jurisdiction")
                 .and_then(|v| v.as_str())
-                .map(str::to_string);
+                .filter(|charter| !charter.trim().is_empty())
+                .ok_or_else(|| {
+                    build_failure(
+                        index,
+                        item,
+                        "payload.jurisdiction is required: the thread's charter, which the operator reads before accepting",
+                    )
+                })?;
             let content = payload
                 .get("content")
                 .and_then(|v| v.as_str())
@@ -1267,52 +1285,27 @@ pub(super) async fn dispatch(
                 .map(thread_model_selection)
                 .transpose()
                 .map_err(|e| build_failure(index, item, e))?;
-            if dry_run {
-                format!("Would create thread {project}/{name}")
-            } else {
-                let (db, project_id) = project_id(orch, project)
-                    .await
-                    .map_err(|e| build_failure(index, item, e))?;
-                let took =
-                    cairn_core::threads::aliases::former_holder(&db, &project_id, None, name).await;
-                let thread = cairn_core::threads::crud::create_with_admission(
-                    orch,
-                    &db,
-                    CreateThread {
-                        project_id,
-                        name: Some(name.to_string()),
-                        jurisdiction,
-                        definition: None,
-                        model,
-                        parent_thread_id: None,
-                    },
-                )
-                .await
-                .map_err(|e| build_failure(index, item, e.to_string()))?;
-                cairn_core::channels::ensure_discord_thread_surface(
-                    orch,
-                    &db,
-                    &thread.project_id,
-                    &thread.name,
-                )
-                .await
-                .map_err(|e| build_failure(index, item, e))?;
-                if let Some(content) = content.filter(|value| !value.trim().is_empty()) {
-                    cairn_core::internal::mcp::handlers::messages::append_thread_message(
-                        orch, request, project, &thread.id, &content,
-                    )
-                    .await
-                    .map_err(|e| build_failure(index, item, e))?;
-                }
-                let _ = orch.services.emitter.emit(
-                    "db-change",
-                    cairn_core::internal::notify::thread_db_change(&thread, "insert"),
-                );
-                let took = took
-                    .map(|taken| format!(". {}", taken.notice()))
-                    .unwrap_or_default();
-                format!("Created thread cairn://p/{project}/{}{took}", thread.name)
-            }
+            return file_thread_request(
+                orch,
+                request,
+                index,
+                item,
+                dry_run,
+                cairn_core::operator_requests::create_thread::ThreadAsk {
+                    project_key: project.to_string(),
+                    parent: None,
+                    parent_id: None,
+                    name: name.to_string(),
+                    charter: charter.to_string(),
+                    definition: None,
+                    model,
+                    opening: content,
+                },
+                &[],
+                applied_data,
+            )
+            .await
+            .map(Some);
         }
         // The thread itself, top-level or a child. Dispatch delegated the
         // address first, so a child arrives as its own home.
@@ -1723,17 +1716,20 @@ async fn move_thread(
     Ok(moved.summary())
 }
 
-/// Create a child thread beneath the top-level thread at `home` (tenet 1510):
-/// an append of `{name, jurisdiction, definition?, model?}` to
-/// `cairn://p/P/{parent}/threads`. The child is a thread like any other
-/// (its own session, record, database and facilities, through the same
-/// creation path), with a charter its parent writes inside its own.
+/// Ask the operator for a child thread beneath the top-level thread at
+/// `home` (tenets 1510, 1527): an append of `{name, jurisdiction,
+/// definition?, model?}` to `cairn://p/P/{parent}/threads` files a
+/// `create_thread` request, and the child exists only once the operator
+/// accepts it. The child is then a thread like any other (its own session,
+/// record, database and facilities, through the same birth), with a charter
+/// its parent writes inside its own.
 ///
-/// Only a write positively resolved to the parent creates one (its session,
-/// a task it spawned, or a service call it delegated); every other writer,
+/// Only a write positively resolved to the parent may ask (its session, a
+/// task it spawned, or a service call it delegated); every other writer,
 /// including one acting for no thread, is refused, so the operator asks the
 /// parent. A child cannot have children, so a child home has no `threads` collection
 /// at all (the address refuses it).
+#[allow(clippy::too_many_arguments)]
 async fn create_child_thread(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -1742,6 +1738,7 @@ async fn create_child_thread(
     dry_run: bool,
     project: &str,
     home: &cairn_uri::ThreadHome,
+    applied_data: &mut Option<serde_json::Value>,
 ) -> ResourceMutationResult<String> {
     let mut payload = append_payload(index, item)?.clone();
     let Some(keys) = payload.as_object_mut() else {
@@ -1787,13 +1784,18 @@ async fn create_child_thread(
         .ok_or_else(|| build_failure(index, item, "payload.name is required"))?;
     cairn_uri::thread_name::validate_child_thread_name(name)
         .map_err(|e| build_failure(index, item, e))?;
-    let jurisdiction = payload_non_empty_str(payload, "jurisdiction", &[]).ok_or_else(|| {
-        build_failure(
-            index,
-            item,
-            "payload.jurisdiction is required: the child's charter, which works inside the parent's",
-        )
-    })?;
+    // The charter exactly as sent: the operator reads every byte of it.
+    let jurisdiction = payload
+        .get("jurisdiction")
+        .and_then(|v| v.as_str())
+        .filter(|charter| !charter.trim().is_empty())
+        .ok_or_else(|| {
+            build_failure(
+                index,
+                item,
+                "payload.jurisdiction is required: the child's charter, which works inside the parent's",
+            )
+        })?;
     let definition = payload
         .get("definition")
         .and_then(|v| v.as_str())
@@ -1835,41 +1837,74 @@ async fn create_child_thread(
             ));
         }
     }
-    let child_home = cairn_uri::ThreadHome::nested(parent.name.clone(), name);
-    let child_uri = cairn_uri::build_thread_uri(project, &child_home);
-    if dry_run {
-        return Ok(cairn_common::adjustment::with_summary(
-            format!("Would create child thread {child_uri}"),
-            &adjustments,
-        ));
-    }
-    let took =
-        cairn_core::threads::aliases::former_holder(&db, &project_id, Some(&parent.id), name).await;
-    let thread = cairn_core::threads::crud::create_with_admission(
+    file_thread_request(
         orch,
-        &db,
-        CreateThread {
-            project_id,
-            name: Some(name.to_string()),
-            jurisdiction: Some(jurisdiction.to_string()),
+        request,
+        index,
+        item,
+        dry_run,
+        cairn_core::operator_requests::create_thread::ThreadAsk {
+            project_key: project.to_string(),
+            parent: Some(cairn_uri::ThreadHome::top(parent.name.clone())),
+            // The thread just authorized as the asker, by id: never whichever
+            // thread holds that name by the time the ask is frozen.
+            parent_id: Some(parent.id.clone()),
+            name: name.to_string(),
+            charter: jurisdiction.to_string(),
             definition,
             model,
-            parent_thread_id: Some(parent.id.clone()),
+            opening: None,
         },
+        &adjustments,
+        applied_data,
     )
     .await
-    .map_err(|e| build_failure(index, item, e.to_string()))?;
-    let _ = orch.services.emitter.emit(
-        "db-change",
-        cairn_core::internal::notify::thread_db_change(&thread, "insert"),
-    );
-    let took = took
-        .map(|taken| format!(" {}.", taken.notice()))
-        .unwrap_or_default();
+}
+
+/// File the request a thread collection append makes (tenet 1527): freeze
+/// the ask, file it without waiting, and answer in the one sentence the role
+/// prompt and docs use, with the request URI as data. Nothing about the
+/// thread exists until the operator accepts; a preview reads but writes
+/// nothing.
+#[allow(clippy::too_many_arguments)]
+async fn file_thread_request(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    index: usize,
+    item: &ChangeItem,
+    dry_run: bool,
+    ask: cairn_core::operator_requests::create_thread::ThreadAsk,
+    adjustments: &[cairn_common::adjustment::Adjustment],
+    applied_data: &mut Option<serde_json::Value>,
+) -> ResourceMutationResult<String> {
+    use cairn_core::operator_requests::create_thread;
+    if dry_run {
+        let home = match &ask.parent {
+            Some(parent) => cairn_uri::ThreadHome::nested(parent.path(), ask.name.clone()),
+            None => cairn_uri::ThreadHome::top(ask.name.clone()),
+        };
+        return Ok(cairn_common::adjustment::with_summary(
+            format!(
+                "Would file a request asking the operator to create the thread {}; nothing would be created",
+                cairn_uri::build_thread_uri(&ask.project_key, &home)
+            ),
+            adjustments,
+        ));
+    }
+    let act = create_thread::freeze(orch, request, ask)
+        .await
+        .map_err(|e| build_failure(index, item, e))?;
+    let filed = create_thread::file(orch, request, act)
+        .await
+        .map_err(|e| build_failure(index, item, e))?;
+    *applied_data = Some(serde_json::json!({
+        "request": filed.request.uri,
+        "kind": filed.request.kind.as_str(),
+        "state": filed.request.state.as_str(),
+        "filed": filed.created,
+    }));
     Ok(cairn_common::adjustment::with_summary(
-        format!(
-            "Created child thread {child_uri}. It reports to {parent_uri}: its headlines, questions and failed turns come here, not to the operator. Steer it by appending {{content}} to {child_uri}; close it by patching it with {{status:\"closed\"}}.{took}"
-        ),
-        &adjustments,
+        create_thread::filed_reply(&filed.request.uri),
+        adjustments,
     ))
 }

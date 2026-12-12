@@ -1954,6 +1954,10 @@ async fn only_the_parent_thread_creates_its_child_threads() {
     apply_as_run(&orch, &create("from-task"), "run-execution-task")
         .await
         .unwrap();
+    // Each files a request; nothing exists until the operator accepts.
+    assert!(children().await.is_empty());
+    cairn_core::operator_requests::create_thread::testing::accept_newest(&orch).await;
+    cairn_core::operator_requests::create_thread::testing::accept_newest(&orch).await;
     assert_eq!(children().await, vec!["from-session", "from-task"]);
 }
 
@@ -1987,11 +1991,13 @@ async fn a_child_threads_claim_and_tenet_proposal_reach_its_parent_instead() {
     .await
     .unwrap();
     assert!(
-        created.starts_with("Created child thread cairn://p/cairn/execution/latency.")
+        created.starts_with("The thread does not exist yet; request cairn://requests/")
+            && created.contains("is with the operator, and the verdict will wake you.")
             && created.matches("Adjusted:").count() == 1
             && created.contains("Adjusted: `payload` charter → jurisdiction"),
         "{created}"
     );
+    cairn_core::operator_requests::create_thread::testing::accept_newest(&orch).await;
     let (child_id, jurisdiction) = orch
         .db
         .local

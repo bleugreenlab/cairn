@@ -820,6 +820,80 @@ async fn file_conn(
         adjustments: Vec::new(),
     })
 }
+/// Files a `create_thread` request, holding its thread address (the
+/// request's `target_identity`) for as long as it is open, accepted or
+/// acting. The same caller filing the same act again gets its request back,
+/// with no new contribution, card or wake; any other filing for an address
+/// already held is refused, naming the request that holds it. The partial
+/// unique index `request_one_active_thread_name` is the guarantee; the read
+/// here only chooses which answer to give.
+pub async fn file_thread_request(
+    db: &LocalDb,
+    input: &NormalizedRequest,
+    now: i64,
+) -> DbResult<FiledOperatorRequest> {
+    if input.kind != RequestKind::CreateThread {
+        return Err(error("only a create_thread request holds a thread address"));
+    }
+    if !nonblank(&input.workspace_id)
+        || !nonblank(&input.target_identity)
+        || !nonblank(&input.contribution.origin_uri)
+        || !nonblank(&input.contribution.run_id)
+        || !nonblank(&input.contribution.wake_destination)
+        || !nonblank(&input.contribution.owner_uri)
+        || !nonblank(&input.contribution.rationale)
+    {
+        return Err(error(
+            "filing requires normalized identity and verified run attribution",
+        ));
+    }
+    let input_owned = input.clone();
+    db.exclusive(move |conn| {
+        let input = input_owned.clone();
+        Box::pin(async move {
+            if let Some(holder) = thread_address_holder_conn(conn, &input).await? {
+                let c = &input.contribution;
+                let same_caller = holder.target == input.target
+                    && holder.requesters.iter().any(|asker| {
+                        asker.active
+                            && asker.origin_uri == c.origin_uri
+                            && asker.wake_destination == c.wake_destination
+                    });
+                if same_caller {
+                    return Ok(FiledOperatorRequest {
+                        request: holder,
+                        created: false,
+                        origin_uri: c.origin_uri.clone(),
+                        wake_destination: c.wake_destination.clone(),
+                        adjustments: Vec::new(),
+                    });
+                }
+                return Err(error(format!(
+                    "Request {} already asks the operator for this thread and is {}; a second request for the same thread is refused while it stands. Read it, or ask its requester.",
+                    holder.uri,
+                    holder.state.as_str()
+                )));
+            }
+            file_conn(conn, &input, now).await
+        })
+    })
+    .await
+}
+async fn thread_address_holder_conn(
+    conn: &TrackedConnection,
+    input: &NormalizedRequest,
+) -> DbResult<Option<OperatorRequest>> {
+    let holder = text(
+        conn,
+        "SELECT id FROM requests WHERE workspace_id=?1 AND target_identity=?2 AND kind='create_thread' AND state IN ('open','accepted','acting') ORDER BY id LIMIT 1",
+        params![input.workspace_id.clone(), input.target_identity.clone()],
+    )
+    .await?;
+    match holder {
+        Some(id) => get_conn(conn, &id).await,
+        None => Ok(None),
+    }
+}
 /// Withdraws every active contribution `origin` holds on `request`. `by` is
 /// the withdrawing run's home: any other filer of that origin whose
 /// contribution this withdraws is told, and `by` itself is not.
@@ -1009,6 +1083,27 @@ fn validate_acceptance(a: &RequestAcceptance) -> DbResult<()> {
             {
                 return Err(error(
                     "secret_slot acceptance requires its slot, scope, fields, generation and grant",
+                ));
+            }
+        }
+        RequestKind::CreateThread => {
+            let target = a
+                .target
+                .as_deref()
+                .ok_or_else(|| error("a create_thread acceptance names its frozen act"))?;
+            let act: CreateThreadAct = decode(target)?;
+            if encode(&act)? != target
+                || a.target_identity != act.address_key()
+                || !nonblank(&act.project_id)
+                || !nonblank(&act.name)
+                || !nonblank(&act.charter)
+                || act.parent_thread_id.is_some() != act.parent_home.is_some()
+                || a.drain.is_some()
+                || a.candidate_commit.is_some()
+                || a.fenced_command.is_some()
+            {
+                return Err(error(
+                    "create_thread acceptance requires its exact frozen act and thread address",
                 ));
             }
         }
@@ -2210,47 +2305,136 @@ pub async fn report_request(
     if !nonblank(receipt) {
         return Err(error("consumer report requires stable receipt id"));
     }
-    let wire = encode(&json!({"outcome":outcome,"report":report,"settled":settled}))?;
     db.exclusive(move |conn| {
-        let wire=wire.clone();let outcome=outcome.clone();let report=report.clone();
-        let attempt=attempt_owned.clone(); let claim=claim_owned.clone(); let receipt=receipt_owned.clone(); Box::pin(async move {let attempt=attempt.as_str(); let claim=claim.as_str(); let receipt=receipt.as_str();
-            let event=text(conn,"SELECT authorization_event_id FROM request_attempts WHERE id=?1",params![attempt]).await?.ok_or_else(||error("unknown attempt"))?;
-            let a=attempt_conn(conn,&event).await?.ok_or_else(||error("missing attempt"))?;
-            let mut rows=conn.query("SELECT attempt_id,claim_id,report_json FROM request_report_receipts WHERE id=?1",params![receipt]).await?;
-            if let Some(r)=rows.next().await? {
-                if r.text(0)?!=attempt||r.text(1)?!=claim {return Err(error("conflicting consumer receipt attribution"));}
-                frozen_receipt_matches(&r.text(2)?, &outcome, &report, settled)?;
-                return Ok(a);
+        let outcome = outcome.clone();
+        let report = report.clone();
+        let attempt = attempt_owned.clone();
+        let claim = claim_owned.clone();
+        let receipt = receipt_owned.clone();
+        Box::pin(async move {
+            report_request_conn(
+                conn, &attempt, &claim, &receipt, outcome, report, settled, now,
+            )
+            .await
+        })
+    })
+    .await
+}
+/// [`report_request`] inside the caller's exclusive transaction, for a
+/// consumer whose effect commits in that same transaction: the effect and its
+/// settled report then commit together or not at all, so a restart finds the
+/// attempt either still acting with no effect or done with it.
+#[allow(clippy::too_many_arguments)]
+pub async fn report_request_conn(
+    conn: &TrackedConnection,
+    attempt: &str,
+    claim: &str,
+    receipt: &str,
+    outcome: RequestAttemptOutcome,
+    report: Value,
+    settled: bool,
+    now: i64,
+) -> DbResult<RequestAttempt> {
+    if !nonblank(receipt) {
+        return Err(error("consumer report requires stable receipt id"));
+    }
+    let wire = encode(&json!({"outcome":outcome,"report":report,"settled":settled}))?;
+    let event = text(
+        conn,
+        "SELECT authorization_event_id FROM request_attempts WHERE id=?1",
+        params![attempt],
+    )
+    .await?
+    .ok_or_else(|| error("unknown attempt"))?;
+    let a = attempt_conn(conn, &event)
+        .await?
+        .ok_or_else(|| error("missing attempt"))?;
+    let mut rows = conn
+        .query(
+            "SELECT attempt_id,claim_id,report_json FROM request_report_receipts WHERE id=?1",
+            params![receipt],
+        )
+        .await?;
+    if let Some(r) = rows.next().await? {
+        if r.text(0)? != attempt || r.text(1)? != claim {
+            return Err(error("conflicting consumer receipt attribution"));
+        }
+        frozen_receipt_matches(&r.text(2)?, &outcome, &report, settled)?;
+        return Ok(a);
+    }
+    drop(rows);
+    let a = checked(conn, &event, &a.acceptance).await?;
+    if !matches!(a.state, RequestState::Acting | RequestState::Failed)
+        || a.claim_id.as_deref() != Some(claim)
+    {
+        return Err(error("report is not from the unresolved consumer claim"));
+    }
+    if a.state == RequestState::Failed && outcome == RequestAttemptOutcome::Done {
+        return Err(error("a failed attempt is terminal and cannot be upgraded to success; settle it and obtain a new acceptance"));
+    }
+    if outcome == RequestAttemptOutcome::Done && !settled {
+        return Err(error("success requires settled decisive consumer evidence"));
+    }
+    conn.execute("INSERT INTO request_report_receipts(id,attempt_id,claim_id,report_json,created_at) VALUES(?1,?2,?3,?4,?5)",params![receipt,attempt,claim,wire,now]).await?;
+    let state = if outcome == RequestAttemptOutcome::Done {
+        "done"
+    } else {
+        "failed"
+    };
+    conn.execute("UPDATE request_attempts SET state=?2,outcome=?3,report_json=?4,updated_at=?5,settled=?6 WHERE id=?1",params![attempt,state,encode(&outcome)?.trim_matches('"').to_string(),encode(&report)?,now,i64::from(settled)]).await?;
+    for m in &a.acceptance.request_ids {
+        conn.execute(
+            "UPDATE requests SET state=?2,report_json=?3,updated_at=?4 WHERE id=?1",
+            params![m.clone(), state, encode(&report)?, now],
+        )
+        .await?;
+        if outcome == RequestAttemptOutcome::Done {
+            let mut rows=conn.query("SELECT id FROM request_requesters WHERE request_id=?1 AND active=1 AND satisfied_by_attempt IS NULL ORDER BY id",params![m.clone()]).await?;
+            let mut open = vec![];
+            while let Some(r) = rows.next().await? {
+                open.push(r.text(0)?);
             }
             drop(rows);
-            let a=checked(conn,&event,&a.acceptance).await?;
-            if !matches!(a.state,RequestState::Acting|RequestState::Failed)||a.claim_id.as_deref()!=Some(claim) {return Err(error("report is not from the unresolved consumer claim"));}
-            if a.state==RequestState::Failed && outcome==RequestAttemptOutcome::Done {
-                return Err(error("a failed attempt is terminal and cannot be upgraded to success; settle it and obtain a new acceptance"));
-            }
-            if outcome==RequestAttemptOutcome::Done&&!settled {return Err(error("success requires settled decisive consumer evidence"));}
-            conn.execute("INSERT INTO request_report_receipts(id,attempt_id,claim_id,report_json,created_at) VALUES(?1,?2,?3,?4,?5)",params![receipt,attempt,claim,wire,now]).await?;
-            let state=if outcome==RequestAttemptOutcome::Done {"done"} else {"failed"};
-            conn.execute("UPDATE request_attempts SET state=?2,outcome=?3,report_json=?4,updated_at=?5,settled=?6 WHERE id=?1",params![attempt,state,encode(&outcome)?.trim_matches('"').to_string(),encode(&report)?,now,i64::from(settled)]).await?;
-            for m in &a.acceptance.request_ids {
-                conn.execute("UPDATE requests SET state=?2,report_json=?3,updated_at=?4 WHERE id=?1",params![m.clone(),state,encode(&report)?,now]).await?;
-                if outcome==RequestAttemptOutcome::Done {
-                    let mut rows=conn.query("SELECT id FROM request_requesters WHERE request_id=?1 AND active=1 AND satisfied_by_attempt IS NULL ORDER BY id",params![m.clone()]).await?;
-                    let mut open=vec![];while let Some(r)=rows.next().await? {open.push(r.text(0)?);}drop(rows);
-                    record_fulfillment(conn,attempt,m,&open).await?;
-                }
-            }
-            if settled&&outcome!=RequestAttemptOutcome::Done {reopen(conn,&a,now).await?;}
-            else {conn.execute("UPDATE request_cohorts SET state=?2,updated_at=?3 WHERE id=?1",params![a.acceptance.cohort_id.clone(),state,now]).await?;}
-            if outcome==RequestAttemptOutcome::Done {record_chain(conn,&a,&report,now).await?;}
-            if settled {wake_pending_chains(conn,a.acceptance.kind,now).await?;}
-            // An attempt's outcome is told once: settling an unsettled
-            // failure later is the same outcome, not another.
-            let told = if a.outcome.is_some() {Told::Nobody} else {Told::Settled};
-            changed_many(conn,&a.acceptance.request_ids,told,now).await?;
-            attempt_conn(conn,&event).await?.ok_or_else(||error("missing attempt"))
-        })
-    }).await
+            record_fulfillment(conn, attempt, m, &open).await?;
+        }
+    }
+    if settled && outcome != RequestAttemptOutcome::Done {
+        reopen(conn, &a, now).await?;
+    } else {
+        conn.execute(
+            "UPDATE request_cohorts SET state=?2,updated_at=?3 WHERE id=?1",
+            params![a.acceptance.cohort_id.clone(), state, now],
+        )
+        .await?;
+    }
+    if outcome == RequestAttemptOutcome::Done {
+        record_chain(conn, &a, &report, now).await?;
+    }
+    if settled {
+        wake_pending_chains(conn, a.acceptance.kind, now).await?;
+    }
+    // An attempt's outcome is told once: settling an unsettled
+    // failure later is the same outcome, not another.
+    let told = if a.outcome.is_some() {
+        Told::Nobody
+    } else {
+        Told::Settled
+    };
+    changed_many(conn, &a.acceptance.request_ids, told, now).await?;
+    attempt_conn(conn, &event)
+        .await?
+        .ok_or_else(|| error("missing attempt"))
+}
+/// Queue work a `create_thread` birth leaves for after its commit (the
+/// channel surface, the insert announcement, the opening message), inside the
+/// birth's own transaction, so it is delivered exactly when the thread exists.
+pub async fn enqueue_thread_birth_conn(
+    conn: &TrackedConnection,
+    request: &str,
+    payload: Value,
+    now: i64,
+) -> DbResult<()> {
+    enqueue(conn, request, "thread_birth", None, payload, now).await
 }
 /// Records `attempt` as what satisfied `contributions` of `request` and what
 /// fulfilled the request, so `recompute` reads a finished request's
@@ -4810,6 +4994,160 @@ mod tests {
         .await
         .unwrap()
     }
+    /// Every row of `table`, hashed column by column in id order, and the count.
+    async fn table_digest(db: &LocalDb, table: &str) -> (usize, Vec<u8>) {
+        use sha2::{Digest, Sha256};
+        let columns = db
+            .query_all(format!("PRAGMA table_info({table})"), (), |r| r.text(1))
+            .await
+            .unwrap();
+        let sql = format!("SELECT {} FROM {table} ORDER BY id", columns.join(","));
+        db.read(move |c| {
+            let (sql, columns) = (sql.clone(), columns.clone());
+            Box::pin(async move {
+                let mut rows = c.query(sql, ()).await?;
+                let mut h = Sha256::new();
+                let mut n = 0;
+                while let Some(r) = rows.next().await? {
+                    n += 1;
+                    for (i, col) in columns.iter().enumerate() {
+                        h.update(col.as_bytes());
+                        h.update(format!("{:?}", r.get_value(i)?).as_bytes());
+                    }
+                }
+                Ok((n, h.finalize().to_vec()))
+            })
+        })
+        .await
+        .unwrap()
+    }
+
+    /// The create_thread migration rebuilds the request tables and the outbox
+    /// under a store that already holds requests: open, accepted with a claim
+    /// still acting, and declined. Every row survives as it was, the retention
+    /// and decline triggers still hold, and the new kind, its one-live-request
+    /// index and the `thread_birth` intent are admitted.
+    #[tokio::test]
+    async fn create_thread_migration_keeps_existing_requests_and_attempts() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = LocalDb::open(temp.path().join("migration.db"))
+            .await
+            .unwrap();
+        let migration = *TURSO_MIGRATIONS
+            .iter()
+            .find(|m| m.name() == "create_thread_requests")
+            .unwrap();
+        let prior = TURSO_MIGRATIONS
+            .iter()
+            .filter(|m| m.name() != "create_thread_requests")
+            .copied()
+            .collect::<Vec<_>>();
+        MigrationRunner::new(prior).run(&db).await.unwrap();
+
+        let keyed = |key: &str| {
+            let mut filing = input(RequestKind::Rebuild, "cairn://p/cairn/1", None);
+            filing.target_identity = key.into();
+            filing.coalescing_key = Some(key.into());
+            filing
+        };
+        file_request(&db, &keyed("open"), 1).await.unwrap();
+        let acting = file_request(&db, &keyed("acting"), 1)
+            .await
+            .unwrap()
+            .request
+            .id;
+        let acceptance = envelope(&db, &acting).await;
+        let attempt = accept_request(&db, &acceptance).await.unwrap();
+        claim_request(
+            &db,
+            &attempt.authorization_event_id,
+            &acceptance,
+            "claim",
+            4,
+        )
+        .await
+        .unwrap();
+        let declined = file_request(&db, &keyed("declined"), 1)
+            .await
+            .unwrap()
+            .request;
+        let (operator, appearance) = proof();
+        decline_request(
+            &db,
+            &declined.id,
+            declined.revision,
+            None,
+            "not now",
+            &operator,
+            &appearance,
+            5,
+        )
+        .await
+        .unwrap();
+
+        let tables = [
+            "requests",
+            "request_cohorts",
+            "request_attempts",
+            "request_outbox",
+            "request_requesters",
+        ];
+        let mut before = Vec::new();
+        for table in tables {
+            before.push(table_digest(&db, table).await);
+        }
+        MigrationRunner::new(vec![migration])
+            .run(&db)
+            .await
+            .unwrap();
+        for (table, was) in tables.iter().zip(before) {
+            assert_eq!(table_digest(&db, table).await, was, "{table}");
+        }
+        assert_eq!(
+            get_request(&db, &acting).await.unwrap().unwrap().state,
+            RequestState::Acting
+        );
+
+        for sql in [
+            "DELETE FROM requests".to_string(),
+            format!(
+                "UPDATE requests SET state='open' WHERE id='{}'",
+                declined.id
+            ),
+        ] {
+            assert!(db
+                .write(move |c| {
+                    let sql = sql.clone();
+                    Box::pin(async move {
+                        c.execute(sql, ()).await?;
+                        Ok(())
+                    })
+                })
+                .await
+                .is_err());
+        }
+
+        let mut thread = input(RequestKind::CreateThread, "cairn://p/cairn/devops", None);
+        thread.target = Some("{\"act\":1}".into());
+        thread.target_identity = "create_thread:p:-:latency".into();
+        thread.coalescing_key = Some("create_thread:p:-:latency".into());
+        let filed = file_thread_request(&db, &thread, 6).await.unwrap();
+        let mut other = thread.clone();
+        other.contribution.origin_uri = "cairn://p/cairn/harness".into();
+        let refused = file_thread_request(&db, &other, 7)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains(&filed.request.uri), "{refused}");
+        let request = filed.request.id.clone();
+        db.exclusive(move |c| {
+            let request = request.clone();
+            Box::pin(async move { enqueue_thread_birth_conn(c, &request, json!({}), 8).await })
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn journal_check_rebuild_preserves_all_evidence_and_immutability() {
         let temp = tempfile::tempdir().unwrap();

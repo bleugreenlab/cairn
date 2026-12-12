@@ -401,6 +401,22 @@ fn render_summary(request: &OperatorRequest, now: i64, stall: Option<&str>) -> S
             })
             .unwrap_or_default(),
         RequestKind::LiftDrain => String::new(),
+        RequestKind::CreateThread => {
+            operator_requests::create_thread::decode_act(request.target.as_deref())
+                .map(|act| {
+                    format!(
+                        "; thread: {}",
+                        single_line(
+                            &cairn_uri::build_thread_uri(
+                                &act.project_key,
+                                &operator_requests::create_thread::thread_home(&act),
+                            ),
+                            usize::MAX,
+                        )
+                    )
+                })
+                .unwrap_or_default()
+        }
     };
     format!(
         "{} | {} | {} | from: {} | {} | age: {}s{}",
@@ -635,7 +651,7 @@ mod tests {
             .iter()
             .map(|request| format!("{}\n", render_summary(request, 61, None)))
             .collect::<String>();
-        assert_eq!(body.lines().count(), 4);
+        assert_eq!(body.lines().count(), RequestKind::ALL.len());
         assert!(
             body.lines().all(|line| line.chars().count() <= 400),
             "{body}"
@@ -732,8 +748,9 @@ mod tests {
             .lines()
             .filter(|line| line.starts_with("cairn://requests/"))
             .collect::<Vec<_>>();
-        assert_eq!(page.shown, 4);
-        assert_eq!(rows.len(), 4);
+        let kinds = RequestKind::ALL.len();
+        assert_eq!(page.shown, kinds);
+        assert_eq!(rows.len(), kinds);
         assert!(
             page.body.lines().all(|line| line.chars().count() <= 400),
             "{}",
@@ -741,7 +758,7 @@ mod tests {
         );
         assert!(!page.body.contains("profile-canary"));
         assert!(rows[0].starts_with(uris.last().unwrap()));
-        assert!(rows[3].starts_with(&uris[0]));
+        assert!(rows[kinds - 1].starts_with(&uris[0]));
         let params = cairn_common::query::parse_query_params(
             "status=open&kind=fenced_command&requester=cairn://p/p/1/1/builder&waiting=cairn://p/p/2&offset=0&limit=1"
         ).unwrap();

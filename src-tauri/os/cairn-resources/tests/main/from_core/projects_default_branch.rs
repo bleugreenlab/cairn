@@ -85,6 +85,7 @@ async fn project_create_refuses_a_default_contradicting_the_declared_one() {
             "configSource": "in_tree",
         })),
     };
+    // Only the operator creates a project, so the request is the desktop's.
     let request = McpCallbackRequest {
         answer_bound_ms: None,
         thread_id: None,
@@ -93,7 +94,7 @@ async fn project_create_refuses_a_default_contradicting_the_declared_one() {
         tool: "change".to_string(),
         payload: serde_json::json!({}),
         tool_use_id: None,
-        origin: None,
+        origin: Some(cairn_common::protocol::DispatchOrigin::DesktopOperator),
         callback_id: None,
     };
 

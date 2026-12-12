@@ -15,7 +15,13 @@ use cairn_common::requests::{
     FencedCommandAcceptance, RequestAcceptance, RequestAttemptOutcome, RequestKind,
 };
 
-pub const REGISTERED_KINDS: &[&str] = &["rebuild", "lift_drain", "fenced_command", "secret_slot"];
+pub const REGISTERED_KINDS: &[&str] = &[
+    "rebuild",
+    "lift_drain",
+    "fenced_command",
+    "secret_slot",
+    "create_thread",
+];
 
 pub use cairn_common::requests::AcceptancePolicy;
 
@@ -52,6 +58,12 @@ pub const DEFINITIONS: &[KindDefinition] = &[
         actor: super::secret_slot::ACTOR,
         dependency: "the secret_slot component, which publishes the card and answers it by supply",
         acceptance_policy: RequestKind::SecretSlot.acceptance_policy(),
+    },
+    KindDefinition {
+        name: "create_thread",
+        actor: super::create_thread::ACTOR,
+        dependency: "the create_thread consumer, which births the accepted thread",
+        acceptance_policy: RequestKind::CreateThread.acceptance_policy(),
     },
 ];
 

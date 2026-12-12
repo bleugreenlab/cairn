@@ -983,6 +983,12 @@ impl OrchestratorBuilder {
                 .bind_runtime(handle.clone());
         }
         crate::fleet::initialization::register(&orchestrator);
+        // Births need only this database, so every orchestrator serves the
+        // kind from the moment it exists; its recovery sweep is a background
+        // worker.
+        if let Err(error) = crate::operator_requests::create_thread::register(&orchestrator) {
+            tracing::error!(%error, "create_thread consumer registration failed");
+        }
         orchestrator
     }
 }
@@ -2932,6 +2938,7 @@ impl Orchestrator {
         if let Err(error) = crate::operator_requests::secret_slot::install(self) {
             tracing::error!(%error, "secret_slot component registration failed");
         }
+        crate::operator_requests::create_thread::spawn_recovery(self.clone());
         #[cfg(target_os = "macos")]
         if let Err(error) = crate::rebuilds::consumer::install(self) {
             tracing::error!(%error, "rebuild adapter registration failed");

@@ -156,12 +156,13 @@ pub(super) async fn read_thread_children(
         .await?
         .ok_or_else(|| format!("Thread {uri} not found"))?;
     let section = super::child_threads::section(db, &id).await;
+    let requested = super::child_threads::requested_section(db, &id).await;
     Ok(if section.is_empty() {
         format!(
-            "# Child threads — {uri}\n\nNo child threads. Create one by appending {{name, jurisdiction, definition?, model?}} here: write({{changes:[{{target:\"{uri}/threads\",mode:\"append\",payload:{{name:\"latency\",jurisdiction:\"...\"}}}}]}}). A child works inside this thread's charter and reports to it; it has no children of its own.\n"
+            "# Child threads — {uri}\n\nNo child threads. Ask the operator for one by appending {{name, jurisdiction, definition?, model?}} here: write({{changes:[{{target:\"{uri}/threads\",mode:\"append\",payload:{{name:\"latency\",jurisdiction:\"...\"}}}}]}}). That files a request: the thread does not exist yet, the request is with the operator, and the verdict will wake you. A child works inside this thread's charter and reports to it; it has no children of its own.\n{requested}"
         )
     } else {
-        format!("# Child threads — {uri}\n{section}")
+        format!("# Child threads — {uri}\n{section}{requested}")
     })
 }
 
@@ -304,6 +305,7 @@ pub(super) async fn read_thread(
     .and_then(|header| header);
     let (mut out, id, canonical) = header?;
     out.push_str(&super::child_threads::section(db, &id).await);
+    out.push_str(&super::child_threads::requested_section(db, &id).await);
     let shares =
         cairn_core::internal::execution::placement::endorsement::shares_of(dbs, &id).await?;
     if !shares.is_empty() {

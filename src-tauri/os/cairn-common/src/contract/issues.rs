@@ -80,13 +80,19 @@ pub(crate) const PROJECT_THREADS_CONTRACT: ResourceContract = ResourceContract {
     cross_actions: NO_CROSS_ACTIONS,
     mutations: &[MutationSpec {
         mode: ChangeMode::Append,
-        required: &[KeySpec::new(
-            "name",
-            KeyType::Str,
-            "the thread's one identifier: a stable non-numeric name",
-        )],
+        required: &[
+            KeySpec::new(
+                "name",
+                KeyType::Str,
+                "the thread's one identifier: a stable non-numeric name",
+            ),
+            KeySpec::new(
+                "jurisdiction",
+                KeyType::Str,
+                "the thread's charter, which the operator reads whole before accepting",
+            ),
+        ],
         optional: &[
-            KeySpec::new("jurisdiction", KeyType::Str, ""),
             CONTENT,
             KeySpec::new(
                 "model",
@@ -94,8 +100,8 @@ pub(crate) const PROJECT_THREADS_CONTRACT: ResourceContract = ResourceContract {
                 "the model the thread starts on: {backend, model} (e.g. {backend:\"agy\", model:\"gemini-4-neon\"}), or a bare name whose provider the name itself implies; default: the Thread agent's selection",
             ),
         ],
-        label: "create thread",
-        example: "write({changes:[{target:\"cairn://p/PROJECT/threads\",mode:\"append\",payload:{name:\"topic\"}}]})",
+        label: "ask the operator for a thread (files a request; the thread does not exist yet, and the verdict will wake you)",
+        example: "write({changes:[{target:\"cairn://p/PROJECT/threads\",mode:\"append\",payload:{name:\"topic\",jurisdiction:\"...\"}}]})",
     }],
 };
 
@@ -145,7 +151,7 @@ pub(crate) const THREAD_CHILDREN_CONTRACT: ResourceContract = ResourceContract {
                 "the model the child starts on: {backend, model}, or a bare name whose provider the name itself implies; default: the Thread agent's selection",
             ),
         ],
-        label: "create child thread",
+        label: "ask the operator for a child thread (files a request; the thread does not exist yet, and the verdict will wake you)",
         example: "write({changes:[{target:\"cairn:~/threads\",mode:\"append\",payload:{name:\"latency\",jurisdiction:\"Track and reduce p95 turn latency; report decisions to the parent\"}}]})",
     }],
 };

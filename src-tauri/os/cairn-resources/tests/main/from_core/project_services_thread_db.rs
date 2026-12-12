@@ -223,8 +223,9 @@ async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
         );
     }
 
-    // A service call the thread delegated acts for it, so it may.
-    change(
+    // A child thread exists only by the operator's act, asked for by an agent
+    // run; even a service call the thread delegated cannot ask for one.
+    let refused = change(
         &orch,
         &agent,
         "cairn://p/cairn/prep/threads",
@@ -232,7 +233,11 @@ async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
         json!({"name": "scout", "jurisdiction": "A narrow watch"}),
     )
     .await
-    .expect("a call delegated by the parent creates its child");
+    .unwrap_err();
+    assert!(
+        refused.contains("Services cannot file operator requests"),
+        "{refused}"
+    );
 }
 
 // An executor-attached orchestrator, as fleet::service_placement's tests build one. It

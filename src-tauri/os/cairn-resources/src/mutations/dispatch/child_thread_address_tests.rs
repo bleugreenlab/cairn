@@ -52,7 +52,8 @@ async fn family() -> Family {
     )
     .await
     .unwrap();
-    assert!(created.contains(CHILD), "{created}");
+    assert!(created.contains("is with the operator"), "{created}");
+    cairn_core::operator_requests::create_thread::testing::accept_newest(&orch).await;
     let child_id = orch
         .db
         .local

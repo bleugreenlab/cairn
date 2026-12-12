@@ -16,14 +16,19 @@ pub enum RequestKind {
     /// own supply path, never the generic accept: the generic path persists
     /// its payload immutably, and a value must reach no persisted record.
     SecretSlot,
+    /// An agent asks for a thread, top-level or child (tenet 1527). Filed
+    /// only by appending to a thread collection, never through the generic
+    /// filing; the thread exists only once the operator accepts.
+    CreateThread,
 }
 impl RequestKind {
     /// Every kind, in the order the affordance lists them.
-    pub const ALL: [RequestKind; 4] = [
+    pub const ALL: [RequestKind; 5] = [
         Self::Rebuild,
         Self::LiftDrain,
         Self::FencedCommand,
         Self::SecretSlot,
+        Self::CreateThread,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -32,6 +37,7 @@ impl RequestKind {
             Self::LiftDrain => "lift_drain",
             Self::FencedCommand => "fenced_command",
             Self::SecretSlot => "secret_slot",
+            Self::CreateThread => "create_thread",
         }
     }
 
@@ -40,7 +46,9 @@ impl RequestKind {
     /// chained-acceptance check both read it here.
     pub const fn acceptance_policy(self) -> AcceptancePolicy {
         match self {
-            Self::Rebuild | Self::LiftDrain => AcceptancePolicy::OperatorCredential,
+            Self::Rebuild | Self::LiftDrain | Self::CreateThread => {
+                AcceptancePolicy::OperatorCredential
+            }
             Self::FencedCommand | Self::SecretSlot => AcceptancePolicy::LocalUserVerification,
         }
     }
@@ -423,6 +431,80 @@ pub struct FencedCommandAcceptance {
     /// so a change after acceptance refuses before anything runs.
     #[serde(default)]
     pub scratch_head: Option<String>,
+}
+
+/// The thread a `create_thread` request asks for, frozen at filing and stored
+/// as the request's canonical target, so the act binding names every field
+/// and acceptance creates exactly what the card showed. Ids are the stable
+/// identities a birth revalidates; `project_key` and `parent_home` are the
+/// address the card displayed, which must still stand at birth.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateThreadAct {
+    pub project_id: String,
+    pub project_key: String,
+    /// The parent thread's id; absent for a top-level thread.
+    pub parent_thread_id: Option<String>,
+    /// The parent's home as the card showed it; absent for a top-level thread.
+    pub parent_home: Option<String>,
+    /// The new thread's own name (its leaf segment).
+    pub name: String,
+    /// The whole charter (the thread's jurisdiction), exactly as filed.
+    pub charter: String,
+    pub definition: Option<String>,
+    /// The resolved model the thread is seated on; absent for the default.
+    pub model: Option<CreateThreadModel>,
+    /// The first message, delivered once the thread exists.
+    pub opening: Option<CreateThreadOpening>,
+    /// The standing thread that asked, when a thread's session (or a task it
+    /// spawned) asked: it must still be open when the thread is born.
+    pub requester_thread_id: Option<String>,
+}
+
+impl CreateThreadAct {
+    /// The new thread's home: `name`, or `parent/name` for a child.
+    pub fn home(&self) -> String {
+        match &self.parent_home {
+            Some(parent) => format!("{parent}/{}", self.name),
+            None => self.name.clone(),
+        }
+    }
+
+    /// The key of the one live request a thread address may have: the
+    /// project, the parent (or top level) and the name, by stable id.
+    pub fn address_key(&self) -> String {
+        format!(
+            "create_thread:{}:{}:{}",
+            self.project_id,
+            self.parent_thread_id.as_deref().unwrap_or("-"),
+            self.name
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateThreadModel {
+    pub backend: String,
+    pub model: String,
+}
+
+/// The opening message as filed, with the sender it is attributed to: the
+/// requesting run, so it reads as the agent's message, never the operator's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateThreadOpening {
+    pub content: String,
+    pub sender_run_id: Option<String>,
+    pub sender_name: String,
+}
+
+/// A `create_thread` card: the [`ActorFacts::document`] its component
+/// publishes, which is the frozen act and nothing that moves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateThreadFacts {
+    pub act: CreateThreadAct,
 }
 
 /// The facts a request kind's runner component publishes for its card, stored

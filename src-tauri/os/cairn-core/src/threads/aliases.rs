@@ -76,7 +76,7 @@ async fn scope_uri_conn(
 }
 
 /// The alias row `name` holds in a scope: its id and the thread it names.
-async fn alias_in_scope_conn(
+pub(crate) async fn alias_in_scope_conn(
     conn: &TrackedConnection,
     project_id: &str,
     parent_thread_id: Option<&str>,

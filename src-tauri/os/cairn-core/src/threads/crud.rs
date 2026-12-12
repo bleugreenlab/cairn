@@ -41,7 +41,7 @@ pub fn home_of(thread: &Thread) -> cairn_uri::ThreadHome {
 }
 
 /// The refusal for a child thread whose parent is closed.
-pub(super) fn closed_parent_refusal(parent: &str) -> String {
+pub(crate) fn closed_parent_refusal(parent: &str) -> String {
     format!(
         "thread '{parent}' is closed, so it takes no child threads: reopen it first. A child thread works inside its parent's charter, and closing a parent closes its children."
     )
@@ -194,7 +194,7 @@ pub async fn resolve_thread_model(
     resolve_model_for_project(orch, project_id.as_deref(), provider, requested)
 }
 
-fn resolve_model_for_project(
+pub(crate) fn resolve_model_for_project(
     orch: &crate::orchestrator::Orchestrator,
     project_id: Option<&str>,
     provider: Option<&str>,
@@ -219,7 +219,7 @@ fn resolve_model_for_project(
     Ok(resolved)
 }
 
-pub(super) async fn get_conn(
+pub(crate) async fn get_conn(
     conn: &cairn_db::storage::TrackedConnection,
     id: &str,
 ) -> DbResult<Option<Thread>> {
@@ -366,52 +366,68 @@ pub async fn create_with_admission(
     db: &LocalDb,
     mut input: CreateThread,
 ) -> Result<Thread, CairnError> {
-    let mut seat = None;
     if let Some(requested) = input.model.take() {
         let provider = Some(requested.backend.as_str()).filter(|backend| !backend.is_empty());
-        let resolved = resolve_model_for_project(
+        input.model = Some(resolve_model_for_project(
             orch,
             Some(&input.project_id),
             provider,
             requested.model.as_str(),
-        )?;
-        if crate::backends::resolved_backend_for_model(resolved.model.as_str()) != resolved.backend
-        {
-            seat = Some(resolved.clone());
-        }
-        input.model = Some(resolved);
+        )?);
     }
-    let thread = create(db, input).await?;
-    if let Some(selection) = seat {
-        let seated = match session_job_id(db, &thread.id).await? {
-            Some(job_id) => {
-                crate::execution::jobs::seat_job_selection(orch, &job_id, &selection).await
-            }
-            None => Err("the created thread has no session job".to_string()),
-        };
-        // A thread whose pin did not land would run its first turn on the
-        // provider its model's name implies, so it is not left behind.
-        if let Err(error) = seated {
-            // A thread created a moment ago has asked nothing, so no forward
-            // of its questions can be open.
-            if let Err(cleanup) = delete(
-                db,
-                orch.services.emitter.as_ref(),
-                &orch.process_state,
-                &thread.id,
-                &orch.anon_device_manager.device_id(),
-            )
-            .await
-            {
-                tracing::error!(thread_id = %thread.id, %cleanup, "failed to remove a thread whose model could not be seated");
-            }
-            return Err(CairnError::Internal(format!(
+    let host = prepare_host(orch, db, &input).await?;
+    create_prepared(
+        db,
+        input,
+        Birth {
+            host,
+            ..Birth::default()
+        },
+    )
+    .await
+}
+
+/// What a birth needs beyond the thread's own fields.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Birth {
+    /// The thread's id, when the caller fixes it so a retried birth reopens
+    /// the same private store; minted otherwise.
+    pub id: Option<String>,
+    /// Refuse a name that is another thread's former address instead of
+    /// taking it: a requested thread was shown to the operator as a new
+    /// address, never as a takeover (tenet 1527).
+    pub refuse_former_address: bool,
+    /// The host execution that pins an explicit provider, installed in the
+    /// birth transaction.
+    pub host: Option<crate::execution::jobs::PreparedHost>,
+}
+
+/// The host a new thread's explicit selection needs, when its model's name
+/// does not imply the provider: seated as its agent's pin, which every later
+/// turn resolves the provider from.
+pub(crate) async fn prepare_host(
+    orch: &crate::orchestrator::Orchestrator,
+    db: &LocalDb,
+    input: &CreateThread,
+) -> Result<Option<crate::execution::jobs::PreparedHost>, CairnError> {
+    let Some(selection) = input.model.as_ref() else {
+        return Ok(None);
+    };
+    if crate::backends::resolved_backend_for_model(selection.model.as_str()) == selection.backend {
+        return Ok(None);
+    }
+    let agent = super::resolve_thread_definition(input.definition.as_deref())
+        .map_err(CairnError::Internal)?
+        .agent;
+    crate::execution::jobs::prepare_thread_host(orch, db, &input.project_id, &agent, selection)
+        .await
+        .map(Some)
+        .map_err(|error| {
+            CairnError::Internal(format!(
                 "could not seat {}/{} as the new thread's model: {error}",
                 selection.backend, selection.model
-            )));
-        }
-    }
-    Ok(thread)
+            ))
+        })
 }
 
 /// Whether a creation request named `backend` itself, as its selection's
@@ -426,6 +442,11 @@ fn names_provider(provider: Option<&str>, requested: &str, backend: &str) -> boo
 }
 
 pub async fn create(db: &LocalDb, input: CreateThread) -> Result<Thread, CairnError> {
+    create_prepared(db, input, Birth::default()).await
+}
+
+/// The checks a creation passes before any state exists.
+pub(crate) fn validate_create(input: &CreateThread) -> Result<(), CairnError> {
     if let Some(name) = input.name.as_deref() {
         if input.parent_thread_id.is_some() {
             cairn_uri::thread_name::validate_child_thread_name(name)
@@ -442,114 +463,177 @@ pub async fn create(db: &LocalDb, input: CreateThread) -> Result<Thread, CairnEr
     if let Some(definition) = input.definition.as_deref() {
         super::resolve_thread_definition(Some(definition)).map_err(CairnError::Internal)?;
     }
+    Ok(())
+}
 
-    let id = ids::mint_child(&input.project_id);
-    let now = chrono::Utc::now().timestamp();
-    // A thread's starter record (`intent`, `journal`) is app-owned SQL, so its
-    // database is part of birth rather than lazy user state. Install it before establishing the
-    // first session; if the primary transaction fails, remove the unowned file.
-    let store_path = super::db_store::initialize_for_creation(&id, db.path())
+/// A thread's starter record (`intent`, `journal`) is app-owned SQL, so its
+/// database is part of birth rather than lazy user state: installed before the
+/// birth transaction establishes the first session. Opening an existing store
+/// is idempotent, so a birth retried under the same id reuses it.
+pub(crate) async fn prepare_store(
+    db: &LocalDb,
+    id: &str,
+) -> Result<std::path::PathBuf, CairnError> {
+    super::db_store::initialize_for_creation(id, db.path())
         .await
-        .map_err(CairnError::Internal)?;
+        .map_err(CairnError::Internal)
+}
+
+/// Remove the store of a birth whose transaction did not commit; it confers
+/// no address, so it belongs to nothing.
+pub(crate) async fn discard_store(id: &str, store_path: &std::path::Path) {
+    if let Err(cleanup_error) = super::db_store::remove_path(store_path).await {
+        tracing::error!(thread_id = %id, %cleanup_error, "failed to remove database for rolled-back thread creation");
+    }
+}
+
+pub(crate) async fn create_prepared(
+    db: &LocalDb,
+    input: CreateThread,
+    birth: Birth,
+) -> Result<Thread, CairnError> {
+    validate_create(&input)?;
+    let id = birth
+        .id
+        .clone()
+        .unwrap_or_else(|| ids::mint_child(&input.project_id));
+    let now = chrono::Utc::now().timestamp();
+    let store_path = prepare_store(db, &id).await?;
     let created = db
         .write(|conn| {
             let input = input.clone();
             let id = id.clone();
-            Box::pin(async move {
-                // Resolving the name inside the transaction is what makes a
-                // placeholder durable rather than optimistic: the counter moves,
-                // the row is inserted, and its session is established together,
-                // or none of it happened.
-                let allocated = input.name.is_none();
-                let name = match input.name.clone() {
-                    Some(name) => name,
-                    None => allocate_placeholder_name(conn, &input.project_id, now).await?,
-                };
-                if let Some(parent_id) = input.parent_thread_id.as_deref() {
-                    let parent = get_conn(conn, parent_id)
-                        .await?
-                        .ok_or_else(|| DbError::Row("the parent thread does not exist".into()))?;
-                    if parent.project_id != input.project_id {
-                        return Err(DbError::Row(
-                            "a child thread lives in its parent's project".into(),
-                        ));
-                    }
-                    if parent.parent_thread_id.is_some() {
-                        return Err(DbError::Row(format!(
-                            "thread '{}' is itself a child thread, and child threads are one level deep: it cannot have child threads of its own",
-                            home_of(&parent).path()
-                        )));
-                    }
-                    if !parent.status.is_active() {
-                        return Err(DbError::Row(closed_parent_refusal(&parent.name)));
-                    }
-                    touch_hierarchy_conn(conn, parent_id).await?;
-                }
-                // A name that is another thread's former address is taken
-                // under the same rule as a rename takes it (tenet 1517).
-                super::aliases::claim_name_conn(
-                    conn,
-                    &input.project_id,
-                    input.parent_thread_id.as_deref(),
-                    &name,
-                    &id,
-                )
-                .await?;
-                conn.execute(
-                    "INSERT INTO threads
-                 (id, project_id, name, jurisdiction, definition,
-                  created_at, updated_at, parent_thread_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
-                    params![
-                        id.as_str(),
-                        input.project_id.as_str(),
-                        name.as_str(),
-                        input.jurisdiction,
-                        input.definition,
-                        now,
-                        input.parent_thread_id.as_deref()
-                    ],
-                )
-                .await
-                .map_err(|error| {
-                    let message = error.to_string().to_ascii_lowercase();
-                    if message.contains("unique") && allocated {
-                        // The scan above and the unique index disagreed, which
-                        // no ordinary retry produces. Say so distinctly rather
-                        // than reporting a name the caller never chose, and
-                        // never paper over it with a random suffix.
-                        DbError::Row(format!(
-                            "allocated thread placeholder collided with an existing name: {name}"
-                        ))
-                    } else if message.contains("unique") && input.parent_thread_id.is_some() {
-                        DbError::Row(format!("its parent already has a child thread named {name}"))
-                    } else if message.contains("unique") {
-                        DbError::Row(format!("thread name already exists in project: {name}"))
-                    } else {
-                        error.into()
-                    }
-                })?;
-                let thread = get_conn(conn, &id)
-                    .await?
-                    .ok_or_else(|| DbError::Row("created thread was not found".into()))?;
-                // The session is part of the creation contract: composed into
-                // this same transaction so the row and its session commit or
-                // roll back together — a durable named thread with no job
-                // would be deaf, and its taken name would make a retry fail.
-                super::ensure_thread_session_conn(conn, &id, input.model.as_ref()).await?;
-                Ok(thread)
-            })
+            let birth = birth.clone();
+            Box::pin(async move { birth_conn(conn, &input, &id, now, &birth).await })
         })
         .await;
     match created {
         Ok(thread) => Ok(thread),
         Err(error) => {
-            if let Err(cleanup_error) = super::db_store::remove_path(&store_path).await {
-                tracing::error!(thread_id = %id, %cleanup_error, "failed to remove database for rolled-back thread creation");
-            }
+            discard_store(&id, &store_path).await;
             Err(CairnError::from(error))
         }
     }
+}
+
+/// The one thread birth, inside the caller's transaction: the row, its name
+/// and parent checks, its address, its session, and the model pin, together
+/// or not at all. Direct creation and an accepted `create_thread` request
+/// both land here; the request composes its settled report into the same
+/// transaction.
+pub(crate) async fn birth_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    input: &CreateThread,
+    id: &str,
+    now: i64,
+    birth: &Birth,
+) -> DbResult<Thread> {
+    // Resolving the name inside the transaction is what makes a
+    // placeholder durable rather than optimistic: the counter moves,
+    // the row is inserted, and its session is established together,
+    // or none of it happened.
+    let allocated = input.name.is_none();
+    let name = match input.name.clone() {
+        Some(name) => name,
+        None => allocate_placeholder_name(conn, &input.project_id, now).await?,
+    };
+    if let Some(parent_id) = input.parent_thread_id.as_deref() {
+        let parent = get_conn(conn, parent_id)
+            .await?
+            .ok_or_else(|| DbError::Row("the parent thread does not exist".into()))?;
+        if parent.project_id != input.project_id {
+            return Err(DbError::Row(
+                "a child thread lives in its parent's project".into(),
+            ));
+        }
+        if parent.parent_thread_id.is_some() {
+            return Err(DbError::Row(format!(
+                            "thread '{}' is itself a child thread, and child threads are one level deep: it cannot have child threads of its own",
+                            home_of(&parent).path()
+                        )));
+        }
+        if !parent.status.is_active() {
+            return Err(DbError::Row(closed_parent_refusal(&parent.name)));
+        }
+        touch_hierarchy_conn(conn, parent_id).await?;
+    }
+    if birth.refuse_former_address {
+        if let Some((_, holder)) = super::aliases::alias_in_scope_conn(
+            conn,
+            &input.project_id,
+            input.parent_thread_id.as_deref(),
+            &name,
+        )
+        .await?
+        {
+            let former_of = match cairn_db::lineage::home_for_thread_conn(conn, &holder).await? {
+                Some((key, home)) => cairn_uri::build_thread_uri(&key, &home),
+                None => format!("thread {holder}"),
+            };
+            return Err(DbError::Row(format!(
+                            "{name} is now a former address of {former_of}, so it still resolves to that thread; the requested thread was never shown as taking it over"
+                        )));
+        }
+    }
+    // A name that is another thread's former address is taken
+    // under the same rule as a rename takes it (tenet 1517).
+    super::aliases::claim_name_conn(
+        conn,
+        &input.project_id,
+        input.parent_thread_id.as_deref(),
+        &name,
+        id,
+    )
+    .await?;
+    conn.execute(
+        "INSERT INTO threads
+                 (id, project_id, name, jurisdiction, definition,
+                  created_at, updated_at, parent_thread_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
+        params![
+            id,
+            input.project_id.as_str(),
+            name.as_str(),
+            input.jurisdiction.clone(),
+            input.definition.clone(),
+            now,
+            input.parent_thread_id.as_deref()
+        ],
+    )
+    .await
+    .map_err(|error| {
+        let message = error.to_string().to_ascii_lowercase();
+        if message.contains("unique") && allocated {
+            // The scan above and the unique index disagreed, which
+            // no ordinary retry produces. Say so distinctly rather
+            // than reporting a name the caller never chose, and
+            // never paper over it with a random suffix.
+            DbError::Row(format!(
+                "allocated thread placeholder collided with an existing name: {name}"
+            ))
+        } else if message.contains("unique") && input.parent_thread_id.is_some() {
+            DbError::Row(format!(
+                "its parent already has a child thread named {name}"
+            ))
+        } else if message.contains("unique") {
+            DbError::Row(format!("thread name already exists in project: {name}"))
+        } else {
+            error.into()
+        }
+    })?;
+    let thread = get_conn(conn, id)
+        .await?
+        .ok_or_else(|| DbError::Row("created thread was not found".into()))?;
+    // The session is part of the creation contract: composed into
+    // this same transaction so the row and its session commit or
+    // roll back together — a durable named thread with no job
+    // would be deaf, and its taken name would make a retry fail.
+    let job_id = super::ensure_thread_session_conn(conn, id, input.model.as_ref()).await?;
+    if let Some(host) = &birth.host {
+        crate::execution::jobs::install_prepared_host_conn(conn, host, &job_id, &input.project_id)
+            .await?;
+    }
+    Ok(thread)
 }
 
 /// The one write that edits a thread: its name, jurisdiction, definition,

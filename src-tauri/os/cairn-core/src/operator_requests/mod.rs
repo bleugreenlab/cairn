@@ -7,6 +7,7 @@
 
 pub(crate) mod carry;
 pub(crate) mod chain;
+pub mod create_thread;
 pub(crate) mod delivery;
 pub mod fenced_command;
 pub mod registry;
@@ -550,6 +551,9 @@ pub(crate) async fn file_for(
     input: FileOperatorRequest,
     answered_by_call: bool,
 ) -> Result<FiledOperatorRequest, String> {
+    if input.kind == RequestKind::CreateThread {
+        return Err("A thread is requested by appending {name, jurisdiction} to the threads collection it would live in (cairn://p/PROJECT/threads, or a parent thread's cairn:~/threads), which checks who may ask and files the request; it is not filed here.".into());
+    }
     let adapter = consumer(orch, input.kind).await?;
     let Origin {
         uri: origin_uri,
@@ -724,6 +728,7 @@ pub(crate) async fn file_for(
                 json!({"slot":slot}),
             )
         }
+        RequestKind::CreateThread => unreachable!("refused at the top of file_for"),
     };
     // Filing identity describes what was asked, not the moving source state
     // that resolved its fixed minimum. A redelivery must preserve that minimum.
@@ -1390,6 +1395,14 @@ async fn check_snapshot(
         }
         RequestKind::SecretSlot => {
             return Err("A secret_slot card is answered only by its supply".into());
+        }
+        RequestKind::CreateThread => {
+            if acceptance.target != request.target
+                || create_thread::decode_act(acceptance.target.as_deref())?.address_key()
+                    != request.target_identity
+            {
+                return Err("The displayed act differs from the request's frozen act".into());
+            }
         }
     }
     adapter.validate_snapshot(orch, acceptance).await

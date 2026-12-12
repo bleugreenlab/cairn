@@ -69,6 +69,78 @@ pub(crate) async fn section(db: &LocalDb, thread_id: &str) -> String {
     }
 }
 
+/// The threads this thread has asked the operator for that do not exist yet
+/// (tenet 1527): a section beside the child list, never inside it, read from
+/// the request records themselves. Empty when there are none.
+pub(crate) async fn requested_section(db: &LocalDb, thread_id: &str) -> String {
+    use cairn_common::requests::{RequestFilter, RequestKind, RequestState};
+    let id = thread_id.to_string();
+    let home = db
+        .read(move |conn| {
+            let id = id.clone();
+            Box::pin(async move { cairn_db::lineage::home_for_thread_conn(conn, &id).await })
+        })
+        .await;
+    let Ok(Some((project, home))) = home else {
+        return String::new();
+    };
+    let origin = cairn_uri::build_thread_uri(&project, &home);
+    let mut lines = Vec::new();
+    for status in [
+        RequestState::Open,
+        RequestState::Accepted,
+        RequestState::Acting,
+    ] {
+        let Ok(requests) = cairn_db::storage::requests::list_requests(
+            db,
+            cairn_core::authorization::WORKSPACE_ID,
+            &RequestFilter {
+                status: Some(status),
+                kind: Some(RequestKind::CreateThread),
+                requester: Some(origin.clone()),
+                ..Default::default()
+            },
+            Some(50),
+        )
+        .await
+        else {
+            continue;
+        };
+        for request in requests {
+            let Ok(act) =
+                cairn_core::operator_requests::create_thread::decode_act(request.target.as_deref())
+            else {
+                continue;
+            };
+            let asked = chrono::DateTime::from_timestamp(request.created_at, 0)
+                .map(|at| at.format("%Y-%m-%d %H:%M UTC").to_string())
+                .unwrap_or_default();
+            let state = match status {
+                RequestState::Open => "with the operator",
+                _ => "accepted, being created",
+            };
+            lines.push((
+                request.created_at,
+                format!(
+                    "- `{}` · requested {asked} · {} · {state}\n",
+                    act.name, request.uri
+                ),
+            ));
+        }
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    lines.sort();
+    let mut out = String::from(
+        "\n## Requested threads\n\n_These threads do not exist yet; each request is with the operator, and its verdict will wake you._\n\n",
+    );
+    for (_, line) in lines {
+        out.push_str(&line);
+    }
+    out
+}
+
 enum Place {
     Child {
         child_uri: String,
@@ -191,7 +263,7 @@ async fn load(
 async fn parent_section(uri: &str, open: Vec<Child>, closed: i64) -> String {
     let mut out = format!(
         "\n## Child threads\n\n\
-         _Each works inside your charter and reports to you: its headlines and questions come here, not to the operator. A new question wakes you with a message; headlines never do. Below are each child's unread headlines, oldest first: once read, patch the child's `db/headlines` with `{{seen:{{through:N}}}}` (N the last one you read), which is your cursor alone and lets the oldest read lines give way at the child's ten-line cap. Answer a child's question at its address, or, if it needs the operator, ask your own question with `source:\"<its address>\"`; steer a child by appending `{{content}}` to it; create one by appending `{{name, jurisdiction}}` to {uri}/threads; close one by patching it with `{{status:\"closed\"}}`._\n\n"
+         _Each works inside your charter and reports to you: its headlines and questions come here, not to the operator. A new question wakes you with a message; headlines never do. Below are each child's unread headlines, oldest first: once read, patch the child's `db/headlines` with `{{seen:{{through:N}}}}` (N the last one you read), which is your cursor alone and lets the oldest read lines give way at the child's ten-line cap. Answer a child's question at its address, or, if it needs the operator, ask your own question with `source:\"<its address>\"`; steer a child by appending `{{content}}` to it; ask for a new one by appending `{{name, jurisdiction}}` to {uri}/threads, which files a request: the thread does not exist yet, the request is with the operator, and the verdict will wake you; close one by patching it with `{{status:\"closed\"}}`._\n\n"
     );
     if open.is_empty() {
         out.push_str("_No open child threads._\n");

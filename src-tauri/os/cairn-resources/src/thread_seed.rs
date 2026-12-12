@@ -204,7 +204,11 @@ pub(crate) async fn compose_thread_seed_with_policy(
     // The thread's own store is a second database, opened and counted after
     // every main read has released.
     let place = match thread_id.as_deref() {
-        Some(id) => crate::child_threads::section(db, id).await,
+        Some(id) => format!(
+            "{}{}",
+            crate::child_threads::section(db, id).await,
+            crate::child_threads::requested_section(db, id).await
+        ),
         None => String::new(),
     };
     let store = format!(

@@ -235,6 +235,7 @@ async fn moves_that_cannot_be_carried_out_are_refused_and_change_nothing() {
     )
     .await
     .unwrap();
+    cairn_core::operator_requests::create_thread::testing::accept_newest(orch).await;
     as_operator(
         orch,
         &patch(&format!("{PARENT}/archive"), json!({"status": "closed"})),
@@ -335,6 +336,7 @@ async fn only_the_operator_or_the_childs_own_parent_moves_it() {
     )
     .await
     .unwrap();
+    cairn_core::operator_requests::create_thread::testing::accept_newest(orch).await;
     let sibling = cairn_core::threads::ensure_thread_session(
         &orch.db.local,
         &text(

@@ -25,7 +25,8 @@ pub(super) struct Tree {
 }
 
 /// A parent `execution` with a live session run, and its child `latency`
-/// created by that run, with a live session run `run-latency`.
+/// asked for by that run and accepted by the operator (tenet 1527), with a
+/// live session run `run-latency`.
 pub(super) async fn tree() -> Tree {
     let orch = seeded_orch().await;
     seed_running_node(&orch).await;
@@ -49,6 +50,7 @@ pub(super) async fn tree() -> Tree {
     )
     .await
     .unwrap();
+    cairn_core::operator_requests::create_thread::testing::accept_newest(&orch).await;
     let child_id = orch
         .db
         .local

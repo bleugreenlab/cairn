@@ -442,6 +442,108 @@ pub(crate) async fn seat_job_selection_conn(
     Ok(())
 }
 
+/// A new thread's host execution with its explicit selection pinned, built
+/// before the thread's birth transaction so the birth can install it with the
+/// session ([`install_prepared_host_conn`]). A thread whose model's provider its
+/// name does not imply then never exists without its pin, not even for an
+/// instant a first turn could resolve the wrong provider in.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedHost {
+    snapshot: ExecutionSnapshot,
+    agent_id: String,
+    selection: crate::models::ModelSelection,
+}
+
+/// Read the agent files and shared skill prompts a host needs: the part of
+/// [`create_host_execution`] that cannot run inside a database transaction.
+pub(crate) async fn prepare_thread_host(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    project_id: &str,
+    agent_id: &str,
+    selection: &crate::models::ModelSelection,
+) -> Result<PreparedHost, String> {
+    let roots = orch.library_roots_async(Some(project_id)).await?;
+    let agent = resolve_host_agent(
+        &roots,
+        agent_id,
+        Some(selection.model.as_str()),
+        Some(selection),
+    )?;
+    let skills = host_skill_snapshots(&roots, &agent);
+    let mut agents = HashMap::new();
+    agents.insert(agent_id.to_string(), agent);
+    let now = chrono::Utc::now().timestamp();
+    let mut snapshot = ExecutionSnapshot {
+        continuity: Default::default(),
+        recipe: crate::models::RecipeSnapshot {
+            // Named for its job at install, once the birth has minted it.
+            id: String::new(),
+            name: "Session Host".to_string(),
+            description: Some("Passive host execution for a job that owns no recipe".to_string()),
+            trigger: crate::models::RecipeTrigger::Manual,
+            nodes: vec![],
+            edges: vec![],
+        },
+        agents,
+        skills,
+        trigger_context: crate::models::TriggerContext {
+            issue_id: None,
+            project_id: project_id.to_string(),
+            trigger_type: crate::models::TriggerType::Manual,
+            event_payload: None,
+            initiated_via: None,
+        },
+        inline_delegated_packets: vec![],
+        branch_target: Default::default(),
+        created_at: now,
+    };
+    crate::storage::skill_prompts::share_skill_prompts(db, &mut snapshot)
+        .await
+        .map_err(|e| db_error("Failed to store skill prompts", e))?;
+    Ok(PreparedHost {
+        snapshot,
+        agent_id: agent_id.to_string(),
+        selection: selection.clone(),
+    })
+}
+
+/// Install a prepared host for a thread session job created in the same
+/// transaction, and seat its selection through the one pin writer
+/// ([`seat_job_selection_conn`]).
+pub(crate) async fn install_prepared_host_conn(
+    conn: &crate::storage::TrackedConnection,
+    host: &PreparedHost,
+    job_id: &str,
+    project_id: &str,
+) -> crate::storage::DbResult<String> {
+    let mut snapshot = host.snapshot.clone();
+    snapshot.recipe.id = format!("host-{job_id}");
+    let json = snapshot.to_json().map_err(crate::storage::DbError::Row)?;
+    let execution_id = ids::mint_child(job_id);
+    conn.execute(
+        "INSERT INTO executions (
+            id, recipe_id, issue_id, project_id, status, started_at,
+            completed_at, snapshot, seq, initiator_sub, initiator_org_id, triggered_by
+         ) VALUES (?1, ?2, NULL, ?3, 'running', ?4, NULL, ?5, NULL, NULL, NULL, 'manual')",
+        (
+            execution_id.as_str(),
+            snapshot.recipe.id.as_str(),
+            project_id,
+            snapshot.created_at as i32,
+            json.as_str(),
+        ),
+    )
+    .await?;
+    conn.execute(
+        "UPDATE jobs SET execution_id = ?1 WHERE id = ?2",
+        (execution_id.as_str(), job_id),
+    )
+    .await?;
+    seat_job_selection_conn(conn, &execution_id, job_id, &host.agent_id, &host.selection).await?;
+    Ok(execution_id)
+}
+
 /// Create the passive host execution for a job that owns no recipe, seeded with
 /// the job's own agent, and point the job at it.
 ///

@@ -1383,7 +1383,9 @@ mod tests {
                 .unwrap(),
             principal
         );
-        super::super::dispatch::dispatch_resource_change(
+        // A project is born with its general thread, so an agent's create is
+        // refused at the door; the operator's own creation carries on below.
+        let refused = super::super::dispatch::dispatch_resource_change(
             orch,
             &request,
             0,
@@ -1395,7 +1397,16 @@ mod tests {
             false,
         )
         .await
-        .unwrap();
+        .unwrap_err();
+        assert!(
+            refused.error.contains("only the operator does"),
+            "{}",
+            refused.error
+        );
+        assert!(resolve_project(orch, "added").await.is_err());
+        apply_projects_create(orch, &payload, false, Some(&principal))
+            .await
+            .unwrap();
         let layer = cairn_config::library::trust::project_layer(&repo);
         assert_eq!(layer.key, "added");
         assert!(!layer.trust.is_trusted());

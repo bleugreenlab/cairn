@@ -126,7 +126,7 @@ pub async fn append_thread_message(
         ThreadSender::Operator { .. } | ThreadSender::Unverified => Some(None),
         _ => None,
     };
-    let message = if let Some(author) = operator_author {
+    let message_id = if let Some(author) = operator_author {
         crate::messages::db::insert_operator_thread_message(
             db,
             thread_id,
@@ -136,6 +136,7 @@ pub async fn append_thread_message(
             author,
         )
         .await?
+        .id
     } else {
         crate::messages::db::insert_message_stamped(
             db,
@@ -146,13 +147,14 @@ pub async fn append_thread_message(
             content,
             sender.client_stamp(),
         )?
+        .id
     };
     use crate::orchestrator::wakes::{WakeDelivery, WakeEvent, WakeSource};
     // Only the operator's own word gets a user wake, which marks its turn as
     // the operator's; everything else is a peer wake.
     let (source, detail_uri) = match sender {
         ThreadSender::Operator { .. } | ThreadSender::AuthenticatedOperator { .. } => {
-            (WakeSource::User, Some(message.id.clone()))
+            (WakeSource::User, Some(message_id.clone()))
         }
         ThreadSender::Peer { run_id, .. } => (
             WakeSource::Peer {
@@ -188,7 +190,7 @@ pub async fn append_thread_message(
                 // The operator's message is named by its user wake; one nobody
                 // verified rides a peer wake and is named here instead.
                 input_message_id: matches!(sender, ThreadSender::Unverified)
-                    .then(|| message.id.clone()),
+                    .then(|| message_id.clone()),
             },
             urgency,
             muted: crate::orchestrator::wakes::MutedDelivery::Drop,
@@ -202,7 +204,7 @@ pub async fn append_thread_message(
     );
     let thread_change = crate::notify::thread_db_change_for_id(db, thread_id, "update").await;
     let _ = orch.services.emitter.emit("db-change", thread_change);
-    Ok(message.id)
+    Ok(message_id)
 }
 
 /// Look up the most recent run id for a job. Used by callers that have a job
@@ -1099,6 +1101,65 @@ pub(crate) async fn insert_system_direct_push_once_conn(
     )
     .await?;
     Ok((message_id, wake, true))
+}
+
+/// A requested thread's opening message, handed to the new thread's session
+/// inside the birth transaction as a direct from the run that asked (so it is
+/// the agent's message, never the operator's) with its queued push. Keyed by
+/// the birth: written once with the thread or not at all, and the session's
+/// first turn takes it from the push queue once, however often anything
+/// afterwards nudges the session.
+pub(crate) async fn insert_opening_push_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    recipient_job_id: &str,
+    thread_id: &str,
+    opening: &cairn_common::requests::CreateThreadOpening,
+) -> Result<(), DbError> {
+    use crate::orchestrator::attention_push::Boundary;
+    let now = chrono::Utc::now().timestamp();
+    let key = format!("thread-opening:{thread_id}");
+    let message_id = system_direct_once_message_id(&key);
+    let wake = direct_wake_for_urgency(DeliveryUrgency::Steer);
+    let mut direct = cairn_attention::direct::NewDirect::system_to_one(
+        &message_id,
+        &opening.sender_name,
+        &opening.content,
+        DeliveryUrgency::Steer,
+        recipient_job_id,
+        None,
+        wake,
+        now,
+        crate::execution::jobs::WakeCause::Addressed,
+    );
+    direct.sender_run_id = opening.sender_run_id.clone();
+    let inserted = cairn_attention::direct::insert_direct_message_conn(
+        conn,
+        &direct,
+        cairn_attention::direct::OnExisting::Ignore,
+    )
+    .await?;
+    if !inserted {
+        return Ok(());
+    }
+    let content_ref = node_uri_for_job_conn(conn, recipient_job_id)
+        .await?
+        .unwrap_or_else(|| recipient_job_id.to_string());
+    conn.execute(
+        "INSERT INTO attention_pushes
+           (id, recipient, content_ref, wake, boundary, key, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            uuid::Uuid::new_v4().to_string(),
+            recipient_job_id,
+            content_ref.as_str(),
+            wake.as_str(),
+            Boundary::Event.as_str(),
+            system_direct_once_push_key(&key),
+            now
+        ],
+    )
+    .await?;
+    Ok(())
 }
 
 /// Create a `direct:{message_id}` attention push so a system-originated direct

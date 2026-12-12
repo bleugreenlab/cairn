@@ -36,5 +36,5 @@ pub fn top_level_section() -> &'static str {
      - Your headlines are read by the operator. Write them for him; his cursor on them is the one your Headlines section shows.\n\
      - A question you ask is asked of the operator, and a failed turn of yours is his to see.\n\
      - A claim to `cairn://operator` and a tenet you append to `cairn:@/tenets` reach him directly.\n\
-     - You may create child threads of your own by appending `{name, jurisdiction}` to your `threads` collection.\n"
+     - You may ask for child threads of your own by appending `{name, jurisdiction}` to your `threads` collection; the operator approves each.\n"
 }

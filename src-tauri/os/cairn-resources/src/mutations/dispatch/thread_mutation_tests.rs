@@ -60,16 +60,20 @@ async fn agent_thread_mutations_emit_scoped_db_changes_and_dry_runs_stay_silent(
     assert_eq!(transitions[1]["previousHome"]["name"], "north-star");
     assert_eq!(transitions[1]["name"], "planning-board");
 
-    let create = ChangeItem {
-        target: "cairn://p/prj/threads".into(),
-        mode: ChangeMode::Append,
-        payload: Some(serde_json::json!({ "name": "planning" })),
-    };
-    apply(&orch, &create).await.unwrap();
-    let created = emitter.events_named("db-change");
-    assert_eq!(created.len(), 3);
-    assert_eq!(created[2]["action"], "insert");
-    assert_eq!(created[2]["name"], "planning");
+    // The operator's own creation; an agent's append files a request.
+    cairn_core::threads::crud::create(
+        &orch.db.local,
+        CreateThread {
+            parent_thread_id: None,
+            project_id: "p".into(),
+            name: Some("planning".into()),
+            jurisdiction: None,
+            definition: None,
+            model: None,
+        },
+    )
+    .await
+    .unwrap();
 
     let delete = ChangeItem {
         target: "cairn://p/prj/planning".into(),
@@ -78,9 +82,9 @@ async fn agent_thread_mutations_emit_scoped_db_changes_and_dry_runs_stay_silent(
     };
     apply(&orch, &delete).await.unwrap();
     let deleted = emitter.events_named("db-change");
-    assert_eq!(deleted.len(), 4);
-    assert_eq!(deleted[3]["action"], "delete");
-    assert_eq!(deleted[3]["name"], "planning");
+    assert_eq!(deleted.len(), 3);
+    assert_eq!(deleted[2]["action"], "delete");
+    assert_eq!(deleted[2]["name"], "planning");
 }
 
 /// A parent rename moves each child's derived address, closed children
@@ -205,7 +209,13 @@ async fn thread_creation_resource_refuses_a_bad_model_without_persisting() {
     ] {
         let mut payload = selection.as_object().unwrap().clone();
         payload.insert("name".into(), serde_json::json!("refused"));
-        let item = thread_creation(serde_json::Value::Object(payload));
+        payload.insert("jurisdiction".into(), serde_json::json!("A charter"));
+        // Refused while freezing the ask, before any request is filed.
+        let item = ChangeItem {
+            target: "cairn://p/prj/threads".into(),
+            mode: ChangeMode::Append,
+            payload: Some(serde_json::Value::Object(payload)),
+        };
         let refusal = apply(&orch, &item).await.unwrap_err();
         assert!(refusal.error.contains(expected), "{}", refusal.error);
         assert!(cairn_core::threads::crud::list(&orch.db.local, "p")
@@ -228,18 +238,40 @@ async fn thread_creation_resource_refuses_a_bad_model_without_persisting() {
     }
 }
 
-fn thread_creation(payload: serde_json::Value) -> ChangeItem {
-    ChangeItem {
-        target: "cairn://p/prj/threads".into(),
-        mode: ChangeMode::Append,
-        payload: Some(payload),
-    }
+/// The operator's direct creation of top-level `name` on `model`, a bare name
+/// or a `{backend, model}` pair as the app sends it.
+async fn admit(orch: &Orchestrator, name: &str, model: serde_json::Value) -> Result<(), String> {
+    let selection = match &model {
+        serde_json::Value::String(bare) => {
+            cairn_core::models::ModelSelection::new("", cairn_core::models::Model::new(bare))
+        }
+        pair => cairn_core::models::ModelSelection::new(
+            pair["backend"].as_str().unwrap(),
+            cairn_core::models::Model::new(pair["model"].as_str().unwrap()),
+        ),
+    };
+    cairn_core::threads::crud::create_with_admission(
+        orch,
+        &orch.db.local,
+        CreateThread {
+            parent_thread_id: None,
+            project_id: "p".into(),
+            name: Some(name.into()),
+            jurisdiction: None,
+            definition: None,
+            model: Some(selection),
+        },
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| error.to_string())
 }
 
 /// Tenet 1472 at thread creation: an Antigravity model is reached by naming
 /// its provider, and the provider outlives the name-only `jobs.model` because
-/// it is seated in the thread's host snapshot, which every turn resolves from.
-/// A bare Gemini name is refused rather than placed by its spelling.
+/// it is seated in the thread's host snapshot, which every turn resolves from,
+/// installed in the birth transaction itself. A bare Gemini name is refused
+/// rather than placed by its spelling.
 #[tokio::test(flavor = "multi_thread")]
 async fn thread_creation_resource_seats_an_antigravity_selection() {
     let (orch, _emitter) = seeded_orch_with_emitter().await;
@@ -264,13 +296,8 @@ async fn thread_creation_resource_seats_an_antigravity_selection() {
         serde_json::json!({"backend": "claude", "model": "gemini-4-neon"}),
         serde_json::json!({"backend": "claude", "model": "gemini-4-neon-high"}),
     ] {
-        let refused = apply(
-            &orch,
-            &thread_creation(serde_json::json!({"name": "bare", "model": bare})),
-        )
-        .await
-        .unwrap_err();
-        assert!(refused.error.contains("gemini-4-neon"), "{}", refused.error);
+        let refused = admit(&orch, "bare", bare).await.unwrap_err();
+        assert!(refused.contains("gemini-4-neon"), "{refused}");
     }
     assert!(
         cairn_core::threads::crud::list(&orch.db.local, "p")
@@ -280,12 +307,10 @@ async fn thread_creation_resource_seats_an_antigravity_selection() {
         "a refused bare name allocates nothing"
     );
 
-    apply(
+    admit(
         &orch,
-        &thread_creation(serde_json::json!({
-            "name": "neon",
-            "model": {"backend": "agy", "model": "gemini-4-neon"},
-        })),
+        "neon",
+        serde_json::json!({"backend": "agy", "model": "gemini-4-neon"}),
     )
     .await
     .unwrap();

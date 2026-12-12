@@ -84,6 +84,16 @@ pub(super) async fn dispatch(
         }
         (CairnResource::Projects, ChangeMode::Create) => {
             let payload = payload()?;
+            // A project is born with its general thread, and a thread exists
+            // only by the operator's act (tenet 1527). A resource write proves
+            // the operator only when the verified desktop makes it.
+            if !dry_run && !request.is_desktop_operator() {
+                return Err(build_failure(
+                    index,
+                    item,
+                    "Creating a project brings its general thread into existence, which only the operator does: the operator adds a project in the app. Nothing was created.",
+                ));
+            }
             let source = super::super::projects::creation_config_source(payload)
                 .map_err(|error| build_failure(index, item, error))?;
             let principal = if !dry_run

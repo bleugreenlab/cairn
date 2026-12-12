@@ -62,6 +62,12 @@ fn candidate(orch: &Orchestrator, attempt: &RequestAttempt) -> Result<(), String
     if accepted.kind == RequestKind::SecretSlot {
         return Err("a secret_slot supply is its own effect; there is nothing to carry".into());
     }
+    // Its birth commits with its report, so an unclaimed acceptance is
+    // dispatched as it stands and a claimed one is finished by its own
+    // recovery under the same claim: neither needs a new attempt.
+    if accepted.kind == RequestKind::CreateThread {
+        return Err("a create_thread acceptance is dispatched or recovered by its own consumer, never carried".into());
+    }
     // A claimed action may already have started its publication under this
     // attempt's key; a carry's new attempt would start another.
     let action = accepted

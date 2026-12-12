@@ -144,6 +144,10 @@ async fn deliver(orch: &Orchestrator, intent: &RequestOutbox) -> Result<(), Stri
             };
             super::chain::process(orch, payload_str(intent, "parent_attempt_id")?, ordinal).await
         }
+        "thread_birth" => {
+            // Delivered until acknowledged; every step is safe to repeat.
+            super::create_thread::deliver_birth(orch, &intent.payload).await
+        }
         other => Err(format!("unknown request outbox kind '{other}'")),
     }
 }

@@ -121,11 +121,13 @@ pub enum FactField {
     SlotMcp,
     SlotNextGeneration,
     SlotSuggestedImport,
+    // create_thread
+    ThreadAct,
 }
 
 impl FactField {
     /// Every field, in declaration order.
-    pub const ALL: [FactField; 42] = [
+    pub const ALL: [FactField; 43] = [
         FactField::Availability,
         FactField::UnknownField,
         FactField::Requesters,
@@ -168,6 +170,7 @@ impl FactField {
         FactField::SlotMcp,
         FactField::SlotNextGeneration,
         FactField::SlotSuggestedImport,
+        FactField::ThreadAct,
     ];
 
     /// The ruling. Exhaustive, so a new field has none until one is written.
@@ -178,7 +181,9 @@ impl FactField {
             // frozen target (`secret_slot::TARGET_KEYS`): the card prints its
             // path, and it comes from an untrusted requester, so a difference
             // can only be an integrity failure, never a rebind.
-            FrozenAct | DrainTarget | SlotSuggestedImport => Class::Frozen,
+            // A requested thread is its frozen act: name, parent, charter and
+            // options, all from the requester.
+            FrozenAct | DrainTarget | SlotSuggestedImport | ThreadAct => Class::Frozen,
             // The act is frozen to the device, so a second press cannot help.
             ExecutorDevice => Class::Unacceptable,
             Availability | UnknownField | CredentialFloor | Interpreter | SandboxMode => {
@@ -253,6 +258,7 @@ impl FactField {
             SlotMcp => "MCP server configuration",
             SlotNextGeneration => "next generation",
             SlotSuggestedImport => "suggested import",
+            ThreadAct => "the requested thread",
         }
     }
 }
@@ -451,7 +457,28 @@ fn actor_facts<W: Walk>(w: &mut W, kind: RequestKind, shown: &ActorFacts, curren
         RequestKind::LiftDrain => drain_document(w, document, &current.document),
         RequestKind::Rebuild => rebuild_document(w, document, &current.document),
         RequestKind::SecretSlot => slot_document(w, document, &current.document),
+        RequestKind::CreateThread => thread_document(w, document, &current.document),
     }
+}
+
+/// A requested thread's card is its frozen act, so any difference at all is
+/// an integrity failure; whether the act can still be performed is the
+/// availability the walk compares first.
+fn thread_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
+    let (Ok(from), Ok(to)) = (
+        super::CreateThreadFacts::deserialize(shown),
+        super::CreateThreadFacts::deserialize(current),
+    ) else {
+        w.json(
+            FactField::UnknownField,
+            "document",
+            Some(shown),
+            Some(current),
+        );
+        return;
+    };
+    let super::CreateThreadFacts { act } = &from;
+    w.typed(FactField::ThreadAct, "document.act", act, &to.act);
 }
 
 fn fenced_acceptance<W: Walk>(
@@ -1495,7 +1522,8 @@ mod tests {
             | SlotPresence
             | SlotMcp
             | SlotNextGeneration
-            | SlotSuggestedImport => ordinal(field) < FactField::ALL.len(),
+            | SlotSuggestedImport
+            | ThreadAct => ordinal(field) < FactField::ALL.len(),
         }
     }
 

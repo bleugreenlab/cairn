@@ -173,6 +173,9 @@ pub fn filed_reply(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -> 
                     "waiting for the operator to fill slot `{}`; only the slot's presence comes back, never a value",
                     slot()
                 ),
+                RequestKind::CreateThread => {
+                    "the thread does not exist yet, and waits for the operator to accept it".into()
+                }
             };
             format!(
                 "{what}. Its outcome wakes {wake} when it settles; read {uri} for its state, or withdraw it with patch {{withdraw:true}}."
@@ -529,6 +532,11 @@ pub(crate) fn render_outcome(request: &OperatorRequest) -> String {
                 .and_then(|report| report.get("reason"))
                 .and_then(Value::as_str)
                 .unwrap_or("no reason was recorded");
+            if request.kind == RequestKind::CreateThread {
+                return format!(
+                    "Operator request {uri} was declined by the operator; no thread was created. Their reason: {reason}"
+                );
+            }
             return format!(
                 "Operator request {uri} was declined by the operator; nothing ran. Their reason: {reason}"
             );
@@ -552,6 +560,28 @@ pub(crate) fn render_outcome(request: &OperatorRequest) -> String {
     };
     let report = attempt.report.as_ref().or(request.report.as_ref());
     let evidence = report.and_then(|report| report.get("evidence"));
+    if request.kind == RequestKind::CreateThread {
+        let thread = evidence
+            .and_then(|evidence| evidence.pointer("/thread/uri"))
+            .and_then(Value::as_str);
+        let error = report
+            .and_then(|report| report.pointer("/evidence/error").or(report.get("error")))
+            .and_then(Value::as_str);
+        let mut text = match (outcome, thread, error) {
+            (RequestAttemptOutcome::Done, Some(thread), _) => format!(
+                "Operator request {uri} is done: the operator accepted it, and the thread {thread} now exists."
+            ),
+            (_, _, Some(error)) => format!(
+                "Operator request {uri} {}; no thread was created. Reason: {error}",
+                outcome_phrase(outcome)
+            ),
+            _ => format!("Operator request {uri} {}.", outcome_phrase(outcome)),
+        };
+        if request.state == RequestState::Open {
+            text.push_str("\nThe request reopened: the thread is created only if the operator accepts it again.");
+        }
+        return text;
+    }
     if request.kind == RequestKind::SecretSlot {
         if let Some(presence) = evidence.cloned().and_then(|evidence| {
             serde_json::from_value::<cairn_common::secret_slot::SecretSlotPresence>(evidence).ok()

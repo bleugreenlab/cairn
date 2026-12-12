@@ -520,6 +520,27 @@ async fn append_thread_message_at_urgency(
     .await
 }
 
+/// A requested thread's opening message, frozen at filing with the sender it
+/// will be attributed to: the requesting run, never the operator who later
+/// accepts the request.
+pub async fn freeze_opening(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    project_key: &str,
+    content: &str,
+) -> Result<cairn_common::requests::CreateThreadOpening, String> {
+    let content =
+        crate::durable_content::normalize_text(orch, request, project_key, content).await?;
+    let (sender_run_id, sender_name) = sender_context(&orch.db.local, request).await?;
+    let sender_run_id =
+        sender_run_id.ok_or("an opening message for a requested thread needs the sending run")?;
+    Ok(cairn_common::requests::CreateThreadOpening {
+        content,
+        sender_run_id: Some(sender_run_id),
+        sender_name,
+    })
+}
+
 /// Record `content` on a project or issue channel, delivering it to no agent
 /// directly. Routes post here; an agent's or the operator's channel append goes
 /// through [`append_channel_message`], which also delivers an issue message to
