@@ -357,6 +357,26 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    #[derive(Default)]
+    struct RecordingExecutor(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl crate::effects::executor::EffectExecutor for RecordingExecutor {
+        async fn execute(
+            &self,
+            _orch: &Orchestrator,
+            workload: cairn_workflow::runtime::Workload,
+        ) -> Result<Option<crate::effects::types::EffectResult>, String> {
+            if let cairn_workflow::runtime::Workload::AgentJobs { jobs, .. } = workload {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .extend(jobs.into_iter().map(|job| job.id));
+            }
+            Ok(None)
+        }
+    }
+
     const BUILD_YAML: &str = include_str!("../../../../packs/core/recipes/build.yaml");
     const WRITTEN: &str = "1caebad4b6e8f2ef02c8d03a9105b8b4a1db157f";
 
@@ -557,6 +577,21 @@ mod tests {
             vec!["initial"]
         );
 
+        let executor = Arc::new(RecordingExecutor::default());
+        assert!(orch.set_executor(executor.clone()).is_ok());
+        crate::effects::run::execute_effects(
+            &orch,
+            vec![crate::effects::types::WorkflowEffect::AdvanceDag {
+                execution_id: "e-1".to_string(),
+                outbox_entry_id: None,
+            }],
+        )
+        .await
+        .unwrap();
+
+        let builder_job = job(&seeded_db, &builder).await;
+        assert_eq!(*executor.0.lock().unwrap(), [builder_job.id]);
+        assert_eq!(job(&seeded_db, &planner).await.status, "complete");
         let seeded = builder_prompt(&seeded_db, &builder).await;
         assert_eq!(seeded, builder_prompt(&ran_db, &builder).await);
         assert!(
