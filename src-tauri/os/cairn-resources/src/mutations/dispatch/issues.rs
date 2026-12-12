@@ -869,22 +869,30 @@ async fn confirm_report_for_done(
     .map_err(|error| error.to_string())
 }
 
+/// The keys an issue filing's `execution` object takes, as the contract
+/// declares them. The unknown-key gate, the shape refusal and the affordance
+/// all read this one list.
+fn execution_keys() -> Vec<&'static cairn_common::contract::KeySpec> {
+    cairn_core::internal::resource_support::payload_keys::candidate_specs(
+        cairn_uri::ResourceKind::ProjectIssues,
+        ChangeMode::Append,
+    )
+    .into_iter()
+    .flat_map(|spec| spec.optional.iter())
+    .filter(|spec| spec.key == "execution")
+    .filter_map(|spec| spec.nested.as_ref())
+    .flat_map(|nested| nested.keys.iter())
+    .collect()
+}
+
 /// The keys inside an issue filing's `execution` the contract does not declare,
 /// refused: one dropped silently would start the work without the gate, branch
 /// or overrides the caller meant. `place` is left to its own refusal.
 fn unknown_execution_keys_refusal(
     execution: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<String> {
-    let declared: Vec<&str> =
-        cairn_core::internal::resource_support::payload_keys::candidate_specs(
-            cairn_uri::ResourceKind::ProjectIssues,
-            ChangeMode::Append,
-        )
-        .iter()
-        .flat_map(|spec| spec.optional.iter())
-        .filter(|spec| spec.key == "execution")
-        .filter_map(|spec| spec.nested.as_ref())
-        .flat_map(|nested| nested.keys.iter())
+    let declared: Vec<&str> = execution_keys()
+        .into_iter()
         .flat_map(|spec| std::iter::once(spec.key).chain(spec.aliases.iter().copied()))
         .collect();
     let unknown: Vec<String> = execution
@@ -923,9 +931,11 @@ fn parse_create_execution_spec(
         build_failure(
             index,
             item,
-            "payload.execution must be true (start, Cairn chooses the recipe) or an object \
-             {recipe?, overrides?, after?, place?}; omit it to create the issue without starting \
-             one",
+            format!(
+                "payload.execution must be true (start, Cairn chooses the recipe) or an object \
+                 {}; omit it to create the issue without starting one",
+                cairn_common::contract::object_shape(execution_keys())
+            ),
         )
     })?;
     if let Some(refusal) =
@@ -1030,6 +1040,43 @@ mod tests {
             std::sync::Arc::new(crate::ResourcesHost),
         )
         .build()
+    }
+
+    /// The shape refusal names exactly the declared `execution` keys, the
+    /// parser reads every one of them (a wrong-typed value is refused naming
+    /// it), and a key outside them is refused before anything is parsed.
+    #[test]
+    fn create_execution_reads_exactly_the_declared_keys() {
+        let parse = |execution: serde_json::Value| {
+            let item = ChangeItem {
+                target: "cairn://p/proj/issues".into(),
+                mode: ChangeMode::Append,
+                payload: Some(serde_json::json!({ "title": "t", "execution": execution })),
+            };
+            parse_create_execution_spec(0, &item, item.payload.as_ref().unwrap(), &mut Vec::new())
+                .map(|_| ())
+                .map_err(|failure| failure.error)
+        };
+        let declared = execution_keys();
+        assert!(!declared.is_empty());
+        let refusal = parse(serde_json::json!(7)).unwrap_err();
+        let shape = cairn_common::contract::object_shape(declared.iter().copied());
+        assert!(
+            refusal.contains(&format!("an object {shape};")),
+            "{refusal}"
+        );
+        for spec in &declared {
+            let mut execution = serde_json::Map::new();
+            execution.insert(spec.key.to_string(), serde_json::json!(7));
+            let error = parse(serde_json::Value::Object(execution)).unwrap_err();
+            assert!(
+                error.contains(&format!("payload.execution.{}", spec.key)),
+                "`{}` must be read: {error}",
+                spec.key
+            );
+        }
+        let stray = parse(serde_json::json!({ "lifecycle": "parallel" })).unwrap_err();
+        assert!(stray.contains("has no key `lifecycle`"), "{stray}");
     }
 
     #[tokio::test]

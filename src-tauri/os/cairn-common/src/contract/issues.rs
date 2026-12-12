@@ -590,6 +590,32 @@ pub(crate) const ISSUE_COMMENT_CONTRACT: ResourceContract =
 mod tests {
     use super::*;
 
+    /// The key lists written into the execution-start prose are the declared
+    /// keys, in declared order; the dispatch tests pin that the parser reads
+    /// exactly those keys.
+    #[test]
+    fn execution_start_prose_names_exactly_the_declared_keys() {
+        let nested = EXECUTION.nested.expect("execution declares its keys");
+        let shape = object_shape(nested.keys);
+        assert!(
+            EXECUTION.note().starts_with(&format!("true | {shape} ")),
+            "issue-create `execution` prose must open with {shape}: {}",
+            EXECUTION.note()
+        );
+        let append = ISSUE_EXECUTIONS_CONTRACT
+            .mutations
+            .iter()
+            .find(|spec| spec.mode == ChangeMode::Append)
+            .expect("the executions collection takes an append");
+        let shape = object_shape(append.required.iter().chain(append.optional));
+        assert!(
+            ISSUE_EXECUTIONS_CONTRACT
+                .description
+                .contains(&format!("Append {shape} to start")),
+            "executions collection prose must name {shape}"
+        );
+    }
+
     #[test]
     fn thread_db_patch_keeps_sql_primary_and_grants_separate() {
         let mutations = THREAD_DB_CONTRACT.mutations;

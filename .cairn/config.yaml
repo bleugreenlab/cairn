@@ -138,6 +138,7 @@ checks:
     - scripts/lib/lane-phases.ts
     - scripts/lib/nextest-heartbeat.ts
     - scripts/lib/nextest-output.ts
+    - scripts/lib/os-gated-tests.ts
     - scripts/lib/plan-audit.ts
     - scripts/lib/rust-cfg-test.ts
     - scripts/lib/rust-process-outcome.ts
@@ -215,6 +216,7 @@ checks:
     - scripts/lib/lane-phases.ts
     - scripts/lib/nextest-heartbeat.ts
     - scripts/lib/nextest-output.ts
+    - scripts/lib/os-gated-tests.ts
     - scripts/lib/plan-audit.ts
     - scripts/lib/rust-cfg-test.ts
     - scripts/lib/rust-process-outcome.ts
@@ -295,6 +297,7 @@ checks:
     - scripts/lib/lane-phases.ts
     - scripts/lib/nextest-heartbeat.ts
     - scripts/lib/nextest-output.ts
+    - scripts/lib/os-gated-tests.ts
     - scripts/lib/plan-audit.ts
     - scripts/lib/rust-cfg-test.ts
     - scripts/lib/rust-process-outcome.ts
@@ -1224,10 +1227,18 @@ checks:
   # qualifies. Both lanes started red on 11-24 (cairn/7578).
   #
   # macOS: the lib tests of cairn-procmem (the Darwin census), cairn-sandbox
-  # (the Seatbelt profile) and cairn-common (launchd, process identity). 45 s
-  # on bgsrv-mac, 1,034 tests.
+  # (the Seatbelt profile) and cairn-common (launchd, process identity), and
+  # cairn-core's macOS-gated lib tests (rebuilds::consumer, the operator's
+  # self-rebuild path, among them). `--os-gated macos:cairn-core` selects those
+  # mechanically each run: every module and #[test] fn whose cfg requires
+  # target_os = "macos" (scripts/lib/os-gated-tests.ts, held by its test). No
+  # branch lane compiles them, so a branch's Linux verdict does not speak for
+  # them (tenet 1525): their reds surface here, after the merge. Measured 12-11:
+  # 665 s on bgsrv-mac and 669 s on bginf-studio, 1,029 tests, against 49 s and
+  # 54 s for the three crates alone; about 11 minutes of either is compiling
+  # cairn-core's lib test binary, which no other main lane builds on macOS.
   macos-tests:
-    command: bun run test:rust suite -p cairn-procmem -p cairn-sandbox -p cairn-common --lib --no-fail-fast
+    command: bun run test:rust suite -p cairn-procmem -p cairn-sandbox -p cairn-common --lib --no-fail-fast --os-gated macos:cairn-core
     executor:
       requiredToolchains:
       - bun
@@ -1241,6 +1252,7 @@ checks:
     - rust:cairn-procmem
     - rust:cairn-sandbox
     - rust:cairn-common
+    - rust:cairn-core
     impact:
     - scripts/test-rust-nextest.ts
     - scripts/rust-cache-env.ts

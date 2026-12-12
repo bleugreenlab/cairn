@@ -206,6 +206,18 @@ pub struct KeySpec {
     pub nested: Option<NestedKeys>,
 }
 
+/// An object's keys the way affordance prose and refusals write them,
+/// `{a?, b?}`, every key optional. Refusals render it from the declared keys,
+/// and the contract tests hold hand-written prose to the same rendering, so
+/// neither can name a key the contract does not declare or omit one it does.
+pub fn object_shape<'a>(keys: impl IntoIterator<Item = &'a KeySpec>) -> String {
+    let keys: Vec<String> = keys
+        .into_iter()
+        .map(|spec| format!("{}?", spec.key))
+        .collect();
+    format!("{{{}}}", keys.join(", "))
+}
+
 /// The declared interior of an object-typed payload key.
 #[derive(Debug, Clone, Copy)]
 pub struct NestedKeys {

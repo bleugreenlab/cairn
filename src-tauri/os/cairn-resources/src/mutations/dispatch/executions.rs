@@ -35,6 +35,110 @@ pub(super) fn refuse_place(
     }
 }
 
+/// The keys an executions-collection append reads, parsed before anything is
+/// resolved. The write gate admits only the contract's declared keys, and the
+/// dispatch test holds this parse to reading every one of them.
+struct FilingKeys<'a> {
+    recipe: Option<&'a str>,
+    branch_target: Option<cairn_core::models::BranchTarget>,
+    continuity: Option<cairn_core::models::Continuity>,
+    overrides: Option<cairn_core::models::LaunchDeltas>,
+    after: Vec<cairn_core::routes::TriggerClause>,
+    intent: cairn_core::internal::execution::recipe::LaunchIntent,
+}
+
+fn parse_filing_keys<'a>(
+    index: usize,
+    item: &'a ChangeItem,
+    adjustments: &mut Vec<cairn_common::adjustment::Adjustment>,
+) -> ResourceMutationResult<FilingKeys<'a>> {
+    let payload = item.payload.as_ref();
+    let recipe = match payload.and_then(|p| p.get("recipe")) {
+        Some(value) => Some(
+            value
+                .as_str()
+                .ok_or_else(|| build_failure(index, item, "payload.recipe must be a string"))?,
+        ),
+        None => None,
+    };
+    let branch_target = match payload.and_then(|p| p.get("branch")) {
+        Some(value) => {
+            let raw = value
+                .as_str()
+                .ok_or_else(|| build_failure(index, item, "payload.branch must be a string"))?;
+            Some(
+                raw.parse::<cairn_core::models::BranchTarget>()
+                    .map_err(|error| {
+                        build_failure(index, item, format!("payload.branch: {error} (new|base)"))
+                    })?,
+            )
+        }
+        None => None,
+    };
+    let continuity = match payload.and_then(|p| p.get("continuity")) {
+        Some(value) => {
+            let raw = value
+                .as_str()
+                .ok_or_else(|| build_failure(index, item, "payload.continuity must be a string"))?;
+            Some(
+                raw.parse::<cairn_core::models::Continuity>()
+                    .map_err(|error| {
+                        build_failure(
+                            index,
+                            item,
+                            format!("payload.continuity: {error} (auto|clean|<coordinate>)"),
+                        )
+                    })?,
+            )
+        }
+        None => None,
+    };
+    let overrides = parse_launch_overrides(index, item, payload)?;
+    let after = parse_after_clauses(
+        index,
+        item,
+        payload.and_then(|p| p.get("after")),
+        "payload.after",
+        adjustments,
+    )?;
+    // CAIRN-4665: the default is the issue's next ATTEMPT, which
+    // supersedes whichever execution owns the issue now. A caller that
+    // wants a second opinion running beside the canonical one must
+    // declare it, and gets an execution that never claims to be the
+    // issue's implementation and is never fenced by a successor.
+    let intent = match payload.and_then(|p| p.get("lifecycle")) {
+        Some(value) => match value.as_str() {
+            Some("parallel") => {
+                cairn_core::internal::execution::recipe::LaunchIntent::ParallelAlternative
+            }
+            Some("canonical") => cairn_core::internal::execution::recipe::LaunchIntent::NewAttempt,
+            _ => {
+                return Err(build_failure(
+                    index,
+                    item,
+                    "payload.lifecycle must be 'canonical' (the issue's next attempt, \
+                     superseding the current one) or 'parallel' (a declared alternative)",
+                ))
+            }
+        },
+        None => cairn_core::internal::execution::recipe::LaunchIntent::NewAttempt,
+    };
+    refuse_place(
+        index,
+        item,
+        payload.and_then(|p| p.get("place")),
+        "payload.place",
+    )?;
+    Ok(FilingKeys {
+        recipe,
+        branch_target,
+        continuity,
+        overrides,
+        after,
+        intent,
+    })
+}
+
 pub(super) async fn dispatch(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -46,58 +150,14 @@ pub(super) async fn dispatch(
     let mut adjustments = Vec::new();
     let summary = match (resource, item.mode) {
         (CairnResource::IssueExecutions { project, number }, ChangeMode::Append) => {
-            let recipe = match item.payload.as_ref().and_then(|p| p.get("recipe")) {
-                Some(value) => Some(value.as_str().ok_or_else(|| {
-                    build_failure(index, item, "payload.recipe must be a string")
-                })?),
-                None => None,
-            };
-            let branch_target = match item.payload.as_ref().and_then(|p| p.get("branch")) {
-                Some(value) => {
-                    let raw = value.as_str().ok_or_else(|| {
-                        build_failure(index, item, "payload.branch must be a string")
-                    })?;
-                    Some(
-                        raw.parse::<cairn_core::models::BranchTarget>()
-                            .map_err(|error| {
-                                build_failure(
-                                    index,
-                                    item,
-                                    format!("payload.branch: {error} (new|base)"),
-                                )
-                            })?,
-                    )
-                }
-                None => None,
-            };
-            let continuity = match item.payload.as_ref().and_then(|p| p.get("continuity")) {
-                Some(value) => {
-                    let raw = value.as_str().ok_or_else(|| {
-                        build_failure(index, item, "payload.continuity must be a string")
-                    })?;
-                    Some(
-                        raw.parse::<cairn_core::models::Continuity>()
-                            .map_err(|error| {
-                                build_failure(
-                                    index,
-                                    item,
-                                    format!(
-                                        "payload.continuity: {error} (auto|clean|<coordinate>)"
-                                    ),
-                                )
-                            })?,
-                    )
-                }
-                None => None,
-            };
-            let overrides = parse_launch_overrides(index, item, item.payload.as_ref())?;
-            let mut after = parse_after_clauses(
-                index,
-                item,
-                item.payload.as_ref().and_then(|p| p.get("after")),
-                "payload.after",
-                &mut adjustments,
-            )?;
+            let FilingKeys {
+                recipe,
+                branch_target,
+                continuity,
+                overrides,
+                mut after,
+                intent,
+            } = parse_filing_keys(index, item, &mut adjustments)?;
             adjustments.extend(
                 cairn_core::internal::execution::gates::authoring::adjust_report_resolutions(
                     orch,
@@ -106,36 +166,6 @@ pub(super) async fn dispatch(
                 )
                 .await,
             );
-            // CAIRN-4665: the default is the issue's next ATTEMPT, which
-            // supersedes whichever execution owns the issue now. A caller that
-            // wants a second opinion running beside the canonical one must
-            // declare it, and gets an execution that never claims to be the
-            // issue's implementation and is never fenced by a successor.
-            let intent = match item.payload.as_ref().and_then(|p| p.get("lifecycle")) {
-                Some(value) => match value.as_str() {
-                    Some("parallel") => {
-                        cairn_core::internal::execution::recipe::LaunchIntent::ParallelAlternative
-                    }
-                    Some("canonical") => {
-                        cairn_core::internal::execution::recipe::LaunchIntent::NewAttempt
-                    }
-                    _ => {
-                        return Err(build_failure(
-                            index,
-                            item,
-                            "payload.lifecycle must be 'canonical' (the issue's next attempt, \
-                             superseding the current one) or 'parallel' (a declared alternative)",
-                        ))
-                    }
-                },
-                None => cairn_core::internal::execution::recipe::LaunchIntent::NewAttempt,
-            };
-            refuse_place(
-                index,
-                item,
-                item.payload.as_ref().and_then(|p| p.get("place")),
-                "payload.place",
-            )?;
             if let Some(original) = executions::resolved_filing(orch, project, *number)
                 .await
                 .map_err(|error| build_failure(index, item, error))?
@@ -545,6 +575,43 @@ fn validate_cancel_payload(payload: &serde_json::Value) -> Result<(), String> {
     match payload.as_object() {
         Some(fields) if fields.len() == 1 && fields.get("cancel") == Some(&serde_json::Value::Bool(true)) => Ok(()),
         _ => Err("Withdrawal takes only standalone {cancel:true}; false, malformed values and mixed actions are refused. Nothing changed.".into()),
+    }
+}
+
+#[cfg(test)]
+mod filing_keys_tests {
+    use super::*;
+
+    /// Every key the append declares is read: a wrong-typed value for it is
+    /// refused naming it. The write gate refuses undeclared keys before
+    /// dispatch, so the declared list is the whole accepted set.
+    #[test]
+    fn filing_reads_every_declared_append_key() {
+        let spec = cairn_common::contract::mutation_spec(
+            cairn_uri::ResourceKind::IssueExecutions,
+            ChangeMode::Append,
+        )
+        .expect("the executions collection takes an append");
+        let keys: Vec<_> = spec.required.iter().chain(spec.optional).collect();
+        assert!(!keys.is_empty());
+        for key in keys {
+            let mut payload = serde_json::Map::new();
+            payload.insert(key.key.to_string(), serde_json::json!(7));
+            let item = ChangeItem {
+                target: "cairn://p/proj/1/executions".into(),
+                mode: ChangeMode::Append,
+                payload: Some(serde_json::Value::Object(payload)),
+            };
+            let error = match parse_filing_keys(0, &item, &mut Vec::new()) {
+                Ok(_) => panic!("`{}` must be read", key.key),
+                Err(failure) => failure.error,
+            };
+            assert!(
+                error.contains(&format!("payload.{}", key.key)),
+                "`{}` must be read: {error}",
+                key.key
+            );
+        }
     }
 }
 
