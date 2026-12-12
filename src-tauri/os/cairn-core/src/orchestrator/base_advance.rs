@@ -1041,31 +1041,36 @@ impl ReplayComparison {
     }
 }
 
-/// Compare the branch's own diff at both immutable tips. A missing tip or failed
-/// store read is missing evidence, never evidence that the patch changed.
-pub(crate) fn compare_replayed_patch(
+/// Compare the branch's own diff at both immutable tips, with the fork point
+/// `before` shares with `dest` whenever both patches were read: the base the
+/// unreplayed head contains. A missing tip or failed store read is missing
+/// evidence, never evidence that the patch changed.
+fn read_replayed_patch(
     jj: &crate::jj::JjEnv,
     store: &Path,
     before: Option<&String>,
     after: Option<&String>,
     dest: &str,
-) -> ReplayComparison {
+) -> (ReplayComparison, Option<String>) {
     let (Some(before), Some(after)) = (before, after) else {
-        return ReplayComparison::Unreadable {
-            reason: "missing before or after tip".to_string(),
-        };
+        return (
+            ReplayComparison::Unreadable {
+                reason: "missing before or after tip".to_string(),
+            },
+            None,
+        );
     };
     let result = (|| {
         let before = crate::jj::own_patch_against(jj, store, before, dest)?;
         let after = crate::jj::own_patch_against(jj, store, after, dest)?;
-        Ok::<_, String>(before.patch == after.patch)
+        Ok::<_, String>((before.patch == after.patch, before.base))
     })();
     match result {
-        Ok(true) => ReplayComparison::Unchanged,
-        Ok(false) => ReplayComparison::Changed,
+        Ok((true, fork)) => (ReplayComparison::Unchanged, Some(fork)),
+        Ok((false, fork)) => (ReplayComparison::Changed, Some(fork)),
         Err(reason) => {
             log::warn!("replayed patch comparison {before} -> {after} unreadable: {reason}");
-            ReplayComparison::Unreadable { reason }
+            (ReplayComparison::Unreadable { reason }, None)
         }
     }
 }
@@ -1081,22 +1086,43 @@ pub(crate) async fn compare_replayed_patch_bounded(
     dest: String,
     budget: std::time::Duration,
 ) -> ReplayComparison {
+    read_replayed_patch_bounded(jj, store, before, after, dest, budget)
+        .await
+        .0
+}
+
+/// [`compare_replayed_patch_bounded`], with `before`'s fork point against
+/// `dest` whenever the comparison read both patches.
+pub(crate) async fn read_replayed_patch_bounded(
+    jj: crate::jj::JjEnv,
+    store: std::path::PathBuf,
+    before: String,
+    after: String,
+    dest: String,
+    budget: std::time::Duration,
+) -> (ReplayComparison, Option<String>) {
     let jj = jj.with_operation_budget(budget);
     match tokio::time::timeout(
         budget,
         tokio::task::spawn_blocking(move || {
-            compare_replayed_patch(&jj, &store, Some(&before), Some(&after), &dest)
+            read_replayed_patch(&jj, &store, Some(&before), Some(&after), &dest)
         }),
     )
     .await
     {
-        Ok(Ok(comparison)) => comparison,
-        Ok(Err(error)) => ReplayComparison::Unreadable {
-            reason: format!("comparison worker failed: {error}"),
-        },
-        Err(_) => ReplayComparison::Unreadable {
-            reason: format!("comparison timed out after {}ms", budget.as_millis()),
-        },
+        Ok(Ok(read)) => read,
+        Ok(Err(error)) => (
+            ReplayComparison::Unreadable {
+                reason: format!("comparison worker failed: {error}"),
+            },
+            None,
+        ),
+        Err(_) => (
+            ReplayComparison::Unreadable {
+                reason: format!("comparison timed out after {}ms", budget.as_millis()),
+            },
+            None,
+        ),
     }
 }
 
@@ -5074,12 +5100,12 @@ mod tests {
         let jj = crate::jj::JjEnv::resolve("jj", store.path());
         let tip = "missing-tip".to_string();
         assert_eq!(
-            compare_replayed_patch(&jj, store.path(), None, Some(&tip), &tip),
+            read_replayed_patch(&jj, store.path(), None, Some(&tip), &tip).0,
             ReplayComparison::Unreadable {
                 reason: "missing before or after tip".to_string()
             }
         );
-        let error = compare_replayed_patch(&jj, store.path(), Some(&tip), Some(&tip), &tip);
+        let (error, _) = read_replayed_patch(&jj, store.path(), Some(&tip), Some(&tip), &tip);
         assert!(matches!(error, ReplayComparison::Unreadable { .. }));
         let timed = compare_replayed_patch_bounded(
             jj,

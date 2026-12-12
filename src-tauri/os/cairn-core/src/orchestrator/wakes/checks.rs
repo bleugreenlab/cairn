@@ -260,9 +260,13 @@ pub(crate) struct HandoffWave {
     /// The commit the wave checked.
     pub(crate) head: String,
     /// Each base carry that advanced the branch while the wave ran and kept its
-    /// patch, as the carry describes itself. The verdicts stand for the carried
-    /// head because the change they judge is the same change.
+    /// patch, as the carry describes itself. The verdicts remain about `head`:
+    /// lane keys include the base, so they do not answer the carried head.
     pub(crate) kept_across: Vec<String>,
+    /// The live base, as `branch@commit`, the wave declined to carry `head`
+    /// onto because its own patch replays onto it unchanged: `head` is behind
+    /// its base, and the merge carries it.
+    pub(crate) declined_onto: Option<String>,
     /// The base conflict the wave met instead of checking `head`, which is then
     /// the branch head that could not take its base. No lane ran.
     pub(crate) conflict: Option<crate::execution::checks_turn_end::WaveConflict>,
@@ -315,8 +319,16 @@ pub(crate) fn format_handoff_checks_message(
     if !wave.kept_across.is_empty() {
         out.push_str(&format!(
             "\n\nThe branch was carried onto a new base while this wave ran, and the carry kept \
-             its patch ({}), so these verdicts stand for the carried head.",
+             its patch ({}). These verdicts are for the head above; lanes key on the base, so \
+             the carried head is judged by its own.",
             wave.kept_across.join("; ")
+        ));
+    }
+    if let Some(onto) = &wave.declined_onto {
+        out.push_str(&format!(
+            "\n\nThis head is behind its base `{onto}`. Its own patch replays onto that base \
+             unchanged, so the wave judged the head as handed off rather than carrying it; a \
+             commit, a check request or the merge carries it."
         ));
     }
     out
@@ -336,8 +348,16 @@ pub(crate) fn handoff_checks_fact_key(wave: &HandoffWave, snapshot: &ChecksSnaps
             conflict.paths.join(",")
         );
     }
+    // Behind-base is keyed by head, never by the base it is behind: the first
+    // declined carry tells a reviewer that the merge will carry this head, and
+    // later advances of the base tell nothing new.
+    let behind = if wave.declined_onto.is_some() {
+        ":behind-base"
+    } else {
+        ""
+    };
     format!(
-        "handoff-checks:{}@{}:{}",
+        "handoff-checks:{}@{}:{}{behind}",
         wave.checks_uri,
         wave.head,
         snapshot.settlement_identity()
@@ -400,12 +420,17 @@ pub(crate) async fn route_handoff_checks_edge(
 ) {
     // The attempt row first: it is one indexed read, and a node that never ran
     // a review wave (a plan, a report) has nothing to tell.
-    let (head, kept_across, conflict) =
+    let (head, kept_across, declined_onto, conflict) =
         match crate::execution::checks_turn_end::settled_wave_head(db, job_id).await {
-            Ok(Some(settled)) => (settled.head, settled.kept_across, None),
+            Ok(Some(settled)) => (
+                settled.head,
+                settled.kept_across,
+                settled.declined_onto,
+                None,
+            ),
             Ok(None) => {
                 match crate::execution::checks_turn_end::conflicted_wave(db, job_id).await {
-                    Ok(Some(conflict)) => (conflict.head.clone(), Vec::new(), Some(conflict)),
+                    Ok(Some(conflict)) => (conflict.head.clone(), Vec::new(), None, Some(conflict)),
                     Ok(None) => return,
                     Err(error) => {
                         log::warn!(
@@ -440,6 +465,7 @@ pub(crate) async fn route_handoff_checks_edge(
         checks_uri,
         head,
         kept_across,
+        declined_onto,
         conflict,
     };
     if let Err(error) = route_handoff_checks(orch, &wave, &snapshot).await {

@@ -551,12 +551,72 @@ fn kept_branch_advances(reason: &str) -> Vec<String> {
         .collect()
 }
 
+const DECLINED_CARRY_PREFIX: &str = "Carry declined: onto ";
+const DECLINED_CARRY_DISPOSITION: &str = "own patch replays unchanged, so nothing was \
+     installed and the handed-off head is judged as it stands; a commit, a check request or \
+     the merge carries it";
+
+/// The live base the wave's capture declined to carry the handed-off head
+/// onto, as `branch@commit`, from an attempt's `branch_advance_reason`.
+fn declined_carry_onto(reason: &str) -> Option<String> {
+    reason
+        .lines()
+        .filter_map(|line| line.strip_prefix(DECLINED_CARRY_PREFIX))
+        .filter_map(|line| line.split_once(BRANCH_ADVANCE_SEPARATOR))
+        .map(|(onto, _)| onto.to_string())
+        .next_back()
+}
+
+/// The `branch_advance_reason` line [`declined_carry_onto`] reads back.
+fn declined_carry_evidence(base_branch: &str, onto_base: &str, head: &str) -> String {
+    format!(
+        "\n{DECLINED_CARRY_PREFIX}{base_branch}@{}{BRANCH_ADVANCE_SEPARATOR}judging `{}`: \
+         {DECLINED_CARRY_DISPOSITION}",
+        &onto_base[..onto_base.len().min(12)],
+        &head[..head.len().min(12)],
+    )
+}
+
+/// Say on the wave's own attempt that its capture declined a carry: the
+/// attempt's reason, the `/checks` header and the reviewer's settlement all
+/// read it from there.
+async fn record_declined_carry(
+    db: &LocalDb,
+    job_id: &str,
+    attempt_id: &str,
+    base_branch: &str,
+    onto_base: &str,
+    head: &str,
+) -> Result<(), String> {
+    let evidence = declined_carry_evidence(base_branch, onto_base, head);
+    let changed = db
+        .execute(
+            "UPDATE turn_end_check_attempts
+            SET branch_advance_reason = branch_advance_reason || ?1,
+                reason = COALESCE(reason,'') || ?1
+          WHERE id = ?2 AND job_id = ?3",
+            (evidence.as_str(), attempt_id, job_id),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    if changed != 1 {
+        return Err(format!(
+            "turn-end attempt {attempt_id} for job {job_id} was not found"
+        ));
+    }
+    Ok(())
+}
+
 /// The head a node's current review wave settled on, with the base carries it
 /// was kept across.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SettledWaveHead {
     pub(crate) head: String,
     pub(crate) kept_across: Vec<String>,
+    /// The live base, as `branch@commit`, the wave declined to carry its
+    /// handed-off head onto because the head's own patch replays onto it
+    /// unchanged. The head is then behind that base until something carries it.
+    pub(crate) declined_onto: Option<String>,
 }
 
 fn wave_is_moving(state: &str) -> bool {
@@ -614,6 +674,7 @@ pub(crate) async fn settled_wave_head(
     Ok(Some(SettledWaveHead {
         head,
         kept_across: kept_branch_advances(&advances),
+        declined_onto: declined_carry_onto(&advances),
     }))
 }
 
@@ -2465,7 +2526,14 @@ async fn run_turn_end_checks_inner(
     // about. The recorded `jobs.base_commit` row is never consulted: it is the
     // coordinate the branch was cut at and does not follow a base advance
     // (CAIRN-3108).
-    let capture = match capture_review_head(orch, job_id, &coords, logical_repository.clone()).await
+    let capture = match capture_review_head(
+        orch,
+        &owning_db,
+        job_id,
+        &coords,
+        logical_repository.clone(),
+    )
+    .await
     {
         Ok(capture) => capture,
         Err(refusal) => {
@@ -2494,6 +2562,23 @@ async fn run_turn_end_checks_inner(
         short_id(job_id),
         capture.provenance()
     );
+    if let Some(declined) = &prepared.declined_carry {
+        if let Err(error) = record_declined_carry(
+            &owning_db,
+            job_id,
+            attempt_id,
+            &prepared.base_branch,
+            &declined.onto_base,
+            &prepared.head_after,
+        )
+        .await
+        {
+            log::warn!(
+                "turn-end checks for job {}: the declined carry was not recorded ({error})",
+                short_id(job_id)
+            );
+        }
+    }
     let sealed_commit = capture.commit_id.clone();
     let base = prepared.base_commit.clone();
     let target_head = prepared.base_commit.clone();
@@ -4603,8 +4688,14 @@ fn turn_end_launch(
 /// against its declared integration target. A conflict with the base, and every
 /// other refusal, is an outcome of its own that installs nothing, records no
 /// verdict, and wakes nobody.
+///
+/// Once the node has handed off, a carry that would only rebase its unchanged
+/// patch onto a newer base is declined: the head its reviewers were told of
+/// stays the head judged, and exact-key reuse answers it. A carry that changes
+/// the patch, cannot be compared, or conflicts behaves as before handoff.
 async fn capture_review_head(
     orch: &Orchestrator,
+    db: &LocalDb,
     job_id: &str,
     coords: &JobCoords,
     store: PathBuf,
@@ -4624,12 +4715,27 @@ async fn capture_review_head(
                 diagnostic,
             })
         })?;
+    use crate::orchestrator::base_advance::preparation::CarryPolicy;
+    // Unreadable handoff state keeps the pre-handoff behaviour: carry.
+    let carry = match crate::orchestrator::lifecycle::job_has_handed_off(db, job_id).await {
+        Ok(true) => CarryPolicy::WhenPatchChanges,
+        Ok(false) => CarryPolicy::Always,
+        Err(error) => {
+            log::warn!(
+                "turn-end checks for job {}: handoff unreadable ({error}); carrying as \
+                     before handoff",
+                short_id(job_id)
+            );
+            CarryPolicy::Always
+        }
+    };
     capture_revision(
         orch,
         revision,
         store,
         CapturePurpose::ReviewWave {
             job_id: job_id.to_string(),
+            carry,
         },
     )
     .await
@@ -6077,13 +6183,28 @@ mod tests {
                 Some(SettledWaveHead {
                     head: "old-head-0123456789".into(),
                     kept_across: vec![expected.to_string()],
+                    declined_onto: None,
                 }),
-                "the reviewer is told the kept wave's verdicts stand for the carried head"
+                "the reviewer is told which carry the kept wave was kept across"
             );
             assert_eq!(
                 settled_wave_head(db, "j-2").await.unwrap(),
                 None,
                 "a wave that ended before planning names no head"
+            );
+            let declined = format!(
+                "\n{BRANCH_ADVANCE_PREFIX}replay: comparison unchanged\
+                 {BRANCH_ADVANCE_SEPARATOR}{BRANCH_ADVANCE_KEPT}{}",
+                declined_carry_evidence("main", "0123456789abcdef", "fedcba9876543210")
+            );
+            assert_eq!(
+                declined_carry_onto(&declined).as_deref(),
+                Some("main@0123456789ab"),
+                "a declined carry reads back as the base the head is behind: {declined}"
+            );
+            assert!(
+                kept_branch_advances(&declined).len() == 1,
+                "a declined carry is not read as a kept advance"
             );
         }
     }

@@ -403,3 +403,192 @@ async fn each_missed_suite_is_its_own_request_recorded_as_it_settles_and_deliver
     assert_eq!(current.id, attempt);
     assert_eq!(current.state, "completed", "{:?}", current.reason);
 }
+
+/// [`review_contract`] with `gamma` base-relative over Rust files, the shape
+/// of `rust-fmt`: its key names the changed `.rs` paths, so a wave that judged
+/// its head against a newer base would key it differently.
+fn base_relative_contract() -> String {
+    let contract = review_contract().replace(
+        "  gamma:\n    command: echo gamma\n    when: review\n    impact:\n      - \"**\"\n",
+        "  gamma:\n    command: echo gamma\n    when: review\n    baseRelative: true\n    impact:\n      - \"**/*.rs\"\n",
+    );
+    assert!(contract.contains("baseRelative: true"), "{contract}");
+    contract
+}
+
+/// A colocated machine that passes every lane it is granted and reports each
+/// granted suite. It stays attached for the life of the test.
+fn passing_machine(orch: &Orchestrator) -> mpsc::UnboundedReceiver<String> {
+    let (sender, mut executor) = mpsc::unbounded_channel();
+    let generation = orch.fleet.attach_announced_executor(sender);
+    let fleet = orch.fleet.clone();
+    let (grants_tx, grants) = mpsc::unbounded_channel::<String>();
+    cairn_common::task::spawn(async move {
+        while let Some(message) = executor.recv().await {
+            match message {
+                ExecutorMessage::Offer { entry_id, .. } => {
+                    fleet.handle_executor_message(
+                        crate::fleet::COLOCATED_EXECUTOR_ID,
+                        generation,
+                        ExecutorMessage::Claim { entry_id },
+                    );
+                }
+                ExecutorMessage::Granted {
+                    request,
+                    batch: Some(batch),
+                    ..
+                } => {
+                    let suite = batch.items[0].header.clone();
+                    let _ = grants_tx.send(suite.clone());
+                    fleet.handle_executor_message(
+                        crate::fleet::COLOCATED_EXECUTOR_ID,
+                        generation,
+                        ExecutorMessage::Result {
+                            request_id: request.request_id.clone(),
+                            attempt_id: request.attempt_id.clone(),
+                            outcome: passed_batch(&request, &suite, generation),
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+    });
+    grants
+}
+
+/// One turn-end wave of `job`, run to its end.
+async fn run_wave(orch: &Orchestrator, job: &str) -> String {
+    let attempt = request_turn_end_attempt(orch, job).expect("persist the attempt");
+    transition_turn_end_attempt(orch, job, &attempt, "claimed", None).expect("claim it");
+    let slot = orch
+        .try_begin_turn_end_checks(job, &attempt)
+        .expect("the slot is free");
+    tokio::time::timeout(
+        DEADLINE,
+        run_turn_end_checks(orch.clone(), job.to_string(), slot),
+    )
+    .await
+    .expect("the wave ends");
+    attempt
+}
+
+/// What a wave recorded: the head it sealed, its lanes' input hashes, and its
+/// reason.
+async fn recorded_wave(
+    db: &LocalDb,
+    attempt: &str,
+) -> (Option<String>, serde_json::Value, Option<String>) {
+    let attempt = attempt.to_string();
+    db.read(|conn| {
+        let attempt = attempt.clone();
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT sealed_commit, json_extract(plan_json, '$.inputHashes'), reason
+                       FROM turn_end_check_attempts WHERE id = ?1",
+                    (attempt.as_str(),),
+                )
+                .await?;
+            let row = rows.next().await?.expect("the attempt is recorded");
+            Ok::<_, crate::storage::DbError>((
+                row.opt_text(0)?,
+                row.opt_text(1)?
+                    .map(|json| serde_json::from_str(&json).unwrap())
+                    .unwrap_or(serde_json::Value::Null),
+                row.opt_text(2)?,
+            ))
+        })
+    })
+    .await
+    .unwrap()
+}
+
+fn drain(grants: &mut mpsc::UnboundedReceiver<String>) -> BTreeSet<String> {
+    let mut seen = BTreeSet::new();
+    while let Ok(suite) = grants.try_recv() {
+        seen.insert(suite);
+    }
+    seen
+}
+
+/// The cairn/9102 shape, end to end through the real planner. A node's wave
+/// settles; the node hands off and main advances by a change outside its
+/// patch. Its next turn-end wave declines the carry, judges the same head with
+/// the same lane input hashes, and submits nothing. A lane whose verdict a
+/// restart cut is then the only one submitted, still on that head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn a_handed_off_turn_end_judges_its_settled_head_from_the_ledger() {
+    use crate::orchestrator::base_advance::preparation::testing::{harness, BRANCH, JOB};
+    let Some(bin) = jj_bin() else {
+        return;
+    };
+    let h = harness(&bin, "turn_end_handed_off_head").await;
+    crate::projects::library_trust::trust_for_test(&h.db, "proj-1").await;
+    std::fs::create_dir_all(h.branch_ws.join(".cairn")).unwrap();
+    h.commit(
+        &h.branch_ws,
+        BRANCH,
+        ".cairn/config.yaml",
+        &base_relative_contract(),
+    );
+    let head = h.commit(&h.branch_ws, BRANCH, "feature.rs", "feature\n");
+    let mut grants = passing_machine(&h.orch);
+
+    let first = run_wave(&h.orch, JOB).await;
+    assert_eq!(
+        drain(&mut grants),
+        SUITES.iter().map(|suite| suite.to_string()).collect(),
+        "the first wave runs every lane"
+    );
+    let (sealed, settled_hashes, _) = recorded_wave(&h.db, &first).await;
+    assert_eq!(sealed.as_deref(), Some(head.as_str()));
+
+    h.db.execute_script(format!(
+        "INSERT INTO artifacts (id, job_id, artifact_type, schema_version, data, version,
+                                output_name, confirmed, created_at, updated_at)
+           VALUES ('pr', '{JOB}', 'create-pr', 1, '{{}}', 1, 'create-pr', 1, 1, 1);"
+    ))
+    .await
+    .unwrap();
+    // Outside the patch, but selected by base-relative gamma: judged against
+    // this base, gamma's change set would name it and its key would move.
+    let onto = h.advance_main("incoming.rs", "fn theirs() {}\n");
+
+    let declined = run_wave(&h.orch, JOB).await;
+    assert_eq!(h.tip(BRANCH), head, "the handed-off head is not carried");
+    let (sealed, hashes, reason) = recorded_wave(&h.db, &declined).await;
+    assert_eq!(sealed.as_deref(), Some(head.as_str()));
+    assert_eq!(
+        hashes, settled_hashes,
+        "every lane keys as on the settled wave"
+    );
+    assert!(
+        drain(&mut grants).is_empty(),
+        "a settled head submits nothing: {reason:?}"
+    );
+    let reason = reason.unwrap_or_default();
+    assert!(
+        reason.contains(&format!("Carry declined: onto main@{}", &onto[..12])),
+        "{reason}"
+    );
+
+    // A restart cut beta's lane before it recorded anything at this head.
+    h.db.execute_script(format!(
+        "DELETE FROM check_result_observations WHERE check_name = '{HELD}';
+         DELETE FROM check_result_cache WHERE check_name = '{HELD}';"
+    ))
+    .await
+    .unwrap();
+    let rearmed = run_wave(&h.orch, JOB).await;
+    let (sealed, hashes, _) = recorded_wave(&h.db, &rearmed).await;
+    assert_eq!(sealed.as_deref(), Some(head.as_str()));
+    assert_eq!(hashes, settled_hashes);
+    assert_eq!(
+        drain(&mut grants),
+        BTreeSet::from([HELD.to_string()]),
+        "only the lane without a verdict runs, on the same head"
+    );
+    assert_eq!(h.tip(BRANCH), head);
+}

@@ -1516,3 +1516,183 @@ async fn an_arrival_after_settlement_prepares_again() {
         "the later arrival prepared again"
     );
 }
+
+/// A turn-end review wave's capture of [`JOB`]'s branch under `carry`.
+fn review_capture(carry: CarryPolicy) -> PreparationRequest {
+    PreparationRequest {
+        capturing_review_of: Some(JOB.to_string()),
+        carry_policy: carry,
+        ..PreparationRequest::for_check("proj-1", BRANCH, Some(JOB.to_string()))
+    }
+}
+
+/// A handed-off head whose own patch replays onto a newer base unchanged is
+/// judged as it stands: nothing installs, and it is measured against the base
+/// it already contains, the coordinate its previous wave keyed every lane on.
+/// The same carry before handoff installs, as it always has.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_handed_off_wave_declines_a_carry_that_leaves_its_patch_unchanged() {
+    let h = harness_or_skip!("prep_declined_unchanged");
+    let head = h.commit(&h.branch_ws, BRANCH, "own.txt", "mine\n");
+    let judged = prepare_branch(&h.orch, review_capture(CarryPolicy::WhenPatchChanges))
+        .await
+        .unwrap_or_else(|refusal| panic!("a head on its base is judged as is: {refusal}"));
+    assert_eq!(judged.head_after, head);
+    assert!(!judged.advanced && judged.declined_carry.is_none());
+    let onto = h.advance_main("incoming.txt", "theirs\n");
+
+    let declined = prepare_branch(&h.orch, review_capture(CarryPolicy::WhenPatchChanges))
+        .await
+        .unwrap_or_else(|refusal| panic!("a disjoint base replays cleanly: {refusal}"));
+    assert!(!declined.advanced);
+    assert_eq!(declined.head_after, head);
+    assert_eq!(h.tip(BRANCH), head, "a declined carry installs nothing");
+    assert_eq!(
+        (declined.base_commit.as_str(), declined.tree.as_str()),
+        (judged.base_commit.as_str(), judged.tree.as_str()),
+        "the head is judged at the coordinate its previous wave judged"
+    );
+    assert!(
+        declined.pinned_base,
+        "its base is deliberately behind the live base"
+    );
+    assert_eq!(
+        declined
+            .declined_carry
+            .as_ref()
+            .map(|declined| declined.onto_base.as_str()),
+        Some(onto.as_str())
+    );
+
+    let carried = prepare_branch(&h.orch, review_capture(CarryPolicy::Always))
+        .await
+        .unwrap_or_else(|refusal| panic!("the carry installs before handoff: {refusal}"));
+    assert!(carried.advanced && carried.declined_carry.is_none());
+    assert_eq!(carried.base_commit, onto);
+    assert_ne!(h.tip(BRANCH), head);
+}
+
+/// A base change that reaches the branch's own patch (here a context line of
+/// its hunk) is news: the handed-off wave carries and judges the new head.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_handed_off_wave_carries_when_the_base_changes_its_patch() {
+    let h = harness_or_skip!("prep_declined_changed");
+    let lines: Vec<String> = (1..=10).map(|n| n.to_string()).collect();
+    let file = |edit: &dyn Fn(&mut Vec<String>)| {
+        let mut lines = lines.clone();
+        edit(&mut lines);
+        lines
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect::<String>()
+    };
+    let start = h.advance_main("long.txt", &file(&|_| {}));
+    h.set_bookmark(BRANCH, &start);
+    let head = h.commit(
+        &h.branch_ws,
+        BRANCH,
+        "long.txt",
+        &file(&|lines| lines[9] = "ten".into()),
+    );
+    let onto = h.advance_main("long.txt", &file(&|lines| lines[6] = "seven".into()));
+
+    let carried = prepare_branch(&h.orch, review_capture(CarryPolicy::WhenPatchChanges))
+        .await
+        .unwrap_or_else(|refusal| panic!("non-overlapping edits replay cleanly: {refusal}"));
+    assert!(carried.advanced, "a changed patch carries");
+    assert!(carried.declined_carry.is_none());
+    assert_eq!(carried.base_commit, onto);
+    assert_ne!(h.tip(BRANCH), head);
+}
+
+/// A conflict with the base is reported as before handoff, and a comparison
+/// that cannot be read proves nothing unchanged, so that carry installs.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_handed_off_wave_still_conflicts_and_carries_an_unreadable_comparison() {
+    let h = harness_or_skip!("prep_declined_conflict");
+    let head = h.commit(&h.branch_ws, BRANCH, "shared.txt", "original\nX\n");
+    h.advance_main("shared.txt", "original\nA\n");
+    match prepare_branch(&h.orch, review_capture(CarryPolicy::WhenPatchChanges)).await {
+        Err(PreparationRefusal::Conflict(conflict)) => assert_eq!(conflict.head, head),
+        Ok(_) => panic!("a conflicting base cannot be judged as handed off"),
+        Err(refusal) => panic!("the conflict is reported: {refusal}"),
+    }
+    assert_eq!(h.tip(BRANCH), head);
+
+    let h = harness_or_skip!("prep_declined_unreadable");
+    let head = h.commit(&h.branch_ws, BRANCH, "own.txt", "mine\n");
+    h.advance_main("incoming.txt", "theirs\n");
+    patch_compare_budgets()
+        .lock()
+        .unwrap()
+        .insert(h.store.clone(), Duration::ZERO);
+    let carried = prepare_branch(&h.orch, review_capture(CarryPolicy::WhenPatchChanges))
+        .await
+        .unwrap_or_else(|refusal| panic!("a disjoint base replays cleanly: {refusal}"));
+    assert!(carried.advanced, "an unreadable comparison carries");
+    assert_ne!(h.tip(BRANCH), head);
+    let recorded =
+        h.db.query_text(
+            "SELECT outcome FROM replay_comparisons WHERE bookmark = ?1 ORDER BY rowid DESC \
+             LIMIT 1",
+            (BRANCH.to_string(),),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        recorded.as_deref(),
+        Some("unreadable"),
+        "the install records the comparison that authorized it, not a later reading"
+    );
+}
+
+/// The decline is decided outside the lock. A base that moves to a
+/// conflicting commit meanwhile is not judged clean: the attempt races and
+/// the retry meets the conflict.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_base_that_moves_during_a_decline_is_prepared_again() {
+    let h = harness_or_skip!("prep_declined_raced");
+    let head = h.commit(&h.branch_ws, BRANCH, "shared.txt", "original\nX\n");
+    h.advance_main("incoming.txt", "theirs\n");
+    let (jj, main_ws, store) = (h.jj.clone(), h.main_ws.clone(), h.store.clone());
+    let mut moved = false;
+    on_compute(
+        &h.store,
+        Box::new(move |_| {
+            if std::mem::replace(&mut moved, true) {
+                return;
+            }
+            let _ = crate::jj::update_stale(&jj, &main_ws);
+            std::fs::write(main_ws.join("shared.txt"), "original\nA\n").unwrap();
+            crate::jj::seal(&jj, &main_ws, "edit shared.txt", None).unwrap();
+            let tip = crate::jj::bookmark_commit(&jj, &store, MAIN_LINE).unwrap();
+            jj.run(
+                &store,
+                &[
+                    "bookmark",
+                    "set",
+                    "main",
+                    "-r",
+                    &tip,
+                    "--allow-backwards",
+                    "--ignore-working-copy",
+                ],
+                "move main",
+            )
+            .unwrap();
+        }),
+    );
+    match prepare_branch(&h.orch, review_capture(CarryPolicy::WhenPatchChanges)).await {
+        Err(PreparationRefusal::Conflict(conflict)) => assert_eq!(conflict.head, head),
+        Ok(prepared) => panic!(
+            "a base that moved during the decline was judged clean: {:?}",
+            prepared.declined_carry
+        ),
+        Err(refusal) => panic!("the moved base's conflict is reported: {refusal}"),
+    }
+    assert_eq!(h.tip(BRANCH), head);
+}

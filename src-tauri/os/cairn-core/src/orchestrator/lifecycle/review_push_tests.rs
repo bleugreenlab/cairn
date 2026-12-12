@@ -1117,6 +1117,23 @@ async fn an_unconfirmed_latest_plan_version_is_the_reviewable_ref() {
     );
 }
 
+/// A node has handed off once its reviewable output is a `create-pr`; a plan
+/// awaiting review is reviewable but is not a handoff of a branch.
+#[tokio::test]
+async fn only_a_create_pr_artifact_hands_a_job_off() {
+    let db = test_db().await;
+    seed(&db, "initial").await;
+    use super::review_push::job_has_handed_off;
+    assert!(!job_has_handed_off(&db, "j-prod").await.unwrap());
+    insert_plan_chain(&db, 1, &[]).await;
+    assert!(
+        !job_has_handed_off(&db, "j-prod").await.unwrap(),
+        "an unconfirmed plan is not a handoff"
+    );
+    insert_artifact(&db, "create-pr", 1).await;
+    assert!(job_has_handed_off(&db, "j-prod").await.unwrap());
+}
+
 /// Who edits the child's plan: the parent coordinator's run, the builder's own
 /// run, or the desktop operator, whose request carries no run.
 enum PlanEditor {

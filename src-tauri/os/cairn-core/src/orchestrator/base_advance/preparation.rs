@@ -272,6 +272,33 @@ pub(crate) struct PreparationRequest {
     /// never runs under the batch; it is deferred (`advance_pending`) at the
     /// snapshot, and a hold that appears before install restarts the attempt.
     pub(crate) beside_run_batches: bool,
+    /// Whether a carry this preparation computes is installed whatever it
+    /// shows. A handed-off node's turn-end wave asks for
+    /// [`CarryPolicy::WhenPatchChanges`].
+    pub(crate) carry_policy: CarryPolicy,
+}
+
+/// When a computed carry onto the base is installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum CarryPolicy {
+    /// Every clean carry installs.
+    #[default]
+    Always,
+    /// A carry installs only when it tells someone something: the branch's
+    /// own patch changed, or the comparison could not prove it unchanged. A
+    /// carry that would only rebase an unchanged patch onto a newer base is
+    /// declined, and the branch head is judged as it stands, against the base
+    /// it already contains ([`DeclinedCarry`]). A conflict is unaffected.
+    WhenPatchChanges,
+}
+
+/// A clean carry computed and deliberately not installed under
+/// [`CarryPolicy::WhenPatchChanges`], because the branch's own patch replays
+/// onto `onto_base` unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeclinedCarry {
+    /// The base commit the carry was computed onto.
+    pub(crate) onto_base: String,
 }
 
 /// `bound`, clamped to what is left of the request's deadline.
@@ -313,6 +340,7 @@ impl PreparationRequest {
             expected_head: None,
             explicit_cost: None,
             beside_run_batches: false,
+            carry_policy: CarryPolicy::Always,
         }
     }
 
@@ -435,6 +463,10 @@ pub struct PreparedBranch {
     /// [`Context::with_advance_pending`]): what was deferred, why, and how to
     /// run it now. `None` when nothing is owed.
     pub(crate) advance_pending: Option<String>,
+    /// The carry this preparation computed and declined to install. Then
+    /// `head_after` is the unmoved head, `base_commit` is the base that head
+    /// contains, behind the live base, and `pinned_base` is set.
+    pub(crate) declined_carry: Option<DeclinedCarry>,
 }
 
 /// How a [`PreparedBranch`] coordinate came to be.
@@ -1404,6 +1436,7 @@ async fn prepare_branch_unobserved(
         recorded: std::sync::atomic::AtomicBool::new(false),
         fenced_here: std::sync::Mutex::new(None),
         held_by_batch: std::sync::Mutex::new(None),
+        compared: std::sync::Mutex::new(None),
         started: std::time::Instant::now(),
         cost: std::sync::Mutex::new(AttemptCost::default()),
     };
@@ -2485,6 +2518,9 @@ struct Context<'a> {
     /// the request lands beside it ([`PreparationRequest::beside_run_batches`])
     /// instead of being refused: its hold clause.
     held_by_batch: std::sync::Mutex<Option<String>>,
+    /// The candidate a [`CarryPolicy::WhenPatchChanges`] capture compared
+    /// before installing it, with that comparison.
+    compared: std::sync::Mutex<Option<(String, super::ReplayComparison)>>,
     started: std::time::Instant,
     /// What the latest attempt cost, for its replay cost sample.
     cost: std::sync::Mutex<AttemptCost>,
@@ -3014,6 +3050,7 @@ impl Context<'_> {
                 attempts: attempt,
                 session: None,
                 advance_pending: None,
+                declined_carry: None,
             })));
         }
         if let Some(debt) = debt {
@@ -3107,6 +3144,7 @@ impl Context<'_> {
                         session: Some(bound),
                         warnings: Vec::new(),
                         advance_pending: None,
+                        declined_carry: None,
                     })));
                 }
                 returned
@@ -3605,6 +3643,24 @@ impl Context<'_> {
             }
         };
         let tree = candidate.tree().map_err(PreparationRefusal::Repository)?;
+        if request.carry_policy == CarryPolicy::WhenPatchChanges
+            && candidate.head() != coordinate.head
+            && request.carry.is_none()
+            && !settlement_applied
+        {
+            if let Some(declined) = self
+                .decline_unchanged_carry(
+                    attempt,
+                    &relationship,
+                    &coordinate,
+                    candidate.head(),
+                    &recovered_export,
+                )
+                .await?
+            {
+                return Ok(declined);
+            }
+        }
         if candidate.head() == coordinate.head {
             crate::orchestrator::conflict_wake::clean_ordered(
                 self.orch,
@@ -3636,6 +3692,7 @@ impl Context<'_> {
                 session: None,
                 warnings: Vec::new(),
                 advance_pending: None,
+                declined_carry: None,
             })));
         }
 
@@ -3862,7 +3919,101 @@ impl Context<'_> {
             session: None,
             warnings,
             advance_pending: None,
+            declined_carry: None,
         })))
+    }
+
+    /// Under [`CarryPolicy::WhenPatchChanges`], the judged head when the clean
+    /// carry `candidate` would only rebase an unchanged patch onto a newer
+    /// base: the branch's own head, measured against the base it contains.
+    /// `None` when the carry must install: the patch changed, the comparison
+    /// could not read it (nothing proves it untouched), or the head already
+    /// contains the base and the carry only heals its history. Compared
+    /// exactly as an installed carry's review rule compares it, and before any
+    /// install, export, publication or withdrawal, so a declined carry leaves
+    /// nothing behind.
+    async fn decline_unchanged_carry(
+        &self,
+        attempt: u32,
+        relationship: &BaseRelationship,
+        coordinate: &crate::jj::AdvanceCoordinate,
+        candidate: String,
+        recovered_export: &PreparedExport,
+    ) -> Result<Option<Attempt>, PreparationRefusal> {
+        let request = self.request;
+        let branch = request.branch.as_str();
+        let compare_budget = within_deadline(request, PATCH_COMPARE_BUDGET);
+        #[cfg(test)]
+        let compare_budget = tests::patch_compare_budget(&self.store).unwrap_or(compare_budget);
+        let (comparison, fork) = super::read_replayed_patch_bounded(
+            self.jj.clone(),
+            self.store.clone(),
+            coordinate.head.clone(),
+            candidate.clone(),
+            coordinate.base.clone(),
+            compare_budget,
+        )
+        .await;
+        let fork = match (&comparison, fork) {
+            (super::ReplayComparison::Unchanged, Some(fork)) if fork != coordinate.base => fork,
+            _ => {
+                // The measurement that authorized this install is the one its
+                // follow-up records and withdraws by.
+                *self.compared.lock().unwrap() = Some((candidate, comparison));
+                return Ok(None);
+            }
+        };
+        // Compared without the lock: a base or relationship that moved since
+        // may conflict where the compared base did not, so it is computed again.
+        let guard = self.lock("judge the handed-off head").await?;
+        if let Some(raced) = self.moved_since(relationship, coordinate).await? {
+            drop(guard);
+            return Ok(Some(Attempt::Raced(raced)));
+        }
+        let (guard, tree) = self.tree_of(guard, &coordinate.head).await?;
+        drop(guard);
+        // The replay is clean, so this head is not in conflict with the base.
+        crate::orchestrator::conflict_wake::clean_ordered(
+            self.orch,
+            self.db,
+            &request.project_id,
+            branch,
+            &coordinate.head,
+            &coordinate.base,
+            self.observation_ticket
+                .load(std::sync::atomic::Ordering::SeqCst),
+        )
+        .await
+        .map_err(PreparationRefusal::Repository)?;
+        log::info!(
+            "branch preparation[{branch}]: carry onto `{}` at {} declined (replay {candidate} \
+             dropped), own patch unchanged; judging {} against {fork}",
+            coordinate.base_branch,
+            coordinate.base,
+            coordinate.head
+        );
+        Ok(Some(Attempt::Prepared(Box::new(PreparedBranch {
+            project_id: request.project_id.clone(),
+            store: self.store.clone(),
+            branch: branch.to_string(),
+            head_before: coordinate.head.clone(),
+            head_after: coordinate.head.clone(),
+            tree,
+            provenance: Provenance::Prepared {
+                relationship: relationship.clone(),
+            },
+            base_commit: fork,
+            pinned_base: true,
+            advanced: false,
+            export: recovered_export.clone(),
+            attempts: attempt,
+            session: None,
+            warnings: Vec::new(),
+            advance_pending: None,
+            declined_carry: Some(DeclinedCarry {
+                onto_base: coordinate.base.clone(),
+            }),
+        }))))
     }
 
     /// Mark each rule's taken paths of `candidate` stale, under the install
@@ -4025,7 +4176,16 @@ impl Context<'_> {
         let compare_budget = within_deadline(request, PATCH_COMPARE_BUDGET);
         #[cfg(test)]
         let compare_budget = tests::patch_compare_budget(&self.store).unwrap_or(compare_budget);
-        let comparison = if merge_mode && request.carry.is_none() {
+        let compared = self
+            .compared
+            .lock()
+            .unwrap()
+            .take()
+            .filter(|(candidate, _)| *candidate == installed.head)
+            .map(|(_, comparison)| comparison);
+        let comparison = if let Some(compared) = compared {
+            Some(compared)
+        } else if merge_mode && request.carry.is_none() {
             None
         } else {
             Some(
@@ -4163,6 +4323,7 @@ impl Context<'_> {
             session: None,
             warnings: Vec::new(),
             advance_pending: None,
+            declined_carry: None,
         })))
     }
 
@@ -4498,6 +4659,7 @@ impl Context<'_> {
             session: bound,
             warnings: Vec::new(),
             advance_pending: Some(pending),
+            declined_carry: None,
         })))
     }
 

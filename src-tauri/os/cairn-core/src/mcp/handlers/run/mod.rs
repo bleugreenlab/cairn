@@ -1894,6 +1894,7 @@ async fn exact_request_coordinate(
             session: None,
             warnings: Vec::new(),
             advance_pending: None,
+            declined_carry: None,
         },
         db,
     })

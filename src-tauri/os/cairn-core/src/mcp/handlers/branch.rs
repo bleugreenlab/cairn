@@ -530,8 +530,11 @@ pub(crate) enum CapturePurpose {
     },
     /// The turn-end review wave of `job_id`, capturing its own head. A replay
     /// this capture installs must not withdraw the very wave capturing it.
+    /// `carry` is [`CarryPolicy::WhenPatchChanges`] once the node has handed
+    /// off, so a turn end does not move the head its reviewers were told of.
     ReviewWave {
         job_id: String,
+        carry: crate::orchestrator::base_advance::preparation::CarryPolicy,
     },
     Run,
 }
@@ -557,6 +560,11 @@ pub(crate) struct PreparedCapture {
     /// Follow-up work an accepted install left incomplete, including a failed
     /// Git export. The coordinate stands regardless; the result says so.
     pub(crate) warnings: Vec<String>,
+    /// The carry the preparation computed and did not install, because the
+    /// branch's own patch replays onto it unchanged. `base_commit` is then the
+    /// older base `head_after` contains, not the live base.
+    pub(crate) declined_carry:
+        Option<crate::orchestrator::base_advance::preparation::DeclinedCarry>,
 }
 
 /// One immutable capture of a requested revision. Every later stage (contract,
@@ -602,6 +610,27 @@ impl CapturedRevision {
             )
         };
         let mut text = match (&self.prepared, &self.revision.authority) {
+            (
+                Some(
+                    prepared @ PreparedCapture {
+                        declined_carry: Some(declined),
+                        ..
+                    },
+                ),
+                _,
+            ) => {
+                format!(
+                    "`{}` at {} replays onto its base `{}@{}` with its own patch unchanged, so \
+                     that carry was declined and the head is judged as it stands, against \
+                     `{}@{}`; nothing was changed",
+                    prepared.branch,
+                    short_commit(&prepared.head_after),
+                    prepared.base_branch,
+                    short_commit(&declined.onto_base),
+                    prepared.base_branch,
+                    short_commit(&prepared.base_commit),
+                )
+            }
             (Some(prepared), _) if prepared.advanced => format!(
                 "prepared `{}` onto its base `{}@{}`: head {} became {}",
                 prepared.branch,
@@ -797,8 +826,9 @@ pub(crate) async fn capture_revision(
             named,
             requester_job_id,
         ),
-        CapturePurpose::ReviewWave { job_id } => PreparationRequest {
+        CapturePurpose::ReviewWave { job_id, carry } => PreparationRequest {
             capturing_review_of: Some(job_id),
+            carry_policy: carry,
             ..PreparationRequest::for_check(project_id, branch.clone(), owner)
         },
         CapturePurpose::Run => PreparationRequest::for_run(project_id, branch.clone(), owner),
@@ -844,6 +874,7 @@ pub(crate) async fn capture_revision(
         advanced: prepared.advanced,
         attempts: prepared.attempts,
         warnings,
+        declined_carry: prepared.declined_carry.clone(),
     };
     Ok(CapturedRevision {
         revision,

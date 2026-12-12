@@ -85,6 +85,11 @@ pub struct CheckCapture {
     /// Incomplete follow-up of an accepted install, such as a failed export.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// The live base commit a clean carry was computed onto and declined,
+    /// because the branch's own patch replays onto it unchanged. `base_commit`
+    /// is then the older base the judged head contains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declined_onto: Option<String>,
     pub provenance: String,
 }
 
@@ -109,6 +114,9 @@ impl CheckCapture {
             warnings: prepared
                 .map(|prepared| prepared.warnings.clone())
                 .unwrap_or_default(),
+            declined_onto: prepared
+                .and_then(|prepared| prepared.declined_carry.as_ref())
+                .map(|declined| declined.onto_base.clone()),
             provenance: captured.provenance(),
         }
     }

@@ -7670,6 +7670,7 @@ mod capture_provenance_tests {
                 advanced: true,
                 attempts: Some(2),
                 warnings: vec!["export recovery is pending".into()],
+                declined_onto: None,
                 provenance: "accepted capture provenance".into(),
             }),
         }

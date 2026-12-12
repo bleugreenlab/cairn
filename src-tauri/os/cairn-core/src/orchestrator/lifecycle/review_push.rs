@@ -2200,6 +2200,31 @@ pub(crate) async fn review_artifact_ref(
     ))
 }
 
+/// Whether `job_id` has handed off: its node's reviewable output is a
+/// `create-pr` artifact, under the same [`REVIEWABLE_ARTIFACT_PREDICATE`] that
+/// decides what is reviewable.
+pub(crate) async fn job_has_handed_off(
+    db: &crate::storage::LocalDb,
+    job_id: &str,
+) -> Result<bool, String> {
+    db.query_opt(handed_off_sql(), (job_id.to_string(),), |_| Ok(()))
+        .await
+        .map(|row| row.is_some())
+        .map_err(|error| error.to_string())
+}
+
+/// [`job_has_handed_off`]'s statement; `?1` is the job id.
+pub(super) fn handed_off_sql() -> String {
+    format!(
+        "SELECT 1 FROM {REVIEW_ARTIFACTS}
+           JOIN jobs j ON a.job_id = j.id
+          WHERE a.job_id = ?1
+            AND a.artifact_type = 'create-pr'
+            AND {REVIEWABLE_ARTIFACT_PREDICATE}
+          LIMIT 1"
+    )
+}
+
 /// [`review_artifact_ref`]'s statement; `?1` is the job id. It selects
 /// `updated_at` and `written_by_job_id`, which the index does not cover, so
 /// only the rows that pass the predicate (a job's chain heads) fetch their row.

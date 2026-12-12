@@ -254,6 +254,7 @@ fn exact_coordinate(
         session: None,
         warnings: Vec::new(),
         advance_pending: None,
+        declined_carry: None,
     }
 }
 

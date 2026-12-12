@@ -1046,6 +1046,7 @@ fn handoff_wave(head: &str) -> HandoffWave {
         checks_uri: HANDOFF_CHECKS.to_string(),
         head: head.to_string(),
         kept_across: Vec::new(),
+        declined_onto: None,
         conflict: None,
     }
 }
@@ -1165,7 +1166,8 @@ async fn a_red_wave_and_each_new_head_are_their_own_wake() {
 
 /// A coordinator that muted the child is not woken; the verdict rides along
 /// with its next run, as the artifact's own review wake does. A wave kept across
-/// a base carry says its verdicts stand for the carried head.
+/// a base carry names it, and a head judged without its carry says the merge
+/// carries it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_muted_reviewer_is_not_woken_and_a_kept_wave_names_its_carry() {
     use crate::execution::checks_status::NodeCheckState::Passed;
@@ -1198,10 +1200,47 @@ async fn a_muted_reviewer_is_not_woken_and_a_kept_wave_names_its_carry() {
     assert_eq!(told.len(), 1, "{told:#?}");
     assert!(
         told[0].contains(
-            "the carry kept its patch (replay: comparison unchanged), so these verdicts stand for the carried head"
+            "the carry kept its patch (replay: comparison unchanged). These verdicts are for the head above"
         ),
         "{}",
         told[0]
+    );
+
+    // The same head and verdicts, now judged behind a newer base: the reviewer
+    // is told once that the merge will carry it, and not again as the base
+    // keeps advancing.
+    let mut same_head = handoff_wave("3333333333333333");
+    same_head.kept_across = wave.kept_across.clone();
+    same_head.declined_onto = Some("main@abcdef012345".to_string());
+    route_handoff_checks(&orch, &same_head, &green)
+        .await
+        .unwrap();
+    let told = handoff_messages(&orch.db.local).await;
+    assert_eq!(
+        told.len(),
+        2,
+        "the first decline on a reported head is told: {told:#?}"
+    );
+    assert!(told[1].contains("This head is behind its base `main@abcdef012345`"));
+    same_head.declined_onto = Some("main@0123456789ab".to_string());
+    route_handoff_checks(&orch, &same_head, &green)
+        .await
+        .unwrap();
+    assert_eq!(
+        handoff_messages(&orch.db.local).await.len(),
+        2,
+        "a later base advance on the same head tells nothing new"
+    );
+
+    let mut behind = handoff_wave("4444444444444444");
+    behind.declined_onto = Some("main@abcdef012345".to_string());
+    route_handoff_checks(&orch, &behind, &green).await.unwrap();
+    let told = handoff_messages(&orch.db.local).await;
+    assert!(
+        told.iter().any(|message| message
+            .contains("This head is behind its base `main@abcdef012345`")
+            && message.contains("the merge carries it")),
+        "a head judged without its carry tells the reviewer the merge carries it: {told:#?}"
     );
 }
 
