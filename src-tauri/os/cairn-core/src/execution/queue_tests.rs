@@ -772,7 +772,8 @@ fn an_own_slice_can_trade_only_the_seats_it_releases() {
             + 1;
         assert_eq!(target, if trade { 1 } else { 3 });
         assert_eq!(
-            plan_slice_move(&mut rows, &facts, CAP, &actor, "own-up", target, false),
+            plan_slice_move(&mut rows, &facts, CAP, &actor, "own-up", target, false)
+                .map(|plan| plan.map(|plan| plan.place)),
             Ok(Some(target))
         );
         let after = update_seats(&mut rows, &facts, CAP);
@@ -831,8 +832,9 @@ fn an_own_slice_move_reads_its_position_in_the_shown_list() {
         (5, Some(5)),
     ] {
         let mut rows = start.clone();
-        let place =
-            plan_slice_move(&mut rows, &facts, SEATS, &actor, "own-run", position, false).unwrap();
+        let place = plan_slice_move(&mut rows, &facts, SEATS, &actor, "own-run", position, false)
+            .unwrap()
+            .map(|plan| plan.place);
         assert_eq!(place, expected, "position {position}");
         let after = update_seats(&mut rows, &facts, SEATS);
         match place {
@@ -852,6 +854,19 @@ fn an_own_slice_move_reads_its_position_in_the_shown_list() {
                 "{id} at {position}"
             );
         }
+    }
+    // The free positions are 1, 3 and 5. A position that is not free aims at
+    // the nearest free one when retargeted, the earlier on a tie.
+    assert_eq!(
+        start_state.free_positions(|item| item.thread_id.as_deref() == Some("own")),
+        [1, 3, 5]
+    );
+    for (position, target) in [(2, 1), (4, 3), (9, 5)] {
+        let mut rows = start.clone();
+        let plan = plan_slice_move(&mut rows, &facts, SEATS, &actor, "own-run", position, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.target, target, "position {position}");
     }
 }
 

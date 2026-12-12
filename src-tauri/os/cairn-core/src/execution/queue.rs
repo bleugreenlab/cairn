@@ -152,6 +152,12 @@ impl QueueItem {
         }
     }
 
+    /// Its place in line said in words, for replies that also print its list
+    /// position: `13th in line for a seat`. `None` when it is not in line.
+    pub fn in_line_phrase(&self) -> Option<String> {
+        self.in_line().map(in_line_phrase)
+    }
+
     /// What a launch held for this entry says: `Queued 2`.
     pub fn queued_label(&self) -> String {
         match self.in_line() {
@@ -198,6 +204,22 @@ impl QueueState {
             .filter(|item| !item.parked)
             .position(|item| item.execution_id == execution_id)
             .map(|index| index + 1)
+    }
+
+    /// The shown one-based positions an owner can name in a move without
+    /// approval, earliest first: the places its own unparked entries hold. A
+    /// move to one of them permutes the owner's own slots; any other position
+    /// is the operator's to approve. The filing reply's hint and the move's own
+    /// decision both read this over the shown list, so on an unchanged queue
+    /// they agree.
+    pub fn free_positions(&self, owns: impl Fn(&QueueItem) -> bool) -> Vec<usize> {
+        self.items
+            .iter()
+            .filter(|item| !item.parked)
+            .enumerate()
+            .filter(|(_, item)| owns(item))
+            .map(|(index, _)| index + 1)
+            .collect()
     }
 
     /// Whether `execution_id` holds a seat.
@@ -601,13 +623,52 @@ pub fn plan_shown_move(
     Ok(place_of(rows, facts) + 1)
 }
 
+/// A place in line in words: `13th in line for a seat`. Replies print it
+/// beside the list position a move names, so neither number is left bare.
+pub fn in_line_phrase(place: usize) -> String {
+    format!("{} in line for a seat", ordinal(place))
+}
+
+/// `1st`, `2nd`, `13th`.
+pub fn ordinal(n: usize) -> String {
+    let suffix = if (11..=13).contains(&(n % 100)) {
+        "th"
+    } else {
+        match n % 10 {
+            1 => "st",
+            2 => "nd",
+            3 => "rd",
+            _ => "th",
+        }
+    };
+    format!("{n}{suffix}")
+}
+
+/// The free position nearest `position` (see [`QueueState::free_positions`]),
+/// the earlier on a tie: for a move up past every free position, the earliest.
+pub fn nearest_free_position(free: &[usize], position: usize) -> Option<usize> {
+    free.iter()
+        .copied()
+        .min_by_key(|free| (free.abs_diff(position), *free))
+}
+
+/// Where an own-slice move went: the free position it aimed at (the one asked
+/// for, or the nearest free one when retargeted) and the shown place it took.
+/// The two differ when the entry takes an own slot whose seat the permutation
+/// does not release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SlicePlan {
+    target: usize,
+    place: usize,
+}
+
 /// Permute the actor's own unparked slots without displacing another owner's
 /// entry, trading only the seats the permutation releases. `position` is a
 /// one-based place in the shown list, as for every move: it is an own-slice
-/// move when the entry shown there is the actor's own, and the entry takes
+/// move when it is one of the actor's free positions, and the entry takes
 /// whichever own slot shows it nearest that place. Any other place returns
-/// `None` unchanged, or with `allow_fallback` takes the earliest own slot
-/// while approval is pending. Returns the shown one-based place it takes.
+/// `None` unchanged, or with `retarget` aims at the nearest free position
+/// instead.
 fn plan_slice_move(
     rows: &mut Vec<StoredRow>,
     facts: &HashMap<String, ExecutionFact>,
@@ -615,8 +676,8 @@ fn plan_slice_move(
     actor: &super::placement::protection::Actor,
     execution_id: &str,
     position: usize,
-    allow_fallback: bool,
-) -> Result<Option<usize>, String> {
+    retarget: bool,
+) -> Result<Option<SlicePlan>, String> {
     if position == 0 {
         return Err("Position must be positive.".into());
     }
@@ -642,10 +703,16 @@ fn plan_slice_move(
             .map(|item| item.execution_id)
             .collect()
     };
-    let own_place = listed(rows).get(position - 1).is_some_and(|id| owns(id));
-    if !own_place && !allow_fallback {
+    let free = shown(rows, facts, cap).free_positions(|item| owns(&item.execution_id));
+    let target = if free.contains(&position) {
+        position
+    } else if retarget {
+        // The moved entry's own place is always free, so there is one.
+        nearest_free_position(&free, position)
+            .ok_or("Execution is absent or parked; unpark it before moving it.")?
+    } else {
         return Ok(None);
-    }
+    };
     let before = decide(rows, facts, cap);
     let permuted = |to: usize| {
         let mut trial = rows.clone();
@@ -668,20 +735,19 @@ fn plan_slice_move(
     // Among slots that show it equally near, take the stored slot nearest the
     // number: a waiter that cannot show above working seats then shows at the
     // place once it works again.
-    let to = if own_place {
-        (0..slots.len())
-            .min_by_key(|to| {
-                (
-                    place_of(&permuted(*to)).abs_diff(position - 1),
-                    slots[*to].abs_diff(position - 1),
-                )
-            })
-            .expect("the moved entry owns a slot")
-    } else {
-        0
-    };
+    let to = (0..slots.len())
+        .min_by_key(|to| {
+            (
+                place_of(&permuted(*to)).abs_diff(target - 1),
+                slots[*to].abs_diff(target - 1),
+            )
+        })
+        .expect("the moved entry owns a slot");
     *rows = permuted(to);
-    Ok(Some(place_of(rows) + 1))
+    Ok(Some(SlicePlan {
+        target,
+        place: place_of(rows) + 1,
+    }))
 }
 
 /// An owner can trade the seats its permutation released, not claim a
@@ -1720,6 +1786,9 @@ pub struct QueueChange {
     pub own_slice: bool,
     pub from_position: Option<usize>,
     pub ask_filed: bool,
+    /// The free position an own-slice move aimed at in place of the one asked
+    /// for, which was not free. When it is `from_position`, nothing moved.
+    pub retargeted: Option<usize>,
 }
 
 impl std::ops::Deref for QueueChange {
@@ -1914,25 +1983,36 @@ pub async fn apply_override_with_delta(
         .ok_or_else(|| "Queue override was not applied.".into())
 }
 
-/// Reorder only the authenticated owner's unparked slots. A target that is
-/// not an own slot in the shown list returns `None` unless an ask was supplied.
-/// In that case the fallback and card commit together.
+/// What an own-slice move does when the position it names is not one of the
+/// owner's free positions ([`QueueState::free_positions`]).
+pub enum SliceFallback<'a> {
+    /// Nothing: [`move_within_slice`] returns `None`.
+    Exact,
+    /// Take the nearest free position instead. Nothing is asked of anyone.
+    Nearest,
+    /// Take the nearest free position and file this ask for the named one,
+    /// committing the move and the card together.
+    Ask(&'a crate::mcp::handlers::authority::AuthorityPromptDetail),
+}
+
+/// Reorder only the authenticated owner's unparked slots. A position that is
+/// not one of the owner's free positions is handled as `fallback` says.
 pub async fn move_within_slice(
     orch: &Orchestrator,
     actor: super::placement::protection::Actor,
     execution_id: String,
     position: usize,
-    ask: Option<&crate::mcp::handlers::authority::AuthorityPromptDetail>,
+    fallback: SliceFallback<'_>,
 ) -> Result<Option<QueueChange>, String> {
     if actor.project_id.is_none() || actor.thread_id.is_none() {
         return Err("An own-slice move requires a project and thread.".into());
     }
-    let mode = if let Some(detail) = ask {
-        OverrideMode::OwnSliceWithAsk(Box::new(
+    let mode = match fallback {
+        SliceFallback::Exact => OverrideMode::OwnSlice,
+        SliceFallback::Nearest => OverrideMode::OwnSliceNearest,
+        SliceFallback::Ask(detail) => OverrideMode::OwnSliceWithAsk(Box::new(
             crate::mcp::handlers::permission::QueueMoveAsk::new(detail)?,
-        ))
-    } else {
-        OverrideMode::OwnSlice
+        )),
     };
     apply_override_scoped(
         orch,
@@ -2098,6 +2178,7 @@ enum OverrideMode {
         trade_own_slice: bool,
     },
     OwnSlice,
+    OwnSliceNearest,
     OwnSliceWithAsk(Box<crate::mcp::handlers::permission::QueueMoveAsk>),
 }
 
@@ -2217,6 +2298,7 @@ async fn apply_override_scoped(
     let mut own_slice = false;
     let mut ask = None;
     let mut asked_position = None;
+    let mut retargeted = None;
     let approved = matches!(mode, OverrideMode::Approved { .. });
     let moved_id = match &mutation {
         protection::Mutation::Move { execution_id, .. } => Some(execution_id.clone()),
@@ -2242,7 +2324,7 @@ async fn apply_override_scoped(
             return Err("Only a move can reorder an own slice.".into());
         };
         let requested = *position;
-        let actual = if matches!(
+        let planned = if matches!(
             mode,
             OverrideMode::Approved {
                 trade_own_slice: false,
@@ -2261,25 +2343,46 @@ async fn apply_override_scoped(
                 false,
             )?
         };
-        own_slice = !approved || actual.is_some();
-        let actual = match (actual, mode) {
-            (Some(actual), _) => actual,
+        own_slice = !approved || planned.is_some();
+        let mut retarget = |rows: &mut Vec<StoredRow>| {
+            let plan = plan_slice_move(
+                rows,
+                &facts,
+                fleet_cap,
+                &actor,
+                execution_id,
+                requested,
+                true,
+            )?
+            .expect("a retargeted move takes an own slot");
+            retargeted = Some(plan.target);
+            Ok::<_, String>(plan)
+        };
+        let actual = match (planned, mode) {
+            (Some(plan), _) => plan.place,
+            (None, OverrideMode::OwnSliceNearest) => {
+                let plan = retarget(&mut rows)?;
+                if from_position == Some(plan.target) {
+                    // Already at the nearest free position: no write, no pin.
+                    return Ok(Some(QueueChange {
+                        state: before,
+                        lost_seats: Vec::new(),
+                        gained_seats: Vec::new(),
+                        own_slice: true,
+                        from_position,
+                        ask_filed: false,
+                        retargeted,
+                    }));
+                }
+                plan.place
+            }
             (None, OverrideMode::OwnSliceWithAsk(card)) => {
-                let actual = plan_slice_move(
-                    &mut rows,
-                    &facts,
-                    fleet_cap,
-                    &actor,
-                    execution_id,
-                    requested,
-                    true,
-                )?
-                .expect("the fallback takes an own slot");
-                if actual != requested {
+                let plan = retarget(&mut rows)?;
+                if plan.place != requested {
                     asked_position = Some((execution_id.clone(), requested));
                     ask = Some(card);
                 }
-                actual
+                plan.place
             }
             (None, OverrideMode::Approved { .. }) => plan_shown_move(
                 &mut rows,
@@ -2428,6 +2531,7 @@ async fn apply_override_scoped(
         own_slice,
         from_position,
         ask_filed: asked,
+        retargeted,
     }))
 }
 
@@ -3026,7 +3130,8 @@ pub async fn filing_snapshot(
         .await
         .map_err(|e| e.to_string())?;
     let (facts, _, _) = execution_facts(orch, &stored).await?;
-    let state = decide(&stored, &facts, cap(orch));
+    // The shown order, which every move names its position in.
+    let state = shown(&stored, &facts, cap(orch));
     let placement = orch
         .db
         .local

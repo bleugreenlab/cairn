@@ -331,11 +331,16 @@ fn parse(payload: &serde_json::Value) -> Result<(Vec<String>, Act), String> {
         }
         return Ok((ids, Act::Unpin(Vec::new())));
     }
-    let expected = if name == "move" { 2 } else { 1 };
+    let expected = match (name.as_str(), value.get("askOperator")) {
+        ("move", Some(ask)) if ask.is_boolean() => 3,
+        ("move", Some(_)) => return Err("move.askOperator must be true or false.".into()),
+        ("move", None) => 2,
+        _ => 1,
+    };
     let entry = value
         .as_object()
         .filter(|o| o.len() == expected)
-        .ok_or("A queue action names one execution; move also requires a 1-based position.")?;
+        .ok_or("A queue action names one execution; move also requires a 1-based position, and may add askOperator:true.")?;
     let id = entry
         .get("execution")
         .and_then(|v| v.as_str())
@@ -357,6 +362,17 @@ fn parse(payload: &serde_json::Value) -> Result<(Vec<String>, Act), String> {
         _ => return Err("Unknown queue action; use move, park, unpark or unpin.".into()),
     };
     Ok((vec![id], act))
+}
+
+/// Whether a move asks the operator for its exact position when that position
+/// needs approval. Without it, an own entry's move never asks: it takes the
+/// nearest position that needs no approval, and says so.
+fn asks_operator(payload: &serde_json::Value) -> bool {
+    payload
+        .get("move")
+        .and_then(|entry| entry.get("askOperator"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// A queue act as the operator would approve it: the authority it needs, the
@@ -541,16 +557,26 @@ pub(crate) async fn queue_authority(
         // Another thread's entry: never an own-slice move, whatever it passes.
         Ok((authority, _, Act::Move(_), _, Some(_))) => Prepared::Authority(authority),
         Ok((authority, ids, Act::Move(position), _, None)) => {
+            // An own entry's move asks only when it says so; otherwise the
+            // door moves it, to the position or the nearest free one.
+            if !asks_operator(payload) {
+                return None;
+            }
             let state = queue::read(orch).await.ok()?;
             let subject = state.item(&ids[0])?;
-            // `position` is a shown place: an own-slice move when the entry
-            // shown there is the subject thread's.
+            // `position` is a shown place: an own-slice move when it is one of
+            // the subject thread's free positions in this project.
             if let Some(destination) = state
-                .items
-                .iter()
-                .filter(|item| !item.parked)
-                .nth(position.saturating_sub(1))
-                .filter(|item| position > 0 && item.thread_id == subject.thread_id)
+                .free_positions(|item| item.thread_id == subject.thread_id)
+                .contains(&position)
+                .then(|| {
+                    state
+                        .items
+                        .iter()
+                        .filter(|item| !item.parked)
+                        .nth(position - 1)
+                })
+                .flatten()
             {
                 // A thread can parent work in several projects. Direct moves
                 // share both the target project's identity and the thread.
@@ -757,10 +783,15 @@ pub(super) async fn dispatch(
             }
             reply(message)
         };
-        if let Some(change) =
-            queue::move_within_slice(orch, queue_actor.clone(), ids[0].clone(), position, None)
-                .await
-                .map_err(fail)?
+        if let Some(change) = queue::move_within_slice(
+            orch,
+            queue_actor.clone(),
+            ids[0].clone(),
+            position,
+            queue::SliceFallback::Exact,
+        )
+        .await
+        .map_err(fail)?
         {
             return Ok(Some(own_move(&change).await));
         }
@@ -801,7 +832,45 @@ pub(super) async fn dispatch(
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
                 {
-                    return Err(fail("The requested queue move has no active approval, so it was not applied. Read the queue and retry if it is still needed.".into()));
+                    return Err(fail(format!(
+                        "Position {position} needs the operator's approval and this write is \
+                         atomic, so nothing moved. Add askOperator:true to the move to ask for it \
+                         (the write then waits for the answer), or name a position one of your \
+                         own entries holds."
+                    )));
+                }
+                if !asks_operator(payload) {
+                    // Not asked for: the nearest position that needs no
+                    // approval, said plainly, and nothing filed.
+                    let change = queue::move_within_slice(
+                        orch,
+                        queue_actor,
+                        ids[0].clone(),
+                        position,
+                        queue::SliceFallback::Nearest,
+                    )
+                    .await
+                    .map_err(fail)?
+                    .ok_or_else(|| fail("Queue move could not be applied.".into()))?;
+                    let free = change.retargeted.unwrap_or(position);
+                    let ask = format!(
+                        "To ask the operator for position {position}, patch {} with \
+                         {{move:{{execution:\"{name}\",position:{position},askOperator:true}}}}.",
+                        item.target
+                    );
+                    if change.from_position == Some(free) {
+                        return Ok(Some(reply(format!(
+                            "Position {position} needs the operator's approval, and {name} \
+                             already holds position {free}, the nearest position that needs \
+                             none, so nothing moved and nothing was asked. {ask}"
+                        ))));
+                    }
+                    let moved = own_move(&change).await;
+                    return Ok(Some(format!(
+                        "{moved} Position {position} needs the operator's approval, so the move \
+                         took position {free} instead, the nearest position that needs none; \
+                         nothing was asked. {ask}"
+                    )));
                 }
                 use cairn_core::internal::mcp::handlers::{authority, fence};
                 use cairn_core::models::Fence;
@@ -827,7 +896,7 @@ pub(super) async fn dispatch(
                     queue_actor,
                     ids[0].clone(),
                     position,
-                    Some(&ask),
+                    queue::SliceFallback::Ask(&ask),
                 )
                 .await
                 .map_err(fail)?
@@ -837,7 +906,9 @@ pub(super) async fn dispatch(
                 }
                 let moved = crate::queue::move_message(orch, &ids[0], &change).await;
                 return Ok(Some(reply(format!(
-                    "{moved} Asked the operator to move {name} to position {position}; it holds the earliest of {}'s own slots meanwhile. The outcome will arrive as a wake.",
+                    "{moved} Asked the operator to move {name} to position {position}; meanwhile \
+                     it holds the nearest position {} can take without approval. The outcome \
+                     will arrive as a wake.",
                     asker.thread_name,
                 ))));
             }
@@ -870,7 +941,7 @@ pub(super) async fn dispatch(
 
 #[cfg(test)]
 mod payload_tests {
-    use super::{parse, Act, Named};
+    use super::{asks_operator, parse, Act, Named};
     use serde_json::json;
 
     #[test]
@@ -910,6 +981,16 @@ mod payload_tests {
             (vec!["e".into()], Act::Move(1))
         );
         assert_eq!(
+            parse(&json!({"move":{"execution":"e","position":1,"askOperator":true}})).unwrap(),
+            (vec!["e".into()], Act::Move(1))
+        );
+        assert!(asks_operator(
+            &json!({"move":{"execution":"e","position":1,"askOperator":true}})
+        ));
+        assert!(!asks_operator(
+            &json!({"move":{"execution":"e","position":1}})
+        ));
+        assert_eq!(
             parse(&json!({"park":{"execution":"e"}})).unwrap(),
             (vec!["e".into()], Act::Park)
         );
@@ -935,6 +1016,8 @@ mod payload_tests {
             json!({"move":{"execution":"e","position":1},"park":{"execution":"e"}}),
             json!({"order":["e"]}),
             json!({"park":{"execution":""}}),
+            json!({"move":{"execution":"e","position":1,"askOperator":"yes"}}),
+            json!({"park":{"execution":"e","askOperator":true}}),
         ] {
             assert!(parse(&payload).is_err(), "{payload}");
         }
@@ -1127,8 +1210,8 @@ mod runtime_tests {
             assert!(result.get("failures").is_none(), "{result}");
             let summary = result["applied"][0]["summary"].as_str().unwrap();
             assert!(
-                summary
-                    .contains("Moved to position 3, place 1 of your 2 entries; it holds no seat")
+                summary.contains("Moved to position 3")
+                    && summary.contains("it holds no seat")
                     && summary.contains("Previous position: 4; no approval needed")
                     && !summary.contains("asks"),
                 "{summary}"
@@ -1158,7 +1241,7 @@ mod runtime_tests {
             .await
             .unwrap();
             request.tool_use_id = Some("noninteractive-cross-owner".into());
-            request.payload = json!({"changes":[{"target":"cairn://p/p/queue","mode":"patch","payload":{"move":{"execution":"a","position":1}}}]});
+            request.payload = json!({"changes":[{"target":"cairn://p/p/queue","mode":"patch","payload":{"move":{"execution":"a","position":1,"askOperator":true}}}]});
             let denied: Value =
                 serde_json::from_str(&write::handle_write(&orch, &request).await).unwrap();
             assert_eq!(denied["failures"].as_array().unwrap().len(), 1, "{denied}");
@@ -1224,7 +1307,7 @@ mod runtime_tests {
                     },
                     "a".into(),
                     1,
-                    Some(&ask),
+                    queue::SliceFallback::Ask(&ask),
                 )
                 .await
                 .unwrap_err();
@@ -1244,15 +1327,18 @@ mod runtime_tests {
                 );
             }
 
-            // A foreign target files an ask, but neither its own call nor the
-            // unrelated second item is held. The fallback permutes only own slots.
+            // A foreign target asked for with askOperator files an ask, but
+            // neither its own call nor the unrelated second item is held. The
+            // fallback permutes only own slots, to the nearest free position:
+            // b's place 3, or for a move down past the end a's own place 4.
             request.tool_use_id = Some("ask-and-edit".into());
             let requested = match scenario {
                 "ahead" => 2,
                 "beyond-end" => 99,
                 _ => 1,
             };
-            let move_payload = json!({"target":"cairn://p/p/queue","mode":"patch","payload":{"move":{"execution":"a","position":requested}}});
+            let interim = if scenario == "beyond-end" { 4 } else { 3 };
+            let move_payload = json!({"target":"cairn://p/p/queue","mode":"patch","payload":{"move":{"execution":"a","position":requested,"askOperator":true}}});
             if matches!(scenario, "session" | "standing") {
                 seed_grant(&orch, &request, &move_payload["payload"], lifetime, true).await;
             }
@@ -1268,8 +1354,9 @@ mod runtime_tests {
             assert!(
                 // The receipt names where the list shows it: below both
                 // foreign seats, though its stored rank is 2.
-                summary.contains("Moved to position 3, place 1 of your 2 entries")
-                    && summary.contains(&format!("to position {requested}")),
+                summary.contains(&format!(
+                    "Moved to position {interim}, 1st in line for a seat"
+                )) && summary.contains(&format!("to position {requested}")),
                 "{summary}"
             );
             assert_eq!(
@@ -1286,7 +1373,11 @@ mod runtime_tests {
                     .iter()
                     .map(|r| r.execution_id.as_str())
                     .collect::<Vec<_>>(),
-                ["foreign", "a", "foreign-two", "b"]
+                if scenario == "beyond-end" {
+                    ["foreign", "b", "foreign-two", "a"]
+                } else {
+                    ["foreign", "a", "foreign-two", "b"]
+                }
             );
             let fallback = queue::read(&orch).await.unwrap();
             for id in ["foreign", "foreign-two"] {
@@ -1415,7 +1506,7 @@ mod runtime_tests {
                     (true, "now at position 1")
                 }
                 "expired" => (false, "could not take effect"),
-                "beyond-end" => (false, "already at position 3"),
+                "beyond-end" => (false, "already at position 4"),
                 "refused" => (false, "now at position 3"),
                 "ahead" => (false, "already at position 1"),
                 "started" => (false, "started running"),
@@ -1591,7 +1682,7 @@ mod runtime_tests {
                 .collect();
             request.tool_use_id = Some("atomic-cross-owner".into());
             request.payload = json!({"atomic":true,"changes":[
-                {"target":"cairn://p/p/queue","mode":"patch","payload":{"move":{"execution":"b","position":1}}},
+                {"target":"cairn://p/p/queue","mode":"patch","payload":{"move":{"execution":"b","position":1,"askOperator":true}}},
                 {"target":"cairn://p/p/2","mode":"patch","payload":{"title":"Must not apply"}}
             ]});
             let result = write::handle_write(&orch, &request).await;
@@ -1909,6 +2000,156 @@ mod runtime_tests {
         }
     }
 
+    /// The filing reply's best position without approval and the move's own
+    /// decision are one computation: a move to the hinted position, on an
+    /// unchanged queue, applies without asking anyone. A move to a position
+    /// that needs approval, sent without askOperator, takes the nearest one
+    /// that needs none, names it, and files nothing with the operator.
+    #[tokio::test]
+    async fn the_filing_hint_needs_no_approval_and_a_move_past_it_asks_no_one() {
+        let orch = crate::test_support::test_orchestrator(
+            cairn_core::internal::storage::migrated_test_db("queue-hint.db").await,
+        );
+        let db = &orch.db.local;
+        cairn_core::threads::db_store::use_test_path(
+            "queue-hint-own",
+            orch.config_dir.join("queue-hint-thread.db"),
+        );
+        seed_project(db).await;
+        for (number, id) in [(1, "foreign"), (2, "sibling"), (3, "subject")] {
+            seed_execution(db, number, id).await;
+        }
+        db.execute_script(
+            "INSERT INTO threads(id,project_id,name,created_at,updated_at)
+               VALUES('queue-hint-own','p','queue-hint-own',1,1),('queue-hint-other','p','queue-hint-other',1,1);
+             UPDATE issues SET parent_thread_id='queue-hint-own' WHERE id IN ('i-sibling','i-subject');
+             UPDATE issues SET parent_thread_id='queue-hint-other' WHERE id='i-foreign';",
+        )
+        .await
+        .unwrap();
+        // One seat, held by the other thread's working entry; both own
+        // entries want one and wait in line behind it.
+        seed_job(db, "foreign", "foreign-worker", "running").await;
+        seed_job(db, "sibling", "sibling-job", "pending").await;
+        seed_job(db, "subject", "asking", "pending").await;
+        db.execute_script(
+            "UPDATE jobs SET thread_id='queue-hint-own',node_name='Thread',uri_segment='thread' WHERE id='asking';
+             UPDATE runs SET issue_id='i-subject',project_id='p' WHERE id='r-asking';
+             INSERT INTO run_queue(execution_id,issue_id,rank,added_at,seat_place) VALUES
+               ('foreign','i-foreign',1,1,1),('sibling','i-sibling',2,1,0),('subject','i-subject',3,1,0);",
+        )
+        .await
+        .unwrap();
+        queue::testing::seed_stored_status(db).await;
+        orch.update_settings(cairn_core::models::UpdateSettings {
+            max_concurrent_executions: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+        let request = McpCallbackRequest {
+            answer_bound_ms: None,
+            thread_id: None,
+            cwd: "/tmp".into(),
+            run_id: Some("r-asking".into()),
+            tool: "write".into(),
+            payload: json!({}),
+            tool_use_id: None,
+            origin: None,
+            callback_id: None,
+        };
+        let order = || async {
+            queue::stored_rows(db)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| row.execution_id)
+                .collect::<Vec<_>>()
+        };
+        let asks = || async {
+            db.query_opt_i64("SELECT COUNT(*) FROM permission_requests", ())
+                .await
+                .unwrap()
+        };
+
+        let filed = cairn_core::internal::execution::placement::filing::capture(
+            &orch, "subject", "p", None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(filed.highest_without_approval, Some(2), "{filed:?}");
+        assert!(
+            filed
+                .filing_line()
+                .contains("it is at position 3, 2nd in line for a seat."),
+            "{}",
+            filed.filing_line()
+        );
+
+        let reply = apply(
+            &orch,
+            &request,
+            json!({"move":{"execution":"subject","position":2}}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            reply.starts_with("Moved to position 2, 1st in line for a seat")
+                && reply.contains("no approval needed"),
+            "{reply}"
+        );
+        assert_eq!(order().await, ["foreign", "subject", "sibling"]);
+        assert_eq!(asks().await, Some(0));
+
+        // Position 1 is the other thread's: the sibling takes position 2,
+        // the nearest that needs no approval, and the reply says how to ask.
+        let reply = apply(
+            &orch,
+            &request,
+            json!({"move":{"execution":"sibling","position":1}}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            reply.starts_with("Moved to position 2, 1st in line for a seat")
+                && reply.contains(
+                    "Position 1 needs the operator's approval, so the move took position 2 \
+                     instead, the nearest position that needs none; nothing was asked."
+                )
+                && reply.contains("position:1,askOperator:true"),
+            "{reply}"
+        );
+        assert_eq!(order().await, ["foreign", "sibling", "subject"]);
+        assert_eq!(asks().await, Some(0));
+
+        // Already at the nearest free position: nothing moves or is asked.
+        let overrides = db
+            .query_opt_i64("SELECT COUNT(*) FROM queue_overrides", ())
+            .await
+            .unwrap();
+        let reply = apply(
+            &orch,
+            &request,
+            json!({"move":{"execution":"sibling","position":1}}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            reply.contains("so nothing moved and nothing was asked"),
+            "{reply}"
+        );
+        assert_eq!(order().await, ["foreign", "sibling", "subject"]);
+        assert_eq!(asks().await, Some(0));
+        assert_eq!(
+            db.query_opt_i64("SELECT COUNT(*) FROM queue_overrides", ())
+                .await
+                .unwrap(),
+            overrides
+        );
+    }
+
     /// `execution` takes the execution's URI or its issue as well as the raw
     /// id. An issue means its one queued execution and is refused when that is
     /// not exactly one; a URI or issue reply names how it was read.
@@ -2032,7 +2273,7 @@ mod runtime_tests {
         .unwrap();
         assert_eq!(
             reply,
-            "Moved to position 2, place 2 of your 2 entries; no seat changed hands. Previous position: 2; no approval needed."
+            "Moved to position 2; no seat changed hands. Previous position: 2; no approval needed."
         );
         assert!(rank("b").await < rank("a").await);
 

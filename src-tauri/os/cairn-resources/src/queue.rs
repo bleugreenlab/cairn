@@ -279,16 +279,8 @@ pub async fn move_message(
                     message.push_str(&format!(" (seat {place}/{of})"));
                 }
             }
-            if change.own_slice && item.thread_id.is_some() {
-                let own: Vec<&str> = change
-                    .items
-                    .iter()
-                    .filter(|other| !other.parked && other.thread_id == item.thread_id)
-                    .map(|other| other.execution_id.as_str())
-                    .collect();
-                if let Some(at) = own.iter().position(|id| *id == execution_id) {
-                    message.push_str(&format!(", place {} of your {} entries", at + 1, own.len()));
-                }
+            if let Some(in_line) = item.in_line_phrase() {
+                message.push_str(&format!(", {in_line}"));
             }
             message
         }
@@ -804,7 +796,7 @@ mod tests {
         assert_eq!(shown(&change), ["w1", "w2", "q1", "d1", "d2", "w3"]);
         assert_eq!(
             message,
-            "Moved to position 6. It gave up its seat, and eligible running work will yield \
+            "Moved to position 6, 1st in line for a seat. It gave up its seat, and eligible running work will yield \
              at its next safe boundary. It runs at the next free seat. p/6 took the freed seat."
         );
 

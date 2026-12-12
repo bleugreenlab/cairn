@@ -1,7 +1,7 @@
 //! Advisory filing work shares one deadline; all displayed positions come from
 //! the canonical queue, never from a scorer's proposed ordinal.
 use crate::deadline::Deadline;
-use crate::execution::queue::{QueueItem, QueueState};
+use crate::execution::queue::{in_line_phrase, ordinal, QueueItem, QueueState};
 use crate::judgment::token_forecast::{
     self,
     contract::{ForecastOutcome, ForecastRequest, IssueRef, UnavailableReason},
@@ -28,11 +28,20 @@ pub struct FilingSnapshot {
     /// Audit only; this is not the visible queued number.
     pub raw_index: Option<usize>,
     pub queued: Option<usize>,
+    /// Its position in the list as a queue read shows it: the number a move
+    /// names.
+    #[serde(default)]
+    pub position: Option<usize>,
     pub owner_ordinal: Option<usize>,
     pub owner_queued: usize,
-    /// First shown position occupied by one of this owner's entries.
+    /// The owner's earliest free position ([`QueueState::free_positions`]): a
+    /// move there, on an unchanged queue, needs no approval.
     #[serde(default)]
     pub highest_without_approval: Option<usize>,
+    /// The owner's other entry seated at that position, as `project/number`:
+    /// taking the position starts this issue now by putting it behind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_position_holder: Option<String>,
     pub owner: String,
     pub ahead_of: Option<String>,
     pub behind: Option<String>,
@@ -74,10 +83,12 @@ impl FilingSnapshot {
     /// within a batch each filing's provisional text is unique and resolves
     /// to its own enriched text.
     pub fn filing_line(&self) -> String {
-        let standing = if self.state == "held" {
-            held_standing(self.held_until.as_deref())
-        } else {
-            self.state.clone()
+        let standing = match (self.state.as_str(), self.position, self.queued) {
+            ("held", ..) => held_standing(self.held_until.as_deref()),
+            (_, Some(position), Some(place)) => {
+                format!("at position {position}, {}", in_line_phrase(place))
+            }
+            _ => self.state.clone(),
         };
         let mut line = format!(
             "{} on recipe {}; it is {standing}.",
@@ -106,9 +117,24 @@ impl FilingSnapshot {
     fn move_hint(&self) -> String {
         let position = self
             .highest_without_approval
-            .map(|position| format!("Best position you can take without approval: {position}. "))
+            .map(|position| {
+                let seat = self
+                    .best_position_holder
+                    .as_ref()
+                    .map(|holder| {
+                        format!(
+                            " (a running seat your {holder} holds: taking it starts this issue \
+                             now and puts {holder} behind it, which can cost it its seat)"
+                        )
+                    })
+                    .unwrap_or_default();
+                format!(
+                    "Best position you can take without approval: {position}{seat}; it holds \
+                     only until the queue changes, your own next move included. "
+                )
+            })
             .unwrap_or_default();
-        format!("{position}To move it: patch cairn://p/{}/queue {{move:{{execution:\"{}\",position:N}}}} (N is the list position). A thread may permute its own entries among its own unparked slots without approval. A move to any other position requires operator approval for that exact move each time.", self.project_key, self.execution_uri)
+        format!("{position}To move it: patch cairn://p/{}/queue {{move:{{execution:\"{}\",position:N}}}} (N is a position as a queue read lists it). A position one of your thread's own entries in this project holds needs no approval. For any other position the move takes the nearest one that needs none and says so; add askOperator:true to ask the operator for that exact position instead.", self.project_key, self.execution_uri)
     }
 
     pub fn line(&self) -> String {
@@ -152,19 +178,6 @@ impl FilingSnapshot {
         }
         line
     }
-}
-fn ordinal(n: usize) -> String {
-    let suffix = if (11..=13).contains(&(n % 100)) {
-        "th"
-    } else {
-        match n % 10 {
-            1 => "st",
-            2 => "nd",
-            3 => "rd",
-            _ => "th",
-        }
-    };
-    format!("{n}{suffix}")
 }
 #[derive(Default)]
 struct Batch {
@@ -937,20 +950,26 @@ fn from_queue(
     let at = owner_line
         .iter()
         .position(|item| item.execution_id == execution_id);
+    let best = state
+        .free_positions(|entry| peers.contains_key(&entry.issue_id))
+        .first()
+        .copied();
+    let best_position_holder = best
+        .and_then(|position| state.items.iter().filter(|e| !e.parked).nth(position - 1))
+        .filter(|holder| holder.runs && holder.execution_id != execution_id)
+        .and_then(|holder| peers.get(&holder.issue_id))
+        .cloned();
     FilingSnapshot {
         execution_id: execution_id.to_owned(),
         execution_uri,
         as_of,
         raw_index: item.and_then(|i| i.rank),
         queued,
+        position: state.shown_position(execution_id),
         owner_ordinal: at.map(|i| i + 1),
         owner_queued: owner_line.len(),
-        highest_without_approval: state
-            .items
-            .iter()
-            .filter(|entry| !entry.parked)
-            .position(|entry| peers.contains_key(&entry.issue_id))
-            .map(|index| index + 1),
+        highest_without_approval: best,
+        best_position_holder,
         owner,
         ahead_of: at
             .and_then(|i| owner_line.get(i + 1))
@@ -1216,12 +1235,19 @@ mod tests {
             (Some(5), Some(3), Some(2), 3)
         );
         assert_eq!(snapshot.highest_without_approval, Some(1));
+        // Position 1 is the owner's running seat: the hint says what taking
+        // it costs, and that it lasts only until the queue changes.
+        assert_eq!(snapshot.best_position_holder.as_deref(), Some("p/seat"));
         assert_eq!(snapshot.ahead_of.as_deref(), Some("p/after"));
         assert_eq!(snapshot.behind.as_deref(), Some("p/before"));
         let line = snapshot.line();
         assert!(line.starts_with("Queued 3; 2nd of harness's 3 queued"));
         assert!(line.contains("ranking pending"));
-        assert!(line.contains("Best position you can take without approval: 1"));
+        assert!(line.contains(
+            "Best position you can take without approval: 1 (a running seat your p/seat holds: \
+             taking it starts this issue now and puts p/seat behind it, which can cost it its \
+             seat); it holds only until the queue changes, your own next move included."
+        ));
         assert!(line.contains("execution:\"cairn://p/p/5/executions/1\",position:N"));
         assert!(line.contains("as of 42"));
         let seated = from_queue(
@@ -1276,9 +1302,11 @@ mod tests {
             "cairn/8639 on recipe build; it is running 1/1."
         );
         let queued = snapshot("line");
-        assert!(queued
-            .filing_line()
-            .starts_with("cairn/8639 on recipe build; it is queued 3."));
+        // Both numbers are named: the list position a move takes, and the
+        // place in line for a seat.
+        assert!(queued.filing_line().starts_with(
+            "cairn/8639 on recipe build; it is at position 2, 3rd in line for a seat."
+        ));
         assert!(queued.filing_line().contains(&queued.move_hint()));
 
         let mut held = snapshot("absent");
