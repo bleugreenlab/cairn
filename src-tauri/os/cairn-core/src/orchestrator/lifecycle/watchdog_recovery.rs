@@ -8,8 +8,9 @@ use crate::execution::jobs::{
 use crate::orchestrator::Orchestrator;
 use crate::runs::watchdog_ledger::{
     append_watchdog_lifecycle, claim_watchdog_recovery, finish_watchdog_recovery,
-    owns_watchdog_recovery_claim, record_pending_recovery_successor, reserve_watchdog_successor,
-    NewWatchdogLifecycle, WatchdogIdentity, WatchdogLifecycleKind, WatchdogPhase,
+    finish_watchdog_recovery_conn, owns_watchdog_recovery_claim, record_pending_recovery_successor,
+    reserve_watchdog_successor, NewWatchdogLifecycle, WatchdogIdentity, WatchdogLifecycleKind,
+    WatchdogPhase,
 };
 use crate::storage::{run_db_blocking, LocalDb, RowExt};
 
@@ -76,6 +77,9 @@ pub(crate) mod test_hooks {
         /// and the process parked warm, before the job's turn-end (its status
         /// recompute and the rest) runs.
         BeforeWarmTurnEnd,
+        /// Once recovery has written its outcome, before it recomputes the
+        /// job its released claim leaves on a cut turn.
+        OutcomeRecorded,
     }
 
     pub(crate) type Hook = Arc<dyn Fn() + Send + Sync>;
@@ -325,8 +329,8 @@ pub(crate) const ALREADY_TERMINAL_RECONCILED_REASON: &str =
 /// The lease's turn had already ended when recovery came to act on it, so the
 /// recovery stood down: nothing killed, no successor reserved.
 pub(crate) const TARGET_TURN_COMPLETED_REASON: &str = "target_turn_completed";
-const RECOVERY_SUCCESSOR_BUDGET: i64 = 3;
-const RECOVERY_SUCCESSOR_WINDOW_SECS: i64 = 30 * 60;
+pub(super) const RECOVERY_SUCCESSOR_BUDGET: i64 = 3;
+pub(super) const RECOVERY_SUCCESSOR_WINDOW_SECS: i64 = 30 * 60;
 
 /// The triggers that will resume a job on their own, so recovery has no need to
 /// mint a successor for it.
@@ -412,48 +416,107 @@ fn job_is_still_live(db: Arc<LocalDb>, job_id: &str) -> Result<bool, String> {
 ///
 /// A lease that names a provider's turn rather than a Cairn turn (Codex,
 /// which continues its own goal) never matches, so this never recomputes one.
-fn settle_job_released_by_recovery(orch: &Orchestrator, identity: &WatchdogIdentity) {
+/// Nor does a cut turn the job has moved past: the turn must still be the
+/// job's work head (`cairn_db::job_head`, which steps back past launches
+/// refused before any process received them). A successor started since (by
+/// a message, the operator, or a restart's resume) owns the job's status, and
+/// recomputing it here would sweep its execution for nothing.
+///
+/// Returns what it did, or `None` when it could not say (the read or the
+/// recompute failed): a give-up notice is ready for its filer only on an
+/// answer.
+fn settle_job_released_by_recovery(
+    orch: &Orchestrator,
+    identity: &WatchdogIdentity,
+) -> Option<super::watchdog_notice::Settlement> {
+    use super::watchdog_notice::Settlement;
     let job_id = owning_db_for_identity(orch, identity).and_then(|db| {
         let identity = identity.clone();
         run_db_blocking(move || async move {
-            // Not keyed on the job's head pointer: a successor launch that
-            // failed leaves it on the turn it refused, which the projection
-            // walks past to this one. Recomputing a job that did move on to a
-            // successor changes nothing.
-            db.query_opt(
-                "SELECT t.job_id FROM turns t
-                 WHERE t.id = ?1 AND t.run_id = ?2 AND t.session_id = ?3
-                   AND t.state = 'interrupted' AND t.end_reason = 'watchdog_recovery'
-                   AND NOT EXISTS (
-                     SELECT 1 FROM codex_watchdog_leases w
-                     WHERE w.run_id = ?2 AND w.session_id = ?3 AND w.provider_turn_id = ?1
-                       AND w.state = 'recovery_claimed'
-                   )",
-                (
-                    identity.provider_turn_id,
-                    identity.run_id,
-                    identity.session_id,
-                ),
-                |row| row.text(0),
-            )
+            db.read(|conn| {
+                let identity = identity.clone();
+                Box::pin(async move {
+                    let Some(job_id) = crate::storage::query_opt_text_conn(
+                        conn,
+                        "SELECT t.job_id FROM turns t
+                         WHERE t.id = ?1 AND t.run_id = ?2 AND t.session_id = ?3
+                           AND t.state = 'interrupted' AND t.end_reason = 'watchdog_recovery'
+                           AND NOT EXISTS (
+                             SELECT 1 FROM codex_watchdog_leases w
+                             WHERE w.run_id = ?2 AND w.session_id = ?3
+                               AND w.provider_turn_id = ?1 AND w.state = 'recovery_claimed'
+                           )",
+                        cairn_db::turso::params![
+                            identity.provider_turn_id.as_str(),
+                            identity.run_id.as_str(),
+                            identity.session_id.as_str()
+                        ],
+                    )
+                    .await?
+                    else {
+                        return Ok(None);
+                    };
+                    let head = cairn_db::job_head::work_head_turn_conn(conn, &job_id).await?;
+                    Ok(head
+                        .filter(|head| head.id == identity.provider_turn_id)
+                        .map(|_| job_id))
+                })
+            })
             .await
             .map_err(|error| error.to_string())
         })
     });
     match job_id {
-        Ok(Some(job_id)) => {
-            if let Err(error) = crate::execution::advancement::recompute_job(orch, &job_id) {
+        Ok(Some(job_id)) => match crate::execution::advancement::recompute_job(orch, &job_id) {
+            Ok(_) => Some(Settlement::Settled),
+            Err(error) => {
                 log::error!(
                     "failed to recompute job {job_id} after watchdog recovery released its turn: {error}"
                 );
+                None
+            }
+        },
+        Ok(None) => Some(Settlement::NothingToSettle),
+        Err(error) => {
+            log::error!(
+                "failed to read the job watchdog recovery of run {} released: {error}",
+                identity.run_id
+            );
+            None
+        }
+    }
+}
+
+/// The periodic owner of watchdog give-up notices: settle every give-up whose
+/// settlement is not recorded, then deliver the ready filer notices still
+/// owed. Returns how many filers were told.
+///
+/// A give-up's recovery settles and delivers it itself; this finishes what a
+/// restart or a failure interrupted. The settlement is the one recovery runs
+/// on release ([`settle_job_released_by_recovery`]), so it recomputes only a
+/// job resting on the released, watchdog-cut turn, exactly as that recovery
+/// would have. Delivery itself recomputes nothing.
+pub(crate) async fn sweep_give_up_notices(orch: &Orchestrator, db: &LocalDb) -> usize {
+    let now = chrono::Utc::now().timestamp();
+    match super::watchdog_notice::unready_give_ups(db, now).await {
+        Ok(pending) => {
+            for identity in pending {
+                let Some(settlement) = settle_job_released_by_recovery(orch, &identity) else {
+                    continue;
+                };
+                if let Err(error) =
+                    super::watchdog_notice::mark_ready(db, &identity, settlement, now).await
+                {
+                    log::warn!(
+                        "failed to record the settlement of the watchdog give-up of run {}: {error}",
+                        identity.run_id
+                    );
+                }
             }
         }
-        Ok(None) => {}
-        Err(error) => log::error!(
-            "failed to read the job watchdog recovery of run {} released: {error}",
-            identity.run_id
-        ),
+        Err(error) => log::warn!("failed to read unsettled watchdog give-ups: {error}"),
     }
+    super::watchdog_notice::deliver_owed_filer_notices(orch, db).await
 }
 
 fn record_successor_on_lease(
@@ -526,13 +589,41 @@ fn reserve_recovery_successor(
 ///
 /// However it ends, a job left resting on a turn the watchdog cut off is
 /// recomputed once the claim is released ([`settle_job_released_by_recovery`]).
+/// A recovery that gave up then tells the node's filer, after that recompute,
+/// so the notice says what the node settled as ([`super::watchdog_notice`]).
 pub fn recover_provider_watchdog(
     orch: &Orchestrator,
     identity: &WatchdogIdentity,
     now: i64,
 ) -> Result<ProviderWatchdogRecovery, String> {
     let recovery = recover_claimed_watchdog_turn(orch, identity, now);
-    settle_job_released_by_recovery(orch, identity);
+    #[cfg(test)]
+    if let Ok(db) = owning_db_for_identity(orch, identity) {
+        test_hooks::reach(&db, test_hooks::Seam::OutcomeRecorded);
+    }
+    let settlement = settle_job_released_by_recovery(orch, identity);
+    if !matches!(
+        recovery,
+        Ok(ProviderWatchdogRecovery::LostClaim
+            | ProviderWatchdogRecovery::Recovered { .. }
+            | ProviderWatchdogRecovery::Queued { .. })
+    ) {
+        match (settlement, owning_db_for_identity(orch, identity)) {
+            (Some(settlement), Ok(db)) => {
+                super::watchdog_notice::tell_filer_after_settlement(
+                    orch, db, identity, settlement,
+                );
+            }
+            (None, _) => log::warn!(
+                "recovery of run {} gave up but could not settle its job; its filer notice stays unready",
+                identity.run_id
+            ),
+            (_, Err(error)) => log::warn!(
+                "failed to resolve run {} to tell its filer recovery gave up: {error}",
+                identity.run_id
+            ),
+        }
+    }
     recovery
 }
 
@@ -587,7 +678,7 @@ fn recover_claimed_watchdog_turn(
         Ok(target) => target,
         Err(error) => {
             let reason = "watchdog_target_validation_failed";
-            finish_recovery(db, identity, claimed_at, false, reason, None, now)?;
+            give_up_recovery(db, identity, claimed_at, reason, None, None, now)?;
             return Err(format!(
                 "failed to validate watchdog recovery target for run {}: {error}",
                 identity.run_id
@@ -596,7 +687,7 @@ fn recover_claimed_watchdog_turn(
     };
     let Some(target) = target else {
         let reason = "watchdog_target_no_longer_current";
-        finish_recovery(db, identity, claimed_at, true, reason, None, now)?;
+        finish_recovery(db, identity, claimed_at, reason, None, now)?;
         return Ok(ProviderWatchdogRecovery::Recovered {
             reason: reason.to_string(),
             successor: None,
@@ -682,7 +773,15 @@ fn recover_claimed_watchdog_turn(
                         // goal's status is unknown. A failed read of it is
                         // uncertainty, not proof the provider thread is dead, so
                         // it must not spend recovery budget or kill the session.
-                        finish_recovery(db, identity, claimed_at, false, reason, None, now)?;
+                        give_up_recovery(
+                            db,
+                            identity,
+                            claimed_at,
+                            reason,
+                            Some(&target),
+                            None,
+                            now,
+                        )?;
                         return Ok(ProviderWatchdogRecovery::PreservedUncertain {
                             reason: reason.to_string(),
                         });
@@ -694,7 +793,7 @@ fn recover_claimed_watchdog_turn(
                             } => "post_tool_goal_continuation_held",
                             _ => "post_tool_goal_continuation_rearmed",
                         };
-                        finish_recovery(db, identity, claimed_at, true, reason, None, now)?;
+                        finish_recovery(db, identity, claimed_at, reason, None, now)?;
                         return Ok(ProviderWatchdogRecovery::Recovered {
                             reason: reason.to_string(),
                             successor: None,
@@ -715,7 +814,7 @@ fn recover_claimed_watchdog_turn(
                     })),
                     now,
                 );
-                finish_recovery(db, identity, claimed_at, true, reason, None, now)?;
+                finish_recovery(db, identity, claimed_at, reason, None, now)?;
                 return Ok(ProviderWatchdogRecovery::Recovered {
                     reason: reason.to_string(),
                     successor: None,
@@ -747,7 +846,7 @@ fn recover_claimed_watchdog_turn(
                     // process, session, and native thread so an operator
                     // continuation can retry it without forfeiting native
                     // context.
-                    finish_recovery(db, identity, claimed_at, false, reason, None, now)?;
+                    give_up_recovery(db, identity, claimed_at, reason, Some(&target), None, now)?;
                     return Ok(ProviderWatchdogRecovery::PreservedUncertain {
                         reason: reason.to_string(),
                     });
@@ -774,7 +873,7 @@ fn recover_claimed_watchdog_turn(
         Ok(None) => {
             drop(check_guard);
             let reason = "watchdog_target_no_longer_current";
-            finish_recovery(db, identity, claimed_at, true, reason, None, now)?;
+            finish_recovery(db, identity, claimed_at, reason, None, now)?;
             return Ok(ProviderWatchdogRecovery::Recovered {
                 reason: reason.to_string(),
                 successor: None,
@@ -783,7 +882,15 @@ fn recover_claimed_watchdog_turn(
         Err(error) => {
             drop(check_guard);
             let reason = "watchdog_target_validation_failed";
-            finish_recovery(db, identity, claimed_at, false, reason, None, now)?;
+            give_up_recovery(
+                db,
+                identity,
+                claimed_at,
+                reason,
+                Some(&claimed_target),
+                None,
+                now,
+            )?;
             return Err(format!(
                 "failed to revalidate watchdog recovery target for run {}: {error}",
                 identity.run_id
@@ -811,12 +918,12 @@ fn recover_claimed_watchdog_turn(
             SuccessorReservation::Reserved => {}
             SuccessorReservation::BudgetExhausted => {
                 drop(check_guard);
-                finish_recovery(
+                give_up_recovery(
                     db,
                     identity,
                     claimed_at,
-                    false,
                     "provider_silence_recovery_budget_exhausted",
+                    Some(&target),
                     None,
                     now,
                 )?;
@@ -835,12 +942,12 @@ fn recover_claimed_watchdog_turn(
                     Some(serde_json::json!({ "error": error })),
                     now,
                 );
-                finish_recovery(
+                give_up_recovery(
                     db,
                     identity,
                     claimed_at,
-                    false,
                     "provider_silence_recovery_reservation_failed",
+                    Some(&target),
                     None,
                     now,
                 )?;
@@ -873,16 +980,16 @@ fn recover_claimed_watchdog_turn(
             Some(serde_json::json!({ "error": error })),
             claimed_at,
         );
-        finish_recovery(
+        give_up_recovery(
             db,
             identity,
             claimed_at,
-            false,
             if outage.is_some() {
                 recovery_reason
             } else {
                 "provider_silence_terminalization_failed"
             },
+            Some(&target),
             None,
             now,
         )?;
@@ -991,7 +1098,7 @@ fn recover_claimed_watchdog_turn(
             return Ok(ProviderWatchdogRecovery::LostClaim);
         }
         let reason = "watchdog_target_advanced_during_recovery";
-        finish_recovery(db, identity, claimed_at, true, reason, None, now)?;
+        finish_recovery(db, identity, claimed_at, reason, None, now)?;
         return Ok(ProviderWatchdogRecovery::Recovered {
             reason: reason.to_string(),
             successor: None,
@@ -1042,7 +1149,7 @@ fn continue_after_exact_interrupt(
     ) {
         // The turn ended by itself; its own completion decided what follows.
         let reason = "post_tool_interrupt_already_terminal";
-        finish_recovery(db, identity, claimed_at, true, reason, None, now)?;
+        finish_recovery(db, identity, claimed_at, reason, None, now)?;
         return Ok(ProviderWatchdogRecovery::Recovered {
             reason: reason.to_string(),
             successor: None,
@@ -1065,7 +1172,7 @@ fn continue_after_exact_interrupt(
             Some(serde_json::json!({ "turn_id": target.cairn_turn_id })),
             now,
         );
-        finish_recovery(db, identity, claimed_at, false, reason, None, now)?;
+        give_up_recovery(db, identity, claimed_at, reason, Some(target), None, now)?;
         return Ok(ProviderWatchdogRecovery::PreservedUncertain {
             reason: reason.to_string(),
         });
@@ -1090,7 +1197,7 @@ fn continue_after_exact_interrupt(
             return Ok(ProviderWatchdogRecovery::LostClaim);
         }
         let reason = "watchdog_target_advanced_during_recovery";
-        finish_recovery(db, identity, claimed_at, true, reason, None, now)?;
+        finish_recovery(db, identity, claimed_at, reason, None, now)?;
         return Ok(ProviderWatchdogRecovery::Recovered {
             reason: reason.to_string(),
             successor: None,
@@ -1100,12 +1207,12 @@ fn continue_after_exact_interrupt(
         SuccessorReservation::Reserved => {}
         SuccessorReservation::BudgetExhausted => {
             drop(launch_guard);
-            finish_recovery(
+            give_up_recovery(
                 db,
                 identity,
                 claimed_at,
-                false,
                 "provider_silence_recovery_budget_exhausted",
+                Some(target),
                 None,
                 now,
             )?;
@@ -1125,7 +1232,7 @@ fn continue_after_exact_interrupt(
                 Some(serde_json::json!({ "error": error })),
                 now,
             );
-            finish_recovery(db, identity, claimed_at, false, reason, None, now)?;
+            give_up_recovery(db, identity, claimed_at, reason, Some(target), None, now)?;
             return Err(format!(
                 "failed to reserve watchdog successor for job {}: {error}",
                 target.job_id
@@ -1185,7 +1292,15 @@ fn launch_recovery_successor(
                 Some(serde_json::json!({ "error": error })),
                 now,
             );
-            finish_recovery(db, identity, claimed_at, false, failure_reason, None, now)?;
+            give_up_recovery(
+                db,
+                identity,
+                claimed_at,
+                failure_reason,
+                Some(target),
+                Some(&error),
+                now,
+            )?;
             return Err(format!(
                 "watchdog recovery of run {} failed to launch its successor: {error}",
                 identity.run_id
@@ -1210,7 +1325,6 @@ fn launch_recovery_successor(
             db,
             identity,
             claimed_at,
-            true,
             recovery_reason,
             Some((&successor.0, &successor.1)),
             now,
@@ -1284,7 +1398,6 @@ fn stand_down_stale_target(
         db,
         identity,
         claimed_at,
-        true,
         TARGET_TURN_COMPLETED_REASON,
         None,
         now,
@@ -1892,11 +2005,11 @@ pub(crate) fn sweep_stranded_watchdog_jobs(orch: &Orchestrator) -> usize {
     recovered
 }
 
+/// Record a recovery that worked: its lease is `terminalized`.
 fn finish_recovery(
     db: Arc<LocalDb>,
     identity: &WatchdogIdentity,
     claimed_at: i64,
-    succeeded: bool,
     reason: &str,
     successor: Option<(&str, &str)>,
     now: i64,
@@ -1909,13 +2022,66 @@ fn finish_recovery(
             &db,
             &identity,
             claimed_at,
-            succeeded,
+            true,
             &reason,
             successor
                 .as_ref()
                 .map(|ids| (ids.0.as_str(), ids.1.as_str())),
             now,
         )
+        .await
+        .map_err(|e| e.to_string())
+    })?;
+    if changed {
+        Ok(())
+    } else {
+        Err("watchdog recovery outcome lost its durable claim".to_string())
+    }
+}
+
+/// Record a recovery that gave up: its lease is `recovery_failed`, and the
+/// node is told in the same transaction, so the ledger and the node's
+/// transcript never disagree about it ([`super::watchdog_notice`]). `target`
+/// is the Cairn turn recovery resolved under its claim, when it got that far;
+/// `detail` is the error behind `reason`, when there is one worth reading.
+fn give_up_recovery(
+    db: Arc<LocalDb>,
+    identity: &WatchdogIdentity,
+    claimed_at: i64,
+    reason: &str,
+    target: Option<&CurrentRecoveryTarget>,
+    detail: Option<&str>,
+    now: i64,
+) -> Result<(), String> {
+    let identity = identity.clone();
+    let reason = reason.to_string();
+    let target_turn = target.map(|target| target.cairn_turn_id.clone());
+    let detail = detail.map(str::to_string);
+    let changed = run_db_blocking(move || async move {
+        db.write(|conn| {
+            let identity = identity.clone();
+            let reason = reason.clone();
+            let target_turn = target_turn.clone();
+            let detail = detail.clone();
+            Box::pin(async move {
+                if !finish_watchdog_recovery_conn(
+                    conn, &identity, claimed_at, false, &reason, None, now,
+                )
+                .await?
+                {
+                    return Ok(false);
+                }
+                super::watchdog_notice::announce_recovery_gave_up_conn(
+                    conn,
+                    &identity,
+                    target_turn.as_deref(),
+                    &reason,
+                    detail.as_deref(),
+                )
+                .await?;
+                Ok(true)
+            })
+        })
         .await
         .map_err(|e| e.to_string())
     })?;

@@ -613,7 +613,14 @@ async fn render_issue_parts(
                         )
                     })
                     .unwrap_or_default();
-            let status = format!("{}{held}", job_status_icon(&job.status));
+            // A node at rest on a turn the provider watchdog cut off, which
+            // nothing continued.
+            let cut = if super::node::ended_on_cut_turn_conn(conn, &job.id, &job.status).await {
+                " cut"
+            } else {
+                ""
+            };
+            let status = format!("{}{held}{cut}", job_status_icon(&job.status));
 
             // Resource indicators
             let has_artifact = has_artifact_for_job(conn, &job.id).await;

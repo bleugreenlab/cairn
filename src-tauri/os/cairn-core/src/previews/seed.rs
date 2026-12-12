@@ -401,6 +401,7 @@ const OPERATIONAL: &[&str] = &[
     "wake_measures",
     "wake_schedules",
     "wake_subscriptions",
+    "watchdog_give_up_notices",
     "workflow_call",
     "workflow_journal",
     "workflow_progress",

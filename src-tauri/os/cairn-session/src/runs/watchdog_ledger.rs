@@ -609,34 +609,69 @@ pub async fn finish_watchdog_recovery(
     successor: Option<(&str, &str)>,
     now: i64,
 ) -> DbResult<bool> {
+    let identity = identity.clone();
+    let reason = reason.to_string();
+    let successor = successor.map(|(run, turn)| (run.to_string(), turn.to_string()));
+    db.write(|conn| {
+        let identity = identity.clone();
+        let reason = reason.clone();
+        let successor = successor.clone();
+        Box::pin(async move {
+            finish_watchdog_recovery_conn(
+                conn,
+                &identity,
+                claimed_at,
+                succeeded,
+                &reason,
+                successor
+                    .as_ref()
+                    .map(|ids| (ids.0.as_str(), ids.1.as_str())),
+                now,
+            )
+            .await
+        })
+    })
+    .await
+}
+
+/// [`finish_watchdog_recovery`] inside the caller's transaction, so whatever
+/// else the outcome owes is written with it or not at all.
+pub async fn finish_watchdog_recovery_conn(
+    conn: &TrackedConnection,
+    identity: &WatchdogIdentity,
+    claimed_at: i64,
+    succeeded: bool,
+    reason: &str,
+    successor: Option<(&str, &str)>,
+    now: i64,
+) -> DbResult<bool> {
     let state = if succeeded {
         WatchdogLeaseState::Terminalized
     } else {
         WatchdogLeaseState::RecoveryFailed
     };
-    let successor = successor.map(|(run, turn)| (run.to_string(), turn.to_string()));
-    let identity = identity.clone();
-    db.execute(
-        "UPDATE codex_watchdog_leases
+    let changed = conn
+        .execute(
+            "UPDATE codex_watchdog_leases
          SET state = ?7, terminal_reason = ?6, successor_run_id = ?8,
              successor_turn_id = ?9, updated_at = ?1
          WHERE run_id = ?2 AND session_id = ?3 AND provider_turn_id = ?4
            AND generation = ?5 AND state = 'recovery_claimed' AND updated_at = ?10",
-        params![
-            now,
-            identity.run_id,
-            identity.session_id,
-            identity.provider_turn_id,
-            identity.generation,
-            reason,
-            state.as_str(),
-            successor.as_ref().map(|ids| ids.0.as_str()),
-            successor.as_ref().map(|ids| ids.1.as_str()),
-            claimed_at,
-        ],
-    )
-    .await
-    .map(|changed| changed == 1)
+            params![
+                now,
+                identity.run_id.as_str(),
+                identity.session_id.as_str(),
+                identity.provider_turn_id.as_str(),
+                identity.generation.as_str(),
+                reason,
+                state.as_str(),
+                successor.map(|ids| ids.0),
+                successor.map(|ids| ids.1),
+                claimed_at,
+            ],
+        )
+        .await?;
+    Ok(changed == 1)
 }
 
 /// Attach the successor a settled reconciliation launched to its already

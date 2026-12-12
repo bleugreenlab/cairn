@@ -383,20 +383,91 @@ async fn load_work_standing(
     observer: &cairn_core::internal::execution::jobs::liveness::WorkObserver,
 ) -> WorkStanding {
     let activity = observer.job_conn(conn, job_id).await.ok();
-    let head = async {
-        let mut rows = conn
-            .query(
-                "SELECT t.state, t.end_reason, COALESCE(t.ended_at, t.updated_at)
-                   FROM jobs j JOIN turns t ON t.id = j.current_turn_id WHERE j.id = ?1",
-                (job_id,),
-            )
-            .await
-            .ok()?;
-        let row = rows.next().await.ok().flatten()?;
-        Some((row.text(0).ok()?, row.opt_text(1).ok()?, row.i64(2).ok()?))
+    (activity, load_head_turn(conn, job_id).await)
+}
+
+/// The job's head turn: its state, end reason and last movement.
+async fn load_head_turn(
+    conn: &TrackedConnection,
+    job_id: &str,
+) -> Option<(String, Option<String>, i64)> {
+    let mut rows = conn
+        .query(
+            "SELECT t.state, t.end_reason, COALESCE(t.ended_at, t.updated_at)
+               FROM jobs j JOIN turns t ON t.id = j.current_turn_id WHERE j.id = ?1",
+            (job_id,),
+        )
+        .await
+        .ok()?;
+    let row = rows.next().await.ok().flatten()?;
+    Some((row.text(0).ok()?, row.opt_text(1).ok()?, row.i64(2).ok()?))
+}
+
+/// What a summary reads for a job with this status: liveness and head turn
+/// for a running job, the head turn alone for one at rest (so
+/// [`cut_turn_since`] can judge it), nothing otherwise.
+async fn load_standing_for_status(
+    conn: &TrackedConnection,
+    job_id: &str,
+    status: &str,
+    observer: &cairn_core::internal::execution::jobs::liveness::WorkObserver,
+) -> WorkStanding {
+    match status {
+        "running" => load_work_standing(conn, job_id, observer).await,
+        status if rests_after_work(status) => (None, load_work_head(conn, job_id).await),
+        _ => (None, None),
     }
-    .await;
-    (activity, head)
+}
+
+/// The turn a job at rest's status derives from: its pointer, stepped back
+/// past launches refused before any process received them
+/// (`cairn_db::job_head`). A refused successor must not hide the turn the job
+/// actually rests on.
+async fn load_work_head(
+    conn: &TrackedConnection,
+    job_id: &str,
+) -> Option<(String, Option<String>, i64)> {
+    let head = cairn_db::job_head::work_head_turn_conn(conn, job_id)
+        .await
+        .ok()
+        .flatten()?;
+    Some((head.state, head.end_reason, head.ended.unwrap_or_default()))
+}
+
+fn rests_after_work(status: &str) -> bool {
+    matches!(status, "complete" | "idle" | "failed" | "cancelled")
+}
+
+/// When a job at rest ended on a turn the provider watchdog cut off: its head
+/// turn is the recovery's `interrupted` turn, so nothing continued it (a
+/// successor would have become the head). The same predicate that settles the
+/// job on that turn once recovery lets it go (`watchdog_recovery` in
+/// cairn-core), whichever exit got it there.
+fn cut_turn_since(status: &str, head: Option<&(String, Option<String>, i64)>) -> Option<i64> {
+    let (state, end_reason, since) = head?;
+    (rests_after_work(status)
+        && state == "interrupted"
+        && end_reason.as_deref() == Some("watchdog_recovery"))
+    .then_some(*since)
+}
+
+fn cut_turn_line(since: i64, now: i64) -> String {
+    format!(
+        "Its last turn did not end by itself: the provider watchdog cut it {} ago and it was not \
+         continued, so its output may predate what the agent was doing.\n\n",
+        cairn_core::internal::clock::format_elapsed(now.saturating_sub(since).max(0))
+    )
+}
+
+/// Whether the job ended on a turn the provider watchdog cut off, for the
+/// issue tree's one-word marker.
+pub(super) async fn ended_on_cut_turn_conn(
+    conn: &TrackedConnection,
+    job_id: &str,
+    status: &str,
+) -> bool {
+    rests_after_work(status)
+        && cut_turn_since(status, load_work_head(conn, job_id).await.as_ref()).is_some()
 }
 
 /// The sentence beneath a node's header when its turn ended without the output
@@ -3062,11 +3133,7 @@ pub(super) async fn read_node(
             } else {
                 None
             };
-            let work = if job.status == "running" {
-                load_work_standing(conn, &job.id, &observer).await
-            } else {
-                (None, None)
-            };
+            let work = load_standing_for_status(conn, &job.id, &job.status, &observer).await;
             Ok(NodeSummaryRows::Job(Box::new(JobSummaryRows {
                 job,
                 failure_reason,
@@ -3127,6 +3194,7 @@ pub(super) async fn read_node(
     // Branch preparation queues for the project store before any run exists,
     // so without this line a new job reads as stalled for as long as it waits.
     let preparation = orch.branch_preparation_wait(&job.id);
+    let cut = cut_turn_since(&job.status, work.1.as_ref());
     // Whatever holds or launches the job owns it, so it is not stopped work.
     let stopped =
         (hold.is_none() && admission_wait.is_none() && launch.is_none() && preparation.is_none())
@@ -3141,6 +3209,9 @@ pub(super) async fn read_node(
         never_launched,
         stopped.as_ref(),
     );
+    if let Some(since) = cut {
+        output.push_str(&cut_turn_line(since, chrono::Utc::now().timestamp()));
+    }
     push_missing_output(&mut output, db, &job.id).await;
     if !named_artifacts.is_empty() {
         if let Some(state) = review_state(db, &job.id, None).await {
@@ -4536,11 +4607,8 @@ pub(super) async fn read_task(
                         None
                     };
                 let artifact = get_direct_artifact_for_job(conn, &task_job.id).await;
-                let work = if task_job.status == "running" {
-                    load_work_standing(conn, &task_job.id, &observer).await
-                } else {
-                    (None, None)
-                };
+                let work =
+                    load_standing_for_status(conn, &task_job.id, &task_job.status, &observer).await;
                 // The address a failed task's parent is handed must say why,
                 // exactly as an issue node's page does.
                 let failure_reason = if task_job.status == "failed" {
@@ -4559,6 +4627,7 @@ pub(super) async fn read_task(
 
     let hold = cairn_core::messages::delivery::describe_hold(db, &task_job.id).await;
     let admission_wait = admission_waits.get(&task_job.id);
+    let cut = cut_turn_since(&task_job.status, work.1.as_ref());
     // Whatever holds or admits the task owns it, so it is not stopped work.
     let stopped = (hold.is_none() && admission_wait.is_none())
         .then(|| StoppedWork::read(&task_job.status, work.0.as_ref(), work.1))
@@ -4574,6 +4643,9 @@ pub(super) async fn read_task(
         false,
         stopped.as_ref(),
     );
+    if let Some(since) = cut {
+        output.push_str(&cut_turn_line(since, chrono::Utc::now().timestamp()));
+    }
     if let Some(reason) = failure_reason {
         output.push_str(&format!("Failure: {reason}\n\n"));
     }
@@ -6182,6 +6254,76 @@ mod stopped_work_tests {
         let (status, turns) = durable(&env).await;
         assert_eq!(status, before.0, "no read relabelled the job");
         assert_eq!(turns, "t-coord:running", "no read added or ended a turn");
+    }
+
+    /// A node at rest on a turn the provider watchdog cut off says its output
+    /// may predate what the agent was doing, and the issue tree marks it. Once a
+    /// successor continued it, the successor is its head and neither shows.
+    #[tokio::test]
+    async fn a_node_that_ended_on_a_cut_turn_says_so() {
+        const LINE: &str = "Its last turn did not end by itself";
+        let env =
+            cairn_core::internal::execution::gates::sweep::testing::env("node-cut-turn.db").await;
+        let page = || super::read_node(&env.orch, "prj", 9, 1, "coordinator", false);
+        let tree = || {
+            super::super::issue::read_issue(
+                &env.db,
+                &env.db,
+                std::slice::from_ref(&env.db),
+                "prj",
+                9,
+            )
+        };
+        env.db
+            .execute_script(
+                "INSERT INTO sessions(id, job_id, status, created_at, updated_at)
+                   VALUES('sess', 'coord', 'open', 1, 1);
+                 INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason,
+                                   end_reason, started_at, ended_at, created_at, updated_at)
+                   VALUES('t-cut', 'sess', 'run-coord', 'coord', 1, 'interrupted', 'initial',
+                          'watchdog_recovery', 1, 2, 1, 2);
+                 UPDATE jobs SET current_turn_id = 't-cut', status = 'complete', completed_at = 3
+                  WHERE id = 'coord';
+                 UPDATE runs SET status = 'exited', session_id = 'sess' WHERE id = 'run-coord';",
+            )
+            .await
+            .unwrap();
+        let cut = page().await.unwrap();
+        assert!(cut.contains(LINE), "{cut}");
+        let listed = tree().await.unwrap();
+        assert!(listed.contains(" cut]"), "{listed}");
+
+        // A successor launch refused before any process received it moves the
+        // pointer but not the work: the job still rests on the cut turn.
+        env.db
+            .execute_script(
+                "INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason,
+                                   end_reason, predecessor_id, started_at, ended_at,
+                                   created_at, updated_at)
+                   VALUES('t-refused', 'sess', 'run-coord', 'coord', 2, 'cancelled', 'follow_up',
+                          'launch_refused', 't-cut', 3, 3, 3, 3);
+                 UPDATE jobs SET current_turn_id = 't-refused' WHERE id = 'coord';",
+            )
+            .await
+            .unwrap();
+        let refused = page().await.unwrap();
+        assert!(refused.contains(LINE), "{refused}");
+        let listed = tree().await.unwrap();
+        assert!(listed.contains(" cut]"), "{listed}");
+
+        env.db
+            .execute_script(
+                "INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason,
+                                   started_at, ended_at, created_at, updated_at)
+                   VALUES('t-next', 'sess', 'run-coord', 'coord', 3, 'complete', 'follow_up',
+                          4, 5, 4, 5);
+                 UPDATE jobs SET current_turn_id = 't-next' WHERE id = 'coord';",
+            )
+            .await
+            .unwrap();
+        let continued = page().await.unwrap();
+        assert!(!continued.contains(LINE), "{continued}");
+        assert!(!tree().await.unwrap().contains(" cut]"));
     }
 
     /// A delegated task reads its standing the way a node does.

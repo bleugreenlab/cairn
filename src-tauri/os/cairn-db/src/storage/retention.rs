@@ -595,6 +595,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("ask_conditions", "jobs"),
     owned("repl_exchanges", "job_repls"),
     owned("codex_watchdog_leases", "sessions"),
+    owned("watchdog_give_up_notices", "runs"),
     owned("permission_requests", "runs"),
     owned("prompts", "runs"),
     owned("write_replay_ledger", "runs"),

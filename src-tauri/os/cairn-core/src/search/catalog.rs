@@ -585,6 +585,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "upstream_sync_episodes",
             "vibe_axes",
             "vibe_axis_samples",
+            "watchdog_give_up_notices",
             "workspace_config_cadence",
             "workspace_config_cadence_passes",
             "workspaces",

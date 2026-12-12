@@ -39,6 +39,7 @@ mod unowned_running;
 mod unowned_running_tests;
 #[cfg(test)]
 mod warm_eviction_tests;
+mod watchdog_notice;
 mod watchdog_recovery;
 
 pub use backend_turn::{
@@ -116,7 +117,10 @@ pub(crate) use unanswered_calls::{
 pub(crate) use unowned_running::{render_unowned_push_body, sweep_unowned_running};
 #[cfg(test)]
 pub(crate) use unowned_running::{sweep_unowned_running_in, UNOWNED_OWED_SECS};
+#[cfg(test)]
+pub(crate) use watchdog_notice::{deliver_owed_filer_notices, deliver_owed_filer_notices_at};
 pub(crate) use watchdog_recovery::notify_watchdog_successor_started;
+pub(crate) use watchdog_recovery::sweep_give_up_notices;
 pub(crate) use watchdog_recovery::{
     record_late_callback, sweep_missing_callbacks, sweep_stranded_watchdog_jobs,
 };

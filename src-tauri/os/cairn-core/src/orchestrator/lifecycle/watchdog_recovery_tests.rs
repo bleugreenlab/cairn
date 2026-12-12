@@ -202,6 +202,11 @@ async fn post_tool_hang_interrupts_only_the_lease_and_rearms_the_goal() {
             .count(),
         0
     );
+    assert_eq!(
+        give_up_notices(&orch).await,
+        Vec::new(),
+        "a re-armed goal is recovery that worked, and says nothing"
+    );
 }
 
 /// The interrupt is acknowledged, so the only unknown left is the goal's
@@ -467,6 +472,7 @@ async fn completed_job_reconciles_without_reserving_even_when_budget_is_exhauste
             .count(),
         3
     );
+    assert_eq!(give_up_notices(&orch).await, Vec::new());
 
     // CAIRN-4618, through the whole of `recover_provider_watchdog`: a turn that
     // had already reached its terminal state, noticed late, costs this node
@@ -528,6 +534,438 @@ async fn refused_reservation_precedes_terminalization_and_preserves_resumability
     recover_provider_watchdog(&orch, &identity, 300).unwrap_err();
     assert_eq!(session_status(&orch).await, "open");
     assert!(orch.process_state.has_process("run") == Some(true));
+
+    // A Codex lease names Codex's turn, so the node is found through the target
+    // recovery resolved; the turn still reads running, so it was left as it is.
+    // A standalone job has no filer.
+    let notices = give_up_notices(&orch).await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let (recipient, urgency, content) = &notices[0];
+    assert_eq!((recipient.as_str(), urgency.as_str()), ("job", "passive"));
+    assert!(
+        content.contains("has been silent on this turn since")
+            && content.contains("left the turn as it is")
+            && content.contains("recovery budget of 3 successor turns in 30 minutes"),
+        "{content}"
+    );
+    assert_eq!(
+        node_notice_ids(&orch).await,
+        vec!["reconcile:watchdog-gave-up:node:turn".to_string()],
+        "keyed on the Cairn turn, not Codex's"
+    );
+}
+
+/// The watchdog give-up notices written, as (recipient job, urgency, content),
+/// the filer's before the node's.
+async fn give_up_notices(orch: &Orchestrator) -> Vec<(String, String, String)> {
+    orch.db
+        .local
+        .query_all(
+            "SELECT r.recipient_job_id, m.urgency, m.content FROM messages m
+               JOIN message_recipients r ON r.message_id = m.id
+              WHERE m.id LIKE 'reconcile:watchdog-gave-up:%' ORDER BY m.id",
+            (),
+            |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+        )
+        .await
+        .unwrap()
+}
+
+/// Each give-up notice's recorded settlement, and whether it is ready.
+async fn notice_readiness(orch: &Orchestrator) -> Vec<(String, bool)> {
+    orch.db
+        .local
+        .query_all(
+            "SELECT COALESCE(settlement, ''), ready_at IS NOT NULL
+               FROM watchdog_give_up_notices ORDER BY notice_id",
+            (),
+            |row| Ok((row.text(0)?, row.i64(1)? != 0)),
+        )
+        .await
+        .unwrap()
+}
+
+async fn node_notice_ids(orch: &Orchestrator) -> Vec<String> {
+    orch.db
+        .local
+        .query_all(
+            "SELECT id FROM messages WHERE id LIKE 'reconcile:watchdog-gave-up:node:%'",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap()
+}
+
+async fn job_turns_and_runs(orch: &Orchestrator) -> (i64, i64) {
+    orch.db
+        .local
+        .query_one(
+            "SELECT (SELECT COUNT(*) FROM turns WHERE job_id = 'job'),
+                    (SELECT COUNT(*) FROM runs WHERE job_id = 'job')",
+            (),
+            |row| Ok((row.i64(0)?, row.i64(1)?)),
+        )
+        .await
+        .unwrap()
+}
+
+/// A Codex recovery that ends the silent process and then cannot launch the
+/// successor gives up after the kill. The node is found through the target
+/// recovery resolved, and its sentence names what the kill left of the turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_successor_failure_after_the_kill_tells_the_node() {
+    let (orch, identity) = active_watchdog_fixture("watchdog-codex-successor-fails").await;
+    orch.db
+        .local
+        .execute_batch(
+            "CREATE TRIGGER reject_successor_turn BEFORE INSERT ON turns
+             WHEN NEW.job_id = 'job'
+             BEGIN SELECT RAISE(ABORT, 'injected launch failure'); END;",
+        )
+        .await
+        .unwrap();
+
+    let recovery = recover_provider_watchdog(&orch, &identity, 300);
+    let lease = get_watchdog_lease(&orch.db.local, "run", "session", "provider-turn")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (lease.state, lease.terminal_reason.as_deref()),
+        (
+            WatchdogLeaseState::RecoveryFailed,
+            Some("provider_silence_successor_failed")
+        ),
+        "{recovery:?}"
+    );
+    let turn = orch
+        .db
+        .local
+        .query_one(
+            "SELECT state, end_reason FROM turns WHERE id = 'turn'",
+            (),
+            |row| Ok((row.text(0)?, row.opt_text(1)?)),
+        )
+        .await
+        .unwrap();
+    let notices = give_up_notices(&orch).await;
+    assert_eq!(notices.len(), 1, "{turn:?} {notices:?}");
+    let (recipient, urgency, content) = &notices[0];
+    assert_eq!((recipient.as_str(), urgency.as_str()), ("job", "passive"));
+    let cut = turn
+        == (
+            "interrupted".to_string(),
+            Some("watchdog_recovery".to_string()),
+        );
+    let expected = if cut {
+        "the watchdog cut it off at"
+    } else {
+        "has been silent on this turn since"
+    };
+    assert!(
+        content.contains(expected) && content.contains("the successor turn failed to launch"),
+        "{turn:?}: {content}"
+    );
+    assert_eq!(
+        node_notice_ids(&orch).await,
+        vec!["reconcile:watchdog-gave-up:node:turn".to_string()]
+    );
+}
+
+/// The shape behind 34 of the 36 `recovery_failed` leases on the reference
+/// install: a lease left armed after its turn completed, claimed after a
+/// restart. Recovery now stands down on such a lease before it could give up,
+/// and the notice keeps its own guard: whatever exit reaches it, a give-up on
+/// a turn that ended by itself tells the node and its filer nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_give_up_on_a_turn_that_already_completed_says_nothing() {
+    let (orch, identity) = claude_post_tool_fixture_for(
+        "watchdog-give-up-completed-turn",
+        Box::new(NoExactInterrupt),
+        CutJob::ContractSatisfiedNode,
+    )
+    .await;
+    orch.process_state.processes.lock().unwrap().remove("run");
+    orch.db
+        .local
+        .execute_script("UPDATE turns SET state = 'complete', ended_at = 120 WHERE id = 'turn';")
+        .await
+        .unwrap();
+    spend_recovery_budget(&orch, &identity).await;
+
+    assert_eq!(
+        recover_provider_watchdog(&orch, &identity, 300),
+        Ok(ProviderWatchdogRecovery::Recovered {
+            reason: TARGET_TURN_COMPLETED_REASON.to_string(),
+            successor: None,
+        })
+    );
+    let announced = orch
+        .db
+        .local
+        .write(|conn| {
+            let identity = identity.clone();
+            Box::pin(async move {
+                super::watchdog_notice::announce_recovery_gave_up_conn(
+                    conn,
+                    &identity,
+                    None,
+                    "provider_silence_recovery_budget_exhausted",
+                    None,
+                )
+                .await
+            })
+        })
+        .await
+        .unwrap();
+    assert!(!announced);
+    assert_eq!(give_up_notices(&orch).await, Vec::new());
+    assert_eq!(notice_readiness(&orch).await, Vec::new());
+}
+
+async fn spend_recovery_budget(orch: &Orchestrator, identity: &WatchdogIdentity) {
+    for index in 0..3 {
+        append_watchdog_lifecycle(
+            &orch.db.local,
+            NewWatchdogLifecycle {
+                id: format!("spent-reservation-{index}"),
+                identity: identity.clone(),
+                kind: WatchdogLifecycleKind::SuccessorReserved,
+                phase: None,
+                reason: None,
+                details: None,
+                successor_run_id: None,
+                successor_turn_id: None,
+                created_at: 200 + index,
+            },
+        )
+        .await
+        .unwrap();
+    }
+}
+
+/// A filer that cannot be addressed when recovery gives up (its coordinator
+/// has no run yet) is still owed the notice: its recovery marked it ready, and
+/// the periodic retry delivers it once a run exists, once. No delivery pass
+/// recomputes the node's job: a turn recovery left as it is stays as it is,
+/// even when a recompute would now settle it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_give_up_notice_waits_for_an_addressable_filer_and_arrives_once() {
+    let (orch, identity) = claude_post_tool_fixture_for(
+        "watchdog-give-up-owed-filer",
+        Box::new(NoExactInterrupt),
+        CutJob::ContractSatisfiedNode,
+    )
+    .await;
+    orch.db
+        .local
+        .execute_script(
+            "UPDATE jobs SET current_turn_id = NULL WHERE id = 'coord';
+             DELETE FROM turns WHERE id = 'coord-turn';
+             DELETE FROM runs WHERE id = 'run-coord';",
+        )
+        .await
+        .unwrap();
+    spend_recovery_budget(&orch, &identity).await;
+
+    recover_provider_watchdog(&orch, &identity, 300).unwrap_err();
+    let notices = give_up_notices(&orch).await;
+    assert_eq!(notices.len(), 1, "only the node's: {notices:?}");
+    assert_eq!(notices[0].0, "job");
+    assert!(
+        notices[0].2.contains("left the turn as it is"),
+        "{notices:?}"
+    );
+    // The give-up released no cut turn, and its recovery said so.
+    assert_eq!(
+        notice_readiness(&orch).await,
+        vec![("nothing_to_settle".to_string(), true)]
+    );
+    let later = chrono::Utc::now().timestamp() + 10 * 60;
+
+    // Something else cuts the turn without settling the job. A recompute would
+    // now complete the node and its execution; delivery must not be one.
+    orch.db
+        .local
+        .execute_script(
+            "UPDATE turns SET state = 'interrupted', end_reason = 'watchdog_recovery', ended_at = 310
+              WHERE id = 'turn';",
+        )
+        .await
+        .unwrap();
+    let standing = || async {
+        orch.db
+            .local
+            .query_one(
+                "SELECT j.status, e.status FROM jobs j JOIN executions e ON e.id = j.execution_id
+                  WHERE j.id = 'job'",
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?)),
+            )
+            .await
+            .unwrap()
+    };
+    let before = standing().await;
+    assert_eq!(
+        super::deliver_owed_filer_notices_at(&orch, &orch.db.local, later).await,
+        0
+    );
+    assert_eq!(
+        give_up_notices(&orch).await.len(),
+        1,
+        "still owed, not dropped"
+    );
+    assert_eq!(standing().await, before, "a delivery pass settled nothing");
+
+    orch.db
+        .local
+        .execute_script(
+            "INSERT INTO runs (id, job_id, session_id, status, created_at, updated_at)
+               VALUES ('run-coord', 'coord', 'coord-session', 'live', 2, 2);
+             INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, start_reason, created_at, updated_at)
+               VALUES ('coord-turn', 'coord', 'coord-session', 'run-coord', 1, 'running', 'initial', 2, 2);
+             UPDATE jobs SET current_turn_id = 'coord-turn' WHERE id = 'coord';",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        super::deliver_owed_filer_notices(&orch, &orch.db.local).await,
+        1
+    );
+    assert_eq!(
+        super::deliver_owed_filer_notices_at(&orch, &orch.db.local, later).await,
+        0
+    );
+    assert_eq!(standing().await, before, "a delivery pass settled nothing");
+    let notices = give_up_notices(&orch).await;
+    assert_eq!(notices.len(), 2, "exactly one late notice: {notices:?}");
+    let (filer, urgency, content) = &notices[0];
+    assert_eq!((filer.as_str(), urgency.as_str()), ("coord", "steer"));
+    assert!(content.contains(&notices[1].2), "{content}");
+}
+
+/// After a restart that lost a give-up's settlement, the sweep settles the
+/// job only while the cut turn is still its work head. A successor started
+/// before the sweep (by a message, say) owns the job's status: the give-up is
+/// recorded `nothing_to_settle` and nothing is recomputed. A successor launch
+/// refused before any process received it does not count, so the job is
+/// settled on the cut turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_restart_sweep_settles_only_a_job_still_resting_on_the_cut_turn() {
+    let (orch, identity) = claude_post_tool_fixture_for(
+        "watchdog-sweep-after-successor",
+        Box::new(NoExactInterrupt),
+        CutJob::ContractSatisfiedNode,
+    )
+    .await;
+    spend_recovery_budget(&orch, &identity).await;
+    recover_provider_watchdog(&orch, &identity, 300).unwrap_err();
+    let standing = || async {
+        orch.db
+            .local
+            .query_one(
+                "SELECT j.status, e.status FROM jobs j JOIN executions e ON e.id = j.execution_id
+                  WHERE j.id = 'job'",
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?)),
+            )
+            .await
+            .unwrap()
+    };
+    // What a restart between the give-up and its settlement leaves: the turn
+    // cut and released, the notice unready.
+    let lost_settlement =
+        "UPDATE turns SET state = 'interrupted', end_reason = 'watchdog_recovery',
+                                  ended_at = 310 WHERE id = 'turn';
+                           UPDATE watchdog_give_up_notices SET ready_at = NULL, settlement = NULL;";
+
+    orch.db
+        .local
+        .execute_script(format!(
+            "{lost_settlement}
+             INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, start_reason,
+                                predecessor_id, created_at, updated_at)
+               VALUES ('next', 'job', 'session', 'run', 2, 'running', 'follow_up', 'turn', 320, 320);
+             UPDATE jobs SET current_turn_id = 'next' WHERE id = 'job';"
+        ))
+        .await
+        .unwrap();
+    let before = standing().await;
+    super::sweep_give_up_notices(&orch, &orch.db.local).await;
+    assert_eq!(
+        notice_readiness(&orch).await,
+        vec![("nothing_to_settle".to_string(), true)]
+    );
+    assert_eq!(
+        standing().await,
+        before,
+        "the successor's job was not recomputed"
+    );
+
+    orch.db
+        .local
+        .execute_script(format!(
+            "{lost_settlement}
+             UPDATE turns SET state = 'cancelled', end_reason = 'launch_refused', ended_at = 320
+              WHERE id = 'next';"
+        ))
+        .await
+        .unwrap();
+    super::sweep_give_up_notices(&orch, &orch.db.local).await;
+    assert_eq!(
+        notice_readiness(&orch).await,
+        vec![("settled".to_string(), true)]
+    );
+    assert_eq!(
+        standing().await,
+        ("complete".to_string(), "complete".to_string()),
+        "the refused launch is walked past and the job settles on the cut turn"
+    );
+}
+
+/// A first delivery that fails after the give-up was settled loses nothing:
+/// readiness was recorded in its own write, and the periodic sweep delivers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_first_delivery_is_retried_by_the_sweep() {
+    let (orch, identity) = claude_post_tool_fixture_for(
+        "watchdog-give-up-delivery-fails",
+        Box::new(NoExactInterrupt),
+        CutJob::ContractSatisfiedNode,
+    )
+    .await;
+    spend_recovery_budget(&orch, &identity).await;
+    orch.db
+        .local
+        .execute_batch(
+            "CREATE TRIGGER reject_filer_notice BEFORE INSERT ON messages
+             WHEN NEW.id LIKE 'reconcile:watchdog-gave-up:filer:%'
+             BEGIN SELECT RAISE(ABORT, 'injected delivery failure'); END;",
+        )
+        .await
+        .unwrap();
+
+    recover_provider_watchdog(&orch, &identity, 300).unwrap_err();
+    assert_eq!(give_up_notices(&orch).await.len(), 1, "only the node's");
+    assert_eq!(
+        notice_readiness(&orch).await,
+        vec![("nothing_to_settle".to_string(), true)],
+        "the failed delivery did not take readiness back"
+    );
+
+    orch.db
+        .local
+        .execute_batch("DROP TRIGGER reject_filer_notice;")
+        .await
+        .unwrap();
+    assert_eq!(super::sweep_give_up_notices(&orch, &orch.db.local).await, 1);
+    assert_eq!(super::sweep_give_up_notices(&orch, &orch.db.local).await, 0);
+    let notices = give_up_notices(&orch).await;
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    assert_eq!(
+        (notices[0].0.as_str(), notices[0].1.as_str()),
+        ("coord", "steer")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1183,6 +1621,24 @@ async fn claude_post_tool_fixture_for(
         )
         .await
         .unwrap();
+        // The issue was filed under a parent issue whose coordinator is
+        // mid-turn, so a wake to it is queued for that turn and starts nothing.
+        db.execute_batch(
+            "INSERT INTO issues (id, project_id, number, title, status, attention, created_at, updated_at)
+               VALUES ('parent', 'project', 2, 'P', 'active', 'none', 1, 1);
+             UPDATE issues SET parent_issue_id = 'parent' WHERE id = 'issue';
+             INSERT INTO jobs (id, project_id, issue_id, status, current_session_id, created_at, updated_at)
+               VALUES ('coord', 'project', 'parent', 'running', 'coord-session', 1, 1);
+             INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at)
+               VALUES ('coord-session', 'coord', 'claude', 'open', 1, 1, 1);
+             INSERT INTO runs (id, job_id, session_id, status, created_at, updated_at)
+               VALUES ('run-coord', 'coord', 'coord-session', 'live', 1, 1);
+             INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, start_reason, created_at, updated_at)
+               VALUES ('coord-turn', 'coord', 'coord-session', 'run-coord', 1, 'running', 'initial', 1, 1);
+             UPDATE jobs SET current_turn_id = 'coord-turn' WHERE id = 'coord';",
+        )
+        .await
+        .unwrap();
     }
     let identity = WatchdogIdentity {
         run_id: "run".into(),
@@ -1353,6 +1809,11 @@ async fn assert_interrupt_continues_the_job_despite(
         "a warm successor spends the job's recovery budget like any other"
     );
     assert_eq!(provider_limit_holds(orch).await, Some(0));
+    assert_eq!(
+        give_up_notices(orch).await,
+        Vec::new(),
+        "a continued turn is recovery that worked, and says nothing: {state}"
+    );
     run
 }
 
@@ -1370,6 +1831,8 @@ enum Obstacle {
     /// Between the reader's turn-end and recovery's check, the run's process
     /// exits and the run is finalized. Reader-first only.
     RunExited,
+    /// The successor's launch fails: its turn row is refused.
+    LaunchRefused,
 }
 
 /// What one forced-order interrupt left behind.
@@ -1385,6 +1848,12 @@ struct InterruptRun {
     /// What the [`Obstacle`] that acts between the reader's turn-end and
     /// recovery's check did, and the job's status right after it.
     interlude: Option<String>,
+    /// Filers a delivery pass told between recovery's give-up and its own
+    /// settling of the job, for an obstacle that gives up.
+    told_before_settle: usize,
+    /// Filers the periodic sweep told in that same gap, having settled the
+    /// give-up itself.
+    swept_before_settle: usize,
     state: String,
 }
 
@@ -1434,9 +1903,19 @@ async fn assert_released_interrupt_settles_the_node(
         run_claude_post_tool_interrupt(name, CutJob::ContractSatisfiedNode, race, obstacle).await;
     run.assert_interrupted_warm();
     let state = &run.state;
-    let expected_error = match obstacle {
-        Obstacle::BudgetSpent => "watchdog recovery budget exhausted for job job",
-        Obstacle::ReservationRefused => "failed to reserve watchdog successor for job job",
+    let (expected_error, expected_why) = match obstacle {
+        Obstacle::BudgetSpent => (
+            "watchdog recovery budget exhausted for job job",
+            "its recovery budget of 3 successor turns in 30 minutes was already spent",
+        ),
+        Obstacle::ReservationRefused => (
+            "failed to reserve watchdog successor for job job",
+            "a successor turn could not be reserved",
+        ),
+        Obstacle::LaunchRefused => (
+            "watchdog recovery of run run failed to launch its successor",
+            "the successor turn failed to launch: ",
+        ),
         _ => unreachable!(),
     };
     assert!(
@@ -1462,6 +1941,61 @@ async fn assert_released_interrupt_settles_the_node(
     .unwrap()
     .unwrap();
     assert_eq!(lease.state, WatchdogLeaseState::RecoveryFailed, "{state}");
+
+    // The node hears it passively in its own transcript, and its filer, the
+    // coordinator of its parent issue, hears it once with what the node now is.
+    let assert_told = |notices: Vec<(String, String, String)>| {
+        assert_eq!(notices.len(), 2, "{state}: {notices:?}");
+        let (node, node_urgency, sentence) = &notices[1];
+        assert_eq!((node.as_str(), node_urgency.as_str()), ("job", "passive"));
+        assert!(
+            sentence.contains("the watchdog cut it off at")
+                && sentence.contains(&format!("did not continue it ({expected_why}"))
+                && sentence.ends_with("was not finished."),
+            "{state}: {sentence}"
+        );
+        let (filer, filer_urgency, told) = &notices[0];
+        assert_eq!((filer.as_str(), filer_urgency.as_str()), ("coord", "steer"));
+        assert!(
+            told.contains("which is now `complete`") && told.contains(sentence.as_str()),
+            "{state}: {told}"
+        );
+    };
+    assert_told(give_up_notices(&run.orch).await);
+    assert_eq!(
+        run.told_before_settle, 0,
+        "no delivery pass told the filer before the give-up was settled: {state}"
+    );
+    assert_eq!(
+        run.swept_before_settle, 1,
+        "the sweep settled the give-up its recovery had not, then told the filer: {state}"
+    );
+    assert_eq!(
+        notice_readiness(&run.orch).await,
+        vec![("settled".to_string(), true)],
+        "{state}"
+    );
+    // The passive notice to a complete node started nothing.
+    let (turns, runs) = job_turns_and_runs(&run.orch).await;
+    assert_eq!(turns, 1, "{state}");
+    if !matches!(obstacle, Obstacle::LaunchRefused) {
+        assert_eq!(runs, 1, "{state}");
+    }
+    // Another pass of the reconciler and of the owed-notice sweep adds nothing.
+    crate::runs::watchdog_reconciler::reconcile_watchdog_leases(
+        &run.orch.db.local,
+        crate::runs::watchdog_reconciler::ReconcileScope::Periodic,
+        chrono::Utc::now().timestamp(),
+        crate::runs::watchdog_reconciler::DEFAULT_HEARTBEAT_GRACE_SECS,
+        &run.orch,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        super::deliver_owed_filer_notices(&run.orch, &run.orch.db.local).await,
+        0
+    );
+    assert_told(give_up_notices(&run.orch).await);
 }
 
 async fn run_claude_post_tool_interrupt(
@@ -1558,6 +2092,16 @@ async fn run_claude_post_tool_interrupt(
             )
             .await
             .unwrap(),
+        Obstacle::LaunchRefused => orch
+            .db
+            .local
+            .execute_batch(
+                "CREATE TRIGGER reject_successor_turn BEFORE INSERT ON turns
+                 WHEN NEW.job_id = 'job'
+                 BEGIN SELECT RAISE(ABORT, 'injected launch failure'); END;",
+            )
+            .await
+            .unwrap(),
     }
 
     // A gate waits on a channel its counterpart always answers; the bound only
@@ -1632,6 +2176,64 @@ async fn run_claude_post_tool_interrupt(
         }
     };
 
+    // A give-up's node notice is visible before recovery settles the job it
+    // released. The delivery passes that can run in that gap, the periodic
+    // retry and another recovery's own, must leave the notice to the recovery
+    // that settles the job, so the filer hears the settled status.
+    let told_before_settle = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let swept_before_settle = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _sweep = matches!(
+        obstacle,
+        Obstacle::BudgetSpent | Obstacle::ReservationRefused | Obstacle::LaunchRefused
+    )
+    .then(|| {
+        let orch = orch.clone();
+        let told = told_before_settle.clone();
+        let swept = swept_before_settle.clone();
+        test_hooks::set(
+            &orch.db.local.clone(),
+            Seam::OutcomeRecorded,
+            Arc::new(move || {
+                // The retry as it would run however long recovery stalls here:
+                // past any age a notice could reach before its settlement.
+                let aged = chrono::Utc::now().timestamp() + 400;
+                let retried = crate::storage::run_db_blocking({
+                    let orch = orch.clone();
+                    move || async move {
+                        Ok(super::deliver_owed_filer_notices_at(&orch, &orch.db.local, aged).await)
+                    }
+                })
+                .unwrap();
+                let other_recovery = super::watchdog_notice::tell_filer_after_settlement(
+                    &orch,
+                    orch.db.local.clone(),
+                    &WatchdogIdentity {
+                        run_id: "another-run".into(),
+                        session_id: "another-session".into(),
+                        provider_turn_id: "another-turn".into(),
+                        generation: "generation".into(),
+                    },
+                    super::watchdog_notice::Settlement::Settled,
+                );
+                told.fetch_add(
+                    retried + other_recovery,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                // A restarted host's periodic sweep finds the give-up its
+                // recovery has not settled, settles it the way that recovery
+                // would, and only then tells the filer.
+                let swept_now =
+                    crate::storage::run_db_blocking({
+                        let orch = orch.clone();
+                        move || async move {
+                            Ok(super::sweep_give_up_notices(&orch, &orch.db.local).await)
+                        }
+                    })
+                    .unwrap();
+                swept.fetch_add(swept_now, std::sync::atomic::Ordering::SeqCst);
+            }),
+        )
+    });
     let recovery = recover_provider_watchdog(&orch, &identity, 300);
     let _ = recovery_done_tx.send(());
     reader_rx
@@ -1647,7 +2249,7 @@ async fn run_claude_post_tool_interrupt(
         .db
         .local
         .query_all(
-            "SELECT id, state, end_reason FROM turns ORDER BY sequence",
+            "SELECT id, state, end_reason FROM turns WHERE job_id = 'job' ORDER BY sequence",
             (),
             |row| Ok((row.text(0)?, row.text(1)?, row.opt_text(2)?)),
         )
@@ -1713,6 +2315,8 @@ async fn run_claude_post_tool_interrupt(
         lifecycle,
         interrupts,
         interlude,
+        told_before_settle: told_before_settle.load(std::sync::atomic::Ordering::SeqCst),
+        swept_before_settle: swept_before_settle.load(std::sync::atomic::Ordering::SeqCst),
         state,
     }
 }
@@ -1902,6 +2506,9 @@ async fn a_claim_left_by_a_restart_holds_the_node_until_the_reconciler_releases_
         status(orch.clone()).await,
         ("complete".into(), "complete".into())
     );
+    // The ledger calls this exit a success, so recovery says nothing; the node
+    // page's cut-turn line is what tells a reader the node ended on this turn.
+    assert_eq!(give_up_notices(&orch).await, Vec::new());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1930,6 +2537,16 @@ async fn refused_reservation_settles_the_cut_node_after_the_readers_turn_end() {
         "watchdog-claude-post-tool-reservation-reader-first",
         Obstacle::ReservationRefused,
         InterruptRace::ReaderTurnEndFirst,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_successor_launch_settles_the_cut_node_and_tells_its_owners() {
+    assert_released_interrupt_settles_the_node(
+        "watchdog-claude-post-tool-launch-refused",
+        Obstacle::LaunchRefused,
+        InterruptRace::RecoveryContinuesFirst,
     )
     .await;
 }

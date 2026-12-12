@@ -4523,6 +4523,10 @@ impl Orchestrator {
                             log::error!("Codex watchdog periodic reconciliation failed: {error}")
                         }
                     }
+                    // A watchdog give-up its recovery did not finish (a restart,
+                    // a failed settlement, a filer with no run yet) is settled
+                    // and its filer told here.
+                    crate::orchestrator::lifecycle::sweep_give_up_notices(&orch, &db).await;
                 }
                 // A child that lost its session to provider silence and never
                 // got another one is not visible from any edge — the edge that

@@ -257,6 +257,7 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("runs", concat!("id IN (", project_runs!(), ")")),
     owned("codex_watchdog_leases", &[owner(OwnerSet::Runs, "run_id IN {ids}"), owner(OwnerSet::Runs, "successor_run_id IN {ids}")]),
     owned("codex_watchdog_lifecycle", &[owner(OwnerSet::Runs, "run_id IN {ids}"), owner(OwnerSet::Runs, "successor_run_id IN {ids}")]),
+    owned("watchdog_give_up_notices", &[owner(OwnerSet::Runs, "run_id IN {ids}")]),
     spec("turns", concat!("run_id IN (", project_runs!(), ") OR job_id IN (SELECT id FROM jobs WHERE ", project_jobs_where!(), ")")),
     // Owed resolution cleanups travel with what they are owed for: an issue
     // entry with its issue, a calls entry with its turn.
