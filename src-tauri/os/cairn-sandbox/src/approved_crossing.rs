@@ -98,6 +98,14 @@ impl SandboxPolicy {
                 "The sandbox reported {shown}, which is not an absolute path, so there is no bounded grant to approve."
             ));
         }
+        // The refusals have one order. A path inside a withheld login is
+        // answered as that login first, so the agent hears what it lacks even
+        // where the login sits under Cairn's state. A broader path that only
+        // contains a login (`~`, `~/.config`) is answered by what it is first:
+        // too broad, or Cairn's own state. Only then is it the login's refusal.
+        if let Some(tool) = self.withheld_login_holding(path) {
+            return Err(crate::withheld_login_refusal(tool));
+        }
         if !matches!(
             (&self.reach.reads, &self.reach.network),
             (ReadScope::Broad, NetworkScope::Ambient)
@@ -118,6 +126,9 @@ impl SandboxPolicy {
                 "Approving access to {shown} would reach {}, which is Cairn's own state: its settings, databases and credentials, or the cells other work runs in. No approval opens that.",
                 state.display()
             ));
+        }
+        if let Some(tool) = self.withheld_login_reached_by(path) {
+            return Err(crate::withheld_login_refusal(tool));
         }
         match access {
             CrossingAccess::Write => {
@@ -362,6 +373,51 @@ mod tests {
         ordinary(Path::new("/work/wt"))
             .grant_crossing(Path::new("/home/u/.ssh/config"), CrossingAccess::Write)
             .expect_err("a writable path is readable, so it would reopen the denylist");
+    }
+
+    /// The operator's GitHub login is not a crossing in either direction, read
+    /// or write, and the reason names what the run lacks, even when the home
+    /// holding it lies under Cairn's own state (as a check lane's does). A path
+    /// that only contains a login keeps the broader answer.
+    #[test]
+    fn a_withheld_login_is_never_a_bounded_grant() {
+        let home = cairn_common::paths::os_home_dir().expect("a test runs with a home");
+        for path in [
+            home.join(".config/gh/hosts.yml"),
+            home.join(".config/gh"),
+            home.join(".git-credentials"),
+        ] {
+            for access in [CrossingAccess::Read, CrossingAccess::Write] {
+                let reason = ordinary(Path::new("/work/wt"))
+                    .grant_crossing(&path, access)
+                    .expect_err("a withheld login is never granted");
+                assert!(
+                    crate::carries_withheld_login_refusal(&reason),
+                    "{}: {reason}",
+                    path.display()
+                );
+            }
+        }
+        let containing = ordinary(Path::new("/work/wt"))
+            .grant_crossing(&home, CrossingAccess::Read)
+            .expect_err("the home is not one bounded grant");
+        assert!(
+            !crate::carries_withheld_login_refusal(&containing),
+            "{containing}"
+        );
+
+        // Lifted, the login's own refusal is gone; whatever else the path is
+        // (a lane's home sits under Cairn's state) still answers for itself.
+        let mut lifted = ordinary(Path::new("/work/wt"));
+        lifted.lift_login(&cairn_common::signed_in_tool::GITHUB_CLI);
+        let hosts = home.join(".config/gh/hosts.yml");
+        match lifted.grant_crossing(&hosts, CrossingAccess::Read) {
+            Ok(()) => assert!(cairn_state_reached_by(&hosts).is_none()),
+            Err(reason) => {
+                assert!(!crate::carries_withheld_login_refusal(&reason), "{reason}");
+                assert!(cairn_state_reached_by(&hosts).is_some(), "{reason}");
+            }
+        }
     }
 
     #[test]

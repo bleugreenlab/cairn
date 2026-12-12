@@ -257,6 +257,7 @@ mod tests {
             readable_extra: vec![],
             violation_tag: crate::ViolationTag::fresh(),
             reach: Default::default(),
+            withheld_logins: crate::withheld_from_fenced_runs(),
         })
     }
 

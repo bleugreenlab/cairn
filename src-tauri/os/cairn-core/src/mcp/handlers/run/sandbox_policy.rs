@@ -628,6 +628,7 @@ mod tests {
             readable_extra: vec![],
             violation_tag: sandbox::ViolationTag::fresh(),
             reach: Default::default(),
+            withheld_logins: sandbox::withheld_from_fenced_runs(),
         };
         apply_safe_jj_workspace_refresh_status_carveout(
             &mut policy,
@@ -662,6 +663,7 @@ mod tests {
             readable_extra: vec![],
             violation_tag: sandbox::ViolationTag::fresh(),
             reach: Default::default(),
+            withheld_logins: sandbox::withheld_from_fenced_runs(),
         };
         apply_safe_jj_workspace_refresh_status_carveout(
             &mut policy,

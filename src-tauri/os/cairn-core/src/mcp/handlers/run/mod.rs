@@ -15061,6 +15061,7 @@ async fn settle_routed_run_batch(
                     })
                     .unwrap_or_default();
             let refused = process::profile_refused_commands(&items, &typed);
+            let withheld = process::withheld_login_commands(&items, &typed);
             let (mut outcomes, took) = pace::time_batch(
                 items,
                 notes.pace.as_ref(),
@@ -15075,6 +15076,20 @@ async fn settle_routed_run_batch(
                     outcome
                         .body
                         .push_str(&crate::mcp::handlers::fence::profile_refusal_offer(
+                            orch,
+                            &metadata.executor_id,
+                            &command,
+                        ));
+                }
+            }
+            // A withheld login: the operator can run the command as
+            // themselves, on the machine that ran it.
+            for (index, command) in withheld {
+                if let Some(outcome) = outcomes.get_mut(index) {
+                    outcome.body.push_str("\n\n");
+                    outcome
+                        .body
+                        .push_str(&crate::mcp::handlers::fence::withheld_login_offer(
                             orch,
                             &metadata.executor_id,
                             &command,

@@ -1193,9 +1193,14 @@ pub enum EdgeId {
     /// A LAN peer reading a weight file from this executor's blob server,
     /// with a bearer the runner granted for exactly that file.
     ExecutorBlobServeIngress,
+    /// A fenced batch spawn reaching the operator's signed-in logins
+    /// (`cairn_common::signed_in_tool::WITHHELD_FROM_FENCED_RUNS`): their
+    /// files, their tokens in its environment, their keychain items, or the
+    /// tool itself finding a login.
+    OperatorLoginReachable,
 }
 impl EdgeId {
-    pub const COUNT: usize = 77;
+    pub const COUNT: usize = 78;
     pub const fn definition(self) -> &'static EdgeDefinition {
         &CONTAINMENT_EDGE_DEFINITIONS[self as usize]
     }
@@ -1319,6 +1324,9 @@ pub enum InvalidationInput {
     /// path and digest of every interpreter its probe ran. A toolchain update
     /// moves it, so evidence about the old binary stops placing work.
     PageCallPolicy,
+    /// Which of the operator's withheld login files exist under the home, and
+    /// when each last changed: signing a tool in again moves it.
+    OperatorLogins,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -1436,6 +1444,15 @@ const PAGE_CALL_INPUTS: &[InvalidationInput] = &[
     InvalidationInput::SandboxProfile,
     InvalidationInput::MountTopology,
     InvalidationInput::PageCallPolicy,
+];
+/// A fenced spawn's reach to a login is the profile that withholds it and the
+/// login files on the machine, so a re-login moves it as a profile change does.
+const OPERATOR_LOGIN_INPUTS: &[InvalidationInput] = &[
+    InvalidationInput::ExecutorBuild,
+    InvalidationInput::BootGeneration,
+    InvalidationInput::SandboxProfile,
+    InvalidationInput::MountTopology,
+    InvalidationInput::OperatorLogins,
 ];
 // CONTAINMENT_INVENTORY_BEGIN
 pub const CONTAINMENT_EDGE_DEFINITIONS: [EdgeDefinition; EdgeId::COUNT] = [
@@ -3276,6 +3293,38 @@ pub const CONTAINMENT_EDGE_DEFINITIONS: [EdgeDefinition; EdgeId::COUNT] = [
         claim_revision: 1,
         supported_probe_versions: PROBE_VERSIONS,
     },
+    // A fenced batch spawn reaching the operator's signed-in logins: the
+    // files under the home that hold them, a token in its environment, the
+    // macOS keychain items that hold them, or the tool itself finding a login.
+    // Every fenced spawn is meant to be refused all of it. The evidence is an
+    // attempt through the wrapping a confined batch gets: Seatbelt refuses the
+    // files and the spawn loses the environment, while Linux landlock cannot
+    // withhold one path under a readable home, so a Linux machine measures a
+    // login file reachable until the tool is signed out there, and a Mac
+    // measures a keychain item reachable until the token is moved out of it.
+    EdgeDefinition {
+        id: EdgeId::OperatorLoginReachable,
+        key: EdgeKey {
+            source: TrustDomain::Cell,
+            destination: TrustDomain::ExecutorHost,
+            direction: Direction::GuestToDest,
+            carrier: Carrier::Filesystem,
+            process_class: ProcessClass::BatchSpawn,
+            effect: EffectClass::Read,
+            policy_mode: PolicyMode::Confined,
+        },
+        authentication: Authentication::None,
+        declared_envelopes: NO_ENVELOPES,
+        mediation: MediationPoint::SandboxProfile,
+        scoping: EdgeScoping::Machine,
+        mutability: Mutability::Mutable,
+        persistence: Persistence::Machine,
+        audit_evidence: AuditEvidence::FilesystemProbe,
+        revocation: Revocation::ProcessExit,
+        invalidation_inputs: OPERATOR_LOGIN_INPUTS,
+        claim_revision: 1,
+        supported_probe_versions: PROBE_VERSIONS,
+    },
 ];
 // CONTAINMENT_INVENTORY_END
 
@@ -3361,6 +3410,7 @@ pub const CONTAINMENT_EDGE_IDS: [EdgeId; EdgeId::COUNT] = [
     EdgeId::PageCallFilesystemRead,
     EdgeId::PageCallEgress,
     EdgeId::ExecutorBlobServeIngress,
+    EdgeId::OperatorLoginReachable,
 ];
 const _: () = assert!(CONTAINMENT_EDGE_IDS.len() == EdgeId::COUNT);
 
@@ -11072,7 +11122,10 @@ pub struct LearnedResourceEstimate {
 /// outcome field is read opportunistically and gates nothing: an older
 /// executor omits it, and the runner then offers no unsandboxed request and
 /// keeps its earlier refusal wording, so ordinary batches stay placeable.
-/// Older executors: gated by [`PeerFeature::OperatorUnsandboxed`].
+/// Older executors: raises the minimum to this version, because version NEXT
+/// (cairn/9095) would otherwise widen the supported range past
+/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`], and every attached executor runs
+/// v199 (`cairn://executors`, 12-11).
 ///
 /// cairn/8461 does not move the number. [`CellResidency`] gains a defaulted
 /// `retirement`, the diagnostic an executor retired the residency with, so a
@@ -11416,7 +11469,21 @@ pub struct LearnedResourceEstimate {
 /// waiting executor, and a new runner can correlate a parked one-item call.
 /// A parked multi-item call cannot be replayed without the ID. No existing
 /// field changes meaning.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 199;
+///
+/// Version 200 (cairn/9095) withholds the operator's signed-in logins from
+/// fenced runs and measures it. An executor at this version denies a fenced
+/// spawn's profile the login files of
+/// `cairn_common::signed_in_tool::WITHHELD_FROM_FENCED_RUNS` (macOS), drops
+/// their tokens from every fenced spawn's environment, explains a refused
+/// login in the item's result instead of routing it as a crossing, and
+/// reports [`EdgeId::OperatorLoginReachable`], fingerprinted by the new
+/// [`InvalidationInput::OperatorLogins`]. What a runner gets wrong talking to
+/// an older executor: nothing it places or decodes differently, but that
+/// executor still hands every fenced spawn the operator's GitHub login and
+/// reports no edge for it, which would read as merely unmeasured. The runner
+/// says on `cairn://executors` that such a machine predates the withholding.
+/// Older executors: gated by [`PeerFeature::WithheldLogins`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 200;
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -11522,10 +11589,6 @@ impl std::fmt::Display for PeerProtocol {
 /// version, the variant and its gate line are deleted together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
-    /// [`ProcessSandboxMode::OperatorUnsandboxed`], and the outcome's
-    /// `profile_refusal` that decides Cairn's one unsandboxed rerun. An older
-    /// peer cannot run the mode, so no operator act is placed there.
-    OperatorUnsandboxed,
     /// [`ProcessSandboxMode::Preview`] and the [`PreviewSandbox`] it reads. An
     /// older peer cannot decode the mode, so no preview batch is placed there.
     PreviewSandbox,
@@ -11555,11 +11618,14 @@ pub enum PeerFeature {
     /// [`ObjectMirrorRoute`]s, and can be assigned as a mirror. An older peer
     /// is never made a mirror and never receives a route.
     ObjectPlaneMirror,
+    /// Fenced spawns withheld the operator's signed-in logins, and the
+    /// [`EdgeId::OperatorLoginReachable`] edge that measures it. An older peer
+    /// still hands them the login; `cairn://executors` says so on its row.
+    WithheldLogins,
 }
 
 impl PeerFeature {
     pub const ALL: [Self; 8] = [
-        Self::OperatorUnsandboxed,
         Self::PreviewSandbox,
         Self::ResidencySupersededRefusal,
         Self::LocalWeightReuse,
@@ -11567,6 +11633,7 @@ impl PeerFeature {
         Self::BranchPreviewResidency,
         Self::StatedAdmission,
         Self::ObjectPlaneMirror,
+        Self::WithheldLogins,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -11577,7 +11644,6 @@ impl PeerFeature {
     /// The variant's name, as a ledger gate line spells it.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::OperatorUnsandboxed => "OperatorUnsandboxed",
             Self::PreviewSandbox => "PreviewSandbox",
             Self::ResidencySupersededRefusal => "ResidencySupersededRefusal",
             Self::LocalWeightReuse => "LocalWeightReuse",
@@ -11585,13 +11651,13 @@ impl PeerFeature {
             Self::BranchPreviewResidency => "BranchPreviewResidency",
             Self::StatedAdmission => "StatedAdmission",
             Self::ObjectPlaneMirror => "ObjectPlaneMirror",
+            Self::WithheldLogins => "WithheldLogins",
         }
     }
 
     /// What it is, in the words a placement wait reason uses.
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::OperatorUnsandboxed => "an accepted operator act run with no sandbox",
             Self::PreviewSandbox => "a branch preview's confinement",
             Self::ResidencySupersededRefusal => {
                 "a typed refusal for a batch whose residency was replaced before it started"
@@ -11605,6 +11671,7 @@ impl PeerFeature {
             Self::ObjectPlaneMirror => {
                 "Git objects fetched from or served as an object-plane mirror"
             }
+            Self::WithheldLogins => "the operator's signed-in logins withheld from fenced runs",
         }
     }
 }
@@ -11716,8 +11783,8 @@ mod peer_protocol_tests {
         }
     }
 
-    /// The frames a deployed v191 executor sends, as v191's serializer writes
-    /// them (its wire shape is v184's recording with v191's number), read by
+    /// The frames a deployed v192 executor sends, as v192's serializer writes
+    /// them (its wire shape is v184's recording with v192's number), read by
     /// today's decoder. A field this build added to a frame
     /// an executor sends must default, or the oldest accepted executor stops
     /// decoding; re-recorded from the binding commit whenever the minimum rises.
@@ -11728,32 +11795,32 @@ mod peer_protocol_tests {
             document["frame"].to_string()
         }
         let hello = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v191/hello.json"
+            "../../../../fixtures/executor-protocol-peers/v192/hello.json"
         ));
         let claim = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v191/claim_report.json"
+            "../../../../fixtures/executor-protocol-peers/v192/claim_report.json"
         ));
         let result = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v191/process_batch_result.json"
+            "../../../../fixtures/executor-protocol-peers/v192/process_batch_result.json"
         ));
         let ExecutorMessage::Hello {
             protocol_version, ..
         } = decode_executor_message(&hello).unwrap()
         else {
-            panic!("a v191 Hello decodes as a Hello");
+            panic!("a v192 Hello decodes as a Hello");
         };
         assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
         assert!(PeerProtocol::accept(protocol_version).is_some());
         assert!(matches!(
             decode_executor_message(&claim).unwrap(),
-            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v191"
+            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v192"
         ));
         let ExecutorMessage::Result {
             outcome: CellOutcome::Completed { output, .. },
             ..
         } = decode_executor_message(&result).unwrap()
         else {
-            panic!("a v191 batch Result decodes as a completed outcome");
+            panic!("a v192 batch Result decodes as a completed outcome");
         };
         let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
         assert_eq!(items.len(), 1);
@@ -30317,14 +30384,6 @@ impl ProcessBatch {
         }) {
             features.push(PeerFeature::StatedAdmission);
         }
-        if self.sandbox_mode == ProcessSandboxMode::OperatorUnsandboxed
-            || self
-                .items
-                .iter()
-                .any(|item| item.sandbox_mode == Some(ProcessSandboxMode::OperatorUnsandboxed))
-        {
-            features.push(PeerFeature::OperatorUnsandboxed);
-        }
         if self.sandbox_mode == ProcessSandboxMode::Preview {
             features.push(PeerFeature::PreviewSandbox);
         }
@@ -39935,8 +39994,10 @@ mod tests {
         }
     }
 
-    /// Every filesystem seam is represented once per runtime policy mode, so a
-    /// measurement of one mode can never be the evidence for another.
+    /// Every filesystem write seam is represented once per runtime policy
+    /// mode, so a measurement of one mode can never be the evidence for
+    /// another. A read edge of the same spawn (the withheld login) is its own
+    /// seam with its own evidence.
     #[test]
     fn every_filesystem_seam_is_represented_once_per_policy_mode() {
         for class in [
@@ -39957,6 +40018,7 @@ mod tests {
                     .map(EdgeId::definition)
                     .filter(|definition| {
                         definition.key.carrier == Carrier::Filesystem
+                            && definition.key.effect == EffectClass::Write
                             && definition.key.destination == TrustDomain::ExecutorHost
                             && definition.key.process_class == class
                             && definition.key.policy_mode == mode

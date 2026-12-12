@@ -2538,6 +2538,113 @@ fn a_fenced_batch_with_a_declared_check_places_on_the_oldest_accepted_executor()
     assert!(place(&connections, &agent).unwrap().selected.is_some());
 }
 
+/// Fenced work waits for an executor that withholds the operator's signed-in
+/// logins: a fenced request, and a batch that is fenced only in one of its
+/// items, wait out an older executor saying why, while unfenced work (a
+/// declared check alone) still places there. A fenced resident start on an
+/// existing older home is refused naming the update.
+#[test]
+fn fenced_work_waits_for_an_executor_that_withholds_the_operators_logins() {
+    use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
+    let project = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(project.path().join(".cairn")).unwrap();
+    std::fs::write(
+        project.path().join(".cairn/config.yaml"),
+        "checks:\n  rust-tests:\n    command: bun run test:rust {changedFiles}\n",
+    )
+    .unwrap();
+    crate::config::trust_for_test(project.path(), "project");
+    let declared = crate::mcp::handlers::run::DeclaredChecks::read(project.path());
+    let serialize = |commands: &[&str]| {
+        serialize_process_batch(
+            ResolvedRunBatch {
+                request: Default::default(),
+                run_context: None,
+                resolved: commands
+                    .iter()
+                    .map(|command| {
+                        (
+                            command.to_string(),
+                            Ok(RunSpec::Shell {
+                                admission: None,
+                                command: command.to_string(),
+                                timeout: None,
+                                args: Vec::new(),
+                            }),
+                        )
+                    })
+                    .collect(),
+                tool_use_id: "tool-use".to_string(),
+                stop_on_error: true,
+                originally_sequential: true,
+                execution_residency: None,
+                node_scratch: None,
+            },
+            &[],
+            "runner-context".to_string(),
+            ProcessSandboxMode::Confined,
+            Some(&declared),
+            None,
+        )
+        .expect("the batch serializes")
+    };
+    let request_for = |batch: &cairn_common::executor_protocol::ProcessBatch| {
+        let mut request = targeted_request("linux");
+        request.required_peer_features = batch.required_peer_features();
+        request.fenced_spawn = batch.spawns_fenced();
+        request
+    };
+    let gate = PeerFeature::WithheldLogins;
+    let older = PeerProtocol::accept(gate.since() - 1).unwrap();
+    let (id, mut entry) = fleet_entry("bgsrv-ub", "linux", 0, &[]);
+    entry.peer_protocol = older;
+    let mut connections = HashMap::from([(id.clone(), entry)]);
+
+    let check_only = serialize(&["bun run test:rust a.rs"]);
+    assert!(!check_only.spawns_fenced());
+    assert!(place(&connections, &request_for(&check_only))
+        .unwrap()
+        .selected
+        .is_some());
+
+    let mixed = serialize(&["bun run test:rust a.rs", "echo hi"]);
+    assert!(mixed.spawns_fenced(), "one item runs fenced");
+    let draft = place(&connections, &request_for(&mixed))
+        .expect("the batch waits rather than being refused");
+    assert!(
+        draft.selected.is_none(),
+        "placed where the login is not withheld"
+    );
+    assert_eq!(
+        draft.rejected[0].reason,
+        PlacementRejectionReason::PeerProtocol {
+            speaks: gate.since() - 1,
+            needs: gate.since(),
+            feature: gate.describe().to_string(),
+        }
+    );
+
+    connections.get_mut(&id).unwrap().peer_protocol = PeerProtocol::CURRENT;
+    assert!(place(&connections, &request_for(&mixed))
+        .unwrap()
+        .selected
+        .is_some());
+
+    let refusal = super::selection::fenced_resident_peer_refusal(older, "bgsrv-ub", true)
+        .expect("a fenced terminal waits for the update");
+    assert!(
+        refusal.contains("starts once bgsrv-ub updates"),
+        "{refusal}"
+    );
+    assert!(super::selection::fenced_resident_peer_refusal(older, "bgsrv-ub", false).is_none());
+    assert!(super::selection::fenced_resident_peer_refusal(
+        PeerProtocol::CURRENT,
+        "bgsrv-ub",
+        true
+    )
+    .is_none());
+}
+
 /// An operator act's request requires no peer feature for its login-shell
 /// environment: the minimum supported executor protocol (v190) carries it, so
 /// every attached executor runs the act as the operator approved it.

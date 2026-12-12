@@ -14,8 +14,8 @@
 use cairn_common::adjustment::Adjustment;
 use cairn_common::executor_protocol::{
     ContainmentDeficiency, EdgeDisposition, EdgeId, EdgeRequirement, ExecutorHealthStatus,
-    ExecutorInspection, MaximumDisposition, MutationPolicy, NodeScratchGrant, PeerFeature,
-    ProcessClass, ProcessSandboxMode, WorkloadEnvelope,
+    ExecutorInspection, MaximumDisposition, MutationPolicy, NodeScratchGrant, ProcessClass,
+    ProcessSandboxMode, WorkloadEnvelope,
 };
 use cairn_common::protocol::CallbackRequest;
 use cairn_common::requests::{
@@ -235,24 +235,6 @@ pub(crate) fn floor_of(inspection: &ExecutorInspection) -> Result<ExecutorFloor,
     let capabilities = &health.advertisement.capabilities;
     let name = inspection.name.clone();
     let os = capabilities.os.clone();
-    // The act runs in the operator's login-shell environment, which an older
-    // executor would silently drop, and any act may run with no sandbox (filed
-    // so, or Cairn's rerun of a floored one a sandbox refused), which an older
-    // executor cannot do. The newest gate implies the older one. The colocated
-    // executor is the runner's own build.
-    let gate = PeerFeature::OperatorUnsandboxed;
-    if !inspection.colocated && inspection.protocol_version.is_none_or(|v| v < gate.since()) {
-        let speaks = match inspection.protocol_version {
-            Some(version) => format!("speaks executor protocol v{version}"),
-            None => "has not reported which executor protocol it speaks".into(),
-        };
-        return Err(format!(
-            "fenced_command is unavailable on {name}: it {speaks}, and running a command in your \
-             login shell's environment, with no sandbox when a tool refuses one, needs v{}. \
-             Update {name}'s executor, or name another executor",
-            gate.since()
-        ));
-    }
     let containment = capabilities
         .containment
         .as_ref()
@@ -1226,40 +1208,6 @@ mod tests {
         assert!(lifted(filing(json!({"target":"ls"}))).0.is_err());
     }
 
-    /// Filing and the card's facts refuse a machine whose executor predates the
-    /// login-shell environment, naming its version and what to do, before
-    /// looking at its credential floor. The desktop's own executor is the
-    /// runner's build and is never refused for its version.
-    ///
-    /// Every act may run with no sandbox (filed so, or rerun after a refusal),
-    /// so the gate is the unsandboxed mode's, whose version is past every
-    /// login-shell executor's.
-    #[test]
-    fn an_executor_older_than_the_login_shell_cannot_take_the_act() {
-        let gate = PeerFeature::OperatorUnsandboxed;
-        let mut remote = crate::resource_support::executors::testing::inspection("studio", false);
-        for version in [
-            None,
-            Some(cairn_common::executor_protocol::MIN_SUPPORTED_EXECUTOR_PROTOCOL),
-            Some(gate.since() - 1),
-        ] {
-            remote.protocol_version = version;
-            let error = floor_of(&remote).unwrap_err();
-            assert!(
-                error.contains(&format!("needs v{}", gate.since()))
-                    && error.contains("login shell's environment")
-                    && error.contains("Update studio's executor"),
-                "{error}"
-            );
-        }
-        // Past the version gate, the fixture's missing floor is what refuses.
-        remote.protocol_version = Some(gate.since());
-        let floor = floor_of(&remote).unwrap_err();
-        assert!(!floor.contains("login shell"), "{floor}");
-        let desktop = crate::resource_support::executors::testing::inspection("local", true);
-        assert!(!floor_of(&desktop).unwrap_err().contains("login shell"));
-    }
-
     /// A floor whose inputs moved under it is refused saying so and what to
     /// do, and the same machine is accepted again once its executor has
     /// re-measured, bound to the new measurement.
@@ -1377,13 +1325,6 @@ mod tests {
             coalescing_key(&floored_encoding),
             coalescing_key(&unsandboxed_encoding)
         );
-
-        // The batch the act becomes needs an executor that runs it so.
-        let batch_features = |act: FencedCommandAct| {
-            crate::fleet::operator_act::operator_act_batch_features(&OperatorAct::for_test(act))
-        };
-        assert!(batch_features(unsandboxed).contains(&PeerFeature::OperatorUnsandboxed));
-        assert!(!batch_features(floored).contains(&PeerFeature::OperatorUnsandboxed));
     }
 
     /// What `run` could already run is refused for a floored filing, but a

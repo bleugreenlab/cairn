@@ -2077,6 +2077,26 @@ pub(super) fn profile_refused_commands(
         .collect()
 }
 
+/// The typed command of every item whose result names a withheld login and
+/// carries no offer yet: the executor's note for a fenced command that only
+/// reported finding no login. A routed denial's refusal already ends in one,
+/// whether the request it offers is ready to file or unavailable on that
+/// executor, and every form of the offer names `fenced_command`.
+pub(super) fn withheld_login_commands(
+    items: &[cairn_common::executor_protocol::ProcessBatchItemOutcome],
+    typed: &[Option<String>],
+) -> Vec<(usize, String)> {
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            sandbox::carries_withheld_login_refusal(&item.body)
+                && !item.body.contains("fenced_command")
+        })
+        .filter_map(|(index, _)| Some((index, typed.get(index)?.clone()?)))
+        .collect()
+}
+
 /// Record, from a routed batch's result, every cache checkpoint whose callback
 /// the runner did not answer in time. The executor keeps the item's result
 /// whatever the callback met, so this is the checkpoint's second chance, and a
@@ -2248,6 +2268,48 @@ mod tests {
         assert_eq!(
             missed_cache_checkpoints(&items).collect::<Vec<_>>(),
             [("bun run check", Some(1))]
+        );
+    }
+
+    /// A withheld login gets one offer per item: the executor's bare note is
+    /// offered the request, and a routed denial's refusal, which arrives with
+    /// its offer already attached, is not offered a second, whether that offer
+    /// is ready to file or says the request is unavailable there.
+    #[test]
+    fn a_withheld_login_item_is_offered_a_request_only_when_its_refusal_has_none() {
+        use crate::operator_requests::fenced_command::offer_for;
+        let refusal =
+            cairn_sandbox::withheld_login_refusal(&cairn_common::signed_in_tool::GITHUB_CLI);
+        let item = |body: String| {
+            serde_json::from_value::<cairn_common::executor_protocol::ProcessBatchItemOutcome>(
+                serde_json::json!({
+                    "header": "gh pr view", "body": body, "succeeded": false,
+                    "suspended": false, "exitCode": 1, "startedAtUnixMs": 0,
+                    "finishedAtUnixMs": 1, "durationMs": 1,
+                }),
+            )
+            .unwrap()
+        };
+        let ready = offer_for("gh pr view", Some("mac"), true, Ok(()), false, false);
+        let unavailable = offer_for(
+            "gh pr view",
+            Some("mac"),
+            false,
+            Err("the executor is not connected".into()),
+            false,
+            false,
+        );
+        let items = [
+            item(format!("gh: not logged in\n\n{refusal}")),
+            item(format!("{refusal}\n\n{ready}")),
+            item(format!("{refusal}\n\n{unavailable}")),
+            item("ordinary failure".into()),
+        ];
+        let typed = vec![Some("gh pr view".to_string()); items.len()];
+
+        assert_eq!(
+            withheld_login_commands(&items, &typed),
+            [(0, "gh pr view".to_string())]
         );
     }
 

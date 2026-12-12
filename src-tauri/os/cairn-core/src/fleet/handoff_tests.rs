@@ -21,6 +21,15 @@ const TOOL_USE: &str = "toolu-run";
 /// A live run on an `ask` fence whose provider turn is open, and one bound
 /// batch context carrying its `run` call.
 async fn fence_orchestrator(with_process: bool) -> Orchestrator {
+    fence_orchestrator_for(
+        with_process,
+        serde_json::json!({"commands": [{"command": "cat /etc/hosts"}]}),
+    )
+    .await
+}
+
+/// [`fence_orchestrator`] whose bound `run` call is `payload`.
+async fn fence_orchestrator_for(with_process: bool, payload: serde_json::Value) -> Orchestrator {
     let orch = test_orchestrator().await;
     seed_allow_all_permission(&orch).await;
     orch.db
@@ -55,7 +64,7 @@ async fn fence_orchestrator(with_process: bool) -> Orchestrator {
                     cwd: "/tmp/worktree".into(),
                     run_id: Some(RUN.into()),
                     tool: "run".into(),
-                    payload: serde_json::json!({"commands": [{"command": "cat /etc/hosts"}]}),
+                    payload,
                     tool_use_id: Some(TOOL_USE.into()),
                     ..Default::default()
                 }),
@@ -461,6 +470,57 @@ async fn a_relayed_denial_with_no_bounded_rerun_is_refused_without_a_permission(
         }
     }
     assert_eq!(permission_rows(&orch).await, 0);
+    assert!(!orch.park_slots.armed(RUN));
+}
+
+/// A withheld login denied to one item of a batch is refused as it is alone.
+/// The item's stream does not make it a crossing: the refusal is decided
+/// before any card, item selection or batch waiter exists, so nothing is
+/// filed, registered or parked, and the executor is answered once with the
+/// refusal and its single run-request offer.
+#[tokio::test]
+async fn a_withheld_login_denied_inside_a_batch_is_refused_without_a_card_or_waiter() {
+    let orch = fence_orchestrator_for(
+        true,
+        serde_json::json!({"commands": [
+            {"command": "echo first"},
+            {"command": "gh pr view"},
+            {"command": "echo last"},
+        ], "commit_msg": "publish all three"}),
+    )
+    .await;
+    let refusal = cairn_sandbox::withheld_login_refusal(&cairn_common::signed_in_tool::GITHUB_CLI);
+    let result = orch
+        .fleet
+        .handle_runner_callback(
+            &orch,
+            RunnerCallback::SandboxDenied {
+                runner_context_id: "ctx".into(),
+                stream_id: Some(format!("{TOOL_USE}:1")),
+                command: "gh pr view".into(),
+                cwd: "/tmp/worktree".into(),
+                denial: SandboxDenial::Command,
+                reported_denial: None,
+                rerun: Some(CrossingRerun::Refused {
+                    reason: refusal.clone(),
+                }),
+            },
+        )
+        .await;
+    match result {
+        RunnerCallbackResult::Rejected { diagnostic } => {
+            assert!(diagnostic.starts_with(&refusal), "{diagnostic}");
+            assert_eq!(
+                diagnostic.matches("fenced_command").count(),
+                1,
+                "{diagnostic}"
+            );
+            assert!(!diagnostic.contains("reruns only item"), "{diagnostic}");
+        }
+        other => panic!("expected the withheld-login refusal, got {other:?}"),
+    }
+    assert_eq!(permission_rows(&orch).await, 0);
+    assert!(orch.batch_permission_waiters.is_empty());
     assert!(!orch.park_slots.armed(RUN));
 }
 

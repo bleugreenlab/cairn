@@ -1541,16 +1541,40 @@ pub(super) fn peer_protocol_rejection(
     if peer.is_current() {
         return None;
     }
+    // Fenced work relies on the executor withholding the operator's signed-in
+    // logins; an older one would hand them to every fenced spawn.
+    let fenced = scope.fenced_spawn.then_some(PeerFeature::WithheldLogins);
     scope
         .required_peer_features
         .iter()
         .copied()
+        .chain(fenced)
         .find(|feature| !peer.supports(*feature))
         .map(|feature| PlacementRejectionReason::PeerProtocol {
             speaks: peer.version(),
             needs: feature.since(),
             feature: feature.describe().to_string(),
         })
+}
+
+/// Why a resident process (a terminal, a REPL, a fenced service) may not start
+/// on its existing home, or `None`: it spawns fenced, and the home's executor
+/// predates withholding the operator's signed-in logins. A home is never moved
+/// for this, so the start waits on the executor's update instead.
+pub(crate) fn fenced_resident_peer_refusal(
+    peer: cairn_common::executor_protocol::PeerProtocol,
+    machine: &str,
+    fenced: bool,
+) -> Option<String> {
+    let feature = PeerFeature::WithheldLogins;
+    (fenced && !peer.is_current() && !peer.supports(feature)).then(|| {
+        format!(
+            "{machine}'s executor speaks protocol v{}, which predates {} (v{}), so a fenced process there would hold the operator's GitHub login. It starts once {machine} updates.",
+            peer.version(),
+            feature.describe(),
+            feature.since()
+        )
+    })
 }
 
 /// The opening of every refusal caused by a project config that cannot be

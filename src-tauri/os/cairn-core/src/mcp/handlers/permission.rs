@@ -371,6 +371,11 @@ impl BatchPermissionWaiters {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.lock().unwrap().is_empty()
+    }
+
     fn deliver(&self, id: &str, answer: InlinePermissionAnswer) -> bool {
         // Send inside the critical section: a budget expiry that loses the
         // removal race must see the answer in its receiver before returning.

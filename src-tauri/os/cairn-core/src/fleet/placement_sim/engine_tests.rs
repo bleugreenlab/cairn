@@ -5,14 +5,21 @@ use serde_json::json;
 /// historical fact, written as a literal and never derived from the current protocol constants.
 pub(in crate::fleet::placement_sim) const HISTORICAL_FIXTURE_PEER_PROTOCOL: u32 = 192;
 
-fn historical_live_gate() -> PeerFeature {
-    PeerFeature::ALL
+/// The fixture carried forward to the era of the oldest live gate, with that gate. Once the
+/// supported minimum reaches the frozen era, no machine older than it is accepted and no gate
+/// it knows is still live, so a test of a gate an older machine lacks replays in this era.
+pub(in crate::fleet::placement_sim) fn fixture_at_oldest_live_gate() -> (Corpus, PeerFeature) {
+    let feature = PeerFeature::ALL
         .into_iter()
-        .find(|feature| {
-            feature.since() > MIN_SUPPORTED_EXECUTOR_PROTOCOL
-                && feature.since() <= HISTORICAL_FIXTURE_PEER_PROTOCOL
-        })
-        .expect("historical fixture needs a live gate above the supported minimum")
+        .min_by_key(|feature| feature.since())
+        .expect("a live peer feature gate");
+    assert!(feature.since() > MIN_SUPPORTED_EXECUTOR_PROTOCOL);
+    let mut corpus = fixture();
+    corpus.header.peer_protocol_basis = feature.since();
+    for machine in &mut corpus.machines {
+        machine.peer_protocol_version = feature.since();
+    }
+    (corpus, feature)
 }
 
 pub(in crate::fleet::placement_sim) fn fixture() -> Corpus {
@@ -390,8 +397,7 @@ fn machine_ties_and_room_changes_are_deterministic_across_fresh_maps() {
 
 #[test]
 fn a_policy_bypassing_hard_candidate_filters_is_disqualified_by_the_auditor() {
-    let feature = historical_live_gate();
-    let mut corpus = fixture();
+    let (mut corpus, feature) = fixture_at_oldest_live_gate();
     corpus.traces[0].arrivals.truncate(1);
     corpus.machines[0].role = MachineRole::InferenceOnly;
     corpus.machines[0].peer_protocol_version = feature.since() - 1;
@@ -1568,8 +1574,7 @@ fn ordinary_arrival_releases_a_deferred_executor_hold_end_to_end() {
 
 #[test]
 fn one_peer_protocol_era_feeds_candidate_filtering_audit_and_capacity_events() {
-    let feature = historical_live_gate();
-    let mut corpus = fixture();
+    let (mut corpus, feature) = fixture_at_oldest_live_gate();
     for entry in &mut corpus.traces[0].arrivals {
         entry.at_ms = 5;
         entry.queued_at_unix_ms = SYNTHETIC_PRE_SEAT_EPOCH_UNIX_MS + entry.at_ms;

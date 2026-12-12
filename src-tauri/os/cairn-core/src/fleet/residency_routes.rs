@@ -2054,6 +2054,25 @@ impl Fleet {
                 }
                 // Judged before anything is prepared: a refusal costs nothing.
                 if let ResidencyOperation::StartProcess { process, .. } = &operation {
+                    let fenced =
+                        process.sandbox_mode.applies_fence() || process.sandbox_policy.is_some();
+                    let peer = self
+                        .lock_connections()
+                        .get(&selected.executor_id)
+                        .map(|entry| entry.peer_protocol);
+                    if let Some(refusal) = peer.and_then(|peer| {
+                        super::selection::fenced_resident_peer_refusal(
+                            peer,
+                            &selected.executor_id,
+                            fenced,
+                        )
+                    }) {
+                        return residency_core_failure(
+                            ResidencyFailureKind::Admission,
+                            refusal,
+                            None,
+                        );
+                    }
                     if let Some(refusal) = self
                         .resident_command_misfit(
                             orch.db.local.clone(),

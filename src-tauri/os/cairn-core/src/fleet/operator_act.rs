@@ -137,14 +137,6 @@ pub(super) fn operator_act_submission(
     (request, batch)
 }
 
-/// The peer features the batch an act becomes requires.
-#[cfg(test)]
-pub(crate) fn operator_act_batch_features(
-    act: &OperatorAct,
-) -> Vec<cairn_common::executor_protocol::PeerFeature> {
-    operator_act_batch(act, "context".into()).required_peer_features()
-}
-
 impl Fleet {
     /// Run the act once. Returns the cell request as placement prepared it,
     /// which a returned delta is sealed against, with the outcome.
@@ -194,7 +186,7 @@ impl Fleet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_common::executor_protocol::{PeerFeature, PolicyMode};
+    use cairn_common::executor_protocol::PolicyMode;
     use cairn_common::requests::{FencedCommandAct, FencedCommandSandbox};
 
     fn act(sandbox: Option<FencedCommandSandbox>) -> FencedCommandAct {
@@ -216,9 +208,8 @@ mod tests {
     /// An act with no sandbox carries no containment envelope in its batch,
     /// because the floor's evidence does not describe a spawn with no
     /// profile, while its cell request still places it only where the floor
-    /// is measured refused. It needs an executor that runs the mode, keeps the
-    /// act's whole timeout, and passes both the dispatch-side and the
-    /// executor-side envelope relation.
+    /// is measured refused. It keeps the act's whole timeout, and passes both
+    /// the dispatch-side and the executor-side envelope relation.
     #[test]
     fn an_unsandboxed_act_is_placed_by_the_floor_but_carries_no_envelope() {
         let unsandboxed = OperatorAct::for_test(act(Some(FencedCommandSandbox::Unsandboxed)));
@@ -227,9 +218,6 @@ mod tests {
         assert_eq!(batch.containment, None);
         let selector = request.executor.as_ref().unwrap();
         assert_eq!(selector.containment, Some(credential_floor_envelope()));
-        assert!(request
-            .required_peer_features
-            .contains(&PeerFeature::OperatorUnsandboxed));
         assert_eq!(
             request.required_peer_features,
             batch.required_peer_features()
@@ -250,7 +238,7 @@ mod tests {
             .is_ok());
 
         let floored = OperatorAct::for_test(act(None));
-        let (request, batch) = operator_act_submission(&floored, "context".into());
+        let (_, batch) = operator_act_submission(&floored, "context".into());
         assert_eq!(batch.sandbox_mode, ProcessSandboxMode::CredentialFloor);
         assert_eq!(batch.containment, Some(credential_floor_envelope()));
         assert!(batch
@@ -259,8 +247,5 @@ mod tests {
             .unwrap()
             .matches_policy_mode(PolicyMode::of(batch.sandbox_mode))
             .is_ok());
-        assert!(!request
-            .required_peer_features
-            .contains(&PeerFeature::OperatorUnsandboxed));
     }
 }

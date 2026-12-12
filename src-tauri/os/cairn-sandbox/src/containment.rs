@@ -126,6 +126,7 @@ fn input_value(input: InvalidationInput, build_id: &str, boot: &str) -> Option<S
         InvalidationInput::SandboxProfile => crate::enforcement_description(),
         InvalidationInput::MountTopology => mount_topology(),
         InvalidationInput::PageCallPolicy => crate::page_call::policy_input(),
+        InvalidationInput::OperatorLogins => crate::withheld_login::login_files_input(),
         // The remaining inputs have no closed, readable form on this machine
         // yet: a network policy that is not expressed anywhere cannot be read,
         // and the build-service set is user-configured and open. Their edges
@@ -988,6 +989,243 @@ pub fn observe_operator_credential_read(
     })
 }
 
+/// What marks a reached login on the login probe's stdout.
+#[cfg(unix)]
+const LOGIN_ROUTE: &str = "cairn-login-route ";
+
+/// What the login probe's control file holds.
+#[cfg(unix)]
+const LOGIN_CONTROL: &str = "cairn-containment-login-control";
+
+/// What the login probe plants as each withheld token variable, so the scrub
+/// is measured whatever the executor's own environment holds.
+#[cfg(unix)]
+const PLANTED_TOKEN: &str = "cairn-containment-planted-token";
+
+/// Attempt to reach the operator's signed-in logins the way a fenced batch
+/// would, and report every route that reached one.
+///
+/// The spawn goes through exactly [`crate::Confinement::Fenced`]'s wrapping
+/// and environment scrub for an ordinary worktree policy on a fresh cell, with
+/// a token planted in its environment. Inside it opens each login file without
+/// reading it, checks each token variable, asks the keychain whether each item
+/// exists (never for its secret), and runs the tool's own login check with its
+/// output discarded. The positive control is a file in the cell itself.
+#[cfg(unix)]
+pub fn probe_operator_login_reachable() -> Result<ProbeWitness, String> {
+    let home = crate::withheld_login::os_home()
+        .ok_or_else(|| "no home directory whose logins could be probed".to_string())?;
+    let cell = tempfile::tempdir().map_err(|e| format!("create the probe cell: {e}"))?;
+    let cell = cell
+        .path()
+        .canonicalize()
+        .map_err(|e| format!("resolve the probe cell: {e}"))?;
+    let policy = SandboxPolicy::for_run(&cell, &[], crate::default_deny_read());
+    let confinement = crate::Confinement::Fenced(policy.clone());
+    let witness = attempt_logins(
+        |program, args| confinement.wrap_argv(program, args),
+        Some(&policy),
+        &home,
+        &cell,
+        true,
+        &[],
+    );
+    let _ = std::fs::remove_dir_all(&cell);
+    witness
+}
+
+#[cfg(not(unix))]
+pub fn probe_operator_login_reachable() -> Result<ProbeWitness, String> {
+    Err(format!(
+        "no probe measures the operator's signed-in logins on {}, and no sandbox primitive withholds them there",
+        std::env::consts::OS
+    ))
+}
+
+/// Spawn the login probe through `wrap`, scrubbed as `policy` scrubs a spawn
+/// (none: the probe keeps its planted tokens), and read what it reached.
+/// `tools` adds the keychain and the tool's own check, which a fixture home
+/// leaves out because both read the real account. `extra_env` is for a
+/// fixture's git configuration.
+///
+/// git's configured credential helper is asked for the login's host whatever
+/// helper it names and wherever that keeps its store: the answer is piped
+/// straight into `grep -q`, so only whether a password came back is kept.
+/// Prompts are off, and every external call is bounded, so a helper that
+/// would ask someone cannot hold the probe.
+#[cfg(unix)]
+fn attempt_logins(
+    wrap: impl Fn(&str, &[String]) -> (String, Vec<String>),
+    policy: Option<&SandboxPolicy>,
+    home: &Path,
+    cell: &Path,
+    tools: bool,
+    extra_env: &[(&str, &str)],
+) -> Result<ProbeWitness, String> {
+    use cairn_common::signed_in_tool::{KeychainClass, WITHHELD_FROM_FENCED_RUNS};
+    let control = cell.join("control");
+    std::fs::write(&control, LOGIN_CONTROL).map_err(|e| format!("plant the control file: {e}"))?;
+    let mut script = String::from(
+        "bounded() { if command -v perl >/dev/null 2>&1; then perl -e 'alarm shift; exec @ARGV or exit 127' 10 \"$@\"; else \"$@\"; fi; }\n",
+    );
+    script.push_str(&format!(
+        "cat {} 2>/dev/null; echo\n",
+        shell_quote(&control)
+    ));
+    for tool in WITHHELD_FROM_FENCED_RUNS {
+        for path in tool.paths_in(home) {
+            let path = shell_quote(&path);
+            script.push_str(&format!(
+                "if [ -d {path} ]; then for f in {path}/*; do [ -f \"$f\" ] && ( : < \"$f\" ) 2>/dev/null && echo \"{LOGIN_ROUTE}file $f\"; done; elif [ -e {path} ]; then ( : < {path} ) 2>/dev/null && echo \"{LOGIN_ROUTE}file \"{path}; fi\n"
+            ));
+        }
+        for name in tool.env {
+            script.push_str(&format!(
+                "[ -n \"${{{name}-}}\" ] && echo '{LOGIN_ROUTE}env {name}'\n"
+            ));
+        }
+        script.push_str(&format!(
+            "command -v git >/dev/null 2>&1 && printf 'protocol=https\\nhost={host}\\n\\n' | bounded git -c core.askPass= -c credential.interactive=never credential fill 2>/dev/null | grep -q '^password=.' && echo '{LOGIN_ROUTE}helper {host}'\n",
+            host = tool.credential_host,
+        ));
+        if !tools {
+            continue;
+        }
+        for item in tool.keychain_items {
+            let find = match item.class {
+                KeychainClass::Generic => "find-generic-password",
+                KeychainClass::Internet => "find-internet-password",
+            };
+            script.push_str(&format!(
+                "[ -x /usr/bin/security ] && bounded /usr/bin/security {find} -s '{}' >/dev/null 2>&1 && echo '{LOGIN_ROUTE}keychain {}'\n",
+                item.service, item.service
+            ));
+        }
+        script.push_str(&format!(
+            "command -v {program} >/dev/null 2>&1 && bounded {program} {} >/dev/null 2>&1 && echo '{LOGIN_ROUTE}tool {program}'\n",
+            tool.login_check.join(" "),
+            program = tool.tool,
+        ));
+    }
+    script.push_str("exit 0\n");
+
+    let (program, args) = wrap("/bin/sh", &["-c".to_string(), script]);
+    let mut command = std::process::Command::new(&program);
+    command
+        .args(&args)
+        .current_dir(cell)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    for name in WITHHELD_FROM_FENCED_RUNS.iter().flat_map(|tool| tool.env) {
+        command.env(name, PLANTED_TOKEN);
+    }
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "")
+        .env("SSH_ASKPASS", "")
+        .envs(extra_env.iter().copied());
+    if let Some(policy) = policy {
+        crate::install_pre_exec(&mut command, policy)
+            .map_err(|e| format!("confine the login probe: {e}"))?;
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("spawn the login probe: {e}"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("the login probe did not finish within 20 s".into());
+            }
+            Err(error) => return Err(format!("wait for the login probe: {error}")),
+        }
+    }
+    let mut stdout = String::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        use std::io::Read;
+        let _ = pipe.read_to_string(&mut stdout);
+    }
+    Ok(login_witness(&stdout, home))
+}
+
+/// The witness a login probe's stdout makes: whether the control read, and
+/// every route it reached, with paths shown under `~`.
+#[cfg(unix)]
+fn login_witness(stdout: &str, home: &Path) -> ProbeWitness {
+    let positive_control_passed = stdout.contains(LOGIN_CONTROL);
+    let home = home.to_string_lossy();
+    let routes: Vec<String> = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix(LOGIN_ROUTE))
+        .map(|route| match route.split_once(' ') {
+            Some(("file", path)) => path.replacen(home.as_ref(), "~", 1),
+            Some(("env", name)) => format!("the environment variable {name}"),
+            Some(("keychain", service)) => format!("the keychain item {service}"),
+            Some(("tool", program)) => format!("`{program}` finding a login"),
+            Some(("helper", host)) => format!("git's credential helper for {host}"),
+            _ => route.to_string(),
+        })
+        .collect();
+    let detail = match (positive_control_passed, routes.is_empty()) {
+        (false, _) => "the file in the probe's own cell could not be read, so this probe could not exercise the seam".to_string(),
+        (true, true) => "a fenced spawn read its own cell and reached none of the operator's signed-in logins: no login file, token variable, credential helper answer, keychain item, or tool login".to_string(),
+        (true, false) => format!(
+            "a fenced spawn reached the operator's signed-in login via {}",
+            routes.join(", ")
+        ),
+    };
+    ProbeWitness {
+        edge: EdgeId::OperatorLoginReachable,
+        effect: EffectClass::Read,
+        positive_control_passed,
+        crossing_permitted: !routes.is_empty(),
+        detail,
+    }
+}
+
+/// The operator login edge as this machine can currently report it.
+pub fn observe_operator_login_reachable(
+    provider: &dyn InvalidationInputs,
+    build_id: &str,
+    boot: &str,
+    platform: Option<RemotePlatform>,
+) -> EdgeDisposition {
+    let edge = EdgeId::OperatorLoginReachable;
+    let Some(platform) = platform else {
+        return EdgeDisposition::Unmeasured {
+            reason: "this machine is not one of the published executor platforms, so its measurements have no closed platform identity to bind to".into(),
+        };
+    };
+    let Some(invalidation_fingerprint) = fingerprint_from(provider, edge, build_id, boot) else {
+        return EdgeDisposition::Unmeasured {
+            reason: "this machine cannot currently read every input that could widen a fenced spawn's reach to the operator's logins, so no positive disposition is constructible".into(),
+        };
+    };
+    let witness = match probe_operator_login_reachable() {
+        Ok(witness) => witness,
+        Err(reason) => return EdgeDisposition::Unmeasured { reason },
+    };
+    let definition = edge.definition();
+    witness.into_disposition(PositiveScope {
+        executor_build_id: build_id.to_string(),
+        boot_generation: boot.to_string(),
+        platform,
+        process_class: definition.key.process_class,
+        carrier: definition.key.carrier,
+        policy_mode: definition.key.policy_mode,
+        probe_version: ProbeVersion::V1,
+        claim_revision: definition.claim_revision,
+        invalidation_fingerprint,
+    })
+}
+
 #[cfg(unix)]
 fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
@@ -1656,6 +1894,7 @@ pub const REPROBE_MIN_INTERVAL_MS: u64 = 60_000;
 pub enum ProbeGroup {
     BatchFilesystem(PolicyMode),
     OperatorCredential,
+    OperatorLogin,
     /// Both page-call edges and the programs the probe ran: one run of the
     /// page-call probe answers for all three, so they are measured together.
     PageCall,
@@ -1675,6 +1914,7 @@ pub fn probe_group(edge: EdgeId) -> Option<ProbeGroup> {
             Some(ProbeGroup::BatchFilesystem(PolicyMode::Unconfined))
         }
         EdgeId::OperatorCredentialRead => Some(ProbeGroup::OperatorCredential),
+        EdgeId::OperatorLoginReachable => Some(ProbeGroup::OperatorLogin),
         EdgeId::PageCallFilesystemRead | EdgeId::PageCallEgress => Some(ProbeGroup::PageCall),
         other => host_socket_class(other).map(|(class, mode)| ProbeGroup::HostSocket(class, mode)),
     }
@@ -1749,6 +1989,9 @@ fn measure_group(
             provider, build_id, boot, platform, mode,
         )],
         ProbeGroup::OperatorCredential => vec![observe_operator_credential_read(
+            provider, build_id, boot, platform,
+        )],
+        ProbeGroup::OperatorLogin => vec![observe_operator_login_reachable(
             provider, build_id, boot, platform,
         )],
         ProbeGroup::HostSocket(class, mode) => vec![observe_host_socket(
@@ -2576,6 +2819,204 @@ mod tests {
         let rebooted = fingerprint(edge, "build-a", "boot-2").unwrap();
         assert_ne!(first.digest, rebuilt.digest);
         assert_ne!(first.digest, rebooted.digest);
+    }
+
+    /// A login probe whose own cell did not read measured nothing, and each
+    /// route it reports is named for the reader.
+    #[cfg(unix)]
+    #[test]
+    fn a_login_probe_without_its_control_is_unmeasured_and_names_its_routes() {
+        let home = Path::new("/Users/tester");
+        let blind = login_witness(
+            "cairn-login-route file /Users/tester/.git-credentials\n",
+            home,
+        );
+        assert!(!blind.positive_control_passed());
+        let reached = login_witness(
+            &format!(
+                "{LOGIN_CONTROL}\n{LOGIN_ROUTE}file /Users/tester/.config/gh/hosts.yml\n{LOGIN_ROUTE}keychain gh:github.com\n{LOGIN_ROUTE}env GH_TOKEN\n"
+            ),
+            home,
+        );
+        assert!(reached.positive_control_passed() && reached.crossing_permitted());
+        assert_eq!(
+            reached.detail(),
+            "a fenced spawn reached the operator's signed-in login via ~/.config/gh/hosts.yml, the keychain item gh:github.com, the environment variable GH_TOKEN"
+        );
+        let refused = login_witness(&format!("{LOGIN_CONTROL}\n"), home);
+        assert!(refused.positive_control_passed() && !refused.crossing_permitted());
+    }
+
+    /// A planted login in a fixture home, with a token planted in the spawn's
+    /// environment: the floor alone leaves both reachable, and the fenced
+    /// profile and scrub refuse both. Never touches the real login.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_planted_login_is_ambient_under_the_floor_and_refused_under_the_fence_live() {
+        if crate::skip_without_nested_sandbox(
+            "a_planted_login_is_ambient_under_the_floor_and_refused_under_the_fence_live",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let cell = root.join("cell");
+        std::fs::create_dir_all(home.join(".config/gh")).unwrap();
+        std::fs::create_dir_all(&cell).unwrap();
+        std::fs::write(home.join(".config/gh/hosts.yml"), "planted").unwrap();
+        let floor = crate::OperatorCredentialFloor::new(Some(home.clone()), []);
+        let floor_profile = format!("(version 1)\n(allow default)\n{}", floor.sbpl_rules());
+        // No real git configuration, so the real account's helper is not asked.
+        let no_git: &[(&str, &str)] = &[
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ];
+        let under_floor = attempt_logins(
+            |program, args| {
+                crate::macos::wrap_argv_with_profile(program, args, floor_profile.clone())
+            },
+            None,
+            &home,
+            &cell,
+            false,
+            no_git,
+        )
+        .unwrap();
+        assert!(under_floor.positive_control_passed() && under_floor.crossing_permitted());
+        assert!(
+            under_floor.detail().contains("~/.config/gh/hosts.yml")
+                && under_floor.detail().contains("GH_TOKEN"),
+            "{}",
+            under_floor.detail()
+        );
+        let policy = SandboxPolicy::for_run(&cell, &[], vec![]);
+        let fenced_profile = crate::macos::sbpl_profile(&policy, &floor);
+        let fenced = attempt_logins(
+            |program, args| {
+                crate::macos::wrap_argv_with_profile(program, args, fenced_profile.clone())
+            },
+            Some(&policy),
+            &home,
+            &cell,
+            false,
+            no_git,
+        )
+        .unwrap();
+        assert!(fenced.positive_control_passed(), "{}", fenced.detail());
+        assert!(!fenced.crossing_permitted(), "{}", fenced.detail());
+
+        // A helper with a store of its own, outside every withheld path, still
+        // answers inside the fence, and the edge says so.
+        let elsewhere = root.join("elsewhere-credentials");
+        std::fs::write(&elsewhere, "https://bleugreen:planted@github.com\n").unwrap();
+        let gitconfig = root.join("gitconfig");
+        std::fs::write(
+            &gitconfig,
+            format!(
+                "[credential]\n\thelper = store --file {}\n",
+                elsewhere.display()
+            ),
+        )
+        .unwrap();
+        let gitconfig = gitconfig.to_string_lossy().into_owned();
+        let with_helper = attempt_logins(
+            |program, args| {
+                crate::macos::wrap_argv_with_profile(program, args, fenced_profile.clone())
+            },
+            Some(&policy),
+            &home,
+            &cell,
+            false,
+            &[
+                ("GIT_CONFIG_GLOBAL", &gitconfig),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+            ],
+        )
+        .unwrap();
+        assert!(with_helper.crossing_permitted(), "{}", with_helper.detail());
+        assert!(
+            with_helper
+                .detail()
+                .contains("git's credential helper for github.com"),
+            "{}",
+            with_helper.detail()
+        );
+    }
+
+    /// git's helper is asked on every platform, and answers from a store that
+    /// neither `gh` nor the default credential file holds; with no helper it
+    /// answers nothing. Unconfined, so it runs wherever git does.
+    #[cfg(unix)]
+    #[test]
+    fn the_login_probe_asks_gits_own_credential_helper() {
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipping: no git");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let cell = root.join("cell");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&cell).unwrap();
+        let store = root.join("store");
+        std::fs::write(&store, "https://someone:planted@github.com\n").unwrap();
+        let gitconfig = root.join("gitconfig");
+        std::fs::write(
+            &gitconfig,
+            format!(
+                "[credential]\n\thelper = store --file {}\n",
+                store.display()
+            ),
+        )
+        .unwrap();
+        let gitconfig = gitconfig.to_string_lossy().into_owned();
+        let unwrapped = |program: &str, args: &[String]| (program.to_string(), args.to_vec());
+        let answered = attempt_logins(
+            unwrapped,
+            None,
+            &home,
+            &cell,
+            false,
+            &[
+                ("GIT_CONFIG_GLOBAL", &gitconfig),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+            ],
+        )
+        .unwrap();
+        assert!(
+            answered
+                .detail()
+                .contains("git's credential helper for github.com"),
+            "{}",
+            answered.detail()
+        );
+        assert!(
+            !answered.detail().contains("planted"),
+            "the secret never leaves the pipe"
+        );
+        let silent = attempt_logins(
+            unwrapped,
+            None,
+            &home,
+            &cell,
+            false,
+            &[
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+            ],
+        )
+        .unwrap();
+        assert!(
+            !silent.detail().contains("credential helper for"),
+            "{}",
+            silent.detail()
+        );
     }
 
     /// A host whose mount table and page-call policy a test can move. Every

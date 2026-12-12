@@ -39,6 +39,7 @@ pub mod page_call;
 mod preview;
 mod profile_refusal;
 pub mod scratch_refusal;
+pub mod withheld_login;
 mod write_refusal;
 
 pub use approved_crossing::{
@@ -56,8 +57,13 @@ pub use operator_credential::{
 };
 pub use preview::{preview_toolchain_reads, PreviewScope};
 pub use profile_refusal::{explained_profile_refusal, profile_refusal, profile_refusal_note};
+pub use withheld_login::{
+    carries_withheld_login_refusal, withheld_login_denial, withheld_login_note,
+    withheld_login_refusal,
+};
 pub use write_refusal::out_of_bounds_write_note;
 
+use cairn_common::signed_in_tool::SignedInTool;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -158,6 +164,19 @@ pub struct SandboxPolicy {
     /// but the page-call policy ([`SandboxPolicy::for_page_call`]), which
     /// narrows both.
     pub reach: PolicyReach,
+    /// The operator's signed-in logins this spawn starts without: every
+    /// constructor begins from
+    /// [`WITHHELD_FROM_FENCED_RUNS`](cairn_common::signed_in_tool::WITHHELD_FROM_FENCED_RUNS).
+    /// The macOS profile denies their paths after every allow, every platform
+    /// drops their environment names ([`install_pre_exec`]), and no crossing
+    /// reopens them ([`SandboxPolicy::grant_crossing`]). Only
+    /// [`SandboxPolicy::lift_login`] removes one.
+    pub withheld_logins: Vec<&'static SignedInTool>,
+}
+
+/// The logins a fenced policy starts without.
+pub fn withheld_from_fenced_runs() -> Vec<&'static SignedInTool> {
+    cairn_common::signed_in_tool::WITHHELD_FROM_FENCED_RUNS.to_vec()
 }
 
 /// What a fenced spawn may read, and which sockets it may reach, beyond the
@@ -423,6 +442,7 @@ impl SandboxPolicy {
             readable_extra: Vec::new(),
             violation_tag: ViolationTag::fresh(),
             reach: Default::default(),
+            withheld_logins: crate::withheld_from_fenced_runs(),
         }
     }
 
@@ -469,6 +489,7 @@ impl SandboxPolicy {
             readable_extra: Vec::new(),
             violation_tag: ViolationTag::fresh(),
             reach: Default::default(),
+            withheld_logins: crate::withheld_from_fenced_runs(),
         }
     }
 
@@ -508,6 +529,7 @@ impl SandboxPolicy {
             readable_extra: Vec::new(),
             violation_tag: ViolationTag::fresh(),
             reach: Default::default(),
+            withheld_logins: crate::withheld_from_fenced_runs(),
         }
     }
 
@@ -548,7 +570,28 @@ impl SandboxPolicy {
                 reads: ReadScope::Allowlist { roots },
                 network: NetworkScope::RelayOnly { port: relay_port },
             },
+            withheld_logins: withheld_from_fenced_runs(),
         }
+    }
+
+    /// Let this spawn hold `tool`'s login: the one way a withheld login is
+    /// reopened, for a run a grant of that account covers. Removes exactly that
+    /// entry, so the profile is the one built without it.
+    pub fn lift_login(&mut self, tool: &SignedInTool) {
+        self.withheld_logins
+            .retain(|withheld| withheld.provider != tool.provider);
+    }
+
+    /// Each withheld login's paths under `home`, with the login they belong to.
+    pub fn withheld_login_paths(&self, home: &Path) -> Vec<(&'static SignedInTool, PathBuf)> {
+        self.withheld_logins
+            .iter()
+            .flat_map(|tool| {
+                tool.paths_in(home)
+                    .into_iter()
+                    .map(move |path| (*tool, path))
+            })
+            .collect()
     }
 
     /// Grant the writes an **interactive shell** makes on its own behalf.
@@ -756,8 +799,14 @@ pub(crate) fn shell_read_roots() -> Vec<PathBuf> {
 /// every spawn's env regardless, and the workspace packages (`skills/`,
 /// `agents/`, `recipes/`, `tools/`, `resources/`) plus the worktree itself live
 /// there and must stay readable. The agent reading its own state dir is
-/// expected, not a leak. `~/.config/gh` is likewise not denied — the toolchain
-/// reads it to push, and it is already an app-scoped token.
+/// expected, not a leak.
+///
+/// `~/.config/gh` and `~/.git-credentials` are not on this list because they
+/// are not crossable: they hold the operator's GitHub login, which every
+/// fenced run is denied through
+/// [`WITHHELD_FROM_FENCED_RUNS`](cairn_common::signed_in_tool::WITHHELD_FROM_FENCED_RUNS)
+/// ([`SandboxPolicy::withheld_logins`]). No crossing reopens it; only a grant
+/// of the `github` account lifts it ([`SandboxPolicy::lift_login`]).
 ///
 /// (For an `Ask` agent these denials are not impassable: a denied read surfaces
 /// as an approvable crossing and a grant lets it through. Only `Deny` agents
@@ -873,9 +922,11 @@ pub fn wrap_argv(program: &str, args: &[String], policy: &SandboxPolicy) -> (Str
     }
 }
 
-/// Install the sandbox on a `std::process::Command` for platforms that confine
-/// in-process (Linux landlock via `pre_exec`). No-op on macOS (argv-wrapped)
-/// and unsupported platforms.
+/// Install the in-process half of the sandbox on a `std::process::Command`:
+/// on every platform, drop the withheld logins' environment names
+/// ([`SandboxPolicy::withheld_logins`]); on Linux, also confine it with
+/// landlock via `pre_exec`. macOS confines through the argv instead
+/// ([`wrap_argv`]).
 ///
 /// An `Err` is a refusal to spawn under `policy` at all, stated in the parent
 /// so its reason reaches the caller: the host cannot fence
@@ -885,6 +936,12 @@ pub fn install_pre_exec(
     cmd: &mut std::process::Command,
     policy: &SandboxPolicy,
 ) -> std::io::Result<()> {
+    // A withheld login's token never reaches the spawn through its
+    // environment, inherited or set, on any platform. Every spawn seam calls
+    // this after composing the environment, so nothing set earlier survives.
+    for name in policy.withheld_logins.iter().flat_map(|tool| tool.env) {
+        cmd.env_remove(name);
+    }
     #[cfg(target_os = "linux")]
     {
         linux::install_pre_exec(cmd, policy)
@@ -1793,6 +1850,36 @@ mod tests {
         assert!(!policy
             .socket_resolvable_paths()
             .contains(&std::env::temp_dir()));
+    }
+
+    /// A fenced spawn loses every withheld login's token, inherited or set
+    /// before the confinement is installed; a lifted login keeps its own.
+    #[test]
+    fn a_fenced_spawn_drops_the_withheld_logins_environment() {
+        let removed = |policy: &SandboxPolicy| {
+            let mut command = std::process::Command::new("/bin/true");
+            command.env("GH_TOKEN", "t").env("UNRELATED", "u");
+            let _ = install_pre_exec(&mut command, policy);
+            command
+                .get_envs()
+                .filter(|(_, value)| value.is_none())
+                .map(|(name, _)| name.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let policy = SandboxPolicy::for_run(Path::new("/work/wt"), &[], vec![]);
+        let gone = removed(&policy);
+        for name in cairn_common::signed_in_tool::GITHUB_CLI.env {
+            assert!(gone.iter().any(|seen| seen == name), "{name}: {gone:?}");
+        }
+        assert!(!gone.iter().any(|seen| seen == "UNRELATED"));
+        // Linux confinement drops other names of its own (the session bus),
+        // so a lifted login is judged by its own names alone.
+        let mut lifted = policy.clone();
+        lifted.lift_login(&cairn_common::signed_in_tool::GITHUB_CLI);
+        let kept = removed(&lifted);
+        for name in cairn_common::signed_in_tool::GITHUB_CLI.env {
+            assert!(!kept.iter().any(|seen| seen == name), "{name}: {kept:?}");
+        }
     }
 
     #[test]

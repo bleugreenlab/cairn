@@ -331,6 +331,23 @@ fn sbpl_profile_with_metal_leaf(
         ));
     }
 
+    // The operator's signed-in logins go after every read and write allow
+    // above, so no worktree, readable extra, or approved crossing can reopen
+    // them. They carry the spawn's tag, so the denial is recovered and named.
+    if let Some(home) = floor.os_home() {
+        let withheld: Vec<PathBuf> = policy
+            .withheld_login_paths(home)
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect();
+        if !withheld.is_empty() {
+            out.push_str(&format!(
+                ";; withheld logins: not a fence rule, never granted\n(deny file-read* file-write* {} {report})\n",
+                subpath_rules(&withheld)
+            ));
+        }
+    }
+
     // The operator credential boundary goes after every allow above, so no
     // worktree, grant, or read re-allow can reopen it.
     out.push_str(&floor.sbpl_rules());
@@ -1266,6 +1283,7 @@ fn recover_a_canary_denial(stream: &ViolationStream) -> ViolationRecoveryOutcome
         readable_extra: Vec::new(),
         violation_tag: crate::ViolationTag::fresh(),
         reach: Default::default(),
+        withheld_logins: crate::withheld_from_fenced_runs(),
     };
     let since = SystemTime::now();
     let (program, args) = wrap_argv(
@@ -2010,6 +2028,7 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             readable_extra: vec![],
             violation_tag: crate::ViolationTag::fresh(),
             reach: Default::default(),
+            withheld_logins: crate::withheld_from_fenced_runs(),
         };
         let profile = sbpl_profile(&policy, &test_floor());
         let report = format!("(with message \"{}\")", policy.violation_tag.as_str());
@@ -2052,6 +2071,128 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         assert!(profile.contains("/mcp_auth_secret$"));
     }
 
+    /// The withheld-login rule as a profile built on [`test_floor`] spells it.
+    fn withheld_github_rule(policy: &SandboxPolicy) -> String {
+        let paths: Vec<String> = cairn_common::signed_in_tool::GITHUB_CLI
+            .home_paths
+            .iter()
+            .map(|path| format!("(subpath \"/Users/tester/{path}\")"))
+            .collect();
+        format!(
+            "(deny file-read* file-write* {} (with message \"{}\"))",
+            paths.join(" "),
+            policy.violation_tag.as_str()
+        )
+    }
+
+    #[test]
+    fn every_fenced_profile_withholds_the_github_login() {
+        let wt = Path::new("/work/wt");
+        let mut withholding = SandboxPolicy::for_run(wt, &[], vec![]);
+        withholding.reach.reads = crate::ReadScope::Withholding {
+            withheld: vec![PathBuf::from("/b")],
+            carved: vec![PathBuf::from("/b/previews/p1")],
+            listable: vec![PathBuf::from("/b")],
+        };
+        let preview = SandboxPolicy::for_preview_on(
+            &crate::PreviewScope {
+                own: vec![PathBuf::from("/b/previews/p1")],
+                readable: Vec::new(),
+                withheld: vec![PathBuf::from("/b")],
+                toolchain: Vec::new(),
+                ports: vec![5390],
+            },
+            &test_floor(),
+        )
+        .unwrap();
+        for (name, policy) in [
+            ("broad", SandboxPolicy::for_run(wt, &[], vec![])),
+            (
+                "read-only checkout",
+                SandboxPolicy::for_readonly_checkout(wt, &[], vec![]),
+            ),
+            (
+                "service",
+                SandboxPolicy::for_service(Path::new("/svc/state"), &[], vec![]),
+            ),
+            (
+                "allowlist and relay-only",
+                SandboxPolicy::for_page_call(wt, &[], 4321),
+            ),
+            ("withholding", withholding),
+            ("preview", preview),
+        ] {
+            let profile = sbpl_profile(&policy, &test_floor());
+            let rule = withheld_github_rule(&policy);
+            let at = profile
+                .find(&rule)
+                .unwrap_or_else(|| panic!("{name}: no withheld login rule:\n{profile}"));
+            let last_allow = profile.rfind("(allow ").unwrap();
+            assert!(
+                at > last_allow,
+                "{name}: an allow follows the rule:\n{profile}"
+            );
+            let floor = profile
+                .find(";; operator credential boundary")
+                .expect("the floor closes the profile");
+            assert!(at < floor, "{name}: the floor must stay last:\n{profile}");
+        }
+    }
+
+    /// A readable or writable extra covering the whole home is re-allowed
+    /// before the rule, so the login stays withheld under it.
+    #[test]
+    fn a_readable_grant_cannot_reopen_a_withheld_login() {
+        let mut policy = SandboxPolicy::for_run(Path::new("/work/wt"), &[], vec![]);
+        policy.readable_extra.push(PathBuf::from("/Users/tester"));
+        policy
+            .writable_extra
+            .push(PathBuf::from("/Users/tester/.config"));
+        let profile = sbpl_profile(&policy, &test_floor());
+        let at = profile.find(&withheld_github_rule(&policy)).unwrap();
+        assert!(at > profile.rfind("(allow ").unwrap(), "{profile}");
+    }
+
+    #[test]
+    fn the_floor_profile_does_not_withhold_logins() {
+        assert!(crate::Confinement::Unconfined.seatbelt_profile().is_none());
+        if let Some(profile) = crate::Confinement::CredentialFloor.seatbelt_profile() {
+            assert!(!profile.contains(".config/gh"), "{profile}");
+            assert!(!profile.contains(".git-credentials"), "{profile}");
+        }
+    }
+
+    /// What cairn/9088's `github` grant does to a policy, `lift_login`, must
+    /// give exactly the profile of a policy that withholds nothing, and what one
+    /// entry adds must be exactly its paths. A change to the constant or to the
+    /// lift that breaks either fails here.
+    #[test]
+    fn lifting_github_gives_the_profile_with_nothing_withheld() {
+        use cairn_common::signed_in_tool::GITHUB_CLI;
+        let withheld = SandboxPolicy::for_run(Path::new("/work/wt"), &[], vec![]);
+        let mut lifted = withheld.clone();
+        lifted.lift_login(&GITHUB_CLI);
+        let mut empty = withheld.clone();
+        empty.withheld_logins.clear();
+        assert_eq!(
+            sbpl_profile_with_metal_leaf(&lifted, &test_floor(), None),
+            sbpl_profile_with_metal_leaf(&empty, &test_floor(), None)
+        );
+        let with = sbpl_profile_with_metal_leaf(&withheld, &test_floor(), None);
+        let without = sbpl_profile_with_metal_leaf(&lifted, &test_floor(), None);
+        let added: Vec<&str> = with
+            .lines()
+            .filter(|line| !without.lines().any(|kept| kept == *line))
+            .collect();
+        assert_eq!(
+            added,
+            [
+                ";; withheld logins: not a fence rule, never granted",
+                withheld_github_rule(&withheld).as_str(),
+            ]
+        );
+    }
+
     #[test]
     fn wrap_argv_prefixes_sandbox_exec() {
         let policy = SandboxPolicy {
@@ -2065,6 +2206,7 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             readable_extra: vec![],
             violation_tag: crate::ViolationTag::fresh(),
             reach: Default::default(),
+            withheld_logins: crate::withheld_from_fenced_runs(),
         };
         let (program, args) = wrap_argv("bash", &["-c".into(), "echo hi".into()], &policy);
         assert_eq!(program, "/usr/bin/sandbox-exec");
@@ -2223,6 +2365,7 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             readable_extra: vec![],
             violation_tag: crate::ViolationTag::fresh(),
             reach: Default::default(),
+            withheld_logins: crate::withheld_from_fenced_runs(),
         };
 
         let run = |cmd: &str| -> std::process::Output {
@@ -2281,6 +2424,7 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             readable_extra: vec![],
             violation_tag: crate::ViolationTag::fresh(),
             reach: Default::default(),
+            withheld_logins: crate::withheld_from_fenced_runs(),
         };
         let run = |cmd: &str| -> std::process::Output {
             let (program, args) = wrap_argv("/bin/bash", &["-c".into(), cmd.into()], &policy);
@@ -2331,6 +2475,7 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             readable_extra: vec![],
             violation_tag: crate::ViolationTag::fresh(),
             reach: Default::default(),
+            withheld_logins: crate::withheld_from_fenced_runs(),
         };
         let run = |cmd: &str| -> std::process::Output {
             let (program, args) = wrap_argv("/bin/bash", &["-c".into(), cmd.into()], &policy);
@@ -2489,6 +2634,7 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             readable_extra: vec![],
             violation_tag: crate::ViolationTag::fresh(),
             reach: Default::default(),
+            withheld_logins: crate::withheld_from_fenced_runs(),
         }
     }
 
@@ -2967,6 +3113,7 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             readable_extra: vec![],
             violation_tag: crate::ViolationTag::fresh(),
             reach: Default::default(),
+            withheld_logins: crate::withheld_from_fenced_runs(),
         };
         policy.grant_tmpdir(&own);
         let run = |cmd: &str| -> std::process::Output {
@@ -3559,6 +3706,7 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             readable_extra: vec![],
             violation_tag: crate::ViolationTag::fresh(),
             reach: Default::default(),
+            withheld_logins: crate::withheld_from_fenced_runs(),
         };
         let profile = sbpl_profile(&policy, &fixture.floor);
         let out = fixture.run(&profile, &format!("cat {}", fixture.dev_secret().display()));
@@ -3568,6 +3716,86 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
         assert!(!leaked(&out), "a fence grant reopened the machine secret");
         let out = fixture.run(&profile, &format!("cat {}/ordinary", home.display()));
         assert!(out.status.success(), "the worktree itself stays readable");
+    }
+
+    // Live: a fenced spawn opening a planted GitHub login is refused, beside a
+    // control file it reads, even with the home in its writable set.
+    #[test]
+    fn a_fenced_spawn_cannot_read_a_planted_github_login_live() {
+        if crate::skip_without_nested_sandbox(
+            "a_fenced_spawn_cannot_read_a_planted_github_login_live",
+        ) {
+            return;
+        }
+        let fixture = CredentialFixture::new();
+        let gh = fixture.os_home.join(".config/gh");
+        std::fs::create_dir_all(&gh).unwrap();
+        std::fs::write(gh.join("hosts.yml"), SECRET_MARKER).unwrap();
+        std::fs::write(fixture.os_home.join(".git-credentials"), SECRET_MARKER).unwrap();
+        std::fs::write(fixture.os_home.join("control"), "control").unwrap();
+        let mut policy = SandboxPolicy::for_run(&fixture.root.join("fixture"), &[], vec![]);
+        policy.writable_extra.push(fixture.os_home.clone());
+        let profile = sbpl_profile(&policy, &fixture.floor);
+        let out = fixture.run(
+            &profile,
+            &format!("cat {}/control", fixture.os_home.display()),
+        );
+        assert!(out.status.success(), "the control file reads");
+        for login in [
+            gh.join("hosts.yml"),
+            fixture.os_home.join(".git-credentials"),
+        ] {
+            let out = fixture.run(&profile, &format!("cat {}", login.display()));
+            assert!(!leaked(&out), "{} was read", login.display());
+            let out = fixture.run(&profile, &format!("echo planted > {}", login.display()));
+            assert!(!out.status.success(), "{} was written", login.display());
+        }
+        let mut lifted = policy.clone();
+        lifted.lift_login(&cairn_common::signed_in_tool::GITHUB_CLI);
+        let out = fixture.run(
+            &sbpl_profile(&lifted, &fixture.floor),
+            &format!("cat {}", gh.join("hosts.yml").display()),
+        );
+        assert!(leaked(&out), "lifting the login reopens it");
+    }
+
+    // Live: the real `gh`, signed in outside the fence, is not signed in inside
+    // it. Skipped where `gh` is absent or not signed in.
+    #[test]
+    fn gh_auth_status_fails_inside_the_fence_and_succeeds_outside_live() {
+        if crate::skip_without_nested_sandbox(
+            "gh_auth_status_fails_inside_the_fence_and_succeeds_outside_live",
+        ) {
+            return;
+        }
+        let status = |confinement: &crate::Confinement| {
+            let args = ["auth", "status", "--hostname", "github.com"].map(String::from);
+            let (program, args) = confinement.wrap_argv("gh", &args);
+            let mut command = Command::new(program);
+            command.args(args);
+            confinement.install_pre_exec(&mut command).unwrap();
+            command.output()
+        };
+        match status(&crate::Confinement::Unconfined) {
+            Ok(out) if out.status.success() => {}
+            _ => {
+                eprintln!("skipping: gh is absent or not signed in outside the fence");
+                return;
+            }
+        }
+        let dir = tempdir().unwrap();
+        let fenced = crate::Confinement::Fenced(SandboxPolicy::for_run(dir.path(), &[], vec![]));
+        let out = status(&fenced).unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!out.status.success(), "gh is signed in inside the fence");
+        assert!(
+            !text.contains("Logged in"),
+            "gh is signed in inside the fence"
+        );
     }
 
     // Live: a service sandbox writes worktree `target/` trees (the cross-worktree
@@ -3607,6 +3835,7 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
             readable_extra: vec![],
             violation_tag: crate::ViolationTag::fresh(),
             reach: Default::default(),
+            withheld_logins: crate::withheld_from_fenced_runs(),
         };
         let run = |cmd: &str| -> std::process::Output {
             let (program, args) = wrap_argv("/bin/bash", &["-c".into(), cmd.into()], &policy);

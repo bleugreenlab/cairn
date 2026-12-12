@@ -818,7 +818,7 @@ pub fn detect_credential_floor_denial(output: &str, cwd: Option<&Path>) -> Optio
 }
 
 /// The substrings of one output line a tool could have named a path with.
-fn path_tokens(line: &str) -> Vec<&str> {
+pub(crate) fn path_tokens(line: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
     for quote in ['\'', '"', '`'] {
         let mut parts = line.split(quote);

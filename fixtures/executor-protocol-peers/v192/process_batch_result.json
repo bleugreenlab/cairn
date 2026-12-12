@@ -1,0 +1,25 @@
+{
+  "description": "the Result a v192 executor sends for a finished process batch, its items serialized in the output. Derived from the v184 recording (serialized by cairn-common at 1e8cbe6ce0d6e3af7547e7e613be5d52e7383216) when the minimum rose to v188 (cairn/8549), and moved on when it rose to v189 (cairn/8544): none of v185 (cairn/8084), v186 (cairn/8099, a field the runner sends), v187 (cairn/8039, storage-stop evidence carried only by a stopped command's outcome and a resident process's events), v188 (cairn/8162, defaulted fleet-snapshot fields) or v189 (cairn/7950, a health-only frame of its own) changed this frame, so only the version number and the v184-named identifiers moved to v189; moved on again when it rose to v190 (cairn/8888): v190 (cairn/8244) added only a field the runner sends and a defaulted outcome field, so only the version number and identifiers moved to v190; moved on again when it rose to v191 (cairn/8794): v191 (cairn/8318) added only frames of its own and defaulted fields on a deployment start and its weight totals, so only the version number and identifiers moved to v191. Moved on again when it rose to v192 (cairn/9095): v192 (cairn/8282) added only a mode the runner sends and a defaulted outcome field, so only the version number and identifiers moved to v192. The current decoder must read it (cairn/8149). Re-record it from the binding commit of the new minimum whenever the minimum rises.",
+  "frame": {
+    "type": "result",
+    "request_id": "request-v192",
+    "attempt_id": "attempt-v192",
+    "outcome": {
+      "status": "completed",
+      "request_id": "request-v192",
+      "attempt_id": "attempt-v192",
+      "exit_code": 0,
+      "output": "[{\"header\":\"cargo test\",\"body\":\"test result: ok. 3 passed\",\"succeeded\":true,\"suspended\":false,\"images\":[],\"exitCode\":0,\"timedOut\":false,\"startedAtUnixMs\":10,\"finishedAtUnixMs\":30,\"durationMs\":20,\"environmentFingerprint\":\"env-v192\",\"verdictPlatform\":\"linux\",\"verdictArch\":\"x86_64\"}]",
+      "timed_out": false,
+      "metadata": {
+        "executorId": "e",
+        "executorDeviceId": "d",
+        "executorConnectionGeneration": 1,
+        "slotId": "s",
+        "cellEpoch": 2,
+        "startedAtUnixMs": 3,
+        "finishedAtUnixMs": 4
+      }
+    }
+  }
+}

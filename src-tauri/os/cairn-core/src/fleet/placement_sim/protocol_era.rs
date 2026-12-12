@@ -38,7 +38,7 @@ pub struct RetiredPeerFeature {
 
 /// Closed: a recorded name that is neither here nor in `PeerFeature::ALL` is refused, never
 /// dropped. Each entry is historical source, read at the last commit that still had the variant.
-pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 5] = [
+pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 6] = [
     // `Older executors: gated by [`PeerFeature::WholeMemoryCharge`]` under `Version 185` in
     // `executor_protocol.rs` at 1c70cbb9c7a8 (protocol 192). 2350a07c8702 (protocol 193)
     // replaced that line with a raise of the minimum to 185 and deleted the variant.
@@ -84,6 +84,14 @@ pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 5] = [
         gated_at: "813b588eb72eeb4af7eb8f4cfd8d584f06eeddc5",
         retired_by: "f8ff8e29930e46b3fc47ed09625f577706e36302",
         minimum_raised_to: 189,
+    },
+    RetiredPeerFeature {
+        name: "OperatorUnsandboxed",
+        since: 192,
+        retired_in: 200,
+        gated_at: "70e03abd78918530a5cbfafca11560df31d60651",
+        retired_by: "08f0f64b6bb768b6df8afb299fed2e49838d547b",
+        minimum_raised_to: 192,
     },
 ];
 
@@ -383,7 +391,9 @@ impl Corpus {
 mod tests {
     use super::super::corpus::{InitialRunning, MachineEvent, MachineEventKind, Split};
     use super::super::engine::run_trace;
-    use super::super::engine::tests::{fixture, HISTORICAL_FIXTURE_PEER_PROTOCOL as HISTORICAL};
+    use super::super::engine::tests::{
+        fixture, fixture_at_oldest_live_gate, HISTORICAL_FIXTURE_PEER_PROTOCOL as HISTORICAL,
+    };
     use super::super::service::ServiceModel;
     use super::*;
 
@@ -552,6 +562,14 @@ mod tests {
                     "f8ff8e29930e46b3fc47ed09625f577706e36302",
                     189
                 ),
+                (
+                    "OperatorUnsandboxed",
+                    192,
+                    200,
+                    "70e03abd78918530a5cbfafca11560df31d60651",
+                    "08f0f64b6bb768b6df8afb299fed2e49838d547b",
+                    192
+                ),
             ]
         );
         for retired in RETIRED_PEER_FEATURES {
@@ -617,6 +635,7 @@ mod tests {
                     "HealthOnlyUpdate": {"arrivals": 0, "seeded_occupants": 0},
                     "ItemSandboxMode": {"arrivals": 0, "seeded_occupants": 1},
                     "LiveStorageGuard": {"arrivals": 0, "seeded_occupants": 0},
+                    "OperatorUnsandboxed": {"arrivals": 0, "seeded_occupants": 0},
                     "WholeMemoryCharge": {"arrivals": 1, "seeded_occupants": 1}},
                 "derived_satisfaction": true})
         );
@@ -645,8 +664,10 @@ mod tests {
 
     #[test]
     fn capacity_events_and_seeded_occupants_are_read_through_the_same_era() {
+        let (at_gate, _) = fixture_at_oldest_live_gate();
+        let basis = at_gate.header.peer_protocol_basis;
         let with_capacity_event = |version: u32| {
-            let mut corpus = fixture();
+            let mut corpus = at_gate.clone();
             let mut capacity = corpus.machines[0].clone();
             capacity.peer_protocol_version = version;
             corpus.traces[0].events.push(MachineEvent {
@@ -658,13 +679,13 @@ mod tests {
             });
             corpus
         };
-        let older = HISTORICAL - 1;
+        let older = basis - 1;
         let with_older = with_capacity_event(older);
         let inventory = with_older.peer_protocol_inventory().unwrap();
-        assert_eq!(inventory.machine_versions.get(&HISTORICAL), Some(&1));
+        assert_eq!(inventory.machine_versions.get(&basis), Some(&1));
         assert_eq!(inventory.capacity_event_versions.get(&older), Some(&1));
         assert!(!inventory.derived_satisfaction());
-        for version in [HISTORICAL + 1, MIN_SUPPORTED_EXECUTOR_PROTOCOL - 1] {
+        for version in [basis + 1, MIN_SUPPORTED_EXECUTOR_PROTOCOL - 1] {
             let invalid = with_capacity_event(version);
             let error = invalid.validate().unwrap_err();
             assert!(error.contains("capacity event"), "{error}");

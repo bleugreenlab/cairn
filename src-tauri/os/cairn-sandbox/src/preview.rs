@@ -154,6 +154,7 @@ impl SandboxPolicy {
                     ports: scope.ports.clone(),
                 },
             },
+            withheld_logins: crate::withheld_from_fenced_runs(),
         })
     }
 }

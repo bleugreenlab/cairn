@@ -189,12 +189,20 @@ pub(crate) fn enforcement_description(policy: &SandboxPolicy) -> String {
         NetworkScope::Loopback { .. } => "loopback refused-on-linux".to_string(),
     };
     format!(
-        "landlock kernel-abi={} floor={FLOOR_ABI:?} handled={rights:?} scopes=[{}] available={} write-allow=[{}] resolve-unix-allow=[{}] reads={reads} network={network} user-runtime={}",
+        "landlock kernel-abi={} floor={FLOOR_ABI:?} handled={rights:?} scopes=[{}] available={} write-allow=[{}] resolve-unix-allow=[{}] reads={reads} network={network} withheld-logins=[{}] user-runtime={}",
         version.map_or_else(|| "none".to_string(), |v| v.to_string()),
         if abstract_scoped { "AbstractUnixSocket" } else { "" },
         is_available(),
         writable.join(","),
         resolvable.join(","),
+        // Landlock cannot withhold one path under a home it leaves readable,
+        // so a withheld login loses only its environment here.
+        policy
+            .withheld_logins
+            .iter()
+            .map(|tool| format!("{}:environment-only", tool.provider))
+            .collect::<Vec<_>>()
+            .join(","),
         user_runtime::host().summary(),
     )
 }
@@ -493,6 +501,7 @@ mod tests {
             readable_extra: Vec::new(),
             violation_tag: crate::ViolationTag::fresh(),
             reach: Default::default(),
+            withheld_logins: crate::withheld_from_fenced_runs(),
         };
         policy.grant_tmpdir(&own);
         let mkdir = |dir: &Path| {
@@ -577,6 +586,7 @@ mod tests {
             readable_extra: Vec::new(),
             violation_tag: crate::ViolationTag::fresh(),
             reach: Default::default(),
+            withheld_logins: crate::withheld_from_fenced_runs(),
         };
         let write = |policy: &SandboxPolicy, path: &Path| {
             let mut command = std::process::Command::new("/bin/sh");

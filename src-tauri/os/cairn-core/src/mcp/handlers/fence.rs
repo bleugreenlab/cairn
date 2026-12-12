@@ -744,6 +744,13 @@ pub(crate) fn profile_refusal_offer(orch: &Orchestrator, executor: &str, command
     request_offer_on(orch, executor, command, false, true)
 }
 
+/// The offer a `run` item appends when its result names a withheld login
+/// (`cairn_sandbox::withheld_login_refusal`): the same command as a run
+/// request, which runs as the operator under the credential floor alone.
+pub(crate) fn withheld_login_offer(orch: &Orchestrator, executor: &str, command: &str) -> String {
+    request_offer_on(orch, executor, command, false, false)
+}
+
 fn normalize_command_for_descriptor(command: &str) -> String {
     super::normalize_command(command)
 }
