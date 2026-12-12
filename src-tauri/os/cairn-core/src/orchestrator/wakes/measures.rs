@@ -298,6 +298,7 @@ pub async fn validate_measure_sql(
                 on_behalf_of: None,
             },
             move |conn| {
+                let statement = statement.clone();
                 Box::pin(async move {
                     conn.prepare(&statement).await?;
                     Ok(())
@@ -305,6 +306,7 @@ pub async fn validate_measure_sql(
             },
         )
         .await
+        .map(|read| read.value)
         .map_err(|error| {
             let message = format!("SQL does not prepare against cairn://db: {error}");
             MeasureSqlError {

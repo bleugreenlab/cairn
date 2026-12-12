@@ -1417,6 +1417,8 @@ pub(crate) async fn produce(
         images: Vec::new(),
         failed: false,
         adjustments: Vec::new(),
+        elapsed: None,
+        notes: Vec::new(),
     };
     if table == RESERVED_TABLE_SEGMENT {
         return line(reserved_table_segment_refusal(&store.root), affordance);
@@ -1593,6 +1595,8 @@ async fn read_collection(
         images: Vec::new(),
         failed: false,
         adjustments: Vec::new(),
+        elapsed: None,
+        notes: Vec::new(),
     })
 }
 

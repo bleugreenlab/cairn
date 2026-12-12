@@ -44,7 +44,7 @@ use cairn_core::internal::resource_support::sql_values::{
     DB_SQL_MAX_LIMIT,
 };
 use cairn_core::internal::resource_support::values::RenderedResource;
-use cairn_core::internal::storage::{AdHocRead, LocalDb};
+use cairn_core::internal::storage::{AdHoc, AdHocRead, LocalDb, SLOW_AD_HOC_READ};
 
 use super::actions::{read_action, read_actions_collection};
 use super::agents::{read_agent, read_agents_collection};
@@ -222,7 +222,7 @@ pub(crate) async fn run_condition_sql(
         },
     )
     .await
-    .map(|page| (page.body, page.shown, page.total))
+    .map(|read| (read.value.body, read.value.shown, read.value.total))
 }
 
 fn apply_line_char_offset(content: &str, line_offset: usize, char_offset: usize) -> String {
@@ -427,6 +427,8 @@ async fn produce_schema_overview(
         images: Vec::new(),
         failed: false,
         adjustments: Vec::new(),
+        elapsed: None,
+        notes: Vec::new(),
     }
 }
 
@@ -451,42 +453,62 @@ async fn produce_sql_resource(
     let mut outcome = attempt_sql_read(db, params, resource, read.clone(), limits).await;
     if matches!(
         outcome,
-        Err(SqlReadFailure::Refused(_) | SqlReadFailure::Failed(_))
+        Err(SqlReadFailure::Refused(_) | SqlReadFailure::Failed { .. })
     ) {
         if let Some(decoded) = sql_policy::url_decoded_sql(raw_sql) {
             let decoded_params = with_query_value(params, "sql", &decoded);
-            if let Ok(ran) = attempt_sql_read(db, &decoded_params, resource, read, limits).await {
+            // The decoding replaces the raw failure when it ran: it either
+            // answered, or was stopped by its bound or by maintenance, which
+            // says more than the raw text's parse error.
+            let decoded_outcome =
+                attempt_sql_read(db, &decoded_params, resource, read, limits).await;
+            if matches!(
+                decoded_outcome,
+                Ok(_)
+                    | Err(SqlReadFailure::Cut { .. }
+                        | SqlReadFailure::InterruptedForMaintenance { .. })
+            ) {
                 adjustments.push(sql_policy::url_decoded_sql_adjustment().to_string());
-                outcome = Ok(ran);
+                outcome = decoded_outcome;
             }
         }
     }
     match outcome {
-        Ok((projection, page)) => RenderedResource {
-            content: page.body,
-            natural_unit: NaturalUnit::Record,
-            unit_noun: Some("rows"),
-            total_units: page.total,
-            shown_units: Some(page.shown),
-            offset: Some(projection.offset as i64),
-            limit: projection.limit,
-            match_count: None,
-            grep_shown: None,
-            record_prelude_lines: Some(page.prelude_lines),
-            more_records: false,
-            unit_ends: None,
-            affordance,
-            images: Vec::new(),
-            failed: false,
-            adjustments,
-        },
+        Ok((projection, read)) => {
+            let notes = sql_read_notes(db, &projection, &read, resource).await;
+            let elapsed = Some(read.elapsed);
+            let page = read.value;
+            RenderedResource {
+                content: page.body,
+                natural_unit: NaturalUnit::Record,
+                unit_noun: Some("rows"),
+                total_units: page.total,
+                shown_units: Some(page.shown),
+                offset: Some(projection.offset as i64),
+                limit: projection.limit,
+                match_count: None,
+                grep_shown: None,
+                record_prelude_lines: Some(page.prelude_lines),
+                more_records: false,
+                unit_ends: None,
+                affordance,
+                images: Vec::new(),
+                failed: false,
+                adjustments,
+                elapsed,
+                notes,
+            }
+        }
         Err(SqlReadFailure::Refused(error)) => sql_read_failure(
             sql_policy::with_encoding_hint(error, raw_sql),
             json,
             affordance,
         ),
-        Err(SqlReadFailure::Failed(error)) => sql_read_failure(
-            sql_policy::with_encoding_hint(format!("SQL query failed: {error}"), raw_sql),
+        Err(SqlReadFailure::Failed { error, elapsed }) => sql_read_failure(
+            sql_policy::with_encoding_hint(
+                format!("SQL query failed after {elapsed:.1?}: {error}"),
+                raw_sql,
+            ),
             json,
             affordance,
         ),
@@ -495,7 +517,139 @@ async fn produce_sql_resource(
             json,
             affordance,
         ),
+        Err(SqlReadFailure::InterruptedForMaintenance {
+            elapsed,
+            attempts,
+            still_closed_after,
+        }) => sql_read_failure(
+            format!(
+                "{} Narrow it (an indexed predicate, a LIMIT) so it finishes between folds, or \
+                 run it against a clone (docs/database.md, \"Taking a census\").",
+                cairn_core::internal::resource_support::sql_values::maintenance_interruption(
+                    elapsed,
+                    attempts,
+                    still_closed_after,
+                )
+            ),
+            json,
+            affordance,
+        ),
     }
+}
+
+/// The lines a completed SQL reply carries under its header: that a fold
+/// interrupted it and it ran again, and, for a read that took as long as a
+/// fold's whole drain, that it held the fold up and what would be cheaper.
+async fn sql_read_notes(
+    db: &LocalDb,
+    projection: &DbSqlProjection,
+    read: &AdHoc<SqlPage>,
+    resource: &str,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(retry) = &read.retried {
+        notes.push(
+            cairn_core::internal::resource_support::sql_values::maintenance_retry_note(retry),
+        );
+    }
+    if read.elapsed < SLOW_AD_HOC_READ {
+        return notes;
+    }
+    notes.push(
+        "A read this long holds a connection the database's maintenance waits on (the log \
+         cannot fold until it ends)."
+            .to_string(),
+    );
+    let (shown, total) = (read.value.shown, read.value.total);
+    let hint = match slow_read_hint(&projection.sql, shown, total, None, resource) {
+        Some(hint) => Some(hint),
+        None => {
+            let plan = query_plan(db, &projection.sql).await;
+            slow_read_hint(&projection.sql, shown, total, plan.as_deref(), resource)
+        }
+    };
+    notes.extend(hint);
+    notes
+}
+
+/// How long the `EXPLAIN QUERY PLAN` behind a slow read's hint may take. It
+/// prepares the statement and runs nothing of it.
+const QUERY_PLAN_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The detail lines of `sql`'s query plan, or `None` when it cannot be read.
+async fn query_plan(db: &LocalDb, sql: &str) -> Option<Vec<String>> {
+    let statement = format!(
+        "EXPLAIN QUERY PLAN {}",
+        sql.trim().trim_end_matches(';').trim()
+    );
+    db.read_ad_hoc(
+        AdHocRead {
+            bound: QUERY_PLAN_BOUND,
+            on_behalf_of: None,
+        },
+        move |conn| {
+            let statement = statement.clone();
+            Box::pin(async move {
+                enter_query_only(conn).await;
+                let mut rows = conn.query(&statement, ()).await?;
+                let mut details = Vec::new();
+                while let Some(row) = rows.next().await? {
+                    let last = row.column_count().saturating_sub(1);
+                    if let cairn_db::turso::Value::Text(detail) = row.get_value(last)? {
+                        details.push(detail);
+                    }
+                }
+                Ok(details)
+            })
+        },
+    )
+    .await
+    .ok()
+    .map(|read| read.value)
+}
+
+/// The cheaper form of a slow SQL read, the first that applies: the overview
+/// for a bare count, a `LIMIT` for a statement whose every row was stepped to
+/// count a total the reply did not show, and an indexed filter for one whose
+/// `plan` (its `EXPLAIN QUERY PLAN` details, when read) scans a table.
+fn slow_read_hint(
+    sql: &str,
+    shown: usize,
+    total: Option<usize>,
+    plan: Option<&[String]>,
+    resource: &str,
+) -> Option<String> {
+    let lower = sql.to_ascii_lowercase();
+    let words: Vec<&str> = lower
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let has_word = |word: &str| words.contains(&word);
+    let compact: String = lower.split_whitespace().collect();
+    if compact.contains("count(*)") && !has_word("where") {
+        return Some(format!(
+            "Cheaper: the bare {resource} overview gives each table's max rowid, a size that \
+             costs a seek rather than a count."
+        ));
+    }
+    if !has_word("limit") && total.is_some_and(|total| total > shown) {
+        return Some(
+            "Cheaper: add LIMIT to the statement. ?limit= pages the reply, but every row is \
+             still stepped to count the total."
+                .to_string(),
+        );
+    }
+    plan?.iter().find_map(|detail| {
+        let scanned = detail.trim().strip_prefix("SCAN ")?;
+        if detail.contains(" USING ") {
+            return None;
+        }
+        let table = scanned.split_whitespace().next()?;
+        Some(format!(
+            "It scans {table}; filter on an indexed column ({resource}?table={table} lists \
+             them)."
+        ))
+    })
 }
 
 use cairn_core::internal::resource_support::sql_policy;
@@ -511,7 +665,18 @@ enum SqlReadFailure {
         elapsed: std::time::Duration,
     },
     /// The database refused or failed the statement.
-    Failed(cairn_core::internal::storage::DbError),
+    Failed {
+        error: cairn_core::internal::storage::DbError,
+        /// How long it ran before failing.
+        elapsed: std::time::Duration,
+    },
+    /// Database maintenance kept the read from finishing: a fold interrupted
+    /// it and its one retry, or the gate stayed shut past the wait for it.
+    InterruptedForMaintenance {
+        elapsed: std::time::Duration,
+        attempts: usize,
+        still_closed_after: Option<std::time::Duration>,
+    },
 }
 
 /// Parse `params` into a projection and run it.
@@ -521,15 +686,29 @@ async fn attempt_sql_read(
     resource: &str,
     read: AdHocRead,
     limits: ReadLimits,
-) -> Result<(DbSqlProjection, SqlPage), SqlReadFailure> {
+) -> Result<(DbSqlProjection, AdHoc<SqlPage>), SqlReadFailure> {
     let projection = parse_db_sql_projection_with(params, &[], resource, limits)
         .map_err(SqlReadFailure::Refused)?;
+    let started = std::time::Instant::now();
     match run_sql_projection(db, &projection, read).await {
         Ok(page) => Ok((projection, page)),
         Err(cairn_core::internal::storage::DbError::ReadBoundExceeded {
             bound, elapsed, ..
         }) => Err(SqlReadFailure::Cut { bound, elapsed }),
-        Err(error) => Err(SqlReadFailure::Failed(error)),
+        Err(cairn_core::internal::storage::DbError::ReadInterruptedForMaintenance {
+            elapsed,
+            attempts,
+            still_closed_after,
+            ..
+        }) => Err(SqlReadFailure::InterruptedForMaintenance {
+            elapsed,
+            attempts,
+            still_closed_after,
+        }),
+        Err(error) => Err(SqlReadFailure::Failed {
+            error,
+            elapsed: started.elapsed(),
+        }),
     }
 }
 
@@ -978,7 +1157,7 @@ async fn run_sql_projection(
     db: &LocalDb,
     projection: &DbSqlProjection,
     read: AdHocRead,
-) -> cairn_core::internal::storage::DbResult<SqlPage> {
+) -> cairn_core::internal::storage::DbResult<AdHoc<SqlPage>> {
     let sql = projection
         .sql
         .trim()
@@ -990,6 +1169,7 @@ async fn run_sql_projection(
     let format = projection.format;
     let limits = projection.limits;
     db.read_ad_hoc(read, move |conn| {
+        let sql = sql.clone();
         Box::pin(async move {
             enter_query_only(conn).await;
             let mut rows = conn.query(&sql, ()).await?;
@@ -2003,6 +2183,8 @@ pub async fn produce_cairn_resource(
                 images: Vec::new(),
                 failed: false,
                 adjustments: Vec::new(),
+                elapsed: None,
+                notes: Vec::new(),
             },
             Err(error) => RenderedResource::failed(error, affordance),
         };
@@ -6209,6 +6391,187 @@ line2', X'0001020AFF', 2.5),
         )
         .await;
         assert_eq!(overview.unit_noun, Some("tables"), "{}", overview.content);
+    }
+
+    /// Every `?sql=` reply states its time, outside the body, so a
+    /// `format=json` body stays JSON lines; a fast read carries no notes.
+    #[tokio::test]
+    async fn a_db_sql_reply_states_its_time_outside_the_body() {
+        let db = cairn_core::internal::storage::migrated_test_db("db-sql-elapsed.db").await;
+        for query in ["sql=SELECT 1", "sql=SELECT 1&format=json"] {
+            let rendered = produce_sql_resource(
+                &db,
+                &db_params(query),
+                None,
+                "cairn://db",
+                false,
+                AdHocRead {
+                    bound: DB_SQL_READ_BOUND,
+                    on_behalf_of: None,
+                },
+                ReadLimits::Paged,
+            )
+            .await;
+            assert!(!rendered.failed, "{}", rendered.content);
+            assert!(rendered.elapsed.is_some(), "{query}");
+            assert!(rendered.notes.is_empty(), "{:?}", rendered.notes);
+            if query.ends_with("json") {
+                parse_db_json_lines(&rendered.content);
+            }
+        }
+    }
+
+    /// A slow read's hint names the cheapest fix that applies, in order.
+    #[test]
+    fn a_slow_reads_hint_names_its_cheaper_form() {
+        let db = "cairn://db";
+        let census = slow_read_hint("SELECT COUNT(*) FROM events", 1, Some(1), None, db).unwrap();
+        assert!(census.contains("bare cairn://db overview"), "{census}");
+        assert!(census.contains("max rowid"), "{census}");
+        assert_eq!(
+            slow_read_hint(
+                "SELECT count(*) FROM events WHERE id > 5",
+                1,
+                Some(1),
+                None,
+                db
+            ),
+            None,
+            "a filtered count is not a census"
+        );
+
+        let unlimited = slow_read_hint("SELECT id FROM events", 100, Some(3201), None, db).unwrap();
+        assert!(unlimited.contains("add LIMIT"), "{unlimited}");
+        assert_eq!(
+            slow_read_hint("SELECT id FROM events LIMIT 100", 100, Some(101), None, db),
+            None
+        );
+        assert_eq!(
+            slow_read_hint("SELECT id FROM events", 100, Some(100), None, db),
+            None,
+            "every row was shown, so nothing was stepped past the page"
+        );
+
+        let plan = |lines: &[&str]| {
+            lines
+                .iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+        };
+        let scan = plan(&["SCAN events"]);
+        let scans =
+            slow_read_hint("SELECT id FROM events LIMIT 5", 5, Some(6), Some(&scan), db).unwrap();
+        assert!(scans.contains("It scans events"), "{scans}");
+        assert!(scans.contains("cairn://db?table=events"), "{scans}");
+        let seek = plan(&["SEARCH events USING INDEX idx_events_job (job_id=?)"]);
+        assert_eq!(
+            slow_read_hint("SELECT id FROM events LIMIT 5", 5, Some(6), Some(&seek), db),
+            None
+        );
+        let covering = plan(&["SCAN events USING COVERING INDEX idx_events_job"]);
+        assert_eq!(
+            slow_read_hint(
+                "SELECT id FROM events LIMIT 5",
+                5,
+                Some(6),
+                Some(&covering),
+                db
+            ),
+            None
+        );
+    }
+
+    /// A fold interrupting a `cairn://db?sql=` read is invisible except for
+    /// the note saying it ran again; a read every fold interrupts fails
+    /// saying so, never with a partial table. The statement never finishes,
+    /// so nothing passes by being fast.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_db_sql_read_interrupted_by_folds_says_so() {
+        let sql = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) \
+                   SELECT count(*) FROM n";
+        // URL-encoded, the raw text fails to parse and its decoding is what
+        // runs: the folds' verdict must not be lost to the raw parse error.
+        let encoded = sql.replace(' ', "%20").replace('+', "%2B");
+        for (name, sql) in [("plain", sql.to_string()), ("encoded", encoded)] {
+            interrupted_twice_by_folds(name, sql).await;
+        }
+    }
+
+    async fn interrupted_twice_by_folds(name: &str, sql: String) {
+        let db = std::sync::Arc::new(
+            cairn_core::internal::storage::migrated_test_db(&format!("db-sql-fold-{name}.db"))
+                .await,
+        );
+        let reading = {
+            let db = db.clone();
+            tokio::spawn(async move {
+                produce_sql_resource(
+                    &db,
+                    &db_params(&format!("sql={sql}&format=json")),
+                    None,
+                    "cairn://db",
+                    false,
+                    AdHocRead {
+                        bound: DB_SQL_READ_BOUND,
+                        on_behalf_of: None,
+                    },
+                    ReadLimits::Paged,
+                )
+                .await
+            })
+        };
+        let fold = cairn_core::internal::storage::DrainBudget::fixed(
+            std::time::Duration::from_millis(500),
+        );
+        for _ in 0..2 {
+            // A holder 100 ms old is the endless statement, never the raw
+            // text's quick parse failure.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while db
+                .overdue_holders(
+                    std::time::Duration::from_millis(100),
+                    std::time::Duration::ZERO,
+                )
+                .is_empty()
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{name}: the read never started"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let report = db
+                .checkpoint(1, std::time::Duration::ZERO, fold)
+                .await
+                .unwrap();
+            assert_eq!(report.drain.ad_hoc_interrupted, 1, "{name}: {report}");
+        }
+        let failed = reading.await.unwrap();
+        assert!(failed.failed, "{name}");
+        let error: serde_json::Value = serde_json::from_str(&failed.content).unwrap();
+        assert_eq!(error["type"], "error");
+        let message = error["error"].as_str().unwrap();
+        assert!(
+            message.contains("interrupted twice by database maintenance"),
+            "{message}"
+        );
+        assert!(message.contains("no partial result"), "{message}");
+        assert_eq!(db.live_connections(), 0);
+    }
+
+    #[test]
+    fn a_retried_reads_note_says_what_the_fold_cost() {
+        let note = cairn_core::internal::resource_support::sql_values::maintenance_retry_note(
+            &cairn_core::internal::storage::MaintenanceRetry {
+                interrupted_after: std::time::Duration::from_millis(41_700),
+                added: std::time::Duration::from_secs(43),
+            },
+        );
+        assert!(
+            note.starts_with("Interrupted at 41.7s by database maintenance"),
+            "{note}"
+        );
+        assert!(note.contains("that added 43.0s"), "{note}");
     }
 
     #[tokio::test]

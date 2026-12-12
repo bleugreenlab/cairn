@@ -825,8 +825,9 @@ async fn execute(
     offset: usize,
     limit: Option<usize>,
     read: crate::storage::AdHocRead,
-) -> DbResult<Page> {
+) -> DbResult<crate::storage::AdHoc<Page>> {
     db.read_ad_hoc(read, move |conn| {
+        let sql = sql.clone();
         Box::pin(async move {
             crate::resource_support::sql_values::enter_query_only(conn).await;
             let mut rows = conn.query(&sql, ()).await?;
@@ -1121,26 +1122,73 @@ pub(super) async fn run(
     use crate::resource_support::sql_policy;
     let error = match run_statement(orch, request, scope, grant, sql, params, started).await {
         Ok(page) => return Ok(page),
-        Err(error) if error.starts_with(SQL_CUT_PREFIX) => return Err(error),
+        Err(error)
+            if error.starts_with(SQL_CUT_PREFIX) || error.starts_with(SQL_INTERRUPTED_PREFIX) =>
+        {
+            return Err(error)
+        }
         Err(error) => error,
     };
     if let Some(decoded) = sql_policy::url_decoded_sql(sql) {
-        if let Ok(mut page) =
-            run_statement(orch, request, scope, grant, &decoded, params, started).await
-        {
-            let rows = page.body.trim_end_matches('\n').len();
-            page.body.truncate(rows);
-            page.body.push_str(&format!(
-                "\n\n{}\n",
-                sql_policy::url_decoded_sql_adjustment()
-            ));
-            return Ok(page);
+        match run_statement(orch, request, scope, grant, &decoded, params, started).await {
+            Ok(mut page) => {
+                let rows = page.body.trim_end_matches('\n').len();
+                page.body.truncate(rows);
+                page.body.push_str(&format!(
+                    "\n\n{}\n",
+                    sql_policy::url_decoded_sql_adjustment()
+                ));
+                return Ok(page);
+            }
+            // The decoding ran and was stopped: that says more than the raw
+            // text's parse error.
+            Err(stopped)
+                if stopped.starts_with(SQL_CUT_PREFIX)
+                    || stopped.starts_with(SQL_INTERRUPTED_PREFIX) =>
+            {
+                return Err(format!(
+                    "{stopped}\n\n{}",
+                    sql_policy::url_decoded_sql_adjustment()
+                ));
+            }
+            Err(_) => {}
         }
     }
     Err(sql_policy::with_encoding_hint(error, sql))
 }
 
 const SQL_CUT_PREFIX: &str = "SQL stopped after ";
+/// How [`crate::resource_support::sql_values::maintenance_interruption`]
+/// opens: such a read is not run again under another decoding.
+const SQL_INTERRUPTED_PREFIX: &str = "SQL read interrupted ";
+
+/// What a `/search?sql=` reader is told when its read produced no page.
+fn search_read_failure(error: DbError) -> String {
+    match error {
+        DbError::ReadBoundExceeded { bound, elapsed, .. } => format!(
+            "{SQL_CUT_PREFIX}{elapsed:.1?}: /search?sql= reads are bounded at {bound:?}. \
+             Narrow it: push text matching and dates into hits('query', \
+             'kind=...&since=...'), filter on an indexed column (project, issue, thread, \
+             created_at), or read EXPLAIN QUERY PLAN <statement> to see whether it scans."
+        ),
+        DbError::ReadInterruptedForMaintenance {
+            elapsed,
+            attempts,
+            still_closed_after,
+            ..
+        } => format!(
+            "{} Narrow it so it finishes between folds: push text matching and dates into \
+             hits('query', 'kind=...&since=...') and filter on an indexed column (project, \
+             issue, thread, created_at).",
+            crate::resource_support::sql_values::maintenance_interruption(
+                elapsed,
+                attempts,
+                still_closed_after
+            )
+        ),
+        error => format!("SQL query failed: {error}"),
+    }
+}
 
 async fn run_statement(
     orch: &Orchestrator,
@@ -1208,18 +1256,10 @@ async fn run_statement(
         .map_err(|error| format!("Search metadata unavailable: {error}"))?;
     let mut read = orch.resources().agent_sql_read(orch, request, params).await;
     read.bound = SEARCH_SQL_READ_BOUND;
-    let mut page = match execute(&metadata, statement, offset, limit, read).await {
-        Ok(page) => page,
-        Err(DbError::ReadBoundExceeded { bound, elapsed, .. }) => {
-            return Err(format!(
-                "{SQL_CUT_PREFIX}{elapsed:.1?}: /search?sql= reads are bounded at {bound:?}. \
-                 Narrow it: push text matching and dates into hits('query', \
-                 'kind=...&since=...'), filter on an indexed column (project, issue, thread, \
-                 created_at), or read EXPLAIN QUERY PLAN <statement> to see whether it scans."
-            ))
-        }
-        Err(error) => return Err(format!("SQL query failed: {error}")),
-    };
+    let read = execute(&metadata, statement, offset, limit, read)
+        .await
+        .map_err(search_read_failure)?;
+    let mut page = read.value;
     hydrate(orch, &metadata, scope, grant, &mut page.rows, &hit_queries).await?;
 
     let shown = page.rows.len();
@@ -1229,6 +1269,10 @@ async fn run_statement(
         scope.label,
         started.elapsed().as_millis()
     );
+    if let Some(retry) = &read.retried {
+        out.push_str(&crate::resource_support::sql_values::maintenance_retry_note(retry));
+        out.push('\n');
+    }
     out.push_str(&page.columns.join("\t"));
     let mut unit_ends = Vec::with_capacity(shown);
     for row in page.rows {
@@ -1262,6 +1306,27 @@ async fn run_statement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A search read maintenance kept from finishing says so, says nothing
+    /// partial was kept, is never retried under a decoding, and says how to
+    /// narrow it in search's own terms.
+    #[test]
+    fn a_search_read_interrupted_twice_says_so() {
+        let message = search_read_failure(DbError::ReadInterruptedForMaintenance {
+            caller: std::panic::Location::caller(),
+            elapsed: std::time::Duration::from_secs(9),
+            statement: "x".into(),
+            attempts: 2,
+            still_closed_after: None,
+        });
+        assert!(message.starts_with(SQL_INTERRUPTED_PREFIX), "{message}");
+        assert!(
+            message.contains("interrupted twice by database maintenance"),
+            "{message}"
+        );
+        assert!(message.contains("no partial result"), "{message}");
+        assert!(message.contains("hits('query'"), "{message}");
+    }
 
     /// The planner admits statements over the views and refuses the rest with
     /// the reason, and its rewrite merges into the statement's own `WITH`.
@@ -1490,7 +1555,8 @@ mod tests {
             read(),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .value;
         assert_eq!(page.rows, vec![vec![Value::Text("comment:theirs".into())]]);
         assert!(page.more);
         let past = execute(
@@ -1501,7 +1567,8 @@ mod tests {
             read(),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .value;
         assert!(past.rows.is_empty() && !past.more);
         let overflow = [QueryParam {
             key: "offset".into(),

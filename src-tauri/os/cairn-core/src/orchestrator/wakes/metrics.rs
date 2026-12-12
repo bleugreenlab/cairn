@@ -149,6 +149,16 @@ pub async fn read_metric_sql(
                 DbError::ReadBoundExceeded { bound, elapsed, .. } => format!(
             "the query was cut after {elapsed:.1?}: cairn://db reads are bounded at {bound:?}"
         ),
+                DbError::ReadInterruptedForMaintenance {
+                    elapsed,
+                    attempts,
+                    still_closed_after,
+                    ..
+                } => crate::resource_support::sql_values::maintenance_interruption(
+                    elapsed,
+                    attempts,
+                    still_closed_after,
+                ),
                 other => format!("SQL query failed: {other}"),
             })?;
     reading_from_rows(&rows)

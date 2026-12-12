@@ -565,6 +565,16 @@ pub struct SegmentMeta {
     /// under the segment's header.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub adjustments: Vec<String>,
+    /// How long the producer took to answer, for a producer that states it
+    /// (an ad hoc SQL read): `· 41 ms` in the header suffix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    /// What the producer says about how it reached the answer (a read run
+    /// again after database maintenance, a slow statement's cheaper form),
+    /// one line each under the header after the adjustments. Unlike an
+    /// adjustment, nothing in the request was changed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 fn is_zero(count: &usize) -> bool {
@@ -596,6 +606,8 @@ impl SegmentMeta {
             char_continuation: false,
             image_count: 0,
             adjustments: Vec::new(),
+            elapsed_ms: None,
+            notes: Vec::new(),
         }
     }
 }

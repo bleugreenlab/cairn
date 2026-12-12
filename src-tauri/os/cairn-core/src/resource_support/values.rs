@@ -51,6 +51,12 @@ pub struct RenderedResource {
     /// `Adjusted:` line each (`cairn_common::adjustment`); the read batch shows
     /// them under the segment's header.
     pub adjustments: Vec<String>,
+    /// How long the producer took, for one that states it; the read batch
+    /// shows it in the segment header's suffix.
+    pub elapsed: Option<std::time::Duration>,
+    /// Lines about how the answer was reached, shown under the segment header
+    /// after any adjustments and kept out of `content`.
+    pub notes: Vec<String>,
 }
 
 impl RenderedResource {
@@ -78,6 +84,8 @@ impl RenderedResource {
             images: Vec::new(),
             failed: false,
             adjustments: Vec::new(),
+            elapsed: None,
+            notes: Vec::new(),
         }
     }
 
@@ -127,6 +135,8 @@ impl RenderedResource {
             images: Vec::new(),
             failed: false,
             adjustments: Vec::new(),
+            elapsed: None,
+            notes: Vec::new(),
         }
     }
 
@@ -150,6 +160,8 @@ impl RenderedResource {
             images: Vec::new(),
             failed: false,
             adjustments: Vec::new(),
+            elapsed: None,
+            notes: Vec::new(),
         }
     }
 
@@ -179,6 +191,8 @@ impl RenderedResource {
             images: Vec::new(),
             failed: false,
             adjustments: Vec::new(),
+            elapsed: None,
+            notes: Vec::new(),
         }
     }
 }

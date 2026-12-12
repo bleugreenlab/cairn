@@ -100,6 +100,7 @@ mod tests {
                 still_open: 0,
                 oldest: None,
                 waited: Duration::ZERO,
+                ad_hoc_interrupted: 0,
             },
             slow: false,
             in_engine: false,

@@ -86,12 +86,12 @@ pub use feed::{FeedAck, FeedHome, FeedHomeKind, FeedPage, FEED_PAGE_DEFAULT, FEE
 pub use fold::{fold_if_due, FoldTally};
 pub use local_db::WedgeClause;
 pub use local_db::{
-    db_set_paths, db_set_size, move_db_set, AdHocRead, Caller, CheckpointReport, DbCall,
+    db_set_paths, db_set_size, move_db_set, AdHoc, AdHocRead, Caller, CheckpointReport, DbCall,
     DrainBudget, DrainReport, HeldPooledWrite, HolderActivity, HolderKind, LocalDb,
-    MaintenanceRead, OverdueHolder, OverdueWriteWaiter, RetryConfig, StuckReason,
-    TrackedConnection, TrackedRows, WritePathSnapshot, CHECKPOINT_SLOW_AFTER,
+    MaintenanceRead, MaintenanceRetry, OverdueHolder, OverdueWriteWaiter, RetryConfig, StuckReason,
+    TrackedConnection, TrackedRows, WritePathSnapshot, AD_HOC_REOPEN_WAIT, CHECKPOINT_SLOW_AFTER,
     CHECKPOINT_WEDGE_BACKSTOP, FOLD_AT_LOG_BYTES, PASS_WINDOW, READ_STATEMENT_BOUND,
-    SLOT_WAIT_STUCK, WEDGED_FOLDS_BLOCKED, WRITE_HELD_STUCK, WRITE_PATH_WEDGED,
+    SLOT_WAIT_STUCK, SLOW_AD_HOC_READ, WEDGED_FOLDS_BLOCKED, WRITE_HELD_STUCK, WRITE_PATH_WEDGED,
 };
 pub use migration::{
     integrity_sweep_due, integrity_sweep_since_last, repair_index_entry_drift, run_integrity_sweep,

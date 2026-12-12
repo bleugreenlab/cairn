@@ -47,6 +47,7 @@ pub async fn read_typed_rows(
 ) -> crate::storage::DbResult<TypedRows> {
     let sql = sql.trim().trim_end_matches(';').trim().to_string();
     db.read_ad_hoc(read, move |conn| {
+        let sql = sql.clone();
         Box::pin(async move {
             enter_query_only(conn).await;
             let mut rows = conn.query(&sql, ()).await?;
@@ -72,6 +73,43 @@ pub async fn read_typed_rows(
         })
     })
     .await
+    .map(|read| read.value)
+}
+
+/// The opening of what a reader is told when database maintenance kept an
+/// ad hoc read from finishing (`DbError::ReadInterruptedForMaintenance`):
+/// what happened and that nothing partial was kept. Each surface follows it
+/// with its own way to narrow the read.
+pub fn maintenance_interruption(
+    elapsed: std::time::Duration,
+    attempts: usize,
+    still_closed_after: Option<std::time::Duration>,
+) -> String {
+    match still_closed_after {
+        Some(waited) => format!(
+            "SQL read interrupted by database maintenance (a log fold) after {elapsed:.1?}, and \
+             the database was still closed for maintenance {waited:.1?} later; no partial \
+             result was kept."
+        ),
+        None if attempts >= 2 => format!(
+            "SQL read interrupted twice by database maintenance (log folds) after \
+             {elapsed:.1?}; no partial result was kept."
+        ),
+        None => format!(
+            "SQL read interrupted by database maintenance (a log fold) after {elapsed:.1?}; no \
+             partial result was kept."
+        ),
+    }
+}
+
+/// The note a reply carries when a fold interrupted its read and the read
+/// then ran again and completed.
+pub fn maintenance_retry_note(retry: &crate::storage::MaintenanceRetry) -> String {
+    format!(
+        "Interrupted at {:.1?} by database maintenance (a log fold) and run again after it; \
+         that added {:.1?}. The rows below are from the second, complete run.",
+        retry.interrupted_after, retry.added
+    )
 }
 
 pub fn sql_value_to_json(value: Value) -> serde_json::Value {

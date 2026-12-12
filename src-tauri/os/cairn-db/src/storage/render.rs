@@ -748,18 +748,28 @@ impl ImageTrailer {
 }
 
 /// The segment's `=== uri [suffix] ===` fence, followed by the adjustments
-/// the read made to carry the request out, one per line. They ride the header
-/// rather than the body, so line counts and continuation offsets are the
-/// body's own.
+/// the read made to carry the request out and then the producer's notes, one
+/// per line. They ride the header rather than the body, so line counts and
+/// continuation offsets are the body's own.
 fn header(meta: &SegmentMeta, shown: usize, truncated: bool) -> String {
-    let fence = header_with_suffix(
+    let mut fence = header_with_suffix(
         meta,
         segment_suffix(meta, shown).or_else(|| truncated.then(|| "truncated".into())),
     );
-    if meta.adjustments.is_empty() {
-        fence
+    for line in meta.adjustments.iter().chain(&meta.notes) {
+        fence.push('\n');
+        fence.push_str(line);
+    }
+    fence
+}
+
+/// A producer's stated time as the header suffix carries it: milliseconds,
+/// or seconds to one decimal past ten of them.
+fn elapsed_label(ms: u64) -> String {
+    if ms < 10_000 {
+        format!("{ms} ms")
     } else {
-        format!("{fence}\n{}", meta.adjustments.join("\n"))
+        format!("{:.1} s", ms as f64 / 1000.0)
     }
 }
 
@@ -790,6 +800,10 @@ fn label_with_suffix(meta: &SegmentMeta, suffix: Option<String>) -> String {
         (Some(revision), Some(suffix)) => Some(format!("{revision}; {suffix}")),
         (Some(revision), None) => Some(revision.to_string()),
         (None, suffix) => suffix,
+    };
+    let suffix = match (suffix, meta.elapsed_ms.map(elapsed_label)) {
+        (Some(suffix), Some(elapsed)) => Some(format!("{suffix} · {elapsed}")),
+        (suffix, elapsed) => suffix.or(elapsed),
     };
     match suffix {
         Some(suffix) => format!("{} [{}]", meta.uri, suffix),
@@ -2098,6 +2112,34 @@ fn compose<'t>(
 mod tests {
     use super::*;
     use cairn_common::token_meter::Cut;
+
+    /// A producer's stated time rides the bracketed suffix after its counts,
+    /// and its notes follow the adjustments under the fence.
+    #[test]
+    fn a_stated_time_and_notes_ride_the_header() {
+        let mut meta = SegmentMeta::new(
+            "cairn://db?sql=x",
+            SegmentKind::Resource,
+            NaturalUnit::Record,
+        );
+        meta.unit_noun = Some("rows".into());
+        meta.total_units = Some(3201);
+        meta.elapsed_ms = Some(41);
+        meta.adjustments = vec!["Adjusted: a".into()];
+        meta.notes = vec!["Interrupted at 1.0s".into()];
+        assert_eq!(
+            header(&meta, 100, false),
+            "=== cairn://db?sql=x [100 of 3201 rows · 41 ms] ===\nAdjusted: a\nInterrupted at 1.0s"
+        );
+        meta.elapsed_ms = Some(43_012);
+        meta.unit_noun = None;
+        meta.adjustments.clear();
+        meta.notes.clear();
+        assert_eq!(
+            header(&meta, 100, false),
+            "=== cairn://db?sql=x [43.0 s] ==="
+        );
+    }
 
     static BYTE_METER: ByteMeter = ByteMeter;
     const TEST_DELIVERY_BYTES: usize = 40_000;

@@ -48,6 +48,30 @@ pub enum DbError {
         statement: Arc<str>,
     },
 
+    /// An ad hoc read a fold's gate close interrupted, and which did not then
+    /// complete: its one retry was interrupted too, or the gate was still
+    /// shut when the wait for it ran out. See `LocalDb::read_ad_hoc`.
+    #[error(
+        "ad hoc read at {}:{} was interrupted by database maintenance (a log fold) after \
+         {elapsed:.1?}{}: {statement}",
+        .caller.file(),
+        .caller.line(),
+        maintenance_outcome(.attempts, .still_closed_after)
+    )]
+    ReadInterruptedForMaintenance {
+        caller: &'static Location<'static>,
+        /// From the read's start, across every attempt and wait.
+        elapsed: Duration,
+        /// `<file>:<line> <sql head>` of the statement the read last issued.
+        statement: Arc<str>,
+        /// Attempts the read made: 1 inside a single attempt or when the
+        /// gate stayed shut, 2 when the retry was interrupted as well.
+        attempts: usize,
+        /// Set when the read gave up waiting for the gate to reopen: how
+        /// long it waited.
+        still_closed_after: Option<Duration>,
+    },
+
     /// The store's migration ledger records migrations the build opening it does
     /// not register, so a newer build has migrated it. Raised by
     /// [`LocalDb::open_lineage`](super::LocalDb::open_lineage) and
@@ -75,6 +99,19 @@ pub enum DbError {
 /// summarizes the rest; a store many releases ahead would otherwise print its
 /// whole history.
 const NAMED_MIGRATIONS: usize = 5;
+
+/// The tail of a [`DbError::ReadInterruptedForMaintenance`] message: what
+/// became of the retry.
+fn maintenance_outcome(attempts: &usize, still_closed_after: &Option<Duration>) -> String {
+    match (attempts, still_closed_after) {
+        (_, Some(waited)) => format!(
+            ", and the database was still closed for maintenance {waited:.1?} later, so it was \
+             not run again"
+        ),
+        (1, None) => String::new(),
+        (attempts, None) => format!(", on each of its {attempts} attempts"),
+    }
+}
 
 fn summarize_migrations(unknown: &[String]) -> String {
     let named = unknown
@@ -124,7 +161,9 @@ impl DbError {
             || self.is_interrupt()
             || matches!(
                 self,
-                Self::RetryExhausted { .. } | Self::ReadBoundExceeded { .. }
+                Self::RetryExhausted { .. }
+                    | Self::ReadBoundExceeded { .. }
+                    | Self::ReadInterruptedForMaintenance { .. }
             )
     }
 

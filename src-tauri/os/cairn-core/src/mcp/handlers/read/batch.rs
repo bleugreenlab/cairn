@@ -1007,6 +1007,10 @@ async fn produce_resource_segment_at(
             .to_string()
         }))
         .collect();
+    let elapsed_ms = rendered
+        .elapsed
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+    let notes = std::mem::take(&mut rendered.notes);
     if rendered.failed {
         let mut segment = error_segment(target, rendered.content);
         segment.meta.adjustments = adjustment_lines;
@@ -1105,6 +1109,8 @@ async fn produce_resource_segment_at(
     if segment.meta.kind == SegmentKind::Grep {
         segment.meta.adjustments.extend(window_note);
     }
+    segment.meta.elapsed_ms = elapsed_ms;
+    segment.meta.notes = notes;
     segment
 }
 

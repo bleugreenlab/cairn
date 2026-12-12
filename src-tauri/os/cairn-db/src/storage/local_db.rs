@@ -4,7 +4,7 @@ use std::ops::{Deref, DerefMut};
 use std::panic::{AssertUnwindSafe, Location};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex, MutexGuard, OnceLock,
@@ -267,6 +267,36 @@ const PARKED_READ_SLACK: Duration = Duration::from_secs(5);
 /// long before, so this firing is a finding, and it says so in the log.
 const READ_BACKSTOP_SLACK: Duration = Duration::from_secs(60);
 
+/// An ad hoc read that takes at least this long logs one line naming its
+/// site and requester. It is the longest any fold's drain waits
+/// ([`DrainBudget::PRODUCTION`]'s ceiling), so a read past it is one that
+/// could have held a fold had the gate closed while it ran, and readers that
+/// state an ad hoc read's time flag it as slow at the same mark.
+pub const SLOW_AD_HOC_READ: Duration = DrainBudget::PRODUCTION.ceiling;
+
+/// How long an ad hoc read interrupted by a fold waits for the gate to reopen
+/// before its one retry, counted from when the interrupted attempt returned.
+/// The wait sits outside the read's own bound, so a short-bound read is never
+/// cut merely for parking behind a fold. It is the `cairn://db?sql=` bound: no
+/// agent read accepts holding longer than that, a healthy fold reopens within
+/// its 2.5 s drain plus one TRUNCATE, and a fold that holds the gate past it
+/// is a wedge the reader should hear about rather than wait out.
+pub const AD_HOC_REOPEN_WAIT: Duration = Duration::from_secs(60);
+
+/// How often a closing gate re-sends the interrupt to the ad hoc reads it
+/// marked. The engine's interrupt is a no-op while no statement runs (between
+/// `BEGIN` and the read's query, say), so one send at the close can miss.
+const MAINTENANCE_REINTERRUPT_EVERY: Duration = Duration::from_millis(25);
+
+/// A holder's standing with a closing gate. Only ad hoc reads are ever marked.
+/// The gate marks (open → marked) and the finished read settles
+/// (open → settled) by compare-and-swap, so exactly one wins: a read that
+/// settled first is never interrupted, and one marked first has its
+/// connection retired whatever the read returned.
+const MAINTENANCE_OPEN: u8 = 0;
+const MAINTENANCE_MARKED: u8 = 1;
+const MAINTENANCE_SETTLED: u8 = 2;
+
 /// How much of a statement's SQL a label carries.
 const SQL_HEAD_CHARS: usize = 80;
 
@@ -417,6 +447,12 @@ struct HolderShared {
     ad_hoc: Option<AdHocRead>,
     /// Set for a connection opened through [`LocalDb::connect_maintenance`].
     maintenance: Option<MaintenanceRead>,
+    /// `MAINTENANCE_OPEN`, `_MARKED` (a closing gate interrupted this ad hoc
+    /// read) or `_SETTLED` (the read ended before any gate marked it).
+    maintenance_mark: AtomicU8,
+    /// Woken when a closing gate marks this read, so an attempt parked off
+    /// the engine (where an interrupt cannot reach it) is dropped instead.
+    marked: Notify,
 }
 
 struct HolderState {
@@ -474,7 +510,61 @@ impl Holder {
             plan_audit_exempt: AtomicBool::new(false),
             ad_hoc,
             maintenance,
+            maintenance_mark: AtomicU8::new(MAINTENANCE_OPEN),
+            marked: Notify::new(),
         }))
+    }
+
+    /// Mark this read as interrupted by a closing gate, unless it already
+    /// settled. `true` when this call marked it.
+    fn mark_for_maintenance(&self) -> bool {
+        let marked = self
+            .0
+            .maintenance_mark
+            .compare_exchange(
+                MAINTENANCE_OPEN,
+                MAINTENANCE_MARKED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok();
+        if marked {
+            self.0.marked.notify_waiters();
+        }
+        marked
+    }
+
+    /// Resolves once a closing gate has marked this read. Interest is
+    /// registered before the mark is read, so a mark landing in between is
+    /// not lost.
+    async fn marked(&self) {
+        loop {
+            let marked = self.0.marked.notified();
+            tokio::pin!(marked);
+            marked.as_mut().enable();
+            if self.interrupted_for_maintenance() {
+                return;
+            }
+            marked.await;
+        }
+    }
+
+    /// Settle this read once its transaction has ended, so no gate marks it
+    /// after. `true` when a gate marked it first.
+    fn settle_maintenance(&self) -> bool {
+        self.0
+            .maintenance_mark
+            .compare_exchange(
+                MAINTENANCE_OPEN,
+                MAINTENANCE_SETTLED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_err_and(|mark| mark == MAINTENANCE_MARKED)
+    }
+
+    fn interrupted_for_maintenance(&self) -> bool {
+        self.0.maintenance_mark.load(Ordering::SeqCst) == MAINTENANCE_MARKED
     }
 
     /// Who an ad hoc read runs for, when it said.
@@ -671,6 +761,28 @@ pub struct AdHocRead {
     pub on_behalf_of: Option<Arc<str>>,
 }
 
+/// What [`LocalDb::read_ad_hoc`] returns: the read's value, how long the whole
+/// read took, and whether a fold interrupted it and it ran again.
+#[derive(Debug, Clone)]
+pub struct AdHoc<T> {
+    pub value: T,
+    /// From the call to the value, including any lost attempt and the wait
+    /// for the fold.
+    pub elapsed: Duration,
+    pub retried: Option<MaintenanceRetry>,
+}
+
+/// An ad hoc read that a fold interrupted and that then ran again and
+/// completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaintenanceRetry {
+    /// How far into the read the fold interrupted it.
+    pub interrupted_after: Duration,
+    /// From the read's start to the retry's start: the lost attempt plus the
+    /// wait for the fold to finish.
+    pub added: Duration,
+}
+
 impl OverdueHolder {
     /// What the holder is doing, for the gate watch's line.
     ///
@@ -803,6 +915,8 @@ pub struct LocalDb {
     synchronous_off: bool,
     /// [`READ_STATEMENT_BOUND`] outside tests, which shorten it.
     read_bound: Duration,
+    /// [`AD_HOC_REOPEN_WAIT`] outside tests, which shorten it.
+    reopen_wait: Duration,
     /// Forces the history read seam's source for tests and the clone harness.
     /// Not compiled into a production build, so no production path can reach it.
     #[cfg(any(test, feature = "test-utils"))]
@@ -915,6 +1029,7 @@ impl LocalDb {
             connections_created: AtomicUsize::new(0),
             synchronous_off: false,
             read_bound: READ_STATEMENT_BOUND,
+            reopen_wait: AD_HOC_REOPEN_WAIT,
             #[cfg(any(test, feature = "test-utils"))]
             history_source_override: Mutex::new(None),
             history_catalog_present: AtomicBool::new(false),
@@ -1128,6 +1243,14 @@ impl LocalDb {
     #[cfg(test)]
     pub(crate) fn with_read_bound(mut self, bound: Duration) -> Self {
         self.read_bound = bound;
+        self
+    }
+
+    /// A handle whose interrupted ad hoc reads wait `wait` instead of
+    /// [`AD_HOC_REOPEN_WAIT`] for a fold to reopen the gate.
+    #[cfg(test)]
+    pub(crate) fn with_reopen_wait(mut self, wait: Duration) -> Self {
+        self.reopen_wait = wait;
         self
     }
 
@@ -1501,6 +1624,16 @@ impl LocalDb {
         };
         let mut slot = self.gate.admit(caller, kind, holder.clone()).await;
         slot.write_permit = write_permit;
+        self.attach(slot, kind, holder).await
+    }
+
+    /// A connection for a slot the gate has already admitted.
+    async fn attach(
+        &self,
+        slot: ConnectionSlot,
+        kind: HolderKind,
+        holder: &Holder,
+    ) -> DbResult<TrackedConnection> {
         let pooled = self
             .idle
             .lock()
@@ -1556,6 +1689,9 @@ impl LocalDb {
         outcome: Result<DbResult<T>, Elapsed>,
     ) -> DbResult<T> {
         match outcome {
+            Ok(Err(error)) if error.is_interrupt() && holder.interrupted_for_maintenance() => {
+                return Err(self.maintenance_interruption(caller, holder, started));
+            }
             Ok(Err(error)) if error.is_interrupt() => {}
             Ok(result) => return result,
             Err(_elapsed) => {}
@@ -1568,6 +1704,24 @@ impl LocalDb {
         };
         log::warn!("{error}{}", OnBehalfOf(holder.on_behalf_of()));
         Err(error)
+    }
+
+    /// One attempt of an ad hoc read that a closing gate stopped, logged.
+    fn maintenance_interruption(
+        &self,
+        caller: Caller,
+        holder: &Holder,
+        started: Instant,
+    ) -> DbError {
+        let error = DbError::ReadInterruptedForMaintenance {
+            caller,
+            elapsed: started.elapsed(),
+            statement: holder.statement(),
+            attempts: 1,
+            still_closed_after: None,
+        };
+        log::info!("{error}{}", OnBehalfOf(holder.on_behalf_of()));
+        error
     }
 
     /// Return a connection that provably holds no open transaction.
@@ -1675,14 +1829,128 @@ impl LocalDb {
     /// [`AdHocRead`]'s own bound. The cut is the same
     /// [`DbError::ReadBoundExceeded`], naming that bound; it and the gate
     /// watch also name who the read ran for.
+    ///
+    /// A fold's gate close interrupts an open ad hoc read, since a TRUNCATE
+    /// needs an instant with no transaction open anywhere in the process and
+    /// a read that outlasts the drain would fail the fold. The read then
+    /// waits (outside its bound, for at most [`AD_HOC_REOPEN_WAIT`]) for the
+    /// gate to reopen and runs `f` once more on a fresh connection, which is
+    /// why `f` is `Fn`. The returned [`AdHoc`] says whether that happened and
+    /// what it cost; a second interruption, or a gate that stays shut, is
+    /// [`DbError::ReadInterruptedForMaintenance`].
     #[track_caller]
     pub fn read_ad_hoc<'s, T: Send + 's>(
         &'s self,
         read: AdHocRead,
-        f: impl for<'a> FnOnce(&'a TrackedConnection) -> BoxFuture<'a, DbResult<T>> + Send + 's,
-    ) -> DbCall<'s, T> {
+        f: impl for<'a> Fn(&'a TrackedConnection) -> BoxFuture<'a, DbResult<T>> + Send + Sync + 's,
+    ) -> DbCall<'s, AdHoc<T>> {
         let caller = Location::caller();
-        self.pooled_read(caller, Holder::ad_hoc(caller, read), f)
+        let holder = Holder::ad_hoc(caller, read.clone());
+        DbCall::new(holder.clone(), move || async move {
+            let mut body = TxValue::new(&f);
+            let timing = self
+                .ad_hoc_transaction(caller, holder, read, &mut body)
+                .await?;
+            Ok(AdHoc {
+                value: produced(body.value)?,
+                elapsed: timing.elapsed,
+                retried: timing.retried,
+            })
+        })
+    }
+
+    /// The engine behind [`Self::read_ad_hoc`]: one attempt, and one retry on
+    /// a fresh holder when a fold interrupted the first. Not generic, so it is
+    /// compiled once (see [`TxBody`]).
+    async fn ad_hoc_transaction(
+        &self,
+        caller: Caller,
+        first: Holder,
+        read: AdHocRead,
+        body: &mut dyn TxBody,
+    ) -> DbResult<AdHoc<()>> {
+        let started = Instant::now();
+        let statement = match self.read_transaction(caller, &first, body, None).await {
+            Ok(()) => return Ok(self.finish_ad_hoc(caller, &first, started, None)),
+            Err(DbError::ReadInterruptedForMaintenance { statement, .. }) => statement,
+            Err(error) => return Err(error),
+        };
+        let interrupted_after = started.elapsed();
+        // Admission is the wait for the fold: the retry's slot is taken the
+        // moment the gate is open, so no second fold can close it between the
+        // wait and the read, and the read's own bound starts only after.
+        let retry = Holder::ad_hoc(caller, read);
+        let Some(slot) = self
+            .gate
+            .admit_within(
+                caller,
+                HolderKind::PooledRead,
+                retry.clone(),
+                self.reopen_wait,
+            )
+            .await
+        else {
+            let error = DbError::ReadInterruptedForMaintenance {
+                caller,
+                elapsed: started.elapsed(),
+                statement,
+                attempts: 1,
+                still_closed_after: Some(self.reopen_wait),
+            };
+            log::warn!("{error}{}", OnBehalfOf(first.on_behalf_of()));
+            return Err(error);
+        };
+        let added = started.elapsed();
+        match self
+            .read_transaction(caller, &retry, body, Some(slot))
+            .await
+        {
+            Ok(()) => Ok(self.finish_ad_hoc(
+                caller,
+                &retry,
+                started,
+                Some(MaintenanceRetry {
+                    interrupted_after,
+                    added,
+                }),
+            )),
+            Err(DbError::ReadInterruptedForMaintenance { statement, .. }) => {
+                let error = DbError::ReadInterruptedForMaintenance {
+                    caller,
+                    elapsed: started.elapsed(),
+                    statement,
+                    attempts: 2,
+                    still_closed_after: None,
+                };
+                log::warn!("{error}{}", OnBehalfOf(retry.on_behalf_of()));
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// A completed ad hoc read's timing, logging it when it was slow.
+    fn finish_ad_hoc(
+        &self,
+        caller: Caller,
+        holder: &Holder,
+        started: Instant,
+        retried: Option<MaintenanceRetry>,
+    ) -> AdHoc<()> {
+        let elapsed = started.elapsed();
+        if elapsed >= SLOW_AD_HOC_READ {
+            log::info!(
+                "ad hoc read took {} ms at {}{}",
+                elapsed.as_millis(),
+                Site(caller),
+                OnBehalfOf(holder.on_behalf_of()),
+            );
+        }
+        AdHoc {
+            value: (),
+            elapsed,
+            retried,
+        }
     }
 
     fn pooled_read<'s, T: Send + 's>(
@@ -1693,37 +1961,64 @@ impl LocalDb {
     ) -> DbCall<'s, T> {
         DbCall::new(holder.clone(), move || async move {
             let mut body = TxOnce::new(f);
-            self.read_transaction(caller, &holder, &mut body).await?;
+            self.read_transaction(caller, &holder, &mut body, None)
+                .await?;
             produced(body.value)
         })
     }
 
     /// The engine behind [`Self::read`] and [`Self::read_ad_hoc`]: compiled
-    /// once, here, against a [`TxBody`].
+    /// once, here, against a [`TxBody`]. `admitted` is a slot the gate has
+    /// already admitted for this holder (an ad hoc read's retry); without one
+    /// the read is admitted here.
+    ///
+    /// An ad hoc attempt also ends when a closing gate marks it: the engine's
+    /// interrupt stops a statement that is stepping, but not a body parked
+    /// off the engine with its snapshot open, so the attempt is dropped too,
+    /// which retires its connection and rolls the transaction back. The
+    /// attempt is polled first, so a read that has finished keeps its result.
     async fn read_transaction(
         &self,
         caller: Caller,
         holder: &Holder,
         body: &mut dyn TxBody,
+        admitted: Option<ConnectionSlot>,
     ) -> DbResult<()> {
         #[cfg(any(test, feature = "test-utils"))]
         self.read_transaction_count.fetch_add(1, Ordering::Relaxed);
         let started = Instant::now();
-        let outcome = timeout(self.parked_read_limit(holder), async {
-            let conn = self
-                .checkout(caller, HolderKind::PooledRead, holder)
-                .await?;
+        let attempt = async {
+            let conn = match admitted {
+                Some(slot) => self.attach(slot, HolderKind::PooledRead, holder).await?,
+                None => {
+                    self.checkout(caller, HolderKind::PooledRead, holder)
+                        .await?
+                }
+            };
             let attempt = run_read_tx(&conn, self.concurrent_begin(), body).await;
             // An interrupted connection is retired even when its ROLLBACK
             // succeeded: what it was doing when the engine stopped it is
-            // not something the next caller should inherit.
+            // not something the next caller should inherit. So is one a
+            // closing gate marked, whatever the read returned, since its
+            // interrupt may have landed as the read finished.
             let interrupted = attempt.result.as_ref().is_err_and(DbError::is_interrupt);
-            if attempt.reusable && !interrupted {
+            let marked = holder.settle_maintenance();
+            if attempt.reusable && !interrupted && !marked {
                 self.release(conn);
             }
             attempt.result
-        })
-        .await;
+        };
+        let attempt = async {
+            if !holder.is_ad_hoc() {
+                return attempt.await;
+            }
+            tokio::select! {
+                biased;
+                result = attempt => result,
+                () = holder.marked() => Err(self.maintenance_interruption(caller, holder, started)),
+            }
+        };
+        let outcome = timeout(self.parked_read_limit(holder), attempt).await;
         self.bounded_read_result(caller, holder, started, outcome)
     }
 
@@ -3311,32 +3606,67 @@ impl ConnectionGate {
             let reopened = self.reopened.notified();
             tokio::pin!(reopened);
             reopened.as_mut().enable();
-            {
-                let mut state = self.lock();
-                if !state.closed {
-                    let id = state.next_id;
-                    state.next_id = state.next_id.wrapping_add(1);
-                    state.live.insert(
-                        id,
-                        LiveConnection {
-                            caller,
-                            kind,
-                            since: Instant::now(),
-                            holder: holder.clone(),
-                            last_warned: None,
-                            interrupted: false,
-                        },
-                    );
-                    return ConnectionSlot {
-                        gate: self.clone(),
-                        id,
-                        holder,
-                        write_permit: None,
-                    };
-                }
+            if let Some(slot) = self.try_admit(caller, kind, &holder) {
+                return slot;
             }
             reopened.await;
         }
+    }
+
+    /// [`Self::admit`], giving up after `limit` with the gate still shut.
+    async fn admit_within(
+        self: &Arc<Self>,
+        caller: Caller,
+        kind: HolderKind,
+        holder: Holder,
+        limit: Duration,
+    ) -> Option<ConnectionSlot> {
+        let deadline = Instant::now() + limit;
+        loop {
+            let reopened = self.reopened.notified();
+            tokio::pin!(reopened);
+            reopened.as_mut().enable();
+            if let Some(slot) = self.try_admit(caller, kind, &holder) {
+                return Some(slot);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let _ = timeout(remaining, reopened).await;
+        }
+    }
+
+    /// Register `holder` if the gate is open.
+    fn try_admit(
+        self: &Arc<Self>,
+        caller: Caller,
+        kind: HolderKind,
+        holder: &Holder,
+    ) -> Option<ConnectionSlot> {
+        let mut state = self.lock();
+        if state.closed {
+            return None;
+        }
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        state.live.insert(
+            id,
+            LiveConnection {
+                caller,
+                kind,
+                since: Instant::now(),
+                holder: holder.clone(),
+                last_warned: None,
+                interrupted: false,
+            },
+        );
+        Some(ConnectionSlot {
+            gate: self.clone(),
+            id,
+            holder: holder.clone(),
+            write_permit: None,
+        })
     }
 
     fn release(&self, id: u64) {
@@ -3360,12 +3690,30 @@ impl ConnectionGate {
     /// Returns the hold whether or not the drain finished, so the caller decides
     /// what a partial drain is worth and the gate reopens when that hold drops
     /// either way.
+    ///
+    /// Every open ad hoc read ([`LocalDb::read_ad_hoc`]) is marked and
+    /// interrupted under that same lock, and nothing else is: a write, a
+    /// product read or a `connect` holder is only waited for. Since an
+    /// interrupt is a no-op while no statement runs, the drain re-sends it to
+    /// marked reads still live every [`MAINTENANCE_REINTERRUPT_EVERY`]. All of
+    /// this happens before `close` returns, so no interrupt is sent after the
+    /// gate reopens.
     async fn close(self: &Arc<Self>, drain: DrainBudget) -> (GateHold, DrainReport) {
         let started = Instant::now();
-        let open_at_close = {
+        let (open_at_close, ad_hoc_interrupted) = {
             let mut state = self.lock();
             state.closed = true;
-            state.live.len()
+            let mut interrupted = 0;
+            for live in state.live.values() {
+                if live.kind == HolderKind::PooledRead
+                    && live.holder.is_ad_hoc()
+                    && live.holder.mark_for_maintenance()
+                {
+                    live.holder.interrupt();
+                    interrupted += 1;
+                }
+            }
+            (state.live.len(), interrupted)
         };
         let hold = GateHold { gate: self.clone() };
         let budget = drain.for_open(open_at_close);
@@ -3376,14 +3724,20 @@ impl ConnectionGate {
             tokio::pin!(drained);
             drained.as_mut().enable();
 
-            let (still_open, oldest) = {
+            let (still_open, oldest, marked) = {
                 let state = self.lock();
                 let oldest = state
                     .live
                     .values()
                     .min_by_key(|live| live.since)
                     .map(|live| (live.caller, live.since.elapsed()));
-                (state.live.len(), oldest)
+                let marked: Vec<Holder> = state
+                    .live
+                    .values()
+                    .filter(|live| live.holder.interrupted_for_maintenance())
+                    .map(|live| live.holder.clone())
+                    .collect();
+                (state.live.len(), oldest, marked)
             };
             if still_open == 0 {
                 return (
@@ -3395,6 +3749,7 @@ impl ConnectionGate {
                         still_open: 0,
                         oldest: None,
                         waited: started.elapsed(),
+                        ad_hoc_interrupted,
                     },
                 );
             }
@@ -3409,10 +3764,20 @@ impl ConnectionGate {
                         still_open,
                         oldest,
                         waited: started.elapsed(),
+                        ad_hoc_interrupted,
                     },
                 );
             }
-            let _ = tokio::time::timeout(remaining, drained).await;
+            let wait = if marked.is_empty() {
+                remaining
+            } else {
+                for holder in &marked {
+                    holder.interrupt();
+                }
+                remaining.min(MAINTENANCE_REINTERRUPT_EVERY)
+            };
+            drop(marked);
+            let _ = tokio::time::timeout(wait, drained).await;
         }
     }
 
@@ -3913,6 +4278,9 @@ pub struct DrainReport {
     /// How long the drain waited — the stall every database call in the process
     /// paid for this pass.
     pub waited: Duration,
+    /// Ad hoc reads the close interrupted (see [`LocalDb::read_ad_hoc`]):
+    /// each pays one retry for this pass.
+    pub ad_hoc_interrupted: usize,
 }
 
 impl DrainReport {
@@ -3925,6 +4293,7 @@ impl DrainReport {
             still_open: 0,
             oldest: None,
             waited: Duration::ZERO,
+            ad_hoc_interrupted: 0,
         }
     }
 }
@@ -3939,6 +4308,9 @@ impl std::fmt::Display for DrainReport {
             self.open_at_close,
             self.drained
         )?;
+        if self.ad_hoc_interrupted > 0 {
+            write!(f, " ad_hoc_interrupted={}", self.ad_hoc_interrupted)?;
+        }
         if !self.drained {
             write!(f, " still_open={}", self.still_open)?;
             if let Some((caller, age)) = &self.oldest {
@@ -4894,7 +5266,10 @@ async fn run_read_tx(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{atomic::Ordering, Arc};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
 
     use tempfile::tempdir;
 
@@ -6326,14 +6701,477 @@ mod tests {
     }
 
     async fn run_ad_hoc(db: &LocalDb, read: AdHocRead, sql: &'static str) -> DbResult<()> {
+        staged_ad_hoc(db, read, &Arc::default(), vec![sql])
+            .await
+            .map(|read| read.value)
+    }
+
+    /// An ad hoc read whose `n`th attempt runs `stages[n]` (the last stage
+    /// repeats), counting its attempts in `attempts`.
+    fn staged_ad_hoc<'s>(
+        db: &'s LocalDb,
+        read: AdHocRead,
+        attempts: &Arc<AtomicUsize>,
+        stages: Vec<&'static str>,
+    ) -> DbCall<'s, AdHoc<()>> {
+        let attempts = attempts.clone();
         db.read_ad_hoc(read, move |conn| {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            let sql = stages[attempt.min(stages.len() - 1)];
             Box::pin(async move {
                 let mut rows = conn.query(sql, ()).await?;
                 rows.next().await?;
                 Ok(())
             })
         })
-        .await
+    }
+
+    /// A read that runs until something stops it, then one that is instant.
+    const ENDLESS_THEN_QUICK: &[&str] = &[RUNAWAY_COUNT, "SELECT 1"];
+
+    fn spawn_staged(
+        db: &Arc<LocalDb>,
+        read: AdHocRead,
+        attempts: &Arc<AtomicUsize>,
+        stages: &'static [&'static str],
+    ) -> tokio::task::JoinHandle<DbResult<AdHoc<()>>> {
+        let db = db.clone();
+        let attempts = attempts.clone();
+        tokio::spawn(async move { staged_ad_hoc(&db, read, &attempts, stages.to_vec()).await })
+    }
+
+    /// A fold no longer waits out an ad hoc read: the close interrupts it, the
+    /// drain empties well inside its budget, and the TRUNCATE succeeds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fold_interrupts_a_long_ad_hoc_read_and_drains_inside_its_budget() {
+        let db = Arc::new(test_db().await.unwrap());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let read = spawn_staged(
+            &db,
+            ad_hoc(Duration::from_secs(60)),
+            &attempts,
+            ENDLESS_THEN_QUICK,
+        );
+        until("the ad hoc read is running", || {
+            attempts.load(Ordering::SeqCst) == 1 && db.live_connections() == 1
+        })
+        .await;
+
+        let report = db
+            .checkpoint(
+                1,
+                Duration::ZERO,
+                DrainBudget::fixed(Duration::from_millis(500)),
+            )
+            .await
+            .unwrap();
+        assert!(report.drain.drained, "{report}");
+        assert_eq!(report.drain.ad_hoc_interrupted, 1, "{report}");
+        assert!(report.error.is_none(), "{report}");
+        assert!(
+            report.drain.waited < Duration::from_millis(400),
+            "the drain waited out the read instead of interrupting it: {report}"
+        );
+        assert!(
+            report.to_string().contains("ad_hoc_interrupted=1"),
+            "{report}"
+        );
+        read.await.unwrap().unwrap();
+    }
+
+    /// The interrupted read runs once more after the fold, and says so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interrupted_ad_hoc_read_retries_once_after_the_fold() {
+        let db = Arc::new(test_db().await.unwrap());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let read = spawn_staged(
+            &db,
+            ad_hoc(Duration::from_secs(60)),
+            &attempts,
+            ENDLESS_THEN_QUICK,
+        );
+        until("the ad hoc read is running", || {
+            attempts.load(Ordering::SeqCst) == 1 && db.live_connections() == 1
+        })
+        .await;
+        assert_checkpoint_wins(&db).await;
+
+        let done = read.await.unwrap().unwrap();
+        let retried = done.retried.expect("the read should report its retry");
+        assert!(retried.added > Duration::ZERO, "{retried:?}");
+        assert!(retried.added >= retried.interrupted_after, "{retried:?}");
+        assert!(done.elapsed >= retried.added, "{done:?}");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(db.live_connections(), 0);
+    }
+
+    /// Interrupted on its retry too, the read fails saying why, holds nothing,
+    /// and neither of its connections went back to the pool.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ad_hoc_read_interrupted_twice_says_so() {
+        let db = Arc::new(test_db().await.unwrap());
+        let pooled_before = db.idle.lock().unwrap().len();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let read = spawn_staged(
+            &db,
+            ad_hoc(Duration::from_secs(60)),
+            &attempts,
+            &[RUNAWAY_COUNT],
+        );
+        for attempt in 1..=2 {
+            until("the ad hoc read is running", || {
+                attempts.load(Ordering::SeqCst) == attempt && db.live_connections() == 1
+            })
+            .await;
+            assert_checkpoint_wins(&db).await;
+        }
+
+        let error = read.await.unwrap().unwrap_err();
+        let DbError::ReadInterruptedForMaintenance {
+            attempts: made,
+            still_closed_after,
+            ..
+        } = &error
+        else {
+            panic!("expected ReadInterruptedForMaintenance, got {error:?}");
+        };
+        assert_eq!(*made, 2);
+        assert_eq!(*still_closed_after, None);
+        assert!(
+            error.to_string().contains("database maintenance"),
+            "{error}"
+        );
+        assert_eq!(db.live_connections(), 0);
+        assert!(
+            db.idle.lock().unwrap().len() <= pooled_before,
+            "an interrupted ad hoc connection was pooled"
+        );
+    }
+
+    /// Close the gate with a fold whose TRUNCATE parks until `release`, and
+    /// return once the drain is over and the attempt has started.
+    async fn hold_the_gate_shut(
+        db: &Arc<LocalDb>,
+    ) -> (
+        tokio::task::JoinHandle<CheckpointReport>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (attempt, entered, release) = held_attempt();
+        let entered_signal = entered.notified();
+        tokio::pin!(entered_signal);
+        entered_signal.as_mut().enable();
+        let fold = {
+            let db = db.clone();
+            tokio::spawn(async move {
+                db.checkpoint_bounded(
+                    1,
+                    Duration::ZERO,
+                    DrainBudget::fixed(Duration::from_millis(500)),
+                    UNREACHED,
+                    attempt,
+                )
+                .await
+                .unwrap()
+            })
+        };
+        entered_signal.await;
+        (fold, release)
+    }
+
+    /// The retry waits for the fold outside the read's own bound, so a
+    /// short-bound read parked behind a fold longer than its bound still
+    /// completes rather than being cut.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retry_waits_for_the_fold_outside_its_bound() {
+        let db = Arc::new(test_db().await.unwrap());
+        let bound = Duration::from_millis(500);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let read = spawn_staged(&db, ad_hoc(bound), &attempts, ENDLESS_THEN_QUICK);
+        until("the ad hoc read is running", || {
+            attempts.load(Ordering::SeqCst) == 1 && db.live_connections() == 1
+        })
+        .await;
+        let (fold, release) = hold_the_gate_shut(&db).await;
+        sleep(bound * 3).await;
+        release.send(()).unwrap();
+
+        let done = read.await.unwrap().unwrap();
+        let retried = done.retried.expect("the read should report its retry");
+        assert!(retried.added > bound, "{retried:?}");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        let report = fold.await.unwrap();
+        assert_eq!(report.drain.ad_hoc_interrupted, 1, "{report}");
+    }
+
+    /// A read never waits without limit on maintenance: when the gate has not
+    /// reopened within the wait, it fails saying so and holds no connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retry_gives_up_when_the_gate_stays_shut() {
+        let wait = Duration::from_millis(200);
+        let db = Arc::new(test_db().await.unwrap().with_reopen_wait(wait));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let read = spawn_staged(
+            &db,
+            ad_hoc(Duration::from_secs(60)),
+            &attempts,
+            ENDLESS_THEN_QUICK,
+        );
+        until("the ad hoc read is running", || {
+            attempts.load(Ordering::SeqCst) == 1 && db.live_connections() == 1
+        })
+        .await;
+        let (fold, release) = hold_the_gate_shut(&db).await;
+
+        let error = tokio::time::timeout(Duration::from_secs(10), read)
+            .await
+            .expect("the read waited past its reopen wait")
+            .unwrap()
+            .unwrap_err();
+        let DbError::ReadInterruptedForMaintenance {
+            attempts: made,
+            still_closed_after,
+            ..
+        } = &error
+        else {
+            panic!("expected ReadInterruptedForMaintenance, got {error:?}");
+        };
+        assert_eq!(*made, 1);
+        assert_eq!(*still_closed_after, Some(wait));
+        assert!(error.to_string().contains("still closed"), "{error}");
+        assert_eq!(db.live_connections(), 0);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        release.send(()).unwrap();
+        fold.await.unwrap();
+    }
+
+    /// A fold interrupts ad hoc reads and nothing else: a pooled write and a
+    /// product read held open across it are waited for, never cut.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fold_never_interrupts_a_write_or_a_product_read() {
+        let db = Arc::new(test_db().await.unwrap());
+        let write_go = Arc::new(Notify::new());
+        let read_go = Arc::new(Notify::new());
+        let write = {
+            let db = db.clone();
+            let go = write_go.clone();
+            tokio::spawn(async move {
+                db.write(move |conn| {
+                    let go = go.clone();
+                    Box::pin(async move {
+                        conn.execute("INSERT INTO counters(id, value) VALUES ('w', 1)", ())
+                            .await?;
+                        go.notified().await;
+                        Ok(())
+                    })
+                })
+                .await
+            })
+        };
+        let read = {
+            let db = db.clone();
+            let go = read_go.clone();
+            tokio::spawn(async move {
+                db.read(move |conn| {
+                    Box::pin(async move {
+                        let mut rows = conn.query("SELECT COUNT(*) FROM counters", ()).await?;
+                        rows.next().await?;
+                        drop(rows);
+                        go.notified().await;
+                        Ok(())
+                    })
+                })
+                .await
+            })
+        };
+        until("the write and the read are open", || {
+            db.live_connections() == 2
+        })
+        .await;
+
+        let report = db
+            .checkpoint(
+                1,
+                Duration::ZERO,
+                DrainBudget::fixed(Duration::from_millis(200)),
+            )
+            .await
+            .unwrap();
+        assert!(!report.drain.drained, "{report}");
+        assert_eq!(report.drain.still_open, 2, "{report}");
+        assert_eq!(report.drain.ad_hoc_interrupted, 0, "{report}");
+
+        write_go.notify_one();
+        read_go.notify_one();
+        write.await.unwrap().unwrap();
+        read.await.unwrap().unwrap();
+        assert_eq!(db.live_connections(), 0);
+    }
+
+    /// A read parked off the engine with its snapshot open, where no interrupt
+    /// can reach it, is dropped when the fold marks it: the drain empties, the
+    /// fold succeeds, and the read runs again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fold_drops_an_ad_hoc_read_parked_with_its_snapshot_open() {
+        let db = Arc::new(test_db().await.unwrap());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let read = {
+            let db = db.clone();
+            let attempts = attempts.clone();
+            tokio::spawn(async move {
+                db.read_ad_hoc(ad_hoc(Duration::from_secs(60)), move |conn| {
+                    let first = attempts.fetch_add(1, Ordering::SeqCst) == 0;
+                    Box::pin(async move {
+                        let mut rows = conn.query("SELECT COUNT(*) FROM counters", ()).await?;
+                        rows.next().await?;
+                        drop(rows);
+                        if first {
+                            // The snapshot stays open, and no statement runs
+                            // for an interrupt to stop.
+                            std::future::pending::<()>().await;
+                        }
+                        Ok(())
+                    })
+                })
+                .await
+            })
+        };
+        until("the read is parked with its snapshot open", || {
+            !db.overdue_holders(Duration::from_millis(50), Duration::ZERO)
+                .is_empty()
+        })
+        .await;
+
+        let report = db
+            .checkpoint(
+                1,
+                Duration::ZERO,
+                DrainBudget::fixed(Duration::from_millis(500)),
+            )
+            .await
+            .unwrap();
+        assert!(report.drain.drained, "{report}");
+        assert_eq!(report.drain.ad_hoc_interrupted, 1, "{report}");
+        assert!(report.error.is_none(), "{report}");
+
+        let done = read.await.unwrap().unwrap();
+        assert!(done.retried.is_some(), "{done:?}");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(db.live_connections(), 0);
+    }
+
+    /// A read the gate marks in the instant it finishes keeps its result and
+    /// never pools its connection. The mark is forced from inside the body,
+    /// after its statement, so the race is taken every time. The attempt may
+    /// still end either way (completed, or dropped as marked before its
+    /// ROLLBACK returned), and each way has an exact pool count: one idle
+    /// connection before, and a fresh one opened only by a retry.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_read_marked_as_it_finishes_keeps_its_result_and_retires_its_connection() {
+        let db = Arc::new(test_db().await.unwrap());
+        db.query_one("SELECT 1", (), |row| row.i64(0))
+            .await
+            .unwrap();
+        db.idle.lock().unwrap().truncate(1);
+        let created_before = db.connections_created.load(Ordering::Relaxed);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let marked = Arc::new(AtomicBool::new(false));
+        let done = {
+            let (db, attempts, marked) = (db.clone(), attempts.clone(), marked.clone());
+            let inner = db.clone();
+            db.read_ad_hoc(ad_hoc(Duration::from_secs(60)), move |conn| {
+                let first = attempts.fetch_add(1, Ordering::SeqCst) == 0;
+                let (db, marked) = (inner.clone(), marked.clone());
+                Box::pin(async move {
+                    let mut rows = conn.query("SELECT 1", ()).await?;
+                    rows.next().await?;
+                    drop(rows);
+                    if first {
+                        for live in db.gate.lock().live.values() {
+                            if live.holder.is_ad_hoc() && live.holder.mark_for_maintenance() {
+                                marked.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap()
+        };
+        assert!(
+            marked.load(Ordering::SeqCst),
+            "the body did not mark its own read"
+        );
+        let idle = db.idle.lock().unwrap().len();
+        let created = db.connections_created.load(Ordering::Relaxed) - created_before;
+        match done.retried {
+            None => {
+                assert_eq!(attempts.load(Ordering::SeqCst), 1);
+                assert_eq!((idle, created), (0, 0), "the marked connection was pooled");
+            }
+            Some(_) => {
+                assert_eq!(attempts.load(Ordering::SeqCst), 2);
+                assert_eq!(
+                    (idle, created),
+                    (1, 1),
+                    "the retry must open a fresh connection, the marked one having been retired"
+                );
+            }
+        }
+        assert_eq!(db.live_connections(), 0);
+    }
+
+    /// The race the marks exist for, left to chance: a read that finishes as
+    /// the gate closes. Whichever wins, the product read admitted right after
+    /// the reopen (which takes the most recently pooled connection) runs to
+    /// completion. 200 rounds, each racing a short counting read against a
+    /// fold; the counts of rounds that were marked and of those that finished
+    /// on the first attempt anyway are printed. The forced form of the race,
+    /// with exact pool counts, is the test above.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_read_finishing_as_the_gate_closes_never_leaves_an_interrupt_behind() {
+        const ROUNDS: usize = 200;
+        const SHORT_COUNT: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 \
+                                   FROM c LIMIT 5000) SELECT count(*) FROM c";
+        let db = Arc::new(test_db().await.unwrap());
+        let (mut marked, mut finished_anyway) = (0, 0);
+        for _ in 0..ROUNDS {
+            let pooled_before = db.idle.lock().unwrap().len();
+            let read = spawn_staged(
+                &db,
+                ad_hoc(Duration::from_secs(60)),
+                &Arc::default(),
+                &[SHORT_COUNT],
+            );
+            let report = db
+                .checkpoint(
+                    1,
+                    Duration::ZERO,
+                    DrainBudget::fixed(Duration::from_millis(500)),
+                )
+                .await
+                .unwrap();
+            let done = read.await.unwrap().unwrap();
+            if report.drain.ad_hoc_interrupted == 1 {
+                marked += 1;
+                if done.retried.is_none() {
+                    finished_anyway += 1;
+                    assert!(
+                        db.idle.lock().unwrap().len() <= pooled_before,
+                        "a connection marked as the read finished was pooled"
+                    );
+                }
+            }
+            assert_eq!(
+                db.query_one(SHORT_COUNT, (), |row| row.i64(0))
+                    .await
+                    .unwrap(),
+                5000
+            );
+        }
+        eprintln!("{ROUNDS} rounds: {marked} marked, {finished_anyway} finished on the first attempt anyway");
+        assert_eq!(db.live_connections(), 0);
     }
 
     /// An ad hoc read is cut at its own bound on a handle whose product
