@@ -1466,10 +1466,8 @@ pub(crate) struct ManualCheckRequest<'a> {
     pub selection: RequestedSelection,
     /// The `check_requests` row this run resolves and records under.
     pub check_request: Option<ManualCheckRequestRow<'a>>,
-    /// A deliberate one-off request (filed with the `requested` cadence),
-    /// which waits behind every other kind of work (tenet 1502). A handoff or
-    /// carried request is filed as a request row too, and is not.
-    pub deferred: bool,
+    /// The seat chosen by the request driver before submission (tenet 1530).
+    pub seat: crate::fleet::seat::CheckSeat,
 }
 
 /// The durable check request a manual run serves: its row id, and the number
@@ -1590,7 +1588,7 @@ pub(crate) async fn run_manual_configured_check_with_progress(
         retry,
         selection,
         check_request,
-        deferred,
+        seat,
     } = request;
     let contract = resolve_manual_check_contract_snapshot(
         orch,
@@ -1641,11 +1639,7 @@ pub(crate) async fn run_manual_configured_check_with_progress(
             },
             node_kind: "manual-check".to_string(),
             owner_job_id: Some(job_id),
-            seat: if deferred {
-                crate::fleet::seat::CheckSeat::Deferred
-            } else {
-                crate::fleet::seat::CheckSeat::Ordinary
-            },
+            seat,
         },
         retry,
         progress,

@@ -3169,6 +3169,14 @@ fn entry_holds(
 
 #[cfg(any(test, feature = "test-utils"))]
 impl Fleet {
+    /// Whether the dispatcher placed this offer in the deferred seat.
+    pub fn waiting_entry_is_deferred_for_test(&self, entry_id: &str) -> Option<bool> {
+        self.lock_placing()
+            .core
+            .seat_of(entry_id)
+            .map(|(seat, _)| seat == Seat::Deferred)
+    }
+
     /// Capture candidate statuses at selection time, including room holds that
     /// have no rejection variant in the persisted placement-decision vocabulary.
     pub fn capture_placement_candidates_for_test(&self) -> Arc<Mutex<Vec<String>>> {

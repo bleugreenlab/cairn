@@ -101,7 +101,6 @@ impl KeyDifference {
 /// not the request's answer.
 #[derive(Debug, Clone)]
 pub(crate) struct AnsweredElsewhere {
-    pub(crate) observation_id: String,
     pub(crate) observation_uri: String,
     pub(crate) suite: String,
     pub(crate) commit_sha: String,
@@ -175,7 +174,6 @@ async fn facts(db: &LocalDb, row: &CheckRequestRow) -> Result<Option<RequestFact
 /// One recorded verdict, as much of it as the comparison reads.
 #[derive(Debug, Clone)]
 struct Recorded {
-    id: String,
     number: u64,
     check_name: String,
     commit_sha: String,
@@ -194,29 +192,27 @@ struct Recorded {
 
 /// Only a complete, reusable verdict with no failure kind answers anything:
 /// an infrastructure stop, a timeout or an incomplete run is not a verdict.
-const RECORDED: &str =
-    "SELECT id,number,check_name,commit_sha,tree_hash,input_hash,verdict,cadence,
+const RECORDED: &str = "SELECT number,check_name,commit_sha,tree_hash,input_hash,verdict,cadence,
         selection,runner_build_id,config_source,job_id,ran_at,verdict_platform,executor_id
    FROM check_result_observations
   WHERE complete=1 AND reusable=1 AND failure_kind IS NULL AND number IS NOT NULL";
 
 fn recorded(row: &cairn_db::turso::Row) -> crate::storage::DbResult<Recorded> {
     Ok(Recorded {
-        id: row.text(0)?,
-        number: u64::try_from(row.i64(1)?).unwrap_or_default(),
-        check_name: row.text(2)?,
-        commit_sha: row.text(3)?,
-        tree_hash: row.text(4)?,
-        input_hash: row.text(5)?,
-        passed: row.text(6)? == "passed",
-        cadence: row.text(7)?,
-        selection: row.opt_text(8)?,
-        runner_build: row.opt_text(9)?,
-        config_source: row.opt_text(10)?,
-        job_id: row.opt_text(11)?,
-        ran_at: row.i64(12)?,
-        platform: row.opt_text(13)?,
-        executor_id: row.opt_text(14)?,
+        number: u64::try_from(row.i64(0)?).unwrap_or_default(),
+        check_name: row.text(1)?,
+        commit_sha: row.text(2)?,
+        tree_hash: row.text(3)?,
+        input_hash: row.text(4)?,
+        passed: row.text(5)? == "passed",
+        cadence: row.text(6)?,
+        selection: row.opt_text(7)?,
+        runner_build: row.opt_text(8)?,
+        config_source: row.opt_text(9)?,
+        job_id: row.opt_text(10)?,
+        ran_at: row.i64(11)?,
+        platform: row.opt_text(12)?,
+        executor_id: row.opt_text(13)?,
     })
 }
 
@@ -316,7 +312,6 @@ fn assess(row: &CheckRequestRow, facts: &RequestFacts, recorded: Recorded) -> An
             &facts.project_key,
             recorded.number,
         ),
-        observation_id: recorded.id,
         suite: row.suite.clone(),
         commit_sha: recorded.commit_sha,
         passed: recorded.passed,
@@ -455,11 +450,7 @@ async fn same_key_answer(
 /// why it was not reused. That includes one under its own key that the reuse
 /// lookup refuses, or that a `retry` filing declines; one it admits needs no
 /// note, because the reuse path answers the request with it.
-pub(crate) async fn note_at_resolution(
-    orch: &Orchestrator,
-    db: &Arc<LocalDb>,
-    id: &str,
-) {
+pub(crate) async fn note_at_resolution(orch: &Orchestrator, db: &Arc<LocalDb>, id: &str) {
     let Ok(Some(row)) = load_request_by_id(db, id).await else {
         return;
     };

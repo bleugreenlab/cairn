@@ -420,9 +420,9 @@ fn an_own_head_filing_reply_names_the_queued_request_it_replaces() {
         &repo,
         &[(
             ".cairn/config.yaml",
-            "checks:\n  unit:\n    command: echo ok\n    when: review\n",
+            "checks:\n  unit:\n    command: echo ok\n    when: review\n  repair:\n    command: echo repair\n    when: review\n",
         )],
-        "declare suite on the new base",
+        "declare suites on the new base",
     );
 
     cairn_core::internal::stack_headroom::within_budget(
@@ -469,7 +469,7 @@ fn an_own_head_filing_reply_names_the_queued_request_it_replaces() {
             orch.fleet
                 .publish_drain_projection(&cairn_config::fleet::FleetConfig::default());
             let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
-            orch.fleet.attach_announced_executor(sender);
+            let generation = orch.fleet.attach_announced_executor(sender);
             let payload = serde_json::json!({"suite": "unit", "retry": true});
             let first = checks_write(&orch, RUN, payload.clone(), false).await;
             let first: serde_json::Value = serde_json::from_str(&first).unwrap();
@@ -497,6 +497,8 @@ fn an_own_head_filing_reply_names_the_queued_request_it_replaces() {
             .expect("first check is queued and offered but not claimed");
             assert_eq!(old.filing_sha.as_deref(), Some(original_head.as_str()));
             assert_ne!(old.commit_sha.as_deref(), Some(original_head.as_str()));
+            assert_eq!(old.seat.as_deref(), Some("deferred"));
+            assert_eq!(old.seat_reason.as_deref(), Some("node-not-handed-off"));
 
             let _ = checks_write(&orch, RUN, payload.clone(), true).await;
             let count = db
@@ -553,6 +555,126 @@ fn an_own_head_filing_reply_names_the_queued_request_it_replaces() {
                 "{detail}"
             );
             assert!(detail.contains("no verdict"), "{detail}");
+
+            // Finish the replacement to establish a real verdict at the head.
+            let fleet = orch.fleet.clone();
+            let (placed_tx, mut placed) = tokio::sync::mpsc::unbounded_channel();
+            let executor = cairn_common::task::spawn(async move {
+                use cairn_common::executor_protocol::ExecutorMessage;
+                use cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID;
+                let mut deferred = std::collections::HashMap::new();
+                while let Some(message) = machine.recv().await {
+                    match message {
+                        ExecutorMessage::Offer { entry_id, .. } => {
+                            if let Some(seat) = fleet.waiting_entry_is_deferred_for_test(&entry_id)
+                            {
+                                deferred.insert(entry_id.clone(), seat);
+                            }
+                            fleet.handle_executor_message(
+                                COLOCATED_EXECUTOR_ID,
+                                generation,
+                                ExecutorMessage::Claim { entry_id },
+                            );
+                        }
+                        ExecutorMessage::Granted {
+                            entry_id,
+                            request,
+                            batch: Some(batch),
+                            ..
+                        } => {
+                            placed_tx.send(deferred.remove(&entry_id)).unwrap();
+                            let outcome =
+                                passed_batch(&request, &batch.items[0].header, generation);
+                            fleet.handle_executor_message(
+                                COLOCATED_EXECUTOR_ID,
+                                generation,
+                                ExecutorMessage::Result {
+                                    request_id: request.request_id.clone(),
+                                    attempt_id: request.attempt_id.clone(),
+                                    outcome,
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            let answered = await_recorded_request(&orch, next["id"].as_str().unwrap()).await;
+            assert_eq!(placed.try_recv().unwrap(), Some(true));
+            db.execute_script(
+                "INSERT INTO artifacts (id,job_id,artifact_type,schema_version,data,version,
+                                         output_name,confirmed,created_at,updated_at)
+                 VALUES ('pr','j','create-pr',1,'{}',1,'create-pr',1,1,1);",
+            )
+            .await
+            .unwrap();
+
+            for (suite, revision, seat, reason, clause) in [
+                (
+                    "repair",
+                    None,
+                    "ordinary",
+                    "missing-verdict-on-handed-off-head",
+                    "waits with branch review: fills a missing repair verdict",
+                ),
+                (
+                    "repair",
+                    Some("main"),
+                    "deferred",
+                    "not-a-node-head",
+                    "deferred: the revision does not name a node's head",
+                ),
+                (
+                    "unit",
+                    None,
+                    "deferred",
+                    "verdict-on-head",
+                    "deferred: the head already has a verdict",
+                ),
+            ] {
+                let mut payload = serde_json::json!({"suite": suite, "retry": true});
+                if let Some(revision) = revision {
+                    payload["revision"] = serde_json::json!(revision);
+                }
+                let reply = checks_write(&orch, RUN, payload, false).await;
+                let filed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+                let filed = &filed["applied"][0]["data"]["requests"][0];
+                let id = filed["id"].as_str().unwrap_or_else(|| panic!("{reply}"));
+                let record = await_recorded_request(&orch, id).await;
+                assert_eq!(record.seat.as_deref(), Some(seat));
+                assert_eq!(placed.try_recv().unwrap(), Some(seat == "deferred"));
+                assert_eq!(record.seat_reason.as_deref(), Some(reason), "{record:?}");
+                let page = read_uri(&orch, &record.uri("proj")).await;
+                assert!(
+                    page.contains(&format!("Placement seat: {clause}")),
+                    "{page}"
+                );
+            }
+
+            let mut handoff = spec("unit", answered.commit_sha.as_deref());
+            handoff.cadence = Some("handoff");
+            handoff.retry = true;
+            let handoff = file_check_request(&orch, handoff).await.unwrap();
+            let handoff = await_recorded_request(&orch, &handoff.id).await;
+            assert_eq!(placed.try_recv().unwrap(), Some(false));
+            assert_eq!((handoff.seat, handoff.seat_reason), (None, None));
+            executor.abort();
         },
     );
+}
+
+async fn await_recorded_request(orch: &Orchestrator, id: &str) -> CheckRequestRow {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let mut settlements = subscribe_settlements();
+        loop {
+            let current = row(orch, id).await;
+            if !current.is_open() {
+                assert_eq!(current.state, "recorded", "{current:?}");
+                return current;
+            }
+            settlements.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the fake executor records a verdict")
 }

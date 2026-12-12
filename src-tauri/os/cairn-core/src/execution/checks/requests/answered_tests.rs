@@ -369,7 +369,7 @@ async fn a_verdict_on_the_filers_later_head_tells_it_once() {
         "action:\"cancel\"",
     ] {
         assert!(
-            notices[0].contains(&expected),
+            notices[0].contains(expected),
             "{expected} missing from {}",
             notices[0]
         );

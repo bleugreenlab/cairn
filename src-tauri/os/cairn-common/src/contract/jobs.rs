@@ -75,7 +75,7 @@ const FILE_CHECK_REQUEST: MutationSpec = MutationSpec {
             "related (default) | full: on a branch revision the default runs the change's related selection, as its review lane does; full runs the whole suite. A revision its target already contains (main's) always runs the whole suite",
         ),
     ],
-    label: "file a check request (nothing is placed for you but the check, and it waits behind every other kind of work, so under load it can wait an hour or more; end your turn and its outcome wakes you when it settles, or stay in the turn with run waitFor on the request URI it returns)",
+    label: "file a check request (only the check is placed; missing verdicts on handed-off heads wait with branch review, while exploratory requests wait last and may take an hour or more; end your turn and its outcome wakes you when it settles, or stay in the turn with run waitFor on the request URI it returns)",
     example: "write({changes:[{target:\"cairn:~/checks\",mode:\"append\",payload:{suite:\"rust-lint\",revision:\"main\"}}]})",
 };
 

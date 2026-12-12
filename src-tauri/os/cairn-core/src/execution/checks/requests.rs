@@ -37,6 +37,7 @@ pub use crate::execution::selection::RequestedSelection;
 mod answered;
 mod delivery;
 mod planned;
+mod seat;
 mod supersession;
 pub use answered::reuse_note;
 pub(crate) use answered::{note_at_resolution, observation_recorded, NOT_PLACED_BOUND_MS};
@@ -70,7 +71,11 @@ pub(crate) const OPEN_STATES: &str = "('accepted','queued','granted','running')"
 const ROW_COLUMNS: &str = "id,project_id,suite,revision_spec,subject_job_id,selector_json,retry,consumer,
     requester_ref,requester_job_id,state,commit_sha,request_id,executor,diagnostic,held_by,held_at_ms,
     held_count,pinned_executor,waiting_to_learn,observation_id,outcome_json,evidence,cancel_requested_by,
-    accepted_at_ms,queued_at_ms,state_since_ms,updated_ms,publication_id,cadence,number,selection,filing_sha,queued_replacement_reason";
+    accepted_at_ms,queued_at_ms,state_since_ms,updated_ms,publication_id,cadence,number,selection,filing_sha,queued_replacement_reason,seat,seat_reason";
+
+// SELECTs that append extra fields start after the row decoder's last column.
+const SEAT_REASON_COLUMN: usize = 35;
+const ROW_COLUMN_COUNT: usize = SEAT_REASON_COLUMN + 1;
 
 /// This runner's identity on the rows it drives, the one the team admission
 /// authority leases ordinary work to.
@@ -118,6 +123,8 @@ pub struct CheckRequestRow {
     pub number: u64,
     /// How much of the suite it asked for.
     pub selection: RequestedSelection,
+    pub seat: Option<String>,
+    pub seat_reason: Option<String>,
 }
 
 impl CheckRequestRow {
@@ -157,6 +164,8 @@ impl CheckRequestRow {
             selection: RequestedSelection::from_stored(row.opt_text(31)?.as_deref()),
             filing_sha: row.opt_text(32)?,
             queued_replacement_reason: row.opt_text(33)?,
+            seat: row.opt_text(34)?,
+            seat_reason: row.opt_text(SEAT_REASON_COLUMN)?,
         })
     }
 
@@ -190,7 +199,21 @@ impl CheckRequestRow {
         crate::execution::checks_status::placement_reason_clauses(account)
             .into_iter()
             .map(str::to_string)
+            .chain(self.seat_clause())
             .collect()
+    }
+
+    /// The placement decision recorded for an explicitly requested check.
+    pub fn seat_clause(&self) -> Option<String> {
+        let reason = self.seat_reason.as_deref()?;
+        match self.seat.as_deref()? {
+            "ordinary" => Some(format!(
+                "waits with branch review: fills a missing {} verdict on the handed-off head",
+                self.suite
+            )),
+            "deferred" => Some(format!("deferred: {}", seat::SeatReason::explain(reason)?)),
+            _ => None,
+        }
     }
 
     /// The placement the request asked for, if any.
@@ -1512,6 +1535,7 @@ async fn drive_fresh(
         .await;
         return;
     };
+    let redrive = revision.is_none();
     let revision = match revision {
         Some(revision) => revision,
         None => match revision_for_redrive(orch, &row, &job_id).await {
@@ -1521,6 +1545,33 @@ async fn drive_fresh(
                 return;
             }
         },
+    };
+    let seat = if row.cadence.as_deref() == Some(REQUESTED_CADENCE) {
+        let decision = seat::requested_seat(orch, &row, &revision, redrive).await;
+        match db
+            .execute(
+                format!("UPDATE check_requests SET seat=?2,seat_reason=?3 WHERE id=?1 AND state IN {OPEN_STATES}"),
+                (id.to_string(), decision.seat_code(), decision.reason.code()),
+            )
+            .await
+        {
+            Ok(0) => return,
+            Ok(_) => decision.seat,
+            Err(error) => {
+                settle(
+                    orch,
+                    &db,
+                    &row,
+                    CheckRequestAnswer::Failed {
+                        error: format!("could not record check request placement seat: {error}"),
+                    },
+                )
+                .await;
+                return;
+            }
+        }
+    } else {
+        crate::fleet::seat::CheckSeat::Ordinary
     };
     let (progress, writer) = progress_writer(orch, db.clone(), id.to_string());
     let result = super::run_manual_configured_check_with_progress(
@@ -1539,7 +1590,7 @@ async fn drive_fresh(
                 // compares its own lane key's failures, so it always runs.
                 answer_from_record: !row.retry && row.cadence.as_deref() == Some("requested"),
             }),
-            deferred: row.cadence.as_deref() == Some(delivery::REQUESTED_CADENCE),
+            seat,
         },
         progress,
     )
@@ -2808,6 +2859,13 @@ pub async fn request_value(
 #[cfg(test)]
 #[path = "requests_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(in crate::execution) fn projected_seat_reason_for_test(
+    lane: crate::execution::checks_status::NodeCheckStatus,
+) -> &'static str {
+    seat::lane_reason(lane, None).code()
+}
 
 /// Fixtures these tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]

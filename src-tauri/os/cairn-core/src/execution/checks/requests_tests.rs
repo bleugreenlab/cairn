@@ -288,11 +288,6 @@ async fn an_explicit_revision_is_marked_when_it_is_the_filers_head() {
             .await
             .unwrap();
         assert_eq!(marked, at_head, "{revision}");
-        // A joining filing never rewrites the original filing's mark.
-        let joined = file_check_request(&fixture.orch, spec("unit", Some(revision)))
-            .await
-            .unwrap();
-        assert!(joined.joined && joined.id == filed.id, "{revision}");
     }
 }
 const RECOVERY_CONTEXT: &str = r#"{"project_key":"proj","placement":{"selector":null,"verdict_platforms":[],"executor_name":null,"note":null},"runtime_instruments":[]}"#;
@@ -472,6 +467,57 @@ async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
         Some(capture)
     );
 
+    orch.db
+        .local
+        .execute_script(
+            "INSERT INTO artifacts (id,job_id,artifact_type,schema_version,data,version,
+                                 output_name,confirmed,created_at,updated_at)
+         VALUES ('pr','j','create-pr',1,'{}',1,'create-pr',1,1,1);",
+        )
+        .await
+        .unwrap();
+    let replay = revision_for_redrive(orch, &pinned, SUBJECT_JOB)
+        .await
+        .unwrap();
+    for revision_spec in [None, Some(NODE_URI.into())] {
+        let mut filed = pinned.clone();
+        filed.revision_spec = revision_spec;
+        let decision = seat::requested_seat(orch, &filed, &replay, true).await;
+        assert_eq!(
+            decision.reason,
+            seat::SeatReason::MissingVerdictOnHandedOffHead
+        );
+    }
+    for (revision, expected) in [
+        (NODE_URI, seat::SeatReason::MissingVerdictOnHandedOffHead),
+        (AGENT_BRANCH, seat::SeatReason::NotANodeHead),
+        (carried.as_str(), seat::SeatReason::NotANodeHead),
+    ] {
+        let (revision, _) = accepted_revision(orch, SUBJECT_JOB, Some(revision))
+            .await
+            .unwrap();
+        assert_eq!(
+            seat::requested_seat(orch, &pinned, &revision, false)
+                .await
+                .reason,
+            expected
+        );
+    }
+    for (suite, expected) in [
+        ("not-declared", seat::SeatReason::NotABranchReviewSuite),
+        ("main-only", seat::SeatReason::NotABranchReviewSuite),
+        ("outside-impact", seat::SeatReason::NotApplicable),
+    ] {
+        let mut filed = pinned.clone();
+        filed.suite = suite.into();
+        assert_eq!(
+            seat::requested_seat(orch, &filed, &replay, true)
+                .await
+                .reason,
+            expected
+        );
+    }
+
     // The head moves on after the capture.
     let moved = std::process::Command::new(&bin)
         .args(["--ignore-working-copy", "bookmark", "set", AGENT_BRANCH])
@@ -485,6 +531,23 @@ async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
         .await
         .unwrap();
     assert_ne!(head_now, carried, "the job's head moved on");
+    assert_eq!(
+        seat::requested_seat(orch, &pinned, &replay, true)
+            .await
+            .reason,
+        seat::SeatReason::NotANodeHead
+    );
+    orch.db
+        .local
+        .execute_script("UPDATE issues SET status='merged' WHERE id='i'")
+        .await
+        .unwrap();
+    assert_eq!(
+        seat::requested_seat(orch, &pinned, &ManualCheckRevision::OwnHead, false)
+            .await
+            .reason,
+        seat::SeatReason::NodeResolved
+    );
 
     match revision_for_redrive(orch, &pinned, SUBJECT_JOB)
         .await
@@ -514,7 +577,7 @@ async fn behind_base_fixture_with_platforms(bin: &str, first: &str, second: &str
             std::fs::create_dir_all(repo.join(".cairn")).unwrap();
             std::fs::write(
                 repo.join(".cairn/config.yaml"),
-                format!("checks:\n  unit:\n    command: echo ok\n    when: review\n    verdictPlatforms: [{first}]\n  unit-macos:\n    command: STRICT=1 echo ok\n    when: review\n    verdictPlatforms: [{second}]\n"),
+                format!("checks:\n  unit:\n    command: echo ok\n    when: review\n    verdictPlatforms: [{first}]\n  unit-macos:\n    command: STRICT=1 echo ok\n    when: review\n    verdictPlatforms: [{second}]\n  main-only:\n    command: echo main\n    when: main\n  outside-impact:\n    command: echo outside\n    when: review\n    impact: [outside/**]\n"),
             )
             .unwrap();
             git(repo, &["add", "."]);

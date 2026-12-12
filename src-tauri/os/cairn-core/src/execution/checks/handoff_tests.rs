@@ -46,6 +46,8 @@ fn open_row(id: &str, suite: &str, commit: Option<&str>, state: &str) -> CheckRe
         commit_sha: commit.map(str::to_string),
         filing_sha: None,
         queued_replacement_reason: None,
+        seat: None,
+        seat_reason: None,
         request_id: None,
         executor: None,
         diagnostic: None,

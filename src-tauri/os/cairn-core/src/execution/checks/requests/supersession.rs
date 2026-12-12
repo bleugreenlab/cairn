@@ -132,8 +132,8 @@ async fn reconcile_inner(
             |row| {
                 Ok((
                     CheckRequestRow::from_row(row)?,
-                    row.opt_text(34)?,
-                    row.text(35)?,
+                    row.opt_text(ROW_COLUMN_COUNT)?,
+                    row.text(ROW_COLUMN_COUNT + 1)?,
                 ))
             },
         )

@@ -10,23 +10,25 @@
 //! A seat is runner-local and never crosses the wire, which is why it exists
 //! instead of another `CellPriority`: an older executor drops a frame carrying
 //! a variant it does not know, and aging would flatten the class within
-//! seconds anyway (tenet 1502, which supersedes 1444).
+//! seconds anyway (tenet 1502, which supersedes 1444). A `cairn:~/checks`
+//! request filling a missing branch verdict on a handed-off head sits with
+//! branch review (tenet 1530).
 
 use super::purpose::PurposeKey;
 
 /// How long a main-cadence lane past its freshness ceiling outranks, and how
-/// a deliberate one-off run yields, relative to every other kind of waiting
-/// work (tenet 1502).
+/// an exploratory one-off run yields, relative to every other kind of waiting
+/// work (tenet 1530).
 ///
 /// The order, earliest first: a main-cadence lane past its ceiling; branch
 /// review, handoff, write, interactive and every other kind of work; a
-/// main-cadence lane before its ceiling; a deliberate one-off check run. A
+/// main-cadence lane before its ceiling; an exploratory one-off check run. A
 /// lower tier still takes any room that fits when nothing above it is offered
 /// that room.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Seat {
-    /// A deliberate one-off run (`cairn check run`, a `cairn:~/checks`
-    /// request): behind every other kind of waiting work, never aged past it,
+    /// An exploratory one-off run (tenet 1530): behind every other kind
+    /// of waiting work, never aged past it,
     /// and never holding room another tier's work waits for.
     Deferred,
     /// Branch review, handoff, write, interactive and every other kind of
@@ -162,7 +164,8 @@ pub enum CheckSeat {
     /// Branch review, handoff, carried, write and planning lanes.
     #[default]
     Ordinary,
-    /// A deliberate one-off request (`cadence: requested`). An execution
+    /// An exploratory request, not a missing-verdict repair on a handed-off
+    /// head (tenet 1530). An execution
     /// is deferred only while every request it answers is one of these
     /// ([`Seat::of_all`]).
     Deferred,

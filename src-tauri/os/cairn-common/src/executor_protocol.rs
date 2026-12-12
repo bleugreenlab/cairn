@@ -11470,6 +11470,11 @@ pub struct LearnedResourceEstimate {
 /// A parked multi-item call cannot be replayed without the ID. No existing
 /// field changes meaning.
 ///
+/// Tenet 1530 changes only how the runner ranks waiting requests. A request
+/// filling a missing verdict on a handed-off head uses the existing ordinary
+/// seat before the runner sends its offer. Older executors receive the same
+/// offer, claim and grant fields and apply the same admission rules.
+///
 /// Version 200 (cairn/9095) withholds the operator's signed-in logins from
 /// fenced runs and measures it. An executor at this version denies a fenced
 /// spawn's profile the login files of

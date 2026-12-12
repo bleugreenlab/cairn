@@ -135,6 +135,9 @@ fn render(project: &str, row: &CheckRequestRow, value: &serde_json::Value) -> St
         lines.push(format!("- Pinned to: {}", executor_link(machine)));
     }
     lines.push(format!("- Filed: {}", clock(row.accepted_at_ms)));
+    if let Some(seat) = row.seat_clause() {
+        lines.push(format!("- Placement seat: {seat}"));
+    }
     if row.is_open() {
         lines.push(format!("- State: {}", requests::detail_standing(row)));
         if let Some(machine) = row.executor.as_deref().filter(|_| row.state == "running") {

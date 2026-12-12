@@ -7540,6 +7540,11 @@ mod moved_wave_projection_tests {
             .find(|status| status.name == "rust-lint")
             .unwrap();
         assert_eq!(rust_lint.failure_names, ["src-tauri/a.rs rule"]);
+        assert_eq!(
+            crate::execution::checks::requests::projected_seat_reason_for_test(rust_lint.clone()),
+            "verdict-on-head",
+            "a newly judged lint result does not need a promoted repair"
+        );
         // Judging derives the lane's verdict at read time; the recorded rows
         // stay the runs' own evidence, so the next base set judges the
         // measurement again rather than a judgment.

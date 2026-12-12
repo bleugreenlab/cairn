@@ -634,7 +634,7 @@ struct Site {
 const SITES: &[Site] = &[
     Site {
         file: "cairn-core/src/execution/checks/requests.rs",
-        function: "accept_with_context",
+        function: "accept_row",
         noted: Noted::Here,
     },
     Site {

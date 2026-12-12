@@ -610,7 +610,7 @@ impl Dispatcher {
     }
 
     /// The seat and reserve-from instant `entry_id` is ranked and entitled by.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn seat_of(&self, entry_id: &str) -> Option<(Seat, u64)> {
         self.entries
             .get(entry_id)
@@ -3661,6 +3661,49 @@ mod tests {
         assert_eq!(assigned_to(&joined), [("e0", "b")], "never on a");
         d.decline("e0", "b", 1, now, &mut yes());
         assert!(d.stranded(now).is_empty());
+    }
+
+    #[test]
+    fn a_promoted_request_can_hold_and_runs_in_executor_order_with_review() {
+        let now = 6 * HOUR;
+        let big = need(16, 40);
+        let mut exploratory = waiting(0, &["a"], &need(4, 8));
+        exploratory.seat = Seat::Deferred;
+        let promoted = waiting(1, &["a"], &big);
+        let mut d = Dispatcher::default();
+        d.attach("a", 1);
+        d.set_room("a", 1, 1, busy(32, 64), now, &mut yes());
+        assert!(d.enqueue(exploratory.clone(), now, &mut yes()).assigned[0].reserve);
+        d.decline("e0", "a", 1, now, &mut yes());
+
+        let effects = d.enqueue(promoted.clone(), now, &mut yes());
+        assert_eq!(effects.released, [("e0".into(), "a".into(), 1)]);
+        assert_eq!(assigned_to(&effects), [("e1", "a")]);
+        assert!(effects.assigned[0].reserve);
+        d.decline("e1", "a", 1, now, &mut yes());
+        let mut small_room = room(32, 64);
+        small_room.cores.committed = 24;
+        let partial = d.set_room("a", 1, 2, small_room, now, &mut yes());
+        assert_eq!(offered(&partial), ["e0"]);
+
+        for review_is_older in [false, true] {
+            let now = HOUR;
+            let mut d = Dispatcher::default();
+            d.attach("a", 1);
+            d.set_room("a", 1, 1, busy(32, 64), now, &mut yes());
+            d.enqueue(exploratory.clone(), now, &mut yes());
+            d.enqueue(promoted.clone(), now, &mut yes());
+            let mut review = waiting(2, &["a"], &big);
+            if review_is_older {
+                review.queued_at_unix_ms = 0;
+            }
+            d.enqueue(review, now, &mut yes());
+            let freed = d.set_room("a", 1, 2, room(32, 64), now, &mut yes());
+            assert_eq!(
+                offered(&freed).first(),
+                Some(&if review_is_older { "e2" } else { "e1" })
+            );
+        }
     }
 
     /// A refusal stands while the machine announces the figures it was given

@@ -960,7 +960,7 @@ async fn lane_snapshot_for_job(
 /// wait on this read. Chosen above the slowest read the orchestrator logged
 /// over eight days (16.4 s of 4,152; p99 4.0 s), so a bound that fires is a
 /// stuck projection rather than a slow one.
-const LANE_SNAPSHOT_BOUND: std::time::Duration = std::time::Duration::from_secs(20);
+pub(crate) const LANE_SNAPSHOT_BOUND: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// `head` as an unread reason names it.
 fn head_label(head: Option<&str>) -> String {
@@ -1089,7 +1089,7 @@ fn lane_on_merged_head<'a>(
 /// Why `status` holds no verdict of the branch's own, and whether its red or
 /// non-verdict is main's. `planned` says the in-flight review wave planned the
 /// lane, which is what tells a queued lane from one that never ran.
-fn classify_lane(
+pub(crate) fn classify_lane(
     status: &crate::execution::checks_status::NodeCheckStatus,
     planned: bool,
 ) -> (Option<NoVerdict>, Option<MainOwn>) {
