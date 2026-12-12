@@ -158,6 +158,12 @@ async fn every_selection_and_delete_seeks() {
         !plan.iter().any(|line| crate::storage::plan_has_sort(line)),
         "{plan:#?}"
     );
+    assert_seeks(&db, SEARCH_READ_WALK, 2, "idx_search_reads_created").await;
+    let plan = query_plan(&db, SEARCH_READ_WALK, 2).await;
+    assert!(
+        !plan.iter().any(|line| crate::storage::plan_has_sort(line)),
+        "{plan:#?}"
+    );
     for walk in [SETTLED_WAIT_WALK, UNSTAMPED_WAIT_WALK] {
         assert_seeks(&db, walk, 3, "idx_agent_waits_settled").await;
         let plan = query_plan(&db, walk, 3).await;
@@ -1733,6 +1739,41 @@ async fn object_grant_events_go_after_fourteen_days_in_pages() {
     );
 }
 
+/// `count` search read rows with `hits` = 1..=count, all written at `at`
+/// (unix seconds; the column is milliseconds).
+async fn insert_search_reads(db: &LocalDb, count: usize, at: i64) {
+    db.execute_script(format!(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {count})
+         INSERT INTO search_reads (created_at, scope_kind, mode, total_ms, cold,
+                                   background_in_flight, hits)
+         SELECT {}, 'project', 'lexical', 70, 0, 0, i FROM n",
+        at * 1_000
+    ))
+    .await
+    .unwrap();
+}
+
+/// Search read rows go after 30 days, in pages of at most [`PAGE_ROWS`]; a
+/// row a second inside the window stays.
+#[tokio::test]
+async fn search_reads_go_after_thirty_days_in_pages() {
+    let (_temp, db) = private_db().await;
+    let expired = PAGE_ROWS * 2 + 7;
+    insert_search_reads(&db, expired, NOW - SEARCH_READ_AGE_S - 1).await;
+    insert_search_reads(&db, 3, NOW - SEARCH_READ_AGE_S + 1).await;
+    let report = run(&db, UNBOUNDED, &[Eviction::SearchReads]).await;
+    let rule = &report.rules[0];
+    assert!(rule.error.is_none(), "{report}");
+    assert_eq!(rule.rows, expired, "{report}");
+    assert_eq!(rule.pages, 3, "{report}");
+    assert_eq!(rule.max_page_rows, PAGE_ROWS, "{report}");
+    let kept: i64 = db
+        .query_one("SELECT count(*) FROM search_reads", (), |row| row.i64(0))
+        .await
+        .unwrap();
+    assert_eq!(kept, 3);
+}
+
 #[tokio::test]
 async fn run_queue_rows_go_an_hour_after_their_execution_settles() {
     let (_temp, db) = private_db().await;
@@ -3075,6 +3116,7 @@ async fn seed_past_age(db: &LocalDb, eviction: Eviction) {
             .unwrap();
         }
         Eviction::ObjectGrantEvents => insert_grant_events(db, "old", 1, NOW - 15 * DAY_S).await,
+        Eviction::SearchReads => insert_search_reads(db, 1, days(31)).await,
         Eviction::ResolvedNotifications => db
             .execute(
                 "INSERT INTO operator_notifications (kind, source_id, project_id, at, cause_open, resolved_at)

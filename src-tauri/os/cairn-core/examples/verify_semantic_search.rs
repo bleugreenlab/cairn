@@ -128,7 +128,14 @@ async fn main() {
         println!("=== {query} ===");
         let started = std::time::Instant::now();
         let Some(scored) = semantic
-            .rank_turns(embedder.as_ref(), &db, None, query, Some(15))
+            .rank_turns(
+                embedder.as_ref(),
+                &db,
+                None,
+                query,
+                Some(15),
+                &mut Default::default(),
+            )
             .await
         else {
             println!("  (no semantic match)\n");

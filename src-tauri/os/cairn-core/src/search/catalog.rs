@@ -520,6 +520,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "ref_store_maintenance",
             "ref_store_samples",
             "replay_comparisons",
+            "search_reads",
             "replay_cost_samples",
             "replay_timeout_blockers",
             "request_attempt_carries",

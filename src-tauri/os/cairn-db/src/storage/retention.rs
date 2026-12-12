@@ -297,6 +297,10 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // Authorization evidence, but evicted at 14 days rather than kept like
     // `authorization_events`: a grant lives ten minutes.
     evict("object_grant_events", Eviction::ObjectGrantEvents).budget(256),
+    // Ranked search telemetry (cairn/9031): a narrow row per search read, so
+    // its size follows search traffic. Kept 30 days, enough for a week's
+    // percentiles and the success windows read from it.
+    evict("search_reads", Eviction::SearchReads).budget(64),
     // An issue's success criteria (cairn/8651): a handful per issue, each
     // carrying its baseline and verdict as numbers, kept for the life of the
     // issue with no eviction, so calibration can be read over all of them.
@@ -1006,6 +1010,8 @@ const RESOLVED_NOTIFICATION_AGE_S: i64 = 7 * DAY_S;
 pub const METRIC_READING_AGE_S: i64 = 365 * DAY_S;
 /// An object grant journal row is kept for two weeks of `occurred_at`.
 pub const OBJECT_GRANT_EVENT_AGE_S: i64 = 14 * DAY_S;
+/// A search read row is kept for 30 days of `created_at`.
+pub const SEARCH_READ_AGE_S: i64 = 30 * DAY_S;
 /// An ad-hoc compile identity not run for this long is forgotten: its next
 /// run stands on its class prior again and measures itself once.
 const AD_HOC_PROFILE_AGE_S: i64 = 30 * DAY_S;
@@ -1142,6 +1148,11 @@ pub(crate) const METRIC_READING_WALK: &str = "SELECT id FROM metric_readings \
 /// the `occurred_at` index alone (it carries the rowid).
 pub(crate) const OBJECT_GRANT_EVENT_WALK: &str = "SELECT id FROM object_grant_events \
      WHERE occurred_at < ?1 ORDER BY occurred_at LIMIT ?2";
+
+/// Search read rows written before the cutoff, oldest first, read from the
+/// `created_at` index alone (it carries the rowid).
+pub(crate) const SEARCH_READ_WALK: &str = "SELECT id FROM search_reads \
+     WHERE created_at < ?1 ORDER BY created_at LIMIT ?2";
 
 /// Ad-hoc identities' profiles last updated before the cutoff, as a seek on
 /// the primary key's `(identity_version, command_identity)` prefix.
@@ -1311,6 +1322,8 @@ pub enum Eviction {
     /// `object_grant_events` rows that occurred more than
     /// [`OBJECT_GRANT_EVENT_AGE_S`] ago, every kind alike.
     ObjectGrantEvents,
+    /// `search_reads` rows written more than [`SEARCH_READ_AGE_S`] ago.
+    SearchReads,
     /// `run_queue` rows whose execution, in this database, stopped being live
     /// (superseded, withdrawn, or its issue merged or closed) more than an hour
     /// ago. The queue drops these itself; this rule is the bound when no pass
@@ -1367,7 +1380,7 @@ pub enum Eviction {
 impl Eviction {
     /// The initial order before budget-driven rotation. Watchdog evidence gets
     /// the first runtime turn rather than waiting behind payload-heavy journals.
-    pub const ALL: [Eviction; 23] = [
+    pub const ALL: [Eviction; 24] = [
         Eviction::WatchdogLifecycle,
         Eviction::DoneOutbox,
         Eviction::TerminalStreams,
@@ -1381,6 +1394,7 @@ impl Eviction {
         Eviction::ResolvedNotifications,
         Eviction::OldMetricReadings,
         Eviction::ObjectGrantEvents,
+        Eviction::SearchReads,
         Eviction::FinishedRunQueueEntries,
         Eviction::GoneResolutionCleanups,
         Eviction::EndedPinMoves,
@@ -1408,6 +1422,7 @@ impl Eviction {
             Eviction::ResolvedNotifications => "resolved_notifications",
             Eviction::OldMetricReadings => "old_metric_readings",
             Eviction::ObjectGrantEvents => "object_grant_events",
+            Eviction::SearchReads => "search_reads",
             Eviction::FinishedRunQueueEntries => "finished_run_queue_entries",
             Eviction::GoneResolutionCleanups => "gone_resolution_cleanups",
             Eviction::EndedPinMoves => "ended_pin_moves",
@@ -1441,6 +1456,7 @@ impl Eviction {
             Eviction::ResolvedNotifications => &["operator_notifications"],
             Eviction::OldMetricReadings => &["metric_readings"],
             Eviction::ObjectGrantEvents => &["object_grant_events"],
+            Eviction::SearchReads => &["search_reads"],
             Eviction::FinishedRunQueueEntries => &["run_queue"],
             Eviction::GoneResolutionCleanups => &["resolution_cleanups"],
             Eviction::EndedPinMoves => &["inference_pin_moves"],
@@ -1578,6 +1594,7 @@ impl Eviction {
             Eviction::ResolvedNotifications => select_resolved_notifications(db, now).await?,
             Eviction::OldMetricReadings => select_old_metric_readings(db, now).await?,
             Eviction::ObjectGrantEvents => select_old_object_grant_events(db, now).await?,
+            Eviction::SearchReads => select_old_search_reads(db, now).await?,
             Eviction::FinishedRunQueueEntries => {
                 let cutoff = now - FINISHED_RUN_QUEUE_AGE_S;
                 select_flagged(db, "run_queue", RUN_QUEUE_WALK, cutoff, cursor).await?
@@ -2516,6 +2533,21 @@ async fn select_old_object_grant_events(db: &LocalDb, now: i64) -> DbResult<Sele
     Ok(Selection {
         done: rowids.len() < PAGE_ROWS,
         deletes: vec![("object_grant_events", rowids)],
+        ..Selection::default()
+    })
+}
+
+/// `now` is seconds; `search_reads.created_at` is milliseconds.
+async fn select_old_search_reads(db: &LocalDb, now: i64) -> DbResult<Selection> {
+    let cutoff_ms = (now - SEARCH_READ_AGE_S).saturating_mul(1_000);
+    let rowids = db
+        .query_all(SEARCH_READ_WALK, (cutoff_ms, PAGE_ROWS as i64), |row| {
+            row.i64(0)
+        })
+        .await?;
+    Ok(Selection {
+        done: rowids.len() < PAGE_ROWS,
+        deletes: vec![("search_reads", rowids)],
         ..Selection::default()
     })
 }

@@ -212,6 +212,12 @@ pub trait Embed: Send + Sync {
     fn space(&self) -> Option<EmbedSpace>;
     /// Whether a request would be sent now: configured, and not paused.
     fn ready(&self) -> bool;
+    /// Whether a background request is in flight now. Search records it
+    /// beside a query's timing, to tell a query queued behind background work
+    /// on the provider from a slow provider.
+    fn background_in_flight(&self) -> bool {
+        false
+    }
     fn health(&self) -> EmbedHealth;
     /// Forget any outage: the selection changed, so the old provider's
     /// failures say nothing about the new one.
@@ -651,6 +657,10 @@ impl Embed for FacetEmbedder {
 
     fn ready(&self) -> bool {
         self.source.configured() && self.gate.closed_until(SystemTime::now()).is_none()
+    }
+
+    fn background_in_flight(&self) -> bool {
+        self.gate.lanes.borrow().background
     }
 
     fn health(&self) -> EmbedHealth {

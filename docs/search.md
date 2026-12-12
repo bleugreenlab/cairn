@@ -652,6 +652,35 @@ background sweep can afford and a person typing cannot). When it returns nothing
 untouched rather than passed through a degenerate one-list fusion, which is what
 makes the offline case identical to text search rather than merely similar.
 
+The caller sees no difference, but the decline is not lost: the lane names
+why it gave nothing (`Decline` in `embeddings::turns`: unconfigured, paused,
+slow, no vectors in scope, no positively similar turn, or failed), and the
+read's timing record keeps it.
+
+### Measuring latency by phase
+
+Every ranked read of a search resource writes one `search_reads` row
+(`search::reads`): its scope kind, whether it was lexical or blended, the
+milliseconds of each phase it reached (text lane, the wait before the query
+embed, the embed, the resident vectors, the scan, resolving hits, fusion, and
+the total), whether its vector read was cold, whether a background embedding
+request was in flight when the query was sent, the lane's decline if any, and
+how many places it ranked. A phase the read never reached is NULL. The row
+names no project and holds no query text, so it says how long search takes and
+never what anyone searched for. Its `caller` is an opaque handle on the reading
+run (a truncated SHA-256 of the run id), enough to tell one caller's reads from
+another's without naming the run. The write is spawned off the read's path: a
+failed write costs a log line, never a search. Rows are evicted after 30 days.
+
+`bench/search-latency/run.ts` reads the evaluation set through the running app
+at each query's own scope and at workspace scope, lexical and blended, warm and
+after the vector cache has lapsed. It runs from an agent shell and reads one at
+a time, so its rows are exactly those under its own caller, in order; a count
+or shape that does not line up fails the run rather than being guessed at. It
+prints p50 and p90 per phase, split by whether each blended read's vectors were
+cold, warm, or never read, and fails when a scope has no cold or warm blended
+sample.
+
 ## Addressing a result
 
 A result's URI is the whole point, so the coordinates are resolved rather than

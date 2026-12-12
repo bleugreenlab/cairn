@@ -28,6 +28,7 @@ pub mod catalog;
 #[cfg(test)]
 mod eval;
 pub(crate) mod grant;
+mod reads;
 pub mod resource;
 mod sql;
 
@@ -36,7 +37,7 @@ pub(crate) fn validate_sql(sql: &str) -> Result<(), String> {
     sql::validate(sql)
 }
 
-use crate::embeddings::turns::{turn_excerpts, SemanticSearch};
+use crate::embeddings::turns::{elapsed_ms, turn_excerpts, Decline, LaneTiming, SemanticSearch};
 use crate::models::{SearchContentType, SearchFilters, SearchResult};
 use crate::resource_support::paging::ReadLimits;
 use crate::storage::{DbError, LocalDb, RowExt, SearchIndex, SearchIndexHit};
@@ -47,7 +48,9 @@ use cairn_uri::{
     build_node_chat_uri, build_project_messages_uri, build_project_uri, build_task_artifact_uri,
     build_task_chat_turn_uri, build_task_chat_uri,
 };
+use reads::SearchTiming;
 use std::collections::HashMap;
+use std::time::Instant;
 
 /// A model-facing search's page when it names no `limit`.
 const DEFAULT_LIMIT: usize = 50;
@@ -246,6 +249,7 @@ pub async fn search_content_across(
             limits,
             lane,
             Some(&projects),
+            &mut SearchTiming::starting_at(Instant::now()),
         )
         .await
     }
@@ -282,9 +286,22 @@ pub async fn search_content(
     limits: ReadLimits,
     semantic: Option<SemanticLane<'_>>,
 ) -> Result<Vec<SearchResult>, String> {
-    search_content_scoped(db, index, query, filters, limits, semantic, None).await
+    search_content_scoped(
+        db,
+        index,
+        query,
+        filters,
+        limits,
+        semantic,
+        None,
+        &mut SearchTiming::starting_at(Instant::now()),
+    )
+    .await
 }
 
+/// [`search_content`] within `projects` when given, recording each phase's
+/// time in `timing`.
+#[allow(clippy::too_many_arguments)]
 async fn search_content_scoped(
     db: &LocalDb,
     index: &SearchIndex,
@@ -293,6 +310,7 @@ async fn search_content_scoped(
     limits: ReadLimits,
     semantic: Option<SemanticLane<'_>>,
     projects: Option<&[String]>,
+    timing: &mut SearchTiming,
 ) -> Result<Vec<SearchResult>, String> {
     // The background drain keeps the index current; a search never waits on
     // the index's operation gate.
@@ -304,11 +322,13 @@ async fn search_content_scoped(
         ..filters.clone()
     };
 
+    let lexical_started = Instant::now();
     let hits = match projects {
         Some(projects) => index.search_in_projects(query, Some(candidates), projects),
         None => index.search(query, Some(candidates)),
     }
     .map_err(|error| format!("Search failed: {error}"))?;
+    timing.lexical_ms = Some(elapsed_ms(lexical_started));
 
     // The semantic lane runs only when the text index found SOMETHING, and
     // only when transcripts are in scope at all.
@@ -324,7 +344,11 @@ async fn search_content_scoped(
     // then the honest answer, and it is the answer search already gave.
     let mut vector_hits = match semantic {
         Some(lane) if semantic_applies(&filters) && !hits.is_empty() => {
-            semantic_hits(db, &lane, query, &filters, depth).await
+            semantic_hits(db, &lane, query, &filters, depth, timing).await
+        }
+        Some(_) if !semantic_applies(&filters) => {
+            timing.decline = Some(reads::FILTERED);
+            Vec::new()
         }
         _ => Vec::new(),
     };
@@ -335,16 +359,20 @@ async fn search_content_scoped(
     if let Some(thread_id) = filters.thread_id.as_deref() {
         vector_hits = within_thread(index, vector_hits, thread_id).await;
     }
+    let fuse_started = Instant::now();
     let enrichment = Enrichment::load(db, &hits, &vector_hits).await?;
     let mut text_lane = enrichment.rank(hits);
-    if vector_hits.is_empty() {
+    let places = if vector_hits.is_empty() {
         // Nothing to fuse. Returning the text lane untouched — rather than
         // running a degenerate one-list fusion — is what makes the offline case
         // byte-identical to full-text search rather than merely similar.
         truncate_to(&mut text_lane, limit);
-        return Ok(text_lane);
-    }
-    Ok(fuse(text_lane, enrichment.rank(vector_hits), limit))
+        text_lane
+    } else {
+        fuse(text_lane, enrichment.rank(vector_hits), limit)
+    };
+    timing.fuse_ms = Some(elapsed_ms(fuse_started));
+    Ok(places)
 }
 
 /// The semantic hits that belong to `thread_id`. A turn's coordinates carry no
@@ -374,8 +402,9 @@ async fn within_thread(
 /// The semantic lane's contribution: transcript hits retrieved by vector
 /// similarity, in the shape the text index produces.
 ///
-/// Every failure is silent and total. An empty result means search answers from
-/// the text index alone, which is the lane's whole contract.
+/// Every failure is total, and the caller sees none: an empty result means
+/// search answers from the text index alone, which is the lane's whole
+/// contract. Why it was empty, when the lane can tell, goes to `timing`.
 ///
 /// `limit` is the text lane's candidate depth; `None` takes every turn the
 /// query is positively similar to.
@@ -385,8 +414,10 @@ async fn semantic_hits(
     query: &str,
     filters: &SearchFilters,
     limit: Option<usize>,
+    timing: &mut SearchTiming,
 ) -> Vec<SearchIndexHit> {
-    let Some(scored) = lane
+    let mut lane_timing = LaneTiming::default();
+    let scored = lane
         .search
         .rank_turns(
             lane.embedder,
@@ -394,21 +425,27 @@ async fn semantic_hits(
             filters.project_id.as_deref(),
             query,
             limit,
+            &mut lane_timing,
         )
-        .await
-    else {
+        .await;
+    timing.absorb(&lane_timing);
+    let Some(scored) = scored else {
         return Vec::new();
     };
 
+    let resolve_started = Instant::now();
     let turn_ids: Vec<String> = scored.iter().map(|turn| turn.turn_id.clone()).collect();
     let coordinates = match load_turn_coordinates(db, &turn_ids).await {
         Ok(coordinates) => coordinates,
         Err(error) => {
             log::debug!("semantic search: resolving turn coordinates failed: {error}");
+            timing.resolve_ms = Some(elapsed_ms(resolve_started));
+            timing.decline = Some(Decline::Failed.as_str());
             return Vec::new();
         }
     };
     let excerpts = turn_excerpts(db, &turn_ids, EXCERPT_CHARS).await;
+    timing.resolve_ms = Some(elapsed_ms(resolve_started));
 
     scored
         .into_iter()

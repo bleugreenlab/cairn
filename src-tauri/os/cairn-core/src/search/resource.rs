@@ -20,7 +20,9 @@ use cairn_db::turso::Value;
 use cairn_uri::{build_project_uri, build_thread_uri, parse_uri, CairnResource, NodeAddress};
 
 use super::grant::{self, SearchGrant};
+use super::reads::{self, Mode, SearchRead, SearchTiming};
 use super::{candidate_limit, merge_adjacent_turns, SemanticLane, SPAN_ACCRUAL};
+use crate::embeddings::turns::elapsed_ms;
 use crate::mcp::types::McpCallbackRequest;
 use crate::models::{SearchContentType, SearchFilters, SearchResult};
 use crate::orchestrator::Orchestrator;
@@ -76,6 +78,19 @@ pub(super) struct Scope {
 }
 
 impl Scope {
+    /// What kind of scope this is, as `search_reads.scope_kind` records it.
+    pub(super) fn kind(&self) -> &'static str {
+        if self.thread_id.is_some() {
+            "thread"
+        } else if self.issue.is_some() {
+            "issue"
+        } else if self.project.is_some() {
+            "project"
+        } else {
+            "workspace"
+        }
+    }
+
     /// The scope as a predicate over `search_documents` aliased `alias`. A
     /// thread or issue scope takes a document filed under it as its own or as
     /// one of its parties' (`search_document_parties`), each half seeking its
@@ -912,6 +927,7 @@ async fn newest_by_key(
 
 /// The fused lanes' places (the text lane alone when `lane` is `None` or
 /// cannot answer), with each artifact's provenance as [`lexical`] gives it.
+#[allow(clippy::too_many_arguments)]
 async fn fused_places(
     db: &LocalDb,
     index: &SearchIndex,
@@ -920,6 +936,7 @@ async fn fused_places(
     limits: ReadLimits,
     lane: Option<SemanticLane<'_>>,
     projects: &[String],
+    timing: &mut SearchTiming,
 ) -> Result<Vec<Place>, String> {
     let results = super::search_content_scoped(
         db,
@@ -929,6 +946,7 @@ async fn fused_places(
         limits,
         lane,
         Some(projects),
+        timing,
     )
     .await?;
     let keys: Vec<String> = results
@@ -998,6 +1016,7 @@ async fn ranked(
     filters.exclude_keys = super::asking_turn_keys(orch, request).await;
 
     let mut rule = None;
+    let mut timing = SearchTiming::starting_at(started);
     let places = if semantic {
         filters.limit = wanted;
         let embedder = orch.embedder();
@@ -1014,12 +1033,15 @@ async fn ranked(
             limits,
             Some(lane),
             &scope.project_ids,
+            &mut timing,
         )
         .await?
     } else {
         filters.limit = candidate_limit(&filters, wanted, limits);
+        let lexical_started = Instant::now();
         let names = Names::load(db).await?;
         let lexical = lexical(index, &names, query, filters, &scope.project_ids).await?;
+        timing.lexical_ms = Some(elapsed_ms(lexical_started));
         rule = matching_rule(&lexical.terms, &lexical.places);
         lexical.places
     };
@@ -1036,6 +1058,22 @@ async fn ranked(
         semantic,
         rule.as_deref(),
         started,
+    );
+    reads::record(
+        orch.db.local.clone(),
+        SearchRead {
+            created_at: reads::now_ms(),
+            scope_kind: scope.kind(),
+            mode: if semantic {
+                Mode::Blended
+            } else {
+                Mode::Lexical
+            },
+            total_ms: timing.total_ms(),
+            hits: places.len(),
+            caller: reads::caller_of(request.run_id.as_deref()),
+            timing,
+        },
     );
     Ok(RecordPage {
         body,
@@ -1297,6 +1335,7 @@ mod local_time_tests {
                 ReadLimits::Whole,
                 None,
                 &projects,
+                &mut SearchTiming::starting_at(Instant::now()),
             )
             .await
             .unwrap();
@@ -1305,6 +1344,99 @@ mod local_time_tests {
             assert_eq!(shape(text), expected, "{query}: text path");
             assert_eq!(shape(fused), expected, "{query}: fused path");
         }
+    }
+
+    /// A ranked read records one `search_reads` row, under its caller, with
+    /// the phases it reached; when that write fails, the read still answers.
+    #[tokio::test]
+    async fn a_ranked_read_records_its_phases_and_survives_a_failed_record() {
+        use crate::db::DbState;
+        use crate::services::testing::TestServicesBuilder;
+        use std::sync::Arc;
+
+        let config = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_migrated_for_test(config.path().join("search-reads.db"))
+            .await
+            .unwrap();
+        db.execute_script(
+            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('w', 'W', 1, 1);
+             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES ('pa', 'w', 'A', 'a', '/tmp/a', 1, 1);
+             INSERT INTO issues(id, project_id, number, title, created_at, updated_at)
+               VALUES ('issue-a', 'pa', 7, 'quill feathers', 1, 1);",
+        )
+        .await
+        .unwrap();
+        let index = SearchIndex::open_or_create(config.path().join("index")).unwrap();
+        index.rebuild(&db).await.unwrap();
+        let db = Arc::new(db);
+        let orch = Orchestrator::builder(
+            Arc::new(DbState::new(db.clone(), Arc::new(index))),
+            Arc::new(TestServicesBuilder::new().build()),
+            config.path().to_path_buf(),
+            crate::resource_support::testing::port(),
+        )
+        .build();
+        let request = McpCallbackRequest {
+            cwd: "/tmp".to_string(),
+            run_id: Some("run-bench".to_string()),
+            tool: "read".to_string(),
+            payload: serde_json::Value::Null,
+            tool_use_id: None,
+            callback_id: None,
+            thread_id: None,
+            answer_bound_ms: None,
+            origin: None,
+        };
+        let resource = CairnResource::ProjectSearch {
+            project: "a".to_string(),
+        };
+        let params = [QueryParam {
+            key: "q".to_string(),
+            value: "quill".to_string(),
+        }];
+
+        let read = page(&orch, &request, &resource, &params).await.unwrap();
+        assert!(read.body.contains("cairn://p/a/7"), "{}", read.body);
+        let mut recorded = Vec::new();
+        for _ in 0..200 {
+            recorded = db
+                .query_all(
+                    "SELECT scope_kind, mode, lexical_ms IS NOT NULL, embed_ms, total_ms, hits, \
+                     caller FROM search_reads",
+                    (),
+                    |row| {
+                        Ok((
+                            row.text(0)?,
+                            row.text(1)?,
+                            row.i64(2)?,
+                            row.opt_i64(3)?,
+                            row.i64(4)?,
+                            row.i64(5)?,
+                            row.opt_text(6)?,
+                        ))
+                    },
+                )
+                .await
+                .unwrap();
+            if !recorded.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let [(scope_kind, mode, lexical, embed_ms, total_ms, hits, caller)] = &recorded[..] else {
+            panic!("one row per read: {recorded:?}");
+        };
+        assert_eq!((scope_kind.as_str(), mode.as_str()), ("project", "lexical"));
+        assert_eq!(*lexical, 1, "the text lane's phase is recorded");
+        assert_eq!(*embed_ms, None, "a lexical read never embeds");
+        assert!(*total_ms >= 0);
+        assert_eq!(*hits, 1);
+        assert_eq!(caller, &reads::caller_of(Some("run-bench")));
+
+        db.execute_batch("DROP TABLE search_reads").await.unwrap();
+        let read = page(&orch, &request, &resource, &params).await.unwrap();
+        assert!(read.body.contains("cairn://p/a/7"), "{}", read.body);
     }
 
     #[test]
