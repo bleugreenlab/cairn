@@ -1418,9 +1418,8 @@ fn row_in(phases: &[(&str, bool)], outcome: Option<&str>) -> RebuildRecord {
     .unwrap()
 }
 
-/// Every phase the ledger accepts (which `rebuilds::tests` holds equal to
-/// what the actor journals) is counted while it is the attempt's open phase:
-/// a phase newly valid there cannot drop the rebuild out of Fleet. Only the
+/// Every phase the ledger accepts, including retired phases from older actors,
+/// is counted while it is the attempt's open phase. Only the
 /// two cargo phases are compile work; this list is spelled out so the cargo
 /// set cannot grow without this test changing.
 #[test]
@@ -1431,7 +1430,10 @@ fn every_phase_the_ledger_accepts_is_adopted_while_open_and_only_cargo_compiles(
             "cargo phase {cargo} must be one the ledger accepts"
         );
     }
-    for &phase in super::super::REBUILD_PHASES {
+    for &phase in super::super::REBUILD_PHASES
+        .iter()
+        .chain(super::super::RETIRED_REBUILD_PHASES)
+    {
         let desired = desired_adoption(
             &running_actor(7),
             &[row_in(&[("free-space", true), (phase, false)], None)],

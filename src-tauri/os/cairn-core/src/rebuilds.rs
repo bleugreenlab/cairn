@@ -304,10 +304,7 @@ fn identifier(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-/// The phases `scripts/rebuild.ts` journals, in the order it runs them. Closed
-/// on purpose: a journal naming any other phase is refused, so the actor's list
-/// and this one are held together by
-/// `tests::the_actor_journals_exactly_the_phases_the_ledger_accepts`.
+/// The phases `scripts/rebuild.ts` journals, in the order it runs them.
 const REBUILD_PHASES: &[&str] = &[
     "free-space",
     "tree-lock",
@@ -327,12 +324,13 @@ const REBUILD_PHASES: &[&str] = &[
     "verify-runner",
     "desktop-adoption",
     "voice-handoff",
-    // No longer written: the installed runner owes the seed (previews::refresh).
-    // Kept so journals from rebuilds that ran it still ingest.
-    "preview-seed",
     "prune-target",
     "rollback",
 ];
+
+/// Accepted only so journals from earlier rebuilds still ingest and render.
+/// The actor must never journal a retired phase.
+const RETIRED_REBUILD_PHASES: &[&str] = &["preview-seed"];
 
 fn validate_event(value: &Value, rebuild: &str) -> Result<(), &'static str> {
     if !value.is_object()
@@ -347,10 +345,9 @@ fn validate_event(value: &Value, rebuild: &str) -> Result<(), &'static str> {
     let optional_text = |key: &str| value.get(key).is_none_or(Value::is_string);
     match value["type"].as_str() {
         Some("phase") => {
-            if !value["name"]
-                .as_str()
-                .is_some_and(|name| REBUILD_PHASES.contains(&name))
-            {
+            if !value["name"].as_str().is_some_and(|name| {
+                REBUILD_PHASES.contains(&name) || RETIRED_REBUILD_PHASES.contains(&name)
+            }) {
                 return Err("unexpected_phase");
             }
             if !value["name"].as_str().is_some_and(|s| !s.trim().is_empty())

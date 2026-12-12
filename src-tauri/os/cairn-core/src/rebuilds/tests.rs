@@ -29,7 +29,9 @@ async fn db() -> LocalDb {
 async fn two_boots_and_live_append_are_idempotent() {
     let dir = root();
     let db = db().await;
-    write_events(dir.path(), "r1", &[phase("r1", "phase")]);
+    let mut historical_phase = phase("r1", "phase");
+    historical_phase["name"] = json!("preview-seed");
+    write_events(dir.path(), "r1", &[historical_phase]);
     assert_eq!(
         ingest_once(&db, dir.path(), ActorState::Running)
             .await
@@ -57,6 +59,7 @@ async fn two_boots_and_live_append_are_idempotent() {
     let row = ledger::get(&db, "r1").await.unwrap().unwrap();
     assert_eq!(row.status, "done");
     assert_eq!(row.phases.len(), 1);
+    assert_eq!(row.phases[0].name, "preview-seed");
     assert_eq!(row.events.len(), 2);
     assert!(row.faults.is_empty());
     assert_eq!(
@@ -615,6 +618,25 @@ fn the_actor_journals_exactly_the_phases_the_ledger_accepts() {
         "the scan found too few phases in scripts/rebuild.ts: {emitted:?}"
     );
 
+    for &name in RETIRED_REBUILD_PHASES {
+        assert!(
+            !REBUILD_PHASES.contains(&name),
+            "{name} is both active and retired"
+        );
+        assert!(
+            !emitted.contains(name),
+            "scripts/rebuild.ts journals retired phase {name}"
+        );
+    }
+    let inactive: Vec<&str> = emitted
+        .iter()
+        .copied()
+        .filter(|name| !REBUILD_PHASES.contains(name))
+        .collect();
+    assert!(
+        inactive.is_empty(),
+        "scripts/rebuild.ts journals phases not on the active list: {inactive:?}"
+    );
     let refused: Vec<&str> = emitted
         .iter()
         .copied()
@@ -635,7 +657,7 @@ fn the_actor_journals_exactly_the_phases_the_ledger_accepts() {
         .collect();
     assert!(
         unemitted.is_empty(),
-        "the ledger accepts phases scripts/rebuild.ts no longer journals: {unemitted:?}"
+        "active rebuild phases scripts/rebuild.ts does not journal: {unemitted:?}"
     );
 }
 
