@@ -50,6 +50,9 @@ pub enum RetireCause {
     CliReplaced,
     /// The host's fresh pipes read below the floor (cairn/6440).
     PipePressure,
+    /// The idle pool's pipe buffers exceeded their share of the kernel's
+    /// pipe budget (cairn/9043).
+    PipeBudget,
 }
 
 impl RetireCause {
@@ -60,6 +63,7 @@ impl RetireCause {
             Self::IdlePastHorizon => "cache_horizon_idle",
             Self::CliReplaced => crate::orchestrator::models::MANAGED_CLI_SWAP_EXIT_REASON,
             Self::PipePressure => "pipe_pressure_release",
+            Self::PipeBudget => "pipe_budget_idle",
         }
     }
 }
@@ -79,6 +83,9 @@ pub enum RetireGrounds {
     /// collector, reading its metadata now, does not protect the run (live
     /// delegated children, an unresolved database).
     PipePressure,
+    /// The idle pipe budget's trim, on the same condition as
+    /// [`Self::PipePressure`].
+    PipeBudget,
 }
 
 /// Why a retire did not happen. None of these is an error: each is a fence
@@ -258,7 +265,7 @@ pub fn sweep_process_lifetimes(orch: &Orchestrator) {
                 RetireCause::SessionClosed => session_closed += 1,
                 RetireCause::JobCancelled => job_cancelled += 1,
                 RetireCause::IdlePastHorizon => cache_horizon_idle += 1,
-                RetireCause::CliReplaced | RetireCause::PipePressure => {}
+                RetireCause::CliReplaced | RetireCause::PipePressure | RetireCause::PipeBudget => {}
             },
             Err(NotRetired::TeardownFailed(error)) => log::warn!(
                 "Process lifetime sweep: could not stop run {} on session {}: {error}",
@@ -343,11 +350,15 @@ pub fn retire_unowned_idle(
             lifetime_verdict(&facts, idle_secs, now).ok_or(NotRetired::NoCause)?
         }
         RetireGrounds::CliReplaced => RetireCause::CliReplaced,
-        RetireGrounds::PipePressure => {
+        RetireGrounds::PipePressure | RetireGrounds::PipeBudget => {
             if warm_collector_protects(orch, run_id, &job_id) {
                 return Err(NotRetired::Protected);
             }
-            RetireCause::PipePressure
+            if grounds == RetireGrounds::PipeBudget {
+                RetireCause::PipeBudget
+            } else {
+                RetireCause::PipePressure
+            }
         }
     };
     let exit_reason = run_db_blocking({

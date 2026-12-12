@@ -822,6 +822,7 @@ impl OrchestratorBuilder {
             private_lanes,
             admission_renewal,
             pipe_health: cairn_common::pipe_health::PipeHealthMonitor::new(),
+            pipe_floor: Arc::default(),
             provider_admission_cache,
             agent_memory: Arc::default(),
             startup_readiness: self.startup_readiness,
@@ -1563,6 +1564,9 @@ pub struct Orchestrator {
     /// This runner host's fresh-pipe evidence (cairn/6023), the floor every
     /// process-adding launch here admits against. See `pipe_floor`.
     pub(crate) pipe_health: cairn_common::pipe_health::PipeHealthMonitor,
+    /// What the floor's release passes and the idle pipe budget share: the
+    /// pass lock and release window, and the budget's last tick.
+    pub(crate) pipe_floor: Arc<pipe_floor::PipeFloorShared>,
     pub(crate) provider_admission_cache: Arc<crate::runtime_admission::ProviderAdmissionCache>,
     /// Live resident memory of every runner-hosted agent process tree,
     /// published by the shared process-tree sampler and read only from cache.
@@ -4435,6 +4439,9 @@ impl Orchestrator {
                     crate::orchestrator::lifecycle::sweep_unowned_running(&orch);
                     crate::orchestrator::lifecycle::sweep_process_lifetimes(&orch);
                     orch.collect_warm(crate::agent_process::gc::SpawnRoom::None);
+                    // Detached: its census and teardowns never delay the
+                    // promotion below.
+                    orch.trim_idle_pipe_budget();
                     // After the warm trim, so a queue head measures the memory
                     // that trim freed; and on every tick, so memory freed by
                     // anything other than an agent session still wakes it.

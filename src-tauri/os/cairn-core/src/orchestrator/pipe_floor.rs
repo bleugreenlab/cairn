@@ -24,7 +24,12 @@
 //! that reached it; every engagement still takes its census. All of it runs
 //! on a detached task: the sampler only mints the engagement's id, because
 //! its next sample is what detects recovery.
+//!
+//! Ahead of any engagement, the idle pipe budget ([`budget`]) keeps idle
+//! sessions' pipe buffers within a share of the kernel's fixed budget on
+//! every process sweep.
 
+mod budget;
 mod census;
 mod release;
 
@@ -107,7 +112,7 @@ impl Orchestrator {
     /// and release pass run detached; a clearance promotes every process lane
     /// at once.
     pub(crate) fn spawn_pipe_floor(&self) {
-        let floor = Arc::new(FloorRecord::default());
+        let floor = Arc::new(OpenEngagement::default());
         // Hashing the runner's executable is unbounded disk I/O: do it now, off
         // the sampler, so no engagement waits on it.
         self.spawn_blocking_detached(|| {
@@ -146,13 +151,13 @@ impl Orchestrator {
                         .is_some_and(|capacity| capacity.at_least),
                     opening_assessment: transition.to.describe(),
                 };
-                *floor.open.lock().unwrap_or_else(|e| e.into_inner()) = Some(open.clone());
-                let (orch, floor) = (orch.clone(), floor.clone());
+                *floor.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(open.clone());
+                let orch = orch.clone();
                 orch.clone()
-                    .spawn_blocking_detached(move || engage(&orch, &floor, open));
+                    .spawn_blocking_detached(move || engage(&orch, open));
             }
             if let Some(clearance) = transition.clearance() {
-                let open = floor.open.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let open = floor.0.lock().unwrap_or_else(|e| e.into_inner()).take();
                 if let Some(mut open) = open {
                     let (db, clearance) = (orch.db.local.clone(), clearance.to_string());
                     let cleared_at = unix_ms() as i64;
@@ -184,20 +189,52 @@ impl Orchestrator {
 }
 
 impl Orchestrator {
+    /// Trim idle sessions to the idle pipe budget, on a blocking task of its
+    /// own so teardown never delays the sweep's lane promotion. One tick at a
+    /// time: a sweep that finds the last still running skips.
+    pub(crate) fn trim_idle_pipe_budget(&self) {
+        // The census measures buffers only on macOS, and only there is the
+        // kernel's pipe budget fixed; elsewhere the census is not worth
+        // taking every sweep.
+        if !cfg!(target_os = "macos") || self.warm_gc.is_none() {
+            return;
+        }
+        if self
+            .pipe_floor
+            .budget
+            .in_flight
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        let orch = self.clone();
+        self.spawn_blocking_detached(move || {
+            let Some(_in_flight) = orch.pipe_floor.budget.claim() else {
+                return;
+            };
+            budget::tick(&mut LiveBudget { orch: &orch }, &orch.pipe_floor);
+        });
+    }
+
     /// This host's latest floor engagement as the executor page shows it: its
-    /// census, each release and the verdict, and whether releases are on.
-    /// Reads rows only; nothing here probes.
+    /// census, each release and the verdict, and whether releases are on;
+    /// then the idle pipe budget's last tick. Reads rows and memory only;
+    /// nothing here probes.
     pub async fn pipe_floor_record(&self) -> String {
         let db = &self.db.local;
         let latest = store::latest_engagement(db, LOCAL_EXECUTOR_NAME).await;
         let disabled =
             store::reclamation_disabled_by(db, LOCAL_EXECUTOR_NAME, &runner_build_id()).await;
+        let mut out = budget::render(&self.pipe_floor.budget.report());
         match (latest, disabled) {
-            (Ok(latest), Ok(disabled)) => render_engagement(latest.as_ref(), disabled.as_ref()),
-            (Err(error), _) | (_, Err(error)) => {
-                format!("  - Pipe-floor engagements: could not be read: {error}\n")
+            (Ok(latest), Ok(disabled)) => {
+                out.push_str(&render_engagement(latest.as_ref(), disabled.as_ref()))
             }
+            (Err(error), _) | (_, Err(error)) => out.push_str(&format!(
+                "  - Pipe-floor engagements: could not be read: {error}\n"
+            )),
         }
+        out
     }
 }
 
@@ -228,8 +265,9 @@ pub(crate) fn render_engagement(
             by.reclamation_detail.as_deref().unwrap_or("not recovered")
         ),
         None => format!(
-            "enabled (bounded: {} per engagement, {} per {} s)",
-            release::MAX_RELEASES_PER_ENGAGEMENT,
+            "enabled (bounded: {} rounds of {} per engagement, {} per {} s)",
+            release::MAX_ROUNDS_PER_ENGAGEMENT,
+            release::MAX_RELEASES_PER_ROUND,
             release::MAX_RELEASES_PER_WINDOW,
             release::RELEASE_WINDOW_MS / 1_000
         ),
@@ -256,9 +294,19 @@ pub(crate) fn render_engagement(
         .map(serde_json::from_str::<census::CensusSummary>)
     {
         Some(Ok(summary)) if summary.supported => {
+            let buffers = if summary.pipe_buffer_bytes > 0 {
+                format!(
+                    " ({} grown pipes; {:.1} MiB of pipe buffers of the kernel's {} MiB)",
+                    summary.host_grown_pipes,
+                    summary.pipe_buffer_bytes as f64 / (1024.0 * 1024.0),
+                    cairn_common::pipe_health::KERNEL_PIPE_BUDGET_BYTES / (1024 * 1024)
+                )
+            } else {
+                String::new()
+            };
             out.push_str(&format!(
-                "    - Census: {} pipe descriptors across {} processes{}, taken in {} ms; agent \
-                 processes {} active, {} idle, {} protected, {} pooled Codex threads\n",
+                "    - Census: {} pipe descriptors{buffers} across {} processes{}, taken in {} ms; \
+                 agent processes {} active, {} idle, {} protected, {} pooled Codex threads\n",
                 summary.pipe_fds,
                 summary.processes,
                 if summary.partial {
@@ -365,17 +413,22 @@ pub(crate) fn render_engagement(
     out
 }
 
-/// What the floor's detached work shares across engagements.
+/// The open engagement, for its clearance: the sampler's own.
 #[derive(Default)]
-struct FloorRecord {
-    /// The open engagement, for its clearance.
-    open: Mutex<Option<PipeFloorEngagementOpen>>,
+struct OpenEngagement(Mutex<Option<PipeFloorEngagementOpen>>);
+
+/// What the floor's release passes and the idle budget's ticks share, on the
+/// orchestrator.
+#[derive(Default)]
+pub(crate) struct PipeFloorShared {
     /// Release times, so the per-window bound spans engagements. Held for a
     /// whole pass, so passes run one at a time: an engagement that opens
     /// while an earlier pass is still ending waits for it rather than
     /// releasing nothing, since the floor re-engages one sample after it
-    /// clears when queued launches take the room.
+    /// clears when queued launches take the room. A budget tick holds it
+    /// too, and skips while a pass does.
     window: Mutex<VecDeque<u64>>,
+    budget: budget::BudgetState,
 }
 
 fn unix_ms() -> u64 {
@@ -411,7 +464,7 @@ where
 
 /// Persist an engagement, take its census, and run (or skip) its release
 /// pass. Runs on a detached blocking task.
-fn engage(orch: &Orchestrator, floor: &FloorRecord, mut open: PipeFloorEngagementOpen) {
+fn engage(orch: &Orchestrator, mut open: PipeFloorEngagementOpen) {
     open.build_id = runner_build_id();
     let db = orch.db.local.clone();
     let id = open.id.clone();
@@ -433,7 +486,7 @@ fn engage(orch: &Orchestrator, floor: &FloorRecord, mut open: PipeFloorEngagemen
             log::warn!("pipe floor engagement {id}: the descriptor census failed: {error}")
         }
     }
-    let (state, detail) = release_pass(orch, floor, &open, census.ok().map(|(a, _)| a));
+    let (state, detail) = release_pass(orch, &open);
     store_write("a reclamation verdict", || {
         let (db, id, detail) = (db.clone(), id.clone(), detail.clone());
         async move { store::set_reclamation(&db, &id, state, Some(&detail)).await }
@@ -441,13 +494,12 @@ fn engage(orch: &Orchestrator, floor: &FloorRecord, mut open: PipeFloorEngagemen
 }
 
 /// Decide whether this engagement releases anything, and run the pass if so.
-fn release_pass(
-    orch: &Orchestrator,
-    floor: &FloorRecord,
-    open: &PipeFloorEngagementOpen,
-    census: Option<Attribution>,
-) -> (Reclamation, String) {
-    let mut window = floor.window.lock().unwrap_or_else(|e| e.into_inner());
+fn release_pass(orch: &Orchestrator, open: &PipeFloorEngagementOpen) -> (Reclamation, String) {
+    let mut window = orch
+        .pipe_floor
+        .window
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let db = orch.db.local.clone();
     let (host, build) = (open.host.clone(), open.build_id.clone());
     let disabled = run_db_blocking(move || async move {
@@ -474,11 +526,17 @@ fn release_pass(
             )
         }
     }
-    let Some(census) = census else {
-        return (
-            Reclamation::Skipped,
-            "no census to measure releases against".into(),
-        );
+    // The pass's baseline is taken under the pass lock, not reused from the
+    // engagement's census: a budget tick or an earlier pass may have retired
+    // sessions in between.
+    let census = match take_census(orch) {
+        Ok((census, _)) => census,
+        Err(error) => {
+            return (
+                Reclamation::Skipped,
+                format!("no census to measure releases against: {error}"),
+            )
+        }
     };
     store_write("a running pass", || {
         let (db, id) = (orch.db.local.clone(), open.id.clone());
@@ -496,6 +554,32 @@ fn release_pass(
 /// with session admission's counts.
 fn take_census(orch: &Orchestrator) -> Result<(Attribution, AdmissionCounts), String> {
     let registered = orch.process_state.registered_processes();
+    let attribution = attribute_now(orch, &registered);
+    let warm = orch.process_state.warm_processes();
+    let protected = match orch.warm_gc.clone() {
+        Some(gc) => {
+            let dbs = orch.db.clone();
+            let probed = warm.clone();
+            run_db_blocking(move || async move {
+                Ok::<_, String>(gc.protected_count(&dbs, &probed).await)
+            })?
+        }
+        None => 0,
+    };
+    let admission = AdmissionCounts {
+        active: orch.process_state.active_process_count(),
+        idle: warm.len(),
+        protected,
+        pooled_codex_threads: registered.iter().filter(|process| process.pooled).count(),
+    };
+    Ok((attribution, admission))
+}
+
+/// The descriptor census attributed to `registered`.
+fn attribute_now(
+    orch: &Orchestrator,
+    registered: &[crate::agent_process::process::RegisteredProcess],
+) -> Attribution {
     let sessions_by_run = run_sessions(
         orch,
         registered
@@ -523,25 +607,61 @@ fn take_census(orch: &Orchestrator) -> Result<(Attribution, AdmissionCounts), St
         })
         .collect();
     let fds = cairn_procmem::fd_census(Instant::now() + CENSUS_DEADLINE);
-    let attribution = census::attribute(&fds, &sessions, std::process::id());
-    let warm = orch.process_state.warm_processes();
-    let protected = match orch.warm_gc.clone() {
-        Some(gc) => {
-            let dbs = orch.db.clone();
-            let probed = warm.clone();
-            run_db_blocking(move || async move {
-                Ok::<_, String>(gc.protected_count(&dbs, &probed).await)
-            })?
+    census::attribute(&fds, &sessions, std::process::id())
+}
+
+/// The idle budget's tick against this runner.
+struct LiveBudget<'a> {
+    orch: &'a Orchestrator,
+}
+
+impl budget::BudgetWorld for LiveBudget<'_> {
+    fn census(&mut self) -> Result<Attribution, String> {
+        let registered = self.orch.process_state.registered_processes();
+        let attribution = attribute_now(self.orch, &registered);
+        if attribution.supported {
+            Ok(attribution)
+        } else {
+            Err("the descriptor census is not supported here".into())
         }
-        None => 0,
-    };
-    let admission = AdmissionCounts {
-        active: orch.process_state.active_process_count(),
-        idle: warm.len(),
-        protected,
-        pooled_codex_threads: registered.iter().filter(|process| process.pooled).count(),
-    };
-    Ok((attribution, admission))
+    }
+
+    fn plan(
+        &mut self,
+        weights: &std::collections::HashMap<String, u64>,
+        budget: u64,
+    ) -> crate::agent_process::gc::PipeBudgetEvictions {
+        let Some(gc) = self.orch.warm_gc.clone() else {
+            return Default::default();
+        };
+        let (state, dbs, weights) = (
+            self.orch.process_state.clone(),
+            self.orch.db.clone(),
+            weights.clone(),
+        );
+        run_db_blocking(move || async move {
+            Ok::<_, String>(
+                gc.find_pipe_budget_evictions(&state, &dbs, &weights, budget)
+                    .await,
+            )
+        })
+        .unwrap_or_else(|error| {
+            log::warn!("idle pipe budget: the collector's lookup failed: {error}");
+            Default::default()
+        })
+    }
+
+    fn retire(&mut self, run_id: &str) -> RetireAttempt {
+        match retire_unowned_idle(self.orch, run_id, RetireGrounds::PipeBudget) {
+            Ok(_) => RetireAttempt::Released,
+            Err(NotRetired::TeardownFailed(error)) => RetireAttempt::Failed(error),
+            Err(other) => RetireAttempt::NotReleasable(other.describe()),
+        }
+    }
+
+    fn now_ms(&mut self) -> u64 {
+        unix_ms()
+    }
 }
 
 fn leader_identity(

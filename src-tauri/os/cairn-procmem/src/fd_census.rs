@@ -25,6 +25,21 @@ pub struct FdCensusRow {
     /// Pipe descriptors, both ends counted.
     pub pipe_fds: u32,
     pub total_fds: u32,
+    /// Each pipe descriptor's pipe and buffer, where the platform reports
+    /// them ([`FdCensus::pipe_buffers_measured`]); empty elsewhere.
+    pub pipes: Vec<PipeEnd>,
+}
+
+/// One pipe descriptor: which pipe it is an end of, and that pipe's buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PipeEnd {
+    /// The same for both ends of one pipe, across processes: the lower of the
+    /// two ends' kernel handles.
+    pub pair: u64,
+    /// The buffer as the kernel reports it. macOS reports the larger of
+    /// 16 KiB and the buffer's size, so a pipe grown to 64 KiB reads 65536 and
+    /// one never grown reads 16384, an upper bound on its real 512 B to 16 KiB.
+    pub buffer_bytes: u32,
 }
 
 impl FdCensusRow {
@@ -48,6 +63,13 @@ pub struct FdCensus {
     /// Same-user processes present but unreadable.
     pub unreadable: u32,
     pub took_ms: u64,
+    /// Whether rows carry [`FdCensusRow::pipes`]: true on macOS, where the
+    /// kernel's fixed pipe-buffer budget is what runs out.
+    pub pipe_buffers_measured: bool,
+    /// Pipe descriptors whose buffer read failed for a reason other than the
+    /// descriptor closing. Any marks the census partial: its buffer total is
+    /// short by an unknown amount.
+    pub pipe_reads_failed: u32,
 }
 
 impl FdCensus {

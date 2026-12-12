@@ -11,7 +11,7 @@ pub mod platform;
 mod sampler;
 
 pub use census::{Census, CensusFn, CensusRow, SchedulingTimes, WriteEvidence};
-pub use fd_census::{fd_census, FdCensus, FdCensusRow};
+pub use fd_census::{fd_census, FdCensus, FdCensusRow, PipeEnd};
 pub use identity::{KernelProcess, KernelRead, ProcessIdentity, StartKey};
 pub use sampler::{
     monotonic_stamp, BatchObserver, Clock, ProcessTreeSampler, ProcessTreeWatch, SamplingStatus,

@@ -121,6 +121,41 @@ pub fn choose_evictions(
     evicted
 }
 
+/// An unprotected idle process scored for retirement to the pipe budget, with
+/// what its process tree holds of the kernel's pipe buffers.
+pub struct PipeScoredCandidate {
+    pub run_id: String,
+    pub score: i32,
+    pub pipe_bytes: u64,
+}
+
+/// The idle processes to retire so the idle pool's pipe buffers fit `budget`:
+/// least relevant first, crediting each one's bytes until
+/// `idle_total_bytes` less the credit is within budget. `idle_total_bytes`
+/// counts protected processes too, which are never candidates, so a pool
+/// whose protected share alone exceeds the budget retires every candidate and
+/// stays over. A candidate holding nothing frees nothing and is never chosen.
+pub fn choose_pipe_budget_evictions(
+    mut candidates: Vec<PipeScoredCandidate>,
+    idle_total_bytes: u64,
+    budget: u64,
+) -> Vec<String> {
+    candidates.sort_by_key(|candidate| candidate.score);
+    let mut remaining = idle_total_bytes;
+    let mut chosen = Vec::new();
+    for candidate in candidates {
+        if remaining <= budget {
+            break;
+        }
+        if candidate.pipe_bytes == 0 {
+            continue;
+        }
+        remaining = remaining.saturating_sub(candidate.pipe_bytes);
+        chosen.push(candidate.run_id);
+    }
+    chosen
+}
+
 /// The single least relevant unprotected warm process: what a full explicit
 /// unit ceiling gives up so a queued session can take its place. One, not a
 /// set, because each eviction frees exactly one unit and its release
@@ -188,5 +223,51 @@ mod tests {
             Some("stale".to_string())
         );
         assert_eq!(choose_unit_eviction(Vec::new()), None);
+    }
+
+    fn piped(run_id: &str, score: i32, pipe_bytes: u64) -> PipeScoredCandidate {
+        PipeScoredCandidate {
+            run_id: run_id.into(),
+            score,
+            pipe_bytes,
+        }
+    }
+
+    #[test]
+    fn the_pipe_budget_retires_least_relevant_first_until_the_pool_fits() {
+        // Under budget: nothing.
+        assert!(choose_pipe_budget_evictions(vec![piped("a", -50, 100)], 300, 400).is_empty());
+        // 900 over a 500 budget, 300 of it protected (not a candidate): the
+        // lowest score goes first, a holder of nothing is passed over, and the
+        // pass stops once the rest fits.
+        assert_eq!(
+            choose_pipe_budget_evictions(
+                vec![
+                    piped("recent", -10, 200),
+                    piped("empty", -90, 0),
+                    piped("stale", -60, 200),
+                    piped("older", -30, 200),
+                ],
+                900,
+                500,
+            ),
+            vec!["stale".to_string(), "older".to_string()]
+        );
+        // A larger holder credits more: one 600-byte retire does what two
+        // 200-byte ones would.
+        assert_eq!(
+            choose_pipe_budget_evictions(
+                vec![piped("codex", -60, 600), piped("claude", -50, 200)],
+                900,
+                400,
+            ),
+            vec!["codex".to_string()]
+        );
+        // Protected processes alone over budget: every candidate goes and
+        // the pool stays over, which the caller reports.
+        assert_eq!(
+            choose_pipe_budget_evictions(vec![piped("only", 0, 100)], 1_000, 400),
+            vec!["only".to_string()]
+        );
     }
 }

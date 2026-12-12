@@ -559,61 +559,79 @@ fn with_collector(orch: &mut Orchestrator) {
 /// do not keep it, because each continues the job without this process.
 #[tokio::test(flavor = "multi_thread")]
 async fn pipe_pressure_release_is_the_owner_test_plus_the_collector_protection() {
-    for (owner, expected) in [
-        ("inline_hold", Err(NotRetired::WorkInProcess)),
-        ("child", Err(NotRetired::Protected)),
-        ("parked_wait", Ok(())),
-        ("detached_batch", Ok(())),
+    // The idle pipe budget's trim (cairn/9043) retires on the same rule and
+    // differs only in the cause it records.
+    for (grounds, reason) in [
+        (RetireGrounds::PipePressure, "pipe_pressure_release"),
+        (RetireGrounds::PipeBudget, "pipe_budget_idle"),
     ] {
-        let mut orch = fixture("pipe-release-fence", "claude", "open", "running").await;
+        for (owner, expected) in [
+            ("inline_hold", Err(NotRetired::WorkInProcess)),
+            ("child", Err(NotRetired::Protected)),
+            ("parked_wait", Ok(())),
+            ("detached_batch", Ok(())),
+        ] {
+            let mut orch = fixture("pipe-release-fence", "claude", "open", "running").await;
+            with_collector(&mut orch);
+            seed_yield(&orch, owner).await;
+            register(&orch, 0);
+            let outcome = retire_unowned_idle(&orch, "run", grounds).map(|_| ());
+            assert_eq!(outcome, expected, "{reason} {owner}");
+            let expected_state = if expected.is_ok() {
+                ("exited".to_string(), Some(reason.to_string()))
+            } else {
+                ("live".to_string(), None)
+            };
+            assert_eq!(run_state(&orch).await, expected_state, "{reason} {owner}");
+            assert_eq!(
+                orch.process_state.is_warm("run"),
+                expected.is_err(),
+                "{reason} {owner}"
+            );
+        }
+
+        let mut orch = fixture("pipe-release-pending", "claude", "open", "running").await;
         with_collector(&mut orch);
-        seed_yield(&orch, owner).await;
-        register(&orch, 0);
-        let outcome = retire_unowned_idle(&orch, "run", RetireGrounds::PipePressure).map(|_| ());
-        assert_eq!(outcome, expected, "{owner}");
-        let expected_state = if expected.is_ok() {
-            (
-                "exited".to_string(),
-                Some("pipe_pressure_release".to_string()),
+        orch.db
+            .local
+            .execute(
+                "INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, start_reason, created_at, updated_at)
+                 VALUES ('turn', 'job', 'session', 'run', 1, 'pending', 'initial', 1, 1)",
+                (),
             )
-        } else {
-            ("live".to_string(), None)
-        };
-        assert_eq!(run_state(&orch).await, expected_state, "{owner}");
+            .await
+            .unwrap();
+        register(&orch, 0);
         assert_eq!(
-            orch.process_state.is_warm("run"),
-            expected.is_err(),
-            "{owner}"
+            retire_unowned_idle(&orch, "run", grounds).map(|_| ()),
+            Err(NotRetired::WorkInProcess),
+            "{reason}: a delivery stamped into a pending turn keeps its process"
         );
+
+        // A launch holding the job's lock keeps its process.
+        let mut orch = fixture("pipe-release-launch", "claude", "open", "running").await;
+        with_collector(&mut orch);
+        register(&orch, 0);
+        let lock = orch.job_launch_lock("job");
+        let held = lock.try_lock().unwrap();
+        assert_eq!(
+            retire_unowned_idle(&orch, "run", grounds).map(|_| ()),
+            Err(NotRetired::LaunchHeld),
+            "{reason}"
+        );
+        drop(held);
+
+        // Without a collector to ask, protection is unknown, and unknown
+        // state never authorizes a stop.
+        let orch = fixture("pipe-release-no-collector", "claude", "open", "running").await;
+        register(&orch, 0);
+        assert_eq!(
+            retire_unowned_idle(&orch, "run", grounds).map(|_| ()),
+            Err(NotRetired::Protected),
+            "{reason}"
+        );
+        assert!(orch.process_state.is_warm("run"));
     }
-
-    let mut orch = fixture("pipe-release-pending", "claude", "open", "running").await;
-    with_collector(&mut orch);
-    orch.db
-        .local
-        .execute(
-            "INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, start_reason, created_at, updated_at)
-             VALUES ('turn', 'job', 'session', 'run', 1, 'pending', 'initial', 1, 1)",
-            (),
-        )
-        .await
-        .unwrap();
-    register(&orch, 0);
-    assert_eq!(
-        retire_unowned_idle(&orch, "run", RetireGrounds::PipePressure).map(|_| ()),
-        Err(NotRetired::WorkInProcess),
-        "a delivery stamped into a pending turn keeps its process"
-    );
-
-    // Without a collector to ask, protection is unknown, and unknown state
-    // never authorizes a stop.
-    let orch = fixture("pipe-release-no-collector", "claude", "open", "running").await;
-    register(&orch, 0);
-    assert_eq!(
-        retire_unowned_idle(&orch, "run", RetireGrounds::PipePressure).map(|_| ()),
-        Err(NotRetired::Protected)
-    );
-    assert!(orch.process_state.is_warm("run"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

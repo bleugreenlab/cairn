@@ -8200,6 +8200,17 @@ mod tests {
     /// session stays open and the job's terminal keeps running.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_parked_wait_still_lands_after_its_idle_process_is_released() {
+        for grounds in [
+            crate::orchestrator::lifecycle::RetireGrounds::PipePressure,
+            crate::orchestrator::lifecycle::RetireGrounds::PipeBudget,
+        ] {
+            parked_wait_lands_after_release(grounds).await;
+        }
+    }
+
+    async fn parked_wait_lands_after_release(
+        grounds: crate::orchestrator::lifecycle::RetireGrounds,
+    ) {
         let (mut orch, record, _) = durable_env().await;
         orch.warm_gc = Some(Arc::new(crate::agent_process::gc::WarmProcessGC::new(6)));
         insert(&orch.db.local, &record).await.unwrap();
@@ -8213,11 +8224,7 @@ mod tests {
             .await
             .unwrap();
         register_warm(&orch);
-        let released = crate::orchestrator::lifecycle::retire_unowned_idle(
-            &orch,
-            "run-1",
-            crate::orchestrator::lifecycle::RetireGrounds::PipePressure,
-        );
+        let released = crate::orchestrator::lifecycle::retire_unowned_idle(&orch, "run-1", grounds);
         assert!(released.is_ok(), "{released:?}");
         assert!(!orch.process_state.is_warm("run-1"));
 

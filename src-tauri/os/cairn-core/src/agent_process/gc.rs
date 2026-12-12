@@ -37,7 +37,10 @@ use crate::storage::{LocalDb, RowExt};
 pub use cairn_session::agent_process::gc::SpawnRoom;
 #[cfg(test)]
 use cairn_session::agent_process::gc::*;
-use cairn_session::agent_process::gc::{choose_evictions, choose_unit_eviction, ScoredCandidate};
+use cairn_session::agent_process::gc::{
+    choose_evictions, choose_pipe_budget_evictions, choose_unit_eviction, PipeScoredCandidate,
+    ScoredCandidate,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -264,6 +267,51 @@ impl WarmProcessGC {
             return None;
         }
         choose_unit_eviction(self.scored_candidates(dbs, &warm).await)
+    }
+
+    /// The idle runs to retire so the idle pool's pipe buffers fit `budget`,
+    /// by this collector's own protection and relevance. `weights` names the
+    /// idle runs that hold processes of their own and what each holds; a warm
+    /// run absent from it (a pooled Codex thread) is neither counted nor
+    /// chosen.
+    pub(crate) async fn find_pipe_budget_evictions(
+        &self,
+        process_state: &AgentProcessState,
+        dbs: &DbState,
+        weights: &HashMap<String, u64>,
+        budget: u64,
+    ) -> PipeBudgetEvictions {
+        let warm: Vec<WarmProcess> = process_state
+            .warm_processes()
+            .into_iter()
+            .filter(|process| weights.contains_key(&process.run_id))
+            .collect();
+        let weight = |run_id: &str| weights.get(run_id).copied().unwrap_or_default();
+        let idle_bytes: u64 = warm.iter().map(|process| weight(&process.run_id)).sum();
+        let candidates: Vec<PipeScoredCandidate> = self
+            .scored_candidates(dbs, &warm)
+            .await
+            .into_iter()
+            .map(|candidate| PipeScoredCandidate {
+                pipe_bytes: weight(&candidate.run_id),
+                run_id: candidate.run_id,
+                score: candidate.score,
+            })
+            .collect();
+        let runs = choose_pipe_budget_evictions(candidates, idle_bytes, budget);
+        let freed: u64 = runs.iter().map(|run_id| weight(run_id)).sum();
+        let idle_secs = warm
+            .iter()
+            .filter(|process| runs.contains(&process.run_id))
+            .map(|process| (process.run_id.clone(), process.seconds_since_activity))
+            .collect();
+        PipeBudgetEvictions {
+            idle_secs,
+            idle_count: warm.len(),
+            idle_bytes,
+            over_after: idle_bytes.saturating_sub(freed).saturating_sub(budget),
+            runs,
+        }
     }
 
     /// Whether this collector protects `process` now, from metadata read now
@@ -540,6 +588,22 @@ impl RelevanceMetadata {
         }
         false
     }
+}
+
+/// What one pipe-budget lookup found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PipeBudgetEvictions {
+    pub idle_count: usize,
+    /// The idle pool's pipe buffers, protected processes included.
+    pub idle_bytes: u64,
+    /// Least relevant first.
+    pub runs: Vec<String>,
+    /// How far over budget the pool stays once every chosen run is gone:
+    /// nonzero when protected processes alone exceed it.
+    pub over_after: u64,
+    /// Each chosen run's idle seconds, so a retire's log says which idle-age
+    /// group the budget is taking from.
+    pub idle_secs: HashMap<String, u64>,
 }
 
 /// Statistics about the GC state
@@ -1031,5 +1095,63 @@ mod tests {
             gc.find_unit_eviction(&state, &dbs, &HashSet::new()).await,
             None
         );
+    }
+
+    #[tokio::test]
+    async fn the_pipe_budget_takes_the_longest_idle_and_skips_a_protected_parent() {
+        let (_temp, db) = test_db().await;
+        insert_job(&db, "job-parent", "running").await;
+        insert_child_job(&db, "job-child", "running", "job-parent").await;
+        for job in ["job-old", "job-new", "job-pooled"] {
+            insert_job(&db, job, "running").await;
+        }
+        for run in ["run-parent", "run-old", "run-new", "run-pooled"] {
+            insert_run(&db, run, Some(&format!("session-{run}"))).await;
+        }
+        let state = AgentProcessState::default();
+        {
+            let mut processes = state.processes.lock().unwrap();
+            for (run, job, idle) in [
+                ("run-parent", "job-parent", 3_600),
+                ("run-pooled", "job-pooled", 3_000),
+                ("run-old", "job-old", 900),
+                ("run-new", "job-new", 300),
+            ] {
+                processes.register(
+                    run.to_string(),
+                    warm_handle(Some(&format!("session-{run}")), Some(job), idle),
+                );
+            }
+        }
+        // Equal holdings and equal bonuses; the pooled thread holds no pipes
+        // of its own and is absent from the weights.
+        let weights: HashMap<String, u64> = ["run-parent", "run-old", "run-new"]
+            .into_iter()
+            .map(|run| (run.to_string(), 100 * 1024))
+            .collect();
+        let gc = memory_gc(64 * GIB, 32 * GIB, StubMemoryProbe::default());
+        let dbs = test_db_state(&_temp, db.clone());
+        let found = gc
+            .find_pipe_budget_evictions(&state, &dbs, &weights, 200 * 1024)
+            .await;
+        assert_eq!(found.idle_count, 3);
+        assert_eq!(found.idle_bytes, 300 * 1024);
+        assert_eq!(
+            found.runs,
+            vec!["run-old".to_string()],
+            "the parent is protected"
+        );
+        assert_eq!(found.over_after, 0);
+
+        // A budget the protected parent alone exceeds: both others go and
+        // the pool stays over by what the parent holds beyond it.
+        let found = gc
+            .find_pipe_budget_evictions(&state, &dbs, &weights, 40 * 1024)
+            .await;
+        assert_eq!(
+            found.runs,
+            vec!["run-old".to_string(), "run-new".to_string()]
+        );
+        assert_eq!(found.over_after, 60 * 1024);
     }
 }

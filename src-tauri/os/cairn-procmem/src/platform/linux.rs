@@ -364,6 +364,7 @@ pub fn fd_census_into(deadline: std::time::Instant, out: &mut crate::fd_census::
                 }),
             pipe_fds,
             total_fds,
+            pipes: Vec::new(),
         });
     }
     true

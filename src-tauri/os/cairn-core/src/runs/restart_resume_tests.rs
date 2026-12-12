@@ -787,11 +787,40 @@ fn attach_answering_executor(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pipe_pressure_release_keeps_the_bound_terminal_and_the_next_message_resumes_the_session()
 {
+    release_keeps_the_terminal_and_resumes(
+        crate::orchestrator::lifecycle::RetireGrounds::PipePressure,
+        crate::orchestrator::lifecycle::RetireCause::PipePressure,
+        "pipe_pressure_release",
+    )
+    .await;
+}
+
+/// cairn/9043: a retire to the idle pipe budget is invisible to the job in
+/// the same way. The job settles as `complete`, as after any Keep retire of a
+/// job whose turn finished, never failed or cancelled; nothing reads the exit
+/// as a loss (no turn is minted for it); its terminal keeps running; and the
+/// next message resumes the persisted session cold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pipe_budget_retire_is_invisible_and_the_next_message_resumes_the_session() {
+    release_keeps_the_terminal_and_resumes(
+        crate::orchestrator::lifecycle::RetireGrounds::PipeBudget,
+        crate::orchestrator::lifecycle::RetireCause::PipeBudget,
+        "pipe_budget_idle",
+    )
+    .await;
+}
+
+#[cfg(test)]
+async fn release_keeps_the_terminal_and_resumes(
+    grounds: crate::orchestrator::lifecycle::RetireGrounds,
+    cause: crate::orchestrator::lifecycle::RetireCause,
+    exit_reason: &str,
+) {
     use crate::orchestrator::lifecycle::{
-        kill_session_with_reason, retire_unowned_idle, RetireCause, RetireGrounds, TerminalPolicy,
+        kill_session_with_reason, retire_unowned_idle, TerminalPolicy,
     };
     let (mut orch, db, prompts, starts, _backend) =
-        host_recording("pipe-release-composed", false).await;
+        host_recording(&format!("release-composed-{exit_reason}"), false).await;
     orch.warm_gc = Some(Arc::new(crate::agent_process::gc::WarmProcessGC::new(6)));
     seed_node_job(&db, "j", 1, "active").await;
     seed_turn(
@@ -860,19 +889,44 @@ async fn a_pipe_pressure_release_keeps_the_bound_terminal_and_the_next_message_r
     orch.process_state.transition_to_warm("r-j");
 
     let releasing = orch.clone();
-    let retired = tokio::task::spawn_blocking(move || {
-        retire_unowned_idle(&releasing, "r-j", RetireGrounds::PipePressure)
-    })
-    .await
-    .unwrap()
-    .expect("idle, unowned and unprotected");
-    assert_eq!(retired.cause, RetireCause::PipePressure);
+    let retired =
+        tokio::task::spawn_blocking(move || retire_unowned_idle(&releasing, "r-j", grounds))
+            .await
+            .unwrap()
+            .expect("idle, unowned and unprotected");
+    assert_eq!(retired.cause, cause);
     assert!(!orch.process_state.has_process("r-j").unwrap_or(false));
     assert_eq!(
         text(&db, "SELECT exit_reason FROM runs WHERE id = ?1", "r-j")
             .await
             .as_deref(),
-        Some("pipe_pressure_release")
+        Some(exit_reason)
+    );
+    // Nothing reads the exit as a loss: the job settles as complete (its
+    // turn had finished and its process is gone, as after any Keep retire),
+    // the run exited rather than failed, and no turn was minted to report it.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        text(&db, "SELECT status FROM jobs WHERE id = ?1", "j")
+            .await
+            .as_deref(),
+        Some("complete")
+    );
+    assert_eq!(
+        text(&db, "SELECT status FROM runs WHERE id = ?1", "r-j")
+            .await
+            .as_deref(),
+        Some("exited")
+    );
+    assert_eq!(
+        text(
+            &db,
+            "SELECT CAST(COUNT(*) AS TEXT) FROM turns WHERE job_id = ?1",
+            "j"
+        )
+        .await
+        .as_deref(),
+        Some("1")
     );
 
     let woken = orch.clone();

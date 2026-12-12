@@ -10,14 +10,22 @@
 //! not recovery: on a host at its kernel pipe budget the freed room is taken
 //! by the next pipe an active session opens, often within one sample.
 //!
+//! The pass releases the largest holders of pipe buffers first, in rounds.
+//! Whether releasing works on this host is judged on Cairn's own pipe weight
+//! ([`Attribution::cairn_pipe_weight`]), not the fresh-pipe reading: on a
+//! host at its budget, active sessions take freed room by growing their own
+//! pipes, so the reading can stay flat while releases free real buffers.
+//! Only a whole round of confirmed releases that did not lower that weight
+//! says releasing is ineffective here.
+//!
 //! Pure over an injected [`ReleaseWorld`], so every bound is tested without
 //! processes. The live world is in the parent module.
 
 use std::collections::{HashSet, VecDeque};
 
 use cairn_common::pipe_health::{
-    HoldPhase, PipeAdmission, PipeCapacity, PipeHealth, DEGRADED_BELOW_BYTES, RECOVERED_AT_BYTES,
-    RECOVERY_SAMPLES, RECOVERY_SPACING_MS,
+    HoldPhase, PipeAdmission, PipeCapacity, PipeHealth, RECOVERED_AT_BYTES, RECOVERY_SAMPLES,
+    RECOVERY_SPACING_MS,
 };
 use cairn_common::wire_vocabulary::Measurement;
 use cairn_procmem::ProcessIdentity;
@@ -26,15 +34,21 @@ use serde::{Deserialize, Serialize};
 use super::census::{family_delta, Attribution, FamilyDelta};
 use crate::storage::pipe_floor::Reclamation;
 
-/// Releases one engagement may make toward the recovery bar. A host at its
-/// pipe budget can need several: each release frees one session's pipes,
-/// which active sessions start taking at once.
-pub(crate) const MAX_RELEASES_PER_ENGAGEMENT: usize = 10;
+/// Releases one round may make toward the recovery bar. A host at its pipe
+/// budget can need several: each release frees one session's pipes, which
+/// active sessions start taking at once.
+pub(crate) const MAX_RELEASES_PER_ROUND: usize = 10;
+/// Rounds one engagement may run, each after the last lowered Cairn's pipe
+/// weight.
+pub(crate) const MAX_ROUNDS_PER_ENGAGEMENT: usize = 4;
+/// The wait between rounds, so the floor's own sampler can see the room the
+/// last round freed before more is released.
+pub(crate) const ROUND_COOLDOWN_MS: u64 = 60_000;
 /// Releases any window may hold, across engagements.
 pub(crate) const MAX_RELEASES_PER_WINDOW: usize = 3;
 pub(crate) const RELEASE_WINDOW_MS: u64 = 15_000;
-/// Candidates a pass may find fenced before it stops: a refusal costs no
-/// release budget, but the pass does not hunt forever.
+/// Candidates a round may find fenced before the pass stops: a refusal costs
+/// no release budget, but the pass does not hunt forever.
 pub(crate) const MAX_REFUSED_CANDIDATES: usize = 5;
 
 /// What the floor says now.
@@ -73,7 +87,8 @@ pub(crate) trait ReleaseWorld {
     /// floor's own recovery spacing is untouched.
     fn probe(&mut self) -> Result<PipeCapacity, String>;
     fn census(&mut self) -> Result<Attribution, String>;
-    /// Releasable candidates, least relevant first.
+    /// Releasable candidates, least relevant first. The pass reorders them
+    /// by pipe weight, keeping this order among equals.
     fn candidates(&mut self) -> Vec<Candidate>;
     fn retire(&mut self, candidate: &Candidate) -> RetireAttempt;
     /// Whether `leader` is gone (exited, or its pid now names another
@@ -154,7 +169,15 @@ enum Ending {
     BarHeld,
     /// The hold is on expired evidence, where nothing is released.
     Expired,
-    BudgetSpent,
+    /// Every round ran and each lowered Cairn's pipe weight, and the host is
+    /// still below the bar.
+    RoundCap,
+    /// A whole round of releases, every leader's exit confirmed, did not
+    /// lower Cairn's pipe weight: releasing does not free this host's budget.
+    Ineffective {
+        round: usize,
+        weight: String,
+    },
     PoolExhausted {
         active: usize,
     },
@@ -181,10 +204,15 @@ impl Ending {
                 RECOVERY_SPACING_MS / 1_000
             ),
             Self::Expired => "the hold is on expired evidence, not a degraded pipe".into(),
-            Self::BudgetSpent => format!(
-                "the budget of {MAX_RELEASES_PER_ENGAGEMENT} releases per engagement is spent and \
-                 {}",
+            Self::RoundCap => format!(
+                "the cap of {MAX_ROUNDS_PER_ENGAGEMENT} rounds of {MAX_RELEASES_PER_ROUND} \
+                 releases is reached and {}",
                 still_degraded(latest)
+            ),
+            Self::Ineffective { round, weight } => format!(
+                "round {round}'s {MAX_RELEASES_PER_ROUND} releases, every leader's exit \
+                 confirmed, did not lower Cairn's pipe weight ({weight}), so releasing idle \
+                 sessions does not free this host's pipe budget"
             ),
             Self::PoolExhausted { active } => format!(
                 "no idle, unowned, unprotected session is left to release and {}, with {active} \
@@ -194,6 +222,33 @@ impl Ending {
             ),
             Self::Stopped(why) => why.clone(),
         }
+    }
+}
+
+fn mib(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+/// `9.4→7.3 MiB`, or descriptors where buffers are not measured.
+fn weight_change(measured: bool, before: u64, after: u64) -> String {
+    if measured {
+        format!("{:.1}→{}", before as f64 / (1024.0 * 1024.0), mib(after))
+    } else {
+        format!("{before}→{after} pipe descriptors")
+    }
+}
+
+/// What the pass's releases did to Cairn's pipe weight, for the detail:
+/// `freed 2.1 MiB of Cairn's pipe buffers (9.4→7.3 MiB)`.
+fn describe_weight(measured: bool, before: u64, after: u64) -> String {
+    let change = weight_change(measured, before, after);
+    match (measured, after < before) {
+        (true, true) => format!(
+            "freed {} of Cairn's pipe buffers ({change})",
+            mib(before - after)
+        ),
+        (true, false) => format!("freed none of Cairn's pipe buffers ({change})"),
+        (false, _) => format!("Cairn held {change}"),
     }
 }
 
@@ -207,6 +262,17 @@ pub(crate) fn run_release_pass(
     let mut releases: Vec<ReleaseRecord> = Vec::new();
     let mut tried: HashSet<String> = HashSet::new();
     let mut refused = 0usize;
+    let measured = initial.pipe_buffers_measured;
+    let initial_weight = initial.cairn_pipe_weight();
+    let mut round = 1usize;
+    let mut round_releases = 0usize;
+    // Each round is judged from a baseline taken as it starts, and only when
+    // both ends are complete censuses.
+    let mut round_start_weight = initial_weight;
+    let mut round_start_comparable = initial.comparable();
+    // Descendants of released sessions still alive: their pipes are held
+    // whatever tree they left.
+    let mut survivors: HashSet<ProcessIdentity> = HashSet::new();
     let mut census = initial;
     let mut bar = RecoveryBar::latched();
     let mut latest: Option<PipeCapacity> = None;
@@ -241,8 +307,50 @@ pub(crate) fn run_release_pass(
             world.wait(RECOVERY_SPACING_MS);
             continue;
         }
-        if releases.len() >= MAX_RELEASES_PER_ENGAGEMENT {
-            break Ending::BudgetSpent;
+        if round_releases >= MAX_RELEASES_PER_ROUND {
+            // Every release in a finished round had its leader's exit
+            // confirmed: an unconfirmed one stops the pass.
+            let weight = census.weight_including(&survivors);
+            if !(round_start_comparable && census.comparable()) {
+                break Ending::Stopped(format!(
+                    "round {round}'s effect on Cairn's pipe weight cannot be judged: a census \
+                     at its start or end was partial"
+                ));
+            }
+            if weight >= round_start_weight {
+                break Ending::Ineffective {
+                    round,
+                    weight: weight_change(measured, round_start_weight, weight),
+                };
+            }
+            if round >= MAX_ROUNDS_PER_ENGAGEMENT {
+                break Ending::RoundCap;
+            }
+            // No cooldown for a round with nothing left to release.
+            if world
+                .candidates()
+                .iter()
+                .all(|candidate| tried.contains(&candidate.run_id))
+            {
+                break Ending::PoolExhausted {
+                    active: world.active_sessions(),
+                };
+            }
+            world.wait(ROUND_COOLDOWN_MS);
+            // A fresh baseline: Cairn's weight moves during the cooldown, and
+            // the next round is judged on what it frees, not on that.
+            census = match world.census() {
+                Ok(fresh) => fresh,
+                Err(error) => {
+                    break Ending::Stopped(format!("the census after the cooldown failed: {error}"))
+                }
+            };
+            round += 1;
+            round_releases = 0;
+            refused = 0;
+            round_start_weight = census.weight_including(&survivors);
+            round_start_comparable = census.comparable();
+            continue;
         }
         let now = world.now_ms();
         while window
@@ -261,8 +369,12 @@ pub(crate) fn run_release_pass(
                 "{MAX_REFUSED_CANDIDATES} candidates were refused by their fences"
             ));
         }
-        let Some(candidate) = world
-            .candidates()
+        let mut candidates = world.candidates();
+        // Largest holder first; the world's relevance order among equals.
+        candidates.sort_by_key(|candidate| {
+            std::cmp::Reverse(census.session_pipe_weight(&candidate.run_id))
+        });
+        let Some(candidate) = candidates
             .into_iter()
             .find(|candidate| !tried.contains(&candidate.run_id))
         else {
@@ -288,14 +400,19 @@ pub(crate) fn run_release_pass(
                 continue;
             }
             RetireAttempt::Failed(error) => {
+                log::warn!(
+                    "pipe floor release pass stopped: releasing run {} failed: {error}",
+                    candidate.run_id
+                );
                 break Ending::Stopped(format!(
                     "releasing run {} failed: {error}",
                     candidate.run_id
-                ))
+                ));
             }
         }
         let released_at_ms = world.now_ms();
         window.push_back(released_at_ms);
+        round_releases += 1;
         let leader_exit_confirmed = world.await_exit(candidate.leader);
         let after = world.probe();
         if let Ok(reading) = &after {
@@ -322,6 +439,13 @@ pub(crate) fn run_release_pass(
             ),
             Err(_) => (Vec::new(), Vec::new()),
         };
+        if let Ok(after_census) = &after_census {
+            survivors.extend(
+                descendants
+                    .iter()
+                    .filter(|process| after_census.processes.contains_key(process)),
+            );
+        }
         let mut record = ReleaseRecord {
             seq: releases.len() + 1,
             candidate,
@@ -365,7 +489,11 @@ pub(crate) fn run_release_pass(
             _ => why,
         }
     } else {
-        format!("{}; stopped: {why}", describe_releases(&releases))
+        format!(
+            "{}; {}; stopped: {why}",
+            describe_releases(&releases),
+            describe_weight(measured, initial_weight, census.weight_including(&survivors))
+        )
     };
     ExperimentResult {
         verdict,
@@ -379,12 +507,15 @@ pub(crate) fn run_release_pass(
 /// - recovered: admission reopens after at least one release, on the bar's
 ///   spaced readings or the monitor's own clearance. One reading above the
 ///   floor between releases is not enough;
-/// - not recovered: the whole budget was released with every leader's exit
-///   confirmed, and no after reading left the degraded range;
+/// - not recovered: a whole round of releases, every leader's exit confirmed,
+///   did not lower Cairn's pipe weight. This one disables releases for the
+///   build, so it is reached only on evidence that releasing frees nothing,
+///   never on flat fresh-pipe readings alone;
 /// - skipped: nothing was released because nothing was asked of the pass
 ///   (the floor cleared first, or the hold is on expired evidence);
-/// - inconclusive: anything else, including a pass that ran out of idle
-///   sessions or budget with the host still refusing.
+/// - inconclusive: anything else, including a failed teardown, a pass that
+///   ran out of idle sessions or rounds with the host still refusing, and
+///   releases that freed buffers without reopening admission.
 fn verdict(ending: &Ending, releases: &[ReleaseRecord]) -> Reclamation {
     let reopened = matches!(ending, Ending::Cleared | Ending::BarHeld);
     if releases.is_empty() && (reopened || matches!(ending, Ending::Expired)) {
@@ -393,14 +524,7 @@ fn verdict(ending: &Ending, releases: &[ReleaseRecord]) -> Reclamation {
     if reopened {
         return Reclamation::Recovered;
     }
-    let flat = releases.len() == MAX_RELEASES_PER_ENGAGEMENT
-        && releases.iter().all(|release| {
-            release.leader_exit_confirmed
-                && release
-                    .after
-                    .is_some_and(|after| after.accepted_bytes < DEGRADED_BELOW_BYTES)
-        });
-    if flat {
+    if matches!(ending, Ending::Ineffective { .. }) {
         Reclamation::NotRecovered
     } else {
         Reclamation::Inconclusive
@@ -449,6 +573,16 @@ mod tests {
         tick_ms: u64,
         retired: Vec<String>,
         recorded: usize,
+        /// Cairn's pipe weight at each census, the last repeated.
+        weights: VecDeque<u64>,
+        /// Each candidate's own pipe weight.
+        session_weights: std::collections::HashMap<String, u64>,
+        /// Census calls (0 is the initial one) that come back partial.
+        partial_censuses: HashSet<usize>,
+        censuses: usize,
+        /// Each candidate has a child holding one 64 KiB pipe that outlives
+        /// its leader's release.
+        orphans: bool,
     }
 
     const DEGRADED: FloorNow = FloorNow {
@@ -485,7 +619,20 @@ mod tests {
                 tick_ms: 1_000,
                 retired: Vec::new(),
                 recorded: 0,
+                weights: VecDeque::from([0]),
+                session_weights: std::collections::HashMap::new(),
+                partial_censuses: HashSet::new(),
+                censuses: 0,
+                orphans: false,
             }
+        }
+
+        /// Cairn's weight falls by `step` at every census from `start`.
+        fn falling(mut self, start: u64, step: u64, censuses: usize) -> Self {
+            self.weights = (0..censuses as u64)
+                .map(|index| start.saturating_sub(index * step))
+                .collect();
+            self
         }
     }
 
@@ -505,7 +652,68 @@ mod tests {
             })
         }
         fn census(&mut self) -> Result<Attribution, String> {
-            Ok(Attribution::default())
+            let weight = if self.weights.len() > 1 {
+                self.weights.pop_front().unwrap()
+            } else {
+                self.weights.front().copied().unwrap_or_default()
+            };
+            let sessions = self
+                .candidates
+                .iter()
+                .filter(|candidate| !self.retired.contains(&candidate.run_id))
+                .map(|candidate| super::super::census::SessionCount {
+                    run_id: candidate.run_id.clone(),
+                    session_id: None,
+                    job_id: None,
+                    family: candidate.family.clone(),
+                    state: super::super::census::SessionState::Idle,
+                    processes: 1,
+                    pipe_fds: 4,
+                    pipe_buffer_bytes: self
+                        .session_weights
+                        .get(&candidate.run_id)
+                        .copied()
+                        .unwrap_or_default(),
+                })
+                .collect();
+            let mut attribution = Attribution {
+                supported: true,
+                partial: self.partial_censuses.contains(&self.censuses),
+                pipe_buffers_measured: true,
+                cairn_pairs: std::collections::HashMap::from([(0, weight as u32)]),
+                sessions,
+                ..Attribution::default()
+            };
+            self.censuses += 1;
+            if self.orphans {
+                for (index, candidate) in self.candidates.iter().enumerate() {
+                    let child = ProcessIdentity {
+                        pid: 10_000 + index as u32,
+                        start_time: StartKey(1, 0),
+                    };
+                    let pipe = cairn_procmem::PipeEnd {
+                        pair: 50_000 + index as u64,
+                        buffer_bytes: 65_536,
+                    };
+                    if self.retired.contains(&candidate.run_id) {
+                        // Out of the tree, still alive, still holding it.
+                        attribution.processes.insert(
+                            child,
+                            super::super::census::CountedProcess {
+                                family: "node".into(),
+                                pipe_fds: 1,
+                                pipes: vec![pipe],
+                            },
+                        );
+                    } else {
+                        attribution.cairn_pairs.insert(pipe.pair, pipe.buffer_bytes);
+                        attribution
+                            .trees
+                            .insert(candidate.run_id.clone(), vec![candidate.leader, child]);
+                    }
+                }
+            }
+            Ok(attribution)
         }
         fn candidates(&mut self) -> Vec<Candidate> {
             self.candidates
@@ -547,7 +755,8 @@ mod tests {
     }
 
     fn pass(script: &mut Script, window: &mut VecDeque<u64>) -> ExperimentResult {
-        run_release_pass(script, Attribution::default(), window)
+        let initial = script.census().unwrap();
+        run_release_pass(script, initial, window)
     }
 
     /// No more than the window's releases in any window, whatever the passes.
@@ -591,17 +800,17 @@ mod tests {
     fn a_flapping_host_is_not_declared_recovered() {
         // The 2026-11-23 specimen: every release reads at least 64 KiB right
         // after its leader exits, and the next spaced reading is back at
-        // 512 B. The pass keeps releasing to its budget and says the host is
-        // still degraded.
+        // 512 B. The pass keeps releasing through its round and says the host
+        // is still degraded.
         let mut readings = vec![512];
-        for _ in 0..MAX_RELEASES_PER_ENGAGEMENT {
+        for _ in 0..MAX_RELEASES_PER_ROUND {
             readings.extend([65_536, 512]);
         }
-        let mut script = Script::new(&readings, 40);
+        let mut script = Script::new(&readings, 40).falling(10 << 20, 1 << 16, 40);
         let result = pass(&mut script, &mut VecDeque::new());
         assert_ne!(result.verdict, Reclamation::Recovered, "{}", result.detail);
         assert_eq!(result.verdict, Reclamation::Inconclusive);
-        assert_eq!(result.releases.len(), MAX_RELEASES_PER_ENGAGEMENT);
+        assert_eq!(result.releases.len(), MAX_RELEASES_PER_ROUND);
         assert_rate_bound(&times(&result.releases));
 
         // A reading between the floor and the bar is not recovery either: it
@@ -621,15 +830,168 @@ mod tests {
         assert_eq!(result.verdict, Reclamation::Inconclusive);
     }
 
+    /// A round of confirmed releases that left Cairn's pipe weight where it
+    /// was is the only evidence that disables releases.
     #[test]
-    fn a_whole_flat_budget_is_not_recovered_and_one_more_is_never_made() {
-        let mut script = Script::new(&[512; MAX_RELEASES_PER_ENGAGEMENT + 1], 20);
+    fn a_round_that_frees_none_of_cairns_pipes_is_not_recovered_and_one_more_is_never_made() {
+        let mut script = Script::new(&[512; MAX_RELEASES_PER_ROUND + 1], 20);
+        script.weights = VecDeque::from([8 << 20]);
         script.tick_ms = 10_000;
         let result = pass(&mut script, &mut VecDeque::new());
-        assert_eq!(result.verdict, Reclamation::NotRecovered);
-        assert_eq!(result.releases.len(), MAX_RELEASES_PER_ENGAGEMENT);
-        assert_eq!(script.retired.len(), MAX_RELEASES_PER_ENGAGEMENT);
-        assert_eq!(script.recorded, MAX_RELEASES_PER_ENGAGEMENT);
+        assert_eq!(
+            result.verdict,
+            Reclamation::NotRecovered,
+            "{}",
+            result.detail
+        );
+        assert_eq!(result.releases.len(), MAX_RELEASES_PER_ROUND);
+        assert_eq!(script.retired.len(), MAX_RELEASES_PER_ROUND);
+        assert_eq!(script.recorded, MAX_RELEASES_PER_ROUND);
+        assert!(
+            result.detail.contains("freed none of Cairn's pipe buffers"),
+            "{}",
+            result.detail
+        );
+
+        // The same in the second round, after a first that freed buffers.
+        let mut second = Script::new(&[512; 2 * MAX_RELEASES_PER_ROUND + 2], 30);
+        second.weights = (0..=MAX_RELEASES_PER_ROUND as u64)
+            .map(|index| (8 << 20) - index * (1 << 16))
+            .collect();
+        second.tick_ms = 10_000;
+        let result = pass(&mut second, &mut VecDeque::new());
+        assert_eq!(
+            result.verdict,
+            Reclamation::NotRecovered,
+            "{}",
+            result.detail
+        );
+        assert_eq!(result.releases.len(), 2 * MAX_RELEASES_PER_ROUND);
+        assert!(result.detail.contains("round 2"), "{}", result.detail);
+    }
+
+    /// The 65c19a9b specimen (12-11): ten releases, every fresh-pipe reading
+    /// flat at 512 B, while Cairn's own pipes fell as active sessions took the
+    /// freed room. That is releasing working on a crowded host, not failing:
+    /// the pass waits out the cooldown and runs another round, to its cap,
+    /// and never disables releases.
+    #[test]
+    fn flat_readings_while_cairns_weight_falls_run_more_rounds_and_never_latch() {
+        let releases = MAX_ROUNDS_PER_ENGAGEMENT * MAX_RELEASES_PER_ROUND;
+        let mut script = Script::new(&vec![512; releases + MAX_ROUNDS_PER_ENGAGEMENT + 1], 50)
+            .falling(10 << 20, 1 << 16, releases + 1);
+        script.tick_ms = 10_000;
+        let result = pass(&mut script, &mut VecDeque::new());
+        assert_eq!(
+            result.verdict,
+            Reclamation::Inconclusive,
+            "{}",
+            result.detail
+        );
+        assert_eq!(result.releases.len(), releases);
+        let times = times(&result.releases);
+        assert_rate_bound(&times);
+        for boundary in (MAX_RELEASES_PER_ROUND..releases).step_by(MAX_RELEASES_PER_ROUND) {
+            assert!(
+                times[boundary] - times[boundary - 1] >= ROUND_COOLDOWN_MS,
+                "round boundary {boundary}: {times:?}"
+            );
+        }
+        assert!(
+            result
+                .detail
+                .contains("freed 2.5 MiB of Cairn's pipe buffers (10.0→7.5 MiB)")
+                && result.detail.contains("rounds"),
+            "{}",
+            result.detail
+        );
+    }
+
+    /// Ten releases that freed real buffers, judged against a baseline
+    /// census that missed part of Cairn, would read as ineffective and
+    /// disable releases for the build. A partial census at either end of a
+    /// round leaves it unjudged and the pass inconclusive.
+    #[test]
+    fn a_partial_census_at_either_end_of_a_round_never_latches() {
+        for partial in [0, MAX_RELEASES_PER_ROUND] {
+            let mut script = Script::new(&[512; MAX_RELEASES_PER_ROUND + 2], 20);
+            script.weights = VecDeque::from([2 << 20]);
+            script.partial_censuses.insert(partial);
+            script.tick_ms = 10_000;
+            let result = pass(&mut script, &mut VecDeque::new());
+            assert_eq!(
+                result.verdict,
+                Reclamation::Inconclusive,
+                "partial census {partial}: {}",
+                result.detail
+            );
+            assert!(result.detail.contains("partial"), "{}", result.detail);
+        }
+    }
+
+    /// Weight that grows during the cooldown is not the next round's doing:
+    /// round 2 is judged from a census taken after the wait. Here Cairn is at
+    /// 7 MiB when round 1 ends, 9 MiB after the cooldown, and round 2 frees
+    /// 1 MiB to 8 MiB, which is effective.
+    #[test]
+    fn the_next_round_is_judged_from_a_baseline_taken_after_the_cooldown() {
+        const MIB: u64 = 1 << 20;
+        let mut weights: Vec<u64> = (0..=MAX_RELEASES_PER_ROUND as u64)
+            .map(|index| 8 * MIB - index * MIB / 10)
+            .collect();
+        weights.push(9 * MIB);
+        weights.extend((1..=MAX_RELEASES_PER_ROUND as u64).map(|index| 9 * MIB - index * MIB / 10));
+        let mut script = Script::new(&[512; 3 * MAX_RELEASES_PER_ROUND + 4], 40);
+        script.weights = weights.into();
+        script.tick_ms = 10_000;
+        let result = pass(&mut script, &mut VecDeque::new());
+        // Round 2 was effective, so round 3 ran; its own flat weight is
+        // what ends the pass.
+        assert!(
+            result.releases.len() > 2 * MAX_RELEASES_PER_ROUND,
+            "round 3 ran: {}",
+            result.detail
+        );
+        assert!(result.detail.contains("round 3"), "{}", result.detail);
+    }
+
+    /// A child that outlives its released leader drops out of the tree but
+    /// keeps its pipe: that is no reduction, so a round of such releases is
+    /// ineffective rather than a reason for another round.
+    #[test]
+    fn an_orphan_that_keeps_its_pipes_is_not_counted_as_freed() {
+        let mut script = Script::new(&[512; MAX_RELEASES_PER_ROUND + 2], 20);
+        script.weights = VecDeque::from([1 << 20]);
+        script.orphans = true;
+        script.tick_ms = 10_000;
+        let result = pass(&mut script, &mut VecDeque::new());
+        assert_eq!(result.verdict, Reclamation::NotRecovered, "{}", result.detail);
+        assert_eq!(result.releases.len(), MAX_RELEASES_PER_ROUND);
+        assert!(result
+            .releases
+            .iter()
+            .all(|release| release.surviving_descendants.len() == 1));
+    }
+
+    #[test]
+    fn the_largest_holder_goes_first_and_relevance_breaks_ties() {
+        let mut script = Script::new(&[512; 10], 4);
+        script.session_weights = [
+            ("run-0", 100),
+            ("run-1", 300),
+            ("run-2", 100),
+            ("run-3", 200),
+        ]
+        .into_iter()
+        .map(|(run, weight)| (run.to_string(), weight))
+        .collect();
+        let result = pass(&mut script, &mut VecDeque::new());
+        assert_eq!(
+            script.retired,
+            vec!["run-1", "run-3", "run-0", "run-2"],
+            "{}",
+            result.detail
+        );
     }
 
     #[test]
@@ -712,10 +1074,17 @@ mod tests {
         assert!(!result.releases[0].leader_exit_confirmed);
         assert_eq!(result.verdict, Reclamation::Inconclusive);
 
+        // A failed teardown stops the pass and never disables releases.
         let mut failing = Script::new(&[512, 512], 3);
         failing.fail.insert("run-0".into());
         let result = pass(&mut failing, &mut VecDeque::new());
         assert!(result.releases.is_empty());
+        assert_eq!(result.verdict, Reclamation::Inconclusive);
+        assert!(
+            result.detail.contains("teardown failed"),
+            "{}",
+            result.detail
+        );
     }
 
     #[test]
@@ -766,6 +1135,7 @@ mod tests {
                     CountedProcess {
                         family: "node".into(),
                         pipe_fds: 6,
+                        pipes: Vec::new(),
                     },
                 );
                 Ok(after)

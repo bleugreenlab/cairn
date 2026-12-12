@@ -2839,6 +2839,17 @@ mod tests {
     /// as a notice, with the session open and the job's terminal running.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_detached_batch_still_reports_to_its_job_after_its_idle_process_is_released() {
+        for grounds in [
+            crate::orchestrator::lifecycle::RetireGrounds::PipePressure,
+            crate::orchestrator::lifecycle::RetireGrounds::PipeBudget,
+        ] {
+            detached_batch_reports_after_release(grounds).await;
+        }
+    }
+
+    async fn detached_batch_reports_after_release(
+        grounds: crate::orchestrator::lifecycle::RetireGrounds,
+    ) {
         let mut orch = orch_with_job().await;
         orch.warm_gc = Some(std::sync::Arc::new(
             crate::agent_process::gc::WarmProcessGC::new(6),
@@ -2863,11 +2874,7 @@ mod tests {
             .lock()
             .unwrap()
             .register("run".into(), handle);
-        let released = crate::orchestrator::lifecycle::retire_unowned_idle(
-            &orch,
-            "run",
-            crate::orchestrator::lifecycle::RetireGrounds::PipePressure,
-        );
+        let released = crate::orchestrator::lifecycle::retire_unowned_idle(&orch, "run", grounds);
         assert!(released.is_ok(), "{released:?}");
 
         assert!(settle_and_deliver(&orch, &db, "req-1", "succeeded", "ok").await);

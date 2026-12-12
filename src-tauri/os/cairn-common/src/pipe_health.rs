@@ -45,6 +45,12 @@ pub const PROBE_CAP_BYTES: u64 = 64 * 1024;
 /// chunks the cap needs.
 pub const PROBE_MAX_ATTEMPTS: u32 = 2 * (PROBE_CAP_BYTES as u32 / PROBE_CHUNK_BYTES as u32);
 
+/// The macOS kernel's budget for every pipe buffer on the host together: xnu
+/// `bsd/sys/pipe.h` defines `PIPE_KVAMAX` as 16 MiB and `sys_pipe.c` sets
+/// `maxpipekva` to it. Fixed whatever the host's RAM, and a buffer once grown
+/// is never shrunk, so 256 pipes grown to 64 KiB spend all of it.
+pub const KERNEL_PIPE_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
+
 /// How often a monitor samples.
 pub const SAMPLE_INTERVAL_MS: u64 = 5_000;
 /// A fresh reading below this enters the degraded state at once. Operational,

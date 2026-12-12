@@ -334,6 +334,70 @@ pub fn child_pids(ppid: u32) -> Option<Vec<u32>> {
 
 /// `PROX_FDTYPE_PIPE` from the macOS SDK's sys/proc_info.h.
 const PROX_FDTYPE_PIPE: u32 = 6;
+/// `PROC_PIDFDPIPEINFO` from sys/proc_info.h.
+const PROC_PIDFDPIPEINFO: libc::c_int = 6;
+
+/// `struct proc_fileinfo` from sys/proc_info.h, which libc does not define.
+#[repr(C)]
+struct ProcFileInfo {
+    fi_openflags: u32,
+    fi_status: u32,
+    fi_offset: libc::off_t,
+    fi_type: i32,
+    fi_guardflags: u32,
+}
+
+/// `struct pipe_info` from sys/proc_info.h.
+#[repr(C)]
+struct PipeInfo {
+    pipe_stat: libc::vinfo_stat,
+    pipe_handle: u64,
+    pipe_peerhandle: u64,
+    pipe_status: libc::c_int,
+    rfu_1: libc::c_int,
+}
+
+/// `struct pipe_fdinfo`, what `PROC_PIDFDPIPEINFO` fills.
+#[repr(C)]
+struct PipeFdInfo {
+    pfi: ProcFileInfo,
+    pipeinfo: PipeInfo,
+}
+
+// The SDK's `sizeof(struct pipe_fdinfo)`: the kernel fills exactly this many
+// bytes or refuses, so a layout drift fails the build instead of misreading.
+const _: () = assert!(std::mem::size_of::<PipeFdInfo>() == 184);
+
+/// One pipe descriptor's pipe and buffer: `Ok(None)` when the descriptor or
+/// its process went away between the listing and this read, `Err` when the
+/// read failed otherwise, which leaves the census without that pipe's size.
+fn pipe_end(pid: i32, fd: i32) -> Result<Option<crate::fd_census::PipeEnd>, ()> {
+    let size = std::mem::size_of::<PipeFdInfo>() as libc::c_int;
+    // SAFETY: all-zero is a valid value for these plain C structs.
+    let mut info: PipeFdInfo = unsafe { std::mem::zeroed() };
+    // SAFETY: the buffer is `size` bytes and the kernel is told so.
+    let filled = unsafe {
+        libc::proc_pidfdinfo(
+            pid,
+            fd,
+            PROC_PIDFDPIPEINFO,
+            (&mut info as *mut PipeFdInfo).cast(),
+            size,
+        )
+    };
+    if filled != size {
+        return match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::EBADF) | Some(libc::ESRCH) => Ok(None),
+            _ => Err(()),
+        };
+    }
+    let (own, peer) = (info.pipeinfo.pipe_handle, info.pipeinfo.pipe_peerhandle);
+    Ok(Some(crate::fd_census::PipeEnd {
+        // A pipe whose other end closed has no peer handle.
+        pair: if peer == 0 { own } else { own.min(peer) },
+        buffer_bytes: info.pipeinfo.pipe_stat.vst_blksize.max(0) as u32,
+    }))
+}
 /// `PROC_PIDPATHINFO_MAXSIZE` from libproc.h.
 const PROC_PIDPATHINFO_MAXSIZE: usize = 4 * 1024;
 
@@ -342,6 +406,7 @@ const PROC_PIDPATHINFO_MAXSIZE: usize = 4 * 1024;
 pub fn fd_census_into(deadline: std::time::Instant, out: &mut crate::fd_census::FdCensus) -> bool {
     // SAFETY: getuid cannot fail.
     let uid = unsafe { libc::getuid() };
+    out.pipe_buffers_measured = true;
     let needed = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
     if needed <= 0 {
         out.partial = true;
@@ -372,8 +437,19 @@ pub fn fd_census_into(deadline: std::time::Instant, out: &mut crate::fd_census::
         if info.pbi_uid != uid || info.pbi_status == libc::SZOMB {
             continue;
         }
-        let (pipe_fds, total_fds) = match descriptor_counts(pid) {
-            Ok(counts) => counts,
+        let (pipe_fds, total_fds, pipes) = match descriptor_counts(pid) {
+            Ok(Descriptors {
+                pipe_fds,
+                total_fds,
+                pipes,
+                pipe_reads_failed,
+            }) => {
+                if pipe_reads_failed > 0 {
+                    out.pipe_reads_failed += pipe_reads_failed;
+                    out.partial = true;
+                }
+                (pipe_fds, total_fds, pipes)
+            }
             Err(error) if error.raw_os_error() == Some(libc::ESRCH) => continue,
             Err(_) => {
                 out.unreadable += 1;
@@ -394,13 +470,22 @@ pub fn fd_census_into(deadline: std::time::Instant, out: &mut crate::fd_census::
             path_basename: executable_basename(pid),
             pipe_fds,
             total_fds,
+            pipes,
         });
     }
     true
 }
 
-/// (pipe descriptors, all descriptors) for one process.
-fn descriptor_counts(pid: i32) -> std::io::Result<(u32, u32)> {
+/// One process's descriptors.
+struct Descriptors {
+    pipe_fds: u32,
+    total_fds: u32,
+    pipes: Vec<crate::fd_census::PipeEnd>,
+    /// Pipe descriptors whose size could not be read.
+    pipe_reads_failed: u32,
+}
+
+fn descriptor_counts(pid: i32) -> std::io::Result<Descriptors> {
     let entry_size = std::mem::size_of::<libc::proc_fdinfo>();
     // SAFETY: a null buffer asks only for the size.
     let needed =
@@ -411,7 +496,12 @@ fn descriptor_counts(pid: i32) -> std::io::Result<(u32, u32)> {
     if needed == 0 {
         let error = std::io::Error::last_os_error();
         return match error.raw_os_error() {
-            Some(0) | None => Ok((0, 0)),
+            Some(0) | None => Ok(Descriptors {
+                pipe_fds: 0,
+                total_fds: 0,
+                pipes: Vec::new(),
+                pipe_reads_failed: 0,
+            }),
             _ => Err(error),
         };
     }
@@ -434,11 +524,26 @@ fn descriptor_counts(pid: i32) -> std::io::Result<(u32, u32)> {
     }
     // SAFETY: the kernel initialized `filled` bytes of whole entries.
     unsafe { entries.set_len(filled as usize / entry_size) };
-    let pipes = entries
+    let pipe_fds: Vec<i32> = entries
         .iter()
         .filter(|entry| entry.proc_fdtype == PROX_FDTYPE_PIPE)
-        .count();
-    Ok((pipes as u32, entries.len() as u32))
+        .map(|entry| entry.proc_fd)
+        .collect();
+    let mut pipes = Vec::with_capacity(pipe_fds.len());
+    let mut pipe_reads_failed = 0;
+    for fd in &pipe_fds {
+        match pipe_end(pid, *fd) {
+            Ok(Some(pipe)) => pipes.push(pipe),
+            Ok(None) => {}
+            Err(()) => pipe_reads_failed += 1,
+        }
+    }
+    Ok(Descriptors {
+        pipe_fds: pipe_fds.len() as u32,
+        total_fds: entries.len() as u32,
+        pipes,
+        pipe_reads_failed,
+    })
 }
 
 fn executable_basename(pid: i32) -> Option<String> {
@@ -619,6 +724,53 @@ pub fn process_rss_bytes(pid: u32) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Both ends of one pipe name one pair, and the buffer a full pipe reports
+    /// is what it accepted, floored at the 16 KiB the kernel reports for any
+    /// smaller buffer. Filling, not a fixed 64 KiB write, because a host whose
+    /// pipe budget is spent never grows the buffer.
+    #[test]
+    fn a_pipes_two_ends_share_a_pair_and_report_their_buffer() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `pipe` writes two descriptors into the array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: just created, owned by nothing else.
+        let [read, write] = fds.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+        let pid = std::process::id() as i32;
+        let untouched = pipe_end(pid, read.as_raw_fd())
+            .unwrap()
+            .expect("the read end reads");
+        assert!(untouched.buffer_bytes <= 16_384, "{untouched:?}");
+        // SAFETY: setting O_NONBLOCK on a descriptor this test owns.
+        unsafe {
+            let flags = libc::fcntl(write.as_raw_fd(), libc::F_GETFL);
+            libc::fcntl(write.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+        let chunk = [0_u8; 512];
+        let mut accepted = 0_u32;
+        loop {
+            // SAFETY: writes from a live 512-byte buffer.
+            let wrote =
+                unsafe { libc::write(write.as_raw_fd(), chunk.as_ptr().cast(), chunk.len()) };
+            if wrote <= 0 {
+                break;
+            }
+            accepted += wrote as u32;
+        }
+        let read_end = pipe_end(pid, read.as_raw_fd()).unwrap().unwrap();
+        let write_end = pipe_end(pid, write.as_raw_fd()).unwrap().unwrap();
+        assert_eq!(read_end.pair, write_end.pair);
+        assert_eq!(
+            read_end.buffer_bytes,
+            accepted.max(16_384),
+            "accepted {accepted}"
+        );
+        assert_eq!(write_end.buffer_bytes, read_end.buffer_bytes);
+        // A closed descriptor is gone, not a failed read.
+        drop(read);
+        assert_eq!(pipe_end(pid, 987_654), Ok(None));
+    }
+
     #[test]
     fn mach_conversion_preserves_apple_silicon_timebase() {
         assert_eq!(mach_ticks_to_ms(24_000_000, (125, 3)), 1000);
