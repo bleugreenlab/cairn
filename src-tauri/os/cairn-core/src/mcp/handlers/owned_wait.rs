@@ -935,6 +935,37 @@ async fn check_requests(
         let open: Vec<&requests::CheckRequestRow> =
             rows.iter().filter(|row| row.is_open()).collect();
         let now = chrono::Utc::now().timestamp_millis();
+        let mut answered = Vec::new();
+        for row in &open {
+            if let Some((note, at)) = requests::reuse_note(&request_db, project_id, &row.id).await {
+                if at >= created {
+                    answered.push(serde_json::json!({
+                        "uri": row.uri(&project_key),
+                        "suite": row.suite,
+                        "state": row.state,
+                        "recordedElsewhere": note,
+                    }));
+                }
+            }
+        }
+        if !answered.is_empty() {
+            let mut targets = Vec::new();
+            for row in &open {
+                let request = row.uri(&project_key);
+                crate::orchestrator::wakes::hand_settle_wake_to(orch, &wait.job_id, &request)
+                    .await?;
+                targets.push(request);
+            }
+            return Ok(serde_json::json!({
+                "outcome": "answered_elsewhere",
+                "checks": uri,
+                "summary": "A verdict for this suite was recorded elsewhere while you waited; it is not this request's own answer, for the reason each request names. Decide whether it answers you.",
+                "requests": answered,
+                "next": not_placed_next(&targets),
+                "elapsedMs": now - created,
+            })
+            .to_string());
+        }
         let mut patience = HEARTBEAT;
         if let Some(due) = unplaced_deadline(&open, created) {
             if now >= due {
@@ -960,12 +991,14 @@ async fn check_requests(
     }
 }
 
-/// How long a checks wait stays parked on work no machine has taken before it
-/// resumes its agent with why (`outcome: "not_placed"`). Counted per wait, and
-/// only over time with no lane running, so a suite that runs for hours is never
-/// cut short and an agent that waits again is told again after the same bound.
-/// Nothing about the work changes when it fires: the check stays queued.
-pub(crate) const NOT_PLACED_BOUND_MS: i64 = 20 * 60 * 1000;
+// How long a checks wait stays parked on work no machine has taken before it
+// resumes its agent with why (`outcome: "not_placed"`): the requests' one
+// bound, the same one that notifies a filer who ended its turn. Counted per
+// wait, and only over time with no lane running, so a suite that runs for
+// hours is never cut short and an agent that waits again is told again after
+// the same bound. Nothing about the work changes when it fires: the check
+// stays queued.
+use crate::execution::checks::requests::NOT_PLACED_BOUND_MS;
 
 /// When every open request a wait depends on will have gone
 /// [`NOT_PLACED_BOUND_MS`] without a machine during this wait, or `None`
@@ -1016,25 +1049,9 @@ fn not_placed_requests_result(
     let mut unplaced = Vec::new();
     let mut targets = Vec::new();
     for row in open {
-        let request = row.uri(project_key);
-        let queued_since = row.queued_at_ms.unwrap_or(row.accepted_at_ms);
-        let mut entry = serde_json::json!({
-            "uri": request,
-            "suite": row.suite,
-            "state": row.state,
-            "queuedFor": human_duration(now.saturating_sub(queued_since).max(0) as u64),
-            "refusals": row.held_count,
-            "reasons": row.placement_reasons(),
-        });
-        if let Some(machine) = &row.pinned_executor {
-            entry["pinnedTo"] = serde_json::json!(machine);
-        }
-        if let Some(at) = row.held_at_ms {
-            entry["latestRefusalAgo"] =
-                serde_json::json!(human_duration(now.saturating_sub(at).max(0) as u64));
-        }
-        unplaced.push(entry);
-        targets.push(request);
+        let entry = crate::execution::checks::requests::Unplaced::of(row, project_key, now);
+        unplaced.push(entry.json());
+        targets.push(entry.uri().to_string());
     }
     serde_json::json!({
         "outcome": "not_placed",

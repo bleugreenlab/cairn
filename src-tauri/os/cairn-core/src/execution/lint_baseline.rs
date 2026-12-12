@@ -113,6 +113,23 @@ pub(crate) fn subtracts_base_findings(check_name: &str) -> bool {
     finding_set_parser(check_name).is_some()
 }
 
+/// The checks whose related selection is a filter over their whole suite by
+/// construction: one runner derives both from the same tree
+/// (`scripts/test-rust-nextest.ts related` against its default whole run,
+/// `scripts/test-frontend.ts scoped` against the whole run). A whole-suite
+/// green at a tree therefore answers a related request at that tree under the
+/// same build, environment and contract; nothing else on this list's
+/// complement is known to have that shape. A check joins only when its related
+/// mode is a filter over its full mode. A base-subtracting check never does:
+/// its verdict depends on the base it is measured against.
+const WHOLE_SUITE_ANSWERS_RELATED: &[&str] = &["rust-tests", "frontend-tests"];
+
+/// Whether a whole-suite green of `check_name` answers a related request at
+/// the same tree ([`WHOLE_SUITE_ANSWERS_RELATED`]).
+pub(crate) fn whole_suite_green_answers_related(check_name: &str) -> bool {
+    WHOLE_SUITE_ANSWERS_RELATED.contains(&check_name) && !subtracts_base_findings(check_name)
+}
+
 /// What one run of the subtracting checks is told about its base
 /// (`readLintBaseline` in scripts/lib/lint-baseline.ts).
 #[derive(Debug, Clone, PartialEq, Eq)]

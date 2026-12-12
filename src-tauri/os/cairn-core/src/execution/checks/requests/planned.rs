@@ -1524,7 +1524,7 @@ async fn submit_with_progress(
     mut request: PlannedCheckRequest,
     phase: WriteLanePhase,
 ) -> Result<PlannedCheckBatchOutcome, String> {
-    let (progress, writer) = progress_writer(db, id.to_string());
+    let (progress, writer) = progress_writer(orch, db, id.to_string());
     let recording = request
         .item
         .recording_plan

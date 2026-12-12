@@ -127,6 +127,8 @@ pub(super) async fn announce(
     if let (true, Some(job_id)) = (requester_parked, row.requester_job_id.as_deref()) {
         crate::orchestrator::wakes::take_settle_wake_back(orch, job_id, &uri).await;
     }
+    // A settled request has nothing more to say while open.
+    crate::orchestrator::wakes::retire_check_request_notices(orch, &uri).await;
     if !crate::orchestrator::wakes::check_request_watched(orch, &uri).await {
         return;
     }
@@ -154,8 +156,9 @@ pub(super) async fn retire_requester_wake(
         .await
     {
         Ok(Some(project_key)) => {
-            crate::orchestrator::wakes::take_settle_wake_back(orch, job_id, &row.uri(&project_key))
-                .await
+            let uri = row.uri(&project_key);
+            crate::orchestrator::wakes::take_settle_wake_back(orch, job_id, &uri).await;
+            crate::orchestrator::wakes::retire_check_request_notices(orch, &uri).await;
         }
         Ok(None) => {}
         Err(error) => log::warn!(
@@ -248,6 +251,9 @@ pub(crate) async fn settled_notice(
     );
     if let Some(carried) = carried_clause(db, row).await {
         out.push_str(&format!("\n{carried}"));
+    }
+    if let Some((note, _)) = super::answered::reuse_note(db, &row.project_id, &row.id).await {
+        out.push_str(&format!("\nRecorded elsewhere: {note}."));
     }
     let observation_ref = result.and_then(|result| result.observation_ref.as_deref());
     let observation_id = result
@@ -346,6 +352,78 @@ async fn recorded_tests(
     let parsed: crate::execution::check_parsers::ParsedCheckResult =
         serde_json::from_str(&json).ok()?;
     parsed.is_test_runner().then_some(parsed)
+}
+
+/// Where one request no machine has taken stands, in the words of its own
+/// record: what a `not_placed` wait answers with for it, and what the notice
+/// to a filer that ended its turn says.
+pub(crate) struct Unplaced {
+    uri: String,
+    suite: String,
+    state: String,
+    queued_for: String,
+    refusals: i64,
+    reasons: Vec<String>,
+    pinned_to: Option<String>,
+    latest_refusal_ago: Option<String>,
+}
+
+impl Unplaced {
+    pub(crate) fn of(row: &CheckRequestRow, project_key: &str, now: i64) -> Self {
+        use crate::execution::checks_status::human_duration;
+        let ago = |at: i64| human_duration(now.saturating_sub(at).max(0) as u64);
+        Self {
+            uri: row.uri(project_key),
+            suite: row.suite.clone(),
+            state: row.state.clone(),
+            queued_for: ago(row.queued_at_ms.unwrap_or(row.accepted_at_ms)),
+            refusals: row.held_count,
+            reasons: row.placement_reasons(),
+            pinned_to: row.pinned_executor.clone(),
+            latest_refusal_ago: row.held_at_ms.map(ago),
+        }
+    }
+
+    pub(crate) fn uri(&self) -> &str {
+        &self.uri
+    }
+
+    pub(crate) fn json(&self) -> serde_json::Value {
+        let mut entry = serde_json::json!({
+            "uri": self.uri,
+            "suite": self.suite,
+            "state": self.state,
+            "queuedFor": self.queued_for,
+            "refusals": self.refusals,
+            "reasons": self.reasons,
+            "text": self.sentence(),
+        });
+        if let Some(machine) = &self.pinned_to {
+            entry["pinnedTo"] = serde_json::json!(machine);
+        }
+        if let Some(ago) = &self.latest_refusal_ago {
+            entry["latestRefusalAgo"] = serde_json::json!(ago);
+        }
+        entry
+    }
+
+    /// One sentence: the request, how long it has queued, how often it was
+    /// refused and why.
+    pub(crate) fn sentence(&self) -> String {
+        let pinned = self
+            .pinned_to
+            .as_deref()
+            .map(|machine| format!(", pinned to {machine}"))
+            .unwrap_or_default();
+        let reasons = match self.reasons.as_slice() {
+            [] => String::new(),
+            reasons => format!("; the latest: {}", reasons.join("; ")),
+        };
+        format!(
+            "No machine has taken {} (`{}`{pinned}), queued {}: {} refusals{reasons}.",
+            self.uri, self.suite, self.queued_for, self.refusals
+        )
+    }
 }
 
 /// A check request an address names, with the database its row lives in.

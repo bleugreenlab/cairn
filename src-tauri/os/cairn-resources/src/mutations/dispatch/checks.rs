@@ -308,13 +308,20 @@ async fn file(
                     .join(", ")
             ),
         };
+        let elsewhere = requests::reuse_note(&request_db, &project_id, &request.id)
+            .await
+            .map(|(note, _)| note);
+        let elsewhere_clause = elsewhere
+            .as_deref()
+            .map(|note| format!(". Recorded elsewhere: {note}"))
+            .unwrap_or_default();
         match &verdict {
             Some(verdict) => lines.push(format!(
-                "{} {}: {verdict}{joined}{carry}{replacements}",
+                "{} {}: {verdict}{joined}{carry}{replacements}{elsewhere_clause}",
                 request.suite, request.uri
             )),
             None => lines.push(format!(
-                "{} {} is {state}{joined}{carry}{replacements}; nothing is placed for you but the check. Either end your turn and its outcome wakes you when it settles (no call needed), or stay in this turn and wait for it: {wait}",
+                "{} {} is {state}{joined}{carry}{replacements}{elsewhere_clause}; nothing is placed for you but the check. Either end your turn and its outcome wakes you when it settles (no call needed), or stay in this turn and wait for it: {wait}",
                 request.suite, request.uri
             )),
         }
@@ -327,6 +334,7 @@ async fn file(
             "carry": request.carry,
             "replacements": request.replacements,
             "verdict": verdict,
+            "recordedElsewhere": elsewhere,
             "waitFor": wait,
         }));
     }

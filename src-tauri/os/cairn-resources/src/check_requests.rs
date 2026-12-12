@@ -128,6 +128,9 @@ fn render(project: &str, row: &CheckRequestRow, value: &serde_json::Value) -> St
         lines.push(format!("- Commit: {commit}"));
     }
     lines.extend(capture_lines(&value["capture"]));
+    if let Some(note) = value["recordedElsewhere"].as_str() {
+        lines.push(format!("- Recorded elsewhere: {note}"));
+    }
     if let Some(machine) = &row.pinned_executor {
         lines.push(format!("- Pinned to: {}", executor_link(machine)));
     }

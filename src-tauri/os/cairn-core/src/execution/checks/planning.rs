@@ -3158,6 +3158,13 @@ where
                             Ok(identity) => {
                                 if let Some(orch) = diagnostic_orch {
                                     orch.invalidate_project_check_results(project_id);
+                                    // A queued request this verdict answers, or
+                                    // might, hears of it.
+                                    super::requests::observation_recorded(
+                                        orch,
+                                        project_id,
+                                        &identity.id,
+                                    );
                                 }
                                 let reason = provenance.as_ref().is_some_and(|meta| {
                                 meta.executor_id != crate::fleet::COLOCATED_EXECUTOR_ID

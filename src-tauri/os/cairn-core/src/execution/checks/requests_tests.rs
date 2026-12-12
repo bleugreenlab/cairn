@@ -264,6 +264,37 @@ async fn an_exact_revision_is_resolved_at_acceptance() {
     assert_eq!(filed.uri, "cairn://p/proj/check-requests/1");
     let _ = &fixture.repo;
 }
+/// An explicit revision that is the filer's own head as it files is marked as
+/// such; one naming an older commit is not.
+#[tokio::test]
+async fn an_explicit_revision_is_marked_when_it_is_the_filers_head() {
+    let Some(bin) = crate::jj::testing::jj_bin() else {
+        return;
+    };
+    let fixture = branch_fixture(&bin).await;
+    for (revision, at_head) in [(&fixture.agent, 1), (&fixture.main, 0)] {
+        let filed = file_check_request(&fixture.orch, spec("unit", Some(revision)))
+            .await
+            .unwrap();
+        let marked = fixture
+            .orch
+            .db
+            .local
+            .query_one(
+                "SELECT filed_at_own_head FROM check_requests WHERE id=?1",
+                (filed.id.clone(),),
+                |row| row.i64(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(marked, at_head, "{revision}");
+        // A joining filing never rewrites the original filing's mark.
+        let joined = file_check_request(&fixture.orch, spec("unit", Some(revision)))
+            .await
+            .unwrap();
+        assert!(joined.joined && joined.id == filed.id, "{revision}");
+    }
+}
 const RECOVERY_CONTEXT: &str = r#"{"project_key":"proj","placement":{"selector":null,"verdict_platforms":[],"executor_name":null,"note":null},"runtime_instruments":[]}"#;
 /// The same requester asking for the same suite on the same revision and
 /// placement while one is open gets that request back, not a second one. A
@@ -1501,7 +1532,7 @@ async fn settle_wakes_told(orch: &Orchestrator) -> i64 {
 /// verdict that finally comes wakes the agent exactly once.
 #[tokio::test]
 async fn an_unplaced_request_resumes_its_waiter_and_its_verdict_still_wakes_it_once() {
-    use crate::mcp::handlers::owned_wait::NOT_PLACED_BOUND_MS;
+    use super::NOT_PLACED_BOUND_MS;
     let (_root, orch) = row_fixture().await;
     seed_waiting_node(&orch).await;
     let id = insert_request(
@@ -1601,7 +1632,7 @@ async fn an_unplaced_request_resumes_its_waiter_and_its_verdict_still_wakes_it_o
 /// long its suite takes.
 #[tokio::test]
 async fn a_running_request_never_resumes_its_waiter_early() {
-    use crate::mcp::handlers::owned_wait::NOT_PLACED_BOUND_MS;
+    use super::NOT_PLACED_BOUND_MS;
     let (_root, orch) = row_fixture().await;
     seed_waiting_node(&orch).await;
     let id = insert_request(&orch, "running", "executor='bgsrv-ub', held_count=3").await;
@@ -2054,6 +2085,221 @@ fn request_against_recorded(recorded: Recorded) {
             "no new observation"
         );
     });
+}
+
+/// What is already recorded for the suite at the request's tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WholeSuite {
+    /// A whole-suite green of a check whose related run filters its whole.
+    Green,
+    /// The same green, but with tests deferred: not the whole suite.
+    Deferred,
+    /// A whole-suite row that executed no test: never green.
+    NoTests,
+    /// A whole-suite green of a check outside the list.
+    OutsideTheList,
+}
+
+/// A related request at a tree whose whole suite already passed is answered
+/// from that row and places nothing, for a check whose related selection is a
+/// filter of its whole suite. A row with tests deferred, a row that ran no
+/// test, and a check outside the list each run afresh.
+#[test]
+#[serial_test::serial(jj)]
+fn a_whole_suite_green_at_the_tree_answers_a_related_request() {
+    for recorded in [
+        WholeSuite::Green,
+        WholeSuite::Deferred,
+        WholeSuite::NoTests,
+        WholeSuite::OutsideTheList,
+    ] {
+        related_request_against_whole_suite(recorded);
+    }
+}
+
+fn related_request_against_whole_suite(recorded: WholeSuite) {
+    use crate::execution::checks::write_check_stack_headroom::commit;
+    use crate::jj::tests::{git, init_project, jj_bin};
+    use cairn_common::executor_protocol::ExecutorMessage;
+    let Some(bin) = jj_bin() else {
+        return;
+    };
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let repo = project.path().to_path_buf();
+    init_project(&repo);
+    commit(
+        &repo,
+        &[(
+            ".cairn/config.yaml",
+            "checks:\n  rust-tests:\n    command: echo {changedFiles}\n    fullCommand: echo all\n    when: review\n  unit:\n    command: echo {changedFiles}\n    fullCommand: echo all\n    when: review\n",
+        )],
+        "declare the suites",
+    );
+    git(&repo, &["checkout", "-q", "-b", "agent/requester"]);
+    let head = commit(&repo, &[("shared.rs", "changed\n")], "change");
+    git(&repo, &["checkout", "-q", "main"]);
+    let suite = match recorded {
+        WholeSuite::OutsideTheList => "unit",
+        _ => "rust-tests",
+    };
+    crate::stack_headroom::within_budget(
+        "related request against a whole-suite green",
+        move || async move {
+            let config_dir = home.path().to_path_buf();
+            let local = Arc::new(
+                crate::storage::LocalDb::open_migrated_for_test(config_dir.join("checks.db"))
+                    .await
+                    .unwrap(),
+            );
+            local
+                .execute_script(format!(
+                    "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('ws','w',1,1);
+                     INSERT INTO projects(id,workspace_id,name,key,repo_path,default_branch,created_at,updated_at)
+                       VALUES('p','ws','P','proj','{}','main',1,1);
+                     INSERT INTO jobs(id,project_id,branch,status,created_at,updated_at)
+                       VALUES('j','p','agent/requester','running',1,1);",
+                    repo.to_string_lossy(),
+                ))
+                .await
+                .unwrap();
+            crate::projects::library_trust::trust_for_test(&local, "p").await;
+            let search = Arc::new(
+                crate::storage::SearchIndex::open_or_create(config_dir.join("search")).unwrap(),
+            );
+            let orch = Orchestrator::builder(
+                Arc::new(crate::db::DbState::new(local.clone(), search)),
+                Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+                config_dir.clone(),
+                crate::resource_support::testing::port(),
+            )
+            .fixture_compute_budgets()
+            .jj_binary_path(bin.clone())
+            .build();
+            // The whole-suite row carries what the planner keys this request's
+            // contract with: its tree and its verdict environment.
+            let contract = super::super::manual::resolve_manual_check_contract_snapshot(
+                &orch,
+                "j",
+                suite,
+                super::super::classify_manual_check_revision(&orch, "j", &head)
+                    .await
+                    .unwrap(),
+                None,
+                None,
+                RequestedSelection::Related,
+            )
+            .await
+            .unwrap();
+            assert!(
+                contract.related.is_some(),
+                "the request runs a related selection"
+            );
+            let tree = contract.context.tree_hash.clone();
+            let environment =
+                super::super::planning::effective_verdict_environment_hash(&contract.plan, &[]);
+            let (passed, deferred) = match recorded {
+                WholeSuite::NoTests => (0, 0),
+                WholeSuite::Deferred => (9, 3),
+                _ => (9, 0),
+            };
+            local
+                .execute_script(format!(
+                    "INSERT INTO check_result_observations(id,project_id,commit_sha,tree_hash,check_name,input_hash,
+                         environment_fingerprint,exit_code,verdict,complete,reusable,parser_version,
+                         result_schema_version,ran_at,duration_ms,cadence,output_tail,verdict_platform,selection,
+                         deferred_count,runner_build_id,verdict_environment_hash,config_source,defined_by_commit_sha,verdict_result_json)
+                       VALUES('main-full','p','main-commit','{tree}','{suite}','whole-suite-key','env',0,'passed',
+                         1,1,1,1,1000,10,'main','all passed','{}','full',{deferred},'{}','{environment}','in_tree','main-commit',
+                         '{{\"parser\":\"nextest\",\"complete\":true,\"selection\":\"full\",\"passed\":{passed},\"failed\":0,\"skipped\":0,\"failures\":[]}}');",
+                    crate::execution::check_identity::gating_platform(),
+                    cairn_checkenv::implementation_identity(),
+                ))
+                .await
+                .unwrap();
+            let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
+            orch.fleet.attach_announced_executor(sender);
+            let filed = file_check_request(&orch, spec(suite, Some(&head)))
+                .await
+                .unwrap();
+
+            if recorded != WholeSuite::Green {
+                tokio::time::timeout(std::time::Duration::from_secs(120), async {
+                    loop {
+                        if let Some(ExecutorMessage::Offer { .. }) = machine.recv().await {
+                            return;
+                        }
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{recorded:?}: the request runs its selection afresh"));
+                let open = load_request(&local, "p", &filed.id).await.unwrap().unwrap();
+                assert!(open.is_open(), "{recorded:?}: {:?}", open.evidence);
+                assert!(open.observation_id.is_none(), "{recorded:?}");
+                // The resolution that gave the row its key gave it, in the same
+                // write, the environment a landing verdict is reused under.
+                let (key, reuse_environment) = local
+                    .query_one(
+                        "SELECT input_hash, reuse_environment_hash FROM check_requests WHERE id=?1",
+                        (filed.id.clone(),),
+                        |row| Ok((row.opt_text(0)?, row.opt_text(1)?)),
+                    )
+                    .await
+                    .unwrap();
+                assert!(key.is_some(), "{recorded:?}: resolved");
+                assert_eq!(
+                    reuse_environment.as_deref(),
+                    Some(environment.as_str()),
+                    "{recorded:?}"
+                );
+                return;
+            }
+
+            tokio::time::timeout(std::time::Duration::from_secs(120), async {
+                loop {
+                    let mut settled = subscribe_settlements();
+                    let row = load_request(&local, "p", &filed.id).await.unwrap().unwrap();
+                    if !row.is_open() {
+                        return;
+                    }
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        settled.changed(),
+                    )
+                    .await;
+                }
+            })
+            .await
+            .expect("the request settles from the whole-suite record");
+            let answered = load_request(&local, "p", &filed.id).await.unwrap().unwrap();
+            assert_eq!(answered.state, "recorded", "{:?}", answered.evidence);
+            assert_eq!(answered.observation_id.as_deref(), Some("main-full"));
+            assert!(answered.request_id.is_none(), "nothing was submitted");
+            while let Ok(Some(frame)) =
+                tokio::time::timeout(std::time::Duration::from_millis(500), machine.recv()).await
+            {
+                assert!(
+                    !matches!(frame, ExecutorMessage::Offer { .. }),
+                    "nothing is placed for a request the whole suite answers"
+                );
+            }
+            let answer = request_answer(&orch, local.clone(), &answered)
+                .await
+                .unwrap();
+            let words = verdict_words(&answer);
+            assert!(
+                words.starts_with(
+                    "answered from the record: rust-tests passed the whole suite at this tree"
+                ),
+                "{words}"
+            );
+            assert!(
+                words.contains("not a run of this request's selection"),
+                "{words}"
+            );
+            assert!(words.contains("retry:true"), "{words}");
+        },
+    );
 }
 
 #[test]

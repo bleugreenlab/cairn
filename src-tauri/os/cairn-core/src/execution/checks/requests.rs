@@ -34,9 +34,13 @@ use cairn_common::executor_protocol::{CheckSelectorSource, ExecutorSelector};
 use super::{ManualCheckError, ManualCheckProgressUpdate, ManualCheckRevision};
 pub use crate::execution::selection::RequestedSelection;
 
+mod answered;
 mod delivery;
 mod planned;
 mod supersession;
+pub use answered::reuse_note;
+pub(crate) use answered::{note_at_resolution, observation_recorded, NOT_PLACED_BOUND_MS};
+pub(crate) use delivery::Unplaced;
 pub(crate) use delivery::REQUESTED_CADENCE;
 pub use delivery::{request_at, watch_request, AddressedRequest, RequestWatch};
 #[cfg(test)]
@@ -678,7 +682,30 @@ async fn file_requested(
             );
         }
     }
-    let accepted = accept(&db, &spec, &suite, &coordinate).await?;
+    // An explicit revision that is the filer's own head as it files is a
+    // request about its head, which a later head's verdict can answer
+    // (`answered`). Recorded beside the capture; it changes neither the
+    // capture nor supersession, which stay keyed by the named revision.
+    let filed_at_own_head = match (&spec.revision, &coordinate) {
+        (Some(_), Coordinate::Commit(commit))
+            if spec.requester_job_id.as_deref() == Some(spec.subject_job_id.as_str()) =>
+        {
+            crate::execution::cache::resolve_job_logical_head(orch, &spec.subject_job_id)
+                .await
+                .is_ok_and(|head| head == *commit)
+        }
+        _ => false,
+    };
+    let accepted = accept_row(
+        &db,
+        &spec,
+        &suite,
+        &coordinate,
+        None,
+        None,
+        filed_at_own_head,
+    )
+    .await?;
     let uri = request_uri(&spec.project_key, accepted.number);
     let replacements =
         if supersession::eligible(&spec) && matches!(&coordinate, Coordinate::FiledAt(_)) {
@@ -1028,7 +1055,7 @@ pub async fn accept(
     suite: &str,
     coordinate: &Coordinate,
 ) -> Result<Accepted, String> {
-    accept_with_context(db, spec, suite, coordinate, None, None).await
+    accept_row(db, spec, suite, coordinate, None, None, false).await
 }
 
 /// [`accept`], for a planned lane: the row also takes its immutable
@@ -1042,6 +1069,22 @@ async fn accept_with_context(
     coordinate: &Coordinate,
     stable_id: Option<&str>,
     context: Option<(&str, &cairn_db::storage::check_transports::TransportPayload)>,
+) -> Result<Accepted, String> {
+    accept_row(db, spec, suite, coordinate, stable_id, context, false).await
+}
+
+/// The one insert-or-join behind [`accept`] and [`accept_with_context`].
+/// `filed_at_own_head` is written by the insert itself, so the row is never
+/// visible without it, and a filing that joins an open row leaves the original
+/// filing's value as it was.
+async fn accept_row(
+    db: &LocalDb,
+    spec: &CheckRequestSpec,
+    suite: &str,
+    coordinate: &Coordinate,
+    stable_id: Option<&str>,
+    context: Option<(&str, &cairn_db::storage::check_transports::TransportPayload)>,
+    filed_at_own_head: bool,
 ) -> Result<Accepted, String> {
     let (context, transport) = match context {
         Some((context, transport)) => (Some(context), Some(transport.clone())),
@@ -1101,6 +1144,7 @@ async fn accept_with_context(
             spec.cadence,
             spec.selection.stored(),
             filing_sha.clone(),
+            i64::from(filed_at_own_head),
         ]
         .into_iter()
         .collect::<Result<_, _>>()
@@ -1122,8 +1166,9 @@ async fn accept_with_context(
                         .execute(
                             "INSERT INTO check_requests(id,project_id,suite,revision_spec,subject_job_id,selector_json,retry,
                                 consumer,requester_ref,requester_job_id,priority,state,commit_sha,pinned_executor,
-                                open_key,driven_by,accepted_at_ms,state_since_ms,updated_ms,context_json,cadence,selection,filing_sha)
-                             VALUES(?1,?2,?3,?4,?5,?6,?7,?15,?8,?9,?16,'accepted',?10,?11,?12,?13,?14,?14,?14,?17,?18,?19,?20)
+                                open_key,driven_by,accepted_at_ms,state_since_ms,updated_ms,context_json,cadence,selection,filing_sha,
+                                filed_at_own_head)
+                             VALUES(?1,?2,?3,?4,?5,?6,?7,?15,?8,?9,?16,'accepted',?10,?11,?12,?13,?14,?14,?14,?17,?18,?19,?20,?21)
                              ON CONFLICT DO NOTHING",
                             values,
                         )
@@ -1314,7 +1359,7 @@ async fn revision_for_redrive(
 /// the same id. A cancel someone asked for still settles.
 async fn conclude(
     orch: &Orchestrator,
-    db: &LocalDb,
+    db: &Arc<LocalDb>,
     id: &str,
     row: CheckRequestRow,
     answer: CheckRequestAnswer,
@@ -1324,6 +1369,19 @@ async fn conclude(
         .ok()
         .flatten()
         .unwrap_or(row);
+    // A verdict with this request's own key landed while it queued, and its
+    // offer was withdrawn for it (`answered`): that verdict is the answer, not
+    // whatever the withdrawn lane reported.
+    let answer = match (&row.observation_id, answer) {
+        (Some(_), CheckRequestAnswer::Complete { result }) if result.observation_id.is_some() => {
+            CheckRequestAnswer::Complete { result }
+        }
+        (Some(_), answer) => match request_answer(orch, db.clone(), &row).await {
+            Ok(recorded @ CheckRequestAnswer::Complete { .. }) => recorded,
+            _ => answer,
+        },
+        (None, answer) => answer,
+    };
     if let CheckRequestAnswer::Complete { result } = &answer {
         if let Some(left) = &result.left_running {
             leave_running(db, &row, left).await;
@@ -1464,7 +1522,7 @@ async fn drive_fresh(
             }
         },
     };
-    let (progress, writer) = progress_writer(db.clone(), id.to_string());
+    let (progress, writer) = progress_writer(orch, db.clone(), id.to_string());
     let result = super::run_manual_configured_check_with_progress(
         orch,
         &job_id,
@@ -1697,18 +1755,22 @@ impl ProgressKey {
 /// or the settlement that follows them: the caller awaits the returned handle
 /// (it ends once every sender is dropped) before it settles.
 fn progress_writer(
+    orch: &Orchestrator,
     db: Arc<LocalDb>,
     id: String,
 ) -> (
     super::manual::ManualCheckProgress,
     tokio::task::JoinHandle<()>,
 ) {
+    let orch = orch.clone();
     coalescing_progress_writer(PROGRESS_DIAGNOSTIC_INTERVAL, move |update| {
-        let db = db.clone();
-        let id = id.clone();
+        let (orch, db, id) = (orch.clone(), db.clone(), id.clone());
         async move {
             if let Err(error) = record_progress(&db, &id, &update).await {
                 log::warn!("check request {id}: progress not recorded: {error}");
+            }
+            if update.held_by.is_some() {
+                answered::on_refusal(&orch, &db, &id, now_ms()).await;
             }
         }
     })
@@ -2591,6 +2653,14 @@ pub fn verdict_words(answer: &CheckRequestAnswer) -> String {
                 format!("no verdict for the requested placement: {unmet}")
             } else if let Some(no_verdict) = &result.no_verdict {
                 format!("no verdict ({}): {}", no_verdict.kind, no_verdict.cause)
+            } else if result.disposition == super::RECORDED_DISPOSITION && result.passed {
+                // Only a whole-suite green answers a request from the record,
+                // and it is never presented as a run of the request's own
+                // selection.
+                format!(
+                    "answered from the record: {} passed the whole suite at this tree in {reference}, not a run of this request's selection, so nothing was placed. {RUN_AFRESH}",
+                    result.check_name,
+                )
             } else if result.disposition == super::RECORDED_DISPOSITION {
                 let selection = result
                     .selection
@@ -2712,6 +2782,9 @@ pub async fn request_value(
     row: &CheckRequestRow,
 ) -> Result<serde_json::Value, String> {
     let capture = super::manual::recorded_request_capture(&db, &row.project_id, &row.id).await;
+    let reuse_note = reuse_note(&db, &row.project_id, &row.id)
+        .await
+        .map(|(note, _)| note);
     let answer = request_answer(orch, db, row).await?;
     let uri = row.uri(project_key);
     Ok(serde_json::json!({
@@ -2725,6 +2798,7 @@ pub async fn request_value(
         "revision": row.revision_spec,
         "commit": row.commit_sha,
         "capture": capture,
+        "recordedElsewhere": reuse_note,
         "pinnedTo": row.pinned_executor,
         "waitFor": wait_line(&uri),
         "observation": answer,

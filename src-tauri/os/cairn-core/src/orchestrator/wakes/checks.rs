@@ -572,6 +572,81 @@ pub(crate) async fn route_check_request_settled(orch: &Orchestrator, uri: &str, 
     }
 }
 
+/// The fact kind of a notice about a check request that is still open: a
+/// verdict recorded elsewhere, or no machine taking it. Kept apart from
+/// [`FACT_KIND_CHECKS_SETTLED`] so routing one never spends the requester's
+/// one-shot settle wake, which the settlement still owes it.
+pub(crate) const FACT_KIND_CHECK_REQUEST_NOTICE: &str = "check_request_notice";
+
+/// Tell `job_id` something about its open check request at `uri`, once per
+/// `fact` (`condition:<uri>:<fact>`), waking it if idle. The standing row it
+/// routes through is retired with the request's settlement
+/// ([`retire_check_request_notices`]).
+pub(crate) async fn route_check_request_notice(
+    orch: &Orchestrator,
+    job_id: &str,
+    uri: &str,
+    fact: &str,
+    notice: String,
+) {
+    let kinds = [FACT_KIND_CHECK_REQUEST_NOTICE.to_string()];
+    if let Err(error) = super::store::subscribe(
+        &orch.db.local,
+        job_id,
+        SOURCE_KIND_CONDITION,
+        Some(uri),
+        Some(&kinds),
+        NOT_PLACED_SETTLE_WAKE_BY,
+    )
+    .await
+    {
+        log::warn!(
+            "check request {uri}: {fact} notice not routed, no row to route it by ({error})"
+        );
+        return;
+    }
+    let routed = route_wake(
+        orch,
+        WakeEvent {
+            source: WakeSource::Condition {
+                reference: uri.to_string(),
+            },
+            fact_kind: FACT_KIND_CHECK_REQUEST_NOTICE.to_string(),
+            detail_uri: Some(uri.to_string()),
+            delivery: WakeDelivery::Broadcast { message: notice },
+            urgency: DeliveryUrgency::Queue,
+            muted: MutedDelivery::Drop,
+            fact_key: Some(format!("condition:{uri}:{fact}")),
+        },
+    )
+    .await;
+    if let Err(error) = routed {
+        log::warn!("check request {uri}: {fact} notice routing failed ({error})");
+    }
+}
+
+/// Drop the rows [`route_check_request_notice`] routes through for `uri`:
+/// a settled request, or one whose requester ended, has no more to say.
+pub(crate) async fn retire_check_request_notices(orch: &Orchestrator, uri: &str) {
+    let kinds = fact_kinds_json(Some(&[FACT_KIND_CHECK_REQUEST_NOTICE.to_string()]));
+    if let Err(error) = orch
+        .db
+        .local
+        .execute(
+            "DELETE FROM wake_subscriptions
+              WHERE source_kind=?1 AND source_ref=?2 AND fact_kinds_json=?3 AND one_shot=0",
+            cairn_db::turso::params![
+                SOURCE_KIND_CONDITION,
+                cairn_uri::canonicalize_uri_identity(uri),
+                kinds
+            ],
+        )
+        .await
+    {
+        log::warn!("check request {uri}: notice rows not retired ({error})");
+    }
+}
+
 /// What subscribing did, so the caller can say it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChecksSubscribeOutcome {

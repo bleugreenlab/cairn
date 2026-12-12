@@ -696,7 +696,7 @@ async fn a_queued_lane_records_its_own_progress_not_a_running_siblings() {
     );
     let sibling = board.for_lane(0);
     let mut own = board.for_lane(1);
-    let (progress, writer) = progress_writer(orch.db.local.clone(), id.clone());
+    let (progress, writer) = progress_writer(&orch, orch.db.local.clone(), id.clone());
     report_progress(&mut own, progress);
 
     own.note_request("own-physical");
