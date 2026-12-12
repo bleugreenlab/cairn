@@ -155,15 +155,32 @@ pub async fn load_live_job_by_execution_node_conn(
     execution_id: &str,
     recipe_node_id: &str,
 ) -> DbResult<Option<DbJob>> {
-    let sql = format!(
-        "SELECT {JOB_COLUMNS}
-         FROM jobs
-         WHERE execution_id = ?1 AND recipe_node_id = ?2 AND status <> 'cancelled'
-         ORDER BY created_at DESC
-         LIMIT 1"
-    );
-    let mut rows = conn.query(&sql, (execution_id, recipe_node_id)).await?;
-    rows.next()
+    load_live_job_by_execution_node(
+        &crate::storage::StatementCache::new(conn),
+        execution_id,
+        recipe_node_id,
+    )
+    .await
+}
+
+/// [`load_live_job_by_execution_node_conn`], reading through statements
+/// prepared once for a pass over many nodes.
+pub async fn load_live_job_by_execution_node(
+    cache: &crate::storage::StatementCache<'_>,
+    execution_id: &str,
+    recipe_node_id: &str,
+) -> DbResult<Option<DbJob>> {
+    static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "SELECT {JOB_COLUMNS}
+             FROM jobs
+             WHERE execution_id = ?1 AND recipe_node_id = ?2 AND status <> 'cancelled'
+             ORDER BY created_at DESC
+             LIMIT 1"
+        )
+    });
+    cache
+        .first(&SQL, (execution_id, recipe_node_id))
         .await?
         .map(|row| db_job_from_row(&row))
         .transpose()

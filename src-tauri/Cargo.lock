@@ -1769,6 +1769,7 @@ dependencies = [
  "cairn-uri",
  "chrono",
  "evalexpr",
+ "libc",
  "log",
  "serde",
  "serde_json",

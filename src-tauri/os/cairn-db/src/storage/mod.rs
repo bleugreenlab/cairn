@@ -26,6 +26,8 @@ mod queue_metrics_sql_tests;
 mod recipe_rename_migration_tests;
 mod runtime_admission;
 mod search_index;
+mod statement_cache;
+pub use statement_cache::StatementCache;
 #[cfg(any(test, feature = "test-utils"))]
 mod test_template;
 

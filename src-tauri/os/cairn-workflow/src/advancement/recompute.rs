@@ -22,7 +22,9 @@ use crate::transitions::projection::{
     blocked_on_missing_output, derive_job_status, settle_for_terminal_issue, CheckpointGate,
     JobFacts, Resolution,
 };
+use cairn_db::storage::StatementCache;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::LazyLock;
 
 /// Why a job's cached status moved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,14 +73,10 @@ pub struct JobStatusChange {
 // A retained live run is not work after its own latest turn was stopped.
 // A newly admitted run still witnesses the resume gap, and a newer live turn
 // supplies liveness independently through TurnFacts::live.
-async fn has_active_run_conn(
-    conn: &cairn_db::storage::TrackedConnection,
-    job_id: &str,
-) -> DbResult<bool> {
-    let mut rows = conn
-        .query(
-            &format!(
-                "SELECT 1 FROM runs r
+async fn has_active_run(cache: &StatementCache<'_>, job_id: &str) -> DbResult<bool> {
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT 1 FROM runs r
              WHERE r.job_id = ?1 AND r.status IN ('starting', 'live')
                AND NOT (
                  r.status = 'live' AND EXISTS (
@@ -95,38 +93,33 @@ async fn has_active_run_conn(
                  )
                )
              LIMIT 1"
-            ),
-            (job_id,),
         )
-        .await?;
-    Ok(rows.next().await?.is_some())
+    });
+    Ok(cache.first(&SQL, (job_id,)).await?.is_some())
 }
 
 /// A committing call can record a batch while it still owns inline delivery.
 pub const INLINE_CAPTURE: &str = "its committing call is still waiting inline";
 
-async fn has_live_detached_batch_conn(
-    conn: &cairn_db::storage::TrackedConnection,
-    job_id: &str,
-) -> DbResult<bool> {
-    let mut rows = conn
-        .query(
+async fn has_live_detached_batch(cache: &StatementCache<'_>, job_id: &str) -> DbResult<bool> {
+    Ok(cache
+        .first(
             "SELECT 1 FROM run_batch_detached
              WHERE job_id = ?1 AND state IN ('parked', 'running') AND reason <> ?2
              LIMIT 1",
             (job_id, INLINE_CAPTURE),
         )
-        .await?;
-    Ok(rows.next().await?.is_some())
+        .await?
+        .is_some())
 }
 
-async fn job_work_live_conn(
-    conn: &cairn_db::storage::TrackedConnection,
+async fn job_work_live(
+    cache: &StatementCache<'_>,
     job_id: &str,
     turn: &TurnFacts,
 ) -> DbResult<bool> {
-    Ok(turn.work_live(has_active_run_conn(conn, job_id).await?)
-        || has_live_detached_batch_conn(conn, job_id).await?)
+    Ok(turn.work_live(has_active_run(cache, job_id).await?)
+        || has_live_detached_batch(cache, job_id).await?)
 }
 
 impl JobStatusChange {
@@ -301,7 +294,7 @@ pub struct TurnFacts {
     pub work_ended_at: Option<i64>,
     /// The latest work turn was cut off by the watchdog's exact interrupt,
     /// and the recovery that sent it still holds its claim on that turn
-    /// ([`watchdog_recovery_holds_turn_conn`]).
+    /// ([`watchdog_recovery_holds_turn`]).
     pub awaiting_watchdog_recovery: bool,
 }
 
@@ -385,8 +378,7 @@ const UNSERVED_LAUNCH: &str =
 /// The job's latest authoritative outcome (0) and whether a provider hold owns
 /// its current turn (1). The work turn is read separately, from the job's own
 /// pointer ([`cairn_db::job_head::work_head_turn_conn`]).
-fn turn_facts_sql() -> String {
-    "SELECT o.state,
+const TURN_FACTS_SQL: &str = "SELECT o.state,
            EXISTS (
              SELECT 1 FROM jobs j JOIN turns t ON t.id=j.current_turn_id AND t.job_id=j.id
              WHERE j.id=?1 AND t.state='yielded' AND t.yield_reason='provider_limit'
@@ -396,22 +388,27 @@ fn turn_facts_sql() -> String {
            SELECT state FROM turns
            WHERE job_id = ?1 AND state IN ('complete', 'failed')
            ORDER BY created_at DESC, sequence DESC LIMIT 1
-         ) AS o ON 1 = 1"
-        .to_string()
-}
+         ) AS o ON 1 = 1";
 
 pub async fn turn_facts(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<TurnFacts> {
-    let mut rows = conn.query(&turn_facts_sql(), (job_id,)).await?;
-    let Some(row) = rows.next().await? else {
+    turn_facts_with(&StatementCache::new(conn), job_id).await
+}
+
+/// [`turn_facts`], reading through statements prepared once for a pass over
+/// many jobs.
+pub(super) async fn turn_facts_with(
+    cache: &StatementCache<'_>,
+    job_id: &str,
+) -> DbResult<TurnFacts> {
+    let Some(row) = cache.first(TURN_FACTS_SQL, (job_id,)).await? else {
         return Ok(TurnFacts::default());
     };
     let outcome = row.opt_text(0)?;
     let provider_held = row.i64(1)? != 0;
-    drop(rows);
-    let work = cairn_db::job_head::work_head_turn_conn(conn, job_id).await?;
+    let work = cairn_db::job_head::work_head_turn(cache, job_id).await?;
     let watchdog_cut = work.as_ref().is_some_and(|head| {
         head.state.parse::<TurnState>().ok() == Some(TurnState::Interrupted)
             && head
@@ -422,7 +419,7 @@ pub async fn turn_facts(
     });
     let awaiting_watchdog_recovery = match work.as_ref() {
         Some(head) if watchdog_cut && !provider_held => {
-            watchdog_recovery_holds_turn_conn(conn, &head.id).await?
+            watchdog_recovery_holds_turn(cache, &head.id).await?
         }
         _ => false,
     };
@@ -450,12 +447,9 @@ pub async fn turn_facts(
 /// the job; a claim left by a recovery that died is taken again by the
 /// periodic watchdog reconciler once it is 300 seconds old, and that
 /// recovery's exit recomputes it.
-async fn watchdog_recovery_holds_turn_conn(
-    conn: &cairn_db::storage::TrackedConnection,
-    turn_id: &str,
-) -> DbResult<bool> {
-    let mut rows = conn
-        .query(
+async fn watchdog_recovery_holds_turn(cache: &StatementCache<'_>, turn_id: &str) -> DbResult<bool> {
+    Ok(cache
+        .first(
             "SELECT 1 FROM turns t
                JOIN codex_watchdog_leases w
                  ON w.run_id = t.run_id AND w.session_id = t.session_id
@@ -464,8 +458,8 @@ async fn watchdog_recovery_holds_turn_conn(
               LIMIT 1",
             (turn_id,),
         )
-        .await?;
-    Ok(rows.next().await?.is_some())
+        .await?
+        .is_some())
 }
 
 fn turn_facts_from(
@@ -541,51 +535,47 @@ fn is_terminal_run_status_str(status: &str) -> bool {
 /// is unnamed (a command checkpoint, whose seeded artifact has a NULL
 /// `output_name`).
 async fn artifact_fact(
-    conn: &cairn_db::storage::TrackedConnection,
+    cache: &StatementCache<'_>,
     job_id: &str,
     required_name: Option<&str>,
 ) -> DbResult<Option<bool>> {
-    let mut rows = match required_name {
+    let row = match required_name {
         Some(name) => {
-            conn.query(
-                "SELECT confirmed FROM artifacts WHERE job_id = ?1 AND output_name = ?2 ORDER BY version DESC LIMIT 1",
-                params![job_id, name],
-            )
-            .await?
+            cache
+                .first(
+                    "SELECT confirmed FROM artifacts WHERE job_id = ?1 AND output_name = ?2 ORDER BY version DESC LIMIT 1",
+                    params![job_id, name],
+                )
+                .await?
         }
         None => {
-            conn.query(
-                "SELECT confirmed FROM artifacts WHERE job_id = ?1 ORDER BY version DESC LIMIT 1",
-                (job_id,),
-            )
-            .await?
+            cache
+                .first(
+                    "SELECT confirmed FROM artifacts WHERE job_id = ?1 ORDER BY version DESC LIMIT 1",
+                    (job_id,),
+                )
+                .await?
         }
     };
-    Ok(rows
-        .next()
-        .await?
-        .map(|r| r.i64(0))
-        .transpose()?
-        .map(|v| v != 0))
+    Ok(row.map(|r| r.i64(0)).transpose()?.map(|v| v != 0))
 }
 
 /// Whether the job was given up on for its missing output
 /// (`jobs.return_abandoned_at`): re-prompted once, it ended a later work turn
 /// that had seen the re-prompt without producing the output either.
-async fn output_abandoned_fact(
-    conn: &cairn_db::storage::TrackedConnection,
-    job_id: &str,
-) -> DbResult<bool> {
-    let mut rows = conn
-        .query(
-            "SELECT return_abandoned_at IS NOT NULL FROM jobs WHERE id = ?1",
-            (job_id,),
-        )
-        .await?;
-    Ok(match rows.next().await? {
-        Some(row) => row.i64(0)? != 0,
-        None => false,
-    })
+async fn output_abandoned_fact(cache: &StatementCache<'_>, job_id: &str) -> DbResult<bool> {
+    Ok(
+        match cache
+            .first(
+                "SELECT return_abandoned_at IS NOT NULL FROM jobs WHERE id = ?1",
+                (job_id,),
+            )
+            .await?
+        {
+            Some(row) => row.i64(0)? != 0,
+            None => false,
+        },
+    )
 }
 
 /// Record a job's failure as a turn fact so the projection derives `Failed`.
@@ -728,9 +718,11 @@ impl NodeJobFacts {
     }
 }
 
+/// Every per-job read goes through `cache`, so a sweep over many jobs prepares
+/// each of these questions once rather than once per job.
 #[allow(clippy::too_many_arguments)]
-async fn node_job_facts_conn(
-    conn: &cairn_db::storage::TrackedConnection,
+async fn node_job_facts(
+    cache: &StatementCache<'_>,
     job_id: &str,
     execution_id: &str,
     snapshot: &crate::models::ExecutionSnapshot,
@@ -739,16 +731,11 @@ async fn node_job_facts_conn(
     node_map_db: &HashMap<&str, &DbRecipeNode>,
     upstream_failed: bool,
 ) -> DbResult<NodeJobFacts> {
-    let turn = turn_facts(conn, job_id).await?;
+    let conn = cache.connection();
+    let turn = turn_facts_with(cache, job_id).await?;
     let node = snapshot.recipe.nodes.iter().find(|node| node.id == node_id);
-    let dag_ready = is_action_node_ready_with_snapshot_conn(
-        conn,
-        execution_id,
-        node_id,
-        all_edges_db,
-        node_map_db,
-    )
-    .await?;
+    let dag_ready =
+        is_action_node_ready_with(cache, execution_id, node_id, all_edges_db, node_map_db).await?;
     // A node "requires output" when it has an effective output contract: the
     // schema of its single context-out edge target (an ArtifactNode, or a
     // downstream `pr`/action input port). This reuses the exact resolver that
@@ -766,8 +753,8 @@ async fn node_job_facts_conn(
         .and_then(|schema| schema.artifact_name.clone());
     // The artifact fact is scoped to the terminal artifact name: a ctx-self
     // living doc's confirm flag must never resolve the job's gate.
-    let artifact = artifact_fact(conn, job_id, required_artifact_name.as_deref()).await?;
-    let output_abandoned = output_abandoned_fact(conn, job_id).await?;
+    let artifact = artifact_fact(cache, job_id, required_artifact_name.as_deref()).await?;
+    let output_abandoned = output_abandoned_fact(cache, job_id).await?;
     // Only a job that never had a turn row at all: a job whose only turn was
     // a refused launch has no work state either, and its launch's run ended
     // without attaching, which is not the job failing. Nor is a launch held
@@ -775,16 +762,14 @@ async fn node_job_facts_conn(
     // reservation is released (`reservation_held`): nothing has been decided
     // about it.
     let run_failed_without_turn = if turn.work_state.is_none() {
-        let mut rows = conn
-            .query(
+        cache
+            .first(
                 "SELECT status IN ('failed', 'crashed')
                     AND COALESCE(exit_reason, '') NOT IN ('user_stop', 'supply_held', 'reservation_held')
                     AND NOT EXISTS (SELECT 1 FROM turns WHERE job_id = ?1)
              FROM runs WHERE job_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
                 (job_id,),
             )
-            .await?;
-        rows.next()
             .await?
             .map(|row| row.i64(0))
             .transpose()?
@@ -796,7 +781,7 @@ async fn node_job_facts_conn(
     let facts = JobFacts {
         dag_ready,
         upstream_failed,
-        live_turn: job_work_live_conn(conn, job_id, &turn).await?,
+        live_turn: job_work_live(cache, job_id, &turn).await?,
         // Interrupt/cancel is a user-initiated pause, NOT a failure: the job
         // rests resumable (derives Pending) and never cascades to downstream.
         // Only a genuine agent/process failure terminalizes.
@@ -824,8 +809,8 @@ async fn node_job_facts_conn(
 /// Own failure is the ordinary projection with dependency failure disabled.
 /// This includes an abandoned output contract, but never an inherited failure
 /// or a missing-output Blocked gate.
-pub(super) async fn node_failed_on_own_facts_conn(
-    conn: &cairn_db::storage::TrackedConnection,
+pub(super) async fn node_failed_on_own_facts(
+    cache: &StatementCache<'_>,
     job_id: &str,
     execution_id: &str,
     snapshot: &crate::models::ExecutionSnapshot,
@@ -833,8 +818,8 @@ pub(super) async fn node_failed_on_own_facts_conn(
     all_edges_db: &[DbRecipeEdge],
     node_map_db: &HashMap<&str, &DbRecipeNode>,
 ) -> DbResult<bool> {
-    let gathered = node_job_facts_conn(
-        conn,
+    let gathered = node_job_facts(
+        cache,
         job_id,
         execution_id,
         snapshot,
@@ -929,7 +914,8 @@ async fn node_less_terminal_status_conn(
             _ => JobStatus::Cancelled,
         });
     };
-    let artifact_present = artifact_fact(conn, job_id, Some(&required_name))
+    let cache = StatementCache::new(conn);
+    let artifact_present = artifact_fact(&cache, job_id, Some(&required_name))
         .await?
         .is_some();
     let (turn_complete, turn_failed) = if turn.work_state.is_none() {
@@ -957,7 +943,7 @@ async fn node_less_terminal_status_conn(
         resolution: Resolution::Pending,
         requires_output: true,
         artifact_present,
-        output_abandoned: output_abandoned_fact(conn, job_id).await?,
+        output_abandoned: output_abandoned_fact(&cache, job_id).await?,
         long_running: false,
     };
     Ok(settle_for_terminal_issue(derive_job_status(&facts)))
@@ -1055,16 +1041,13 @@ pub async fn derive_terminal_issue_status_conn(
             .iter()
             .any(|node| node.id == node_id)
         {
-            let upstream_failed = dependency_impossible_nodes_conn(
-                conn,
-                execution_id,
-                &graph.snapshot,
-                &HashSet::new(),
-            )
-            .await?
-            .contains(node_id);
+            let cache = StatementCache::new(conn);
+            let upstream_failed =
+                dependency_impossible_nodes(&cache, execution_id, &graph.snapshot, &HashSet::new())
+                    .await?
+                    .contains(node_id);
             let gathered = graph
-                .node_job_facts(conn, job_id, execution_id, node_id, upstream_failed)
+                .node_job_facts(&cache, job_id, execution_id, node_id, upstream_failed)
                 .await?;
             return Ok(settle_for_terminal_issue(derive_job_status(
                 &gathered.at_terminal_issue(),
@@ -1097,7 +1080,7 @@ impl SnapshotGraph {
 
     async fn node_job_facts(
         &self,
-        conn: &cairn_db::storage::TrackedConnection,
+        cache: &StatementCache<'_>,
         job_id: &str,
         execution_id: &str,
         node_id: &str,
@@ -1105,8 +1088,8 @@ impl SnapshotGraph {
     ) -> DbResult<NodeJobFacts> {
         let node_map: HashMap<&str, &DbRecipeNode> =
             self.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-        node_job_facts_conn(
-            conn,
+        node_job_facts(
+            cache,
             job_id,
             execution_id,
             &self.snapshot,
@@ -1128,12 +1111,13 @@ pub async fn derive_node_job_status_conn(
     node_id: &str,
 ) -> DbResult<JobStatus> {
     let graph = SnapshotGraph::load(conn, execution_id).await?;
+    let cache = StatementCache::new(conn);
     let upstream_failed =
-        dependency_impossible_nodes_conn(conn, execution_id, &graph.snapshot, &HashSet::new())
+        dependency_impossible_nodes(&cache, execution_id, &graph.snapshot, &HashSet::new())
             .await?
             .contains(node_id);
     let gathered = graph
-        .node_job_facts(conn, job_id, execution_id, node_id, upstream_failed)
+        .node_job_facts(&cache, job_id, execution_id, node_id, upstream_failed)
         .await?;
     Ok(derive_job_status(&gathered.facts))
 }
@@ -1162,7 +1146,13 @@ pub async fn missing_output_conn(
 ) -> DbResult<Option<MissingOutput>> {
     let graph = SnapshotGraph::load(conn, execution_id).await?;
     let gathered = graph
-        .node_job_facts(conn, job_id, execution_id, node_id, false)
+        .node_job_facts(
+            &StatementCache::new(conn),
+            job_id,
+            execution_id,
+            node_id,
+            false,
+        )
         .await?;
     Ok(
         blocked_on_missing_output(&gathered.facts).then_some(MissingOutput {
@@ -1252,6 +1242,7 @@ pub async fn rederive_after_reopen_conn(
             &HashSet::new(),
             &HashSet::new(),
             ProjectionCause::ExplicitReopen,
+            TransactionShare::Shared,
         )
         .await?;
     }
@@ -1562,14 +1553,15 @@ pub async fn recompute_job_status_conn(
         return Ok(current_status);
     }
 
-    let turn = turn_facts(conn, job_id).await?;
+    let cache = StatementCache::new(conn);
+    let turn = turn_facts_with(&cache, job_id).await?;
 
     // A thread's session job remains a session after it acquires a passive host
     // execution. Its status is liveness-only in both shapes: live work runs,
     // otherwise the warm session rests Idle. The thread's tasks carry its
     // `thread_id` too, but they are ordinary jobs and derive from their facts.
     if thread_session {
-        return Ok(if job_work_live_conn(conn, job_id, &turn).await? {
+        return Ok(if job_work_live(&cache, job_id, &turn).await? {
             JobStatus::Running
         } else {
             JobStatus::Idle
@@ -1581,7 +1573,7 @@ pub async fn recompute_job_status_conn(
     // a live head turn, admitted run, or detached batch means Running;
     // otherwise the warm, resumable session is Idle.
     if execution_id.is_none() {
-        return Ok(if job_work_live_conn(conn, job_id, &turn).await? {
+        return Ok(if job_work_live(&cache, job_id, &turn).await? {
             JobStatus::Running
         } else {
             JobStatus::Idle
@@ -1656,6 +1648,7 @@ pub async fn sweep_execution_jobs_conn(
         claimed_launch_job_ids,
         settle_job_ids,
         ProjectionCause::Live,
+        TransactionShare::Shared,
     )
     .await
 }
@@ -1668,20 +1661,28 @@ enum ProjectionCause {
     ExplicitReopen,
 }
 
+/// Whether a sweep is the whole of its write transaction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransactionShare {
+    /// Nothing else writes in this transaction, so a sweep that changes no
+    /// job writes nothing at all and need not fence the execution row (see
+    /// [`crate::transitions::outcome::recompute_execution_status_if_changed_conn`]).
+    Alone,
+    /// The caller may have changed status inputs in this transaction already.
+    Shared,
+}
+
 async fn project_execution_jobs_conn(
     conn: &cairn_db::storage::TrackedConnection,
     execution_id: &str,
     claimed_launch_job_ids: &HashSet<String>,
     settle_job_ids: &HashSet<String>,
     cause: ProjectionCause,
+    share: TransactionShare,
 ) -> DbResult<RecomputeOutcome> {
     let quiet_repair = matches!(cause, ProjectionCause::QuietRepair);
-    let snapshot = match load_execution_snapshot_conn(conn, execution_id).await {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            log::warn!("Preserving execution {execution_id}: cannot derive its snapshot: {error}");
-            return Ok(RecomputeOutcome::default());
-        }
+    let Some(snapshot) = load_projectable_snapshot_conn(conn, execution_id).await? else {
+        return Ok(RecomputeOutcome::default());
     };
     let all_nodes_db = snapshot_nodes_to_db(&snapshot);
     let all_edges_db = snapshot_edges_to_db(&snapshot);
@@ -1696,9 +1697,12 @@ async fn project_execution_jobs_conn(
         .map(|e| (e.source_node_id.clone(), e.target_node_id.clone()))
         .collect();
 
+    // One statement cache for the whole sweep: the dependency analysis and the
+    // job walk below ask the same questions of every job.
+    let cache = StatementCache::new(conn);
     let jobs = load_sweep_jobs(conn, execution_id).await?;
     let impossible =
-        dependency_impossible_nodes_conn(conn, execution_id, &snapshot, claimed_launch_job_ids)
+        dependency_impossible_nodes(&cache, execution_id, &snapshot, claimed_launch_job_ids)
             .await?;
     let mut node_jobs: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, j) in jobs.iter().enumerate() {
@@ -1737,8 +1741,8 @@ async fn project_execution_jobs_conn(
         if j.status.is_terminal() {
             continue;
         }
-        let turn = turn_facts(conn, &j.id).await?;
-        let derived = if job_work_live_conn(conn, &j.id, &turn).await?
+        let turn = turn_facts_with(&cache, &j.id).await?;
+        let derived = if job_work_live(&cache, &j.id, &turn).await?
             || claimed_launch_job_ids.contains(&j.id)
         {
             JobStatus::Running
@@ -1788,8 +1792,8 @@ async fn project_execution_jobs_conn(
             }
             let upstream_failed = impossible.contains(node_id);
 
-            let gathered = node_job_facts_conn(
-                conn,
+            let gathered = node_job_facts(
+                &cache,
                 &j.id,
                 execution_id,
                 &snapshot,
@@ -1900,7 +1904,12 @@ async fn project_execution_jobs_conn(
         }
     }
 
-    recompute_execution_status_conn(conn, execution_id).await?;
+    if share == TransactionShare::Alone && changes.is_empty() {
+        crate::transitions::outcome::recompute_execution_status_if_changed_conn(conn, execution_id)
+            .await?;
+    } else {
+        recompute_execution_status_conn(conn, execution_id).await?;
+    }
     let mut newly_terminal_issue_ids = Vec::new();
     if let Some(issue_id) = issue_id.as_deref() {
         let status_write = if matches!(cause, ProjectionCause::ExplicitReopen) {
@@ -1936,6 +1945,26 @@ async fn project_execution_jobs_conn(
         issue_id,
         project_id,
     })
+}
+
+/// An execution's snapshot for a sweep, or `None` when the snapshot itself
+/// cannot be projected: absent, or a stored value that no longer parses
+/// (both are [`DbError::Row`]). The sweep leaves such an execution as it is,
+/// since no later attempt could do better. Every other error, a failed or
+/// interrupted read among them, fails the sweep, so its waiting callers and
+/// its execution's repair debt see that it covered nothing.
+async fn load_projectable_snapshot_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    execution_id: &str,
+) -> DbResult<Option<crate::models::ExecutionSnapshot>> {
+    match load_execution_snapshot_conn(conn, execution_id).await {
+        Ok(snapshot) => Ok(Some(snapshot)),
+        Err(DbError::Row(error)) => {
+            log::warn!("Preserving execution {execution_id}: cannot derive its snapshot: {error}");
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// An execution's issue and project. `executions.project_id` is nullable on
@@ -2053,10 +2082,11 @@ pub async fn reduce_delegated_child_job_with_caller_gone_conn(
         return Ok(None);
     };
     let requires_output = true;
-    let artifact_present = artifact_fact(conn, job_id, Some(&required_name))
+    let cache = StatementCache::new(conn);
+    let artifact_present = artifact_fact(&cache, job_id, Some(&required_name))
         .await?
         .is_some();
-    let turn = turn_facts(conn, job_id).await?;
+    let turn = turn_facts_with(&cache, job_id).await?;
     let packet = match execution_id.as_deref() {
         Some(execution_id) => {
             crate::delegated_packets::find_by_result_job(conn, execution_id, job_id).await?
@@ -2077,12 +2107,12 @@ pub async fn reduce_delegated_child_job_with_caller_gone_conn(
     if no_turn && !is_standalone_workflow && packet.is_none() {
         return Ok(None);
     }
-    let output_abandoned = output_abandoned_fact(conn, job_id).await?;
+    let output_abandoned = output_abandoned_fact(&cache, job_id).await?;
     // Turnless calls settle by their owed artifact, but only once every run is
     // inactive. An older live run must not be hidden by a newer terminal run.
-    let detached = has_live_detached_batch_conn(conn, job_id).await?;
+    let detached = has_live_detached_batch(&cache, job_id).await?;
     let facts = if no_turn {
-        if detached || has_active_run_conn(conn, job_id).await? {
+        if detached || has_active_run(&cache, job_id).await? {
             return Ok(None);
         }
         let run_status = latest_run_status_conn(conn, job_id).await?;
@@ -2513,12 +2543,8 @@ pub async fn heal_failed_dependencies_conn(
     if rows.next().await?.is_none() {
         return Ok(RecomputeOutcome::default());
     }
-    let snapshot = match load_execution_snapshot_conn(conn, execution_id).await {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            log::warn!("Preserving repair candidate {execution_id}: {error}");
-            return Ok(RecomputeOutcome::default());
-        }
+    let Some(snapshot) = load_projectable_snapshot_conn(conn, execution_id).await? else {
+        return Ok(RecomputeOutcome::default());
     };
     let failure =
         dependency_failure_analysis_conn(conn, execution_id, &snapshot, claimed_launch_job_ids)
@@ -2544,6 +2570,7 @@ pub async fn heal_failed_dependencies_conn(
         claimed_launch_job_ids,
         &HashSet::new(),
         cause,
+        TransactionShare::Shared,
     )
     .await
 }
@@ -2583,6 +2610,13 @@ pub async fn heal_failed_dependencies(runtime: &WorkflowRuntime) {
             let full_page = candidates.len() == PAGE_SIZE as usize;
             for execution_id in candidates {
                 after = execution_id.clone();
+                // A repair sweep with its own projection cause: it waits its
+                // turn behind the execution's live sweeps rather than racing
+                // them, and is released before it publishes.
+                let turn = runtime
+                    .sweeps
+                    .enter(db.path(), &execution_id, super::Admission::Serialize)
+                    .await;
                 let result = db
                     .write(|conn| {
                         let execution_id = execution_id.clone();
@@ -2592,6 +2626,7 @@ pub async fn heal_failed_dependencies(runtime: &WorkflowRuntime) {
                         })
                     })
                     .await;
+                drop(turn);
                 match result {
                     Ok(outcome) => {
                         // Historical repairs carry only invalidation. A live
@@ -2619,11 +2654,52 @@ pub async fn heal_failed_dependencies(runtime: &WorkflowRuntime) {
 
 /// The single entry point every former decider calls: run the execution sweep in
 /// a write transaction, then emit the follow-on effects keyed by each derived edge.
+///
+/// Concurrent callers for one execution are admitted by
+/// [`super::ExecutionSweeps`]: at most one sweep runs and one waits, and every
+/// other caller returns once the waiting sweep, which began after it arrived,
+/// has committed and been published.
 pub fn recompute_execution_jobs(
     runtime: &WorkflowRuntime,
     execution_id: &str,
 ) -> Result<(), String> {
     sweep_execution_jobs(runtime, execution_id, HashSet::new()).map(|_| ())
+}
+
+/// Sweep every execution whose last sweep failed or was cancelled. A failed
+/// sweep rolls back and publishes nothing, so when it was its execution's last
+/// event nothing else would sweep that execution again before a restart.
+///
+/// The debt is listed, not taken: only a sweep that commits after the debt's
+/// newest caller clears it, so a repair that fails anywhere, before reaching
+/// the gate included, leaves it for the next pass. Run by the repair loop
+/// beside the process sweep, one pass at a time, which also logs the gate's
+/// activity. A pass repairs its owed executions one after another, so one
+/// whose repair waits behind a long queue at its gate, or on write retries,
+/// delays the repair of the others past the loop's 30 seconds.
+pub fn repair_owed_sweeps(runtime: &WorkflowRuntime) -> usize {
+    runtime.sweeps.report();
+    let owed = runtime.sweeps.owed_executions();
+    for execution_id in &owed {
+        if let Err(error) = recompute_execution_jobs(runtime, execution_id) {
+            log::warn!("Repair sweep of {execution_id} failed: {error}");
+        }
+    }
+    owed.len()
+}
+
+/// Take a turn at `execution_id`'s sweep on `db` from synchronous code. See
+/// [`super::ExecutionSweeps::enter`].
+pub(super) fn enter_sweep(
+    runtime: &WorkflowRuntime,
+    db: &LocalDb,
+    execution_id: &str,
+    admission: super::Admission,
+) -> Result<Option<super::sweep_gate::SweepGuard>, String> {
+    let sweeps = runtime.sweeps.clone();
+    let path = db.path().to_path_buf();
+    let execution_id = execution_id.to_owned();
+    run_advancement_db(async move { Ok(sweeps.enter(&path, &execution_id, admission).await) })
 }
 
 /// Boot repair for stranded work: sweep `execution_id` once, settling the jobs
@@ -2669,8 +2745,21 @@ fn sweep_execution_jobs(
     settle_job_ids: HashSet<String>,
 ) -> Result<Vec<JobStatusChange>, String> {
     let execution_id_owned = execution_id.to_string();
-    let claimed_launch_job_ids = runtime.host.claimed_launch_job_ids();
     let db = runtime.database(WorkflowOwner::Execution(&execution_id_owned))?;
+    // A settle set is this caller's own parameter, so its sweep cannot be
+    // answered by anyone else's.
+    let admission = if settle_job_ids.is_empty() {
+        super::Admission::Coalesce
+    } else {
+        super::Admission::Serialize
+    };
+    let Some(turn) = enter_sweep(runtime, &db, execution_id, admission)? else {
+        // Covered: a sweep that began after this call arrived has committed
+        // and published every change this caller's facts imply.
+        return Ok(Vec::new());
+    };
+    // Read once admitted, so the claims are current when the sweep begins.
+    let claimed_launch_job_ids = runtime.host.claimed_launch_job_ids();
     let settling = settle_job_ids.clone();
     let outcome = run_advancement_db(async move {
         db.write(|conn| {
@@ -2678,11 +2767,13 @@ fn sweep_execution_jobs(
             let claimed_launch_job_ids = claimed_launch_job_ids.clone();
             let settle_job_ids = settling.clone();
             Box::pin(async move {
-                sweep_execution_jobs_conn(
+                project_execution_jobs_conn(
                     conn,
                     &execution_id,
                     &claimed_launch_job_ids,
                     &settle_job_ids,
+                    ProjectionCause::Live,
+                    TransactionShare::Alone,
                 )
                 .await
             })
@@ -2691,8 +2782,12 @@ fn sweep_execution_jobs(
         .map_err(|e| e.to_string())
     })?;
 
+    // Released before publishing: publishing can recompute this execution
+    // again, and must not wait on its own turn.
+    let completion = turn.committed();
     let changes = publish_outcome(runtime, execution_id, outcome, &settle_job_ids);
     runtime.host.execution_swept(execution_id);
+    completion.published();
     changes
 }
 
@@ -2782,7 +2877,7 @@ pub async fn artifact_fact_for_test(
     job_id: &str,
     required_name: Option<&str>,
 ) -> DbResult<Option<bool>> {
-    artifact_fact(conn, job_id, required_name).await
+    artifact_fact(&StatementCache::new(conn), job_id, required_name).await
 }
 
 #[cfg(test)]

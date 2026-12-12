@@ -1,4 +1,5 @@
 use super::*;
+use cairn_db::storage::StatementCache;
 
 async fn condition_edge_satisfied_conn(
     conn: &cairn_db::storage::TrackedConnection,
@@ -31,6 +32,26 @@ pub async fn is_action_node_ready_with_snapshot_conn(
     all_edges: &[DbRecipeEdge],
     node_map: &HashMap<&str, &DbRecipeNode>,
 ) -> DbResult<bool> {
+    is_action_node_ready_with(
+        &StatementCache::new(conn),
+        execution_id,
+        node_id,
+        all_edges,
+        node_map,
+    )
+    .await
+}
+
+/// [`is_action_node_ready_with_snapshot_conn`], reading an upstream job or
+/// action through statements prepared once for a pass over many nodes.
+pub(super) async fn is_action_node_ready_with(
+    cache: &StatementCache<'_>,
+    execution_id: &str,
+    node_id: &str,
+    all_edges: &[DbRecipeEdge],
+    node_map: &HashMap<&str, &DbRecipeNode>,
+) -> DbResult<bool> {
+    let conn = cache.connection();
     let incoming_edges: Vec<&DbRecipeEdge> = all_edges
         .iter()
         .filter(|edge| edge.target_node_id == node_id && edge.edge_type == "control")
@@ -62,8 +83,8 @@ pub async fn is_action_node_ready_with_snapshot_conn(
         match source_node_type {
             Some("trigger") => continue,
             Some("action") => {
-                let mut rows = conn
-                    .query(
+                let completed = cache
+                    .first(
                         "SELECT 1
                          FROM action_runs
                          WHERE execution_id = ?1
@@ -73,7 +94,7 @@ pub async fn is_action_node_ready_with_snapshot_conn(
                         params![execution_id, edge.source_node_id.as_str()],
                     )
                     .await?;
-                if rows.next().await?.is_none() {
+                if completed.is_none() {
                     return Ok(false);
                 }
             }
@@ -95,8 +116,8 @@ pub async fn is_action_node_ready_with_snapshot_conn(
                 }
             }
             _ => {
-                let source_job = crate::db_records::load_live_job_by_execution_node_conn(
-                    conn,
+                let source_job = crate::db_records::load_live_job_by_execution_node(
+                    cache,
                     execution_id,
                     &edge.source_node_id,
                 )
@@ -119,27 +140,44 @@ pub(super) struct DependencyFailureAnalysis {
 
 /// Derive dependency failure without treating inherited status projections as
 /// independent failures. The caller owns snapshot validation and the transaction.
-pub(super) async fn dependency_impossible_nodes_conn(
-    conn: &cairn_db::storage::TrackedConnection,
+pub(super) async fn dependency_impossible_nodes(
+    cache: &StatementCache<'_>,
     execution_id: &str,
     snapshot: &ExecutionSnapshot,
     claimed_job_ids: &HashSet<String>,
 ) -> DbResult<HashSet<String>> {
     Ok(
-        dependency_failure_analysis_conn(conn, execution_id, snapshot, claimed_job_ids)
+        dependency_failure_analysis(cache, execution_id, snapshot, claimed_job_ids)
             .await?
             .impossible_nodes,
     )
 }
 
-/// A failure fact can commit before its job projection. That unfinished live
-/// transition must never be mistaken for historical work by a repair pass.
 pub(super) async fn dependency_failure_analysis_conn(
     conn: &cairn_db::storage::TrackedConnection,
     execution_id: &str,
     snapshot: &ExecutionSnapshot,
     claimed_job_ids: &HashSet<String>,
 ) -> DbResult<DependencyFailureAnalysis> {
+    dependency_failure_analysis(
+        &StatementCache::new(conn),
+        execution_id,
+        snapshot,
+        claimed_job_ids,
+    )
+    .await
+}
+
+/// A failure fact can commit before its job projection. That unfinished live
+/// transition must never be mistaken for historical work by a repair pass.
+/// Every node's reads go through `cache`, prepared once for the pass.
+async fn dependency_failure_analysis(
+    cache: &StatementCache<'_>,
+    execution_id: &str,
+    snapshot: &ExecutionSnapshot,
+    claimed_job_ids: &HashSet<String>,
+) -> DbResult<DependencyFailureAnalysis> {
+    let conn = cache.connection();
     let nodes = snapshot_nodes_to_db(snapshot);
     let edges = snapshot_edges_to_db(snapshot);
     let node_map = node_map(&nodes);
@@ -151,7 +189,7 @@ pub(super) async fn dependency_failure_analysis_conn(
     // historical failed job. Claimed launches protect even the pre-turn gap.
     for node in &nodes {
         let Some(job) =
-            crate::db_records::load_live_job_by_execution_node_conn(conn, execution_id, &node.id)
+            crate::db_records::load_live_job_by_execution_node(cache, execution_id, &node.id)
                 .await?
         else {
             continue;
@@ -161,15 +199,14 @@ pub(super) async fn dependency_failure_analysis_conn(
         if claimed_job_ids.contains(&job_id) {
             protected.insert(node_id.clone());
         }
-        let turn = super::recompute::turn_facts(conn, &job_id).await?;
-        let mut runs = conn
-            .query(
+        let turn = super::recompute::turn_facts_with(cache, &job_id).await?;
+        let latest_run = cache
+            .first(
                 "SELECT status, exit_reason FROM runs WHERE job_id = ?1
              ORDER BY created_at DESC, rowid DESC LIMIT 1",
                 (job_id.as_str(),),
             )
             .await?;
-        let latest_run = runs.next().await?;
         let run_status = latest_run
             .as_ref()
             .map(|row| row.opt_text(0))
@@ -182,8 +219,8 @@ pub(super) async fn dependency_failure_analysis_conn(
             .flatten()
             .as_deref()
             == Some("user_stop");
-        let mut stopped = conn
-            .query(
+        let work_stopped = cache
+            .first(
                 "SELECT COALESCE(t.end_reason, '') = 'user_stop'
                     OR COALESCE(r.exit_reason, '') = 'user_stop'
              FROM turns t LEFT JOIN runs r ON r.id = t.run_id
@@ -191,26 +228,24 @@ pub(super) async fn dependency_failure_analysis_conn(
              ORDER BY t.created_at DESC, t.sequence DESC LIMIT 1",
                 (job_id.as_str(),),
             )
-            .await?;
-        let work_stopped = stopped
-            .next()
             .await?
             .map(|row| row.i64(0))
             .transpose()?
             .unwrap_or(0)
             != 0;
-        let mut active = conn
-            .query(
+        let active_run = cache
+            .first(
                 "SELECT 1 FROM runs WHERE job_id = ?1 AND status IN ('starting', 'live') LIMIT 1",
                 (job_id.as_str(),),
             )
-            .await?;
+            .await?
+            .is_some();
         // A clean work turn can still fail its declared output contract.
         // Reuse projection's resolver rather than treating every Complete
         // turn as success or duplicating the artifact/abandonment rules.
         let completed_work_failed = if turn.work_state == Some(crate::models::TurnState::Complete) {
-            super::recompute::node_failed_on_own_facts_conn(
-                conn,
+            super::recompute::node_failed_on_own_facts(
+                cache,
                 &job_id,
                 execution_id,
                 snapshot,
@@ -233,7 +268,7 @@ pub(super) async fn dependency_failure_analysis_conn(
                 turn.work_state,
                 Some(crate::models::TurnState::Interrupted | crate::models::TurnState::Cancelled)
             )
-            || turn.work_live(active.next().await?.is_some())
+            || turn.work_live(active_run)
             || (!own_failure
                 && (job.status == "complete"
                     || turn.work_state == Some(crate::models::TurnState::Complete)))
@@ -311,8 +346,8 @@ pub(super) async fn dependency_failure_analysis_conn(
                 Some("action" | "pr" | "condition" | "decision" | "trigger")
             );
         if failed_job_source
-            || !is_action_node_ready_with_snapshot_conn(
-                conn,
+            || !is_action_node_ready_with(
+                cache,
                 execution_id,
                 &edge.target_node_id,
                 std::slice::from_ref(edge),
@@ -852,8 +887,8 @@ mod tests {
         snapshot: &ExecutionSnapshot,
         claimed: &[&str],
     ) -> HashSet<String> {
-        dependency_impossible_nodes_conn(
-            conn,
+        dependency_impossible_nodes(
+            &StatementCache::new(conn),
             "e-1",
             snapshot,
             &claimed.iter().map(|id| id.to_string()).collect(),

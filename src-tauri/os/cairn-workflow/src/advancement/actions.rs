@@ -157,6 +157,23 @@ pub async fn record_job_failure_conn(
 
 pub fn mark_job_failed(runtime: &WorkflowRuntime, job_id: &str, error: &str) -> Result<(), String> {
     let db = runtime.database(WorkflowOwner::Job(job_id))?;
+    // The failure's sweep carries its own writes, so it takes a serialized
+    // turn at its execution's sweep and is released before it publishes.
+    let execution_id = {
+        let db = db.clone();
+        let job_id = job_id.to_string();
+        run_advancement_db(async move {
+            db.query_opt_text("SELECT execution_id FROM jobs WHERE id = ?1", (job_id,))
+                .await
+                .map_err(|e| e.to_string())
+        })?
+    };
+    let turn = match execution_id.as_deref() {
+        Some(execution_id) => {
+            super::recompute::enter_sweep(runtime, &db, execution_id, super::Admission::Serialize)?
+        }
+        None => None,
+    };
     let fail_job_id = job_id.to_string();
     let fail_error = error.to_string();
     let claimed = runtime.host.claimed_launch_job_ids();
@@ -176,6 +193,7 @@ pub fn mark_job_failed(runtime: &WorkflowRuntime, job_id: &str, error: &str) -> 
             })
         }).await.map_err(|e| e.to_string())
     })?;
+    drop(turn);
     log::error!("Job {job_id} failed: {error}");
     if let Some(run_id) = run_id {
         runtime.host.run_error(&run_id, error);
@@ -907,6 +925,24 @@ pub fn mark_action_run_failed(
     let log_action_run_id = action_run_id.clone();
     let log_error = error.clone();
     let scope_db = db.clone();
+    let execution_id = {
+        let db = db.clone();
+        let action_run_id = action_run_id.clone();
+        run_advancement_db(async move {
+            db.query_opt_text(
+                "SELECT execution_id FROM action_runs WHERE id = ?1",
+                (action_run_id,),
+            )
+            .await
+            .map_err(|e| e.to_string())
+        })?
+    };
+    let turn = match execution_id.as_deref() {
+        Some(execution_id) => {
+            super::recompute::enter_sweep(runtime, &db, execution_id, super::Admission::Serialize)?
+        }
+        None => None,
+    };
     let claimed = runtime.host.claimed_launch_job_ids();
     let projection = run_advancement_db(async move {
         db.write(|conn| {
@@ -931,6 +967,7 @@ pub fn mark_action_run_failed(
             })
         }).await.map_err(|e|format!("Failed to update action_run: {e}"))
     })?;
+    drop(turn);
 
     if let Some((execution_id, outcome)) = projection {
         super::recompute::publish_recompute_outcome(runtime, &execution_id, outcome)?;

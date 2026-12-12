@@ -876,6 +876,7 @@ impl OrchestratorBuilder {
             api_config: self.api_config,
             effect_tx: self.effect_tx,
             effect_permits: cairn_workflow::runtime::EffectPermits::default(),
+            execution_sweeps: Arc::new(cairn_workflow::advancement::ExecutionSweeps::new()),
             browser_command_tx: self.browser_command_tx,
             browser_loading: Arc::new(Mutex::new(HashMap::new())),
             executor: Arc::new(OnceLock::new()),
@@ -1856,6 +1857,9 @@ pub struct Orchestrator {
     /// `None` when the host hasn't set up an effect drainer yet (backward compat).
     pub effect_tx: Option<tokio::sync::mpsc::UnboundedSender<WorkflowEffect>>,
     pub(crate) effect_permits: cairn_workflow::runtime::EffectPermits,
+    /// Admission of execution sweeps: one running and one waiting per
+    /// execution, every other recompute joining the waiting one.
+    pub(crate) execution_sweeps: Arc<cairn_workflow::advancement::ExecutionSweeps>,
 
     /// Sender into the app-side browser drain task. Core dispatch and execution
     /// teardown push [`BrowserCommand`](crate::browsers::BrowserCommand)s here;
@@ -4359,6 +4363,29 @@ impl Orchestrator {
             self.services.emitter.clone(),
         ));
         self.spawn_pipe_floor();
+        // An execution whose last sweep failed published nothing and has no
+        // later event to sweep it again. Its repair runs on a loop of its own,
+        // one pass at a time, so a repair waiting on its execution's sweep or
+        // on database retries never holds up the process sweep below.
+        {
+            let orch = self.clone();
+            cairn_common::task::spawn(async move {
+                let mut interval = tokio::time::interval(SWEEP_INTERVAL);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    let workflow = crate::workflow_host::runtime(&orch);
+                    if let Err(error) = tokio::task::spawn_blocking(move || {
+                        cairn_workflow::advancement::recompute::repair_owed_sweeps(&workflow)
+                    })
+                    .await
+                    {
+                        log::error!("Owed execution sweep repair pass panicked: {error}");
+                    }
+                }
+            });
+        }
         cairn_common::task::spawn(async move {
             {
                 let orch = orch.clone();

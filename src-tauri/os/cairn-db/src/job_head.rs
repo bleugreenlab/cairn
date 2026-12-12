@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 
-use crate::storage::{DbError, DbResult, RowExt, TrackedConnection};
+use crate::storage::{DbError, DbResult, RowExt, StatementCache, TrackedConnection};
 use crate::turso::params;
 
 /// How many turns the walk from the job's pointer may visit. Refused launches
@@ -38,19 +38,27 @@ pub async fn work_head_turn_conn(
     conn: &TrackedConnection,
     job_id: &str,
 ) -> DbResult<Option<WorkHead>> {
-    let mut rows = conn
-        .query(
+    work_head_turn(&StatementCache::new(conn), job_id).await
+}
+
+/// [`work_head_turn_conn`], reading through statements prepared once for a
+/// pass over many jobs.
+pub async fn work_head_turn(
+    cache: &StatementCache<'_>,
+    job_id: &str,
+) -> DbResult<Option<WorkHead>> {
+    let pointer = match cache
+        .first(
             "SELECT current_turn_id FROM jobs WHERE id = ?1",
             params![job_id],
         )
-        .await?;
-    let pointer = match rows.next().await? {
+        .await?
+    {
         Some(row) => row.opt_text(0)?,
         None => return Ok(None),
     };
-    drop(rows);
     let Some(mut current) = pointer else {
-        return legacy_work_head_conn(conn, job_id).await;
+        return legacy_work_head(cache, job_id).await;
     };
     let mut visited = HashSet::new();
     for _ in 0..WORK_HEAD_WALK_LIMIT {
@@ -59,14 +67,14 @@ pub async fn work_head_turn_conn(
                 "job {job_id}'s turn predecessors cycle at {current}"
             )));
         }
-        let mut rows = conn
-            .query(
+        let Some(row) = cache
+            .first(
                 "SELECT job_id, state, end_reason, COALESCE(ended_at, updated_at), predecessor_id
                    FROM turns WHERE id = ?1",
                 params![current.as_str()],
             )
-            .await?;
-        let Some(row) = rows.next().await? else {
+            .await?
+        else {
             return Err(DbError::Row(format!(
                 "job {job_id}'s head walk names missing turn {current}"
             )));
@@ -76,7 +84,6 @@ pub async fn work_head_turn_conn(
         let end_reason = row.opt_text(2)?;
         let ended = row.opt_i64(3)?;
         let predecessor = row.opt_text(4)?;
-        drop(rows);
         if turn_job.as_deref() != Some(job_id) {
             return Err(DbError::Row(format!(
                 "job {job_id}'s head walk reached turn {current} of another job"
@@ -102,20 +109,17 @@ pub async fn work_head_turn_conn(
 
 /// A job whose pointer was never set: its newest turn that is not an unserved
 /// launch, by timestamp.
-async fn legacy_work_head_conn(
-    conn: &TrackedConnection,
-    job_id: &str,
-) -> DbResult<Option<WorkHead>> {
-    let mut rows = conn
-        .query(
+async fn legacy_work_head(cache: &StatementCache<'_>, job_id: &str) -> DbResult<Option<WorkHead>> {
+    let Some(row) = cache
+        .first(
             "SELECT id, state, end_reason, COALESCE(ended_at, updated_at) FROM turns
               WHERE job_id = ?1
                 AND NOT (state = 'cancelled' AND COALESCE(end_reason, '') = 'launch_refused')
               ORDER BY created_at DESC, sequence DESC LIMIT 1",
             params![job_id],
         )
-        .await?;
-    let Some(row) = rows.next().await? else {
+        .await?
+    else {
         return Ok(None);
     };
     Ok(Some(WorkHead {

@@ -188,6 +188,9 @@ pub struct WorkflowRuntime {
     pub(crate) private_db: Arc<LocalDb>,
     pub(crate) emitter: Arc<dyn EventEmitter>,
     pub(crate) effect_tx: Option<tokio::sync::mpsc::UnboundedSender<WorkflowEffect>>,
+    /// Admission of execution sweeps. Owned by the host, not the runtime,
+    /// because hosts build a runtime per call.
+    pub(crate) sweeps: Arc<crate::advancement::ExecutionSweeps>,
 }
 
 impl WorkflowRuntime {
@@ -197,6 +200,7 @@ impl WorkflowRuntime {
         emitter: Arc<dyn EventEmitter>,
         effect_tx: Option<tokio::sync::mpsc::UnboundedSender<WorkflowEffect>>,
         permits: EffectPermits,
+        sweeps: Arc<crate::advancement::ExecutionSweeps>,
     ) -> Self {
         Self {
             permits,
@@ -204,6 +208,7 @@ impl WorkflowRuntime {
             private_db,
             emitter,
             effect_tx,
+            sweeps,
         }
     }
 

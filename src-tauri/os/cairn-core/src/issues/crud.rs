@@ -1424,7 +1424,10 @@ pub async fn unresolve(db: &LocalDb, clock: &dyn Clock, id: &str) -> Result<(), 
             crate::execution::resolution_cleanups::clear_issue_any(conn, &id).await?;
             // In the same write, once the issue no longer reads resolved: lift
             // the jobs the resolution cancelled back onto their own facts.
-            // Archived and superseded jobs stay Cancelled.
+            // Archived and superseded jobs stay Cancelled. This sweep runs
+            // inside the reopen's own write, so it takes no turn at the
+            // execution sweep gate: waiting there from inside a transaction
+            // could wait on a sweep that needs this one's slot.
             let lifted = cairn_workflow::advancement::rederive_after_reopen_conn(conn, &id).await?;
             continue_sessions_for_issue_conn(conn, &id, &lifted).await?;
             Ok(())

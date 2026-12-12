@@ -784,6 +784,11 @@ pub struct LocalDb {
     /// that read-only empty paths do not enter the contended writer pool.
     #[cfg(any(test, feature = "test-utils"))]
     write_transaction_count: AtomicUsize,
+    /// Write attempts begun over this handle's life: one per BEGIN, so a
+    /// write that retries counts each try. Test-only evidence of contention,
+    /// which `write_transaction_count` (one per call) cannot show.
+    #[cfg(any(test, feature = "test-utils"))]
+    write_attempt_count: AtomicUsize,
     /// Connections handed out by [`LocalDb::connect`] over this handle's life.
     /// Lets tests assert that a run of sequential operations reuses one
     /// connection rather than creating one per call — a load-independent guard
@@ -904,6 +909,8 @@ impl LocalDb {
             read_transaction_count: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-utils"))]
             write_transaction_count: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-utils"))]
+            write_attempt_count: AtomicUsize::new(0),
             #[cfg(test)]
             connections_created: AtomicUsize::new(0),
             synchronous_off: false,
@@ -1644,6 +1651,12 @@ impl LocalDb {
         self.write_transaction_count.load(Ordering::Relaxed)
     }
 
+    /// Write attempts begun, retries included.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn write_attempt_count(&self) -> usize {
+        self.write_attempt_count.load(Ordering::Relaxed)
+    }
+
     /// Run `f` in one read transaction on a pooled connection.
     ///
     /// Bounded: a statement that runs past [`READ_STATEMENT_BOUND`], or a read
@@ -2168,6 +2181,8 @@ impl LocalDb {
             let conn = self
                 .checkout(caller, HolderKind::PooledWrite, holder)
                 .await?;
+            #[cfg(any(test, feature = "test-utils"))]
+            self.write_attempt_count.fetch_add(1, Ordering::Relaxed);
             let outcome = INSIDE_POOLED_WRITE
                 .scope((), run_tx(&conn, begin_sql, &mut *body))
                 .await;

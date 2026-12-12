@@ -17,6 +17,8 @@ use std::{
 };
 use storage::LocalDb;
 
+mod sweep_contention_tests;
+
 struct Host {
     owning: Arc<LocalDb>,
     calls: Mutex<Vec<String>>,
@@ -38,6 +40,8 @@ struct Host {
     during_condition: Mutex<Option<String>>,
     /// The stored `output` an action completes with; `None` stores none.
     action_output: Mutex<Option<String>>,
+    /// How many execution sweeps have run and been published.
+    sweeps: AtomicUsize,
 }
 
 #[async_trait]
@@ -110,6 +114,9 @@ impl WorkflowHost for Host {
     }
     fn lifecycle_message(&self, _: &str, _: Option<&str>, _: JobEvent) {}
     fn projection_changed(&self, _: &str, _: &advancement::RecomputeOutcome) {}
+    fn execution_swept(&self, _: &str) {
+        self.sweeps.fetch_add(1, Ordering::SeqCst);
+    }
     fn condition_evaluated(
         &self,
         _: &str,
@@ -212,6 +219,7 @@ async fn fixture(_team: bool) -> (WorkflowRuntime, Arc<Host>, tempfile::TempDir)
         condition_outcomes: Mutex::new(vec![]),
         during_condition: Mutex::new(None),
         action_output: Mutex::new(None),
+        sweeps: AtomicUsize::new(0),
     });
     let runtime = WorkflowRuntime::new(
         host.clone(),
@@ -219,6 +227,7 @@ async fn fixture(_team: bool) -> (WorkflowRuntime, Arc<Host>, tempfile::TempDir)
         Arc::new(CapturingEmitter::new()),
         None,
         runtime::EffectPermits::new(16, 8, 8),
+        Arc::new(advancement::ExecutionSweeps::new()),
     );
     (runtime, host, dir)
 }

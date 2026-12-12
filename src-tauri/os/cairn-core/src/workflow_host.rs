@@ -23,6 +23,7 @@ pub fn runtime(orch: &Orchestrator) -> WorkflowRuntime {
         orch.services.emitter.clone(),
         orch.effect_tx.clone(),
         orch.effect_permits.clone(),
+        orch.execution_sweeps.clone(),
     )
 }
 

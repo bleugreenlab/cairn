@@ -25,6 +25,7 @@ mod restart;
 mod snapshot_edit;
 mod snapshots;
 mod status;
+pub mod sweep_gate;
 
 pub use crate::pr_publish_attempts::{
     rearm_failed_pr_actions, retry_pr_publish, validate_pr_publish_retry, RearmedPrAction,
@@ -64,6 +65,7 @@ pub(crate) use snapshots::load_execution_snapshot_conn;
 pub use snapshots::{
     load_execution_snapshot, load_nodes_from_execution, update_execution_snapshot,
 };
+pub use sweep_gate::{Admission, ExecutionSweeps, SweepGateStats};
 
 use persistence::*;
 use readiness::*;

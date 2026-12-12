@@ -16,7 +16,7 @@ pub async fn load_execution_snapshot_conn(
         .map(|row| row.opt_text(0))
         .transpose()?
         .flatten()
-        .ok_or_else(|| db_internal(format!("Execution has no snapshot: {execution_id}")))?;
+        .ok_or_else(|| DbError::Row(format!("Execution has no snapshot: {execution_id}")))?;
 
     crate::snapshot_migrate::load_conn(conn, execution_id, &snapshot_json).await
 }

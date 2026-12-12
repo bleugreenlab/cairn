@@ -86,10 +86,95 @@ pub async fn repair_false_completion(db: &crate::storage::LocalDb) -> DbResult<u
     .await
 }
 
+/// What an execution's completion stamp does when its status is projected.
+enum CompletionStamp {
+    /// Left as it is.
+    Keep,
+    /// Stamped `now` on entering the status, or when the row has none; a
+    /// later sweep that derives the same terminal status leaves it alone.
+    Stamp,
+    /// Cleared.
+    Clear,
+}
+
+/// Project an execution's `status` (and its `completed_at`) from its facts,
+/// writing the row whether or not it changes.
+///
+/// The write is a fence, not only a projection. A transaction that changes
+/// any input of the status (a job, an action run, a condition verdict) reads
+/// the other inputs as they were when it began, so two such transactions can
+/// each derive a status that ignores the other's change: a blocked verdict
+/// beside the sweep that completes the last job, on an execution with no
+/// issue for them to share. Both writing this row is what makes one of them
+/// retry against the other's facts. `completed_at` is stamped on entering a
+/// terminal status and kept by later writes of the same status.
+///
+/// A transaction that changed nothing may use
+/// [`recompute_execution_status_if_changed_conn`] instead.
 pub async fn recompute_execution_status_conn(
     conn: &cairn_db::storage::TrackedConnection,
     execution_id: &str,
 ) -> DbResult<()> {
+    write_execution_status_conn(conn, execution_id, true).await
+}
+
+/// [`recompute_execution_status_conn`], writing nothing when the row already
+/// holds the derived values.
+///
+/// Only for a transaction that has written nothing else: it then writes
+/// nothing at all, so it can conflict with no one and cannot skew anyone's
+/// derivation, which is what lets a sweep with nothing to change run beside
+/// any number of others. A transaction that changed an input of the status
+/// must fence with [`recompute_execution_status_conn`].
+pub async fn recompute_execution_status_if_changed_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    execution_id: &str,
+) -> DbResult<()> {
+    write_execution_status_conn(conn, execution_id, false).await
+}
+
+async fn write_execution_status_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    execution_id: &str,
+    fence: bool,
+) -> DbResult<()> {
+    let (status, stamp) = derive_execution_status_conn(conn, execution_id).await?;
+    // The fenced form writes the row unconditionally; the stamp's CASE keeps a
+    // first terminal stamp either way.
+    let (set, changed) = match stamp {
+        CompletionStamp::Keep => ("status = ?2", "status IS NOT ?2"),
+        CompletionStamp::Stamp => (
+            "status = ?2,
+             completed_at = CASE WHEN status IS NOT ?2 OR completed_at IS NULL
+                                 THEN ?3 ELSE completed_at END",
+            "(status IS NOT ?2 OR completed_at IS NULL)",
+        ),
+        CompletionStamp::Clear => (
+            "status = ?2, completed_at = NULL",
+            "(status IS NOT ?2 OR completed_at IS NOT NULL)",
+        ),
+    };
+    let sql = if fence {
+        format!("UPDATE executions SET {set} WHERE id = ?1")
+    } else {
+        format!("UPDATE executions SET {set} WHERE id = ?1 AND {changed}")
+    };
+    let now = chrono::Utc::now().timestamp();
+    match stamp {
+        CompletionStamp::Stamp => {
+            conn.execute(sql, params![execution_id, status, now])
+                .await?
+        }
+        _ => conn.execute(sql, (execution_id, status)).await?,
+    };
+    Ok(())
+}
+
+async fn derive_execution_status_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    execution_id: &str,
+) -> DbResult<(&'static str, CompletionStamp)> {
+    use CompletionStamp::{Clear, Keep, Stamp};
     // Withdrawal is authoritative even after its gates have been removed.
     if count(
         conn,
@@ -99,12 +184,7 @@ pub async fn recompute_execution_status_conn(
     .await?
         > 0
     {
-        conn.execute(
-            "UPDATE executions SET status = 'withdrawn' WHERE id = ?1",
-            (execution_id,),
-        )
-        .await?;
-        return Ok(());
+        return Ok(("withdrawn", Keep));
     }
 
     // Release and cancellation are scheduling facts, not evidence of work.
@@ -121,12 +201,7 @@ pub async fn recompute_execution_status_conn(
     )
     .await?;
     if runless_superseded > 0 {
-        conn.execute(
-            "UPDATE executions SET status = 'superseded' WHERE id = ?1",
-            (execution_id,),
-        )
-        .await?;
-        return Ok(());
+        return Ok(("superseded", Keep));
     }
 
     // Satisfied gates are not release: only the guarded released_at transition
@@ -145,12 +220,7 @@ pub async fn recompute_execution_status_conn(
     .await?;
 
     if held_gates > 0 {
-        conn.execute(
-            "UPDATE executions SET status = 'held' WHERE id = ?1",
-            (execution_id,),
-        )
-        .await?;
-        return Ok(());
+        return Ok(("held", Keep));
     }
 
     let non_terminal_jobs = count(
@@ -165,12 +235,7 @@ pub async fn recompute_execution_status_conn(
     .await?;
 
     if non_terminal_jobs > 0 {
-        conn.execute(
-            "UPDATE executions SET status = 'running' WHERE id = ?1",
-            (execution_id,),
-        )
-        .await?;
-        return Ok(());
+        return Ok(("running", Keep));
     }
 
     let non_terminal_actions = count(
@@ -185,12 +250,7 @@ pub async fn recompute_execution_status_conn(
     .await?;
 
     if non_terminal_actions > 0 {
-        conn.execute(
-            "UPDATE executions SET status = 'running' WHERE id = ?1",
-            (execution_id,),
-        )
-        .await?;
-        return Ok(());
+        return Ok(("running", Keep));
     }
 
     // A condition still routed nowhere is work waiting on someone, exactly like
@@ -214,12 +274,7 @@ pub async fn recompute_execution_status_conn(
     .await?;
 
     if blocked_conditions > 0 {
-        conn.execute(
-            "UPDATE executions SET status = 'running' WHERE id = ?1",
-            (execution_id,),
-        )
-        .await?;
-        return Ok(());
+        return Ok(("running", Keep));
     }
 
     // A failed sub-agent task was answered by its parent, which received the
@@ -241,13 +296,8 @@ pub async fn recompute_execution_status_conn(
     )
     .await?;
 
-    let now = chrono::Utc::now().timestamp();
     if failed_jobs > 0 || failed_actions > 0 {
-        conn.execute(
-            "UPDATE executions SET status = 'failed', completed_at = ?1 WHERE id = ?2",
-            params![now, execution_id],
-        )
-        .await?;
+        Ok(("failed", Stamp))
     } else if count(
         conn,
         "SELECT (SELECT COUNT(*) FROM jobs j JOIN runs r ON r.job_id = j.id
@@ -268,23 +318,14 @@ pub async fn recompute_execution_status_conn(
         )
         .await?
             > 0;
-        conn.execute(
-            "UPDATE executions SET status = ?2, completed_at = ?3 WHERE id = ?1",
-            params![
-                execution_id,
-                if cancelled { "cancelled" } else { "running" },
-                if cancelled { Some(now) } else { None }
-            ],
-        )
-        .await?;
+        Ok(if cancelled {
+            ("cancelled", Stamp)
+        } else {
+            ("running", Clear)
+        })
     } else {
-        conn.execute(
-            "UPDATE executions SET status = 'complete', completed_at = ?1 WHERE id = ?2",
-            params![now, execution_id],
-        )
-        .await?;
+        Ok(("complete", Stamp))
     }
-    Ok(())
 }
 
 pub async fn recompute_job_owner_attention_conn(
