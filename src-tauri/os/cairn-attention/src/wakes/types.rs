@@ -318,9 +318,11 @@ pub enum MutedDelivery {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum WakeDelivery {
-    /// Deliver one known subscriber job if its best matching subscription accepts.
+    /// Deliver to one known subscriber through an exact or best matching subscription.
     Targeted {
         subscriber_job_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subscription_id: Option<String>,
         #[serde(default)]
         sender_name: Option<String>,
         message: String,

@@ -1410,8 +1410,13 @@ pub(super) async fn render_job_wakes(
                 .map(|k| k.join(", "))
                 .unwrap_or_else(|| "all".to_string());
             let source = sub.source_ref.as_deref().unwrap_or("*");
+            let phrase = sub
+                .match_phrase
+                .as_ref()
+                .map(|phrase| format!(" phrase={phrase:?}"))
+                .unwrap_or_default();
             out.push_str(&format!(
-                "- `{}` {} `{}` facts=[{}] created_by={}\n",
+                "- `{}` {} `{}` facts=[{}]{phrase} created_by={}\n",
                 sub.state.as_str(),
                 sub.source_kind,
                 source,

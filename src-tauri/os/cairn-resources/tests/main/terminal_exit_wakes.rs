@@ -256,6 +256,46 @@ async fn subscribe_running_terminal_creates_one_shot_process_subscription() {
         "source_ref must be the canonical terminal URI, got {source_ref}"
     );
     assert!(source_ref.starts_with("cairn://p/"), "{source_ref}");
+
+    for phrase in ["ready", "listening"] {
+        wakes::subscribe_terminal_output_one_shot(&db, "job-1", source_ref, phrase, "agent")
+            .await
+            .unwrap();
+    }
+    let target = "cairn://p/txw/1/1/builder/wakes";
+    let reference = "cairn:~/terminal/run-1";
+    let removed = change_resource(
+        &orch,
+        json!([{
+            "target": target,
+            "mode": "delete",
+            "payload": {"unsubscribe": {"kind": "terminal", "ref": reference, "phrase": "ready"}}
+        }]),
+    )
+    .await;
+    assert!(removed.contains("Unsubscribed 1"), "{removed}");
+    let remaining = wakes::list_terminal_output_watchers(&db, source_ref)
+        .await
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].2, "listening");
+
+    let removed = change_resource(
+        &orch,
+        json!([{
+            "target": target,
+            "mode": "delete",
+            "payload": {"unsubscribe": {"kind": "process", "ref": reference}}
+        }]),
+    )
+    .await;
+    assert!(removed.contains("Unsubscribed 2"), "{removed}");
+    assert!(wakes::list_subscriptions_for_job(&db, "job-1")
+        .await
+        .unwrap()
+        .iter()
+        .all(|sub| sub.source_ref.as_deref() != Some(source_ref)
+            || (sub.match_phrase.is_none() && sub.state.as_str() == "unsubscribed")));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -337,10 +377,11 @@ async fn output_phrase_subscription_is_woken_by_exit_before_phrase() {
     let (_t, db, orch) = resource_orchestrator_fixture().await;
     seed_node(&db).await;
     let uri = "cairn://p/txw/1/1/builder/terminal/run-1";
-    // An agent waiting for a phrase subscribes an output one-shot.
-    wakes::subscribe_terminal_output_one_shot(&db, "job-1", uri, "ready", "agent")
-        .await
-        .unwrap();
+    for phrase in ["ready", "listening"] {
+        wakes::subscribe_terminal_output_one_shot(&db, "job-1", uri, phrase, "agent")
+            .await
+            .unwrap();
+    }
 
     // The terminal dies (nonzero) before ever printing "ready".
     let action = wakes::route_terminal_exit_async(
@@ -361,14 +402,17 @@ async fn output_phrase_subscription_is_woken_by_exit_before_phrase() {
         "exit before phrase must wake the agent"
     );
 
-    // The one-shot output subscription is consumed, so the agent is not stranded.
+    assert_eq!(
+        terminal_wake_messages(&db, "[Terminal exit]%").await.len(),
+        1
+    );
+
+    // One exit consumes both pending phrases.
     let subs = wakes::list_subscriptions_for_job(&db, "job-1")
         .await
         .unwrap();
     assert!(
-        !subs
-            .iter()
-            .any(|s| s.match_phrase.as_deref() == Some("ready")),
+        !subs.iter().any(|s| s.match_phrase.is_some()),
         "exit before phrase must consume the output-phrase subscription"
     );
 }
@@ -402,6 +446,17 @@ async fn subscribe_unknown_terminal_errors_with_existing_slugs() {
 }
 
 /// The (status, exit_code) a terminal row currently records for a slug.
+async fn terminal_wake_messages(db: &LocalDb, pattern: &str) -> Vec<String> {
+    db.query_all(
+        "SELECT content FROM messages WHERE content LIKE ?1 AND channel_type = 'direct'
+         AND id IN (SELECT message_id FROM message_recipients WHERE recipient_run_id = 'r-1')",
+        params![pattern.to_string()],
+        |row| row.text(0),
+    )
+    .await
+    .unwrap()
+}
+
 async fn terminal_state(db: &LocalDb, slug: &str) -> (String, Option<i64>) {
     let slug = slug.to_string();
     db.read(|conn| {
@@ -517,12 +572,111 @@ async fn a_recovery_kill_keeps_the_jobs_terminal_and_an_operator_kill_ends_it() 
         json!([{
             "target": "cairn://p/txw/1/1/builder/terminal/build",
             "mode": "create",
-            "payload": {"command": "sleep 300"}
+            "payload": {"command": "sh -i"}
         }]),
         "r-1",
     )
     .await;
     assert_eq!(terminal_state(&db, "build").await.0, "running");
+
+    let wake_uri = "cairn://p/txw/1/1/builder/wakes";
+    let terminal_uri = "cairn://p/txw/1/1/builder/terminal/build";
+    for phrase in ["PHRASE_FIRST", "PHRASE_SECOND"] {
+        let response = change_resource_as_run(&orch, json!([{
+            "target": wake_uri,
+            "mode": "append",
+            "payload": {"subscribe": {"kind": "terminal", "ref": terminal_uri, "on": "output", "phrase": phrase}}
+        }]), "r-1").await;
+        assert!(
+            response.contains("Subscribed") && response.contains(phrase),
+            "{response}"
+        );
+    }
+    let request = McpCallbackRequest {
+        answer_bound_ms: None,
+        thread_id: None,
+        cwd: String::new(),
+        run_id: Some("r-1".to_string()),
+        tool: "read".to_string(),
+        payload: json!({"paths": [wake_uri]}),
+        tool_use_id: None,
+        origin: None,
+        callback_id: None,
+    };
+    let page = orch
+        .resources()
+        .read_resource(&orch, &request, wake_uri)
+        .await;
+    for phrase in ["PHRASE_FIRST", "PHRASE_SECOND"] {
+        assert!(page.contains(&format!("phrase={phrase:?}")), "{page}");
+    }
+
+    for (suffix, expected_count) in [("SECOND", 1), ("FIRST", 2)] {
+        // Split the literal so the PTY's echo of the command cannot trigger the watch.
+        change_resource_as_run(
+            &orch,
+            json!([{
+                "target": terminal_uri,
+                "mode": "append",
+                "payload": {"content": format!("printf '%s%s\\n' PHRASE_ {suffix}")}
+            }]),
+            "r-1",
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let rows = terminal_wake_messages(&db, "[Terminal output match]%").await;
+                if rows.len() >= expected_count {
+                    assert_eq!(rows.len(), expected_count);
+                    assert!(rows
+                        .iter()
+                        .any(|row| row.contains(&format!("watched phrase \"PHRASE_{suffix}\""))));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("output match queued");
+    }
+
+    // A trailing marker proves the reader processed the repeated first phrase
+    // before we check that it did not queue a third match.
+    change_resource_as_run(&orch, json!([{
+        "target": wake_uri,
+        "mode": "append",
+        "payload": {"subscribe": {"kind": "terminal", "ref": terminal_uri, "on": "output", "phrase": "CHECKPOINT_DONE"}}
+    }]), "r-1").await;
+    change_resource_as_run(
+        &orch,
+        json!([{
+            "target": terminal_uri,
+            "mode": "append",
+            "payload": {"content": "printf '%s%s\\n' PHRASE_ FIRST CHECKPOINT_ DONE"}
+        }]),
+        "r-1",
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let rows = terminal_wake_messages(&db, "[Terminal output match]%").await;
+            if rows
+                .iter()
+                .any(|row| row.contains("watched phrase \"CHECKPOINT_DONE\""))
+            {
+                assert_eq!(
+                    rows.iter()
+                        .filter(|row| row.contains("watched phrase \"PHRASE_FIRST\""))
+                        .count(),
+                    1
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("checkpoint output match queued");
 
     let recovery = orch.clone();
     tokio::task::spawn_blocking(move || {

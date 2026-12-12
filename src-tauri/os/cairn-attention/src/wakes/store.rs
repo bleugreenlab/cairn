@@ -288,6 +288,7 @@ async fn exact_subscription(
                      WHERE job_id = ?1 AND source_kind = ?2
                        AND COALESCE(source_ref, '') = COALESCE(?3, '')
                        AND COALESCE(fact_kinds_json, '') = COALESCE(?4, '')
+                       AND match_phrase IS NULL
                      LIMIT 1",
                     params![
                         job_id.as_str(),
@@ -428,8 +429,7 @@ pub async fn subscribe_one_shot(
 /// `terminal_output` and `terminal_exit` fact kinds: it fires when the phrase
 /// appears (routed by the live read loop) OR when the terminal exits first, so a
 /// build that dies before printing the phrase still wakes the waiting agent
-/// instead of stranding it. Re-subscribing the same terminal replaces the phrase
-/// (the unique scope index collapses to one output watcher per job+terminal).
+/// instead of stranding it. Each distinct phrase is its own one-shot.
 pub async fn subscribe_terminal_output_one_shot(
     db: &LocalDb,
     job_id: &str,
@@ -509,10 +509,10 @@ pub async fn list_terminal_output_watchers_for_job_terminal(
     slug: &str,
 ) -> Result<Vec<(String, String, String, String)>, String> {
     let job_id = job_id.to_string();
-    let like = format!("%/terminal/{slug}");
+    let suffix = format!("/terminal/{slug}");
     db.read(|conn| {
         let job_id = job_id.clone();
-        let like = like.clone();
+        let suffix = suffix.clone();
         Box::pin(async move {
             let mut rows = conn
                 .query(
@@ -520,8 +520,8 @@ pub async fn list_terminal_output_watchers_for_job_terminal(
                      FROM wake_subscriptions
                      WHERE job_id = ?1 AND source_kind = ?2
                        AND state = 'active' AND match_phrase IS NOT NULL
-                       AND source_ref LIKE ?3",
-                    params![job_id.as_str(), SOURCE_KIND_PROCESS, like.as_str()],
+                       AND substr(source_ref, -length(?3)) = ?3",
+                    params![job_id.as_str(), SOURCE_KIND_PROCESS, suffix.as_str()],
                 )
                 .await?;
             let mut out = Vec::new();
@@ -666,14 +666,20 @@ pub async fn unsubscribe_matching(
     created_by: &str,
 ) -> Result<usize, String> {
     let source = WakeSource::from_parts(source_kind, source_ref)?;
-    let changed = update_state_matching(
-        db,
-        job_id,
-        source.kind(),
-        source.reference(),
-        WakeSubscriptionState::Unsubscribed,
-    )
-    .await?;
+    let removed = if let WakeSource::Process { reference } = &source {
+        delete_terminal_output_watchers(db, job_id, reference, None).await?
+    } else {
+        0
+    };
+    let changed = removed
+        + update_state_matching(
+            db,
+            job_id,
+            source.kind(),
+            source.reference(),
+            WakeSubscriptionState::Unsubscribed,
+        )
+        .await?;
     if changed > 0 || matches!(source, WakeSource::Condition { .. }) {
         return Ok(changed);
     }
@@ -695,6 +701,29 @@ pub async fn unsubscribe_matching(
     )
     .await?;
     Ok(1)
+}
+
+/// Delete the selected phrase watchers without leaving opt-out tombstones.
+pub async fn delete_terminal_output_watchers(
+    db: &LocalDb,
+    job_id: &str,
+    reference: &str,
+    phrase: Option<&str>,
+) -> Result<usize, String> {
+    db.execute(
+        "DELETE FROM wake_subscriptions
+          WHERE job_id = ?1 AND source_kind = ?2 AND source_ref = ?3
+            AND match_phrase IS NOT NULL AND (?4 IS NULL OR match_phrase = ?4)",
+        params![
+            job_id,
+            SOURCE_KIND_PROCESS,
+            cairn_uri::canonicalize_uri_identity(reference),
+            phrase
+        ],
+    )
+    .await
+    .map(|count| count as usize)
+    .map_err(|error| format!("Failed to remove terminal output watchers: {error}"))
 }
 
 /// Remove the one-shot subscriptions that `created_by` placed on one source
@@ -842,12 +871,14 @@ async fn upsert_subscription(
                      WHERE job_id = ?1 AND source_kind = ?2
                        AND COALESCE(source_ref, '') = COALESCE(?3, '')
                        AND COALESCE(fact_kinds_json, '') = COALESCE(?4, '')
+                       AND COALESCE(match_phrase, '') = COALESCE(?5, '')
                      LIMIT 1",
                     params![
                         job_id.as_str(),
                         source_kind.as_str(),
                         source_ref.as_deref(),
-                        fact_kinds_json.as_deref()
+                        fact_kinds_json.as_deref(),
+                        match_phrase.as_deref()
                     ],
                 )
                 .await?;
@@ -857,7 +888,7 @@ async fn upsert_subscription(
                 conn.execute(
                     "UPDATE wake_subscriptions
                      SET state = ?1, mute_until_kind = ?2, mute_until_ref = ?3, updated_at = ?4,
-                         one_shot = ?6, match_phrase = ?7
+                         one_shot = ?6
                      WHERE id = ?5",
                     params![
                         state_str.as_str(),
@@ -865,8 +896,7 @@ async fn upsert_subscription(
                         until_ref.as_deref(),
                         now,
                         existing_id.as_str(),
-                        one_shot_int,
-                        match_phrase.as_deref()
+                        one_shot_int
                     ],
                 )
                 .await?;
@@ -903,12 +933,14 @@ async fn upsert_subscription(
                      WHERE job_id = ?1 AND source_kind = ?2
                        AND COALESCE(source_ref, '') = COALESCE(?3, '')
                        AND COALESCE(fact_kinds_json, '') = COALESCE(?4, '')
+                       AND COALESCE(match_phrase, '') = COALESCE(?5, '')
                      LIMIT 1",
                     params![
                         job_id.as_str(),
                         source_kind.as_str(),
                         source_ref.as_deref(),
-                        fact_kinds_json.as_deref()
+                        fact_kinds_json.as_deref(),
+                        match_phrase.as_deref()
                     ],
                 )
                 .await?;

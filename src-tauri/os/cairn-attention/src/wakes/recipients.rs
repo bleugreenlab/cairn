@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use crate::push::Wake;
 
 use super::child::{gate_owner_for_child_conn, GateOwner};
-use super::matching::best_matching_subscription;
+use super::matching::{best_matching_subscription, subscription_accepts_fact};
 use super::types::*;
 
 /// Who a fact is owed to, independent of which session is current.
@@ -322,9 +322,9 @@ pub async fn resolve_recipients_conn(
         };
         let subscribed = subscriptions_conn(conn, source, audience).await?;
         let subscribed_recipients: BTreeSet<StableRecipient> = subscribed.keys().cloned().collect();
-        for (recipient, offer) in subscribed {
-            if let Some((reason, level)) = offer {
-                found.offer(recipient, reason, level);
+        for (recipient, offers) in subscribed {
+            for (reason, level) in offers {
+                found.offer(recipient.clone(), reason, level);
             }
         }
         if let Some((issue_uri, issue_id)) = issue {
@@ -417,8 +417,9 @@ pub async fn resolve_recipients_conn(
 }
 
 /// The persisted subscriptions on `source` that admit the fact's kind, grouped
-/// by stable recipient: each recipient's best matching row decides its offer
-/// (`None` when that row is unsubscribed). A recipient whose matching row
+/// by stable recipient. Each recipient's best matching ordinary row decides
+/// its offer; each pending phrase is also a reason to deliver a terminal exit.
+/// A recipient whose matching row
 /// refuses still appears, because a row that speaks to this fact is what
 /// keeps the derived parent watch from re-adding it; a row that does not
 /// admit the fact kind says nothing about this fact, so the parent watch
@@ -427,7 +428,7 @@ async fn subscriptions_conn(
     conn: &TrackedConnection,
     source: &SourceRef,
     audience: &FactAudience,
-) -> DbResult<BTreeMap<StableRecipient, Option<(Reason, Wake)>>> {
+) -> DbResult<BTreeMap<StableRecipient, Vec<(Reason, Wake)>>> {
     let standing_watch = i64::from(unscoped_row_is_a_standing_watch(&source.kind));
     let reference = source
         .reference
@@ -465,30 +466,39 @@ async fn subscriptions_conn(
     Ok(by_recipient
         .into_iter()
         .filter_map(|(recipient, subscriptions)| {
-            let subscription = best_matching_subscription(
-                subscriptions,
+            let (phrases, ordinary): (Vec<_>, Vec<_>) = subscriptions
+                .into_iter()
+                .partition(|sub| sub.match_phrase.is_some());
+            let best = best_matching_subscription(
+                ordinary,
                 &source.kind,
                 reference.as_deref(),
                 &audience.fact_kind,
-            )?;
-            let offer = match subscription.state {
-                WakeSubscriptionState::Active => Some((
-                    Reason::Subscription {
-                        id: subscription.id,
-                        muted: false,
-                    },
-                    audience.watcher_level,
-                )),
-                WakeSubscriptionState::Muted => Some((
-                    Reason::Subscription {
-                        id: subscription.id,
-                        muted: true,
-                    },
-                    Wake::Passive,
-                )),
-                WakeSubscriptionState::Unsubscribed => None,
-            };
-            Some((recipient, offer))
+            );
+            let exit =
+                source.kind == SOURCE_KIND_PROCESS && audience.fact_kind == FACT_KIND_TERMINAL_EXIT;
+            let matching_phrases = phrases
+                .into_iter()
+                .filter(|sub| exit && subscription_accepts_fact(sub, &audience.fact_kind));
+            let mut matching = best.into_iter().chain(matching_phrases).peekable();
+            matching.peek()?;
+            let offers = matching
+                .filter_map(|subscription| {
+                    let (muted, level) = match subscription.state {
+                        WakeSubscriptionState::Active => (false, audience.watcher_level),
+                        WakeSubscriptionState::Muted => (true, Wake::Passive),
+                        WakeSubscriptionState::Unsubscribed => return None,
+                    };
+                    Some((
+                        Reason::Subscription {
+                            id: subscription.id,
+                            muted,
+                        },
+                        level,
+                    ))
+                })
+                .collect();
+            Some((recipient, offers))
         })
         .collect())
 }

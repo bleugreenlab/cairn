@@ -3,6 +3,9 @@
 use super::super::build_failure;
 use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::resource_support::home::{
+    is_home_relative_target, resolve_home_relative_against,
+};
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;
 
@@ -534,7 +537,7 @@ pub(super) async fn dispatch(
                     format!("Removed {} wake {}(s)", usize::from(changed), kind.label())
                 }
             } else {
-                let filter = normalize_checks_filter(
+                let mut filter = normalize_checks_filter(
                     orch,
                     index,
                     item,
@@ -554,6 +557,64 @@ pub(super) async fn dispatch(
                     node_id,
                 )
                 .await?;
+                let db = orch.db.for_project(project).await;
+                if filter.kind == "terminal" {
+                    use cairn_core::internal::mcp::handlers::terminal_ref::{
+                        resolve_terminal_ref, TerminalCaller, TERMINAL_REF_FORMS,
+                    };
+                    let reference = filter.reference.as_deref().ok_or_else(|| {
+                        build_failure(
+                            index,
+                            item,
+                            format!("terminal unsubscribe requires ref: {TERMINAL_REF_FORMS}"),
+                        )
+                    })?;
+                    let home = cairn_uri::build_node_uri(project, *number, *exec_seq, node_id);
+                    let caller = TerminalCaller {
+                        job_id: &job_id,
+                        home: &home,
+                        project_key: project,
+                    };
+                    let target = resolve_terminal_ref(db.as_ref(), &caller, reference)
+                        .await
+                        .map_err(|error| build_failure(index, item, error))?;
+                    filter.reference = Some(target.uri);
+                    filter.kind = "process".to_string();
+                } else if filter.kind == "process" {
+                    if let Some(reference) = filter
+                        .reference
+                        .as_mut()
+                        .filter(|r| is_home_relative_target(r))
+                    {
+                        let home = cairn_uri::build_node_uri(project, *number, *exec_seq, node_id);
+                        *reference =
+                            resolve_home_relative_against(&home, reference).ok_or_else(|| {
+                                build_failure(index, item, "invalid home-relative process ref")
+                            })?;
+                    }
+                }
+                if let Some(phrase) = filter.phrase.as_deref() {
+                    let phrase = phrase.trim();
+                    let reference = filter.reference.as_deref()
+                        .filter(|_| filter.kind == "process" && !phrase.is_empty())
+                        .ok_or_else(|| build_failure(index, item, "unsubscribe phrase requires a terminal or process ref and a non-empty phrase"))?;
+                    if dry_run {
+                        return Ok(Some(format!(
+                            "Would unsubscribe output phrase {phrase:?} on {reference}"
+                        )));
+                    }
+                    let count =
+                        cairn_core::internal::orchestrator::wakes::delete_terminal_output_watchers(
+                            db.as_ref(),
+                            &job_id,
+                            reference,
+                            Some(phrase),
+                        )
+                        .await
+                        .map_err(|error| build_failure(index, item, error))?;
+                    announce_subscription_change(orch);
+                    return Ok(Some(format!("Unsubscribed {count} wake subscription(s)")));
+                }
                 if dry_run {
                     validate_wake_source(index, item, &filter)?;
                     format!(
@@ -665,9 +726,6 @@ async fn addressed_check_request(
 ) -> ResourceMutationResult<
     Option<cairn_core::internal::execution::checks::requests::AddressedRequest>,
 > {
-    use cairn_core::internal::resource_support::home::{
-        is_home_relative_target, resolve_home_relative_against,
-    };
     let Some(reference) = reference else {
         return Ok(None);
     };
@@ -1176,8 +1234,16 @@ pub(super) fn parse_wake_filter(
         .map(ToString::to_string);
     let phrase = obj
         .get("phrase")
-        .and_then(|value| value.as_str())
-        .map(ToString::to_string);
+        .map(|value| {
+            value.as_str().map(str::to_owned).ok_or_else(|| {
+                build_failure(
+                    index,
+                    item,
+                    format!("payload.{field}.phrase must be a string"),
+                )
+            })
+        })
+        .transpose()?;
     let suite = obj
         .get("suite")
         .and_then(|value| value.as_str())

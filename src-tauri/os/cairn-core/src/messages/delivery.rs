@@ -182,6 +182,7 @@ pub async fn append_thread_message(
             detail_uri,
             delivery: WakeDelivery::Targeted {
                 subscriber_job_id: job_id,
+                subscription_id: None,
                 sender_name: Some(sender_name.to_string()),
                 message: content.to_string(),
                 // The operator's message is named by its user wake; one nobody

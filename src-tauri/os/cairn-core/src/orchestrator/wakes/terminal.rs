@@ -236,6 +236,7 @@ pub(crate) fn format_terminal_output_message(
 
 fn terminal_output_event(
     subscriber_job_id: &str,
+    subscription_id: &str,
     slug: &str,
     detail_uri: &str,
     phrase: &str,
@@ -252,6 +253,7 @@ fn terminal_output_event(
         // must not cross-wake on each other's match.
         delivery: WakeDelivery::Targeted {
             subscriber_job_id: subscriber_job_id.to_string(),
+            subscription_id: Some(subscription_id.to_string()),
             sender_name: None,
             message: format_terminal_output_message(slug, detail_uri, phrase, excerpt),
             input_message_id: None,
@@ -266,6 +268,7 @@ fn terminal_output_event(
 fn route_terminal_output(
     orch: &Orchestrator,
     subscriber_job_id: &str,
+    subscription_id: &str,
     slug: &str,
     detail_uri: &str,
     phrase: &str,
@@ -273,7 +276,14 @@ fn route_terminal_output(
 ) -> Result<WakeRouteAction, String> {
     route_wake_sync(
         orch,
-        terminal_output_event(subscriber_job_id, slug, detail_uri, phrase, excerpt),
+        terminal_output_event(
+            subscriber_job_id,
+            subscription_id,
+            slug,
+            detail_uri,
+            phrase,
+            excerpt,
+        ),
     )
 }
 
@@ -282,6 +292,7 @@ fn route_terminal_output(
 pub(crate) async fn route_terminal_output_async(
     orch: &Orchestrator,
     subscriber_job_id: &str,
+    subscription_id: &str,
     slug: &str,
     detail_uri: &str,
     phrase: &str,
@@ -289,7 +300,14 @@ pub(crate) async fn route_terminal_output_async(
 ) -> Result<WakeRouteAction, String> {
     route_wake(
         orch,
-        terminal_output_event(subscriber_job_id, slug, detail_uri, phrase, excerpt),
+        terminal_output_event(
+            subscriber_job_id,
+            subscription_id,
+            slug,
+            detail_uri,
+            phrase,
+            excerpt,
+        ),
     )
     .await
 }
@@ -314,7 +332,7 @@ pub fn scan_and_route_terminal_output(
 ) {
     // Collect matches under the lock, then route after releasing it so wake
     // routing never runs while holding the watcher mutex.
-    let matched: Vec<(String, String, String, Option<String>)> = {
+    let matched = {
         let Ok(mut guard) = watchers.lock() else {
             return;
         };
@@ -328,9 +346,10 @@ pub fn scan_and_route_terminal_output(
                 Some(excerpt) => {
                     matched.push((
                         watcher.job_id.clone(),
+                        watcher.subscription_id.clone(),
                         watcher.terminal_uri.clone(),
                         watcher.phrase.clone(),
-                        Some(excerpt),
+                        excerpt,
                     ));
                     false // drop the matched watcher (one-shot)
                 }
@@ -342,15 +361,16 @@ pub fn scan_and_route_terminal_output(
         });
         matched
     };
-    for (job_id, terminal_uri, phrase, excerpt) in matched {
+    for (job_id, subscription_id, terminal_uri, phrase, excerpt) in matched {
         let slug = terminal_slug_from_uri(&terminal_uri);
         if let Err(error) = route_terminal_output(
             orch,
             &job_id,
+            &subscription_id,
             slug,
             &terminal_uri,
             &phrase,
-            excerpt.as_deref(),
+            Some(&excerpt),
         ) {
             log::warn!("Failed to route terminal-output wake for {terminal_uri}: {error}");
         }

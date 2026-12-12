@@ -165,7 +165,7 @@ pub(crate) const TERMINAL_RESTART: KeySpec = KeySpec::new(
 pub(crate) const WAKE: KeySpec = KeySpec::new(
     "wake",
     KeyType::Str,
-    "\"exit\" to resume when the command finishes, or a literal output phrase to resume when it prints (also fires on exit)",
+    "\"exit\" to resume when the command finishes, or a literal output phrase to arm its own one-shot wake (also fires on exit)",
 );
 pub(crate) const BROWSER_URL: KeySpec = KeySpec::with_aliases(
     "url",

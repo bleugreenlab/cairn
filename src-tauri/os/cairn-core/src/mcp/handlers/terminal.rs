@@ -3118,6 +3118,7 @@ pub async fn subscribe_terminal_output_wake_once(
                 crate::orchestrator::wakes::route_terminal_output_async(
                     orch,
                     job_id,
+                    &sub.id,
                     slug,
                     uri,
                     phrase,
@@ -3325,11 +3326,10 @@ pub(crate) fn register_terminal_output_watcher(
     // the guard's borrow alive past their drop — E0597).
     let outcome = match watchers.lock() {
         Ok(mut guard) => {
-            // Replace any existing watcher for this subscription (a re-subscribe
-            // may change the phrase) so the session never carries a stale one,
-            // and a subscribe that lands on a session already hydrated for this
-            // same row does not double-register it.
-            guard.retain(|w| w.subscription_id != subscription_id);
+            // Keep the partial match when hydration or a repeated subscribe already attached it.
+            if guard.iter().any(|w| w.subscription_id == subscription_id) {
+                return OutputWatchRegistration::Registered;
+            }
             guard.push(crate::services::TerminalOutputWatcher {
                 subscription_id: subscription_id.to_string(),
                 job_id: job_id.to_string(),

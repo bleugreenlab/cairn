@@ -2099,9 +2099,15 @@ fn terminal_exit_message_leads_with_a_recorded_reason() {
 async fn terminal_output_wake_delivers_targeted_and_consumes_one_shot() {
     let db = migrated_db().await;
     let fixture = seed_queueable_node(&db).await;
-    subscribe_terminal_output_one_shot(&db, fixture.job_id, fixture.terminal_uri, "ready", "agent")
-        .await
-        .unwrap();
+    let sub = subscribe_terminal_output_one_shot(
+        &db,
+        fixture.job_id,
+        fixture.terminal_uri,
+        "ready",
+        "agent",
+    )
+    .await
+    .unwrap();
     let recorder = RecordingProcessSpawner::new();
     let orch = test_orchestrator_with_services(
         db,
@@ -2113,6 +2119,7 @@ async fn terminal_output_wake_delivers_targeted_and_consumes_one_shot() {
     let action = route_terminal_output_async(
         &orch,
         fixture.job_id,
+        &sub.id,
         "dev",
         fixture.terminal_uri,
         "ready",
@@ -2154,6 +2161,7 @@ async fn terminal_output_wake_delivers_targeted_and_consumes_one_shot() {
     let again = route_terminal_output_async(
         &orch,
         fixture.job_id,
+        &sub.id,
         "dev",
         fixture.terminal_uri,
         "ready",
@@ -2203,25 +2211,42 @@ async fn terminal_output_watchers_persist_for_session_hydration() {
     let db = migrated_db().await;
     seed_job(&db).await;
     let uri = "cairn://p/p/1/1/builder/terminal/dev";
-    subscribe_terminal_output_one_shot(&db, "j", uri, "ready", "agent")
+    let first = subscribe_terminal_output_one_shot(&db, "j", uri, "ready", "agent")
         .await
         .unwrap();
-
-    // A (re)starting session hydrates its in-memory watchers from this list,
-    // so the subscription is not bound to the session live at subscribe time.
-    let watchers = list_terminal_output_watchers(&db, uri).await.unwrap();
-    assert_eq!(watchers.len(), 1);
-    assert_eq!(watchers[0].1, "j", "carries the subscribing job");
-    assert_eq!(watchers[0].2, "ready", "carries the phrase to scan for");
-    assert_eq!(watchers[0].3, uri, "carries the canonical terminal URI");
-
-    // The same rows resolve by (job_id, slug), which is how the interactive
-    // reader — which lacks the canonical URI — hydrates its registry.
-    let by_slug = list_terminal_output_watchers_for_job_terminal(&db, "j", "dev")
+    let second = subscribe_terminal_output_one_shot(&db, "j", uri, "listening", "agent")
         .await
         .unwrap();
-    assert_eq!(by_slug.len(), 1);
-    assert_eq!(by_slug[0].3, uri);
+    let repeated = subscribe_terminal_output_one_shot(&db, "j", uri, "ready", "agent")
+        .await
+        .unwrap();
+    assert_eq!(first.id, repeated.id);
+    assert_ne!(first.id, second.id);
+
+    let mut expected = vec![
+        (
+            first.id,
+            "j".to_string(),
+            "ready".to_string(),
+            uri.to_string(),
+        ),
+        (
+            second.id,
+            "j".to_string(),
+            "listening".to_string(),
+            uri.to_string(),
+        ),
+    ];
+    expected.sort();
+    let mut watchers = list_terminal_output_watchers(&db, uri).await.unwrap();
+    watchers.sort();
+    assert_eq!(watchers, expected);
+
+    let mut by_slug = list_terminal_output_watchers_for_job_terminal(&db, "j", "dev")
+        .await
+        .unwrap();
+    by_slug.sort();
+    assert_eq!(by_slug, expected);
     // A different slug on the same job does not match.
     let other_slug = list_terminal_output_watchers_for_job_terminal(&db, "j", "build")
         .await
@@ -2465,6 +2490,7 @@ async fn muted_non_interrupt_wake_drops_but_interrupt_pierces_mute() {
             detail_uri: Some("cairn://p/p/2/1/questions/q".to_string()),
             delivery: WakeDelivery::Targeted {
                 subscriber_job_id: sub.job_id.clone(),
+                subscription_id: None,
                 sender_name: None,
                 message: "needs answer".to_string(),
                 input_message_id: None,

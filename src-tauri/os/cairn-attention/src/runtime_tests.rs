@@ -125,6 +125,7 @@ fn event(job_id: &str) -> WakeEvent {
         fact_key: None,
         delivery: WakeDelivery::Targeted {
             subscriber_job_id: job_id.into(),
+            subscription_id: None,
             sender_name: None,
             message: "finished".into(),
             input_message_id: None,

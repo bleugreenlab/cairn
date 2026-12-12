@@ -4,7 +4,7 @@ use crate::push::Wake;
 use crate::runtime::{AttentionRuntime, DeliveryOutcome, DeliveryRequest};
 use cairn_domain::DeliveryUrgency;
 
-use super::matching::matching_subscription;
+use super::matching::{matching_subscription, subscription_accepts_fact};
 use super::recipients::{Candidate, FactAudience, SourceRef, StableRecipient};
 use super::store::{receipt_state, NewReceipt, ReceiptWrite};
 use super::types::*;
@@ -150,14 +150,39 @@ async fn route_targeted(
     event: &WakeEvent,
     subscriber_job_id: &str,
 ) -> Result<WakeRouteAction, String> {
-    let persisted = matching_subscription(
-        &runtime.private_db,
-        subscriber_job_id,
-        event.source.kind(),
-        event.source.reference(),
-        &event.fact_kind,
-    )
-    .await?;
+    let persisted = if let WakeDelivery::Targeted {
+        subscription_id: Some(id),
+        ..
+    } = &event.delivery
+    {
+        let reference = event
+            .source
+            .reference()
+            .map(cairn_uri::canonicalize_uri_identity);
+        let Some(subscription) =
+            super::store::list_subscriptions_for_job(&runtime.private_db, subscriber_job_id)
+                .await?
+                .into_iter()
+                .find(|sub| {
+                    sub.id == *id
+                        && sub.source_kind == event.source.kind()
+                        && sub.source_ref == reference
+                        && subscription_accepts_fact(sub, &event.fact_kind)
+                })
+        else {
+            return Ok(WakeRouteAction::Dropped);
+        };
+        Some(subscription)
+    } else {
+        matching_subscription(
+            &runtime.private_db,
+            subscriber_job_id,
+            event.source.kind(),
+            event.source.reference(),
+            &event.fact_kind,
+        )
+        .await?
+    };
     let Some(subscription) = persisted.or_else(|| match &event.source {
         WakeSource::Fact { clause_ref }
             if clause_ref.starts_with(ADDRESSED_FACT_REF_PREFIX)
