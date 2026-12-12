@@ -216,7 +216,6 @@ impl AgentBackend for AgyBackend {
         );
 
         let scope = crate::mcp::run_bearer::BearerScope::Run(run_id.clone());
-        let mcp_ready = orch.run_bearers.prepare_tools_listed_signal(scope.clone());
 
         let spec = SessionSpec {
             start: config.session_start.clone(),
@@ -243,7 +242,6 @@ impl AgentBackend for AgyBackend {
                 home: agy_home().inspect_err(|message| {
                     insert_error_event(orch, &run_id, session_id.as_deref(), message)
                 })?,
-                mcp_ready,
             }),
         };
 
@@ -1776,7 +1774,6 @@ mod tests {
         use serde_json::{json, Value};
         use std::io::{BufRead, BufReader, Write};
         use std::os::unix::net::UnixStream;
-        use std::sync::OnceLock;
 
         const SAFE: &str = "SAFE_PREFIX_CANARY: the operator asked for the parser fix";
         const CORRECTION: &str = "CORRECTED_MESSAGE_CANARY: fix the lexer instead";
@@ -1788,6 +1785,7 @@ mod tests {
         const RUN: &str = "run-rep";
 
         type Frames = Arc<Mutex<Vec<Value>>>;
+        type Placed = Arc<Mutex<Vec<(String, String)>>>;
 
         struct PipeChild {
             stdin: Option<UnixStream>,
@@ -1828,9 +1826,9 @@ mod tests {
         }
 
         /// The agy side of the pipe: records every frame Cairn writes, answers
-        /// the handshake, reports Cairn's tools listed during the warm-up, and
-        /// leaves the real prompt open (its delivery is the question here).
-        fn serve(stream: UnixStream, frames: Frames, orch: Arc<OnceLock<Orchestrator>>) {
+        /// the handshake, lists Cairn's tools during the warm-up, and leaves
+        /// the real prompt open (its delivery is the question here).
+        fn serve(stream: UnixStream, frames: Frames, placed: Placed) {
             let mut out = stream.try_clone().unwrap();
             let mut reader = BufReader::new(stream);
             let mut warmup: Option<Value> = None;
@@ -1863,12 +1861,22 @@ mod tests {
                     }
                     "session/prompt" if frame["params"]["prompt"][0]["text"] == "." => {
                         warmup = Some(id);
-                        orch.get()
-                            .expect("orchestrator set before launch")
-                            .run_bearers
-                            .mark_tools_listed(&crate::mcp::run_bearer::BearerScope::Run(
-                                RUN.to_string(),
-                            ));
+                        // What `cairn-cmd mcp` does once agy spawns it and it
+                        // answers tools/list: write the readiness file its
+                        // entry in the placed MCP config names.
+                        for (path, contents) in placed.lock().unwrap().iter() {
+                            if !path.ends_with("mcp_config.json") {
+                                continue;
+                            }
+                            let config: Value = serde_json::from_str(contents).unwrap();
+                            for server in config["mcpServers"].as_object().unwrap().values() {
+                                let file = server["env"]
+                                    [cairn_common::mcp_readiness::TOOLS_LISTED_FILE_ENV]
+                                    .as_str()
+                                    .expect("every server is named a readiness file");
+                                std::fs::write(file, b"").unwrap();
+                            }
+                        }
                     }
                     "session/cancel" => {
                         if let Some(warmup) = warmup.take() {
@@ -1882,9 +1890,8 @@ mod tests {
 
         struct AcpPipeHost {
             frames: Frames,
-            orch: Arc<OnceLock<Orchestrator>>,
             spawned: Mutex<Vec<SpawnConfig>>,
-            placed: Mutex<Vec<(String, String)>>,
+            placed: Placed,
         }
         impl SessionHost for AcpPipeHost {
             fn name(&self) -> &str {
@@ -1897,15 +1904,18 @@ mod tests {
             fn resolve_agy(&self) -> Result<String, SessionError> {
                 Ok("/nonexistent/acp-pipe/agy".to_string())
             }
-            fn prepare_agy(&self, _home: &str, _residence: &str) -> Result<(), SessionError> {
-                Ok(())
+            fn prepare_agy(&self, _home: &str, residence: &str) -> Result<(), SessionError> {
+                cairn_models::session::agy::launch::prepare_tools_listed_dir(std::path::Path::new(
+                    residence,
+                ))
+                .map_err(SessionError::Setup)
             }
             fn spawn(&self, config: SpawnConfig) -> Result<Box<dyn ChildProcess>, String> {
                 self.spawned.lock().unwrap().push(config);
                 let (cairn_end, agy_end) = UnixStream::pair().map_err(|e| e.to_string())?;
                 let frames = Arc::clone(&self.frames);
-                let orch = Arc::clone(&self.orch);
-                thread::spawn(move || serve(agy_end, frames, orch));
+                let placed = Arc::clone(&self.placed);
+                thread::spawn(move || serve(agy_end, frames, placed));
                 Ok(Box::new(PipeChild {
                     stdin: Some(cairn_end.try_clone().map_err(|e| e.to_string())?),
                     stdout: Some(cairn_end),
@@ -1936,9 +1946,8 @@ mod tests {
         let services = Arc::new(crate::services::testing::TestServicesBuilder::new().build());
         let host = Arc::new(AcpPipeHost {
             frames: Arc::new(Mutex::new(Vec::new())),
-            orch: Arc::new(OnceLock::new()),
             spawned: Mutex::new(Vec::new()),
-            placed: Mutex::new(Vec::new()),
+            placed: Arc::new(Mutex::new(Vec::new())),
         });
         let base_runtime = crate::orchestrator::models::ModelRuntime::local(
             services.process.clone(),
@@ -1957,7 +1966,6 @@ mod tests {
         )
         .models_runtime(runtime)
         .build();
-        assert!(host.orch.set(orch.clone()).is_ok());
         // Hold the post-launch usage probe's reservation, so no agy CLI runs.
         orch.provider_usage_captures
             .lock()

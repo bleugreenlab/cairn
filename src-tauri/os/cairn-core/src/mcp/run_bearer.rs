@@ -43,7 +43,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -642,10 +642,6 @@ struct BookState {
     /// tombstone with, roots first: no connection is admitted between the two.
     #[cfg(unix)]
     roots: HashMap<BearerScope, Vec<cairn_common::lineage::RootGuard<BearerScope>>>,
-    /// Per-launch `tools/list` readiness signals, keyed by scope, signalled
-    /// when `cairn-cmd mcp` posts `/api/mcp/tools-listed` over the attested
-    /// callback socket.
-    tools_listed: HashMap<BearerScope, Arc<cairn_models::interface::session::McpReadySignal>>,
 }
 
 /// This orchestrator's run bearers, and the lineage roots that speak for the
@@ -943,30 +939,6 @@ impl RunBearerBook {
     #[cfg(unix)]
     fn drop_roots(state: &mut BookState, scope: &BearerScope) {
         drop(state.roots.remove(scope));
-        state.tools_listed.remove(scope);
-    }
-
-    /// Register a fresh `tools/list` readiness signal for `scope` (replacing
-    /// any previous launch's signal for the same scope).
-    pub fn prepare_tools_listed_signal(
-        &self,
-        scope: BearerScope,
-    ) -> Arc<cairn_models::interface::session::McpReadySignal> {
-        let signal = Arc::new(cairn_models::interface::session::McpReadySignal::new());
-        let mut state = self.state.lock().expect("run bearer book poisoned");
-        state.tools_listed.insert(scope, Arc::clone(&signal));
-        signal
-    }
-
-    /// Fire the registered `tools/list` readiness signal for `scope`, if any.
-    pub fn mark_tools_listed(&self, scope: &BearerScope) {
-        let signal = {
-            let state = self.state.lock().expect("run bearer book poisoned");
-            state.tools_listed.get(scope).cloned()
-        };
-        if let Some(signal) = signal {
-            signal.signal();
-        }
     }
 
     /// Whether `run_id`'s bearers have been revoked.
@@ -1060,7 +1032,6 @@ impl RunBearerBook {
     }
 
     fn revoke_scope(state: &mut BookState, scope: &BearerScope, at: i64, reason: &str) -> usize {
-        state.tools_listed.remove(scope);
         let mut revoked = 0;
         for entry in state.entries.values_mut() {
             if &entry.scope != scope || entry.revoked.is_some() {
@@ -1624,55 +1595,5 @@ mod tests {
             loopback
         );
         assert!(audience_for_url("not a url").is_err());
-    }
-
-    #[test]
-    fn tools_listed_signal_wakes_subscribers_and_clears_on_revoke() {
-        let book = RunBearerBook::default();
-        let scope = BearerScope::Run("run-acp".to_string());
-        let signal = book.prepare_tools_listed_signal(scope.clone());
-        let rx = signal.subscribe();
-        assert!(!signal.is_ready());
-        assert!(rx.try_recv().is_err());
-
-        book.mark_tools_listed(&scope);
-        assert!(signal.is_ready());
-        assert_eq!(rx.try_recv(), Ok(()));
-
-        // Revoking removes the signal so a late mark does not affect a fresh one.
-        book.revoke_run("run-acp", "finalized");
-        let fresh = book.prepare_tools_listed_signal(scope.clone());
-        assert!(!fresh.is_ready());
-        book.revoke_run("run-acp", "finalized again");
-        book.mark_tools_listed(&scope);
-        assert!(!fresh.is_ready());
-    }
-
-    #[test]
-    fn tools_listed_signal_resets_per_spawn_within_one_run() {
-        let book = RunBearerBook::default();
-        let scope = BearerScope::Run("run-multi-spawn".to_string());
-
-        // First agy process starts and answers tools/list.
-        let first = book.prepare_tools_listed_signal(scope.clone());
-        let first_rx = first.subscribe();
-        book.mark_tools_listed(&scope);
-        assert!(first.is_ready());
-        assert_eq!(first_rx.try_recv(), Ok(()));
-
-        // Second agy process spawns in the SAME active run (no revoke between
-        // spawns): it gets a fresh, unready signal and only wakes when its own
-        // tools/list arrives.
-        let second = book.prepare_tools_listed_signal(scope.clone());
-        let second_rx = second.subscribe();
-        assert!(
-            !second.is_ready(),
-            "earlier process's tools/list must not pre-signal a second spawn in the same run"
-        );
-        assert!(second_rx.try_recv().is_err());
-
-        book.mark_tools_listed(&scope);
-        assert!(second.is_ready());
-        assert_eq!(second_rx.try_recv(), Ok(()));
     }
 }

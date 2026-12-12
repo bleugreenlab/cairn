@@ -241,65 +241,6 @@ pub struct SessionSpec {
     pub provider: ProviderSpec,
 }
 
-/// One-shot readiness signal fired when Cairn's own `cairn-cmd mcp` finishes
-/// answering `tools/list` for a launched session.
-///
-/// Used by `agy acp`'s cold-start cancelled warm-up so `open_turn` can wait on
-/// `tools/list` completion alongside the warm-up `session/prompt` response and a
-/// hard ceiling without polling.
-#[derive(Debug, Default)]
-pub struct McpReadySignal {
-    state: std::sync::Mutex<McpReadyState>,
-}
-
-#[derive(Debug, Default)]
-struct McpReadyState {
-    ready: bool,
-    waiters: Vec<crossbeam_channel::Sender<()>>,
-}
-
-impl McpReadySignal {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Mark `tools/list` as answered and wake every subscribed waiter.
-    /// Idempotent.
-    pub fn signal(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.ready = true;
-        for tx in state.waiters.drain(..) {
-            let _ = tx.send(());
-        }
-    }
-
-    pub fn is_ready(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .ready
-    }
-
-    /// Subscribe to readiness. If [`Self::signal`] has already fired, the
-    /// returned receiver is immediately ready.
-    pub fn subscribe(&self) -> crossbeam_channel::Receiver<()> {
-        let (tx, rx) = crossbeam_channel::bounded(1);
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.ready {
-            let _ = tx.send(());
-        } else {
-            state.waiters.push(tx);
-        }
-        rx
-    }
-}
-
 /// What only one provider needs.
 #[derive(Debug)]
 pub enum ProviderSpec {
@@ -319,9 +260,6 @@ pub struct AgySpec {
     /// Where the process keeps its configuration and conversations, apart
     /// from the operator's own agy.
     pub home: AgyHome,
-    /// Signalled when Cairn's `cairn-cmd mcp` finishes answering `tools/list`
-    /// for this launch, waking the cold-start cancelled warm-up.
-    pub mcp_ready: Arc<McpReadySignal>,
 }
 
 /// The homes an Antigravity launch spans. agy runs with `HOME` set to

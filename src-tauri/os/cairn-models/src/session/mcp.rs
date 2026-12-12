@@ -269,6 +269,7 @@ impl McpServers {
         &self,
         launch_env: &BTreeMap<String, String>,
         restored_env: &BTreeMap<String, String>,
+        tools_listed: &BTreeMap<String, String>,
     ) -> Result<String, String> {
         let mut servers = serde_json::Map::new();
         for server in &self.0 {
@@ -295,6 +296,12 @@ impl McpServers {
                 rendered.insert(name.clone(), value.clone());
             }
             rendered.extend(restored_env.clone());
+            if let Some(file) = tools_listed.get(&server.name) {
+                rendered.insert(
+                    cairn_common::mcp_readiness::TOOLS_LISTED_FILE_ENV.to_string(),
+                    file.clone(),
+                );
+            }
             let mut entry = serde_json::json!({
                 "command": command,
                 "args": args,
@@ -541,7 +548,7 @@ mod tests {
                 "/Users/operator/.cairn".to_string(),
             ),
         ]);
-        let rendered = stdio().agy_mcp_config(&launch_env, &restored);
+        let rendered = stdio().agy_mcp_config(&launch_env, &restored, &BTreeMap::new());
         #[cfg(windows)]
         {
             // The Windows bearer is a secret and inherited by name; a file
@@ -575,12 +582,12 @@ mod tests {
     #[test]
     fn agy_config_refuses_what_a_file_cannot_carry() {
         let empty = BTreeMap::new();
-        assert!(stdio().agy_mcp_config(&empty, &empty).is_err());
-        assert!(http().agy_mcp_config(&empty, &empty).is_err());
+        assert!(stdio().agy_mcp_config(&empty, &empty, &empty).is_err());
+        assert!(http().agy_mcp_config(&empty, &empty, &empty).is_err());
         let none = McpServers::new(Vec::new()).unwrap();
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(
-                &none.agy_mcp_config(&empty, &empty).unwrap()
+                &none.agy_mcp_config(&empty, &empty, &empty).unwrap()
             )
             .unwrap(),
             serde_json::json!({"mcpServers": {}})

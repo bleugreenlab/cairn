@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use super::*;
 use crate::interface::session::{
-    AgyHome, AgySpec, ApprovalMode, Cli, CodexModels, McpReadySignal, SecretEnv, SessionStart,
+    AgyHome, AgySpec, ApprovalMode, Cli, CodexModels, SecretEnv, SessionStart,
 };
 use crate::session::events::{EventReader, SessionEvent, TurnStatus};
 use crate::session::mcp::{McpServer, McpServers};
@@ -169,13 +169,52 @@ fn a_handshake_timeout_is_typed_and_a_refusal_still_wins() {
 type ServerHandlerFn =
     Box<dyn Fn(BufReader<ChannelReader>, ChannelWriter, ChannelWriter) + Send + Sync>;
 
+/// The readiness files the placed MCP config names, one per server: what
+/// `cairn-cmd mcp` writes once agy spawns it and it answers `tools/list`.
+#[derive(Clone, Default)]
+struct ToolsListed(Arc<Mutex<Vec<String>>>);
+
+impl ToolsListed {
+    fn record(&self, mcp_config: &[u8]) {
+        let config: Value = serde_json::from_slice(mcp_config).unwrap();
+        *self.0.lock().unwrap() = config["mcpServers"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|server| {
+                server["env"][cairn_common::mcp_readiness::TOOLS_LISTED_FILE_ENV]
+                    .as_str()
+                    .expect("every server is named a readiness file")
+                    .to_string()
+            })
+            .collect();
+    }
+
+    fn files(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+
+    /// Every server answers `tools/list`.
+    fn list(&self) {
+        for file in self.files() {
+            std::fs::write(file, b"").unwrap();
+        }
+    }
+}
+
 struct MockAcpHost {
     spawned: Mutex<Vec<SpawnConfig>>,
     killed: Arc<AtomicBool>,
     handler: Arc<ServerHandlerFn>,
+    tools: ToolsListed,
+    /// Whether the servers list their tools as the process spawns, rather
+    /// than when the handler says.
+    lists_at_spawn: bool,
 }
 
 impl MockAcpHost {
+    /// A host whose servers have listed their tools by the time the warm-up
+    /// looks.
     fn new(
         handler: impl Fn(BufReader<ChannelReader>, ChannelWriter, ChannelWriter) + Send + Sync + 'static,
     ) -> Self {
@@ -183,6 +222,21 @@ impl MockAcpHost {
             spawned: Mutex::new(Vec::new()),
             killed: Arc::new(AtomicBool::new(false)),
             handler: Arc::new(Box::new(handler)),
+            tools: ToolsListed::default(),
+            lists_at_spawn: true,
+        }
+    }
+
+    /// A host whose servers list their tools only when `handler` calls
+    /// `tools.list()`, if ever.
+    fn listing_when(
+        tools: ToolsListed,
+        handler: impl Fn(BufReader<ChannelReader>, ChannelWriter, ChannelWriter) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            tools,
+            lists_at_spawn: false,
+            ..Self::new(handler)
         }
     }
 }
@@ -200,12 +254,16 @@ impl SessionHost for MockAcpHost {
         Ok("/managed/agy".to_string())
     }
 
-    fn prepare_agy(&self, _home: &str, _residence: &str) -> Result<(), SessionError> {
-        Ok(())
+    fn prepare_agy(&self, _home: &str, residence: &str) -> Result<(), SessionError> {
+        launch::prepare_tools_listed_dir(std::path::Path::new(residence))
+            .map_err(SessionError::Setup)
     }
 
     fn spawn(&self, config: SpawnConfig) -> Result<Box<dyn ChildProcess>, String> {
         self.spawned.lock().unwrap().push(config);
+        if self.lists_at_spawn {
+            self.tools.list();
+        }
         let (c2s_w, c2s_r) = byte_pipe();
         let (s2c_w, s2c_r) = byte_pipe();
         let (err_w, err_r) = byte_pipe();
@@ -219,7 +277,10 @@ impl SessionHost for MockAcpHost {
         }))
     }
 
-    fn place_file(&self, _dir: &str, _name: &str, _contents: &[u8]) -> Result<String, String> {
+    fn place_file(&self, _dir: &str, name: &str, contents: &[u8]) -> Result<String, String> {
+        if name == launch::MCP_CONFIG_FILE {
+            self.tools.record(contents);
+        }
         Ok("/tmp/placed".to_string())
     }
 
@@ -253,14 +314,28 @@ fn cairn_servers() -> McpServers {
     .unwrap()
 }
 
-fn base_spec(start: SessionStart, mcp_ready: Arc<McpReadySignal>) -> SessionSpec {
+/// A residence of its own for one test, kept: tests run in parallel.
+fn fresh_residence() -> String {
+    tempfile::tempdir()
+        .unwrap()
+        .keep()
+        .join("agy")
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn base_spec(start: SessionStart) -> SessionSpec {
+    spec_in(start, &fresh_residence())
+}
+
+fn spec_in(start: SessionStart, residence: &str) -> SessionSpec {
     SessionSpec {
         start,
         model: Some("gemini-4-neon".to_string()),
         effort: Some("high".to_string()),
         approval: ApprovalMode::Ask,
         output_schema: None,
-        cwd: "/scratch/run/agy".to_string(),
+        cwd: residence.to_string(),
         env: BTreeMap::from([("CAIRN_RUN_ID".to_string(), "run-1".to_string())]),
         mcp: Some(cairn_servers()),
         secrets: SecretEnv::new(),
@@ -272,7 +347,6 @@ fn base_spec(start: SessionStart, mcp_ready: Arc<McpReadySignal>) -> SessionSpec
                 runner_home: "/Users/o".to_string(),
                 cairn_home: "/Users/o/.cairn".to_string(),
             },
-            mcp_ready,
         }),
     }
 }
@@ -293,12 +367,9 @@ fn collect_until_turn_complete(reader: &mut EventReader) -> Vec<SessionEvent> {
 
 #[test]
 fn plan_sets_acp_args_private_home_and_strips_foreign_identity_env() {
-    let spec = base_spec(
-        SessionStart::New {
-            session_id: "s1".to_string(),
-        },
-        Arc::new(McpReadySignal::new()),
-    );
+    let spec = base_spec(SessionStart::New {
+        session_id: "s1".to_string(),
+    });
     let planned = AgyCli::plan("/managed/agy", &spec).unwrap();
     assert_eq!(
         planned.config.args,
@@ -331,21 +402,15 @@ fn plan_sets_acp_args_private_home_and_strips_foreign_identity_env() {
     }
 
     // Tool-free, output_schema, and secrets are all refused.
-    let mut bad = base_spec(
-        SessionStart::New {
-            session_id: "s1".to_string(),
-        },
-        Arc::new(McpReadySignal::new()),
-    );
+    let mut bad = base_spec(SessionStart::New {
+        session_id: "s1".to_string(),
+    });
     bad.mcp = None;
     assert!(AgyCli::plan("/managed/agy", &bad).is_err());
 
-    let mut bad_schema = base_spec(
-        SessionStart::New {
-            session_id: "s1".to_string(),
-        },
-        Arc::new(McpReadySignal::new()),
-    );
+    let mut bad_schema = base_spec(SessionStart::New {
+        session_id: "s1".to_string(),
+    });
     bad_schema.output_schema = Some(json!({"type": "object"}));
     assert!(AgyCli::plan("/managed/agy", &bad_schema).is_err());
 }
@@ -377,13 +442,13 @@ fn warmup_runs_on_new_resume_and_fork_suppresses_updates_and_delivers_turn_one()
             "conv-forked",
         ),
     ] {
-        let mcp_ready = Arc::new(McpReadySignal::new());
-        let signal_clone = Arc::clone(&mcp_ready);
+        let tools = ToolsListed::default();
+        let tools_clone = tools.clone();
         let seen_methods = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen_clone = Arc::clone(&seen_methods);
         let open_id = expected_session_id.to_string();
 
-        let host = MockAcpHost::new(move |mut r, mut w, _err| {
+        let host = MockAcpHost::listing_when(tools, move |mut r, mut w, _err| {
             let mut warmup_prompt_id: Option<Value> = None;
             while let Some(msg) = read_json(&mut r) {
                 let method = msg
@@ -435,7 +500,7 @@ fn warmup_runs_on_new_resume_and_fork_suppresses_updates_and_delivers_turn_one()
                                 }),
                             );
                             // Simulate cairn-cmd mcp finishing tools/list.
-                            signal_clone.signal();
+                            tools_clone.list();
                         } else {
                             // Real Turn 1: thinking + text + tool permission + tool result + usage_update + prompt result.
                             send_json(
@@ -564,7 +629,7 @@ fn warmup_runs_on_new_resume_and_fork_suppresses_updates_and_delivers_turn_one()
         });
 
         let mut launched = AgyCli
-            .open(&host, base_spec(start, mcp_ready))
+            .open(&host, base_spec(start))
             .expect("open acp session");
         assert_eq!(
             launched.facts.backend_session_id.as_deref(),
@@ -620,9 +685,8 @@ fn warmup_runs_on_new_resume_and_fork_suppresses_updates_and_delivers_turn_one()
 }
 
 #[test]
-fn warmup_times_out_cleanly_if_mcp_ready_never_fires() {
-    let mcp_ready = Arc::new(McpReadySignal::new());
-    let host = MockAcpHost::new(move |mut r, mut w, _err| {
+fn warmup_times_out_cleanly_if_tools_are_never_listed() {
+    let host = MockAcpHost::listing_when(ToolsListed::default(), move |mut r, mut w, _err| {
         while let Some(msg) = read_json(&mut r) {
             let method = msg
                 .get("method")
@@ -650,12 +714,9 @@ fn warmup_times_out_cleanly_if_mcp_ready_never_fires() {
     let mut launched = AgyCli
         .open(
             &host,
-            base_spec(
-                SessionStart::New {
-                    session_id: "s".to_string(),
-                },
-                mcp_ready,
-            ),
+            base_spec(SessionStart::New {
+                session_id: "s".to_string(),
+            }),
         )
         .unwrap();
     launched
@@ -674,9 +735,6 @@ fn warmup_times_out_cleanly_if_mcp_ready_never_fires() {
 
 #[test]
 fn soft_cancel_keeps_session_warm_and_serializes_next_turn() {
-    let mcp_ready = Arc::new(McpReadySignal::new());
-    mcp_ready.signal();
-
     let host = MockAcpHost::new(move |mut r, mut w, _err| {
         let mut active_id: Option<Value> = None;
         while let Some(msg) = read_json(&mut r) {
@@ -736,12 +794,9 @@ fn soft_cancel_keeps_session_warm_and_serializes_next_turn() {
     let mut launched = AgyCli
         .open(
             &host,
-            base_spec(
-                SessionStart::New {
-                    session_id: "s".to_string(),
-                },
-                mcp_ready,
-            ),
+            base_spec(SessionStart::New {
+                session_id: "s".to_string(),
+            }),
         )
         .unwrap();
     launched
@@ -831,12 +886,9 @@ fn open_time_signed_out_returns_provider_refused_and_kills_child() {
 
     let err = match AgyCli.open(
         &host,
-        base_spec(
-            SessionStart::New {
-                session_id: "s".to_string(),
-            },
-            Arc::new(McpReadySignal::new()),
-        ),
+        base_spec(SessionStart::New {
+            session_id: "s".to_string(),
+        }),
     ) {
         Err(err) => err,
         Ok(_) => panic!("expected signed-out open to fail"),
@@ -853,9 +905,6 @@ fn open_time_signed_out_returns_provider_refused_and_kills_child() {
 
 #[test]
 fn mid_turn_rpc_error_and_unknown_stop_reason_emit_refusal_and_failure() {
-    let mcp_ready = Arc::new(McpReadySignal::new());
-    mcp_ready.signal();
-
     let host = MockAcpHost::new(move |mut r, mut w, _err| {
         let mut warmup_id: Option<Value> = None;
         while let Some(msg) = read_json(&mut r) {
@@ -915,12 +964,9 @@ fn mid_turn_rpc_error_and_unknown_stop_reason_emit_refusal_and_failure() {
     let mut launched = AgyCli
         .open(
             &host,
-            base_spec(
-                SessionStart::New {
-                    session_id: "s".to_string(),
-                },
-                mcp_ready,
-            ),
+            base_spec(SessionStart::New {
+                session_id: "s".to_string(),
+            }),
         )
         .unwrap();
     launched
@@ -974,9 +1020,6 @@ fn mid_turn_rpc_error_and_unknown_stop_reason_emit_refusal_and_failure() {
 
 #[test]
 fn mid_turn_send_waits_for_active_turn_without_overlapping_prompts() {
-    let mcp_ready = Arc::new(McpReadySignal::new());
-    mcp_ready.signal();
-
     let overlapped = Arc::new(AtomicBool::new(false));
     let overlapped_clone = Arc::clone(&overlapped);
 
@@ -1081,12 +1124,9 @@ fn mid_turn_send_waits_for_active_turn_without_overlapping_prompts() {
     let mut launched = AgyCli
         .open(
             &host,
-            base_spec(
-                SessionStart::New {
-                    session_id: "s".to_string(),
-                },
-                mcp_ready,
-            ),
+            base_spec(SessionStart::New {
+                session_id: "s".to_string(),
+            }),
         )
         .unwrap();
     launched
@@ -1146,12 +1186,12 @@ fn mid_turn_send_waits_for_active_turn_without_overlapping_prompts() {
 
 #[test]
 fn warmup_denies_even_cairn_mcp_permission_requests() {
-    let mcp_ready = Arc::new(McpReadySignal::new());
-    let signal_clone = Arc::clone(&mcp_ready);
+    let tools = ToolsListed::default();
+    let outcome_clone_tools = tools.clone();
     let warmup_perm_outcome = Arc::new(Mutex::new(None::<String>));
     let outcome_clone = Arc::clone(&warmup_perm_outcome);
 
-    let host = MockAcpHost::new(move |mut r, mut w, _err| {
+    let host = MockAcpHost::listing_when(tools, move |mut r, mut w, _err| {
         let mut warmup_id: Option<Value> = None;
         while let Some(msg) = read_json(&mut r) {
             let method = msg
@@ -1195,7 +1235,7 @@ fn warmup_denies_even_cairn_mcp_permission_requests() {
                         *outcome_clone.lock().unwrap() = reply["result"]["outcome"]["optionId"]
                             .as_str()
                             .map(str::to_string);
-                        signal_clone.signal();
+                        outcome_clone_tools.list();
                     } else {
                         send_json(
                             &mut w,
@@ -1219,12 +1259,9 @@ fn warmup_denies_even_cairn_mcp_permission_requests() {
     let mut launched = AgyCli
         .open(
             &host,
-            base_spec(
-                SessionStart::New {
-                    session_id: "s".to_string(),
-                },
-                mcp_ready,
-            ),
+            base_spec(SessionStart::New {
+                session_id: "s".to_string(),
+            }),
         )
         .unwrap();
     launched
@@ -1317,17 +1354,12 @@ fn scoped_acp_host() -> MockAcpHost {
 }
 
 fn open_scoped_acp(host: &MockAcpHost) -> LaunchedSession {
-    let ready = Arc::new(McpReadySignal::new());
-    ready.signal();
     let mut launched = AgyCli
         .open(
             host,
-            base_spec(
-                SessionStart::New {
-                    session_id: "s".into(),
-                },
-                ready,
-            ),
+            base_spec(SessionStart::New {
+                session_id: "s".into(),
+            }),
         )
         .unwrap();
     launched
@@ -1406,13 +1438,10 @@ fn scoped_acp_resume_mismatch_fails_open() {
     let host = scoped_acp_host();
     let result = AgyCli.open(
         &host,
-        base_spec(
-            SessionStart::Resume {
-                session_id: "s".into(),
-                backend_id: "requested".into(),
-            },
-            Arc::new(McpReadySignal::new()),
-        ),
+        base_spec(SessionStart::Resume {
+            session_id: "s".into(),
+            backend_id: "requested".into(),
+        }),
     );
     assert!(matches!(result, Err(SessionError::Protocol(ref message))
         if message.contains("requested") && message.contains("scoped")));
@@ -1476,4 +1505,144 @@ fn scoped_acp_eof_with_prompt_in_flight_never_completes() {
             ..
         }
     )));
+}
+
+/// An agy peer that answers the handshake, settles the warm-up when it is
+/// cancelled, and completes every real prompt. With `list`, its servers list
+/// their tools that long after the warm-up prompt arrives.
+fn warmup_peer(
+    list: Option<(ToolsListed, Duration)>,
+) -> impl Fn(BufReader<ChannelReader>, ChannelWriter, ChannelWriter) + Send + Sync + 'static {
+    move |mut r, mut w, _err| {
+        let mut warmup = None;
+        while let Some(msg) = read_json(&mut r) {
+            let id = msg["id"].clone();
+            match msg["method"].as_str().unwrap_or("") {
+                "initialize" | "session/set_config_option" => {
+                    send_json(&mut w, &json!({"jsonrpc":"2.0","id":id,"result":{}}))
+                }
+                "session/new" => send_json(
+                    &mut w,
+                    &json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"peer"}}),
+                ),
+                "session/prompt" if msg["params"]["prompt"][0]["text"] == "." => {
+                    warmup = Some(id);
+                    if let Some((tools, after)) = list.clone() {
+                        thread::spawn(move || {
+                            thread::sleep(after);
+                            tools.list();
+                        });
+                    }
+                }
+                "session/prompt" => send_json(
+                    &mut w,
+                    &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}),
+                ),
+                "session/cancel" => {
+                    if let Some(id) = warmup.take() {
+                        send_json(
+                            &mut w,
+                            &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"cancelled"}}),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn open_warming(host: &MockAcpHost, residence: &str, ceiling: Duration) -> LaunchedSession {
+    let mut launched = AgyCli
+        .open(
+            host,
+            spec_in(
+                SessionStart::New {
+                    session_id: "s".into(),
+                },
+                residence,
+            ),
+        )
+        .unwrap();
+    launched
+        .control
+        .as_any_mut()
+        .downcast_mut::<AgyControl>()
+        .unwrap()
+        .set_warmup_timings(Duration::from_millis(5), ceiling);
+    launched
+}
+
+/// Servers that list their tools well after agy spawns them still make
+/// Turn 1: the warm-up keeps looking for the files until its ceiling.
+#[test]
+fn warmup_waits_for_tools_listed_late_and_turn_one_proceeds() {
+    let tools = ToolsListed::default();
+    let late = Duration::from_millis(300);
+    let host = MockAcpHost::listing_when(tools.clone(), warmup_peer(Some((tools, late))));
+    let mut launched = open_warming(&host, &fresh_residence(), Duration::from_secs(5));
+    let mut reader = EventReader::new(launched.events).unwrap();
+
+    let started = Instant::now();
+    launched
+        .control
+        .open_turn(&MessageContent::text("hello"), InputAuthor::Operator)
+        .unwrap();
+    assert!(started.elapsed() >= late, "{:?}", started.elapsed());
+    let events = collect_until_turn_complete(&mut reader);
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            SessionEvent::TurnComplete {
+                status: TurnStatus::Completed,
+                ..
+            }
+        )),
+        "{events:?}"
+    );
+}
+
+/// A readiness file from an earlier launch in the same residence never
+/// counts, even when that launch's server writes it again after the new
+/// launch has started.
+#[test]
+fn a_readiness_file_from_an_earlier_launch_never_counts() {
+    let residence = fresh_residence();
+    let first_tools = ToolsListed::default();
+    let first_host = MockAcpHost::listing_when(
+        first_tools.clone(),
+        warmup_peer(Some((first_tools.clone(), Duration::ZERO))),
+    );
+    let mut first = open_warming(&first_host, &residence, Duration::from_secs(5));
+    first
+        .control
+        .open_turn(&MessageContent::text("hello"), InputAuthor::Operator)
+        .unwrap();
+    let earlier = first_tools.files();
+    assert!(!earlier.is_empty());
+    assert!(earlier
+        .iter()
+        .all(|file| std::path::Path::new(file).exists()));
+
+    let second_tools = ToolsListed::default();
+    let second_host = MockAcpHost::listing_when(second_tools.clone(), warmup_peer(None));
+    let mut second = open_warming(&second_host, &residence, Duration::from_millis(200));
+    assert!(
+        earlier
+            .iter()
+            .all(|file| !std::path::Path::new(file).exists()),
+        "the earlier launch's files are cleared"
+    );
+    // The earlier process's server, still alive, answers tools/list late.
+    first_tools.list();
+
+    let err = second
+        .control
+        .open_turn(&MessageContent::text("hello"), InputAuthor::Operator)
+        .unwrap_err();
+    assert!(err.contains("timed out"), "{err}");
+    assert!(second_tools
+        .files()
+        .iter()
+        .all(|file| !earlier.contains(file)));
 }

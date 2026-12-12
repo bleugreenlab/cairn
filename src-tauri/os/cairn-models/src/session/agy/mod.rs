@@ -14,10 +14,11 @@
 //! - **Cold-start cancelled warm-up**: `agy` spawns `.agents/mcp_config.json`
 //!   servers lazily when the first `session/prompt` arrives. On every cold
 //!   process (`New`, `Resume`, `Fork`), [`AgyControl::open_turn`] suppresses
-//!   `session/update` notifications, sends a `.` warm-up prompt, waits for
-//!   Cairn's lineage-attested `tools/list` readiness signal plus `200 ms`,
-//!   sends `session/cancel`, waits for settle under a `3 s` ceiling, and only
-//!   then sends Turn 1.
+//!   `session/update` notifications, sends a `.` warm-up prompt, waits under
+//!   a `10 s` ceiling for every attached server's tools-listed readiness file
+//!   ([`launch::tools_listed_files`]) plus `200 ms`, sends `session/cancel`,
+//!   waits for it to settle, and only then sends Turn 1. Turn 1 never starts
+//!   without Cairn's tools.
 //! - **Warm soft-cancel**: [`AgyControl::interrupt`] sends `session/cancel` and
 //!   returns [`InterruptDisposition::SessionStays`]. The process stays warm for
 //!   subsequent turns.
@@ -29,11 +30,12 @@ pub mod client;
 pub mod events;
 pub mod launch;
 
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use cairn_platform::services::process::SpawnConfig;
-use crossbeam_channel::{select, unbounded, RecvTimeoutError};
+use crossbeam_channel::{unbounded, RecvTimeoutError};
 use serde_json::json;
 
 pub use client::RecordedPermission;
@@ -44,9 +46,9 @@ use client::{AcpClient, AcpRpcError, TurnState};
 use events::MISSING_CONVERSATION_NOTE;
 
 use crate::interface::session::{
-    InputAuthor, InterruptCause, InterruptDisposition, LaunchedSession, McpReadySignal, PlacedFile,
-    ProcessHandle, ProviderSpec, SessionControl, SessionError, SessionEvents, SessionFacts,
-    SessionHost, SessionInput, SessionProvider, SessionSpec,
+    InputAuthor, InterruptCause, InterruptDisposition, LaunchedSession, PlacedFile, ProcessHandle,
+    ProviderSpec, SessionControl, SessionError, SessionEvents, SessionFacts, SessionHost,
+    SessionInput, SessionProvider, SessionSpec,
 };
 use crate::session::events::SessionEvent;
 use crate::wire::agy_acp::{
@@ -81,7 +83,14 @@ pub const FOREIGN_IDENTITY_ENV: [&str; 5] = [
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const WARMUP_SETTLE_DELAY: Duration = Duration::from_millis(200);
-const WARMUP_CEILING: Duration = Duration::from_secs(3);
+/// How long a cold start waits for every attached server's tools-listed
+/// readiness file. The signal is a local file, so the daemon is not in the
+/// path: this covers agy spawning its MCP servers and their first
+/// `tools/list`, about 200 ms measured, with room for a machine loaded at
+/// boot, when every resumed session spawns its servers at once.
+const WARMUP_CEILING: Duration = Duration::from_secs(10);
+/// How often the warm-up looks for the readiness files.
+const TOOLS_LISTED_POLL: Duration = Duration::from_millis(20);
 const WARMUP_CANCEL_GRACE: Duration = Duration::from_millis(250);
 const CANCEL_SETTLE_WAIT: Duration = Duration::from_secs(5);
 /// How long a failed handshake waits for the process it killed to be reaped.
@@ -102,6 +111,9 @@ pub struct AgyLaunch {
     pub effort: Option<String>,
     /// The attached MCP servers' names.
     pub servers: Vec<String>,
+    /// The readiness file each attached server writes once it has answered
+    /// `tools/list` for this launch ([`launch::tools_listed_files`]).
+    pub tools_listed: Vec<PathBuf>,
 }
 
 /// Opens Antigravity ACP sessions.
@@ -145,8 +157,16 @@ impl AgyCli {
                     .to_string(),
             ));
         }
-        let files =
-            launch::residence_files(&spec.cwd, &agy.instructions, servers, &spec.env, &agy.home)?;
+        let launch_id = uuid::Uuid::new_v4().simple().to_string();
+        let tools_listed = launch::tools_listed_files(&spec.cwd, &launch_id, servers);
+        let files = launch::residence_files(
+            &spec.cwd,
+            &agy.instructions,
+            servers,
+            &spec.env,
+            &agy.home,
+            &tools_listed,
+        )?;
         let mut config = SpawnConfig::new(cli_path)
             .args(launch::build_acp_args())
             .cwd(&spec.cwd)
@@ -171,6 +191,7 @@ impl AgyCli {
             model,
             effort,
             servers: servers.iter().map(|server| server.name.clone()).collect(),
+            tools_listed: tools_listed.into_values().collect(),
         })
     }
 }
@@ -242,12 +263,11 @@ impl SessionProvider for AgyCli {
         host: &dyn SessionHost,
         spec: SessionSpec,
     ) -> Result<LaunchedSession, SessionError> {
-        let ProviderSpec::Agy(agy) = &spec.provider else {
+        if !matches!(spec.provider, ProviderSpec::Agy(_)) {
             return Err(SessionError::Setup(
                 "the Antigravity CLI opens only Antigravity sessions".to_string(),
             ));
-        };
-        let mcp_ready = Arc::clone(&agy.mcp_ready);
+        }
         let cli_path = host.resolve_agy()?;
         let launch = Self::plan(&cli_path, &spec)?;
         host.prepare_agy(&launch.home, &spec.cwd)?;
@@ -396,7 +416,7 @@ impl SessionProvider for AgyCli {
             control: Box::new(AgyControl::new(
                 client,
                 session_id.clone(),
-                mcp_ready,
+                launch.tools_listed,
                 turn_state,
                 turn_settle_cv,
             )),
@@ -437,7 +457,10 @@ impl SessionEvents {
 pub struct AgyControl {
     client: Arc<AcpClient>,
     session_id: String,
-    mcp_ready: Arc<McpReadySignal>,
+    /// The readiness files the cold-start warm-up waits for. agy runs only on
+    /// the operator's own machine (`SessionHost::resolve_agy`), so they are
+    /// local paths.
+    tools_listed: Vec<PathBuf>,
     warmed_up: bool,
     warmup_settle_delay: Duration,
     warmup_ceiling: Duration,
@@ -449,14 +472,14 @@ impl AgyControl {
     pub(crate) fn new(
         client: Arc<AcpClient>,
         session_id: String,
-        mcp_ready: Arc<McpReadySignal>,
+        tools_listed: Vec<PathBuf>,
         turn_state: Arc<Mutex<TurnState>>,
         turn_settle_cv: Arc<Condvar>,
     ) -> Self {
         Self {
             client,
             session_id,
-            mcp_ready,
+            tools_listed,
             warmed_up: false,
             warmup_settle_delay: WARMUP_SETTLE_DELAY,
             warmup_ceiling: WARMUP_CEILING,
@@ -516,84 +539,99 @@ impl AgyControl {
         result
     }
 
+    /// Whether every attached server has written its readiness file.
+    fn tools_listed(&self) -> bool {
+        self.tools_listed.iter().all(|file| file.exists())
+    }
+
     fn run_warmup_inner(&self) -> Result<(), String> {
-        let mcp_ready_rx = self.mcp_ready.subscribe();
         let (warmup_id, warmup_resp_rx) = self.client.start_request(
             "session/prompt",
             session_prompt_params(&self.session_id, "."),
         )?;
         let deadline = Instant::now() + self.warmup_ceiling;
 
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        select! {
-            recv(mcp_ready_rx) -> _ => {
-                // Give agy time to ingest the tools/list response into its
-                // registry before cancelling.
-                let settle = self
-                    .warmup_settle_delay
-                    .min(deadline.saturating_duration_since(Instant::now()));
-                let early_settle = match warmup_resp_rx.recv_timeout(settle) {
-                    Ok(resp) => Some(resp),
-                    Err(RecvTimeoutError::Timeout) => None,
-                    Err(RecvTimeoutError::Disconnected) => {
-                        return Err("Antigravity exited during cold-start warm-up".to_string());
-                    }
-                };
-                if let Some(resp) = early_settle {
-                    return check_warmup_response(resp);
-                }
-                let _ = self.client.notify(
-                    "session/cancel",
-                    json!({ "sessionId": self.session_id }),
-                );
-                let cancel_wait = deadline
-                    .saturating_duration_since(Instant::now())
-                    .max(WARMUP_CANCEL_GRACE);
-                match warmup_resp_rx.recv_timeout(cancel_wait) {
-                    Ok(resp) => check_warmup_response(resp),
-                    Err(RecvTimeoutError::Timeout) => {
-                        self.client.cancel_pending(warmup_id);
-                        Err("Antigravity cold-start warm-up timed out waiting for session/cancel to settle".to_string())
-                    }
-                    Err(RecvTimeoutError::Disconnected) => {
-                        Err("Antigravity exited while cancelling cold-start warm-up".to_string())
-                    }
-                }
+        // Wait for the readiness files, or for the warm-up prompt to settle
+        // first, looking for the files between waits on the prompt.
+        let settled_first = loop {
+            if self.tools_listed() {
+                break None;
             }
-            recv(warmup_resp_rx) -> resp => {
-                let resp = resp.map_err(|_| {
-                    "Antigravity exited during cold-start warm-up".to_string()
-                })?;
-                check_warmup_response(resp)?;
-                // Warm-up prompt settled before tools/list completed: wait the
-                // rest of the ceiling for mcp_ready so Turn 1 still sees MCP.
-                let left = deadline.saturating_duration_since(Instant::now());
-                match mcp_ready_rx.recv_timeout(left) {
-                    Ok(()) => {
-                        let settle = self
-                            .warmup_settle_delay
-                            .min(deadline.saturating_duration_since(Instant::now()));
-                        if !settle.is_zero() {
-                            std::thread::sleep(settle);
-                        }
-                        Ok(())
-                    }
-                    Err(_) => Err(
-                        "Antigravity cold-start warm-up finished without Cairn's MCP tools/list completing"
-                            .to_string(),
-                    ),
-                }
-            }
-            default(remaining) => {
-                let _ = self.client.notify(
-                    "session/cancel",
-                    json!({ "sessionId": self.session_id }),
-                );
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                let _ = self
+                    .client
+                    .notify("session/cancel", json!({ "sessionId": self.session_id }));
                 self.client.cancel_pending(warmup_id);
-                Err(format!(
+                return Err(format!(
                     "Antigravity cold-start warm-up timed out after {:.1}s waiting for Cairn's MCP tools/list",
                     self.warmup_ceiling.as_secs_f64()
-                ))
+                ));
+            }
+            match warmup_resp_rx.recv_timeout(TOOLS_LISTED_POLL.min(left)) {
+                Ok(resp) => break Some(resp),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("Antigravity exited during cold-start warm-up".to_string());
+                }
+            }
+        };
+
+        if let Some(resp) = settled_first {
+            check_warmup_response(resp)?;
+            // The warm-up prompt settled before tools/list completed: wait the
+            // rest of the ceiling for the files so Turn 1 still sees MCP.
+            while !self.tools_listed() {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(
+                        "Antigravity cold-start warm-up finished without Cairn's MCP tools/list completing"
+                            .to_string(),
+                    );
+                }
+                std::thread::sleep(TOOLS_LISTED_POLL.min(left));
+            }
+            let settle = self
+                .warmup_settle_delay
+                .min(deadline.saturating_duration_since(Instant::now()));
+            if !settle.is_zero() {
+                std::thread::sleep(settle);
+            }
+            return Ok(());
+        }
+
+        // Give agy time to ingest the tools/list response into its registry
+        // before cancelling.
+        let settle = self
+            .warmup_settle_delay
+            .min(deadline.saturating_duration_since(Instant::now()));
+        match warmup_resp_rx.recv_timeout(settle) {
+            Ok(resp) => return check_warmup_response(resp),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err("Antigravity exited during cold-start warm-up".to_string());
+            }
+        }
+        let _ = self
+            .client
+            .notify("session/cancel", json!({ "sessionId": self.session_id }));
+        // Settling a cancel is agy's own work: whatever of the ceiling is left
+        // is no reason to tolerate a slower settle than any cancelled turn.
+        let cancel_wait = deadline
+            .saturating_duration_since(Instant::now())
+            .min(CANCEL_SETTLE_WAIT)
+            .max(WARMUP_CANCEL_GRACE);
+        match warmup_resp_rx.recv_timeout(cancel_wait) {
+            Ok(resp) => check_warmup_response(resp),
+            Err(RecvTimeoutError::Timeout) => {
+                self.client.cancel_pending(warmup_id);
+                Err(
+                    "Antigravity cold-start warm-up timed out waiting for session/cancel to settle"
+                        .to_string(),
+                )
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                Err("Antigravity exited while cancelling cold-start warm-up".to_string())
             }
         }
     }

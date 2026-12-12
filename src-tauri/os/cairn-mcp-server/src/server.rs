@@ -104,6 +104,9 @@ pub struct CairnMcpServer {
     tool_router: Arc<ToolRouter<Self>>,
     /// How often a held call that carried a progress token reports progress.
     heartbeat_every: Duration,
+    /// The file written each time this server answers `tools/list`, named by
+    /// the launcher in `cairn_common::mcp_readiness::TOOLS_LISTED_FILE_ENV`.
+    tools_listed_file: Option<Arc<std::path::PathBuf>>,
 }
 
 #[tool_router]
@@ -123,7 +126,16 @@ impl CairnMcpServer {
             client: None,
             tool_router: Arc::new(Self::tool_router()),
             heartbeat_every: HEARTBEAT_INTERVAL,
+            tools_listed_file: None,
         }
+    }
+
+    /// Write `path` each time this server answers `tools/list`, so the process
+    /// that launched it can tell its tools are listed
+    /// (`cairn_common::mcp_readiness`).
+    pub fn with_tools_listed_file(mut self, path: std::path::PathBuf) -> Self {
+        self.tools_listed_file = Some(Arc::new(path));
+        self
     }
 
     /// The origin every callback this server builds carries: the enrolled
@@ -766,10 +778,16 @@ impl ServerHandler for CairnMcpServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, rmcp::ErrorData> {
         let result = ListToolsResult::with_all_items(self.tool_router.list_all());
-        let sink = Arc::clone(&self.sink);
-        tokio::spawn(async move {
-            sink.notify_tools_listed().await;
-        });
+        // Best-effort and tiny: a launcher that cannot see the file times out
+        // on its own, and `tools/list` is answered either way.
+        if let Some(path) = &self.tools_listed_file {
+            if let Err(error) = std::fs::write(path.as_path(), b"") {
+                tracing::warn!(
+                    "could not write the tools/list readiness file {}: {error}",
+                    path.display()
+                );
+            }
+        }
         Ok(result)
     }
 
@@ -997,83 +1015,49 @@ mod tests {
         }
     }
 
+    /// `tools/list` writes the readiness file it was given, and is answered
+    /// all the same when that file cannot be written.
     #[tokio::test]
-    async fn list_tools_notifies_callback_sink_without_blocking_response() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    async fn list_tools_writes_its_readiness_file_and_answers_when_it_cannot() {
+        let dir = std::env::temp_dir().join(format!(
+            "tools-listed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let writable = dir.join("launch-cairn");
+        let unwritable = dir.join("no-such-dir").join("launch-cairn");
 
-        struct CountingSink {
-            listed: AtomicUsize,
-            notified: tokio::sync::Notify,
-            delay: Duration,
+        for (path, written) in [(&writable, true), (&unwritable, false)] {
+            let mcp = test_server().with_tools_listed_file(path.clone());
+            let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
+            let server = tokio::spawn(async move {
+                let service = mcp.serve(server_transport).await.expect("serve mcp");
+                let _ = service.waiting().await;
+            });
+            let client = LifecycleClient
+                .serve_with_lifecycle(
+                    client_transport,
+                    ClientLifecycleMode::Auto {
+                        preferred_versions: vec![rmcp::model::ProtocolVersion::V_2025_11_25],
+                        legacy_version: None,
+                    },
+                )
+                .await
+                .expect("client connect");
+            assert!(!path.exists(), "written before tools/list: {path:?}");
+
+            let listed = client.list_tools(None).await.expect("tools/list");
+            assert!(!listed.tools.is_empty());
+            assert_eq!(path.exists(), written, "{path:?}");
+
+            client.cancel().await.expect("client cancel");
+            server.await.expect("server join");
         }
-
-        #[async_trait::async_trait]
-        impl CallbackSink for CountingSink {
-            async fn call(&self, _request: &CallbackRequest) -> CallbackOutcome {
-                CallbackOutcome::default()
-            }
-
-            fn describe(&self) -> &str {
-                "counting-sink"
-            }
-
-            async fn notify_tools_listed(&self) {
-                tokio::time::sleep(self.delay).await;
-                self.listed.fetch_add(1, Ordering::SeqCst);
-                self.notified.notify_waiters();
-            }
-        }
-
-        let sink = Arc::new(CountingSink {
-            listed: AtomicUsize::new(0),
-            notified: tokio::sync::Notify::new(),
-            delay: Duration::from_millis(120),
-        });
-        let mcp = CairnMcpServer::new(
-            sink.clone(),
-            Caller::Fixed {
-                run_id: Some("run-1".to_string()),
-                cwd: "/test/path".to_string(),
-            },
-        );
-        let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
-        let server = tokio::spawn(async move {
-            let service = mcp.serve(server_transport).await.expect("serve mcp");
-            let _ = service.waiting().await;
-        });
-        let client = LifecycleClient
-            .serve_with_lifecycle(
-                client_transport,
-                ClientLifecycleMode::Auto {
-                    preferred_versions: vec![rmcp::model::ProtocolVersion::V_2025_11_25],
-                    legacy_version: None,
-                },
-            )
-            .await
-            .expect("client connect");
-        assert_eq!(sink.listed.load(Ordering::SeqCst), 0);
-
-        let started = std::time::Instant::now();
-        let listed = client.list_tools(None).await.expect("tools/list");
-        let list_elapsed = started.elapsed();
-        assert!(!listed.tools.is_empty());
-        assert!(
-            list_elapsed < Duration::from_millis(80),
-            "list_tools blocked for {:?} waiting on notify_tools_listed",
-            list_elapsed
-        );
-
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while sink.listed.load(Ordering::SeqCst) == 0 {
-                sink.notified.notified().await;
-            }
-        })
-        .await
-        .expect("spawned notify_tools_listed should complete");
-        assert_eq!(sink.listed.load(Ordering::SeqCst), 1);
-
-        client.cancel().await.expect("client cancel");
-        server.await.expect("server join");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The `run` tool's advertised timeout contract is prose in two places — the

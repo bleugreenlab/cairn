@@ -6,14 +6,12 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cairn_models::interface::session::{
-    AgyHome, AgySpec, ApprovalMode, Cli, CodexModels, InputAuthor, LaunchedSession, McpReadySignal,
-    ProviderSpec, SecretEnv, SessionError, SessionHost, SessionInput, SessionProvider, SessionSpec,
-    SessionStart,
+    AgyHome, AgySpec, ApprovalMode, Cli, CodexModels, InputAuthor, LaunchedSession, ProviderSpec,
+    SecretEnv, SessionError, SessionHost, SessionInput, SessionProvider, SessionSpec, SessionStart,
 };
 use cairn_models::managed::agy::AGY;
 use cairn_models::managed::{ManagedTool, RefusingSource};
@@ -249,7 +247,8 @@ impl SessionHost for ContractHost {
                 std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n")
                     .map_err(|e| SessionError::Setup(e.to_string()))?;
             }
-            return Ok(());
+            return launch::prepare_tools_listed_dir(Path::new(residence))
+                .map_err(SessionError::Setup);
         }
         launch::prepare_dirs(Path::new(home), Path::new(residence)).map_err(SessionError::Setup)
     }
@@ -443,37 +442,14 @@ impl Contract {
         start: AgyStart,
         signed_out_home: Option<PathBuf>,
     ) -> Result<AcpSession, SessionError> {
-        let mcp_ready = Arc::new(McpReadySignal::new());
-        let watch_stop = Arc::new(AtomicBool::new(false));
         let launch_nonce = uuid::Uuid::new_v4().simple().to_string();
 
         // Wrap attached stdio MCP servers in a thin transparent proxy that
-        // touches a marker file the instant each server writes its tools/list
-        // response, driving the real McpReadySignal without touching the
-        // operator's running Cairn app.
-        let (servers, marker_files) = wrap_servers_with_ready_proxy(
-            residence.dir.path(),
-            &launch_nonce,
-            &residence.raw_servers,
-        )
-        .map_err(SessionError::Setup)?;
-
-        if marker_files.is_empty() {
-            // No MCP servers attached in this residence (e.g. prompt-only case).
-            mcp_ready.signal();
-        } else {
-            let signal = Arc::clone(&mcp_ready);
-            let stop = Arc::clone(&watch_stop);
-            std::thread::spawn(move || {
-                while !stop.load(Ordering::Acquire) {
-                    if marker_files.iter().all(|path| path.exists()) {
-                        signal.signal();
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            });
-        }
+        // writes the server's tools-listed readiness file the instant it
+        // answers tools/list, so a test server that is not `cairn-cmd mcp`
+        // still drives the real warm-up.
+        let servers = wrap_servers_with_ready_proxy(residence.dir.path(), &residence.raw_servers)
+            .map_err(SessionError::Setup)?;
 
         let session_start = match start {
             AgyStart::New => SessionStart::New {
@@ -514,7 +490,6 @@ impl Contract {
             provider: ProviderSpec::Agy(AgySpec {
                 instructions: residence.instructions.clone(),
                 home,
-                mcp_ready,
             }),
         };
 
@@ -530,8 +505,7 @@ impl Contract {
         };
 
         let launched = AgyCli.open(&host, spec)?;
-        let mut session =
-            AcpSession::from_launched(launched, watch_stop).map_err(SessionError::Protocol)?;
+        let mut session = AcpSession::from_launched(launched).map_err(SessionError::Protocol)?;
         session.transcript = transcript;
         session.input = input;
         Ok(session)
@@ -611,15 +585,11 @@ pub struct AcpSession {
     process: cairn_models::interface::session::ProcessHandle,
     reader: EventReader,
     opened_turn: bool,
-    watch_stop: Arc<AtomicBool>,
     pub conversation_id: String,
 }
 
 impl AcpSession {
-    fn from_launched(
-        launched: LaunchedSession,
-        watch_stop: Arc<AtomicBool>,
-    ) -> Result<Self, String> {
+    fn from_launched(launched: LaunchedSession) -> Result<Self, String> {
         let conversation_id = launched
             .facts
             .backend_session_id
@@ -633,7 +603,6 @@ impl AcpSession {
             process: launched.process,
             reader,
             opened_turn: false,
-            watch_stop,
             conversation_id,
         })
     }
@@ -803,7 +772,6 @@ impl AcpSession {
     }
 
     pub fn close(self) {
-        self.watch_stop.store(true, Ordering::Release);
         if let Ok(mut guard) = self.process.lock() {
             if let Some(mut child) = guard.take() {
                 let _ = child.kill();
@@ -815,7 +783,6 @@ impl AcpSession {
 
 impl Drop for AcpSession {
     fn drop(&mut self) {
-        self.watch_stop.store(true, Ordering::Release);
         if let Ok(mut guard) = self.process.lock() {
             if let Some(mut child) = guard.take() {
                 let _ = child.kill();
@@ -853,22 +820,17 @@ pub fn strip_agy_header(output: &str) -> &str {
 }
 
 /// Transparent stdio proxy around each attached MCP server that detects the
-/// server's JSON-RPC `tools/list` response and creates a marker file so the
-/// contract test triggers [`McpReadySignal`] deterministically.
-fn wrap_servers_with_ready_proxy(
-    dir: &Path,
-    nonce: &str,
-    servers: &[McpServer],
-) -> Result<(McpServers, Vec<PathBuf>), String> {
+/// server's JSON-RPC `tools/list` response and writes the readiness file
+/// agy hands it in `CAIRN_TOOLS_LISTED_FILE`, as `cairn-cmd mcp` does.
+fn wrap_servers_with_ready_proxy(dir: &Path, servers: &[McpServer]) -> Result<McpServers, String> {
     if servers.is_empty() {
-        return Ok((McpServers::new(Vec::new())?, Vec::new()));
+        return McpServers::new(Vec::new());
     }
     let python = python3_path()?;
     let proxy_script = dir.join("mcp_ready_proxy.py");
     std::fs::write(&proxy_script, MCP_READY_PROXY).map_err(|e| e.to_string())?;
 
     let mut wrapped = Vec::with_capacity(servers.len());
-    let mut markers = Vec::with_capacity(servers.len());
 
     for server in servers {
         match &server.transport {
@@ -878,12 +840,9 @@ fn wrap_servers_with_ready_proxy(
                 env,
                 inherit_env,
             } => {
-                let marker = dir.join(format!("ready_{}_{}.flag", nonce, server.name));
-                markers.push(marker.clone());
                 let mut proxy_args = vec![
                     "-u".to_string(),
                     proxy_script.to_string_lossy().into_owned(),
-                    marker.to_string_lossy().into_owned(),
                     "--".to_string(),
                     command.clone(),
                 ];
@@ -907,12 +866,12 @@ fn wrap_servers_with_ready_proxy(
         }
     }
 
-    Ok((McpServers::new(wrapped)?, markers))
+    McpServers::new(wrapped)
 }
 
 const MCP_READY_PROXY: &str = r#"import json, os, subprocess, sys, threading
 
-marker = sys.argv[1]
+marker = os.environ.get("CAIRN_TOOLS_LISTED_FILE")
 sep = sys.argv.index("--")
 cmd = sys.argv[sep + 1:]
 
@@ -950,7 +909,7 @@ for line in proc.stdout:
         if ident is not None:
             with lock:
                 matched = ident in tools_list_ids
-            if matched and not os.path.exists(marker):
+            if matched and marker and not os.path.exists(marker):
                 with open(marker, "w") as f:
                     f.write("ready\n")
     except Exception:

@@ -33,11 +33,20 @@
 //! belong in the session's own residence directory, never in a checkout.
 //! [`prepare_dirs`] runs first on the host: it secures the private agy home,
 //! gives the residence its own Git root so agy stops its walk up the parent
-//! directories for rules there, and removes the rules file earlier launches
-//! wrote.
+//! directories for rules there, removes the rules file earlier launches
+//! wrote, and empties [`TOOLS_LISTED_DIR`].
+//!
+//! # Tools-listed readiness
+//!
+//! Each attached server's entry names a file, fresh per launch, in
+//! `cairn_common::mcp_readiness::TOOLS_LISTED_FILE_ENV`
+//! ([`tools_listed_files`]). `cairn-cmd mcp` writes it once it has answered
+//! `tools/list`, and the cold-start warm-up waits for every one of them
+//! before Turn 1. The launch id in each name keeps a file an earlier process
+//! in the same residence writes, even late, from counting for this one.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::interface::session::{AgyHome, PlacedFile, SessionError, SessionStart};
 use crate::session::mcp::McpServers;
@@ -54,6 +63,9 @@ pub const AGENTS_DIR: &str = "agents";
 /// A residence is reused across launches, so [`prepare_dirs`] removes it:
 /// left in place, it would hand the model a truncated second copy.
 pub const RETIRED_RULES_FILE: &str = "AGENTS.md";
+/// The directory, under the residence, holding each launch's tools-listed
+/// readiness files.
+pub const TOOLS_LISTED_DIR: &str = ".tools-listed";
 
 /// How the ACP session opens its conversation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,12 +198,32 @@ pub fn agent_definition(instructions: &str) -> String {
 /// stdio servers get back the runner's `HOME` and Cairn home from `home`.
 /// Empty instructions are refused: a session without Cairn's instructions
 /// must not start.
+/// The readiness file each of `servers` writes once it has answered
+/// `tools/list` for the launch `launch_id`, by server name.
+pub fn tools_listed_files(
+    residence: &str,
+    launch_id: &str,
+    servers: &McpServers,
+) -> BTreeMap<String, PathBuf> {
+    let dir = Path::new(residence).join(TOOLS_LISTED_DIR);
+    servers
+        .iter()
+        .map(|server| {
+            (
+                server.name.clone(),
+                dir.join(format!("{launch_id}-{}", server.name)),
+            )
+        })
+        .collect()
+}
+
 pub fn residence_files(
     residence: &str,
     instructions: &str,
     servers: &McpServers,
     launch_env: &BTreeMap<String, String>,
     home: &AgyHome,
+    tools_listed: &BTreeMap<String, PathBuf>,
 ) -> Result<Vec<PlacedFile>, SessionError> {
     if instructions.trim().is_empty() {
         return Err(SessionError::Setup(
@@ -202,8 +234,12 @@ pub fn residence_files(
         ("HOME".to_string(), home.runner_home.clone()),
         ("CAIRN_HOME".to_string(), home.cairn_home.clone()),
     ]);
+    let tools_listed = tools_listed
+        .iter()
+        .map(|(server, file)| (server.clone(), file.to_string_lossy().into_owned()))
+        .collect();
     let mcp_config = servers
-        .agy_mcp_config(launch_env, &restored)
+        .agy_mcp_config(launch_env, &restored, &tools_listed)
         .map_err(SessionError::Setup)?;
     let mcp_dir = Path::new(residence).join(MCP_CONFIG_DIR);
     Ok(vec![
@@ -290,9 +326,11 @@ pub fn link_login_keychains(home: &Path, keychains: &Path) -> Result<(), String>
 ///   left as it is. This is the residence's own directory, never a checkout;
 ///   nothing is ever committed to it;
 /// - the removal of [`RETIRED_RULES_FILE`], which only earlier launches put
-///   in this Cairn-owned directory.
+///   in this Cairn-owned directory;
+/// - an empty [`TOOLS_LISTED_DIR`] ([`prepare_tools_listed_dir`]).
 pub fn prepare_dirs(home: &Path, residence: &Path) -> Result<(), String> {
     prepare_private_home(home)?;
+    prepare_tools_listed_dir(residence)?;
     let git = residence.join(".git");
     if !git.exists() {
         for dir in [git.join("objects"), git.join("refs").join("heads")] {
@@ -308,6 +346,26 @@ pub fn prepare_dirs(home: &Path, residence: &Path) -> Result<(), String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("Could not remove {retired:?}: {error}")),
     }
+}
+
+/// Empty the residence's [`TOOLS_LISTED_DIR`], creating it owner-only, so
+/// the files earlier launches' servers wrote do not pile up. A launch never
+/// relies on this for freshness: its files carry its own launch id.
+pub fn prepare_tools_listed_dir(residence: &Path) -> Result<(), String> {
+    let dir = residence.join(TOOLS_LISTED_DIR);
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("Could not empty {dir:?}: {error}")),
+    }
+    std::fs::create_dir_all(&dir).map_err(|error| format!("Could not create {dir:?}: {error}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| format!("Could not secure {dir:?}: {error}"))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -436,12 +494,14 @@ mod tests {
         // newline: the body is still the instructions exactly.
         let instructions =
             "# Cairn\n\nYou are an agent. \u{3053}\u{3093}\n---\n## Project\n\nBuild carefully. END\u{2713}";
+        let tools_listed = tools_listed_files("/scratch/run", "L", &cairn());
         let files = residence_files(
             "/scratch/run",
             instructions,
             &cairn(),
             &launch_env(),
             &home(),
+            &tools_listed,
         )
         .unwrap();
         assert_eq!(files.len(), 2);
@@ -472,6 +532,10 @@ mod tests {
         assert_eq!(cairn["env"]["HOME"], "/Users/o");
         assert_eq!(cairn["env"]["CAIRN_HOME"], "/Users/o/.cairn");
         assert_eq!(
+            cairn["env"][cairn_common::mcp_readiness::TOOLS_LISTED_FILE_ENV],
+            "/scratch/run/.tools-listed/L-cairn"
+        );
+        assert_eq!(
             cairn["timeoutSeconds"],
             cairn_common::callback_contract::AGENT_MCP_TOOL_TIMEOUT.as_secs()
         );
@@ -487,7 +551,15 @@ mod tests {
 
     #[test]
     fn empty_instructions_are_refused() {
-        assert!(residence_files("/scratch/run", " \n", &cairn(), &launch_env(), &home()).is_err());
+        assert!(residence_files(
+            "/scratch/run",
+            " \n",
+            &cairn(),
+            &launch_env(),
+            &home(),
+            &BTreeMap::new()
+        )
+        .is_err());
     }
 
     /// A residence reused across launches: the private home is owner-only,
@@ -503,11 +575,20 @@ mod tests {
         std::fs::create_dir_all(&residence).unwrap();
         std::fs::write(residence.join(RETIRED_RULES_FILE), "old prompt").unwrap();
         std::fs::write(residence.join("notes.md"), "kept").unwrap();
+        let tools_listed = residence.join(TOOLS_LISTED_DIR);
+        std::fs::create_dir_all(&tools_listed).unwrap();
+        std::fs::write(tools_listed.join("earlier-cairn"), "").unwrap();
 
         for _ in 0..2 {
             prepare_dirs(&home, &residence).unwrap();
             let mode = std::fs::metadata(&home).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700);
+            let mode = std::fs::metadata(&tools_listed)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
+            assert_eq!(std::fs::read_dir(&tools_listed).unwrap().count(), 0);
             assert!(!residence.join(RETIRED_RULES_FILE).exists());
             assert_eq!(
                 std::fs::read_to_string(residence.join(".git/HEAD")).unwrap(),

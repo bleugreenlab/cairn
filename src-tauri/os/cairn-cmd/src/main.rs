@@ -578,6 +578,12 @@ async fn async_main() -> Result<()> {
             http_sink::fixed_server(callback_url, cwd, run_id, mcp_secret)
         }
     };
+    let service = match std::env::var_os(cairn_common::mcp_readiness::TOOLS_LISTED_FILE_ENV)
+        .filter(|path| !path.is_empty())
+    {
+        Some(path) => service.with_tools_listed_file(path.into()),
+        None => service,
+    };
 
     // Create stdio transport and run the server
     let transport = cairn_mcp_server::classic_stdio_transport(rmcp::transport::stdio());
