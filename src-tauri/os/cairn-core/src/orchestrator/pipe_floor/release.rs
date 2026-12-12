@@ -492,7 +492,11 @@ pub(crate) fn run_release_pass(
         format!(
             "{}; {}; stopped: {why}",
             describe_releases(&releases),
-            describe_weight(measured, initial_weight, census.weight_including(&survivors))
+            describe_weight(
+                measured,
+                initial_weight,
+                census.weight_including(&survivors)
+            )
         )
     };
     ExperimentResult {
@@ -965,7 +969,12 @@ mod tests {
         script.orphans = true;
         script.tick_ms = 10_000;
         let result = pass(&mut script, &mut VecDeque::new());
-        assert_eq!(result.verdict, Reclamation::NotRecovered, "{}", result.detail);
+        assert_eq!(
+            result.verdict,
+            Reclamation::NotRecovered,
+            "{}",
+            result.detail
+        );
         assert_eq!(result.releases.len(), MAX_RELEASES_PER_ROUND);
         assert!(result
             .releases
