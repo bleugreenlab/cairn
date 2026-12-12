@@ -3,6 +3,12 @@
 //! admission and compile slot, pinned to the colocated executor, and submitted
 //! the way an operator act is: a runner context of its own for the batch's
 //! output, settled when the outcome arrives.
+//!
+//! A preview batch carries no build-service client env: its builds compile
+//! directly. A preview's target lives under `{buildRoot}/previews`, which is no
+//! routed build-service root, so the cache wrapper would compile directly
+//! anyway; and the confined steps cannot even read the wrapper, so naming it as
+//! `RUSTC_WRAPPER` would fail the build before rustc ran.
 
 use cairn_common::executor_protocol::{CellOutcome, CellRequest, ProcessBatch};
 
@@ -41,7 +47,8 @@ impl Fleet {
         request.required_peer_features = batch.required_peer_features();
         request.fenced_spawn = batch.spawns_fenced();
         let outcome = match self.prepare_execution(orch, &mut request).await {
-            Ok(prepared) => {
+            Ok(mut prepared) => {
+                prepared.cell_client_env.clear();
                 self.execute_prepared(orch, request, Some(batch), prepared)
                     .await
             }

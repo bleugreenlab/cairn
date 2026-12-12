@@ -14581,6 +14581,152 @@ async fn settled(submitting: tokio::task::JoinHandle<ExecutedRequest>) -> Execut
         .unwrap()
 }
 
+/// Claim every offer the fake colocated machine receives and hand back the
+/// batch of the first grant.
+async fn granted_batch(
+    orch: &Orchestrator,
+    generation: u64,
+    machine: &mut mpsc::UnboundedReceiver<ExecutorMessage>,
+) -> ProcessBatch {
+    loop {
+        match tokio::time::timeout(Duration::from_secs(15), machine.recv()).await {
+            Ok(Some(ExecutorMessage::Offer { entry_id, .. })) => {
+                orch.fleet.handle_executor_message(
+                    COLOCATED_EXECUTOR_ID,
+                    generation,
+                    ExecutorMessage::Claim { entry_id },
+                );
+            }
+            Ok(Some(ExecutorMessage::Granted {
+                batch: Some(batch), ..
+            })) => return batch,
+            Ok(Some(_)) => {}
+            other => panic!("expected a granted batch, got {other:?}"),
+        }
+    }
+}
+
+/// A branch preview's batch reaches the colocated machine without the
+/// machine's build-service client env, while an ordinary cell batch on the
+/// same machine carries it: the confined runner build cannot read the cache
+/// wrapper `RUSTC_WRAPPER` would name.
+#[tokio::test]
+async fn a_preview_batch_reaches_the_colocated_machine_without_the_build_service_env() {
+    let temp = tempfile::tempdir().unwrap();
+    let state_dir = temp.path().join("sccache-state").display().to_string();
+    std::fs::write(
+        crate::config::settings::get_settings_path(temp.path()),
+        format!(
+            "buildServices:\n  sccache:\n    enabled: true\n    stateDir: {state_dir:?}\n    start:\n      - /opt/sccache\n    env:\n      RUSTC_WRAPPER: \"{{cairnHome}}/bin/cache-wrapper.sh\"\n      SCCACHE_SERVER_PORT: \"4227\"\n"
+        ),
+    )
+    .unwrap();
+    let orch = Arc::new(test_orchestrator(temp.path()).await);
+    // A registered project whose checkout is not the live one, located the
+    // way the preview service names a preview's repository: a scratch-only
+    // request never resolves a build-service env at all.
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let repo = repo.display().to_string();
+    orch.db
+        .local
+        .execute(
+            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p', 'default', 'Project', 'p', ?1, 1, 1)",
+            [repo.clone()],
+        )
+        .await
+        .unwrap();
+    let (sender, mut machine) = mpsc::unbounded_channel();
+    let generation = orch.fleet.attach_announced_executor(sender);
+    let colocated_request = |id: &str| {
+        let mut request = provenance_request();
+        request.request_id = id.into();
+        request.repository = RepositoryLocator::ColocatedPath {
+            project_id: "p".into(),
+            repository_id: "p".into(),
+            absolute_path: repo.clone(),
+        };
+        request.pinned_executor_id = Some(COLOCATED_EXECUTOR_ID.into());
+        request.wait_horizon_unix_ms = unix_time_ms() + 60_000;
+        request
+    };
+    let target = temp.path().join("previews/target").display().to_string();
+    let batch = |sandbox_mode, preview| ProcessBatch {
+        preview,
+        files: Vec::new(),
+        runtime_packages: Vec::new(),
+        sequential: true,
+        stop_on_error: true,
+        sandbox_mode,
+        timeout_bases: Vec::new(),
+        items: vec![cache_batch_item(vec![(
+            "CARGO_TARGET_DIR".to_string(),
+            target.clone(),
+        )])],
+        runner_context_id: None,
+        execution_residency: None,
+        containment: None,
+        node_scratch: None,
+    };
+
+    // Control: the fixture really injects the env into an ordinary cell batch.
+    let mut request = colocated_request("ordinary");
+    let prepared = orch
+        .fleet
+        .prepare_execution(&orch, &mut request)
+        .await
+        .unwrap_or_else(|outcome| panic!("a colocated request prepares: {outcome:?}"));
+    let ordinary = {
+        let orch = orch.clone();
+        let batch = batch(ProcessSandboxMode::Unconfined, None);
+        cairn_common::task::spawn(async move {
+            orch.fleet
+                .execute_prepared_accounted(&orch, request, Some(batch), prepared, None, None)
+                .await
+        })
+    };
+    let delivered = granted_batch(&orch, generation, &mut machine).await;
+    assert!(
+        delivered.items[0]
+            .env
+            .iter()
+            .any(|(key, _)| key == "RUSTC_WRAPPER"),
+        "{:?}",
+        delivered.items[0].env
+    );
+    ordinary.abort();
+
+    let preview = {
+        let orch = orch.clone();
+        let batch = batch(
+            ProcessSandboxMode::Preview,
+            Some(cairn_common::executor_protocol::PreviewSandbox {
+                writable: vec![target.clone()],
+                readable: Vec::new(),
+                ports: Vec::new(),
+            }),
+        );
+        let request = colocated_request("preview");
+        cairn_common::task::spawn(async move {
+            orch.fleet.submit_preview_batch(&orch, request, batch).await
+        })
+    };
+    let delivered = granted_batch(&orch, generation, &mut machine).await;
+    let env = &delivered.items[0].env;
+    assert!(
+        !env.iter().any(|(key, _)| {
+            matches!(
+                key.as_str(),
+                "RUSTC_WRAPPER" | "CARGO_BUILD_RUSTC_WRAPPER" | "RUSTC_WORKSPACE_WRAPPER"
+            ) || key.starts_with("SCCACHE_")
+                || key.starts_with("CAIRN_BUILD_SERVICE_")
+        }),
+        "{env:?}"
+    );
+    assert_eq!(env, &vec![("CARGO_TARGET_DIR".to_string(), target)]);
+    preview.abort();
+}
+
 /// Route this fleet's queue journal to the test, so the terminal row each
 /// entry leaves behind can be read.
 fn journal_rows(orch: &Orchestrator) -> mpsc::UnboundedReceiver<queue::QueueJournalBatch> {

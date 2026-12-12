@@ -256,7 +256,8 @@ impl ActivePlacementPolicy {
 /// build whose `target/` its sandbox does not cover fails outright with
 /// `Operation not permitted`. That is the split the Cairn-specific sccache port
 /// exists to keep: the developer's own checkout starts its own unconfined server
-/// on sccache's default port instead.
+/// on sccache's default port instead. A branch preview's batches are the other
+/// exception: `Fleet::submit_preview_batch` withholds this env from them.
 pub(super) fn cell_build_service_env(
     orch: &Orchestrator,
     repository: &RepositoryLocator,

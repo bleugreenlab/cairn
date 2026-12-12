@@ -11483,6 +11483,13 @@ pub struct LearnedResourceEstimate {
 /// reports no edge for it, which would read as merely unmeasured. The runner
 /// says on `cairn://executors` that such a machine predates the withholding.
 /// Older executors: gated by [`PeerFeature::WithheldLogins`].
+///
+/// cairn/9127 does not move the number. The runner no longer adds the
+/// machine's build-service client env (`RUSTC_WRAPPER`, `SCCACHE_*`,
+/// `CAIRN_BUILD_SERVICE_*`) to the items of a branch preview's batches, so
+/// those items carry only the env their step names. The existing per-item
+/// `env` field carries fewer entries; no frame, field or executor obligation
+/// changes, so a runner gets nothing wrong talking to an older executor.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 200;
 
 /// The version `build.rs` derived from the paragraphs above
