@@ -293,7 +293,7 @@ pub(crate) const SETTINGS_CONTRACT: ResourceContract =
                 SETTINGS_PRIVATE_DEDICATED_PROCESS_CAPACITY,
                 SETTINGS_CHANNELS,
             ],
-            label: operator_gated!("patch workspace settings; a patch touching accounts, enabledProviders, models, decisionModel, imageModel, speechModel, embeddingModel, openrouterRouting, routeCallsViaOpenRouter, defaultRecipe, buildServices, inference, servedApi, channels, externalReplies, gitIdentities, bugReports, maxConcurrentExecutions, maxPacedExecutions or agyPlanChoice"),
+            label: operator_gated!("patch workspace settings; a patch touching accounts, enabledProviders, models, decisionModel, imageModel, speechModel, embeddingModel, openrouterRouting, routeCallsViaOpenRouter, defaultRecipe, buildServices, inference, servedApi, channels, externalReplies, gitIdentities, bugReports, maxConcurrentExecutions, or maxPacedExecutions"),
             example: "write({changes:[{target:\"cairn://settings\",mode:\"patch\",payload:{mergeType:\"squash\",keybinds:{set:[{action:\"issue.create\",key:\"n\",modifiers:[\"meta\"]}]}}}]})",
         }],
     };

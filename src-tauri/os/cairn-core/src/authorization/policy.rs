@@ -74,6 +74,7 @@ const CAPABILITY_BEARING_SETTINGS: &[&str] = &[
 /// [`AuthorityReason::UnclassifiedWorkspaceSettingsSection`] instead of
 /// defaulting to direct.
 const LOCAL_PREFERENCE_SETTINGS: &[&str] = &[
+    "agyPlanChoice",
     "keybinds",
     "logLevel",
     "logRetentionDays",

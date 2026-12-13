@@ -658,6 +658,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn every_settings_patch_key_has_an_authority_classification() {
+        use cairn_core::authorization::policy::settings_section_is_classified;
+
+        let spec = mutation_spec(ResourceKind::Settings, ChangeMode::Patch)
+            .expect("cairn://settings supports patch");
+        let unclassified: Vec<_> = spec
+            .required
+            .iter()
+            .chain(spec.optional.iter())
+            .flat_map(|key| std::iter::once(key.key).chain(key.aliases.iter().copied()))
+            .filter(|key| !CONTROL_KEYS.contains(key) && !settings_section_is_classified(key))
+            .collect();
+        assert!(
+            unclassified.is_empty(),
+            "unclassified cairn://settings patch keys: {unclassified:?}"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn stale_revision_refuses_preferences_and_independent_sections() {
         let orch = crate::test_support::bare_orchestrator().await;
