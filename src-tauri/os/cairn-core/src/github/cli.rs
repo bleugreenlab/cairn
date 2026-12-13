@@ -144,7 +144,7 @@ impl OriginRepo {
     /// `gh pr view` of the pull request whose head is `branch`.
     pub(crate) fn pr_view_for_head(&self, checkout: &Path, branch: &str) -> Command {
         let mut command = self.gh(checkout);
-        command.args(["pr", "view", branch, "--json", "number,url"]);
+        command.args(["pr", "view", branch, "--json", "number,url,state"]);
         command
     }
 

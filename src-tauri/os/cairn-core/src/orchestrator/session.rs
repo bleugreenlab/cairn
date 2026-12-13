@@ -1311,6 +1311,30 @@ fn resolve_is_long_running(
     .unwrap_or(false)
 }
 
+/// Whether this node publishes its PR mid-session (see
+/// [`crate::execution::jobs::is_delivery_node`]). A read failure degrades to
+/// `false`, the handoff wording, rather than failing session startup.
+fn resolve_is_delivery(orch: &Orchestrator, execution_id: &str, node_id: &str) -> bool {
+    let dbs = orch.db.clone();
+    let execution_id = execution_id.to_string();
+    let node_id = node_id.to_string();
+    run_db_blocking(move || async move {
+        let db = crate::execution::routing::owning_db_for_execution(&dbs, &execution_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        db.read(|conn| {
+            let execution_id = execution_id.clone();
+            let node_id = node_id.clone();
+            Box::pin(async move {
+                crate::execution::jobs::is_delivery_node_conn(conn, &node_id, &execution_id).await
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())
+    })
+    .unwrap_or(false)
+}
+
 /// The output-artifact section: where this node's terminal artifact goes, the
 /// recipe author's framing for it, its typed fields, and the submit-then-stop
 /// protocol. The schema is not a visible tool input, so this is where the agent
@@ -1318,10 +1342,16 @@ fn resolve_is_long_running(
 fn build_output_artifact_section(
     info: &crate::models::OutputSchemaInfo,
     schema_value: &serde_json::Value,
+    delivery: bool,
 ) -> String {
     let name = info.artifact_name.as_deref().unwrap_or("artifact");
+    let when = if delivery {
+        "When your committed head is ready for review, publish it"
+    } else {
+        "When your work is complete, record your result as this node's output artifact"
+    };
     let mut section = format!(
-        "## Output artifact\n\nWhen your work is complete, record your result as this node's output artifact: write it with the `write` verb to `cairn:~/{name}` (mode `create`; use mode `patch` to revise). The payload is validated against the schema below before it is accepted.\n\n"
+        "## Output artifact\n\n{when}: write it with the `write` verb to `cairn:~/{name}` (mode `create`; use mode `patch` to revise). The payload is validated against the schema below before it is accepted.\n\n"
     );
     // The contract's own description is where a recipe author puts the framing
     // for THIS artifact — what shipping it means and when to write it. It rides
@@ -1334,6 +1364,14 @@ fn build_output_artifact_section(
         }
     }
     section.push_str(&render_schema_fields(schema_value));
+    // A delivery producer's write opens its PR mid-session; nothing about it
+    // ends the turn, and its work ends when the issue resolves.
+    if delivery {
+        section.push_str(
+            "\nWriting this artifact opens your pull request; it does not end your turn or your session. A later write updates the same PR in place, so write it again only when the committed head or the PR prose changes. Once the PR is open its review starts, and review findings, check results and the filer's messages wake this same session. Ending a turn to wait for that feedback is normal; your work ends when the issue resolves.",
+        );
+        return section;
+    }
     // Writing the artifact is itself the signal that the work is ready — it
     // notifies the user and advances the workflow. The gating sentence is only
     // true when the node waits on a human.
@@ -3405,7 +3443,13 @@ pub fn start_agent_session(
                     orch.schema_dir.as_deref(),
                     &info.schema,
                 ) {
-                    let section = build_output_artifact_section(info, &schema_value);
+                    let delivery = match (db_context.recipe_node_id.as_deref(), _execution_id) {
+                        (Some(node_id), Some(execution_id)) => {
+                            resolve_is_delivery(orch, execution_id, node_id)
+                        }
+                        _ => false,
+                    };
+                    let section = build_output_artifact_section(info, &schema_value, delivery);
                     if !content.is_empty() {
                         content.push_str("\n\n");
                     }
@@ -4081,7 +4125,12 @@ mod tests {
         let framed = build_output_artifact_section(
             &pr_contract(Some("  Your branch is the feature's integration branch.  ")),
             &schema,
+            false,
         );
+        assert!(framed.contains("last action of your turn"));
+        let delivery = build_output_artifact_section(&pr_contract(None), &schema, true);
+        assert!(delivery.contains("does not end your turn"));
+        assert!(!delivery.contains("last action of your turn"));
         assert!(framed.contains("cairn:~/create-pr"));
         assert!(framed.contains("Your branch is the feature's integration branch."));
         let description_at = framed

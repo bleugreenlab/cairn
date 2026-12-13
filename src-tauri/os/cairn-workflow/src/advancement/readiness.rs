@@ -103,6 +103,11 @@ pub(super) async fn is_action_node_ready_with(
                     return Ok(false);
                 }
             }
+            Some("agent") if edge.source_handle == crate::models::PUBLISH_HANDLE => {
+                if !publication_requested(cache, execution_id, edge, node_map).await? {
+                    return Ok(false);
+                }
+            }
             Some("pr") => {
                 if !crate::ports::pr_node_port_fired_conn(
                     conn,
@@ -131,6 +136,53 @@ pub(super) async fn is_action_node_ready_with(
     }
 
     Ok(true)
+}
+
+/// Whether a `publish` edge's producer has asked for its PR: its live job holds
+/// a confirmed artifact named by the PR node's input schema. The producer's job
+/// status is deliberately not read: it is still running, or resting Idle, when
+/// the PR opens.
+async fn publication_requested(
+    cache: &StatementCache<'_>,
+    execution_id: &str,
+    edge: &DbRecipeEdge,
+    node_map: &HashMap<&str, &DbRecipeNode>,
+) -> DbResult<bool> {
+    let Some(name) = node_map
+        .get(edge.target_node_id.as_str())
+        .and_then(|node| publication_input_name(node))
+    else {
+        return Ok(false);
+    };
+    let Some(job) = crate::db_records::load_live_job_by_execution_node(
+        cache,
+        execution_id,
+        &edge.source_node_id,
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+    Ok(cache
+        .first(
+            "SELECT 1 FROM artifacts INDEXED BY idx_artifacts_job_review
+             WHERE job_id = ?1 AND output_name = ?2 AND confirmed = 1
+             LIMIT 1",
+            params![job.id.as_str(), name.as_str()],
+        )
+        .await?
+        .is_some())
+}
+
+/// The artifact a PR node takes as input (`inputSchema.name`, `create-pr` in
+/// the bundled recipes), read from its snapshot config.
+fn publication_input_name(node: &DbRecipeNode) -> Option<String> {
+    let config: serde_json::Value = serde_json::from_str(node.config.as_deref()?).ok()?;
+    config
+        .get("inputSchema")?
+        .get("name")?
+        .as_str()
+        .map(str::to_string)
 }
 
 pub(super) struct DependencyFailureAnalysis {

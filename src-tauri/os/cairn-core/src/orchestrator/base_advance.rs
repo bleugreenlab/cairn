@@ -261,6 +261,22 @@ pub(crate) async fn publish_managed_branch(
     branch: &str,
     admission: crate::orchestrator::BatchAdmission<'_>,
 ) -> Result<(), String> {
+    publish_managed_branch_head(orch, store, branch, admission)
+        .await
+        .map(|_| ())
+}
+
+/// [`publish_managed_branch`], answering the head origin now holds for the
+/// branch, read from the same settled operation the push carried. `None` when
+/// the project has no `origin`. A caller that labels what it published (a pull
+/// request's head) records this rather than resolving the bookmark again, which
+/// may have moved since the push.
+pub(crate) async fn publish_managed_branch_head(
+    orch: &Orchestrator,
+    store: &Path,
+    branch: &str,
+    admission: crate::orchestrator::BatchAdmission<'_>,
+) -> Result<Option<String>, String> {
     crate::orchestrator::base_branch_sync::refuse_if_behind_origin(orch, store, branch).await?;
     let reservation = orch
         .reserve_branches(
@@ -288,7 +304,7 @@ pub(crate) async fn publish_managed_branch(
             branch,
         )
         .await;
-        return Ok(());
+        return Ok(None);
     }
     let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let publisher = Publisher {
@@ -314,7 +330,7 @@ pub(crate) async fn publish_managed_branch(
         observation,
     )
     .await;
-    Ok(())
+    Ok(Some(published))
 }
 
 /// Publish a branch the preparer just carried onto an advanced base when a

@@ -1317,6 +1317,75 @@ async fn initial_pr_insert_failure_acknowledges_unclaimed_intent() {
     );
 }
 
+/// A builder wired to its PR by `publish` opens the PR from its published
+/// `create-pr` while its turn is still running, and once that turn ends it
+/// rests Idle: the PR opening is something it did, not what ended it.
+#[tokio::test]
+async fn a_publish_edge_opens_the_pr_mid_turn_and_the_builder_rests_idle() {
+    let (runtime, host, _dir) = fixture(false).await;
+    let mut pr = node("pr", "pr");
+    pr["actionConfig"] = serde_json::json!({"inputSchema": {"name": "create-pr"}});
+    let context = serde_json::json!({"id": "builder-pr-context", "edgeType": "context",
+        "sourceNodeId": "builder", "sourceHandle": "context-out",
+        "targetNodeId": "pr", "targetHandle": "context-in"});
+    seed(
+        &host.owning,
+        vec![node("trigger", "trigger"), node("builder", "agent"), pr],
+        vec![
+            edge("trigger", "control-out", "builder"),
+            edge("builder", "publish", "pr"),
+            context,
+        ],
+    )
+    .await;
+    host.owning.execute_script("INSERT INTO jobs(id,execution_id,recipe_node_id,issue_id,project_id,status,node_name,uri_segment,branch,started_at,created_at,updated_at) VALUES('builder-job','exec','builder','issue','p','running','builder','builder','agent/b',1,1,1);
+        INSERT INTO turns(id,session_id,job_id,sequence,state,start_reason,started_at,created_at,updated_at) VALUES('builder-turn','builder-session','builder-job',1,'running','initial',2,2,2);").await.unwrap();
+    let dispatched = |effects: &[WorkflowEffect]| {
+        effects
+            .iter()
+            .any(|effect| matches!(effect, WorkflowEffect::ExecuteAction { .. }))
+    };
+
+    let (_, effects) = effects::dag::reduce_dag(&runtime, "exec").await.unwrap();
+    assert!(!dispatched(&effects), "nothing published yet");
+
+    host.owning.execute_script("INSERT INTO artifacts(id,job_id,artifact_type,schema_version,data,version,output_name,created_at,updated_at,confirmed) VALUES('pr-artifact','builder-job','create-pr',1,'{\"title\":\"T\",\"body\":\"B\"}',1,'create-pr',3,3,1);").await.unwrap();
+    let (_, effects) = effects::dag::reduce_dag(&runtime, "exec").await.unwrap();
+    assert!(
+        dispatched(&effects),
+        "the published artifact releases the PR"
+    );
+    assert_eq!(
+        count(
+            &host.owning,
+            "SELECT COUNT(*) FROM turns WHERE id='builder-turn' AND state='running'"
+        )
+        .await,
+        1,
+        "publishing leaves the builder's turn running"
+    );
+
+    host.owning
+        .execute_script(
+            "UPDATE turns SET state='complete', ended_at=4, updated_at=4 WHERE id='builder-turn';",
+        )
+        .await
+        .unwrap();
+    host.owning
+        .write(|conn| {
+            Box::pin(async move {
+                advancement::recompute_execution_jobs_conn(conn, "exec", &HashSet::new()).await
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        count(&host.owning, "SELECT COUNT(*) FROM jobs WHERE id='builder-job' AND status='idle' AND completed_at IS NULL").await,
+        1,
+        "a published builder rests Idle between turns"
+    );
+}
+
 async fn seed_failed_builder_dag(db: &LocalDb, with_planner: bool) {
     let mut nodes = vec![
         node("trigger", "trigger"),

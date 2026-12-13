@@ -952,6 +952,36 @@ pub async fn node_ships_a_pr_conn(
     Ok(node_ships_a_pr(&snapshot, node_id))
 }
 
+/// Whether `node_id` is a delivery producer: an agent whose PR opens from its
+/// published artifact through a `publish` control edge
+/// ([`crate::models::PUBLISH_HANDLE`]) rather than from its job completing.
+/// Writing that artifact opens or updates the PR mid-session; the job rests
+/// Idle between turns and completes only when its issue resolves.
+///
+/// Read from the snapshot's typed wiring, never from an artifact name, so an
+/// execution keeps the lifecycle its snapshot pinned: an older snapshot's
+/// builder wired by `control-out` still completes on handoff, and a transform
+/// that prunes the PR (the `base` branch target, an upstream contribution)
+/// removes the edge and the lifecycle with it.
+pub fn is_delivery_node(snapshot: &ExecutionSnapshot, node_id: &str) -> bool {
+    snapshot.recipe.edges.iter().any(|edge| {
+        edge.edge_type == crate::models::RecipeEdgeType::Control
+            && edge.source_node_id == node_id
+            && edge.source_handle == crate::models::PUBLISH_HANDLE
+    })
+}
+
+/// Load the execution snapshot and derive whether `node_id` is a delivery
+/// producer (see [`is_delivery_node`]).
+pub async fn is_delivery_node_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    node_id: &str,
+    execution_id: &str,
+) -> DbResult<bool> {
+    let snapshot = require_execution_snapshot_conn(conn, execution_id).await?;
+    Ok(is_delivery_node(&snapshot, node_id))
+}
+
 /// Assemble the system-prompt instruction text a running node inherits from its
 /// upstream Instruction nodes. Loads the execution snapshot and delegates to
 /// [`instruction_prompt_from_snapshot`] for the selection and ordering rules.

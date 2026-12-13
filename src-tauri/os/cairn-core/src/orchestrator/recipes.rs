@@ -46,7 +46,8 @@ impl ConfigResource for RecipeResource {
         project_id: Option<&str>,
     ) -> Result<(), String> {
         let recipe_file: crate::models::RecipeFile = file.recipe.clone().into();
-        let errors = recipe_file.decision_errors();
+        let mut errors = recipe_file.decision_errors();
+        errors.extend(recipe_file.publication_errors());
         if !errors.is_empty() {
             return Err(format!("Invalid recipe: {}", errors.join(", ")));
         }

@@ -326,6 +326,88 @@ mod tests {
     use cairn_db::admission_hint::sent_on_this_thread;
     use cairn_platform::services::emitter::CapturingEmitter;
 
+    /// A delivery job's turns are marked, as they start, against the job's
+    /// first completion, which later transitions never reset; a turn of any
+    /// other job is left unmarked.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_turn_start_is_marked_against_its_delivery_jobs_first_completion() {
+        let db = crate::storage::migrated_test_db("turn-delivery-mark.db").await;
+        db.execute_script(
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES ('project', 'default', 'Project', 'project', '/tmp/project', 1, 1);
+             INSERT INTO jobs(id,project_id,status,delivery_lifecycle,created_at,updated_at)
+               VALUES('delivery','project','pending',1,1,1),('other','project','pending',0,1,1);
+             INSERT INTO turns(id,session_id,job_id,sequence,state,start_reason,created_at,updated_at)
+               VALUES('first','s','delivery',1,'pending','initial',1,1),
+                     ('unmarked','s2','other',1,'pending','initial',1,1);
+             UPDATE turns SET state='running', started_at=2 WHERE id IN ('first','unmarked');
+             UPDATE jobs SET status='idle', updated_at=3 WHERE id='delivery';
+             UPDATE jobs SET status='complete', completed_at=5, updated_at=5 WHERE id='delivery';
+             UPDATE jobs SET status='complete', completed_at=5, updated_at=5 WHERE id='other';
+             UPDATE jobs SET status='idle', completed_at=NULL, updated_at=6 WHERE id='delivery';
+             UPDATE jobs SET status='complete', completed_at=9, updated_at=9 WHERE id='delivery';
+             INSERT INTO turns(id,session_id,job_id,sequence,state,start_reason,started_at,created_at,updated_at)
+               VALUES('after','s','delivery',2,'running','follow_up',10,10,10);",
+        )
+        .await
+        .unwrap();
+        async fn read(db: &LocalDb, sql: &'static str) -> i64 {
+            db.read(move |conn| {
+                Box::pin(async move {
+                    let mut rows = conn.query(sql, ()).await?;
+                    let row = rows.next().await?.expect("one row");
+                    Ok::<i64, DbError>(row.i64(0)?)
+                })
+            })
+            .await
+            .unwrap()
+        }
+        assert_eq!(
+            read(
+                &db,
+                "SELECT COALESCE(started_after_job_complete, -1) FROM turns WHERE id='first'"
+            )
+            .await,
+            0,
+            "started before any completion"
+        );
+        assert_eq!(
+            read(
+                &db,
+                "SELECT COALESCE(started_after_job_complete, -1) FROM turns WHERE id='unmarked'"
+            )
+            .await,
+            -1,
+            "not a delivery job"
+        );
+        assert_eq!(
+            read(
+                &db,
+                "SELECT COALESCE(started_after_job_complete, -1) FROM turns WHERE id='after'"
+            )
+            .await,
+            1,
+            "started after the job once completed"
+        );
+        assert_eq!(
+            read(
+                &db,
+                "SELECT COALESCE(first_completed_at, -1) FROM jobs WHERE id='delivery'"
+            )
+            .await,
+            5,
+            "the first completion stands through later transitions"
+        );
+        assert_eq!(
+            read(
+                &db,
+                "SELECT COALESCE(first_completed_at, -1) FROM jobs WHERE id='other'"
+            )
+            .await,
+            -1
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn activity_transitions_hint_after_commit_not_on_rollback() {
         let db = crate::storage::migrated_test_db("turn-activity-hint.db").await;

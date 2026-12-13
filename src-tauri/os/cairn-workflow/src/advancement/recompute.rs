@@ -715,6 +715,7 @@ impl NodeJobFacts {
         facts.turn_complete = matches!(self.turn.outcome_state, Some(TurnState::Complete));
         facts.turn_failed = matches!(self.turn.outcome_state, Some(TurnState::Failed));
         facts.long_running = false;
+        facts.delivery = false;
         facts
     }
 }
@@ -805,6 +806,7 @@ async fn node_job_facts(
         artifact_present: artifact.is_some(),
         output_abandoned,
         long_running,
+        delivery: crate::inputs::is_delivery_node(snapshot, node_id),
     };
     Ok(NodeJobFacts {
         facts,
@@ -952,6 +954,7 @@ async fn node_less_terminal_status_conn(
         artifact_present,
         output_abandoned: output_abandoned_fact(&cache, job_id).await?,
         long_running: false,
+        delivery: false,
     };
     Ok(settle_for_terminal_issue(derive_job_status(&facts)))
 }
@@ -2143,6 +2146,7 @@ pub async fn reduce_delegated_child_job_with_caller_gone_conn(
             artifact_present,
             output_abandoned,
             long_running: false,
+            delivery: false,
         }
     } else {
         JobFacts {
@@ -2158,6 +2162,7 @@ pub async fn reduce_delegated_child_job_with_caller_gone_conn(
             artifact_present,
             output_abandoned,
             long_running: false,
+            delivery: false,
         }
     };
     let derived = derive_job_status(&facts);
@@ -2993,6 +2998,7 @@ mod gate_tests {
                 artifact_present: true,
                 output_abandoned: false,
                 long_running: false,
+                delivery: false,
             };
             assert_eq!(derive_job_status(&facts), JobStatus::Running);
         }
@@ -3051,6 +3057,7 @@ mod gate_tests {
             artifact_present: false,
             output_abandoned: false,
             long_running: false,
+            delivery: false,
         };
         for (case, facts) in [
             ("complete", owed(true, false)),

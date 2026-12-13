@@ -471,6 +471,15 @@ pub const CONTEXT_REF_HANDLE: &str = "context-ref";
 pub const CONTEXT_OUT_HANDLE: &str = "context-out";
 pub const CONTEXT_SELF_HANDLE: &str = "context-self";
 
+/// The publication control port. A control edge leaving an agent by
+/// `publish` into a `pr` node's `control-in` makes that agent a delivery
+/// producer: the PR node is released by the agent's published `create-pr`
+/// artifact rather than by its job completing, so the PR opens mid-session and
+/// the agent keeps working. Its job then rests Idle between turns and completes
+/// only when its issue resolves. `control-out` keeps meaning completion. The
+/// wiring is checked at authoring time (`RecipeFile::publication_errors`).
+pub const PUBLISH_HANDLE: &str = "publish";
+
 /// Node position in the DAG editor
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodePosition {

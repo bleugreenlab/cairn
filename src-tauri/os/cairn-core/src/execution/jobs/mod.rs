@@ -98,8 +98,9 @@ pub(crate) use goal_intent::{goal_intent_for_job, goal_intent_for_run, record_go
 pub use goal_intent::{job_goal_state, set_job_goal_intent, GoalDisplay, GoalIntent, JobGoalState};
 pub(crate) use inputs::{
     find_downstream_artifact_schema_conn, find_downstream_artifact_schema_with_snapshot_conn,
-    is_long_running_node_conn, node_ships_a_pr_conn, resolve_ctx_self_schemas_conn,
-    resolve_ctx_self_schemas_with_snapshot, resolve_instruction_prompt_conn,
+    is_delivery_node_conn, is_long_running_node_conn, node_ships_a_pr_conn,
+    resolve_ctx_self_schemas_conn, resolve_ctx_self_schemas_with_snapshot,
+    resolve_instruction_prompt_conn,
 };
 pub(crate) use lifecycle::{
     continue_automatic_retry, continue_job_launch_locked_for_operator_compact,

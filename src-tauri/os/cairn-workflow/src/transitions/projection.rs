@@ -99,6 +99,11 @@ pub struct JobFacts {
     /// (non-terminal, resumable) instead of Complete, so it keeps taking wakes
     /// until the issue is closed. Sourced from `is_long_running_node`, not a flag.
     pub long_running: bool,
+    /// The node publishes its PR mid-session (`is_delivery_node`): writing its
+    /// output opens the PR without finishing the job, so a clean turn-end with
+    /// the output produced settles Idle, not Complete. The job completes when
+    /// its issue resolves, where the gatherer clears this fact.
+    pub delivery: bool,
 }
 
 impl JobFacts {
@@ -119,6 +124,7 @@ impl JobFacts {
             artifact_present: false,
             output_abandoned: false,
             long_running: false,
+            delivery: false,
         }
     }
 }
@@ -193,10 +199,15 @@ pub fn derive_job_status(facts: &JobFacts) -> JobStatus {
         if facts.long_running && !facts.requires_output {
             return JobStatus::Idle;
         }
-        return match facts.checkpoint {
-            CheckpointGate::ConfirmGate if !confirmed => JobStatus::Blocked,
-            _ => JobStatus::Complete,
-        };
+        if facts.checkpoint == CheckpointGate::ConfirmGate && !confirmed {
+            return JobStatus::Blocked;
+        }
+        // A delivery producer's output opened its PR; ending a turn after it is
+        // waiting on review, checks or the filer, not finishing.
+        if facts.delivery {
+            return JobStatus::Idle;
+        }
+        return JobStatus::Complete;
     }
 
     // 4. Cascade by derivation: an upstream control-dependency failure fails a
@@ -457,6 +468,47 @@ mod tests {
             artifact_present: false,
         };
         assert_eq!(derive_job_status(&f), JobStatus::Blocked);
+    }
+
+    #[test]
+    fn a_delivery_producer_rests_idle_after_publishing_and_blocks_before() {
+        // Published: the PR is open and the job waits, unfinished.
+        let published = facts! {
+            dag_ready: true,
+            turn_complete: true,
+            requires_output: true,
+            artifact_present: true,
+            resolution: Resolution::Confirmed,
+            delivery: true,
+        };
+        assert_eq!(derive_job_status(&published), JobStatus::Idle);
+        // A cut turn rests the same way; a live turn is Running.
+        let cut = JobFacts {
+            turn_complete: false,
+            turn_truncated: true,
+            ..published.clone()
+        };
+        assert_eq!(derive_job_status(&cut), JobStatus::Idle);
+        let live = JobFacts {
+            live_turn: true,
+            ..published.clone()
+        };
+        assert_eq!(derive_job_status(&live), JobStatus::Running);
+        // Not yet published: the missing-handoff gate still holds it.
+        let unpublished = JobFacts {
+            artifact_present: false,
+            ..published.clone()
+        };
+        assert_eq!(derive_job_status(&unpublished), JobStatus::Blocked);
+        // At a resolved issue the gatherer clears `delivery`: the work stands.
+        let resolved = JobFacts {
+            delivery: false,
+            ..published
+        };
+        assert_eq!(
+            settle_for_terminal_issue(derive_job_status(&resolved)),
+            JobStatus::Complete
+        );
     }
 
     #[test]

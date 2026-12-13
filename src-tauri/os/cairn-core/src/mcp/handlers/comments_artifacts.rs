@@ -153,6 +153,26 @@ async fn resolve_artifact_schema(
     .flatten()
 }
 
+/// Whether the node publishes its PR mid-session. A read failure degrades to
+/// `false`, the handoff contract every older snapshot keeps.
+async fn resolve_is_delivery(orch: &Orchestrator, node_id: &str, execution_id: &str) -> bool {
+    let node_id = node_id.to_string();
+    let execution_id = execution_id.to_string();
+    let Ok(db) = crate::execution::routing::owning_db_for_execution(&orch.db, &execution_id).await
+    else {
+        return false;
+    };
+    db.read(|conn| {
+        let node_id = node_id.clone();
+        let execution_id = execution_id.clone();
+        Box::pin(async move {
+            crate::execution::jobs::is_delivery_node_conn(conn, &node_id, &execution_id).await
+        })
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// Enumerate the node's `context-self` living-doc targets (name + schema) so a
 /// ctx-self write can be routed to its own schema. Empty for non-recipe jobs.
 async fn resolve_ctx_self_schemas(
@@ -195,6 +215,10 @@ pub struct ResolvedArtifactContract {
     pub terminal_has_schema: bool,
     /// Names of the `context-self` living docs this node declares.
     pub context_self_names: Vec<String>,
+    /// The node publishes its PR mid-session
+    /// ([`crate::execution::jobs::is_delivery_node`]): writing its terminal
+    /// artifact opens or updates the PR and never ends the turn.
+    pub delivery: bool,
     recipe_terminal: bool,
 }
 
@@ -312,7 +336,9 @@ pub async fn resolve_artifact_contract(
     let mut terminal_schema: Option<crate::models::OutputSchema> = None;
     let mut terminal_name: Option<String> = None;
     let mut self_targets: Vec<crate::models::OutputSchemaInfo> = Vec::new();
+    let mut delivery = false;
     if let (Some(node_id), Some(execution_id)) = (node_id.as_deref(), execution_id.as_deref()) {
+        delivery = resolve_is_delivery(orch, node_id, execution_id).await;
         if let Some(info) = resolve_artifact_schema(orch, node_id, execution_id).await {
             recipe_terminal = true;
             terminal_policy = info.confirm_policy;
@@ -360,6 +386,7 @@ pub async fn resolve_artifact_contract(
         terminal_name,
         terminal_has_schema,
         context_self_names,
+        delivery,
         recipe_terminal,
     }
 }
@@ -635,8 +662,10 @@ pub async fn write_artifact_change(
     };
 
     // Only a fresh create of the terminal (context-out) artifact arms the boundary
-    // interrupt; a ctx-self write never does.
+    // interrupt; a ctx-self write never does, and neither does a delivery
+    // producer's publication, which opens its PR mid-session.
     let should_arm_terminal_interrupt = !contract.is_ctx_self()
+        && !contract.delivery
         && should_arm_output_artifact_interrupt(
             is_patch,
             artifact_name,
@@ -1013,8 +1042,13 @@ pub async fn write_artifact_change(
     }
 
     let verb = if is_patch { "patched" } else { "wrote" };
+    let publication = if contract.delivery && is_create_pr_write {
+        publication_suffix(orch, &job_id, &stored.artifact_id).await
+    } else {
+        String::new()
+    };
     let summary = format!(
-        "Artifact {} ({}, type: {}, version {}){}{}{}{}",
+        "Artifact {} ({}, type: {}, version {}){}{}{}{}{}",
         verb,
         artifact_uri,
         stored.artifact_type,
@@ -1036,7 +1070,8 @@ pub async fn write_artifact_change(
         } else {
             String::new()
         },
-        terminal_handoff_suffix(should_arm_terminal_interrupt)
+        terminal_handoff_suffix(should_arm_terminal_interrupt),
+        publication
     );
     Ok(ArtifactWritten {
         summary: cairn_common::adjustment::with_summary(summary, &adjustments),
@@ -1289,6 +1324,55 @@ fn terminal_handoff_suffix(should_arm_terminal_interrupt: bool) -> &'static str 
     } else {
         ""
     }
+}
+
+/// What a delivery producer's `create-pr` write did, for its reply: the head
+/// it names, and that the turn goes on. The PR opens from this version through
+/// the recipe's PR node (or the existing PR is updated in place); the review
+/// and the filer's notice follow from that, so the agent needs no second act.
+async fn publication_suffix(orch: &Orchestrator, job_id: &str, artifact_id: &str) -> String {
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+        .await
+        .ok();
+    let (branch, captured, open_pr) = match &db {
+        Some(db) => (
+            crate::jobs::queries::get_job(db, job_id)
+                .await
+                .ok()
+                .and_then(|job| job.branch),
+            db.query_opt_text(
+                "SELECT written_at_commit FROM artifacts WHERE id = ?1",
+                (artifact_id.to_string(),),
+            )
+            .await
+            .ok()
+            .flatten(),
+            db.query_opt_text(
+                "SELECT COALESCE(github_pr_url, source_branch) FROM merge_requests
+                 WHERE job_id = ?1 AND status = 'open'
+                 ORDER BY opened_at DESC LIMIT 1",
+                (job_id.to_string(),),
+            )
+            .await
+            .ok()
+            .flatten(),
+        ),
+        None => (None, None, None),
+    };
+    let head = captured
+        .map(|sha| format!(" at `{}`", &sha[..sha.len().min(12)]))
+        .unwrap_or_default();
+    let branch = branch
+        .map(|branch| format!(" from `{branch}`{head}"))
+        .unwrap_or(head);
+    let pr = match open_pr {
+        Some(url) => format!("updates the open PR ({url}) in place"),
+        None => "opens your PR through this recipe's PR step; `cairn:~` shows it once it is open"
+            .to_string(),
+    };
+    format!(
+        "\nPublication requested{branch}: this {pr}. Your turn and session go on: keep working, or end the turn to wait for review and check feedback, which wakes this same session. Write `create-pr` again only when the committed head or the PR prose changes."
+    )
 }
 
 fn output_artifact_name_matches(artifact_name: Option<&str>, required_name: Option<&str>) -> bool {

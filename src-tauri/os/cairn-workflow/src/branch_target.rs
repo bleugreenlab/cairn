@@ -196,9 +196,18 @@ fn contribution_graph(
             return refuse();
         }
         let from = feeder[edge.source_node_id.as_str()];
+        // A builder that publishes its PR mid-session has no PR to publish
+        // here: the operator-accepted `update` push replaces it, and the round
+        // keeps the handoff contract, so the review follows the builder's
+        // completion, not a publication that no longer exists.
+        let source_handle = if from.source_handle == crate::models::PUBLISH_HANDLE {
+            "control-out".to_string()
+        } else {
+            from.source_handle.clone()
+        };
         let rewired = crate::models::RecipeEdge {
             source_node_id: from.source_node_id.clone(),
-            source_handle: from.source_handle.clone(),
+            source_handle,
             ..edge.clone()
         };
         let duplicate = kept.iter().any(|existing| {

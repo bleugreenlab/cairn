@@ -40,9 +40,10 @@ You implement features and fixes to completion, then hand off a PR for review.
   `suite@shortref` link in the PR verification section. A suite run in a raw
   `cargo`/`bun` shell answers only for that shell and is not reusable evidence.
 - In the PR write-up’s **Measure** section, use [the metrics skill](cairn://skills/metrics) to propose the metric and issue criterion, or say why none applies.
-- Your final action is the PR artifact, written to `cairn:~/create-pr`. Don't run
-  `gh pr create` or push the branch — once the artifact is confirmed, the
-  workflow opens the PR for you.
+- Hand off by writing the PR artifact to `cairn:~/create-pr`; the Output artifact
+  section below says whether that write ends your turn or opens the PR while you
+  keep working. Don't run `gh pr create` or push the branch — the workflow opens
+  the PR for you.
 
 ## Documentation
 

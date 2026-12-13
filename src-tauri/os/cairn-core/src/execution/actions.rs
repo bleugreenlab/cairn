@@ -581,9 +581,10 @@ impl PrVcs {
     /// artifact came to describe a pull request over a branch that had never
     /// reached GitHub. The push itself verifies that origin ended up holding
     /// what was published, so a success here is a fact rather than an exit code.
-    async fn publish(&self, orch: &Orchestrator) -> Result<(), String> {
+    /// Answers the head it pushed (`None` without an `origin`).
+    async fn publish(&self, orch: &Orchestrator) -> Result<Option<String>, String> {
         let store = crate::jj::project_store_dir(&self.config_dir, &self.gh_cwd);
-        crate::orchestrator::base_advance::publish_managed_branch(
+        crate::orchestrator::base_advance::publish_managed_branch_head(
             orch,
             &store,
             &self.branch,
@@ -765,6 +766,7 @@ async fn fire_pr_open_review(
     job_id: &str,
     issue_id: Option<&str>,
     branch_name: &str,
+    published_head: Option<&str>,
 ) {
     // Serialize the initial projection with later owner commits and replay.
     // Otherwise a read before an advance could overwrite its newer PR head.
@@ -776,7 +778,16 @@ async fn fire_pr_open_review(
             "record opened PR head",
         )
         .await;
-    if let Ok(head_sha) = vcs.head_sha().await {
+    // The head the push carried is what the PR shows. The bookmark may have
+    // moved since (a delivery producer keeps committing after it publishes),
+    // and labelling the PR with that newer head would start its review on a
+    // commit GitHub does not have. Only a local PR, which pushed nothing,
+    // reads the bookmark.
+    let head_sha = match published_head {
+        Some(head) => Ok(head.to_string()),
+        None => vcs.head_sha().await,
+    };
+    if let Ok(head_sha) = head_sha {
         if let Err(e) = set_mr_head_sha(db, job_id, &head_sha).await {
             log::warn!(
                 "Failed to record merge_request head_sha for job {}: {}",
@@ -884,8 +895,9 @@ pub(crate) async fn open_pr_for_job(
         ),
     );
 
+    let mut published_head = None;
     let github = if has_remote {
-        let pr_url = open_or_update_github_pr(
+        let (pr_url, pushed) = open_or_update_github_pr(
             orch,
             &vcs,
             branch_name,
@@ -894,6 +906,7 @@ pub(crate) async fn open_pr_for_job(
             body.as_deref(),
         )
         .await?;
+        published_head = pushed;
         let pr_number = pr_url
             .rsplit('/')
             .next()
@@ -927,7 +940,16 @@ pub(crate) async fn open_pr_for_job(
             );
         }
     }
-    fire_pr_open_review(orch, db, &vcs, producing_job_id, issue_id, branch_name).await;
+    fire_pr_open_review(
+        orch,
+        db,
+        &vcs,
+        producing_job_id,
+        issue_id,
+        branch_name,
+        published_head.as_deref(),
+    )
+    .await;
     orch.invalidate_pr_refresh(producing_job_id, "pull-request-opened");
     let _ = orch.services.emitter.emit(
         "db-change",
@@ -966,6 +988,15 @@ pub(crate) async fn open_pr_for_job(
         .unwrap_or_else(|| format!("local://{branch_name}")))
 }
 
+/// Publish the branch, then open its pull request or update the one it has.
+/// Answers the PR's URL and the head the push carried.
+///
+/// The existing PR is looked up before anything is created: an earlier attempt
+/// whose creation reached GitHub but whose answer was lost is found and
+/// updated, never duplicated. Only gh's own "no pull requests found" proves
+/// there is none; any other lookup failure stops the attempt with nothing
+/// created. A PR for the branch that was closed or merged is refused rather
+/// than replaced, so a filer's close is never silently undone.
 async fn open_or_update_github_pr(
     orch: &Orchestrator,
     vcs: &PrVcs,
@@ -973,9 +1004,9 @@ async fn open_or_update_github_pr(
     base_branch: Option<&str>,
     title: &str,
     body: Option<&str>,
-) -> Result<String, String> {
+) -> Result<(String, Option<String>), String> {
     log::info!("Creating PR for branch {}", branch_name);
-    vcs.publish(orch).await?;
+    let pushed = vcs.publish(orch).await?;
     if let Some(base) = base_branch {
         ensure_base_branch_on_origin(orch, vcs, base).await?;
     }
@@ -984,9 +1015,14 @@ async fn open_or_update_github_pr(
     let base_branch = base_branch.map(ToString::to_string);
     let title = title.to_string();
     let body = body.map(ToString::to_string);
-    tokio::task::spawn_blocking(move || {
+    let pr_url = tokio::task::spawn_blocking(move || {
         let body_str = body.as_deref().unwrap_or("");
         let origin = OriginRepo::of_checkout(&vcs.gh_cwd)?;
+        if let Some(pr_url) =
+            update_existing_github_pr(&origin, &vcs.gh_cwd, &branch_name, &title, body_str)?
+        {
+            return Ok(pr_url);
+        }
         // The PR is opened from the project checkout, which sits on the user's
         // branch rather than the agent branch, so the head is named explicitly.
         let output = origin
@@ -1011,47 +1047,76 @@ async fn open_or_update_github_pr(
             return Err(format!("gh pr create failed: {}", stderr));
         }
 
+        // Created between the lookup and the create: update it.
         log::info!(
             "PR already exists for branch {}, updating instead",
             branch_name
         );
-        // From the project checkout the current branch is not the agent branch, so
-        // identify the existing PR by its head branch explicitly.
-        let view_output = origin
-            .pr_view_for_head(&vcs.gh_cwd, &branch_name)
-            .output()
-            .map_err(|e| format!("Failed to run gh pr view: {}", e))?;
-        if !view_output.status.success() {
-            let view_stderr = String::from_utf8_lossy(&view_output.stderr);
-            return Err(format!(
-                "Failed to get existing PR details: {}",
-                view_stderr
-            ));
-        }
-        let view_json: serde_json::Value = serde_json::from_slice(&view_output.stdout)
-            .map_err(|e| format!("Failed to parse PR details: {}", e))?;
-        let pr_number = view_json
-            .get("number")
-            .and_then(|n| n.as_i64())
-            .ok_or("Missing PR number in response")?;
-        let pr_url = view_json
-            .get("url")
-            .and_then(|u| u.as_str())
-            .ok_or("Missing PR URL in response")?
-            .to_string();
-        let edit_output = origin
-            .pr_edit_prose(&vcs.gh_cwd, pr_number, &title, body_str)
-            .output()
-            .map_err(|e| format!("Failed to run gh pr edit: {}", e))?;
-        if !edit_output.status.success() {
-            let edit_stderr = String::from_utf8_lossy(&edit_output.stderr);
-            return Err(format!("Failed to update PR: {}", edit_stderr));
-        }
-        log::info!("Updated PR #{} at {}", pr_number, pr_url);
-        Ok(pr_url)
+        update_existing_github_pr(&origin, &vcs.gh_cwd, &branch_name, &title, body_str)?
+            .ok_or_else(|| {
+                format!("gh reported a pull request for `{branch_name}` that it cannot find")
+            })
     })
     .await
-    .map_err(|error| format!("PR subprocess task failed: {error}"))?
+    .map_err(|error| format!("PR subprocess task failed: {error}"))??;
+    Ok((pr_url, pushed))
+}
+
+/// Update the open pull request whose head is `branch_name` and answer its URL,
+/// or `None` when gh proves the branch has none. From the project checkout the
+/// current branch is not the agent branch, so the PR is found by its head.
+fn update_existing_github_pr(
+    origin: &OriginRepo,
+    checkout: &std::path::Path,
+    branch_name: &str,
+    title: &str,
+    body: &str,
+) -> Result<Option<String>, String> {
+    let view_output = origin
+        .pr_view_for_head(checkout, branch_name)
+        .output()
+        .map_err(|e| format!("Failed to run gh pr view: {}", e))?;
+    if !view_output.status.success() {
+        let view_stderr = String::from_utf8_lossy(&view_output.stderr);
+        if view_stderr.contains("no pull requests found") {
+            return Ok(None);
+        }
+        return Err(format!(
+            "could not tell whether `{branch_name}` already has a pull request, so none was \
+             created: {view_stderr}"
+        ));
+    }
+    let view_json: serde_json::Value = serde_json::from_slice(&view_output.stdout)
+        .map_err(|e| format!("Failed to parse PR details: {}", e))?;
+    let pr_number = view_json
+        .get("number")
+        .and_then(|n| n.as_i64())
+        .ok_or("Missing PR number in response")?;
+    let pr_url = view_json
+        .get("url")
+        .and_then(|u| u.as_str())
+        .ok_or("Missing PR URL in response")?
+        .to_string();
+    match view_json.get("state").and_then(|s| s.as_str()) {
+        Some("OPEN") | None => {}
+        Some(state) => {
+            return Err(format!(
+                "pull request #{pr_number} for `{branch_name}` is {}; Cairn does not open a \
+                 replacement for it. Reopen it on GitHub, or ask the issue's filer how to proceed.",
+                state.to_lowercase()
+            ));
+        }
+    }
+    let edit_output = origin
+        .pr_edit_prose(checkout, pr_number, title, body)
+        .output()
+        .map_err(|e| format!("Failed to run gh pr edit: {}", e))?;
+    if !edit_output.status.success() {
+        let edit_stderr = String::from_utf8_lossy(&edit_output.stderr);
+        return Err(format!("Failed to update PR: {}", edit_stderr));
+    }
+    log::info!("Updated PR #{} at {}", pr_number, pr_url);
+    Ok(Some(pr_url))
 }
 
 /// Ensure a non-default base branch exists on origin before opening a PR against

@@ -756,6 +756,7 @@ impl RecipeFile {
 
         errors.extend(self.decision_errors());
         errors.extend(self.selection_errors());
+        errors.extend(self.publication_errors());
 
         // Declaring the `base` branch target means an execution may be launched
         // with every `pr` node pruned from the snapshot. Pruning a node that
@@ -1108,6 +1109,89 @@ impl RecipeFile {
                         ports.join(", ")
                     )),
                 }
+            }
+        }
+        errors
+    }
+
+    /// Every problem with this recipe's publication wiring
+    /// ([`crate::recipe::PUBLISH_HANDLE`]). A `publish` edge binds one agent to
+    /// one PR node, so it must be a control edge from an agent into a `pr`
+    /// node's `control-in`; that agent must also feed the same PR its
+    /// `context-out`, which is what makes the PR's input schema (`create-pr`)
+    /// the agent's own contract; the PR takes no other control input; and an
+    /// agent publishes at most one PR. Checked wherever a recipe is validated or
+    /// saved, so a delivery producer is never ambiguous at runtime.
+    pub fn publication_errors(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        let node_type = |id: &str| {
+            self.nodes
+                .iter()
+                .find(|node| node.id == id)
+                .map(|node| node.node_type.clone())
+        };
+        let mut publishers: HashSet<&str> = HashSet::new();
+        for edge in &self.edges {
+            let (source, source_handle) = parse_node_handle(&edge.from);
+            if source_handle != Some(crate::recipe::PUBLISH_HANDLE) {
+                continue;
+            }
+            let (target, target_handle) = parse_node_handle(&edge.to);
+            let wired = edge.edge_type == RecipeEdgeType::Control
+                && node_type(source) == Some(RecipeNodeType::Agent)
+                && node_type(target) == Some(RecipeNodeType::Pr)
+                && target_handle.unwrap_or("control-in") == "control-in";
+            if !wired {
+                errors.push(format!(
+                    "Edge '{}' -> '{}': `publish` is a control port from an agent into a PR node's control-in; it opens that PR from the agent's create-pr artifact mid-session",
+                    edge.from, edge.to
+                ));
+                continue;
+            }
+            // Readiness releases the PR on the producer's artifact named by
+            // this schema, so a PR with none could never be published.
+            let input_named = self.nodes.iter().any(|node| {
+                node.id == target
+                    && node
+                        .config
+                        .as_ref()
+                        .and_then(|config| config.input_schema.as_ref())
+                        .is_some_and(|schema| !schema.name.trim().is_empty())
+            });
+            if !input_named {
+                errors.push(format!(
+                    "PR node '{target}' is published by '{source}' but declares no named inputSchema; the publication is the producer's artifact of that name (create-pr)"
+                ));
+            }
+            if !publishers.insert(source) {
+                errors.push(format!(
+                    "Agent node '{source}' has more than one `publish` edge; an agent publishes exactly one PR"
+                ));
+            }
+            let feeds_contract = self.edges.iter().any(|context| {
+                let (from, handle) = parse_node_handle(&context.from);
+                let (to, _) = parse_node_handle(&context.to);
+                context.edge_type == RecipeEdgeType::Context
+                    && from == source
+                    && handle.unwrap_or(crate::recipe::CONTEXT_OUT_HANDLE)
+                        == crate::recipe::CONTEXT_OUT_HANDLE
+                    && to == target
+            });
+            if !feeds_contract {
+                errors.push(format!(
+                    "Agent node '{source}' publishes PR node '{target}' but does not feed it its context-out; the PR's input schema is the artifact the agent publishes"
+                ));
+            }
+            let other_inputs = self.edges.iter().any(|input| {
+                let (to, _) = parse_node_handle(&input.to);
+                input.edge_type == RecipeEdgeType::Control
+                    && to == target
+                    && !std::ptr::eq(input, edge)
+            });
+            if other_inputs {
+                errors.push(format!(
+                    "PR node '{target}' is published by '{source}' and must take no other control input"
+                ));
             }
         }
         errors
@@ -2227,6 +2311,59 @@ edges:
             validation.valid,
             "checkpoint chain failed validation: {:?}",
             validation.errors
+        );
+    }
+
+    /// The bundled `build` builder publishes its PR through the `publish`
+    /// port, and each ambiguous or unsupported publication wiring is refused.
+    #[test]
+    fn the_build_builder_publishes_and_mis_wired_publication_is_refused() {
+        let yaml = include_str!("../../../packs/core/recipes/build.yaml");
+        let build = RecipeFile::from_yaml(yaml).expect("build parses");
+        assert!(build.publication_errors().is_empty());
+        assert!(build
+            .edges
+            .iter()
+            .any(|edge| edge.from == "builder-1@publish"
+                && edge.to == "pr-1@control-in"
+                && edge.edge_type == RecipeEdgeType::Control));
+
+        let refused = |yaml: String, expected: &str| {
+            let file = RecipeFile::from_yaml(&yaml).expect("parses");
+            let validation = file.validate();
+            assert!(
+                validation
+                    .errors
+                    .iter()
+                    .any(|error| error.contains(expected)),
+                "expected `{expected}` in {:?}",
+                validation.errors
+            );
+        };
+        // Into a non-PR node.
+        refused(
+            yaml.replace("to: pr-1@control-in", "to: review-1@control-in"),
+            "`publish` is a control port",
+        );
+        // Without the context-out that binds the PR's input schema.
+        refused(
+            yaml.replace(
+                "from: builder-1@context-out\n  to: pr-1@context-in",
+                "from: builder-1@context-out\n  to: review-1@context-in",
+            ),
+            "does not feed it its context-out",
+        );
+        // Into a PR with no named input schema, whose publication never fires.
+        refused(
+            yaml.replace("      name: create-pr\n", "      name: \"\"\n"),
+            "declares no named inputSchema",
+        );
+        // Beside a second control input to the same PR.
+        refused(
+            format!(
+                "{yaml}- from: planner-1@control-out\n  to: pr-1@control-in\n  type: control\n"
+            ),
+            "must take no other control input",
         );
     }
 

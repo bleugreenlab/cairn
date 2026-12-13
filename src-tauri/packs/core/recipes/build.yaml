@@ -98,7 +98,7 @@ edges:
 - from: plan-1@context-out
   to: builder-1@context-in
   type: context
-- from: builder-1@control-out
+- from: builder-1@publish
   to: pr-1@control-in
   type: control
 - from: builder-1@context-out
