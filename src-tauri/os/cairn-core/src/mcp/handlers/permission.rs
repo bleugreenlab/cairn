@@ -7223,11 +7223,13 @@ pub(crate) mod tests {
                 "store_tool_result_event_with_turn",
                 2,
             ),
-            // Both go through the renderer in the function they call.
+            // These go through the renderer in the function they call: a
+            // settled batch's results, a message's release of a parked task
+            // wait, and an answered plan.
             (
                 "execution/delegation/runtime/resume.rs",
                 "store_blocking_write_result_with_resolution",
-                1,
+                2,
             ),
             (
                 "mcp/handlers/planning.rs",

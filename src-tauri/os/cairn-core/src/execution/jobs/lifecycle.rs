@@ -3378,6 +3378,36 @@ pub(crate) fn continue_job_launch_locked_for_recovery<'a>(
     })
 }
 
+/// Continue a job whose parked task wait a steered message set aside, while
+/// its caller holds this job's launch lock. The caller released the wait and
+/// answered its spawning calls under the same guard, so no other launch can
+/// start the successor without that answer or the goal's release. A released
+/// task wait is never a dormant thread's, which the caller checks before it
+/// takes the lock.
+pub(crate) fn continue_job_launch_locked_for_set_aside<'a>(
+    orch: &Orchestrator,
+    job_id: &str,
+    message: &str,
+    prompt_resume: ResumeContext,
+    launch_guard: std::sync::MutexGuard<'a, ()>,
+) -> Result<Run, String> {
+    continue_job_launch_locked(
+        WakeCause::Addressed,
+        orch,
+        job_id,
+        Some(message),
+        None,
+        Some(prompt_resume),
+        ContinuationIntent::Normal,
+        ResumeTrace {
+            id: &ids::mint_child(job_id),
+            started: std::time::Instant::now(),
+        },
+        Some(launch_guard),
+    )
+    .map(|launch| launch.run)
+}
+
 #[derive(Debug)]
 pub(crate) enum RecoveryContinuation {
     Started { run: Run, turn_id: String },

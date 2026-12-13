@@ -1290,11 +1290,14 @@ pub(crate) fn detach_answer_text(handle: &str, reason: &str) -> String {
     )
 }
 
-/// What a call answers with when an escalated message from `from` steered it
-/// while its batch ran (tenet 1439): the turn reads the message next.
+/// What a call answers with when a steered message from `from` (an agent's
+/// home, the operator, or `system`) set it aside while its batch ran (tenet
+/// 1439): the turn reads the message next. One sentence each says that the
+/// work is still running, where its result arrives, and that running it again
+/// would duplicate it.
 pub(crate) fn steered_answer_text(handle: &str, from: &str) -> String {
     format!(
-        "This batch is still running. This call answered early so an escalated message from {from} could reach you; it follows this result. Nothing was cancelled. When the batch settles, Cairn delivers its result to this job as a notice, and `{handle}` shows where it stands and its whole lifecycle. Do not re-run it; cancel it there if the message means you no longer need it."
+        "This batch is still running: this call answered early so a message from {from} could reach you, and that message follows this result. Its result arrives in this job as a notice when the batch settles, and `{handle}` shows where it stands now. Running it again would start the same work a second time beside this one; if the message means you no longer need it, cancel it at `{handle}`."
     )
 }
 
@@ -1302,7 +1305,7 @@ pub(crate) fn steered_answer_text(handle: &str, from: &str) -> String {
 /// in the queue rather than running.
 pub(crate) fn steered_unplaced_answer_text(handle: &str, from: &str, waiting: &str) -> String {
     format!(
-        "This batch has not started yet: it is {waiting}. This call answered early so an escalated message from {from} could reach you; it follows this result. Nothing was cancelled, and the batch keeps its place in the queue. When it settles, Cairn delivers its result to this job as a notice, and `{handle}` shows where it stands and its whole lifecycle. Do not re-run it; cancel it there if the message means you no longer need it."
+        "This batch has not started yet: it is {waiting} and keeps its place in the queue, and this call answered early so a message from {from} could reach you; that message follows this result. Its result arrives in this job as a notice when the batch settles, and `{handle}` shows where it stands now. Running it again would start the same work a second time beside this one; if the message means you no longer need it, cancel it at `{handle}`."
     )
 }
 

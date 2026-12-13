@@ -104,8 +104,8 @@ pub(crate) use inputs::{
 };
 pub(crate) use lifecycle::{
     continue_automatic_retry, continue_job_launch_locked_for_operator_compact,
-    continue_job_launch_locked_for_recovery, resume_held_continuation, OperatorBoundary,
-    RecoveryContinuation,
+    continue_job_launch_locked_for_recovery, continue_job_launch_locked_for_set_aside,
+    resume_held_continuation, OperatorBoundary, RecoveryContinuation,
 };
 // The branch-mode coordinate decision. Production reaches it only through
 // `prepare_job`; the delegation edge's regression imports it to run the mode it

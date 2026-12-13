@@ -675,6 +675,7 @@ pub(crate) fn note_wake(job_id: &str, outcome: &Result<NudgeOutcome, String>) {
             Ok(NudgeOutcome::Steered { .. }) => "steered",
             Ok(NudgeOutcome::Resumed) => "resume_dispatched",
             Ok(NudgeOutcome::SupersededWait { .. }) => "superseded_wait",
+            Ok(NudgeOutcome::SetAsideTasks { .. }) => "set_aside_tasks",
             Ok(NudgeOutcome::Held(_)) => "held",
             Ok(NudgeOutcome::Declined(_)) => "declined",
             Err(_) => "failed",
@@ -684,7 +685,8 @@ pub(crate) fn note_wake(job_id: &str, outcome: &Result<NudgeOutcome, String>) {
             outcome,
             Ok(NudgeOutcome::Resumed
                 | NudgeOutcome::Interrupted
-                | NudgeOutcome::SupersededWait { .. })
+                | NudgeOutcome::SupersededWait { .. }
+                | NudgeOutcome::SetAsideTasks { .. })
         ) {
             state.resume_requested_jobs.insert(job_id.to_string());
         }

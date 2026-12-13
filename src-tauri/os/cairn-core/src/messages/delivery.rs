@@ -383,10 +383,11 @@ pub(crate) fn head_turn_active_sync(db: &LocalDb, job_id: &str) -> bool {
 
 /// These yielded turns have an owner for their resumption: the agent's own
 /// pending work, or a provider-capacity hold whose reset time owns it. An
-/// external push does not resolve that wait, with one exception: an escalated
-/// direct message ends a pure `waitFor` park through the park's own resolution
-/// path (see [`nudge_for_direct_message`]). Explicit operator continuation
-/// remains authoritative.
+/// external push does not resolve that wait, with one exception: a steered
+/// message sets aside a park on work that runs on by itself (`waitFor` calls,
+/// `run` batches, sub-agent tasks) through that park's own release path (see
+/// [`nudge_job_for_urgency`]). Explicit operator continuation remains
+/// authoritative.
 ///
 /// A sub-agent task/batch wait or a dependency wait yields `dependency_wait`,
 /// the agent's own open question/prompt yields `user_input`, its own pending
@@ -441,10 +442,11 @@ pub(crate) enum HeadTurn {
     /// is decided, the wait fires), draining anything queued for it then. Two
     /// consequences follow. It must NOT be woken by an external attention push,
     /// even a `wake`/`interrupt` one (`docs/attention-redesign.md` — "Wakeable vs
-    /// self-suspended"; CAIRN-1876). The one exception is an escalated direct
-    /// message to a pure `waitFor` park, which ends the wait through its owner's
-    /// resolution path rather than resuming around it
-    /// ([`crate::mcp::handlers::durable_suspend::supersede_timed_waits`]). And
+    /// self-suspended"; CAIRN-1876). The one exception is a steered message to
+    /// a park on work that runs on by itself, which sets the park aside through
+    /// its owner's release path rather than resuming around it
+    /// ([`crate::mcp::handlers::durable_suspend::steer_parked_waits`],
+    /// [`crate::execution::delegation::runtime::release_task_wait_for_message`]). And
     /// the review-check settle probe yields to this work within its bounded
     /// ceiling instead of treating a yielded turn as quiet.
     SelfSuspended,
@@ -545,7 +547,7 @@ pub enum Hold {
     Wait {
         /// Each parked call's label, such as `waitFor: duration` or `run: cargo test`.
         labels: Vec<String>,
-        /// Whether an escalated message would end these waits now.
+        /// Whether a steered message would end these waits now.
         supersedable: bool,
         /// When a call resolves at the latest, where something says (a
         /// recovering terminal's deadline); each is a full sentence.
@@ -654,7 +656,7 @@ impl Hold {
                 since,
                 bound,
             } => format!(
-                "it is parked on its own {}{}; it reads this when that wait resolves or the operator resumes it, and a message sent with escalate:true wakes it now, leaving any batch it waits on running{}",
+                "it is parked on its own {}{}; it reads this when that wait resolves or the operator resumes it, and a steered message reaches it now, leaving any batch it waits on running{}",
                 Self::calls(labels),
                 Self::wait_timing_clause(*since, *bound, labels.len() > 1),
                 Self::notes(notes)
@@ -672,11 +674,11 @@ impl Hold {
                 Self::notes(notes)
             ),
             Hold::Tasks { pending } if *pending > 0 => format!(
-                "it is waiting on {pending} sub-agent task{} of its own; it reads this when they return or the operator resumes it",
+                "it is waiting on {pending} sub-agent task{} of its own; it reads this when they return or the operator resumes it, and a steered message reaches it now, leaving the tasks running",
                 if *pending == 1 { "" } else { "s" }
             ),
             Hold::Tasks { .. } => {
-                "it is waiting on its own dependencies; it reads this when they resolve or the operator resumes it".into()
+                "it is waiting on its own dependencies; it reads this when they resolve or the operator resumes it, and a steered message reaches it now, leaving them running".into()
             }
             Hold::Question => {
                 "it is waiting for the operator to answer its question; it reads this once the question is answered".into()
@@ -912,13 +914,17 @@ pub async fn describe_hold(db: &LocalDb, job_id: &str) -> Option<Hold> {
                 bound: waits.bound,
             }
         }
+        // The anchor turn's own batch: a background batch, or an earlier
+        // turn's, is not what this park waits on.
         TurnYieldReason::DependencyWait => Hold::Tasks {
             pending: db
                 .query_one(
                     "SELECT COUNT(*) FROM delegated_packets
                      WHERE parent_job_id = ?1
-                       AND status NOT IN ('completed', 'failed', 'cancelled')",
-                    params![job_id],
+                       AND status NOT IN ('completed', 'failed', 'cancelled')
+                       AND parent_turn_id = ?2
+                       AND COALESCE(json_extract(spec, '$.background'), 0) = 0",
+                    params![job_id, row.id.as_str()],
                     |row| row.i64(0),
                 )
                 .await
@@ -1539,9 +1545,9 @@ fn collect_pending_for_flush(db: &LocalDb, run_id: &str) -> Result<PendingFlush,
     // one. The push stays queued (undelivered) and rides along on the agent's
     // own-work-resolution resume, which drains the queue then. Direct messages
     // are `direct:` pushes and are held the same way. The one exception is taken
-    // before this gate, in `nudge_for_direct_message`: an escalated direct to a
-    // pure `waitFor` park ends the wait through the park's own resolution path,
-    // never by resuming around it. A queued operator message is counted above
+    // before this gate, in `nudge_job_for_urgency`: a steered message to a park
+    // on work that runs on by itself sets the park aside through its own release
+    // path, never by resuming around it. A queued operator message is counted above
     // without this check, because the operator stays authoritative.
     // (docs/attention-redesign.md — "Wakeable vs self-suspended".)
     let self_suspended = head_turn_sync(db, &job_id).is_self_suspended();
@@ -1750,11 +1756,16 @@ fn flush_on_idle(orch: &Orchestrator, run_id: &str) -> Result<FlushOutcome, Stri
     Ok(FlushOutcome::Resumed)
 }
 
-/// Which direct message is waking a job, so a wait it ends can say so.
+/// The steered message reaching a job (tenet 1439): an operator's composer
+/// message, or a direct message from an agent, a thread or the system, sent at
+/// `steer` or `interrupt`. A call or wait it sets aside names it.
 #[derive(Debug, Clone)]
-pub struct DirectMessageRef {
-    /// The sender's node URI, or its name when it has none.
+pub struct MessageRef {
+    /// The sender's node URI when it is an agent, else its name (`system`,
+    /// `the operator`).
     pub(crate) from: String,
+    /// The message's row: a `messages` id for a direct message, a
+    /// `queued_messages` id for an operator's composer message.
     pub(crate) message_id: String,
 }
 
@@ -1786,33 +1797,41 @@ pub enum NudgeOutcome {
     QueuedForActiveTurn,
     /// The job's active turn was stopped, and it resumes with the content.
     Interrupted,
-    /// Content at `interrupt` reached a turn in the middle of its own calls
+    /// A steered message reached a turn in the middle of its own calls
     /// (`calls`, by tool name or wait label). It is delivered at the turn's
-    /// next tool boundary, once they have returned. For an escalated direct
-    /// message, each open `run` call whose batch is bound for a machine,
-    /// queued or running, was answered early with its batch's handle;
-    /// `detached` holds those batches' addresses, and each carries on where it
-    /// was and reports to the job as a notice. `kept` names each open `run`
-    /// call that could not be answered early and why. Every other call returns
-    /// in its own time, and a call that parks instead is steered when its park
-    /// lands. Nothing was cancelled.
+    /// next tool boundary. Each open `run` call whose batch can run on
+    /// detached was answered early with its batch's handle; `detached` holds
+    /// those batches' addresses, and each carries on where it was and reports
+    /// to the job as a notice. `ended_waits` names each inline `waitFor` that
+    /// ended, and `set_aside_tasks` each sub-agent task whose call stopped
+    /// waiting on it while it runs on and reports by notice. `kept` names each
+    /// open `run` call that could not be answered early and why. Every other
+    /// call returns in its own time, and a call that parks instead is steered
+    /// when its park lands. Nothing was cancelled.
     Steered {
         calls: Vec<String>,
         detached: Vec<String>,
         kept: Vec<UnsteeredCall>,
+        ended_waits: Vec<String>,
+        set_aside_tasks: Vec<String>,
     },
     /// A continuation was dispatched; it takes the content as it starts.
     Resumed,
-    /// An escalated direct message ended the job's `waitFor` park, and it is
-    /// resuming through that wait's resolution.
+    /// A steered message ended the job's park on its own `waitFor` calls and
+    /// `run` batches, and it is resuming through that park's resolution. Each
+    /// batch runs on detached.
     SupersededWait { labels: Vec<String> },
+    /// A steered message released the job's park on its sub-agent tasks
+    /// (`tasks`, by address). They run on, their results reach it as a notice,
+    /// and it is resuming with the message.
+    SetAsideTasks { tasks: Vec<String> },
     /// The job is suspended on its own work, which holds the content.
     Held(Hold),
     /// The job was not resumed for some other reason, named in the sentence.
     Declined(String),
 }
 
-/// An open `run` call an escalated message could not answer early, as its
+/// An open `run` call a steered message could not answer early, as its
 /// sender is told: which call, why, and how long it has waited.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsteeredCall {
@@ -1845,70 +1864,58 @@ impl UnsteeredCall {
     }
 }
 
-/// Nudge a job after a pending row has been durably persisted according to the
-/// delivery urgency ladder. Passive never wakes. Queue/steer wake idle jobs.
-/// Interrupt on an active recipient steers (tenet 1439): a turn in a tool call
-/// is left to read the row at that call's return, and a turn that is only
-/// generating is interrupted without cancelling any of its work
-/// ([`crate::orchestrator::lifecycle::interrupt_turn_for_message`]), after which
-/// the normal idle flush claims the already-persisted row and resumes exactly
-/// once. Idle interrupt recipients still resume immediately. A self-suspended
-/// recipient is held, and the outcome says what holds it.
+impl NudgeOutcome {
+    /// A turn in the middle of `calls` that a message reaches at their return,
+    /// with nothing set aside.
+    fn steered_nothing(calls: Vec<String>) -> Self {
+        Self::Steered {
+            calls,
+            detached: Vec::new(),
+            kept: Vec::new(),
+            ended_waits: Vec::new(),
+            set_aside_tasks: Vec::new(),
+        }
+    }
+}
+
+/// Nudge a job after a pending row has been durably persisted, by the delivery
+/// urgency ladder. Passive never wakes; queue, steer and interrupt wake an idle
+/// job.
+///
+/// At `steer` or `interrupt`, a steered message waiting for the job
+/// ([`waiting_steered_message`]) sets aside what its turn waits on that runs on
+/// by itself, and cancels none of it (tenet 1439):
+///
+/// - A turn in the middle of its calls: each open `run` call whose batch can
+///   run on detached answers now with its `cairn:~/batches/<id>` handle, and
+///   each inline `waitFor` or sub-agent task wait ends
+///   ([`crate::mcp::handlers::run::steer_open_calls`]). The message is read at
+///   the tool boundary that follows.
+/// - A turn parked on its own `waitFor` calls and `run` batches resumes with
+///   the message ([`crate::mcp::handlers::durable_suspend::steer_parked_waits`]),
+///   and one parked on its sub-agent tasks is released while they run on
+///   ([`crate::execution::delegation::runtime::release_task_wait_for_message`]).
+///   A turn that parks after the message arrived is steered once its park
+///   lands ([`steer_park_for_waiting_message`]).
+///
+/// Set-aside work reports to the job as a notice when it ends. A wake with no
+/// message row behind it (a batch's notice, a task's result, a check verdict)
+/// is the agent's own work reporting and sets nothing aside. `interrupt` adds
+/// one thing: a turn that is only generating is interrupted
+/// ([`crate::orchestrator::lifecycle::interrupt_turn_for_message`]), which
+/// cancels none of its work, where at `steer` it reads the message at its next
+/// tool boundary. Every other self-suspension holds, and the outcome says what
+/// holds it. The operator's Stop does not come through here.
+///
+/// Every wake request passes through here; its outcome is reported to the
+/// merge attempt whose task requested it, if any
+/// (`pr_data::actions::merge_metrics`).
 pub fn nudge_job_for_urgency(
     orch: &Orchestrator,
     job_id: &str,
     urgency: DeliveryUrgency,
 ) -> Result<NudgeOutcome, String> {
-    nudge(orch, job_id, urgency, None)
-}
-
-/// [`nudge_job_for_urgency`] for a direct message, where an escalated
-/// (`interrupt`) message steers rather than stops (tenet 1439). It reaches the
-/// recipient at its next tool boundary and never cancels the recipient's work:
-///
-/// - A turn in the middle of a tool call is left running, and the message is
-///   delivered when that call returns. An open `run` call whose batch runs on
-///   a machine returns now: it is answered with its batch's
-///   `cairn:~/batches/<id>` handle while the batch runs on detached and
-///   reports to the job as a notice ([`crate::mcp::handlers::run::steer_open_calls`]).
-///   A declared `timeout` keeps such a call open for up to the batch ceiling
-///   rather than parking it, so without this the message would wait that long.
-/// - A turn that is only generating is interrupted
-///   ([`crate::orchestrator::lifecycle::interrupt_turn_for_message`]), which
-///   cancels no batch, terminal, inline command, wait, or child run.
-/// - A turn parked on its own `waitFor` calls and routed `run` batches resumes
-///   with the message: each `waitFor` ends, and each batch's call is answered
-///   with its `cairn:~/batches/<id>` handle while the batch runs on detached
-///   and reports to the job as a notice
-///   ([`crate::mcp::handlers::durable_suspend::steer_parked_waits`]). A turn
-///   that parks after the message arrived is steered the same way once its
-///   park lands ([`steer_park_for_waiting_escalation`]).
-///
-/// The first two rungs are every sender's (a system wake or an operator's
-/// queued follow-up at `interrupt` steers the same way); ending a parked
-/// turn's waits is a direct message's alone. Every other self-suspension
-/// still holds, and the operator's Stop does not come through here.
-///
-/// [`steer_park_for_waiting_escalation`]: crate::messages::delivery::steer_park_for_waiting_escalation
-pub fn nudge_for_direct_message(
-    orch: &Orchestrator,
-    job_id: &str,
-    urgency: DeliveryUrgency,
-    message: &DirectMessageRef,
-) -> Result<NudgeOutcome, String> {
-    nudge(orch, job_id, urgency, Some(message))
-}
-
-/// Every wake request passes through here; its outcome is reported to the
-/// merge attempt whose task requested it, if any
-/// (`pr_data::actions::merge_metrics`).
-fn nudge(
-    orch: &Orchestrator,
-    job_id: &str,
-    urgency: DeliveryUrgency,
-    message: Option<&DirectMessageRef>,
-) -> Result<NudgeOutcome, String> {
-    let outcome = nudge_unobserved(orch, job_id, urgency, message);
+    let outcome = nudge_unobserved(orch, job_id, urgency);
     crate::pr_data::actions::merge_metrics::note_wake(job_id, &outcome);
     outcome
 }
@@ -1917,7 +1924,6 @@ fn nudge_unobserved(
     orch: &Orchestrator,
     job_id: &str,
     urgency: DeliveryUrgency,
-    message: Option<&DirectMessageRef>,
 ) -> Result<NudgeOutcome, String> {
     let mut timing_event = crate::resume_timing::ResumeTimingEvent::new("queue_nudge");
     timing_event.job_id = Some(job_id);
@@ -1967,34 +1973,46 @@ fn nudge_unobserved(
 
     let live_run_id = crate::orchestrator::lifecycle::live_run_id_for_job(orch, job_id);
     let head_active = head_turn_active_sync(&db, job_id);
-    if head_active && urgency != DeliveryUrgency::Interrupt {
+    let steers = matches!(urgency, DeliveryUrgency::Steer | DeliveryUrgency::Interrupt);
+    if head_active && !steers {
         return Ok(NudgeOutcome::QueuedForActiveTurn);
     }
 
-    if urgency == DeliveryUrgency::Interrupt && head_active {
-        let run_id =
-            live_run_id.ok_or_else(|| "no live process holds the active turn".to_string())?;
-        // Content at `interrupt` steers, whoever sent it (tenets 1439, 1421): a
-        // turn in a tool call reads it when the call returns, and only a turn
-        // that is generating is interrupted, without touching its work. A
-        // message to deliver is not evidence about any batch, so no sender's
-        // interrupt cancels one; ending a node's work is Stop's job alone.
+    if head_active {
         let calls = open_calls_of_head_turn_sync(&db, job_id);
         if !calls.is_empty() {
-            // An escalated direct message answers the turn's open `run`
-            // calls early so it reaches the tool boundary that carries the
-            // message; their batches carry on detached, queued or running.
-            // Every other call, and any other sender's interrupt, returns in
-            // its own time.
-            let steering = message
-                .map(|message| crate::mcp::handlers::run::steer_open_calls(orch, &run_id, message))
-                .unwrap_or_default();
+            // Only a message row steers. A wake without one is the agent's own
+            // work reporting, and setting aside its next call for that would
+            // detach a batch because an earlier one finished.
+            let steering = match (
+                waiting_steered_message_sync(&db, job_id),
+                live_run_id.as_deref(),
+            ) {
+                (Some(message), Some(run_id)) => {
+                    crate::mcp::handlers::run::steer_open_calls(orch, run_id, &message)
+                }
+                _ if urgency == DeliveryUrgency::Steer => {
+                    return Ok(NudgeOutcome::QueuedForActiveTurn)
+                }
+                _ => return Ok(NudgeOutcome::steered_nothing(calls)),
+            };
             return Ok(NudgeOutcome::Steered {
                 calls,
                 detached: steering.detached,
                 kept: steering.kept,
+                ended_waits: steering.ended_waits,
+                set_aside_tasks: steering.set_aside_tasks,
             });
         }
+        // A turn that is only generating reads a steer at its next tool
+        // boundary; only `interrupt` cuts into it.
+        if urgency == DeliveryUrgency::Steer {
+            return Ok(NudgeOutcome::QueuedForActiveTurn);
+        }
+        let run_id =
+            live_run_id.ok_or_else(|| "no live process holds the active turn".to_string())?;
+        // A message to deliver is not evidence about any batch, so no sender's
+        // interrupt cancels one; ending a node's work is Stop's job alone.
         crate::orchestrator::lifecycle::interrupt_turn_for_message(orch, &run_id)?;
 
         // The backend abort acknowledgement remains the fast path, but it is not
@@ -2008,49 +2026,9 @@ fn nudge_unobserved(
         return Ok(NudgeOutcome::Interrupted);
     }
 
-    if let (Some(message), DeliveryUrgency::Interrupt) = (message, urgency) {
-        if let Some(SelfSuspension {
-            reason: crate::models::TurnYieldReason::Wait,
-            turn_id,
-            run_id,
-        }) = self_suspension_sync(&db, job_id)
-        {
-            // The turn has yielded but its process has not parked yet. Resuming
-            // now would race the park, which must be the last thing that
-            // happens to the predecessor (CAIRN-2970); the park's own completion
-            // delivers the message instead.
-            if run_id
-                .as_deref()
-                .is_some_and(|run_id| orch.park_slots.armed(run_id))
-            {
-                let calls = run_db_blocking({
-                    let (db, job_id, turn_id) = (db.clone(), job_id.to_string(), turn_id.clone());
-                    move || async move {
-                        crate::mcp::handlers::durable_suspend::parked_waits_of_turn(
-                            &db, &job_id, &turn_id,
-                        )
-                        .await
-                    }
-                })
-                .map(|waits| waits.labels)
-                .unwrap_or_default();
-                return Ok(NudgeOutcome::Steered {
-                    calls,
-                    detached: Vec::new(),
-                    kept: Vec::new(),
-                });
-            }
-            if let Some(labels) = crate::mcp::handlers::durable_suspend::steer_parked_waits(
-                orch, &db, job_id, &turn_id, message,
-            )? {
-                log::info!(
-                    "queue_nudge: escalated direct {} ended job {}'s parked {}",
-                    message.message_id,
-                    &job_id[..job_id.len().min(8)],
-                    labels.join(", ")
-                );
-                return Ok(NudgeOutcome::SupersededWait { labels });
-            }
+    if steers {
+        if let Some(outcome) = steer_self_suspension(orch, &db, job_id)? {
+            return Ok(outcome);
         }
     }
 
@@ -2127,15 +2105,97 @@ fn nudge_unobserved(
     })
 }
 
-/// Deliver an escalated direct message that reached `run_id`'s turn while it
-/// was in the call that has just parked it (tenet 1439).
+/// Steer a self-suspended job for the steered message waiting for it, when its
+/// suspension is one a message may set aside: a park on its own `waitFor`
+/// calls and `run` batches, or on its sub-agent tasks. `None` leaves the job
+/// to the flush, which holds it and says what holds it.
+fn steer_self_suspension(
+    orch: &Orchestrator,
+    db: &std::sync::Arc<LocalDb>,
+    job_id: &str,
+) -> Result<Option<NudgeOutcome>, String> {
+    use crate::models::TurnYieldReason;
+    let Some(SelfSuspension {
+        reason,
+        turn_id,
+        run_id,
+    }) = self_suspension_sync(db, job_id)
+    else {
+        return Ok(None);
+    };
+    if !matches!(
+        reason,
+        TurnYieldReason::Wait | TurnYieldReason::DependencyWait
+    ) {
+        return Ok(None);
+    }
+    let Some(message) = waiting_steered_message_sync(db, job_id) else {
+        return Ok(None);
+    };
+    // The turn has yielded but its process has not parked yet. Resuming now
+    // would race the park, which must be the last thing that happens to the
+    // predecessor (CAIRN-2970); the park's own completion delivers the message
+    // instead ([`steer_park_for_waiting_message`]). An armed park slot is not
+    // enough to tell: a task wait publishes its yield before it arms the park,
+    // and until the park lands the live process still serves the yielded turn,
+    // so either fact means the handoff is still under way.
+    let handing_off = run_id.as_deref().is_some_and(|run_id| {
+        orch.park_slots.armed(run_id)
+            || orch.process_state.get_current_turn_id(run_id).as_deref() == Some(turn_id.as_str())
+    });
+    if handing_off {
+        let calls = match reason {
+            TurnYieldReason::Wait => run_db_blocking({
+                let (db, job_id, turn_id) = (db.clone(), job_id.to_string(), turn_id.clone());
+                move || async move {
+                    crate::mcp::handlers::durable_suspend::parked_waits_of_turn(
+                        &db, &job_id, &turn_id,
+                    )
+                    .await
+                }
+            })
+            .map(|waits| waits.labels)
+            .unwrap_or_default(),
+            _ => vec!["its sub-agent tasks".to_string()],
+        };
+        return Ok(Some(NudgeOutcome::steered_nothing(calls)));
+    }
+    let short = &job_id[..job_id.len().min(8)];
+    if reason == TurnYieldReason::Wait {
+        let labels = crate::mcp::handlers::durable_suspend::steer_parked_waits(
+            orch, db, job_id, &turn_id, &message,
+        )?;
+        return Ok(labels.map(|labels| {
+            log::info!(
+                "queue_nudge: steered message {} ended job {short}'s parked {}",
+                message.message_id,
+                labels.join(", ")
+            );
+            NudgeOutcome::SupersededWait { labels }
+        }));
+    }
+    let tasks = crate::execution::delegation::runtime::release_task_wait_for_message(
+        orch, db, job_id, &turn_id, &message,
+    )?;
+    Ok(tasks.map(|tasks| {
+        log::info!(
+            "queue_nudge: steered message {} released job {short}'s wait on {} task(s)",
+            message.message_id,
+            tasks.len()
+        );
+        NudgeOutcome::SetAsideTasks { tasks }
+    }))
+}
+
+/// Deliver a steered message that reached `run_id`'s turn while it was in the
+/// call that has just parked it (tenet 1439).
 ///
 /// The nudge that carried the message left it for that call's return, and a
 /// park is not a return: the turn now waits on its own work, which would hold
 /// the message until the work ended. So once the park has landed, the turn is
-/// steered exactly as an escalation to an already-parked turn is. A park with
-/// no escalated message waiting for its job does nothing.
-pub fn steer_park_for_waiting_escalation(orch: &Orchestrator, run_id: &str) {
+/// steered exactly as a message to an already-parked turn steers it. A park
+/// with no steered message waiting for its job does nothing.
+pub fn steer_park_for_waiting_message(orch: &Orchestrator, run_id: &str) {
     let found = run_db_blocking({
         let dbs = orch.db.clone();
         let run_id = run_id.to_string();
@@ -2150,7 +2210,7 @@ pub fn steer_park_for_waiting_escalation(orch: &Orchestrator, run_id: &str) {
             else {
                 return Ok(None);
             };
-            Ok(waiting_escalation(&db, &job_id)
+            Ok(waiting_steered_message(&db, &job_id)
                 .await?
                 .map(|message| (job_id, message)))
         }
@@ -2159,90 +2219,158 @@ pub fn steer_park_for_waiting_escalation(orch: &Orchestrator, run_id: &str) {
         Ok(Some(found)) => found,
         Ok(None) => return,
         Err(error) => {
-            log::warn!("could not look for an escalation waiting on run {run_id}'s park: {error}");
+            log::warn!(
+                "could not look for a steered message waiting on run {run_id}'s park: {error}"
+            );
             return;
         }
     };
-    match nudge_for_direct_message(orch, &job_id, DeliveryUrgency::Interrupt, &message) {
+    // `steer`, whatever the message was sent at: its turn is parked, where
+    // the two rungs are the same, and if the park has already resolved into a
+    // generating turn the message waits for that turn's next tool boundary.
+    match nudge_job_for_urgency(orch, &job_id, DeliveryUrgency::Steer) {
         Ok(outcome) => log::info!(
-            "escalated direct {} waiting on job {}'s park: {outcome:?}",
+            "steered message {} waiting on job {}'s park: {outcome:?}",
             message.message_id,
             &job_id[..job_id.len().min(8)]
         ),
         Err(error) => log::warn!(
-            "escalated direct {} waiting on job {}'s park was not delivered: {error}",
+            "steered message {} waiting on job {}'s park was not delivered: {error}",
             message.message_id,
             &job_id[..job_id.len().min(8)]
         ),
     }
 }
 
-/// A recipient's (`?1`) undelivered escalated directs, oldest first. The
-/// pending predicate is spelled as `idx_attention_pushes_supersede` spells its
-/// own, so the read seeks the recipient's live backlog and never its history.
-const WAITING_ESCALATION_SQL: &str = "SELECT key FROM attention_pushes
-     WHERE recipient = ?1 AND wake = 'interrupt' AND key LIKE 'direct:%'
+/// A recipient's (`?1`) undelivered direct pushes that wake it, oldest first.
+/// A push's wake level cannot tell `steer` from `queue` (both wake), so the
+/// sender's urgency is read from the message row each names
+/// ([`STEERED_DIRECT_SQL`]). The pending predicate is spelled as
+/// `idx_attention_pushes_supersede` spells its own, so the read seeks the
+/// recipient's live backlog and never its history.
+const WAITING_DIRECT_PUSHES_SQL: &str = "SELECT key, created_at FROM attention_pushes
+     WHERE recipient = ?1 AND wake IN ('wake', 'interrupt') AND key LIKE 'direct:%'
        AND delivered_event_id IS NULL AND retired_at IS NULL
      ORDER BY created_at, rowid";
 
-/// The oldest escalated direct message still undelivered to `job_id`, as the
-/// wait it ends names it: its sender's home when the sender is an agent, else
-/// the sender's name.
-async fn waiting_escalation(
+/// The sender of direct message `?1` when it was sent steered: its name and,
+/// for an agent, its job. A thread message's push names the direct that
+/// carries it, which records the thread message's urgency.
+const STEERED_DIRECT_SQL: &str = "SELECT m.sender_name, r.job_id FROM messages m
+     LEFT JOIN runs r ON r.id = m.sender_run_id
+     WHERE m.id = ?1 AND m.urgency IN ('steer', 'interrupt')";
+
+/// A job's (`?1`) oldest undelivered composer message sent steered, by
+/// `idx_queued_messages_pending`. A question's answer is not a composer
+/// message.
+const WAITING_STEERED_QUEUED_SQL: &str =
+    "SELECT id, created_at, operator_author_provenance FROM queued_messages
+     WHERE job_id = ?1 AND delivered_at IS NULL AND kind = 'operator'
+       AND delivery IN ('steer', 'interrupt')
+     ORDER BY created_at, rowid LIMIT 1";
+
+/// The oldest steered message still undelivered to `job_id`, of either kind:
+/// a direct message at `steer` or `interrupt` (from an agent, a thread or the
+/// system), or an operator's composer message at either. This one lookup is
+/// what decides that a wake is a message rather than the agent's own work
+/// reporting, so no caller names the message it carries.
+pub(crate) async fn waiting_steered_message(
     db: &LocalDb,
     job_id: &str,
-) -> Result<Option<DirectMessageRef>, String> {
+) -> Result<Option<MessageRef>, String> {
     let job_id = job_id.to_string();
-    let found = db
+    let (direct, queued) = db
         .read(|conn| {
             let job_id = job_id.clone();
             Box::pin(async move {
                 let mut rows = conn
-                    .query(WAITING_ESCALATION_SQL, params![job_id.as_str()])
+                    .query(WAITING_DIRECT_PUSHES_SQL, params![job_id.as_str()])
                     .await?;
-                let mut keys = Vec::new();
+                let mut pushes = Vec::new();
                 while let Some(row) = rows.next().await? {
-                    keys.push(row.text(0)?);
+                    pushes.push((row.text(0)?, row.i64(1)?));
                 }
                 drop(rows);
-                for key in keys {
+                let mut direct = None;
+                for (key, created_at) in pushes {
                     let Some(message_id) =
                         crate::orchestrator::attention_push::direct_message_id_from_key(&key)
                     else {
                         continue;
                     };
-                    let mut rows = conn
-                        .query(
-                            "SELECT m.sender_name, r.job_id FROM messages m
-                             LEFT JOIN runs r ON r.id = m.sender_run_id
-                             WHERE m.id = ?1",
-                            params![message_id],
-                        )
-                        .await?;
+                    let mut rows = conn.query(STEERED_DIRECT_SQL, params![message_id]).await?;
                     if let Some(row) = rows.next().await? {
-                        return Ok(Some((
+                        direct = Some((
+                            created_at,
                             message_id.to_string(),
                             row.text(0)?,
                             row.opt_text(1)?,
-                        )));
+                        ));
+                        break;
                     }
                 }
-                Ok(None)
+                let mut rows = conn
+                    .query(WAITING_STEERED_QUEUED_SQL, params![job_id.as_str()])
+                    .await?;
+                let queued = match rows.next().await? {
+                    Some(row) => Some((row.text(0)?, row.i64(1)?, row.opt_text(2)?)),
+                    None => None,
+                };
+                Ok((direct, queued))
             })
         })
         .await
         .map_err(|error| error.to_string())?;
-    let Some((message_id, sender_name, sender_job)) = found else {
-        return Ok(None);
-    };
-    let home = match sender_job {
-        Some(job) => node_uri_for_job(db, &job).await,
-        None => None,
-    };
-    Ok(Some(DirectMessageRef {
-        from: home.unwrap_or(sender_name),
-        message_id,
-    }))
+    match (direct, queued) {
+        (Some((direct_at, ..)), Some((id, queued_at, provenance))) if queued_at < direct_at => {
+            Ok(Some(queued_message_ref(id, provenance.as_deref())))
+        }
+        (Some((_, message_id, sender_name, sender_job)), _) => {
+            let home = match sender_job {
+                Some(job) => node_uri_for_job(db, &job).await,
+                None => None,
+            };
+            Ok(Some(MessageRef {
+                from: home.unwrap_or(sender_name),
+                message_id,
+            }))
+        }
+        (None, Some((id, _, provenance))) => {
+            Ok(Some(queued_message_ref(id, provenance.as_deref())))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+/// A composer message as a call it sets aside names it. Its provenance
+/// records who authenticated, not a display name.
+fn queued_message_ref(id: String, provenance: Option<&str>) -> MessageRef {
+    let verified = provenance
+        .and_then(cairn_db::operator_deliveries::author_principal)
+        .is_some();
+    MessageRef {
+        from: if verified {
+            "the operator"
+        } else {
+            "an unverified sender"
+        }
+        .to_string(),
+        message_id: id,
+    }
+}
+
+/// [`waiting_steered_message`] for the synchronous nudge. A failed read finds
+/// no message, so the wake sets nothing aside and the message waits for the
+/// turn's next boundary as any other does.
+fn waiting_steered_message_sync(db: &LocalDb, job_id: &str) -> Option<MessageRef> {
+    let job = job_id.to_string();
+    match run_db_blocking(move || async move { waiting_steered_message(db, &job).await }) {
+        Ok(found) => found,
+        Err(error) => {
+            log::warn!("could not look for a steered message waiting for job {job_id}: {error}");
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2270,28 +2398,100 @@ mod tests {
         crate::storage::migrated_test_db("delivery-flush.db").await
     }
 
-    /// Every parked job's resume asks this, so it must cost the recipient's
-    /// live backlog, not every push it was ever sent: a seek of the partial
-    /// index over active pending rows. Its order is not that index's, so it
-    /// sorts that small set.
+    /// Every wake of a job in the middle of its calls, and every parked job's
+    /// resume, asks this, so it must cost the recipient's live backlog, not
+    /// every push or composer message it was ever sent: a seek of each table's
+    /// pending index. The push read's order is not its index's, so it sorts
+    /// that small set.
     #[tokio::test]
-    async fn waiting_escalation_seeks_only_the_live_backlog() {
+    async fn waiting_steered_message_seeks_only_the_live_backlog() {
         let db = migrated_db().await;
-        let plan = crate::storage::query_plan(
-            &db,
-            WAITING_ESCALATION_SQL,
-            vec![cairn_db::turso::Value::Text("r".into())],
-        )
-        .await;
-        assert!(
-            plan.contains(
-                "SEARCH attention_pushes USING INDEX idx_attention_pushes_supersede (recipient=?"
+        for (sql, seek, table) in [
+            (
+                WAITING_DIRECT_PUSHES_SQL,
+                "SEARCH attention_pushes USING INDEX idx_attention_pushes_supersede (recipient=?",
+                "attention_pushes",
             ),
-            "waiting_escalation must seek the partial index over active pending rows:\n{plan}"
+            (
+                WAITING_STEERED_QUEUED_SQL,
+                "SEARCH queued_messages USING INDEX idx_queued_messages_pending (job_id=?",
+                "queued_messages",
+            ),
+        ] {
+            let plan = crate::storage::query_plan(
+                &db,
+                sql,
+                vec![cairn_db::turso::Value::Text("r".into())],
+            )
+            .await;
+            assert!(plan.contains(seek), "{table} must be seeked:\n{plan}");
+            assert!(
+                !plan.lines().any(|step| step.starts_with("SCAN ")),
+                "{table} must never be walked:\n{plan}"
+            );
+        }
+    }
+
+    /// The lookup finds a steered message of either kind, oldest first, and
+    /// ignores what is not steered: a direct or composer message at `queue`,
+    /// a question's answer, and a push no message row stands behind.
+    #[tokio::test(flavor = "current_thread")]
+    async fn waiting_steered_message_finds_either_kind_and_only_steered_ones() {
+        let orch = test_orchestrator(migrated_db().await);
+        let db = orch.db.local.clone();
+        seed_run(&db, "run-1", "job-1").await;
+        seed_waking_push(&db, "job-1").await;
+        crate::mcp::handlers::durable_suspend::testing::seed_direct(&orch, "queue").await;
+        db.execute(
+            "INSERT INTO queued_messages (id, job_id, content, delivery, created_at, kind)
+             VALUES ('q-queue', 'job-1', 'later', 'queue', 0, 'operator'),
+                    ('q-answer', 'job-1', 'yes', 'steer', 0, 'question_answer')",
+            (),
+        )
+        .await
+        .unwrap();
+        assert!(waiting_steered_message(&db, "job-1")
+            .await
+            .unwrap()
+            .is_none());
+
+        db.execute(
+            "INSERT INTO queued_messages (id, job_id, content, delivery, created_at, kind, operator_author_provenance)
+             VALUES ('q-steer', 'job-1', 'look at this', 'steer', 5, 'operator', ?1)",
+            (serde_json::json!({"kind": "operator", "surface": "job_queue", "principal": {"kind": "machine", "device_id": "desk"}}).to_string(),),
+        )
+        .await
+        .unwrap();
+        let found = waiting_steered_message(&db, "job-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (found.from.as_str(), found.message_id.as_str()),
+            ("the operator", "q-steer")
         );
-        assert!(
-            !plan.lines().any(|step| step.starts_with("SCAN ")),
-            "waiting_escalation must never walk attention_pushes:\n{plan}"
+
+        // An agent's direct at `steer` sent before the composer message is the
+        // older of the two.
+        db.execute(
+            "UPDATE messages SET urgency = 'steer' WHERE id = 'msg-1'",
+            (),
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "UPDATE attention_pushes SET created_at = 1 WHERE key = 'direct:msg-1'",
+            (),
+        )
+        .await
+        .unwrap();
+        let found = waiting_steered_message(&db, "job-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (found.from.as_str(), found.message_id.as_str()),
+            ("cairn://p/prj/1/1/coordinator", "msg-1")
         );
     }
 
@@ -3121,11 +3321,10 @@ mod tests {
         .unwrap();
     }
 
-    fn escalation() -> DirectMessageRef {
-        DirectMessageRef {
-            from: "cairn://p/proj/42/1/coordinator".into(),
-            message_id: "msg-1".into(),
-        }
+    /// A direct message to `job-1` at `urgency`, stored and pushed the way the
+    /// message handler does before it nudges.
+    async fn seed_message(orch: &Orchestrator, urgency: &str) {
+        crate::mcp::handlers::durable_suspend::testing::seed_direct(orch, urgency).await;
     }
 
     /// A turn in the middle of a `run` call: its assistant event issued the
@@ -3196,9 +3395,9 @@ mod tests {
         set_head_turn(&db, "job-1", "running", None).await;
         seed_open_run_call(&db).await;
         let mut frames = claim_a_batch_for_job(&orch);
+        seed_message(&orch, "interrupt").await;
 
-        let outcome =
-            nudge_for_direct_message(&orch, "job-1", DeliveryUrgency::Interrupt, &escalation());
+        let outcome = nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Interrupt);
 
         assert_eq!(
             cancelled_requests(&mut frames),
@@ -3253,15 +3452,89 @@ mod tests {
         );
         assert_eq!(
             nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Interrupt).unwrap(),
-            NudgeOutcome::Steered {
-                calls: vec!["run".into()],
-                detached: Vec::new(),
-                kept: Vec::new(),
-            }
+            NudgeOutcome::steered_nothing(vec!["run".into()])
         );
     }
 
-    /// Only a `run` call is answered early for an escalation: a turn in any
+    /// A wake with no message row behind it is the agent's own work
+    /// reporting (a batch's notice, a task's result): at `steer` it sets
+    /// nothing aside, and the turn reads it at its next boundary. `queue`
+    /// never sets anything aside either.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_own_work_wake_or_a_queued_message_sets_nothing_aside() {
+        let orch = test_orchestrator(migrated_db().await);
+        let db = orch.db.local.clone();
+        seed_run(&db, "run-1", "job-1").await;
+        set_head_turn(&db, "job-1", "running", None).await;
+        seed_open_run_call(&db).await;
+        seed_waking_push(&db, "job-1").await;
+        assert_eq!(
+            nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Steer).unwrap(),
+            NudgeOutcome::QueuedForActiveTurn
+        );
+        seed_message(&orch, "queue").await;
+        assert_eq!(
+            nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Queue).unwrap(),
+            NudgeOutcome::QueuedForActiveTurn
+        );
+        assert_eq!(head_state(&db).await, "running");
+    }
+
+    /// A task wait publishes its yield before it arms its park, so a steered
+    /// message can find the turn parked in the store while its process still
+    /// serves it. Nothing is released then: the park's own completion
+    /// delivers the message once the handoff lands.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_steer_waits_for_a_task_wait_whose_handoff_has_not_landed() {
+        let orch = test_orchestrator(migrated_db().await);
+        let db = orch.db.local.clone();
+        seed_run(&db, "run-1", "job-1").await;
+        set_head_turn(&db, "job-1", "yielded", Some("dependency_wait")).await;
+        let mut handle = RunHandle::new(
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            Some("sess".into()),
+            Some("job-1".into()),
+        );
+        handle.begin_turn("t-head");
+        orch.process_state
+            .processes
+            .lock()
+            .unwrap()
+            .register("run-1".into(), handle);
+        orch.process_state
+            .set_current_turn_id("run-1", Some("t-head"));
+        assert!(!orch.park_slots.armed("run-1"), "no park is armed yet");
+        seed_message(&orch, "steer").await;
+
+        assert_eq!(
+            nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Steer).unwrap(),
+            NudgeOutcome::steered_nothing(vec!["its sub-agent tasks".into()])
+        );
+        assert_eq!(
+            head_state(&db).await,
+            "yielded",
+            "the task wait still holds"
+        );
+    }
+
+    /// `steer` never cuts into a turn that is only generating: the message
+    /// waits for its next tool boundary. Only `interrupt` interrupts it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_steer_to_a_generating_turn_waits_for_its_next_boundary() {
+        let orch = test_orchestrator(migrated_db().await);
+        let db = orch.db.local.clone();
+        seed_run(&db, "run-1", "job-1").await;
+        set_head_turn(&db, "job-1", "running", None).await;
+        seed_message(&orch, "steer").await;
+        assert_eq!(
+            nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Steer).unwrap(),
+            NudgeOutcome::QueuedForActiveTurn
+        );
+        assert_eq!(head_state(&db).await, "running");
+    }
+
+    /// A `write` call does not run on by itself, so a steered message leaves it: a turn in any
     /// other call reads the message when that call returns, and nothing
     /// answers the call meanwhile.
     #[tokio::test(flavor = "current_thread")]
@@ -3278,15 +3551,11 @@ mod tests {
         )
         .await
         .unwrap();
+        seed_message(&orch, "steer").await;
 
         assert_eq!(
-            nudge_for_direct_message(&orch, "job-1", DeliveryUrgency::Interrupt, &escalation())
-                .unwrap(),
-            NudgeOutcome::Steered {
-                calls: vec!["write".into()],
-                detached: Vec::new(),
-                kept: Vec::new(),
-            }
+            nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Steer).unwrap(),
+            NudgeOutcome::steered_nothing(vec!["write".into()])
         );
         assert_eq!(head_state(&db).await, "running", "the turn keeps its call");
         assert_eq!(
@@ -3311,8 +3580,7 @@ mod tests {
         let mut frames = claim_a_batch_for_job(&orch);
 
         assert_eq!(
-            nudge_for_direct_message(&orch, "job-1", DeliveryUrgency::Interrupt, &escalation())
-                .unwrap(),
+            nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Interrupt).unwrap(),
             NudgeOutcome::Interrupted
         );
         assert_eq!(head_state(&db).await, "interrupted");
@@ -3352,30 +3620,37 @@ mod tests {
         );
     }
 
-    /// Only a pure `waitFor` park yields to an escalated message. Every other
-    /// self-suspension holds it, and says what holds it and what releases it.
+    /// A steered message sets aside only a park on work that runs on by
+    /// itself. A question, a permission and a provider limit hold it, and say
+    /// what holds it and what releases it. A task park counts only the
+    /// anchor turn's own batch.
     #[tokio::test(flavor = "current_thread")]
-    async fn an_escalated_direct_holds_for_every_other_self_suspension_and_names_its_release() {
+    async fn a_steered_direct_holds_for_every_other_self_suspension_and_names_its_release() {
         let orch = test_orchestrator(migrated_db().await);
         let db = orch.db.local.clone();
         seed_run(&db, "run-1", "job-1").await;
         db.execute(
-            "INSERT INTO delegated_packets (execution_id, id, seq, parent_job_id, status, spec, created_at)
-             VALUES ('exec-1', 'packet-1', 1, 'job-1', 'running', '{}', 1),
-                    ('exec-1', 'packet-2', 2, 'job-1', 'completed', '{}', 1)",
+            "INSERT INTO delegated_packets (execution_id, id, seq, parent_job_id, parent_turn_id, status, spec, created_at)
+             VALUES ('exec-1', 'packet-1', 1, 'job-1', 't-head', 'running', '{}', 1),
+                    ('exec-1', 'packet-2', 2, 'job-1', 't-head', 'completed', '{}', 1),
+                    ('exec-1', 'packet-3', 3, 'job-1', 't-head', 'running', '{\"background\":true}', 1),
+                    ('exec-1', 'packet-4', 4, 'job-1', 't-earlier', 'running', '{}', 1)",
             (),
         )
         .await
         .unwrap();
+        set_head_turn(&db, "job-1", "yielded", Some("dependency_wait")).await;
+        let tasks = describe_hold(&db, "job-1").await.unwrap();
+        assert_eq!(tasks, Hold::Tasks { pending: 1 });
+        assert!(
+            tasks.render().contains("a steered message reaches it now"),
+            "{}",
+            tasks.render()
+        );
+        seed_message(&orch, "interrupt").await;
         let reset = chrono::Utc::now().timestamp() + 3_600;
 
         for (reason, gate, expected, release) in [
-            (
-                "dependency_wait",
-                None,
-                Hold::Tasks { pending: 1 },
-                "when they return",
-            ),
             (
                 "user_input",
                 None,
@@ -3421,8 +3696,7 @@ mod tests {
                 seed_provider_limit_hold(&db, "job-1", reset, "rate_limit_event", gate).await;
             }
             let outcome =
-                nudge_for_direct_message(&orch, "job-1", DeliveryUrgency::Interrupt, &escalation())
-                    .unwrap();
+                nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Interrupt).unwrap();
             assert_eq!(
                 outcome,
                 NudgeOutcome::Held(expected.clone()),
@@ -3502,8 +3776,9 @@ mod tests {
         db.execute("UPDATE runs SET status = 'complete' WHERE id = 'run-1'", ())
             .await
             .unwrap();
+        seed_message(&orch, "interrupt").await;
 
-        nudge_for_direct_message(&orch, "job-1", DeliveryUrgency::Interrupt, &escalation())
+        nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Interrupt)
             .expect_err("a running turn with no stoppable run cannot be interrupted");
     }
 

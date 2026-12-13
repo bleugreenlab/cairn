@@ -25,8 +25,8 @@ use super::common::{
 use super::results::{build_task_callback_response, task_artifact_uri, task_has_settled};
 use super::resume::{
     deliver_owed_batch_if_settled, mark_owed_by_notice, prepare_parent_for_delegated_wait,
-    schedule_deferred_parent_suspend_for_delegated_wait, spawning_turn_receives_answer,
-    DelegatedWaitPark,
+    schedule_deferred_parent_suspend_for_delegated_wait, set_aside_tasks_text,
+    spawning_turn_receives_answer, try_mark_owed_by_notice, DelegatedWaitPark,
 };
 
 use cairn_common::callback_contract::INLINE_DURABLE_WAIT_BUDGET;
@@ -1178,6 +1178,15 @@ async fn wait_for_tasks_completion(
     // Subscribe before the first read so a completion between the read and the
     // wait is not missed.
     let mut rx = orch.run_completions.subscribe();
+    // A steered message sets this wait aside (tenet 1439): the call answers,
+    // and the tasks run on and report by notice.
+    let homes = task_homes(orch, parent_ctx, &materialized).await;
+    let mut steerable = Some(orch.steerable_calls.open_wait(
+        &parent_ctx.run_id,
+        crate::mcp::handlers::run::InlineWaitKind::Tasks {
+            addresses: homes.clone(),
+        },
+    ));
     let all_settled = async {
         loop {
             let mut settled = true;
@@ -1196,7 +1205,52 @@ async fn wait_for_tasks_completion(
             }
         }
     };
-    match tokio::time::timeout(budget, all_settled).await {
+    let mut all_settled = std::pin::pin!(all_settled);
+    let deadline = tokio::time::Instant::now() + budget;
+    let settled = loop {
+        let waited = match &steerable {
+            Some(open) => tokio::select! {
+                biased;
+                settled = tokio::time::timeout_at(deadline, &mut all_settled) => Ok(settled),
+                message = open.steered() => Err(message),
+            },
+            None => Ok(tokio::time::timeout_at(deadline, &mut all_settled).await),
+        };
+        let message = match waited {
+            Ok(settled) => break settled,
+            Err(message) => message,
+        };
+        steerable = None;
+        // The call answers without the results only once they are owed, or
+        // they would reach nobody; otherwise it keeps waiting.
+        match try_mark_owed_by_notice(
+            orch,
+            materialized
+                .iter()
+                .map(|task| (task.job_id.clone(), task.packet.id.clone()))
+                .collect(),
+        ) {
+            Ok(()) => {
+                deliver_owed_batch_if_settled(orch.clone(), materialized[0].job_id.clone());
+                log::info!(
+                    "Delegated wait of parent job {} set aside for message {}; its results arrive as a notice",
+                    parent_ctx.job_id,
+                    message.message_id
+                );
+                return CallbackResponse {
+                    result: set_aside_tasks_text(&homes, &message.from),
+                    ..Default::default()
+                };
+            }
+            Err(error) => log::warn!(
+                "Delegated wait of parent job {} keeps waiting despite message {}: {error}",
+                parent_ctx.job_id,
+                message.message_id
+            ),
+        }
+    };
+    drop(steerable);
+    match settled {
         Ok(true) => {
             // The children settled inside the budget, but an answer only
             // reaches the agent while the turn that made the call is still
@@ -1297,21 +1351,9 @@ async fn suspend_parent_for_tasks(
             deliver_owed_batch_if_settled(orch.clone(), first.job_id.clone());
         }
     }
-    // Name the address each task was actually minted at. A task's slug is
-    // derived from its description rather than being the description
-    // (`derive_unique_task_slug` takes the first two words), so a caller holding
-    // only what it wrote cannot predict it — and could not address the task it
-    // had just spawned. The marker stays last: it is the hand-off the agent and
-    // the transcript both key on.
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, &parent_ctx.job_id)
-        .await
-        .unwrap_or_else(|_| orch.db.local.clone());
-    let mut homes = Vec::with_capacity(materialized.len());
-    for task in materialized {
-        if let Ok(Some(home)) = crate::jobs::queries::home_uri_for_job(&db, &task.job_id).await {
-            homes.push(home);
-        }
-    }
+    // The marker stays last: it is the hand-off the agent and the transcript
+    // both key on.
+    let homes = task_homes(orch, parent_ctx, materialized).await;
     let at = if homes.is_empty() {
         String::new()
     } else {
@@ -1329,6 +1371,28 @@ async fn suspend_parent_for_tasks(
         result: format!("{summary} {DELEGATED_TASKS_SUSPENDED_PARENT_SUFFIX}"),
         ..Default::default()
     }
+}
+
+/// The address each task was actually minted at. A task's slug is derived from
+/// its description rather than being the description
+/// (`derive_unique_task_slug` takes the first two words), so a caller holding
+/// only what it wrote cannot predict it, and could not address the task it had
+/// just spawned.
+async fn task_homes(
+    orch: &Orchestrator,
+    parent_ctx: &ParentRunContext,
+    materialized: &[MaterializedTask],
+) -> Vec<String> {
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, &parent_ctx.job_id)
+        .await
+        .unwrap_or_else(|_| orch.db.local.clone());
+    let mut homes = Vec::with_capacity(materialized.len());
+    for task in materialized {
+        if let Ok(Some(home)) = crate::jobs::queries::home_uri_for_job(&db, &task.job_id).await {
+            homes.push(home);
+        }
+    }
+    homes
 }
 
 /// The answer to a task call whose turn had already ended when the call

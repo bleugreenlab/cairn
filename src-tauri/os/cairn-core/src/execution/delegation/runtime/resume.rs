@@ -510,7 +510,21 @@ pub struct ParentResumesInFlight {
     /// Fails the next resume this orchestrator prepares, once.
     #[cfg(any(test, feature = "test-utils"))]
     fail_next_prepare: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Holds the next completion between its packet snapshot and its claim,
+    /// once: it says it paused, then waits to be resumed.
+    #[cfg(test)]
+    pause_before_claim: std::sync::Arc<std::sync::Mutex<Option<ClaimPause>>>,
+    /// Holds the next set-aside release between its write and its launch,
+    /// with the launch lock held, once.
+    #[cfg(test)]
+    pause_before_set_aside_launch: std::sync::Arc<std::sync::Mutex<Option<ClaimPause>>>,
 }
+
+#[cfg(test)]
+type ClaimPause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 
 impl ParentResumesInFlight {
     fn entries(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, usize>> {
@@ -530,6 +544,60 @@ impl ParentResumesInFlight {
     fn take_injected_prepare_failure(&self) -> bool {
         self.fail_next_prepare
             .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Hold the next completion after its packet snapshot and before its
+    /// claim: the first receiver fires once it is held there, and sending on
+    /// the returned sender lets it go on.
+    #[cfg(test)]
+    pub(crate) fn pause_next_before_claim(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (paused, held) = tokio::sync::oneshot::channel();
+        let (resume, resumed) = tokio::sync::oneshot::channel();
+        *self
+            .pause_before_claim
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some((paused, resumed));
+        (held, resume)
+    }
+
+    #[cfg(test)]
+    fn take_pause_before_claim(&self) -> Option<ClaimPause> {
+        self.pause_before_claim
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+    }
+
+    /// Hold the next set-aside release after its write and before its
+    /// launch, with the job's launch lock held, as
+    /// [`Self::pause_next_before_claim`] holds a completion.
+    #[cfg(test)]
+    pub(crate) fn pause_next_before_set_aside_launch(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (paused, held) = tokio::sync::oneshot::channel();
+        let (resume, resumed) = tokio::sync::oneshot::channel();
+        *self
+            .pause_before_set_aside_launch
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some((paused, resumed));
+        (held, resume)
+    }
+
+    #[cfg(test)]
+    fn take_pause_before_set_aside_launch(&self) -> Option<ClaimPause> {
+        self.pause_before_set_aside_launch
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
     }
 
     /// Record a delivery to `parent_job_id`, alongside any other.
@@ -770,9 +838,10 @@ async fn notify_spawner_of_task_completion(
 /// is never pushed. A `dependency_unblock` marker after the anchor means a
 /// claim already resumed the parent with the result, unless `park_reported`:
 /// that claim resumed it with a park, and the result is still owed. Otherwise
-/// the parent moved on, or its turn ended without parking, and the push wakes
-/// it; an operator's stop on the anchor stays honoured, and the push then
-/// rides along passively on the parent's next turn.
+/// the parent moved on, its turn ended without parking, or a steered message
+/// set its park aside (`set_aside_for_message`), and the push wakes it; an
+/// operator's stop on the anchor stays honoured, and the push then rides along
+/// passively on the parent's next turn.
 async fn owed_batch_wake(
     db: &LocalDb,
     anchor: &str,
@@ -829,6 +898,18 @@ pub(super) async fn spawning_turn_receives_answer(
 /// each `(child job, packet)`. A failed record is logged: that batch's result
 /// then reaches the parent only through a parked turn's claim.
 pub(super) fn mark_owed_by_notice(orch: &Orchestrator, children: Vec<(String, String)>) {
+    if let Err(error) = try_mark_owed_by_notice(orch, children) {
+        log::warn!("{error}");
+    }
+}
+
+/// [`mark_owed_by_notice`] that reports a failed record, for a caller that
+/// answers without the results only once they are owed.
+pub(super) fn try_mark_owed_by_notice(
+    orch: &Orchestrator,
+    children: Vec<(String, String)>,
+) -> Result<(), String> {
+    let mut failures = Vec::new();
     for (child_job_id, packet_id) in children {
         let dbs = orch.db.clone();
         let child = child_job_id.clone();
@@ -857,9 +938,282 @@ pub(super) fn mark_owed_by_notice(orch: &Orchestrator, children: Vec<(String, St
             .map_err(|e| e.to_string())
         });
         if let Err(error) = marked {
-            log::warn!("Could not record task {child_job_id}'s result as owed by notice: {error}");
+            failures.push(format!(
+                "Could not record task {child_job_id}'s result as owed by notice: {error}"
+            ));
         }
     }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+/// What a task wait set aside for a steered message from `from` says, as the
+/// spawning call's answer and as the lead of the turn that continues (tenet
+/// 1439): one sentence each that the tasks are still running, where their
+/// results arrive, and that spawning them again would duplicate them.
+pub(super) fn set_aside_tasks_text(addresses: &[String], from: &str) -> String {
+    let (tasks, are, them) = if addresses.len() == 1 {
+        ("task", "is", "it")
+    } else {
+        ("tasks", "are", "them")
+    };
+    let at = if addresses.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " ({})",
+            addresses
+                .iter()
+                .map(|address| format!("`{address}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    format!(
+        "The wait on your sub-agent {tasks}{at} was set aside so a message from {from} could reach you, and that message follows. The {tasks} {are} still running, and each address shows where its task stands now. Their results arrive in this job as a notice when they settle. Spawning {them} again would start the same work a second time; if the message means you no longer need one, stop it at its address with action:\"stop\"."
+    )
+}
+
+/// Release a parent parked on its sub-agent tasks for a steered message (tenet
+/// 1439): the tasks run on, their results reach the parent as a waking
+/// `tasks:<anchor>:wait` notice, and the parent continues now with the message.
+///
+/// One write ends the anchor's `dependency_wait` as `set_aside_for_message`,
+/// by the same compare-and-swap on (`yielded`, `dependency_wait`) at the job's
+/// head that [`claim_dependency_unblock`] takes, and marks every blocking
+/// packet of the anchor owed by notice. Exactly one of a child's settlement
+/// and a message wins: a child that won resumes the parent with the results,
+/// and the message rides along. A failure to mark the packets fails the whole
+/// write and leaves the turn held, since their results would otherwise reach
+/// nobody. The anchor's end reason is not `user_stop`, so [`owed_batch_wake`]
+/// wakes the parent with the results when they settle.
+///
+/// The spawning calls are answered with [`set_aside_tasks_text`], which also
+/// leads the continuation, exactly as a settled batch's results answer them
+/// on the dependency-unblock path. The release owns the parent's successor:
+/// it holds the job's launch lock from before its write until the
+/// continuation has launched, so the parent is idle to no one else in
+/// between. A wake arriving then (a child's notice, another message) waits
+/// on the lock and attaches to this launch, rather than starting a successor
+/// that lacks the set-aside answer and the goal's release. Returns the tasks'
+/// addresses, or `None` when the anchor no longer heads the job parked on
+/// its tasks.
+pub(crate) fn release_task_wait_for_message(
+    orch: &Orchestrator,
+    db: &std::sync::Arc<LocalDb>,
+    job_id: &str,
+    anchor_turn_id: &str,
+    message: &crate::messages::delivery::MessageRef,
+) -> Result<Option<Vec<String>>, String> {
+    if crate::threads::is_dormant_thread_session_sync(db, job_id) {
+        return Ok(None);
+    }
+    let launch_lock = orch.job_launch_lock(job_id);
+    let launch_guard = launch_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let released = block_on({
+        let (db, job, anchor) = (db.clone(), job_id.to_string(), anchor_turn_id.to_string());
+        async move { release_task_wait_db(&db, &job, &anchor).await }
+    })?;
+    let Some(packets) = released else {
+        return Ok(None);
+    };
+    let (addresses, origin_run_id, session_id, change) = block_on({
+        let (db, job, anchor) = (db.clone(), job_id.to_string(), anchor_turn_id.to_string());
+        let children: Vec<String> = packets
+            .iter()
+            .filter_map(|packet| packet.result_artifact_job_id.clone())
+            .collect();
+        async move {
+            let mut addresses = Vec::with_capacity(children.len());
+            for child in &children {
+                if let Ok(Some(home)) = crate::jobs::queries::home_uri_for_job(&db, child).await {
+                    addresses.push(home);
+                }
+            }
+            let origin_run_id =
+                select_optional_text(&db, "SELECT run_id FROM turns WHERE id = ?1", &anchor)
+                    .await
+                    .map_err(|e| format!("Failed to load anchor turn run: {e}"))?;
+            let session_id = select_optional_text(
+                &db,
+                "SELECT current_session_id FROM jobs WHERE id = ?1",
+                &job,
+            )
+            .await
+            .map_err(|e| format!("Failed to load parent session: {e}"))?;
+            let change = crate::notify::turn_db_change_for_id(&db, &anchor, "update").await;
+            Ok::<_, String>((addresses, origin_run_id, session_id, change))
+        }
+    })?;
+    let _ = orch.services.emitter.emit("db-change", change);
+    let text = set_aside_tasks_text(&addresses, &message.from);
+    let mut suppress_user_event = false;
+    if let (Some(run_id), Some(session_id)) = (origin_run_id.as_deref(), session_id.as_deref()) {
+        let now = chrono::Utc::now().timestamp() as i32;
+        let mut answered = std::collections::HashSet::new();
+        for tool_use_id in packets
+            .iter()
+            .filter_map(|packet| packet.parent_tool_use_id.as_deref())
+        {
+            if !answered.insert(tool_use_id) {
+                continue;
+            }
+            let stored = block_on({
+                let (db, run, tool) = (db.clone(), run_id.to_string(), tool_use_id.to_string());
+                async move { Ok::<_, String>(tool_result_stored(&db, &run, &tool).await) }
+            })
+            .unwrap_or(false);
+            if stored {
+                continue;
+            }
+            match crate::execution::jobs::store_blocking_write_result_with_resolution(
+                orch,
+                run_id,
+                session_id,
+                tool_use_id,
+                crate::resource_support::blocking::BlockingResult::from(text.clone()),
+                false,
+                now,
+                Some(anchor_turn_id),
+                None,
+            ) {
+                Ok(()) => suppress_user_event = true,
+                Err(error) => {
+                    log::warn!("Failed to store the set-aside task tool_result: {error}");
+                    suppress_user_event = false;
+                    break;
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    if let Some((paused, resume)) = orch
+        .parent_resumes_in_flight
+        .take_pause_before_set_aside_launch()
+    {
+        let _ = paused.send(());
+        let _ = resume.blocking_recv();
+    }
+    let launched = crate::execution::jobs::continue_job_launch_locked_for_set_aside(
+        orch,
+        job_id,
+        &text,
+        crate::execution::jobs::ResumeContext {
+            suppress_user_event,
+            goal_reactivation: Some(GoalReactivation::OwnedConditionResolved(
+                GoalPauseOwner::DependencyWait {
+                    parked_turn_id: anchor_turn_id.to_string(),
+                },
+            )),
+            ..Default::default()
+        },
+        launch_guard,
+    );
+    // A child that settled before the write may have read the batch as owed
+    // to nobody; one settlement check now reports a batch that is complete.
+    // One still running reports when its last child settles.
+    if let Some(child) = packets
+        .iter()
+        .find_map(|packet| packet.result_artifact_job_id.clone())
+    {
+        deliver_owed_batch_if_settled(orch.clone(), child);
+    }
+    launched.map_err(|error| {
+        format!("its wait on its sub-agent tasks was set aside, but it did not continue: {error}")
+    })?;
+    Ok(Some(addresses))
+}
+
+/// The write half of [`release_task_wait_for_message`]: the anchor's end and
+/// its packets' debt, together or not at all. Returns the anchor's blocking
+/// packets, or `None` when the anchor no longer heads the job parked on them.
+async fn release_task_wait_db(
+    db: &LocalDb,
+    job_id: &str,
+    anchor_turn_id: &str,
+) -> Result<Option<Vec<crate::models::DelegatedWorkPacket>>, String> {
+    let (job, anchor) = (job_id.to_string(), anchor_turn_id.to_string());
+    db.write(move |conn| {
+        let (job, anchor) = (job.clone(), anchor.clone());
+        Box::pin(async move {
+            let now = chrono::Utc::now().timestamp();
+            let ended = conn
+                .execute(
+                    "UPDATE turns SET state = 'complete', end_reason = ?3, updated_at = ?4
+                      WHERE id = ?2 AND state = 'yielded' AND yield_reason = 'dependency_wait'
+                        AND id = (SELECT current_turn_id FROM jobs WHERE id = ?1)",
+                    cairn_db::turso::params![
+                        job.as_str(),
+                        anchor.as_str(),
+                        crate::models::TurnEndReason::SetAsideForMessage.to_string(),
+                        now
+                    ],
+                )
+                .await?;
+            if ended == 0 {
+                return Ok(None);
+            }
+            let mut rows = conn
+                .query(
+                    "SELECT execution_id FROM jobs WHERE id = ?1",
+                    cairn_db::turso::params![job.as_str()],
+                )
+                .await?;
+            let execution_id = match rows.next().await? {
+                Some(row) => row.opt_text(0)?,
+                None => None,
+            };
+            drop(rows);
+            let execution_id = execution_id.ok_or_else(|| {
+                crate::storage::DbError::internal(format!(
+                    "job {job} has no execution, so its tasks' results cannot be owed by notice"
+                ))
+            })?;
+            let packets: Vec<_> = cairn_workflow::delegated_packets::list(conn, &execution_id)
+                .await?
+                .into_iter()
+                .filter(|packet| {
+                    packet.parent_job_id == job
+                        && packet.parent_turn_id.as_deref() == Some(anchor.as_str())
+                        && !packet.background
+                })
+                .collect();
+            for packet in &packets {
+                cairn_workflow::delegated_packets::update(
+                    conn,
+                    &execution_id,
+                    &packet.id,
+                    &cairn_workflow::delegated_packets::PacketChange {
+                        owed_by_notice: true,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            }
+            let _ = cairn_db::stored_status::notifications::turn_state_written(
+                conn,
+                &anchor,
+                cairn_db::stored_status::notifications::FailureOwner::Operator,
+            )
+            .await?;
+            let _ = cairn_db::stored_status::jobs::set_head_turn(
+                conn,
+                &job,
+                cairn_db::stored_status::jobs::HeadTurn::Idle,
+                now,
+            )
+            .await?;
+            conn.on_commit(cairn_db::admission_hint::evidence_changed);
+            Ok(Some(packets))
+        })
+    })
+    .await
+    .map_err(|e| format!("Failed to set aside the task wait: {e}"))
 }
 
 /// Deliver a batch now owed by notice if it already settled: a child that
@@ -1477,6 +1831,11 @@ fn resume_parent_after_task_settled(
             // still owed. The delivery is in flight from before the claim, so a
             // marker this path commits is never read as stranded.
             let in_flight = in_flight.begin(&refreshed_packet.parent_job_id);
+            #[cfg(test)]
+            if let Some((paused, resume)) = in_flight.set.take_pause_before_claim() {
+                let _ = paused.send(());
+                let _ = resume.await;
+            }
             let marker = match stranded_marker.as_deref() {
                 Some(marker) => {
                     marker_still_owed(&db, &refreshed_packet.parent_job_id, parent_turn_id, marker)
@@ -1494,7 +1853,19 @@ fn resume_parent_after_task_settled(
                 }
                 // No parked anchor to resume. A live completion of a batch the
                 // spawning call did not answer still reaches the parent; a
-                // repair wakes only a parent parked on the anchor.
+                // repair wakes only a parent parked on the anchor. The debt is
+                // read again here rather than trusted from the snapshot above:
+                // a steered message's release that beat this claim recorded it
+                // in the same write that ended the anchor, after that snapshot.
+                let mut refreshed = Vec::with_capacity(grouped_packets.len());
+                for packet in &grouped_packets {
+                    refreshed.push(
+                        refresh_packet_state(&db, &execution_id, &packet.id)
+                            .await?
+                            .unwrap_or_else(|| packet.clone()),
+                    );
+                }
+                let grouped_packets = refreshed;
                 let owed = grouped_packets.iter().any(|packet| packet.owed_by_notice);
                 if mode == ResumeMode::Repair || !owed {
                     return Ok(None);
@@ -1907,6 +2278,136 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    /// The anchor's packets: two of its blocking batch (one already done), one
+    /// background task of the same turn, and one of another turn.
+    async fn seed_anchor_packets(db: &LocalDb) {
+        db.execute_script(
+            "INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at)
+               VALUES('i','proj',7,'I','active','active','none',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq,snapshot)
+               VALUES('e','r','i','proj','running',1,1,'{}');
+             UPDATE jobs SET execution_id = 'e' WHERE id = 'job';",
+        )
+        .await
+        .unwrap();
+        let spec = |background: bool| {
+            serde_json::json!({
+                "origin": "task_tool",
+                "title": "Explore",
+                "agentConfigId": "Explore",
+                "ownership": { "cwd": "/tmp" },
+                "outputContract": { "schemaType": "return" },
+                "background": background,
+            })
+            .to_string()
+        };
+        for (seq, id, turn, status, background) in [
+            (1, "p-run", "anchor", "running", false),
+            (2, "p-done", "anchor", "completed", false),
+            (3, "p-background", "anchor", "running", true),
+            (4, "p-earlier", "earlier", "running", false),
+        ] {
+            db.execute(
+                "INSERT INTO delegated_packets (execution_id, id, seq, parent_job_id, parent_turn_id, status, spec, created_at)
+                 VALUES ('e', ?1, ?2, 'job', ?3, ?4, ?5, 1)",
+                cairn_db::turso::params![id, seq, turn, status, spec(background)],
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn owed_packets(db: &LocalDb) -> Vec<String> {
+        db.query_all(
+            "SELECT id FROM delegated_packets
+              WHERE json_extract(spec, '$.owedByNotice') = 1 ORDER BY id",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// A steered message's release and a child's dependency-unblock claim
+    /// race on the same parked anchor, and exactly one wins. The release ends
+    /// the anchor and owes the anchor's blocking batch by notice in the same
+    /// write, leaving its background tasks and other turns' batches alone, and
+    /// the owed batch then wakes the parent when it settles.
+    #[tokio::test]
+    async fn a_task_wait_release_and_the_unblock_claim_win_once_between_them() {
+        let db = migrated_db_with_dependency_anchor().await;
+        seed_anchor_packets(&db).await;
+
+        let mut released: Vec<String> = release_task_wait_db(&db, "job", "anchor")
+            .await
+            .unwrap()
+            .expect("the parked anchor is released")
+            .into_iter()
+            .map(|packet| packet.id)
+            .collect();
+        released.sort();
+        assert_eq!(released, vec!["p-done", "p-run"]);
+        assert_eq!(owed_packets(&db).await, vec!["p-done", "p-run"]);
+        assert_eq!(turn_state(&db, "anchor").await, "complete");
+        assert_eq!(
+            db.query_opt_text("SELECT end_reason FROM turns WHERE id = 'anchor'", ())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("set_aside_for_message")
+        );
+        assert!(
+            claim_dependency_unblock(&db, "job", "anchor")
+                .await
+                .unwrap()
+                .is_none(),
+            "a child settling after the release resumes nothing"
+        );
+        assert!(matches!(
+            owed_batch_wake(&db, "anchor", false).await.unwrap(),
+            Some(Wake::Wake)
+        ));
+        assert!(release_task_wait_db(&db, "job", "anchor")
+            .await
+            .unwrap()
+            .is_none());
+
+        let db = migrated_db_with_dependency_anchor().await;
+        seed_anchor_packets(&db).await;
+        assert!(claim_dependency_unblock(&db, "job", "anchor")
+            .await
+            .unwrap()
+            .is_some());
+        assert!(
+            release_task_wait_db(&db, "job", "anchor")
+                .await
+                .unwrap()
+                .is_none(),
+            "a message after the child won rides along on its resume"
+        );
+        assert!(owed_packets(&db).await.is_empty());
+    }
+
+    /// The set-aside answer says, one sentence each, that the tasks still
+    /// run, where their results arrive, and that spawning them again would
+    /// duplicate them.
+    #[test]
+    fn the_set_aside_text_says_the_tasks_run_on_and_not_to_spawn_them_again() {
+        let text = set_aside_tasks_text(
+            &["cairn://p/prj/1/1/builder/task/probe".into()],
+            "the operator",
+        );
+        for expected in [
+            "`cairn://p/prj/1/1/builder/task/probe`",
+            "a message from the operator",
+            "The task is still running",
+            "as a notice",
+            "Spawning it again would start the same work a second time",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
     }
 
     /// Operator cancellation removes the yielded-anchor ownership predicate.
@@ -2427,6 +2928,204 @@ pub(super) mod background_completion_tests {
             Some("native-thread")
         );
     }
+    /// A steered message releases a parent parked on its task while that task
+    /// settles. The settling child's completion runs inside the window between
+    /// the release's write and its launch, and must not start a successor of
+    /// its own: the release holds the job's launch lock across that window.
+    /// The one successor is the release's: one provider turn, led by the
+    /// set-aside answer, with the goal reactivated before it, the spawning call
+    /// answered with that answer, and the steered message delivered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_set_aside_release_owns_the_sole_successor_while_a_child_settles() {
+        use crate::orchestrator::attention_push::{push, Boundary};
+        let db = crate::storage::migrated_test_db("set-aside-release-launch.db").await;
+        seed(&db, &[("pkt-1", "j-c1", false, "running")]).await;
+        db.execute_script(
+            "INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at)
+               VALUES('session-parent','j-parent','codex','native-thread','open',1,1,1);
+             INSERT INTO runs(id,job_id,issue_id,project_id,session_id,status,start_mode,created_at,updated_at)
+               VALUES('run-parent','j-parent','i','p','session-parent','live','resume',1,1);
+             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,started_at,updated_at)
+               VALUES('T1','session-parent','run-parent','j-parent',1,'running','initial',1,1,1);
+             UPDATE jobs
+                SET current_session_id='session-parent', current_turn_id='T1',
+                    agent_config_id='Builder', model='gpt-5.6-sol'
+              WHERE id='j-parent';
+             UPDATE executions SET snapshot=json_set(snapshot, '$.delegatedPackets[0].parentToolUseId', 'tool-write') WHERE id='e';
+             INSERT INTO messages (id, channel_type, sender_name, content, created_at, urgency)
+               VALUES ('msg-1', 'direct', 'cairn://p/prj/7/1/coordinator', 'the plan changed', 1, 'steer');",
+        )
+        .await
+        .unwrap();
+        push(
+            &db,
+            "j-parent",
+            "cairn://p/prj/7/1/builder",
+            Wake::Wake,
+            Boundary::Event,
+            "direct:msg-1",
+        )
+        .await
+        .unwrap();
+        let orch = test_orchestrator(db);
+        let (stdin, requests, provider_turn) =
+            crate::backends::codex::scripted_delegated_wait_stdin_for_test(
+                "native-thread",
+                "provider-parent",
+            );
+        let mut handle = RunHandle::new(
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(Some(stdin))),
+            Some("session-parent".into()),
+            Some("j-parent".into()),
+        );
+        handle.backend = Some("codex".into());
+        handle.model = Some("gpt-5.6-sol".into());
+        handle.begin_turn(ANCHOR);
+        orch.process_state
+            .processes
+            .lock()
+            .unwrap()
+            .register("run-parent".into(), handle);
+        orch.process_state
+            .set_current_turn_id("run-parent", Some(ANCHOR));
+        let parent = super::super::common::ParentRunContext {
+            run_id: "run-parent".into(),
+            job_id: "j-parent".into(),
+            execution_id: Some("e".into()),
+            project_id: "p".into(),
+            project_key: "prj".into(),
+        };
+        let waiting_packet = serde_json::from_value(serde_json::json!({
+            "id": "pkt-1",
+            "parentJobId": "j-parent",
+            "parentTurnId": ANCHOR,
+            "origin": "task_tool",
+            "title": "Explore",
+            "problemStatement": "x",
+            "agentConfigId": "Explore",
+            "ownership": { "cwd": "/tmp" },
+            "outputContract": { "schemaType": "return" },
+            "status": "running",
+            "resultArtifactJobId": "j-c1",
+            "createdAt": 0
+        }))
+        .unwrap();
+        prepare_parent_for_delegated_wait(&orch, &parent, &waiting_packet).unwrap();
+        crate::orchestrator::lifecycle::suspend_run_for_durable_wait(
+            &orch,
+            "run-parent",
+            "delegated_wait_suspended",
+            GoalPauseOwner::DependencyWait {
+                parked_turn_id: ANCHOR.to_string(),
+            },
+        )
+        .unwrap();
+        *provider_turn.lock().unwrap() = None;
+        set_job_status(&orch.db.local, "j-c1", "complete").await;
+        let turn_starts = || {
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request["method"] == "turn/start")
+                .count()
+        };
+
+        let (held, resume) = orch
+            .parent_resumes_in_flight
+            .pause_next_before_set_aside_launch();
+        let release = tokio::task::spawn_blocking({
+            let orch = orch.clone();
+            move || {
+                let db = orch.db.local.clone();
+                super::release_task_wait_for_message(
+                    &orch,
+                    &db,
+                    "j-parent",
+                    ANCHOR,
+                    &crate::messages::delivery::MessageRef {
+                        from: "cairn://p/prj/7/1/coordinator".into(),
+                        message_id: "msg-1".into(),
+                    },
+                )
+            }
+        });
+        held.await.expect("the release wrote and holds the launch");
+        let completion = tokio::task::spawn_blocking({
+            let orch = orch.clone();
+            move || resume_suspended_parent_after_task_completion(&orch, "j-c1")
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(
+            turn_starts(),
+            0,
+            "the settling child launched nothing while the release held the launch"
+        );
+        resume.send(()).unwrap();
+        let addresses = release.await.unwrap().unwrap();
+        assert!(addresses.is_some(), "the release won the parked anchor");
+        completion.await.unwrap().unwrap();
+
+        let sent = requests.lock().unwrap().clone();
+        let starts: Vec<usize> = sent
+            .iter()
+            .enumerate()
+            .filter(|(_, request)| request["method"] == "turn/start")
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(starts.len(), 1, "exactly one successor: {sent:?}");
+        let prompt = sent[starts[0]]["params"]["input"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            prompt.contains("was set aside so a message from cairn://p/prj/7/1/coordinator"),
+            "{prompt}"
+        );
+        assert!(
+            sent[..starts[0]]
+                .iter()
+                .any(|request| request["method"] == "thread/goal/set"
+                    && request["params"]["status"] == "active"),
+            "the dependency wait's goal pause is released before the successor: {sent:?}"
+        );
+        let answer = orch
+            .db
+            .local
+            .query_opt_text(
+                "SELECT data FROM events WHERE run_id='run-parent' AND event_type='tool_result' AND json_extract(data,'$.toolUseId')='tool-write'",
+                (),
+            )
+            .await
+            .unwrap()
+            .expect("the spawning call is answered");
+        assert!(answer.contains("was set aside"), "{answer}");
+        assert!(
+            orch.db
+                .local
+                .query_opt_text(
+                    "SELECT id FROM turns WHERE predecessor_id = ?1 AND start_reason = 'dependency_unblock'",
+                    (ANCHOR.to_string(),),
+                )
+                .await
+                .unwrap()
+                .is_none(),
+            "the child did not resume the parent around the release"
+        );
+        assert!(
+            orch.db
+                .local
+                .query_opt_text(
+                    "SELECT delivered_event_id FROM attention_pushes WHERE key = 'direct:msg-1'",
+                    (),
+                )
+                .await
+                .unwrap()
+                .is_some(),
+            "the steered message is delivered by the successor"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn operator_stop_with_running_child_never_publishes_dependency_unblock() {
         let db = crate::storage::migrated_test_db("delegated-wait-operator-stop.db").await;
@@ -2717,6 +3416,58 @@ pub(super) mod background_completion_tests {
     }
     /// A non-background batch takes the blocking successor path and never creates
     /// a `tasks:` push.
+    /// The interleaving a steered message's release can force on a finishing
+    /// child: the child snapshots its batch (owed to nobody yet), the release
+    /// ends the parked anchor and owes the batch by notice, then the child
+    /// loses its claim. The child must still deliver the batch, as exactly one
+    /// waking `tasks:T1:wait` notice, and must resume nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_child_that_loses_its_claim_to_a_release_still_delivers_one_notice() {
+        let db = crate::storage::migrated_test_db("release-stale-snapshot.db").await;
+        seed(&db, &[("pkt-1", "j-c1", false, "complete")]).await;
+        db.execute_script(
+            "INSERT INTO turns(id, session_id, job_id, sequence, state, yield_reason, start_reason, created_at, updated_at)
+               VALUES ('T1', 's-parent', 'j-parent', 1, 'yielded', 'dependency_wait', 'initial', 1, 1);
+             UPDATE jobs SET current_turn_id = 'T1' WHERE id = 'j-parent';",
+        )
+        .await
+        .unwrap();
+        let orch = test_orchestrator(db);
+        let db = orch.db.local.clone();
+        let (held, resume) = orch.parent_resumes_in_flight.pause_next_before_claim();
+
+        let completion = tokio::task::spawn_blocking({
+            let orch = orch.clone();
+            move || resume_suspended_parent_after_task_completion(&orch, "j-c1")
+        });
+        held.await.expect("the completion took its snapshot");
+        let released = super::release_task_wait_db(&db, "j-parent", "T1")
+            .await
+            .unwrap()
+            .expect("the release wins the parked anchor");
+        assert_eq!(released.len(), 1);
+        resume.send(()).unwrap();
+        completion.await.unwrap().unwrap();
+
+        let pushes = parent_pushes(&orch).await;
+        assert_eq!(
+            pushes
+                .iter()
+                .map(|push| push.key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tasks:T1:wait"],
+            "the batch is delivered once"
+        );
+        assert!(pushes[0].wake == Wake::Wake, "the notice wakes the parent");
+        assert_eq!(
+            db.query_opt_text("SELECT id FROM turns WHERE predecessor_id = 'T1'", ())
+                .await
+                .unwrap(),
+            None,
+            "nothing resumed the parent for the batch"
+        );
+    }
+
     #[tokio::test]
     async fn blocking_batch_creates_no_tasks_push() {
         let db = crate::storage::migrated_test_db("bg-blocking.db").await;

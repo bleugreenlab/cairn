@@ -360,7 +360,7 @@ pub(crate) async fn was_cancelled(db: &LocalDb, id: &str) -> bool {
 /// Whether a trigger polling for this suspension's condition should keep going.
 ///
 /// A trigger loses its row in two ways: a Stop cancels it, or something else
-/// resolves it first (an escalated message ending a `waitFor`, see
+/// resolves it first (a steered message ending a `waitFor`, see
 /// [`steer_parked_waits`]). Either way nothing it finds can be delivered, so
 /// a polling loop stands down rather than watching a resolved row until its
 /// condition happens to hit. No row at all is the inline phase, before the
@@ -388,9 +388,9 @@ async fn wait_row_state(db: &LocalDb, id: &str) -> Option<String> {
 pub(crate) struct ParkedWaits {
     /// Each active call's [`Condition::label`], in creation order.
     pub(crate) labels: Vec<String>,
-    /// Whether an escalated message may steer this park: every active call is
-    /// a parked `waitFor` or routed `run` batch, and at least one of them is
-    /// still pending ([`steer_parked_waits`]).
+    /// Whether a steered message may set this park aside: every active call
+    /// is a parked `waitFor` or a `run` batch that runs on detached, and at
+    /// least one of them is still pending ([`steer_parked_waits`]).
     pub(crate) supersedable: bool,
     /// What a reader should know about when a call resolves at the latest, such
     /// as the deadline of a recovering terminal a wait is parked on.
@@ -431,19 +431,19 @@ enum ParkClaim {
     /// Evidence about a `waitFor`'s own subject (a restarting terminal's
     /// notice): only `waitFor` calls end, each answered with `result`.
     TimedWaits { result: String },
-    /// An escalated direct message (tenet 1439): `waitFor` calls end, and
-    /// routed `run` batches detach ([`Condition::is_steerable`]).
-    Escalation(crate::messages::delivery::DirectMessageRef),
+    /// A steered message, from any sender (tenet 1439): `waitFor` calls end,
+    /// and `run` batches detach ([`Condition::is_steerable`]).
+    Message(crate::messages::delivery::MessageRef),
     /// A direct message from someone who may confirm a parked resume gate:
     /// only the gate's call ends, answered `changes_requested`.
-    GateFeedback(crate::messages::delivery::DirectMessageRef),
+    GateFeedback(crate::messages::delivery::MessageRef),
 }
 
 impl ParkClaim {
     fn may_end(&self, condition: &Condition) -> bool {
         match self {
             Self::TimedWaits { .. } => condition.is_wait_for(),
-            Self::Escalation(_) => condition.is_steerable(),
+            Self::Message(_) => condition.is_steerable(),
             Self::GateFeedback(_) => matches!(condition, Condition::ArtifactGate { .. }),
         }
     }
@@ -453,10 +453,10 @@ impl ParkClaim {
     fn result_for(&self, condition: &Condition, waiting: Option<&str>) -> String {
         match (self, condition) {
             (Self::TimedWaits { result }, _) => result.clone(),
-            (Self::Escalation(message), Condition::RunBatch { request_id, .. }) => {
+            (Self::Message(message), Condition::RunBatch { request_id, .. }) => {
                 detached_by_message_result(message, request_id, waiting)
             }
-            (Self::Escalation(message), _) => superseded_by_message_result(message),
+            (Self::Message(message), _) => superseded_by_message_result(message),
             (Self::GateFeedback(message), condition) => {
                 crate::execution::gates::resume_gate::changes_requested_result(condition, message)
             }
@@ -482,10 +482,11 @@ fn only_calls_that(waits: &[(Record, String, bool)], may_end: impl Fn(&Condition
         && waits.iter().any(|(_, state, _)| state == "pending")
 }
 
-/// Whether these active calls are a park an escalated message may steer: each
-/// is a `waitFor`, which only observes something, or a routed `run` batch,
-/// which runs on detached and reports to its handle. An MCP continuation, an
-/// operator request, or a host batch has no detached form, so it holds.
+/// Whether these active calls are a park a steered message may set aside:
+/// each is a `waitFor`, which only observes something, or a `run` batch, which
+/// runs on detached and reports to its handle. An MCP continuation has no
+/// detached form and an operator request waits on a person's hand, so either
+/// holds the whole park.
 fn steerable_waits_only(waits: &[(Record, String, bool)]) -> bool {
     only_calls_that(waits, Condition::is_steerable)
 }
@@ -540,9 +541,10 @@ pub(crate) async fn parked_waits_of_turn(
 }
 
 /// The result a superseded `waitFor` call returns, so the agent reads why its
-/// wait ended early. The message itself arrives in the resume briefing.
+/// wait ended early and who ended it: an agent's home, the operator, or
+/// `system`. The message itself arrives in the resume briefing.
 pub(crate) fn superseded_by_message_result(
-    message: &crate::messages::delivery::DirectMessageRef,
+    message: &crate::messages::delivery::MessageRef,
 ) -> String {
     serde_json::json!({
         "outcome": "superseded_by_message",
@@ -552,18 +554,20 @@ pub(crate) fn superseded_by_message_result(
     .to_string()
 }
 
-/// The outcome a `run` call answered early for an escalated message records.
+/// The outcome a `run` call answered early for a steered message records.
 const DETACHED_FOR_MESSAGE_OUTCOME: &str = "detached_for_message";
 
 /// Why a steered wait left its batch a detached row.
 pub const STEERED_WHILE_RUNNING: &str =
-    "its call was answered early to deliver an escalated message while the batch ran";
+    "its call was answered early to deliver a message while the batch ran";
 
-/// The result a parked `run` call returns when an escalated message steers its
-/// turn: the batch carries on where it was (still waiting for a machine when
-/// `waiting` says so), and its result reaches the job as a notice.
+/// The result a parked `run` call returns when a steered message sets its
+/// turn's park aside: the batch carries on where it was (still waiting for a
+/// machine when `waiting` says so), and its result reaches the job as a
+/// notice. The note says each of those in a sentence, and that running it
+/// again would duplicate it.
 pub(crate) fn detached_by_message_result(
-    message: &crate::messages::delivery::DirectMessageRef,
+    message: &crate::messages::delivery::MessageRef,
     request_id: &str,
     waiting: Option<&str>,
 ) -> String {
@@ -573,15 +577,16 @@ pub(crate) fn detached_by_message_result(
         Some(waiting) => format!(
             "Its batch has not started yet: it is {waiting}, and it keeps its place in the queue."
         ),
-        None => "Its batch keeps running.".to_string(),
+        None => "Its batch is still running.".to_string(),
     };
+    let from = &message.from;
     serde_json::json!({
         "outcome": DETACHED_FOR_MESSAGE_OUTCOME,
         "from": message.from,
         "messageId": message.message_id,
         "batch": handle,
         "note": format!(
-            "This call answered early so an escalated message could reach you. {stands} Nothing was cancelled. Cairn delivers its result to this job as a notice, and `{handle}` shows where it stands now. Do not re-run it; cancel it there if the message means you no longer need it."
+            "This call answered early so a message from {from} could reach you. {stands} Its result arrives in this job as a notice when the batch settles, and `{handle}` shows where it stands now. Running it again would start the same work a second time beside this one; if the message means you no longer need it, cancel it at `{handle}`."
         ),
     })
     .to_string()
@@ -608,12 +613,13 @@ fn is_detached_for_message(resolution: Option<&str>) -> bool {
         })
 }
 
-/// Steer a parked turn for an escalated direct message (tenet 1439): resume it
-/// with the message without cancelling anything.
+/// Set a parked turn's park aside for a steered message, from any sender
+/// (tenet 1439): resume it with the message without cancelling anything.
 ///
 /// A `waitFor` only observes something, so ending it loses nothing: the agent
-/// resumes with the message and can wait again. A routed `run` batch keeps
-/// running: its call is answered with [`detached_by_message_result`], and in
+/// resumes with the message and can wait again. A `run` batch keeps running,
+/// on a machine or, for a host batch, in its own task inside Cairn: its call
+/// is answered with [`detached_by_message_result`], and in
 /// the same write the batch becomes a `running` detached row, which its own
 /// resolver settles and reports to the job as a notice when it finishes (the
 /// cairn/6145 path). Anything else parked in the same turn has no such form,
@@ -629,21 +635,21 @@ fn is_detached_for_message(resolution: Option<&str>) -> bool {
 /// turn that drains the pending `direct:` pushes.
 ///
 /// Returns the steered calls' labels, or `None` when the park is not one an
-/// escalation may steer. The resume runs on the ambient runtime; with none, the
+/// steered message may set aside. The resume runs on the ambient runtime; with none, the
 /// claimed rows are re-driven by the periodic sweep of stale `resolving` rows.
 pub(crate) fn steer_parked_waits(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
     job_id: &str,
     turn_id: &str,
-    message: &crate::messages::delivery::DirectMessageRef,
+    message: &crate::messages::delivery::MessageRef,
 ) -> Result<Option<Vec<String>>, String> {
     steer_with(
         orch,
         db,
         job_id,
         turn_id,
-        ParkClaim::Escalation(message.clone()),
+        ParkClaim::Message(message.clone()),
     )
 }
 
@@ -659,7 +665,7 @@ pub(crate) fn steer_gate_feedback(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
     job_id: &str,
-    message: &crate::messages::delivery::DirectMessageRef,
+    message: &crate::messages::delivery::MessageRef,
 ) -> Result<Option<(Vec<String>, Record)>, String> {
     let parked = crate::storage::run_db_blocking({
         let (db, job_id) = (db.clone(), job_id.to_string());
@@ -814,7 +820,7 @@ async fn claim_parked_waits(
                     continue;
                 }
                 let waiting = match claim {
-                    ParkClaim::Escalation(_) => unplaced_wait(&record.condition),
+                    ParkClaim::Message(_) => unplaced_wait(&record.condition),
                     ParkClaim::TimedWaits { .. } | ParkClaim::GateFeedback(_) => None,
                 };
                 let result = claim.result_for(&record.condition, waiting.as_deref());
@@ -1037,12 +1043,15 @@ impl Condition {
         matches!(self, Condition::RunBatch { host: false, .. })
     }
 
-    /// Whether an escalated message may answer this call early and resume its
-    /// turn without cancelling anything: a `waitFor`, or a run batch on a
-    /// machine, which runs on detached. A host batch's items are interrupted
-    /// when nobody waits on them, so it holds.
+    /// Whether a steered message may answer this call early and resume its
+    /// turn without cancelling anything: a `waitFor`, or a run batch, which
+    /// runs on detached. A parked host batch always may: it parked because it
+    /// holds an item allowed past the window, and its task runs on in this
+    /// process and settles the detached row the claim writes, exactly as a
+    /// batch that went to the background does. A restart ends it, as it ends
+    /// any host batch, and its row then reports that it ran inside Cairn.
     pub(crate) fn is_steerable(&self) -> bool {
-        self.is_wait_for() || self.is_tree_run_batch()
+        self.is_wait_for() || matches!(self, Condition::RunBatch { .. })
     }
 
     /// Whether this is a `waitFor` condition, which only observes something,
@@ -1604,8 +1613,8 @@ async fn settle_held_inline(db: &LocalDb, record: &Record) -> Result<HeldDeliver
     .map_err(|error| error.to_string())
 }
 
-/// Settle a held call that answered early with its batch's handle because an
-/// escalated message steered it (tenet 1439), BEFORE that reply leaves the
+/// Settle a held call that answered early with its batch's handle because a
+/// steered message set it aside (tenet 1439), BEFORE that reply leaves the
 /// host. The row resolves as delivered on the call's own socket whatever its
 /// turn's state, since the call has answered there; the batch's result now
 /// belongs to its detached row, written before this, which holds the branch
@@ -3872,7 +3881,7 @@ pub fn live_resolvers(orch: &Orchestrator) -> HashSet<String> {
 ///
 /// A resolution that fails while the host stays up is retried here, not left
 /// for the next boot: a parked agent is reached only through its own resolution
-/// (an escalated message ends a `waitFor` park by driving this same path), so a
+/// (a steered message ends a `waitFor` park by driving this same path), so a
 /// row stranded in `resolving` strands the agent with it (cairn/5778).
 pub(crate) async fn drive_resolution<'a>(
     orch: &Orchestrator,
@@ -4770,7 +4779,7 @@ pub mod testing {
 
     use crate::internal::services::testing::CapturingEmitter;
 
-    use crate::messages::delivery::DirectMessageRef;
+    use crate::messages::delivery::MessageRef;
 
     use crate::services::testing::TestServicesBuilder;
     use crate::storage::SearchIndex;
@@ -4995,14 +5004,15 @@ pub mod testing {
         }
     }
 
-    /// A direct message to the parked builder from its coordinator, persisted
-    /// and pushed the way the message handler does before it nudges.
-    pub async fn seed_direct(orch: &Orchestrator, urgency: &str) -> DirectMessageRef {
+    /// A direct message to the parked builder from its coordinator at
+    /// `urgency`, persisted and pushed the way the message handler does before
+    /// it nudges. The lookup names it by its sender, as returned.
+    pub async fn seed_direct(orch: &Orchestrator, urgency: &str) -> MessageRef {
         orch.db
             .local
             .execute(
                 "INSERT INTO messages (id, channel_type, sender_name, content, created_at, urgency)
-                 VALUES ('msg-1', 'direct', 'coordinator', 'stop waiting, the plan changed', 1, ?1)",
+                 VALUES ('msg-1', 'direct', 'cairn://p/prj/1/1/coordinator', 'stop waiting, the plan changed', 1, ?1)",
                 (urgency.to_string(),),
             )
             .await
@@ -5030,7 +5040,7 @@ pub mod testing {
         )
         .await
         .unwrap();
-        DirectMessageRef {
+        MessageRef {
             from: "cairn://p/prj/1/1/coordinator".into(),
             message_id: "msg-1".into(),
         }
@@ -10831,7 +10841,7 @@ mod tests {
             Some("user_stop")
         );
     }
-    use crate::messages::delivery::{nudge_for_direct_message, Hold, NudgeOutcome};
+    use crate::messages::delivery::{nudge_job_for_urgency, Hold, NudgeOutcome};
     use crate::messages::queued::DeliveryUrgency;
     #[tokio::test]
     async fn an_escalated_direct_ends_terminal_and_checks_parks_and_their_triggers_stand_down() {
@@ -10864,11 +10874,10 @@ mod tests {
             };
             insert(&orch.db.local, &record).await.unwrap();
             register_warm(&orch);
-            let message = seed_direct(&orch, "interrupt").await;
+            seed_direct(&orch, "interrupt").await;
 
             assert_eq!(
-                nudge_for_direct_message(&orch, "job-1", DeliveryUrgency::Interrupt, &message)
-                    .unwrap(),
+                nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Interrupt).unwrap(),
                 NudgeOutcome::SupersededWait {
                     labels: vec![label.into()]
                 }
@@ -10901,19 +10910,25 @@ mod tests {
             assert_eq!(wait_state(&orch).await, "resolved", "{label}");
         }
     }
+    /// A message sent at `queue` is not steered: a `waitFor` park holds it and
+    /// says a steered message would reach the agent now.
     #[tokio::test]
-    async fn a_plain_direct_to_a_waitfor_park_is_held_and_names_the_escalation() {
+    async fn a_queued_direct_to_a_waitfor_park_is_held_and_names_the_steer() {
         let (orch, base, _) = durable_env().await;
         let wait = ten_minute_wait(base);
         insert(&orch.db.local, &wait).await.unwrap();
         register_warm(&orch);
-        let message = seed_direct(&orch, "steer").await;
+        seed_direct(&orch, "queue").await;
 
-        let outcome =
-            nudge_for_direct_message(&orch, "job-1", DeliveryUrgency::Steer, &message).unwrap();
+        let outcome = nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Queue).unwrap();
         let NudgeOutcome::Held(hold) = outcome else {
-            panic!("a plain message must not end a wait: {outcome:?}");
+            panic!("a queued message must not end a wait: {outcome:?}");
         };
+        assert!(
+            hold.render().contains("a steered message reaches it now"),
+            "{}",
+            hold.render()
+        );
         assert_eq!(
             hold,
             Hold::Wait {
@@ -10931,10 +10946,11 @@ mod tests {
         assert!(wait_resolved_turns(&orch).await.is_empty());
         assert!(!direct_push_delivered(&orch).await);
     }
-    /// A `waitFor` beside a routed batch ends with it, in one resume; a host
-    /// batch has no detached form, so a turn parked on one still holds.
+    /// A `waitFor` beside a routed batch ends with it, in one resume, and a
+    /// parked host batch detaches the same way. A park beside an MCP
+    /// continuation still holds: it has no detached form.
     #[tokio::test]
-    async fn an_escalated_direct_steers_a_waitfor_beside_a_run_and_holds_for_a_host_batch() {
+    async fn a_steered_direct_sets_aside_waits_and_run_batches_and_holds_for_an_mcp_continuation() {
         let batch_of = |base: &Record| Record {
             condition: run_batch_condition(false, Some("cargo test")),
             deadline: None,
@@ -10948,9 +10964,9 @@ mod tests {
             .await
             .unwrap();
         register_warm(&orch);
-        let message = seed_direct(&orch, "interrupt").await;
+        seed_direct(&orch, "steer").await;
         assert_eq!(
-            nudge_for_direct_message(&orch, "job-1", DeliveryUrgency::Interrupt, &message).unwrap(),
+            nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Steer).unwrap(),
             NudgeOutcome::SupersededWait {
                 labels: vec!["waitFor: duration".into(), "run: cargo test".into()]
             }
@@ -10976,19 +10992,48 @@ mod tests {
         };
         insert(&orch.db.local, &host).await.unwrap();
         register_warm(&orch);
-        let message = seed_direct(&orch, "interrupt").await;
+        seed_direct(&orch, "interrupt").await;
         assert_eq!(
-            nudge_for_direct_message(&orch, "job-1", DeliveryUrgency::Interrupt, &message).unwrap(),
-            NudgeOutcome::Held(Hold::Wait {
-                labels: vec!["run: slow".into()],
-                supersedable: false,
-                notes: Vec::new(),
-                since: Some(host.created.div_euclid(1000)),
-                bound: None,
-            })
+            nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Interrupt).unwrap(),
+            NudgeOutcome::SupersededWait {
+                labels: vec!["run: slow".into()]
+            }
         );
-        assert_eq!(wait_state(&orch).await, "pending");
-        assert!(wait_resolved_turns(&orch).await.is_empty());
+        eventually_resolved_turns(&orch, 1).await;
+        let detached = super::super::run::detached::load(&orch.db.local, "request-1")
+            .await
+            .unwrap()
+            .expect("the host batch runs on under a detached row");
+        assert_eq!(
+            detached.state,
+            super::super::run::detached::DetachedState::Running
+        );
+        assert!(!detached.holds_branch, "a host batch holds no branch");
+
+        let (orch, base, _) = durable_env().await;
+        insert(&orch.db.local, &ten_minute_wait(base.clone()))
+            .await
+            .unwrap();
+        let continuation = Record {
+            condition: Condition::McpContinuation { state: mcp_state() },
+            deadline: None,
+            ..sibling_record(&base)
+        };
+        insert(&orch.db.local, &continuation).await.unwrap();
+        register_warm(&orch);
+        seed_direct(&orch, "steer").await;
+        let outcome = nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Steer).unwrap();
+        assert!(
+            matches!(
+                &outcome,
+                NudgeOutcome::Held(Hold::Wait {
+                    supersedable: false,
+                    ..
+                })
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(active_wait_count(&orch).await, 2, "nothing was ended");
     }
     async fn eventually_resolved_turns(orch: &Orchestrator, expected: usize) {
         for _ in 0..200 {

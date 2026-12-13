@@ -195,6 +195,10 @@ pub enum TurnEndReason {
     ProviderInterrupt,
     /// A terminal provider retry failure. Standing jobs rest until explicitly continued.
     ProviderRetryTerminal,
+    /// The turn was parked on its sub-agent tasks, and a steered message set
+    /// that wait aside: the tasks run on, their results reach the job as a
+    /// notice, and the job continues with the message.
+    SetAsideForMessage,
 }
 
 impl TurnEndReason {
@@ -248,6 +252,7 @@ impl std::fmt::Display for TurnEndReason {
             TurnEndReason::RunnerOutageRecovery => write!(f, "runner_outage_recovery"),
             TurnEndReason::ProviderInterrupt => write!(f, "provider_interrupt"),
             TurnEndReason::ProviderRetryTerminal => write!(f, "provider_retry_terminal"),
+            TurnEndReason::SetAsideForMessage => write!(f, "set_aside_for_message"),
         }
     }
 }
@@ -276,6 +281,7 @@ impl std::str::FromStr for TurnEndReason {
             "runner_outage_recovery" => Ok(TurnEndReason::RunnerOutageRecovery),
             "provider_interrupt" => Ok(TurnEndReason::ProviderInterrupt),
             "provider_retry_terminal" => Ok(TurnEndReason::ProviderRetryTerminal),
+            "set_aside_for_message" => Ok(TurnEndReason::SetAsideForMessage),
             _ => Err(format!("Unknown turn end reason: {}", s)),
         }
     }

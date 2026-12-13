@@ -830,7 +830,7 @@ impl OrchestratorBuilder {
             ),
             park_slots: Arc::new(crate::orchestrator::lifecycle::ParkSlots::default()),
             batch_permission_waiters: Arc::default(),
-            open_run_calls: Arc::default(),
+            steerable_calls: Arc::default(),
             resolution_responses: Arc::default(),
             approval_keys: Arc::default(),
             page_renders: Arc::default(),
@@ -1576,7 +1576,7 @@ pub struct Orchestrator {
         Arc<crate::mcp::handlers::permission::BatchPermissionWaiters>,
     /// The `run` calls still waiting on their batches that an escalated
     /// message may answer early. Shared across clones behind the `Arc`.
-    pub(crate) open_run_calls: Arc<crate::mcp::handlers::run::OpenRunCalls>,
+    pub(crate) steerable_calls: Arc<crate::mcp::handlers::run::SteerableCalls>,
     /// Physical response transports retained until the provider acknowledges their result.
     pub(crate) resolution_responses:
         Arc<Mutex<HashMap<String, Option<crate::transitions::Resolution>>>>,

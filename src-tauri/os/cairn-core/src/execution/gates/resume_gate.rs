@@ -612,7 +612,7 @@ pub(crate) async fn may_answer(
 pub(crate) fn answer_with_feedback(
     orch: &Orchestrator,
     job_id: &str,
-    message: &crate::messages::delivery::DirectMessageRef,
+    message: &crate::messages::delivery::MessageRef,
 ) -> Option<crate::messages::delivery::NudgeOutcome> {
     let db = crate::storage::run_db_blocking({
         let (dbs, job_id) = (orch.db.clone(), job_id.to_string());
@@ -836,7 +836,7 @@ async fn catch_up_feedback(
             None => None,
         }
         .unwrap_or(sender_name);
-        let message = crate::messages::delivery::DirectMessageRef { from, message_id };
+        let message = crate::messages::delivery::MessageRef { from, message_id };
         let (orch, job_id) = (orch.clone(), record.job_id.clone());
         let answered = tokio::task::spawn_blocking(move || {
             answer_with_feedback(&orch, &job_id, &message).is_some()
@@ -853,7 +853,7 @@ async fn catch_up_feedback(
 /// briefing.
 pub(crate) fn changes_requested_result(
     condition: &Condition,
-    message: &crate::messages::delivery::DirectMessageRef,
+    message: &crate::messages::delivery::MessageRef,
 ) -> String {
     let (uri, version) = match condition {
         Condition::ArtifactGate {
@@ -1054,7 +1054,7 @@ mod tests {
         use crate::mcp::handlers::durable_suspend::testing::{
             await_wait_state, durable_env, register_warm, tool_results, wait_resolved_turns,
         };
-        use crate::messages::delivery::DirectMessageRef;
+        use crate::messages::delivery::MessageRef;
 
         /// `durable_env`'s builder parked on resume gate `proposal` v1 through
         /// the real establishing write (the turn yields), with the version stored.
@@ -1109,7 +1109,7 @@ mod tests {
                     &orch,
                     &db,
                     "job-1",
-                    &DirectMessageRef {
+                    &MessageRef {
                         from: "cairn://p/prj/lead".into(),
                         message_id: "msg-1".into(),
                     },

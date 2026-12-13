@@ -14,6 +14,7 @@ pub mod return_followup_tests;
 pub use common::lookup_caller_job_id;
 pub use operator_park::{latest_park, OperatorPark, ParkStanding};
 pub(crate) use results::recorded_terminal_retry_notice;
+pub(crate) use resume::release_task_wait_for_message;
 pub use resume::{
     is_call_child, resume_parked_parent_after_repair, resume_suspended_parent_after_task_completion,
 };

@@ -826,13 +826,14 @@ fn arm_coalesced_park(
         retire_park_slot(&orch, &run_id, generation);
         let parked_ok = parked.is_ok();
         let _ = done.send(parked);
-        // An escalated message that reached the turn while it was in the call
+        // A steered message that reached the turn while it was in the call
         // that just parked it was left for that call's return, and a park is
         // not a return. Deliver it now that the park is the last thing that
-        // happened to the predecessor (tenet 1439).
+        // happened to the predecessor (tenet 1439). Every park comes through
+        // here: a `waitFor`, a `run` batch, and a sub-agent task wait.
         if parked_ok {
             let _ = tokio::task::spawn_blocking(move || {
-                crate::messages::delivery::steer_park_for_waiting_escalation(&orch, &run_id)
+                crate::messages::delivery::steer_park_for_waiting_message(&orch, &run_id)
             })
             .await;
         }
@@ -1252,7 +1253,7 @@ pub fn stop_session(orch: &Orchestrator, run_id: &str) -> Result<(), String> {
     stop_session_internal(orch, run_id, StopReason::OperatorStop)
 }
 
-/// Interrupt a run's turn so an agent's escalated message lands now, leaving
+/// Interrupt a run's turn so a message sent at `interrupt` lands now, leaving
 /// everything the job started running (tenet 1439). Used only for a turn that
 /// is generating rather than in a tool call: a turn in a tool call is steered
 /// at its next tool boundary instead (`messages::delivery`). Unlike

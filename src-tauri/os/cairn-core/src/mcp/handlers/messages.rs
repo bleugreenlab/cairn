@@ -2019,16 +2019,16 @@ async fn deliver_to_live(
 
     // Nudge only when the effective wake still wakes an idle recipient. A muted
     // source was downgraded to `Passive` and rides along on the recipient's next
-    // run. `nudge_for_direct_message` is the shared resume ladder: an idle
-    // recipient resumes and drains the push; an active recipient in a tool call
-    // is left for the event-boundary push drain, at any urgency; an `interrupt`
-    // to an active recipient that is only generating interrupts the turn without
-    // cancelling its work, so the turn-end flush delivers it; an `interrupt` to a
-    // recipient parked on `waitFor` calls and `run` batches ends the waits and
-    // detaches the batches; any other self-suspended recipient is held and the
-    // direct rides along when its own work resolves. The message row and push
-    // are durable either way, so the send succeeds and the reply says which of
-    // these happened.
+    // run. `nudge_job_for_urgency` is the shared resume ladder, and it finds
+    // this message by its stored row: an idle recipient resumes and drains the
+    // push; at `steer` or `interrupt`, a recipient in the middle of calls or
+    // parked on work that runs on by itself has that work set aside (its batches
+    // detached, its waits ended, its tasks left running) and reads the message
+    // now; an `interrupt` to a recipient that is only generating interrupts the
+    // turn without cancelling its work; any other self-suspended recipient is
+    // held and the direct rides along when its own work resolves. The message
+    // row and push are durable either way, so the send succeeds and the reply
+    // says which of these happened.
     //
     // The message is already stored, so no wake may hold the reply: resuming an
     // idle recipient runs its whole launch funnel, which has taken minutes and
@@ -2063,10 +2063,11 @@ async fn deliver_to_live(
                 let orch = orch.clone();
                 let job_id = plan.recipient.job_id.clone();
                 let addressed_uri = plan.recipient.addressed_uri.clone();
-                let message = delivery::DirectMessageRef {
+                let message = delivery::MessageRef {
                     from: from.clone(),
                     message_id: message_id.clone(),
                 };
+                let message_id = message_id.clone();
                 tokio::task::spawn_blocking(move || {
                     let outcome = match answers_gate
                         .then(|| {
@@ -2077,18 +2078,14 @@ async fn deliver_to_live(
                         .flatten()
                     {
                         Some(answered) => Ok(answered),
-                        None => {
-                            delivery::nudge_for_direct_message(&orch, &job_id, urgency, &message)
-                        }
+                        None => delivery::nudge_job_for_urgency(&orch, &job_id, urgency),
                     };
                     match &outcome {
                         Ok(outcome) => log::debug!(
-                            "direct message {} wake for {addressed_uri}: {outcome:?}",
-                            message.message_id
+                            "direct message {message_id} wake for {addressed_uri}: {outcome:?}"
                         ),
                         Err(error) => log::warn!(
-                            "direct message {} wake for {addressed_uri} failed: {error}",
-                            message.message_id
+                            "direct message {message_id} wake for {addressed_uri} failed: {error}"
                         ),
                     }
                     outcome
@@ -2206,25 +2203,49 @@ fn recipient_outcome(wake: RecipientWake) -> String {
             calls,
             detached,
             kept,
-        }) if !detached.is_empty() => {
-            let batches = detached
-                .iter()
-                .map(|batch| format!("`{batch}`"))
-                .collect::<Vec<_>>()
-                .join(", ");
+            ended_waits,
+            set_aside_tasks,
+        }) if !(detached.is_empty() && ended_waits.is_empty() && set_aside_tasks.is_empty()) => {
+            let quoted = |items: &[String]| {
+                items
+                    .iter()
+                    .map(|item| format!("`{item}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let mut set_aside = Vec::new();
+            if !detached.is_empty() {
+                set_aside.push(format!(
+                    "its `run` call was answered early with its batch's handle ({}), and the \
+                     batch carries on where it was, queued or running",
+                    quoted(&detached)
+                ));
+            }
+            if !ended_waits.is_empty() {
+                set_aside.push(format!("its wait ({}) ended", ended_waits.join(", ")));
+            }
+            if !set_aside_tasks.is_empty() {
+                set_aside.push(format!(
+                    "its call waiting on its sub-agent tasks ({}) answered early, and they keep \
+                     running",
+                    quoted(&set_aside_tasks)
+                ));
+            }
             let mut outcome = format!(
-                "It was in the middle of a `run` call, which was answered early with its batch's \
-                 handle ({batches}) so your message reaches it now. The batch carries on where it \
-                 was, queued or running, and nothing was cancelled; its result reaches the \
-                 recipient as a notice when it settles."
+                "It was in the middle of its own work, which was set aside so your message \
+                 reaches it now: {}. Nothing was cancelled; each result reaches the recipient \
+                 as a notice when it settles.",
+                set_aside.join("; ")
             );
+            let answered =
+                detached.len() + ended_waits.len() + usize::from(!set_aside_tasks.is_empty());
             if !kept.is_empty() {
                 outcome.push_str(&format!(
                     " It is also in {}; it reads your message once that returns. If it never \
                      returns, stop the node with action:\"stop\".",
                     describe_unsteered(&kept)
                 ));
-            } else if calls.len() > detached.len() {
+            } else if calls.len() > answered {
                 outcome.push_str(&format!(
                     " It also has other calls open ({}), and it reads your message once those \
                      return. If they never return, stop the node with action:\"stop\".",
@@ -2257,8 +2278,19 @@ fn recipient_outcome(wake: RecipientWake) -> String {
             "A turn was dispatched for it, carrying your message.".to_string()
         }
         Ok(NudgeOutcome::SupersededWait { labels }) => format!(
-            "Its wait ({}) was ended early and it is resuming with your message.",
+            "It was parked on its own {}, which was set aside: it is resuming with your message, \
+             any batch it waited on keeps running, and that batch's result reaches it as a \
+             notice.",
             labels.join(", ")
+        ),
+        Ok(NudgeOutcome::SetAsideTasks { tasks }) => format!(
+            "It was parked on its sub-agent tasks ({}), which keep running: it is resuming with \
+             your message, and their results reach it as a notice.",
+            tasks
+                .iter()
+                .map(|task| format!("`{task}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
         ),
         Ok(NudgeOutcome::Held(hold)) => {
             format!("It has not started a turn: {}.", hold.render())
@@ -2269,7 +2301,7 @@ fn recipient_outcome(wake: RecipientWake) -> String {
     }
 }
 
-/// The open `run` calls an escalation could not answer early, as one clause.
+/// The open `run` calls a steered message could not answer early, as one clause.
 fn describe_unsteered(kept: &[crate::messages::delivery::UnsteeredCall]) -> String {
     let now_ms = chrono::Utc::now().timestamp_millis();
     kept.iter()
@@ -2283,7 +2315,7 @@ mod tests {
     use super::*;
     use crate::messages::delivery::{NudgeOutcome, UnsteeredCall};
 
-    /// When an escalation reaches nothing, the sender learns which call holds
+    /// When a steered message reaches nothing, the sender learns which call holds
     /// the message, why it was not answered early, and how long it has run,
     /// rather than only that the message waits for the call.
     #[test]
@@ -2298,6 +2330,8 @@ mod tests {
                 queued: false,
                 since_ms,
             }],
+            ended_waits: Vec::new(),
+            set_aside_tasks: Vec::new(),
         })));
         assert!(
             reply.starts_with(

@@ -289,15 +289,43 @@ async fn serve_owned_wait(
         created,
     };
 
+    // A steered message ends the wait inside its inline budget too (tenet
+    // 1439), when the call is one its turn issued itself rather than one a
+    // script nested in a shell item waits on.
+    let steerable = super::run::known_own_call(orch, request).then(|| {
+        orch.steerable_calls.open_wait(
+            &record.run_id,
+            super::run::InlineWaitKind::WaitFor {
+                label: record.condition.label(),
+            },
+        )
+    });
+    let steered = async {
+        match &steerable {
+            Some(open) => open.steered().await,
+            None => std::future::pending().await,
+        }
+    };
     // The fast path remains wholly inside the live predecessor turn. Only a
     // budget expiry establishes durable suspension; the slow trigger reuses the
     // absolute deadline or level-triggered terminal state.
-    match tokio::time::timeout(
-        INLINE_BUDGET,
-        trigger(orch.clone(), db.clone(), record.clone()),
-    )
-    .await
-    {
+    let inline = tokio::select! {
+        biased;
+        triggered = tokio::time::timeout(
+            INLINE_BUDGET,
+            trigger(orch.clone(), db.clone(), record.clone()),
+        ) => triggered,
+        message = steered => {
+            log::info!(
+                "waitFor of run {} ended inside its inline budget for message {}",
+                record.run_id,
+                message.message_id
+            );
+            return durable_suspend::superseded_by_message_result(&message);
+        }
+    };
+    drop(steerable);
+    match inline {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => error,
         Err(_) => {

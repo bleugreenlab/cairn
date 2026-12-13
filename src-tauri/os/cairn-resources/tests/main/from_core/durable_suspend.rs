@@ -2,19 +2,18 @@
 
 use cairn_core::internal::mcp::handlers::durable_suspend::testing::*;
 use cairn_core::internal::mcp::handlers::durable_suspend::*;
-use cairn_core::messages::delivery::{nudge_for_direct_message, NudgeOutcome};
+use cairn_core::messages::delivery::{nudge_job_for_urgency, NudgeOutcome};
 use cairn_core::messages::queued::DeliveryUrgency;
 
 #[tokio::test]
-async fn an_escalated_direct_ends_a_waitfor_duration_park_and_resumes_once() {
+async fn a_steered_direct_ends_a_waitfor_duration_park_and_resumes_once() {
     let (orch, base, _) = durable_env().await;
     let record = ten_minute_wait(base);
     insert(&orch.db.local, &record).await.unwrap();
     register_warm(&orch);
-    let message = seed_direct(&orch, "interrupt").await;
+    seed_direct(&orch, "steer").await;
 
-    let outcome =
-        nudge_for_direct_message(&orch, "job-1", DeliveryUrgency::Interrupt, &message).unwrap();
+    let outcome = nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Steer).unwrap();
     assert_eq!(
         outcome,
         NudgeOutcome::SupersededWait {
@@ -54,10 +53,10 @@ async fn an_escalated_direct_detaches_a_parked_run_and_its_result_still_reaches_
     };
     insert(&orch.db.local, &record).await.unwrap();
     register_warm(&orch);
-    let message = seed_direct(&orch, "interrupt").await;
+    seed_direct(&orch, "interrupt").await;
 
     assert_eq!(
-        nudge_for_direct_message(&orch, "job-1", DeliveryUrgency::Interrupt, &message).unwrap(),
+        nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Interrupt).unwrap(),
         NudgeOutcome::SupersededWait {
             labels: vec!["run: cargo test".into()]
         }
@@ -122,12 +121,12 @@ async fn an_escalated_direct_detaches_a_parked_run_and_its_result_still_reaches_
     assert_eq!(settled.verdict.as_deref(), Some("passed"));
 }
 
-/// An escalation that reached the turn while it was in the call that then
+/// A steered message that reached the turn while it was in the call that then
 /// parked was left for that call's return. A park is not a return, so the
-/// park's completion delivers it, exactly as an escalation to an
+/// park's completion delivers it, exactly as a steered message to an
 /// already-parked turn would be.
 #[tokio::test]
-async fn an_escalation_waiting_when_a_run_parks_is_delivered_once_the_park_lands() {
+async fn a_steered_message_waiting_when_a_run_parks_is_delivered_once_the_park_lands() {
     let (orch, base, _) = durable_env().await;
     let record = Record {
         condition: run_batch_condition(false, Some("cargo test")),
@@ -138,7 +137,7 @@ async fn an_escalation_waiting_when_a_run_parks_is_delivered_once_the_park_lands
     register_warm(&orch);
     seed_direct(&orch, "interrupt").await;
 
-    cairn_core::messages::delivery::steer_park_for_waiting_escalation(&orch, "run-1");
+    cairn_core::messages::delivery::steer_park_for_waiting_message(&orch, "run-1");
     await_wait_state(&orch, "wait-1", "resolved").await;
     let results = tool_results(&orch).await;
     assert_eq!(results.len(), 1);
@@ -149,14 +148,14 @@ async fn an_escalation_waiting_when_a_run_parks_is_delivered_once_the_park_lands
     );
     assert!(direct_push_delivered(&orch).await);
 
-    // Nothing escalated waits for the next park, so it is left alone.
+    // A message sent at `queue` is not steered, so the next park is left alone.
     let (orch, base, _) = durable_env().await;
     insert(&orch.db.local, &run_batch_record(&base, false))
         .await
         .unwrap();
     register_warm(&orch);
-    seed_direct(&orch, "steer").await;
-    cairn_core::messages::delivery::steer_park_for_waiting_escalation(&orch, "run-1");
+    seed_direct(&orch, "queue").await;
+    cairn_core::messages::delivery::steer_park_for_waiting_message(&orch, "run-1");
     assert_eq!(wait_state(&orch).await, "pending");
     assert!(!direct_push_delivered(&orch).await);
 }

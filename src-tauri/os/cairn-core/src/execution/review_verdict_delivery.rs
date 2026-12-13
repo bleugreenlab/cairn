@@ -68,7 +68,6 @@ struct DirectWake {
     recipient: String,
     urgency: DeliveryUrgency,
     wakes_idle: bool,
-    message: delivery::DirectMessageRef,
 }
 
 struct CommentNotice {
@@ -88,12 +87,9 @@ impl Delivery {
             if direct.wakes_idle {
                 let orch = orch.clone();
                 tokio::task::spawn_blocking(move || {
-                    if let Err(error) = delivery::nudge_for_direct_message(
-                        &orch,
-                        &direct.recipient,
-                        direct.urgency,
-                        &direct.message,
-                    ) {
+                    if let Err(error) =
+                        delivery::nudge_job_for_urgency(&orch, &direct.recipient, direct.urgency)
+                    {
                         log::warn!(
                             "Review verdict wake for {} failed: {error}",
                             direct.recipient
@@ -261,10 +257,6 @@ pub(crate) async fn record_conn(conn: &TrackedConnection, artifact_id: &str) -> 
             recipient: builder,
             urgency,
             wakes_idle: wake.wakes_idle(),
-            message: delivery::DirectMessageRef {
-                from: reviewer_uri,
-                message_id,
-            },
         }),
         comment,
     })
