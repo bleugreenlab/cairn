@@ -1162,6 +1162,14 @@ pub(super) async fn apply_project_settings_patch(
         .await;
     }
 
+    if payload.get("contribution").is_some() {
+        return Err(
+            "`contribution` cannot be patched through InTree project settings. Commit the \
+             contribution block in `.cairn/config.yaml` on a branch instead."
+                .into(),
+        );
+    }
+
     let setup_commands = first_value(payload, &["setupCommands", "setup_commands"])
         .map(|value| {
             serde_json::from_value::<Vec<String>>(value.clone())
@@ -1721,6 +1729,195 @@ mod tests {
             std::fs::read_to_string(&tree).unwrap(),
             "setupCommands: [planted]\n"
         );
+    }
+
+    #[tokio::test]
+    async fn contribution_settings_follow_the_selected_source_without_arming_checks() {
+        use cairn_config::project_settings::{checks_contract_from, load_project_settings_strict};
+        use cairn_core::config::project_config_store::{
+            ProjectConfigStore, StoreEffect, WorkspaceSnapshot,
+        };
+
+        let fixture = cairn_core::projects::default_branch::testing::unversioned_fixture().await;
+        let orch = &fixture.orch;
+        let db = &orch.db.local;
+        let principal = PrincipalRef::Agent {
+            node: "cairn://p/demo/1/1/builder".into(),
+            run_id: Some("contribution-test-run".into()),
+        };
+        db.execute(
+            "UPDATE projects SET config_source = 'in_tree', upstream_full_name = 'registered/parent',
+             upstream_default_branch = 'trunk' WHERE id = 'p'",
+            (),
+        )
+        .await
+        .unwrap();
+        let tree = cairn_config::project_source::live_config_path(&fixture.repo);
+        std::fs::create_dir_all(tree.parent().unwrap()).unwrap();
+        let planted =
+            "contribution:\n  checks:\n    - name: checkout-only\n      command: test-checkout\n";
+        std::fs::write(&tree, planted).unwrap();
+
+        let read = || crate::project::read_project_settings(orch, "demo");
+        let rendered = read().await.unwrap();
+        assert!(rendered.contains("Declared in the selected configuration"));
+        assert!(rendered.contains("checkout-only"));
+        assert!(rendered.contains("- upstream: `registered/parent` (default branch `trunk`)"));
+
+        let patch = |payload: Value, preview: bool, authenticated: bool| {
+            let principal = &principal;
+            async move {
+                apply_project_settings_patch(
+                    orch,
+                    "demo",
+                    &payload,
+                    preview,
+                    None,
+                    authenticated.then_some(principal),
+                )
+                .await
+            }
+        };
+        let refusal = patch(json!({"contribution": null}), false, true)
+            .await
+            .unwrap_err();
+        assert!(
+            refusal.contains("Commit the contribution block in `.cairn/config.yaml` on a branch")
+        );
+        assert_eq!(std::fs::read_to_string(&tree).unwrap(), planted);
+
+        std::fs::write(
+            &tree,
+            "contribution:\n  links:\n    contributorAgreement: {kind: cla, typoNote: text}\n",
+        )
+        .unwrap();
+        let rendered = read().await.unwrap();
+        assert!(rendered.contains("Invalid configuration"));
+        assert!(rendered.contains("typoNote"));
+        assert!(!rendered.contains("defaults shown"));
+        std::fs::write(&tree, planted).unwrap();
+
+        let store = ProjectConfigStore::initialize(&orch.config_dir, "p", &principal).unwrap();
+        db.execute(
+            "UPDATE projects SET config_source = 'workspace' WHERE id = 'p'",
+            (),
+        )
+        .await
+        .unwrap();
+        let unrelated = "# keep me\nupstream: {repository: ignored/parent, defaultBranch: ignored}\ncustom: [untouched]\n";
+        store
+            .publish_file_effects(
+                &store.snapshot().unwrap(),
+                &principal,
+                "Plant unrelated YAML",
+                vec![StoreEffect::Write {
+                    path: "config.yaml".into(),
+                    bytes: unrelated.as_bytes().to_vec(),
+                }],
+            )
+            .unwrap();
+
+        let before = store.snapshot().unwrap();
+        let config_at = |snapshot: &WorkspaceSnapshot| {
+            load_project_settings_strict(
+                &cairn_config::project_source::ProjectConfigSource::Workspace { snapshot },
+            )
+            .unwrap()
+            .0
+        };
+        assert!(checks_contract_from(config_at(&before)).is_none());
+        let rendered = read().await.unwrap();
+        assert!(rendered.contains("defaults shown"));
+        assert!(!rendered.contains("checkout-only"));
+        assert!(rendered.contains("- upstream: `registered/parent` (default branch `trunk`)"));
+        assert!(!rendered.contains("- upstream: `ignored/parent`"));
+
+        let valid = json!({"contribution": {"checks": [{"name": "pre-publish", "command": "pytest -q"}], "draft": true}});
+        assert!(patch(valid.clone(), false, false)
+            .await
+            .unwrap_err()
+            .contains("authenticated"));
+        patch(valid.clone(), true, false).await.unwrap();
+        for preview in [true, false] {
+            let error = patch(
+                json!({"contribution": {"humanFields": [{"name": "tldr", "anchor": {"headding": "TLDR"}, "obtain": "operator", "required": true}]}}),
+                preview, true,
+            ).await.unwrap_err();
+            assert!(error.contains("headding"), "{error}");
+            assert!(error.contains("anchor"), "{error}");
+            assert_eq!(store.snapshot().unwrap().sha(), before.sha());
+        }
+
+        patch(valid, false, true).await.unwrap();
+        let published = store.snapshot().unwrap();
+        assert_ne!(published.sha(), before.sha());
+        assert!(config_at(&published).contribution.is_some());
+        assert!(checks_contract_from(config_at(&published)).is_none());
+        let rendered = read().await.unwrap();
+        assert!(rendered.contains("Declared in the selected configuration"));
+        assert!(rendered.contains("name: pre-publish"));
+        assert!(rendered.contains("draft: true"));
+        let commit = std::process::Command::new("git")
+            .arg("-C")
+            .arg(published.repo_path())
+            .args(["show", "-s", "--format=%B", published.sha()])
+            .output()
+            .unwrap();
+        assert!(commit.status.success());
+        assert!(String::from_utf8(commit.stdout)
+            .unwrap()
+            .contains("contribution-test-run"));
+
+        patch(json!({"setupCommands": ["separate"]}), false, true)
+            .await
+            .unwrap();
+        assert!(read().await.unwrap().contains("name: pre-publish"));
+        patch(json!({"contribution": {"draft": true}}), false, true)
+            .await
+            .unwrap();
+        assert!(!read().await.unwrap().contains("pre-publish"));
+        patch(json!({"contribution": null}), false, true)
+            .await
+            .unwrap();
+        let reset = store.snapshot().unwrap();
+        assert!(config_at(&reset).contribution.is_none());
+        assert!(read().await.unwrap().contains("defaults shown"));
+        let bytes = reset.file("config.yaml").unwrap().unwrap();
+        assert!(std::str::from_utf8(&bytes).unwrap().contains(unrelated));
+        assert_eq!(std::fs::read_to_string(tree).unwrap(), planted);
+
+        db.execute(
+            "UPDATE projects SET default_branch = 'project-default' WHERE id = 'p'",
+            (),
+        )
+        .await
+        .unwrap();
+        let invalid = "defaultBranch: ignored\ncontribution: {draftt: true}\n";
+        store
+            .publish_file_effects(
+                &reset,
+                &principal,
+                "Plant invalid Workspace YAML",
+                vec![StoreEffect::Write {
+                    path: "config.yaml".into(),
+                    bytes: invalid.as_bytes().to_vec(),
+                }],
+            )
+            .unwrap();
+        let rendered = read().await.unwrap();
+        assert!(rendered.contains("Invalid configuration"));
+        assert!(rendered.contains("## Selected configuration\n\n```yaml\n"));
+        assert!(rendered.contains(invalid));
+        assert!(rendered.contains("- defaultBranch: `project-default`"));
+        assert!(rendered.contains("## Identity overrides"));
+        assert!(rendered.contains("## Contribution policy\n\nUnavailable"));
+        assert!(!rendered.contains("defaults shown"));
+
+        let contract =
+            cairn_common::contract::contract_for(cairn_uri::ResourceKind::ProjectSettings).unwrap();
+        let optional = &contract.mutations[0].optional;
+        assert!(optional.iter().any(|key| key.key == "contribution"));
+        assert!(!optional.iter().any(|key| key.key.starts_with("upstream")));
     }
 
     #[test]

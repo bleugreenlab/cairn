@@ -2047,25 +2047,17 @@ pub(super) async fn read_project_settings(
         &project_id,
     )
     .await?;
-    let config =
-        cairn_core::config::project_settings::load_project_settings_read_only(&context.source());
-    let resolved_branch = cairn_core::config::project_settings::resolve_default_branch(
-        &config,
-        default_branch.as_deref(),
-    );
+    use cairn_core::config::project_settings::{
+        load_project_settings_strict, resolve_default_branch, ProjectConfigError,
+        ProjectSettingsFile,
+    };
 
     let mut out = format!("# Project settings — {}\n\n", lookup);
     out.push_str(&format!("- repoPath: `{}`\n", repo_path));
     out.push_str(&format!("- configSource: `{}`\n", context.kind().as_str()));
     if let Some(snapshot) = &context.workspace {
         out.push_str(&format!("- configCommit: `{}`\n", snapshot.sha()));
-        if let Some(bytes) = snapshot.file("config.yaml")? {
-            out.push_str("\n## Selected configuration\n\n```yaml\n");
-            out.push_str(std::str::from_utf8(&bytes).map_err(|error| error.to_string())?);
-            out.push_str("\n```\n\n");
-        }
     }
-    out.push_str(&format!("- defaultBranch: `{}`\n", resolved_branch));
     if let Some((name, branch)) = &upstream {
         out.push_str(&format!(
             "- upstream: `{name}` (default branch `{branch}`)\n"
@@ -2075,45 +2067,97 @@ pub(super) async fn read_project_settings(
             Ok(None) => {}
             Err(error) => out.push_str(&format!("- upstream tracking: unknown ({error})\n")),
         }
+    } else {
+        out.push_str("- upstream: not registered\n");
     }
-    out.push('\n');
 
-    out.push_str("## Setup commands\n\n");
-    match &config.setup_commands {
-        Some(cmds) if !cmds.is_empty() => {
-            for command in cmds {
-                out.push_str(&format!("- `{}`\n", command));
-            }
-        }
-        _ => out.push_str("None.\n"),
+    let (config, config_error) = match load_project_settings_strict(&context.source()) {
+        Ok((config, _)) => (Some(config), None),
+        Err(ProjectConfigError::Missing { .. }) => (Some(ProjectSettingsFile::default()), None),
+        Err(error) => (None, Some(error)),
+    };
+    let resolved_branch = match &config {
+        Some(config) => resolve_default_branch(config, default_branch.as_deref()),
+        None => default_branch.unwrap_or_else(|| "main".to_string()),
+    };
+    out.push_str(&format!("- defaultBranch: `{resolved_branch}`\n\n"));
+    if let Some(error) = config_error {
+        out.push_str(&format!("Invalid configuration: {error}\n\n"));
     }
-    out.push('\n');
 
-    out.push_str("## Terminal commands\n\n");
-    match &config.terminal_commands {
-        Some(cmds) if !cmds.is_empty() => {
-            for command in cmds {
-                out.push_str(&format!("- {} — `{}`\n", command.name, command.command));
-            }
+    if let Some(snapshot) = &context.workspace {
+        if let Some(bytes) = snapshot.file("config.yaml")? {
+            out.push_str("## Selected configuration\n\n```yaml\n");
+            out.push_str(std::str::from_utf8(&bytes).map_err(|error| error.to_string())?);
+            out.push_str("\n```\n\n");
         }
-        _ => out.push_str("None.\n"),
     }
-    out.push('\n');
+
+    if let Some(config) = &config {
+        out.push_str("## Contribution policy\n\n");
+        let policy = match &config.contribution {
+            Some(policy) => {
+                out.push_str(
+                    "Declared in the selected configuration (effective values shown).\n\n",
+                );
+                policy.clone()
+            }
+            None => {
+                out.push_str("Not declared in the selected configuration (defaults shown).\n\n");
+                Default::default()
+            }
+        };
+        out.push_str("```yaml\n");
+        out.push_str(&serde_yaml::to_string(&policy).map_err(|error| error.to_string())?);
+        out.push_str("```\n\n");
+
+        out.push_str("## Setup commands\n\n");
+        match &config.setup_commands {
+            Some(cmds) if !cmds.is_empty() => {
+                for command in cmds {
+                    out.push_str(&format!("- `{}`\n", command));
+                }
+            }
+            _ => out.push_str("None.\n"),
+        }
+        out.push('\n');
+        out.push_str("## Terminal commands\n\n");
+        match &config.terminal_commands {
+            Some(cmds) if !cmds.is_empty() => {
+                for command in cmds {
+                    out.push_str(&format!("- {} — `{}`\n", command.name, command.command));
+                }
+            }
+            _ => out.push_str("None.\n"),
+        }
+        out.push('\n');
+
+        let populate = config.populate_config();
+        out.push_str("## Worktree populate\n\n");
+        if populate.is_empty() {
+            out.push_str("None (worktrees start clean).\n");
+        } else {
+            out.push_str(&format!("- copy: {}\n", populate.copy.join(", ")));
+        }
+        out.push('\n');
+    } else {
+        for heading in [
+            "Contribution policy",
+            "Setup commands",
+            "Terminal commands",
+            "Worktree populate",
+        ] {
+            out.push_str(&format!(
+                "## {heading}\n\nUnavailable because the selected configuration is invalid.\n\n"
+            ));
+        }
+    }
 
     if context.is_workspace() {
         out.push_str("## Checks\n\nWorkspace check definitions above are editable but do not execute until source-aware verdict provenance is available (S3).\n\n");
     } else {
         out.push_str(&render_declared_checks(orch, &project_id, repo, &resolved_branch).await);
     }
-
-    let populate = config.populate_config();
-    out.push_str("## Worktree populate\n\n");
-    if populate.is_empty() {
-        out.push_str("None (worktrees start clean).\n");
-    } else {
-        out.push_str(&format!("- copy: {}\n", populate.copy.join(", ")));
-    }
-    out.push('\n');
 
     out.push_str("## Identity overrides\n\n");
     match orch.get_project_overrides(&project_id) {
@@ -2142,17 +2186,21 @@ pub(super) async fn read_project_settings(
     out.push('\n');
 
     out.push_str("## References\n\n");
-    let references = config.references.clone().unwrap_or_default();
-    let statuses = cairn_core::references::list_reference_status(&orch.config_dir, &references);
-    if statuses.is_empty() {
-        out.push_str("None.\n");
-    } else {
-        for status in &statuses {
-            out.push_str(&format!(
-                "- `{}` [{:?}] exists={} {}\n",
-                status.name, status.reference_type, status.exists, status.description
-            ));
+    if let Some(config) = &config {
+        let references = config.references.clone().unwrap_or_default();
+        let statuses = cairn_core::references::list_reference_status(&orch.config_dir, &references);
+        if statuses.is_empty() {
+            out.push_str("None.\n");
+        } else {
+            for status in &statuses {
+                out.push_str(&format!(
+                    "- `{}` [{:?}] exists={} {}\n",
+                    status.name, status.reference_type, status.exists, status.description
+                ));
+            }
         }
+    } else {
+        out.push_str("Unavailable because the selected configuration is invalid.\n");
     }
     out.push('\n');
 

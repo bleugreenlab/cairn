@@ -108,6 +108,275 @@ pub use crate::models::{
     CheckWhen, MainCadence, NarrowMemoryClass, PopulateConfig, RuntimeInstrument, UnsupportedCheck,
 };
 
+/// Policy for a future upstream contribution, separate from normal project checks.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContributionSettings {
+    pub body: ContributionBody,
+    pub human_fields: Vec<ContributionHumanField>,
+    pub checkboxes: ContributionCheckboxes,
+    pub checks: Vec<ContributionCheck>,
+    pub commits: ContributionCommits,
+    pub links: ContributionLinks,
+    pub draft: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContributionBody {
+    pub source: ContributionBodySource,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_contribution_body_path",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub path: Option<String>,
+}
+
+fn deserialize_contribution_body_path<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(deserializer)?
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom("omit `path` instead of setting it to null"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContributionBodySource {
+    UpstreamTemplate,
+    File,
+    #[default]
+    Freeform,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContributionHumanField {
+    pub name: String,
+    pub anchor: ContributionAnchor,
+    pub obtain: ContributionObtain,
+    pub required: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContributionAnchor {
+    pub heading: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContributionObtain {
+    Operator,
+    OperatorConfirmsAgentDraft,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContributionCheckboxes {
+    AgentFillsVerified,
+    #[default]
+    LeaveForOperator,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContributionCheck {
+    pub name: String,
+    pub command: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContributionCommits {
+    pub shape: ContributionCommitShape,
+    pub signoff: bool,
+    pub message: ContributionCommitMessage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch_prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContributionCommitShape {
+    Squash,
+    #[default]
+    Preserve,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContributionCommitMessage {
+    #[default]
+    Free,
+    Conventional,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContributionLinks {
+    pub issue: ContributionIssueLink,
+    pub contributor_agreement: ContributorAgreement,
+    pub ai_disclosure: ContributionDisclosure,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContributionIssueLink {
+    Required,
+    Optional,
+    #[default]
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ContributorAgreement {
+    #[default]
+    None,
+    Agreement(ContributorAgreementNote),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContributorAgreementNote {
+    pub kind: ContributorAgreementKind,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContributorAgreementKind {
+    Cla,
+    Dco,
+}
+
+impl Serialize for ContributorAgreement {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::None => serializer.serialize_str("none"),
+            Self::Agreement(note) => note.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ContributorAgreement {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct AgreementVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for AgreementVisitor {
+            type Value = ContributorAgreement;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("the literal `none` or a contributor agreement mapping")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                if value == "none" {
+                    Ok(ContributorAgreement::None)
+                } else {
+                    Err(E::unknown_variant(value, &["none"]))
+                }
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                // Preserve mapping errors rather than hiding unknown keys behind an
+                // untagged-enum mismatch.
+                ContributorAgreementNote::deserialize(serde::de::value::MapAccessDeserializer::new(
+                    map,
+                ))
+                .map(ContributorAgreement::Agreement)
+            }
+        }
+
+        deserializer.deserialize_any(AgreementVisitor)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContributionDisclosure {
+    pub required: bool,
+    pub text: String,
+}
+
+impl ContributionSettings {
+    fn validate(&self) -> Result<(), String> {
+        match (self.body.source, self.body.path.as_deref()) {
+            (ContributionBodySource::Freeform, None) => {}
+            (ContributionBodySource::Freeform, Some(_)) => {
+                return Err("body.path must be omitted for freeform".into());
+            }
+            (_, None) => return Err("body.path is required for upstream-template and file".into()),
+            (_, Some(path)) => {
+                validate_repo_relative(path).map_err(|error| format!("body.path: {error}"))?;
+                if path.contains(['\\', ':', '*', '?', '"', '<', '>', '|'])
+                    || path.chars().any(char::is_control)
+                    || path.split('/').any(nonportable_contribution_component)
+                {
+                    return Err("body.path must be a portable relative file path".into());
+                }
+            }
+        }
+
+        let mut field_names = std::collections::HashSet::new();
+        for (index, field) in self.human_fields.iter().enumerate() {
+            let name = field.name.trim();
+            if name.is_empty() {
+                return Err(format!("humanFields[{index}].name must not be blank"));
+            }
+            if !field_names.insert(name) {
+                return Err(format!("humanFields[{index}].name duplicates `{name}`"));
+            }
+            if field.anchor.heading.trim().is_empty() {
+                return Err(format!(
+                    "humanFields[{index}].anchor.heading must not be blank"
+                ));
+            }
+        }
+
+        let mut check_names = std::collections::HashSet::new();
+        for (index, check) in self.checks.iter().enumerate() {
+            let name = check.name.trim();
+            if name.is_empty() {
+                return Err(format!("checks[{index}].name must not be blank"));
+            }
+            if !check_names.insert(name) {
+                return Err(format!("checks[{index}].name duplicates `{name}`"));
+            }
+            if check.command.trim().is_empty() {
+                return Err(format!("checks[{index}].command must not be blank"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn nonportable_contribution_component(component: &str) -> bool {
+    if component.is_empty() || component.ends_with(['.', ' ']) {
+        return true;
+    }
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|port| {
+                matches!(
+                    port,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+}
+
 /// Project settings as stored in YAML file.
 /// All fields are optional - missing fields use defaults.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -201,6 +470,10 @@ pub struct ProjectSettingsFile {
     /// GitHub Actions. See docs/releases.md, "Publish as placement".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish: Option<PublishSettings>,
+
+    /// None means no contribution policy was declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contribution: Option<ContributionSettings>,
     /// When a merged change counts as live, which is when an issue's success
     /// criteria start their clock: `merge` (also the meaning when absent) or
     /// `runnerBoot`. Kept as the raw text: a value this build does not know
@@ -1145,6 +1418,8 @@ struct LegacyProjectSettingsFile {
     check_budgets: Option<CheckBudgets>,
     #[serde(default)]
     publish: Option<PublishSettings>,
+    #[serde(default)]
+    contribution: Option<ContributionSettings>,
     /// Any YAML value: one this build cannot read as text is kept as its
     /// rendering, so the criterion that reads it can say what it found.
     #[serde(default)]
@@ -1503,6 +1778,7 @@ fn parse_project_settings_under(
         requires: legacy.requires,
         check_budgets: legacy.check_budgets,
         publish: legacy.publish,
+        contribution: legacy.contribution,
         live_at: legacy.live_at.map(|value| match value {
             serde_yaml::Value::String(text) => text,
             other => serde_yaml::to_string(&other)
@@ -1531,6 +1807,12 @@ fn parse_project_settings_under(
     if let Some(commands) = &settings.approved_commands {
         validate_approved_commands(commands)
             .map_err(|error| format!("Failed to parse project config file: {error}"))?;
+    }
+
+    if let Some(contribution) = &settings.contribution {
+        contribution.validate().map_err(|error| {
+            format!("Failed to parse project config file: contribution.{error}")
+        })?;
     }
 
     Ok((settings, needs_migration))
@@ -1925,6 +2207,7 @@ const MANAGED_TOP_LEVEL_KEYS: &[&str] = &[
     "approvedCommands",
     "checkBudgets",
     "publish",
+    "contribution",
     "liveAt",
     // Legacy keys the load-path migration strips.
     "ciCommands",
@@ -2026,6 +2309,7 @@ pub const PROJECT_SETTINGS_KEYS: &[&str] = &[
     "requires",
     "checkBudgets",
     "publish",
+    "contribution",
     "liveAt",
 ];
 
@@ -2263,6 +2547,11 @@ fn merge_settings_value(
     }
     if theirs == base || theirs == ours {
         return ours.cloned();
+    }
+    // Never combine two drafts into a policy neither writer approved.
+    if path == "contribution" {
+        conflicts.push(path);
+        return theirs.cloned();
     }
     match (base, ours, theirs) {
         (
@@ -2593,6 +2882,197 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    const Q8_CONTRIBUTION: &str = r#"
+upstream:
+  repository: ignored/wrong-parent
+  defaultBranch: ignored-branch
+futureField: { ignored: true }
+contribution:
+  body:
+    source: upstream-template
+    path: .github/pull_request_template.md
+  humanFields:
+    - name: tldr
+      anchor: { heading: "TLDR" }
+      obtain: operator
+      required: true
+  checkboxes: agent-fills-verified
+  checks:
+    - name: tests
+      command: pytest -q
+  commits:
+    shape: squash
+    signoff: false
+    message: free
+    branchPrefix: ""
+  links:
+    issue: optional
+    contributorAgreement: none
+    aiDisclosure: { required: false, text: "" }
+  draft: false
+"#;
+
+    #[test]
+    fn contribution_q8_round_trip_and_defaults() {
+        let (absent, _) = parse_project_settings("upstream: ignored\n").unwrap();
+        assert!(absent.contribution.is_none());
+        let (empty, _) = parse_project_settings("contribution: {}\n").unwrap();
+        let default = empty.contribution.unwrap();
+        assert_eq!(default, ContributionSettings::default());
+        assert_eq!(
+            serde_json::to_value(default).unwrap(),
+            serde_json::json!({
+                "body": {"source": "freeform"},
+                "humanFields": [],
+                "checkboxes": "leave-for-operator",
+                "checks": [],
+                "commits": {"shape": "preserve", "signoff": false, "message": "free"},
+                "links": {
+                    "issue": "none", "contributorAgreement": "none",
+                    "aiDisclosure": {"required": false, "text": ""}
+                },
+                "draft": false
+            })
+        );
+
+        for (declaration, expected) in [
+            ("none", ContributorAgreement::None),
+            (
+                "{ kind: cla, note: Sign once }",
+                ContributorAgreement::Agreement(ContributorAgreementNote {
+                    kind: ContributorAgreementKind::Cla,
+                    note: "Sign once".into(),
+                }),
+            ),
+            (
+                "{ kind: dco, note: Sign every commit }",
+                ContributorAgreement::Agreement(ContributorAgreementNote {
+                    kind: ContributorAgreementKind::Dco,
+                    note: "Sign every commit".into(),
+                }),
+            ),
+        ] {
+            let yaml = Q8_CONTRIBUTION.replace(
+                "contributorAgreement: none",
+                &format!("contributorAgreement: {declaration}"),
+            );
+            let (file, needs_migration) = parse_project_settings(&yaml).unwrap();
+            assert!(!needs_migration);
+            assert!(file.default_branch.is_none());
+            assert!(file.checks.is_none());
+            let contribution = file.contribution.as_ref().unwrap();
+            assert_eq!(contribution.links.contributor_agreement, expected);
+            let saved = serde_yaml::to_value(&file).unwrap();
+            let original: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+            assert_eq!(saved["contribution"], original["contribution"]);
+            let round_trip = serde_yaml::to_string(&saved).unwrap();
+            let (reopened, _) = parse_project_settings(&round_trip).unwrap();
+            assert_eq!(file.contribution, reopened.contribution);
+        }
+    }
+
+    #[test]
+    fn contribution_diagnostics_name_the_field_and_its_container() {
+        for (field, parent, replacement) in [
+            ("drafft", "contribution", ("draft: false", "drafft: false")),
+            ("paht", "contribution.body", ("path:", "paht:")),
+            (
+                "requird",
+                "contribution.humanFields[0]",
+                ("required: true", "requird: true"),
+            ),
+            (
+                "heding",
+                "contribution.humanFields[0].anchor",
+                ("heading:", "heding:"),
+            ),
+            ("comand", "contribution.checks[0]", ("command:", "comand:")),
+            ("signof", "contribution.commits", ("signoff:", "signof:")),
+            ("isssue", "contribution.links", ("issue:", "isssue:")),
+            (
+                "kindd",
+                "contribution.links.contributorAgreement",
+                (
+                    "contributorAgreement: none",
+                    "contributorAgreement: { kindd: cla, note: Sign once }",
+                ),
+            ),
+            ("txt", "contribution.links.aiDisclosure", ("text:", "txt:")),
+        ] {
+            let yaml = Q8_CONTRIBUTION.replace(replacement.0, replacement.1);
+            let error = parse_project_settings(&yaml).unwrap_err();
+            assert!(error.contains(parent) && error.contains(field), "{error}");
+        }
+
+        for (path, old, new) in [
+            ("body.source", "upstream-template", "upstreamTemplate"),
+            ("humanFields[0].obtain", "obtain: operator", "obtain: agent"),
+            ("checkboxes", "agent-fills-verified", "fill-all"),
+            ("commits.shape", "shape: squash", "shape: merge"),
+            ("commits.message", "message: free", "message: random"),
+            ("links.issue", "issue: optional", "issue: always"),
+            (
+                "links.contributorAgreement",
+                "contributorAgreement: none",
+                "contributorAgreement: waived",
+            ),
+            (
+                "links.contributorAgreement.kind",
+                "contributorAgreement: none",
+                "contributorAgreement: { kind: unknown, note: Sign once }",
+            ),
+        ] {
+            let error = parse_project_settings(&Q8_CONTRIBUTION.replace(old, new)).unwrap_err();
+            assert!(error.contains(&format!("contribution.{path}")), "{error}");
+        }
+    }
+
+    #[test]
+    fn contribution_rejects_invalid_paths_and_ambiguous_names() {
+        for body in [
+            "{ source: upstream-template }",
+            "{ source: file }",
+            "{ source: freeform, path: template.md }",
+            "{ source: freeform, path: null }",
+            "{ source: file, path: '' }",
+            "{ source: file, path: /absolute.md }",
+            "{ source: file, path: C:/absolute.md }",
+            "{ source: file, path: drafts/../template.md }",
+            r"{ source: file, path: 'drafts\template.md' }",
+            "{ source: file, path: drafts/ }",
+            "{ source: file, path: drafts./template.md }",
+            "{ source: file, path: drafts/AUX.md }",
+        ] {
+            let error =
+                parse_project_settings(&format!("contribution: {{ body: {body} }}")).unwrap_err();
+            assert!(
+                error.contains("contribution.body") && error.contains("path"),
+                "{error}"
+            );
+        }
+        let (file, _) = parse_project_settings(
+            "contribution: { body: { source: file, path: drafts/template.md } }",
+        )
+        .unwrap();
+        assert_eq!(
+            file.contribution.unwrap().body.source,
+            ContributionBodySource::File
+        );
+
+        for (block, path) in [
+            ("humanFields: [{name: ' ', anchor: {heading: TLDR}, obtain: operator, required: true}]", "humanFields[0].name"),
+            ("humanFields: [{name: tldr, anchor: {heading: ' '}, obtain: operator, required: true}]", "humanFields[0].anchor.heading"),
+            ("humanFields: [{name: tldr, anchor: {heading: TLDR}, obtain: operator, required: true}, {name: tldr, anchor: {heading: Summary}, obtain: operator-confirms-agent-draft, required: false}]", "humanFields[1].name"),
+            ("checks: [{name: '', command: pytest}]", "checks[0].name"),
+            ("checks: [{name: tests, command: ' ' }]", "checks[0].command"),
+            ("checks: [{name: tests, command: pytest}, {name: tests, command: other}]", "checks[1].name"),
+        ] {
+            let error =
+                parse_project_settings(&format!("contribution:\n  {block}")).unwrap_err();
+            assert!(error.contains(&format!("contribution.{path}")), "{error}");
+        }
+    }
+
     #[test]
     fn a_settings_rebase_keeps_both_edits_and_names_a_key_both_changed() {
         let path = Path::new("config.yaml");
@@ -2625,6 +3105,18 @@ mod tests {
             Err(SettingsRebaseError::Conflict(keys)) => {
                 assert_eq!(keys, ["mcpServers.one.command"])
             }
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn contribution_rebase_refuses_to_combine_concurrent_replacements() {
+        let path = Path::new("config.yaml");
+        let base = b"contribution: {}\n";
+        let ours = b"contribution: {draft: true}\n";
+        let head = b"contribution: {commits: {signoff: true}}\n";
+        match rebase_project_settings(path, Some(base), ours, Some(head)) {
+            Err(SettingsRebaseError::Conflict(keys)) => assert_eq!(keys, ["contribution"]),
             other => panic!("expected a conflict, got {other:?}"),
         }
     }
