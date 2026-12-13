@@ -157,6 +157,23 @@ pub enum MemoryClass {
     Narrow,
 }
 
+/// What an ad-hoc Rust compile's crate graph proves about its memory class.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CompileClosure {
+    Narrow,
+    Reaches(String),
+    Unprovable,
+}
+
+impl CompileClosure {
+    pub(crate) fn memory_class(&self) -> MemoryClass {
+        match self {
+            Self::Narrow => MemoryClass::Narrow,
+            Self::Reaches(_) | Self::Unprovable => MemoryClass::Heavy,
+        }
+    }
+}
+
 impl MemoryClass {
     pub(crate) fn as_str(self) -> &'static str {
         match self {

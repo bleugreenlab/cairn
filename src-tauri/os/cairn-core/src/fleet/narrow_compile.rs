@@ -20,7 +20,7 @@ use cairn_common::executor_protocol::{ProcessBatchExecution, ProcessBatchItem};
 
 use crate::config::project_settings::NarrowMemoryClass;
 use crate::execution::inputs::{TreeBlobs, TreeSnapshot};
-use crate::execution::selection::MemoryClass;
+use crate::execution::selection::CompileClosure;
 
 /// The command line a batch item runs, as placement classifies and keys it.
 pub(super) fn item_command(item: &ProcessBatchItem) -> String {
@@ -94,7 +94,13 @@ const WORKSPACE_MANIFESTS: &[&str] = &[
     "Cargo.toml",
 ];
 
-/// The workspace packages a Rust compile selects with `-p`, when the command
+#[derive(Debug, PartialEq, Eq)]
+enum Selection {
+    Packages(BTreeSet<String>),
+    Workspace,
+}
+
+/// The workspace packages a Rust compile selects, when the command
 /// is provably that one compile of exactly them: `cargo test`, `cargo check` or
 /// `cargo clippy`, or `bun run test:rust` (its targeted form, which builds what
 /// it selects and prepares the app's prerequisites only for a build that
@@ -102,13 +108,13 @@ const WORKSPACE_MANIFESTS: &[&str] = &[
 ///
 /// `None` for anything else: a line that is not one literal command (a second
 /// command after `&&`, `;` or a pipe, a substitution, a variable, an
-/// environment assignment in front), no `-p`, `--workspace`/`--all`/
+/// environment assignment in front), no package or workspace selection,
 /// `--exclude`, a release or other profile, a toolchain override, a manifest
 /// that is not the workspace's, a package spec that is not a plain name, or
 /// any flag this does not know to leave the build's crates alone. Everything
 /// after a bare `--` belongs to the test binary (or clippy's lints) and is not
 /// read.
-pub(crate) fn selected_packages(command: &str) -> Option<BTreeSet<String>> {
+fn selection(command: &str) -> Option<Selection> {
     let argv = cairn_common::shell_words::literal_argv(command.trim())?;
     let words: Vec<&str> = argv.iter().map(String::as_str).collect();
     let flags: &[&str] = match words.as_slice() {
@@ -118,6 +124,7 @@ pub(crate) fn selected_packages(command: &str) -> Option<BTreeSet<String>> {
         _ => return None,
     };
     let mut packages = BTreeSet::new();
+    let mut workspace = false;
     let mut words = flags.iter().copied();
     while let Some(word) = words.next() {
         if word == "--" {
@@ -149,6 +156,7 @@ pub(crate) fn selected_packages(command: &str) -> Option<BTreeSet<String>> {
                 }
                 packages.insert(name.to_string());
             }
+            "--workspace" | "--all" if attached.is_none() => workspace = true,
             "--manifest-path" => {
                 if !WORKSPACE_MANIFESTS.contains(&value()?) {
                     return None;
@@ -161,14 +169,18 @@ pub(crate) fn selected_packages(command: &str) -> Option<BTreeSet<String>> {
             _ => return None,
         }
     }
-    (!packages.is_empty()).then_some(packages)
+    if workspace {
+        Some(Selection::Workspace)
+    } else {
+        (!packages.is_empty()).then_some(Selection::Packages(packages))
+    }
 }
 
 /// The packages each item selects, index-aligned with `items`: `None` for an
 /// item whose identity its submitter set (a configured check carries its own
 /// split), whose command is not one plain selecting compile, or that is a
 /// shell item with positional arguments its text does not show.
-fn selections(items: &[ProcessBatchItem]) -> Vec<Option<BTreeSet<String>>> {
+fn selections(items: &[ProcessBatchItem]) -> Vec<Option<Selection>> {
     items
         .iter()
         .map(|item| {
@@ -177,46 +189,49 @@ fn selections(items: &[ProcessBatchItem]) -> Vec<Option<BTreeSet<String>>> {
             if item.command_resource_identity.is_some() || !shown {
                 return None;
             }
-            selected_packages(&item_command(item))
+            selection(&item_command(item))
         })
         .collect()
 }
 
-/// Each item's memory class at the tree of `snapshot`, index-aligned with
+/// Each item's compile closure verdict at the tree of `snapshot`, index-aligned with
 /// `items`.
 fn classify(
     items: &[ProcessBatchItem],
     declaration: &NarrowMemoryClass,
     snapshot: &TreeSnapshot<'_>,
-) -> Vec<MemoryClass> {
+) -> Vec<CompileClosure> {
     selections(items)
         .into_iter()
         .map(|selection| match selection {
-            Some(packages) => {
-                crate::execution::inputs::selection_memory_class(snapshot, declaration, &packages)
+            Some(Selection::Packages(packages)) => {
+                crate::execution::inputs::selection_closure(snapshot, declaration, Some(&packages))
             }
-            None => MemoryClass::Heavy,
+            Some(Selection::Workspace) => {
+                crate::execution::inputs::selection_closure(snapshot, declaration, None)
+            }
+            None => CompileClosure::Unprovable,
         })
         .collect()
 }
 
 /// Each item's memory class, index-aligned with `items`, for a batch that runs
-/// at `commit`, read from the project's store at `store`. Every item is heavy
-/// when none selects packages (and then nothing is read), when there is no
+/// at `commit`, read from the project's store at `store`. Every item is unprovable
+/// when none selects packages or the workspace (and then nothing is read), when there is no
 /// store, or when the commit's tree cannot be read.
-pub(super) async fn batch_memory_classes(
+pub(super) async fn batch_compile_closures(
     jj: crate::jj::JjEnv,
     store: Option<&Path>,
     commit: &str,
     items: &[ProcessBatchItem],
     declaration: &NarrowMemoryClass,
-) -> Vec<MemoryClass> {
-    let heavy = || vec![MemoryClass::Heavy; items.len()];
+) -> Vec<CompileClosure> {
+    let unprovable = || vec![CompileClosure::Unprovable; items.len()];
     let Some(store) = store else {
-        return heavy();
+        return unprovable();
     };
     if selections(items).iter().all(Option::is_none) {
-        return heavy();
+        return unprovable();
     }
     let (store, commit) = (store.to_path_buf(), commit.to_string());
     let (items, declaration) = (items.to_vec(), declaration.clone());
@@ -238,11 +253,11 @@ pub(super) async fn batch_memory_classes(
         Ok(Ok(classes)) => classes,
         Ok(Err(error)) => {
             log::debug!("ad hoc compiles keep the heavy memory class: {error}");
-            heavy()
+            unprovable()
         }
         Err(error) => {
             log::warn!("classifying ad hoc compiles did not finish: {error}");
-            heavy()
+            unprovable()
         }
     }
 }
@@ -252,7 +267,10 @@ mod tests {
     use super::*;
 
     fn packages(command: &str) -> Option<Vec<String>> {
-        selected_packages(command).map(|set| set.into_iter().collect())
+        match selection(command) {
+            Some(Selection::Packages(set)) => Some(set.into_iter().collect()),
+            _ => None,
+        }
     }
 
     #[test]
@@ -290,10 +308,15 @@ mod tests {
             );
         }
         for command in [
-            "cargo test",
             "cargo test --workspace",
             "cargo test -p a --workspace",
             "cargo test --all -p a",
+        ] {
+            assert_eq!(selection(command), Some(Selection::Workspace), "{command}");
+        }
+        for command in [
+            "cargo test",
+            "cargo test --workspace --exclude x",
             "cargo test -p a --exclude b",
             "cargo test -p a --release",
             "cargo test -p a --profile release",
@@ -318,7 +341,7 @@ mod tests {
             "bun run check:rust -p a",
             "bun run test:rust -p a --unknown-flag",
         ] {
-            assert_eq!(packages(command), None, "{command}");
+            assert_eq!(selection(command), None, "{command}");
         }
     }
 
@@ -360,28 +383,37 @@ mod tests {
         let fixture = crate::execution::inputs::fixtures::real_workspace();
         let entries = fixture.entries();
         let snapshot = TreeSnapshot::new(Some(&entries), &fixture);
-        let class_of = |command: &str| classify(&[item(command)], &declaration(), &snapshot)[0];
+        let class_of =
+            |command: &str| classify(&[item(command)], &declaration(), &snapshot).remove(0);
         for narrow in [
-            "bun run test:rust -p cairn-config --test x",
+            "bun run test:rust -p cairn-config --lib",
             "cargo test -p cairn-common",
             "cargo check -p cairn-common -p cairn-uri",
         ] {
-            assert_eq!(class_of(narrow), MemoryClass::Narrow, "{narrow}");
+            assert_eq!(class_of(narrow), CompileClosure::Narrow, "{narrow}");
         }
         for heavy in [
             "cargo test -p cairn-core --lib",
             // Downstream of cairn-core.
-            "cargo test -p cairn-resources",
+            "bun run test:rust -p cairn-resources --lib",
             // A narrow crate beside a heavy one.
             "cargo test -p cairn-common -p cairn-core",
             "cargo test --workspace",
+        ] {
+            assert_eq!(
+                class_of(heavy),
+                CompileClosure::Reaches("cairn-core".into()),
+                "{heavy}"
+            );
+        }
+        for unknown in [
             // Its own tests need the app's prerequisites.
             "cargo test -p cairn-vcs",
             "cargo test -p cairn-workspace-hack",
             "cargo test -p no-such-crate",
             "cargo test -p cairn-common && cargo test -p cairn-core",
         ] {
-            assert_eq!(class_of(heavy), MemoryClass::Heavy, "{heavy}");
+            assert_eq!(class_of(unknown), CompileClosure::Unprovable, "{unknown}");
         }
 
         // An item whose submitter named its identity is a configured check,
@@ -413,7 +445,11 @@ mod tests {
                 &declaration(),
                 &snapshot
             ),
-            [MemoryClass::Heavy, MemoryClass::Heavy, MemoryClass::Narrow]
+            [
+                CompileClosure::Unprovable,
+                CompileClosure::Unprovable,
+                CompileClosure::Narrow
+            ]
         );
 
         // No graph, no proof.
@@ -424,7 +460,7 @@ mod tests {
                 &declaration(),
                 &treeless
             ),
-            [MemoryClass::Heavy]
+            [CompileClosure::Unprovable]
         );
     }
 }

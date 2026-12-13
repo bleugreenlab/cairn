@@ -3025,13 +3025,8 @@ pub(super) struct ReservationPlan {
     pub(super) parallel_width: u32,
     /// The suite a single-command request's evidence is learned under.
     pub(super) suite: Option<String>,
-    /// Every batch item's identity, suite and command class, in item order,
-    /// including the items no identity was minted for.
-    pub(super) batch_suites: Vec<(
-        Option<CommandResourceIdentity>,
-        Option<String>,
-        cairn_common::executor_protocol::CellCommandClass,
-    )>,
+    /// Each member's evidence keys, in batch order.
+    pub(super) batch_suites: Vec<BatchSuite>,
     /// Every profile scope this request's needs are read from: its identities,
     /// its suites, and their projects.
     needs_scopes: Vec<String>,
@@ -3264,6 +3259,13 @@ struct WorkedOutNeeds {
     resolved: resource_profiles::ResolvedResourceProfile,
 }
 
+pub(super) struct BatchSuite {
+    identity: Option<CommandResourceIdentity>,
+    pub(super) suite: Option<String>,
+    pub(super) class: cairn_common::executor_protocol::CellCommandClass,
+    proved: Option<String>,
+}
+
 impl ReservationPlan {
     #[cfg(test)]
     pub(super) fn new(
@@ -3271,20 +3273,20 @@ impl ReservationPlan {
         request: &CellRequest,
         batch: Option<&ProcessBatch>,
     ) -> Self {
-        Self::with_memory_classes(db, request, batch, &[])
+        Self::with_compile_closures(db, request, batch, &[])
     }
 
     /// [`Self::new`] for a batch whose items' memory classes its submitter
     /// proved (`narrow_compile`), index-aligned with the batch's items. An
     /// item with no identity of its own that compiles the project's Rust and
     /// is proved narrow is placed, and learned, under its class's narrow
-    /// suite; every other item, and every item past `memory_classes`, under
+    /// suite; every other item, and every item past `compile_closures`, under
     /// the suite it always had.
-    pub(super) fn with_memory_classes(
+    pub(super) fn with_compile_closures(
         db: Arc<cairn_db::storage::LocalDb>,
         request: &CellRequest,
         batch: Option<&ProcessBatch>,
-        memory_classes: &[crate::execution::selection::MemoryClass],
+        compile_closures: &[crate::execution::selection::CompileClosure],
     ) -> Self {
         // A submitter can honestly declare its CONCURRENCY demand -- it knows
         // whether its command drives its own machine-wide job server -- while
@@ -3313,11 +3315,20 @@ impl ReservationPlan {
                         // classified by its program alone.
                         let class = item.command_class();
                         let stated_class = item.stated_admission.and_then(|stated| stated.class);
-                        let narrow = item.command_resource_identity.is_none()
+                        use crate::execution::selection::CompileClosure;
+                        let closure = if item.command_resource_identity.is_none()
                             && stated_class.is_none()
                             && class.compiles_rust()
-                            && memory_classes.get(index)
-                                == Some(&crate::execution::selection::MemoryClass::Narrow);
+                        {
+                            compile_closures.get(index)
+                        } else {
+                            None
+                        };
+                        let narrow = matches!(closure, Some(CompileClosure::Narrow));
+                        let proved = match closure {
+                            Some(CompileClosure::Reaches(name)) => Some(name.clone()),
+                            _ => None,
+                        };
                         let identity =
                             item.command_resource_identity
                                 .clone()
@@ -3348,7 +3359,12 @@ impl ReservationPlan {
                                 class,
                             ),
                         };
-                        (identity, suite, class)
+                        BatchSuite {
+                            identity,
+                            suite,
+                            class,
+                            proved,
+                        }
                     })
                     .collect()
             })
@@ -3364,15 +3380,14 @@ impl ReservationPlan {
             .chain(
                 batch_suites
                     .iter()
-                    .filter_map(|(identity, _, _)| identity.as_ref()),
+                    .filter_map(|item| item.identity.as_ref()),
             )
             .map(profile_reads::identity_scope)
             .collect();
-        for key in suite.iter().chain(
-            batch_suites
-                .iter()
-                .filter_map(|(_, suite, _)| suite.as_ref()),
-        ) {
+        for key in suite
+            .iter()
+            .chain(batch_suites.iter().filter_map(|item| item.suite.as_ref()))
+        {
             needs_scopes.extend(profile_reads::suite_scopes(key));
         }
         needs_scopes.sort();
@@ -3384,7 +3399,7 @@ impl ReservationPlan {
             command_class: request.command_class,
             batch_identities: batch_suites
                 .iter()
-                .map(|(identity, _, _)| identity.clone())
+                .map(|item| item.identity.clone())
                 .collect(),
             request_identity: request.command_resource_identity.clone(),
             declared_concurrency,
@@ -3435,6 +3450,7 @@ impl ReservationPlan {
                 self.request_identity.as_ref(),
                 self.suite.as_deref(),
                 self.command_class,
+                None,
                 context,
             )
             .await;
@@ -3442,12 +3458,19 @@ impl ReservationPlan {
         // Folded from the first item rather than from empty evidence, which
         // has no test phase and would take every batch's away.
         let mut evidence: Option<resource_profiles::ProcessEvidence> = None;
-        for (identity, suite, class) in &self.batch_suites {
+        for BatchSuite {
+            identity,
+            suite,
+            class,
+            proved,
+        } in &self.batch_suites
+        {
             let item = resource_profiles::resolve_process_demand(
                 self.db.clone(),
                 identity.as_ref(),
                 suite.as_deref(),
                 *class,
+                proved.as_deref(),
                 context,
             )
             .await;
@@ -3801,7 +3824,13 @@ impl ReservationPlan {
             standing_units,
         )
         .width;
-        for (identity, suite, class) in &self.batch_suites {
+        for BatchSuite {
+            identity,
+            suite,
+            class,
+            proved,
+        } in &self.batch_suites
+        {
             if self.parallel_width > 1 && identity.is_none() {
                 continue;
             }
@@ -3832,6 +3861,7 @@ impl ReservationPlan {
                     identity.as_ref(),
                     suite.as_deref(),
                     *class,
+                    proved.as_deref(),
                     context,
                 )
                 .await;

@@ -485,7 +485,7 @@ impl ResolvedInputs {
             }
             owners.insert(owner.to_string());
         }
-        graph.selection_memory_class(declaration, &owners)
+        graph.selection_closure(declaration, &owners).memory_class()
     }
 
     /// The Rust workspace members a change to `changed` affects, for a
@@ -650,24 +650,21 @@ pub(crate) fn resolve_one(
     resolve_selector(check, extra_inputs, graph.as_ref())
 }
 
-/// The memory class of a compile that selects `packages` (`-p` each) in the
-/// tree of `snapshot`, judged by a `narrowMemoryClass` declaration: narrow only
-/// when the tree's crate graph derives, and the test build of the selection
-/// provably reaches none of the declaration's heavy crates
-/// ([`DomainGraph::selection_memory_class`]). An agent's ad hoc `cargo test -p`
-/// is priced by this before it has measured itself (docs/checks.md, "A learned
-/// resource profile").
-pub(crate) fn selection_memory_class(
+/// What the sealed tree proves about an ad-hoc Rust compile's selection.
+pub(crate) fn selection_closure(
     snapshot: &TreeSnapshot<'_>,
     declaration: &crate::config::project_settings::NarrowMemoryClass,
-    packages: &BTreeSet<String>,
-) -> crate::execution::selection::MemoryClass {
-    match project_graph(snapshot)
-        .as_ref()
-        .and_then(|graph| graph.domain(Domain::Rust))
-    {
-        Some(rust) => rust.selection_memory_class(declaration, packages),
-        None => crate::execution::selection::MemoryClass::Heavy,
+    packages: Option<&BTreeSet<String>>,
+) -> crate::execution::selection::CompileClosure {
+    let Some(graph) = project_graph(snapshot) else {
+        return crate::execution::selection::CompileClosure::Unprovable;
+    };
+    let Some(rust) = graph.domain(Domain::Rust) else {
+        return crate::execution::selection::CompileClosure::Unprovable;
+    };
+    match packages {
+        Some(packages) => rust.selection_closure(declaration, packages),
+        None => rust.selection_closure(declaration, &rust.nodes.keys().cloned().collect()),
     }
 }
 
@@ -1059,32 +1056,25 @@ impl DomainGraph {
         out
     }
 
-    /// The memory class of a build that selects the workspace crates
-    /// `selected`, under `declaration`. Narrow only when every name the
-    /// declaration and the selection give is a member of this graph, the
-    /// declaration names a heavy crate at all, nothing selected is the
-    /// generated workspace-hack or excluded as selected, and the test build of
-    /// the selection reaches no excluded crate. Every other answer is heavy,
-    /// which only ever costs a small machine work it could have held.
-    fn selection_memory_class(
+    /// The test-build closure is an upper bound for proving narrow. Only
+    /// the selected roots and unconditional normal edges prove a heavy
+    /// compile: optional, target-specific, build and dev edges can be absent
+    /// from an ad-hoc invocation even when the test-build graph includes them.
+    fn selection_closure(
         &self,
         declaration: &crate::config::project_settings::NarrowMemoryClass,
         selected: &BTreeSet<String>,
-    ) -> crate::execution::selection::MemoryClass {
-        use crate::execution::selection::MemoryClass;
-        let unprovable = selected.is_empty()
+    ) -> crate::execution::selection::CompileClosure {
+        use crate::execution::selection::CompileClosure;
+        if selected.is_empty()
             || declaration.excludes_crates.is_empty()
             || declaration
                 .excludes_crates
                 .iter()
-                .chain(&declaration.excludes_selected)
                 .chain(selected)
                 .any(|name| !self.nodes.contains_key(name))
-            || selected.iter().any(|name| {
-                name == RUST_WORKSPACE_HACK || declaration.excludes_selected.contains(name)
-            });
-        if unprovable {
-            return MemoryClass::Heavy;
+        {
+            return CompileClosure::Unprovable;
         }
         let built = self.test_build_closure(selected);
         if declaration
@@ -1092,9 +1082,33 @@ impl DomainGraph {
             .iter()
             .any(|name| built.contains(name))
         {
-            MemoryClass::Heavy
+            let mut required = BTreeSet::new();
+            let mut stack: Vec<_> = selected.iter().collect();
+            while let Some(name) = stack.pop() {
+                if required.insert(name.as_str()) {
+                    stack.extend(&self.nodes[name].rust_compile.normal);
+                }
+            }
+            if let Some(name) = declaration
+                .excludes_crates
+                .iter()
+                .find(|name| required.contains(name.as_str()))
+            {
+                return CompileClosure::Reaches(name.clone());
+            }
+            return CompileClosure::Unprovable;
+        }
+        if declaration
+            .excludes_selected
+            .iter()
+            .any(|name| !self.nodes.contains_key(name))
+            || selected.iter().any(|name| {
+                name == RUST_WORKSPACE_HACK || declaration.excludes_selected.contains(name)
+            })
+        {
+            CompileClosure::Unprovable
         } else {
-            MemoryClass::Narrow
+            CompileClosure::Narrow
         }
     }
 }
@@ -2315,6 +2329,65 @@ pub(crate) mod fixtures {
 #[cfg(test)]
 mod tests {
     use super::fixtures::{real_workspace, repo_root, TreeFixture};
+
+    #[test]
+    fn a_selected_exclusion_does_not_erase_a_heavy_compile_proof() {
+        use crate::execution::selection::CompileClosure;
+        let fixture = real_workspace();
+        let entries = fixture.entries();
+        let snapshot = TreeSnapshot::new(Some(&entries), &fixture);
+        let declaration = crate::config::project_settings::NarrowMemoryClass {
+            excludes_crates: vec!["cairn-core".into(), "cairn".into()],
+            excludes_selected: vec!["cairn-vcs".into()],
+        };
+        let packages = BTreeSet::from(["cairn-core".into(), "cairn-vcs".into()]);
+        assert_eq!(
+            selection_closure(&snapshot, &declaration, Some(&packages)),
+            CompileClosure::Reaches("cairn-core".into())
+        );
+    }
+
+    #[test]
+    fn an_optional_dependency_is_not_proof_of_a_heavy_compile() {
+        use crate::execution::selection::CompileClosure;
+        let fixture = TreeFixture::new()
+            .file(
+                "src-tauri/Cargo.toml",
+                r#"[workspace]
+members = ["light", "heavy"]
+"#,
+            )
+            .file(
+                "src-tauri/light/Cargo.toml",
+                r#"[package]
+name = "light"
+version = "0.1.0"
+[dependencies]
+heavy = { path = "../heavy", optional = true }
+"#,
+            )
+            .file(
+                "src-tauri/heavy/Cargo.toml",
+                r#"[package]
+name = "heavy"
+version = "0.1.0"
+"#,
+            );
+        let entries = fixture.entries();
+        let snapshot = TreeSnapshot::new(Some(&entries), &fixture);
+        let declaration = crate::config::project_settings::NarrowMemoryClass {
+            excludes_crates: vec!["heavy".into()],
+            excludes_selected: vec![],
+        };
+        let graph = project_graph(&snapshot).expect("workspace graph");
+        let rust = graph.domain(Domain::Rust).expect("Rust graph");
+        let packages = BTreeSet::from(["light".into()]);
+        assert!(rust.test_build_closure(&packages).contains("heavy"));
+        assert_eq!(
+            rust.selection_closure(&declaration, &packages),
+            CompileClosure::Unprovable
+        );
+    }
     use super::*;
     use crate::config::project_settings::{CheckPolicy, CheckResourceClass, CheckWhen};
 

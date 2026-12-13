@@ -77,15 +77,12 @@ pub(super) enum ProcessFit {
 /// its memory budget, its profile context (`device:executor`), and whether
 /// its kernel kills for memory.
 ///
-/// The fit refuses only where both its premises hold: a single process was
-/// measured (a named peak, or a kill's victim), and the kernel here would kill
-/// it. A named demand on a platform that cannot kill, or an unnamed peak that
-/// would have misfit anywhere, is waived with the refusal kept for the record.
-/// A measurement of this work borrowed from another platform refuses like one
-/// taken here. A class prior defers instead: it is a number measured of other
-/// work (its command class's peak, or the project's largest rustc), so a
-/// machine too small for it is offered the work last rather than never, and
-/// the first run there measures the work itself.
+/// A named misfit refuses on a kernel that would kill it when measured
+/// (here or elsewhere) or when a class prior is backed by a proved heavy
+/// closure. The proof establishes that the work is heavy, not how heavy.
+/// An unproved prior defers: the machine is offered the work last rather
+/// than never. Without a memory killer or a named process, a misfit is
+/// waived and kept for the record.
 pub(super) fn judge_process_evidence(
     evidence: &resource_profiles::ProcessEvidence,
     total_bytes: u64,
@@ -107,8 +104,9 @@ pub(super) fn judge_process_evidence(
         )
     };
     if let Some(misfit) = evidence.demand.as_ref().and_then(judge) {
-        let prior = misfit.basis.is_class_prior();
-        return Some(match (kernel_kills, prior) {
+        let unproved_prior =
+            misfit.basis.is_class_prior() && misfit.basis.proved_compile().is_none();
+        return Some(match (kernel_kills, unproved_prior) {
             (false, _) => ProcessFit::Waived(ProcessFitWaiver {
                 misfit,
                 reason: ProcessFitWaiverReason::NoMemoryKiller,

@@ -448,8 +448,8 @@ impl ResolvedResourceProfile {
     /// only for an identity no platform measured a process of, and a profile
     /// here, the fleet's borrowed tree peak of this identity, or a caller's
     /// statement each speaks for the work instead, however small (cairn/7870).
-    /// The share keeps a prior from refusing a machine: it defers to larger
-    /// ones and the first run here measures the work.
+    /// The share keeps the prior's charge from filtering a machine. Process
+    /// fit can still refuse a prior whose closure is proved heavy.
     pub(super) fn charge_class_prior(&mut self, share_ceiling_bytes: Option<u64>) {
         let Some(demand) = self
             .process_evidence
@@ -672,7 +672,12 @@ impl ProcessDemand {
                     (Some(a), Some(b)) => Some(if a.alone >= b.alone { a } else { b }),
                     (a, b) => a.or(b),
                 };
-                let mut larger = if right.peak_bytes > left.peak_bytes {
+                let mut larger = if right.peak_bytes > left.peak_bytes
+                    || (right.peak_bytes == left.peak_bytes
+                        && right.basis.proved_compile().is_some()
+                        && left.basis.is_class_prior()
+                        && left.basis.proved_compile().is_none())
+                {
                     right
                 } else {
                     left
@@ -1154,6 +1159,7 @@ pub(super) async fn resolve_process_demand(
     identity: Option<&CommandResourceIdentity>,
     suite_key: Option<&str>,
     class: CellCommandClass,
+    proved_compile: Option<&str>,
     context: &ProfileContext,
 ) -> ProcessEvidence {
     let mut unreadable_memory = Vec::new();
@@ -1188,7 +1194,10 @@ pub(super) async fn resolve_process_demand(
             measured_on: Some(measured_on),
             kills_here: None,
             basis: match class_suite {
-                true => ProcessDemandBasis::ClassPrior { platform: None },
+                true => ProcessDemandBasis::ClassPrior {
+                    platform: None,
+                    compiles: None,
+                },
                 false => ProcessDemandBasis::ThisPlatform,
             },
         });
@@ -1214,6 +1223,7 @@ pub(super) async fn resolve_process_demand(
                 basis: match class_suite {
                     true => ProcessDemandBasis::ClassPrior {
                         platform: Some(platform),
+                        compiles: None,
                     },
                     false => ProcessDemandBasis::OtherPlatform { platform },
                 },
@@ -1257,6 +1267,13 @@ pub(super) async fn resolve_process_demand(
             })
         }
         (None, None) => {}
+    }
+    if let Some(ProcessDemand {
+        basis: ProcessDemandBasis::ClassPrior { compiles, .. },
+        ..
+    }) = &mut demand
+    {
+        *compiles = proved_compile.map(str::to_owned);
     }
     // A class suite's test phase and slot tree were measured of whichever
     // commands of the class happened to run, so they never price this work:
@@ -1659,6 +1676,7 @@ async fn load_class_prior(
                     basis: ProcessDemandBasis::ClassPrior {
                         platform: (os != context.os || arch != context.arch)
                             .then(|| platform_label(&os, &arch, &context)),
+                        compiles: None,
                     },
                 }))
             })
@@ -4065,6 +4083,7 @@ mod process_peak_tests {
             Some(&id),
             Some("cairn/rust-tests"),
             CellCommandClass::CargoTest,
+            None,
             &here,
         )
         .await;
@@ -4166,6 +4185,7 @@ mod process_peak_tests {
                     identity,
                     Some(suite),
                     CellCommandClass::CargoTest,
+                    None,
                     &here,
                 )
                 .await;
@@ -4284,6 +4304,7 @@ mod process_peak_tests {
                     None,
                     suite.as_deref(),
                     CellCommandClass::CargoTest,
+                    None,
                     &context,
                 )
                 .await
@@ -4392,6 +4413,7 @@ mod process_peak_tests {
             None,
             suite.as_deref(),
             CellCommandClass::CargoTest,
+            None,
             &spark,
         )
         .await;
@@ -4614,7 +4636,13 @@ mod process_peak_tests {
         // headroom, and is the figure.
         assert_eq!(measured.reservation.memory_charge_bytes(), 30 * GIB);
 
-        let mut prior = resolved(ProcessDemandBasis::ClassPrior { platform: None }, None);
+        let mut prior = resolved(
+            ProcessDemandBasis::ClassPrior {
+                platform: None,
+                compiles: None,
+            },
+            None,
+        );
         prior.stamp_measured_peak(Some(100 * GIB), 8);
         assert_eq!(prior.reservation.measured_peak_bytes, None);
 
@@ -4673,6 +4701,7 @@ mod process_peak_tests {
             Some(&id),
             suite.as_deref(),
             CellCommandClass::CargoTest,
+            None,
             &fedora,
         )
         .await
@@ -4691,6 +4720,7 @@ mod process_peak_tests {
                     None,
                     suite.as_deref(),
                     CellCommandClass::CargoTest,
+                    None,
                     &context,
                 )
                 .await
@@ -4737,6 +4767,7 @@ mod process_peak_tests {
             Some(&unseen),
             suite.as_deref(),
             CellCommandClass::CargoTest,
+            None,
             &context("bgsrv-ub-device:bgsrv-ub"),
         )
         .await
@@ -4756,6 +4787,7 @@ mod process_peak_tests {
             Some(&unseen),
             suite.as_deref(),
             CellCommandClass::CargoTest,
+            None,
             &mac,
         )
         .await
@@ -4792,7 +4824,8 @@ mod process_peak_tests {
             let suite = suite_key("cairn", Some(&identity), class);
             let ub = ub.clone();
             async move {
-                resolve_process_demand(db, Some(&identity), suite.as_deref(), class, &ub).await
+                resolve_process_demand(db, Some(&identity), suite.as_deref(), class, None, &ub)
+                    .await
             }
         };
 
@@ -4833,7 +4866,10 @@ mod process_peak_tests {
         assert_eq!(prior.suite.as_deref(), Some("rust-tests"));
         assert_eq!(
             prior.basis,
-            ProcessDemandBasis::ClassPrior { platform: None }
+            ProcessDemandBasis::ClassPrior {
+                platform: None,
+                compiles: None
+            }
         );
         assert_eq!(
             resolve(vitest, CellCommandClass::Vitest).await.demand,
@@ -4925,6 +4961,7 @@ mod process_peak_tests {
             None,
             class.as_deref(),
             CellCommandClass::CargoTest,
+            None,
             &fedora,
         )
         .await
@@ -4933,7 +4970,10 @@ mod process_peak_tests {
         assert_eq!(stand_in.peak_bytes, 10 * GIB);
         assert_eq!(
             stand_in.basis,
-            ProcessDemandBasis::ClassPrior { platform: None },
+            ProcessDemandBasis::ClassPrior {
+                platform: None,
+                compiles: None
+            },
             "a class's peak is not a measurement of this command"
         );
         let windows = ProfileContext {
@@ -4945,6 +4985,7 @@ mod process_peak_tests {
             None,
             class.as_deref(),
             CellCommandClass::CargoTest,
+            None,
             &windows,
         )
         .await
@@ -4953,7 +4994,8 @@ mod process_peak_tests {
         assert_eq!(
             borrowed.basis,
             ProcessDemandBasis::ClassPrior {
-                platform: Some("linux x86_64".into())
+                platform: Some("linux x86_64".into()),
+                compiles: None,
             }
         );
         let small = CommandResourceIdentity {
@@ -4976,7 +5018,8 @@ mod process_peak_tests {
                 Some(&small),
                 class.as_deref(),
                 CellCommandClass::CargoTest,
-                &fedora
+                None,
+                &fedora,
             )
             .await
             .demand
@@ -5018,14 +5061,17 @@ mod process_peak_tests {
             let identity = ad_hoc_identity("cairn", command, class).unwrap();
             async move {
                 let demand =
-                    resolve_process_demand(db, Some(&identity), Some(&suite), class, &fedora)
+                    resolve_process_demand(db, Some(&identity), Some(&suite), class, None, &fedora)
                         .await
                         .demand
                         .expect("a compile is priced on something");
                 (demand.peak_bytes, demand.suite, demand.basis)
             }
         };
-        let prior = ProcessDemandBasis::ClassPrior { platform: None };
+        let prior = ProcessDemandBasis::ClassPrior {
+            platform: None,
+            compiles: None,
+        };
         observe(heavy_suite.clone(), 30 * GIB).await;
 
         // No narrow compile has measured anything: the heavy prior stands.
@@ -5147,6 +5193,7 @@ mod process_peak_tests {
                     Some(&identity),
                     class.as_deref(),
                     CellCommandClass::CargoTest,
+                    None,
                     &fedora,
                 )
                 .await
@@ -5178,7 +5225,13 @@ mod process_peak_tests {
         let unmeasured = resolve(compound).await;
         assert_eq!(
             (unmeasured.peak_bytes, unmeasured.basis),
-            (30 * GIB, ProcessDemandBasis::ClassPrior { platform: None }),
+            (
+                30 * GIB,
+                ProcessDemandBasis::ClassPrior {
+                    platform: None,
+                    compiles: None
+                }
+            ),
             "the compound line stands on its class, not on the small command"
         );
 
@@ -5240,6 +5293,7 @@ mod process_peak_tests {
             Some(&small),
             suite.as_deref(),
             CellCommandClass::CargoTest,
+            None,
             &windows,
         )
         .await
@@ -5289,6 +5343,7 @@ mod process_peak_tests {
             Some(&id),
             suite.as_deref(),
             CellCommandClass::CargoTest,
+            None,
             &ub,
         )
         .await
@@ -5318,6 +5373,7 @@ mod process_peak_tests {
             Some(&id),
             suite.as_deref(),
             CellCommandClass::CargoTest,
+            None,
             &ub,
         )
         .await
@@ -5342,10 +5398,17 @@ mod process_peak_tests {
         suite: &str,
         context: &ProfileContext,
     ) -> Option<SuiteKills> {
-        resolve_process_demand(db, None, Some(suite), CellCommandClass::CargoTest, context)
-            .await
-            .demand
-            .and_then(|demand| demand.kills_here)
+        resolve_process_demand(
+            db,
+            None,
+            Some(suite),
+            CellCommandClass::CargoTest,
+            None,
+            context,
+        )
+        .await
+        .demand
+        .and_then(|demand| demand.kills_here)
     }
 
     /// cairn/6496: a kill while other commands shared the machine is
@@ -5456,10 +5519,17 @@ mod process_peak_tests {
             None,
             "late kill cannot resurrect a released generation"
         );
-        let peak = resolve_process_demand(db, None, Some(suite), CellCommandClass::CargoTest, &sp1)
-            .await
-            .demand
-            .map(|demand| demand.peak_bytes);
+        let peak = resolve_process_demand(
+            db,
+            None,
+            Some(suite),
+            CellCommandClass::CargoTest,
+            None,
+            &sp1,
+        )
+        .await
+        .demand
+        .map(|demand| demand.peak_bytes);
         assert_eq!(
             peak,
             Some(21 * GIB),
@@ -5669,6 +5739,7 @@ mod process_peak_tests {
                 Some(&id),
                 suite.as_deref(),
                 CellCommandClass::CargoTest,
+                None,
                 &host,
             )
             .await;
@@ -5759,6 +5830,7 @@ mod process_peak_tests {
             Some(id),
             suite.as_deref(),
             CellCommandClass::CargoTest,
+            None,
             machine,
         )
         .await
@@ -6004,11 +6076,12 @@ mod process_peak_tests {
                 ("identity", Some(&id), None),
                 ("suite", None, suite.as_deref()),
             ] {
-                let judged = resolve_process_demand(db.clone(), identity, suite, class, &fedora)
-                    .await
-                    .demand
-                    .unwrap()
-                    .peak_bytes;
+                let judged =
+                    resolve_process_demand(db.clone(), identity, suite, class, None, &fedora)
+                        .await
+                        .demand
+                        .unwrap()
+                        .peak_bytes;
                 assert_eq!(judged, settles_at, "{check}'s {rows} rows");
             }
         }
@@ -6350,6 +6423,7 @@ mod process_peak_tests {
             None,
             class.as_deref(),
             CellCommandClass::CargoTest,
+            None,
             &fedora,
         )
         .await
@@ -7348,7 +7422,13 @@ mod tests {
             measured_peak_bytes(None, &elsewhere, None),
             Some(with_headroom(9 * GIB))
         );
-        let prior = process_demand(9 * GIB, ProcessDemandBasis::ClassPrior { platform: None });
+        let prior = process_demand(
+            9 * GIB,
+            ProcessDemandBasis::ClassPrior {
+                platform: None,
+                compiles: None,
+            },
+        );
         assert_eq!(measured_peak_bytes(None, &prior, None), None);
         assert_eq!(
             measured_peak_bytes(None, &ProcessEvidence::default(), None),

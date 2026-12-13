@@ -96,9 +96,11 @@ impl Sanitizer {
             }
             match &mut demand.basis {
                 ProcessDemandBasis::OtherPlatform { platform } => *platform = self.token(platform),
-                ProcessDemandBasis::ClassPrior {
-                    platform: Some(platform),
-                } => *platform = self.token(platform),
+                ProcessDemandBasis::ClassPrior { platform, compiles } => {
+                    for raw in [platform, compiles].into_iter().flatten() {
+                        *raw = self.token(raw);
+                    }
+                }
                 _ => {}
             }
             if let Some(kills) = &mut demand.kills_here {

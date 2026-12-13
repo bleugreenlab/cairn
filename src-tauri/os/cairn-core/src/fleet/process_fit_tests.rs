@@ -328,6 +328,7 @@ async fn evidence_on_ub(
         Some(identity),
         suite.as_deref(),
         class,
+        None,
         &linux(UB, "x86_64"),
     )
     .await
@@ -443,6 +444,58 @@ fn the_executors_memory_bound_is_what_one_process_can_have() {
     assert_eq!(roomier.bound_bytes, None);
 }
 
+#[test]
+fn a_proved_heavy_prior_refuses_only_a_killing_kernel_that_cannot_fit_it() {
+    let mut evidence = resource_profiles::ProcessEvidence {
+        demand: Some(resource_profiles::ProcessDemand {
+            peak_bytes: 33 * GIB,
+            name: Some("rustc".into()),
+            suite: Some("class:cargoTest".into()),
+            measured_on: None,
+            kills_here: None,
+            basis: cairn_common::executor_protocol::ProcessDemandBasis::ClassPrior {
+                platform: None,
+                compiles: Some("cairn-core".into()),
+            },
+        }),
+        ..Default::default()
+    };
+    let judge = |evidence: &_, total, bound, kills| {
+        judge_process_evidence(
+            evidence,
+            total,
+            Some(0),
+            None,
+            bound,
+            "ub2-device:ub2",
+            kills,
+        )
+    };
+    let total = 154 * GIB / 10;
+    let bound = Some(45 * GIB / 4);
+    let Some(ProcessFit::Refused(reason @ PlacementRejectionReason::ProcessTooLarge(_))) =
+        judge(&evidence, total, bound, true)
+    else {
+        panic!("a proved misfit refuses");
+    };
+    assert!(reason.describe().contains("proved to compile cairn-core"));
+    assert!(matches!(
+        judge(&evidence, total, bound, false),
+        Some(ProcessFit::Waived(waiver))
+            if waiver.reason == cairn_common::executor_protocol::ProcessFitWaiverReason::NoMemoryKiller
+    ));
+    assert_eq!(judge(&evidence, 62 * GIB, None, true), None);
+    evidence.demand.as_mut().unwrap().basis =
+        cairn_common::executor_protocol::ProcessDemandBasis::ClassPrior {
+            platform: None,
+            compiles: None,
+        };
+    assert!(matches!(
+        judge(&evidence, total, bound, true),
+        Some(ProcessFit::Deferred(_))
+    ));
+}
+
 /// cairn/6312 pin (b): nothing of the identity was measured anywhere,
 /// and the project's largest rustc is the 9.2 GiB its rust-tests suite
 /// lost. bgsrv-ub is deferred on that prior, not refused, and a 62 GiB
@@ -538,6 +591,7 @@ async fn a_class_suites_peak_defers_an_unmeasured_command() {
                 Some(identity),
                 suite.as_deref(),
                 class,
+                None,
                 &windows,
             )
             .await,

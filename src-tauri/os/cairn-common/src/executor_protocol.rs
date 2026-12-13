@@ -10267,6 +10267,11 @@ pub struct LearnedResourceEstimate {
 /// placement records, so a runner talking to an older executor gets nothing
 /// wrong.
 ///
+/// cairn/9278 does not move the number. An optional, defaulted field on
+/// [`ProcessDemandBasis::ClassPrior`] records a proved heavy crate. Only the
+/// runner builds and renders it in its placement records; no executor reads
+/// it. A runner talking to an older executor gets nothing wrong.
+///
 /// cairn/6948 does not move the number. An executor no longer sends a
 /// resident process's `spec` in a snapshot, and no longer records its
 /// `runtimeAssets`/`runtimePackages` in the cell state it persists. `spec` was
@@ -28669,12 +28674,14 @@ pub enum ProcessDemandBasis {
     /// number measured of other work: its command class's suite peak (an
     /// agent's ad-hoc `cargo test` standing on `class:cargoTest`), else the
     /// project's largest measured rustc across its suites. `platform` is set
-    /// when that number was measured on another platform. Unlike a
-    /// measurement of the work, a prior defers a machine too small for it
-    /// rather than refusing it.
+    /// when that number was measured on another platform. A prior defers a
+    /// machine too small for it unless the compile is proved heavy.
     ClassPrior {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         platform: Option<String>,
+        /// A declared heavy crate that this work is proved to compile.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compiles: Option<String>,
     },
 }
 
@@ -28685,6 +28692,13 @@ impl ProcessDemandBasis {
 
     pub fn is_class_prior(&self) -> bool {
         matches!(self, Self::ClassPrior { .. })
+    }
+
+    pub fn proved_compile(&self) -> Option<&str> {
+        match self {
+            Self::ClassPrior { compiles, .. } => compiles.as_deref(),
+            _ => None,
+        }
     }
 }
 
@@ -28715,12 +28729,12 @@ fn describe_process_evidence(
         None => (String::new(), String::new()),
     };
     let platform = match basis {
-        ProcessDemandBasis::ThisPlatform | ProcessDemandBasis::ClassPrior { platform: None } => {
-            None
-        }
+        ProcessDemandBasis::ThisPlatform
+        | ProcessDemandBasis::ClassPrior { platform: None, .. } => None,
         ProcessDemandBasis::OtherPlatform { platform }
         | ProcessDemandBasis::ClassPrior {
             platform: Some(platform),
+            ..
         } => Some(platform.as_str()),
     };
     let place = match (measured_on, platform) {
@@ -28750,6 +28764,9 @@ fn describe_process_evidence(
         evidence.push(format!(
             "unmeasured; standing in: {source}{amount}{from}{headroom}"
         ));
+        if let Some(name) = basis.proved_compile() {
+            evidence.push(format!("a build proved to compile {name}"));
+        }
         return evidence.join(", ");
     }
     match (measured_here, measured.is_empty() && place.is_empty()) {
@@ -37529,6 +37546,30 @@ mod tests {
                 MAX_RESIDENT_RUNTIME_ASSETS,
             ],
         }
+    }
+
+    #[test]
+    fn class_prior_without_proof_keeps_its_wire_bytes() {
+        let bytes = br#"{"kind":"classPrior"}"#;
+        let basis = ProcessDemandBasis::ClassPrior {
+            platform: None,
+            compiles: None,
+        };
+        assert_eq!(serde_json::to_vec(&basis).unwrap(), bytes);
+        assert_eq!(
+            serde_json::from_slice::<ProcessDemandBasis>(bytes).unwrap(),
+            basis
+        );
+
+        let proved = ProcessDemandBasis::ClassPrior {
+            platform: Some("linux x86_64".into()),
+            compiles: Some("cairn-core".into()),
+        };
+        let encoded = serde_json::to_vec(&proved).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<ProcessDemandBasis>(&encoded).unwrap(),
+            proved
+        );
     }
 
     /// The frames that carry the vocabulary `wire_vocabulary.rs` holds, as the

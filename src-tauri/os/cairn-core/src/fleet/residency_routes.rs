@@ -1871,6 +1871,7 @@ impl Fleet {
             identity.as_ref(),
             Some(&suite),
             class,
+            None,
             &context,
         )
         .await;
@@ -1879,8 +1880,8 @@ impl Fleet {
         // A resident teaches no completion, so its identity is measured only
         // by batches of the same command. Until one has, its class suite
         // stands in, and what that suite measured, here or on another
-        // platform, refuses as a measurement of it would. A batch's class
-        // suite only defers (its own identity measures it on the first run),
+        // platform, refuses as a measurement of it would. A batch's unproved class
+        // prior only defers (its own identity measures it on the first run),
         // but a terminal is pinned to its environment's machine, where
         // deferring would start it anyway. The project's largest rustc,
         // another suite's number, still only defers.

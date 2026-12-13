@@ -1050,6 +1050,62 @@ pub(in crate::fleet::placement_sim) fn campaign_fixture() -> Corpus {
 }
 
 #[test]
+fn a_refused_prior_pair_has_no_charge_exposure() {
+    use super::super::super::{placement_facts::HardKeyFacts, resource_profiles::ProcessDemand};
+    use cairn_common::executor_protocol::ResourceReservationSource;
+    const GIB: u64 = 1 << 30;
+    let mut corpus = fixture();
+    let machine = &corpus.machines[0];
+    let entry = &mut corpus.traces[0].arrivals[0];
+    entry.reservation.source = ResourceReservationSource::Unmeasured;
+    entry.reservation.memory_bytes = GIB;
+    entry.hard_key_facts_by_machine.insert(
+        machine.id.clone(),
+        HardKeyFacts {
+            total_bytes: Some(154 * GIB / 10),
+            standing_bytes: Some(2 * GIB),
+            memory_budget_bytes: Some(10 * GIB),
+            bound_bytes: Some(45 * GIB / 4),
+            context: machine.id.clone(),
+            kernel_kills: true,
+            memory_fit_demand_bytes: None,
+            memory_fit_floor_bytes: None,
+        },
+    );
+    for (compiles, refused, exposure) in [
+        (None, false, super::super::Exposure::Above),
+        (
+            Some("cairn-core".into()),
+            true,
+            super::super::Exposure::NotAbove,
+        ),
+    ] {
+        entry.process_evidence_by_machine.insert(
+            machine.id.clone(),
+            super::super::super::resource_profiles::ProcessEvidence {
+                demand: Some(ProcessDemand {
+                    peak_bytes: 33 * GIB,
+                    name: Some("rustc".into()),
+                    suite: Some("class:cargoTest".into()),
+                    measured_on: None,
+                    kills_here: None,
+                    basis: ProcessDemandBasis::ClassPrior {
+                        platform: None,
+                        compiles,
+                    },
+                }),
+                ..Default::default()
+            },
+        );
+        assert_eq!(audit::hard_process_refusal(entry, &machine.id), refused);
+        assert_eq!(
+            super::super::class_prior_exposure(entry, machine).unwrap(),
+            exposure
+        );
+    }
+}
+
+#[test]
 fn recorded_class_prior_reservations_pass_through_engine_and_audit() {
     use crate::fleet::{placement_facts::MemoryFit, resource_profiles::*, selection};
     use cairn_common::executor_protocol::{
@@ -1104,7 +1160,10 @@ fn recorded_class_prior_reservations_pass_through_engine_and_audit() {
             let evidence = ProcessEvidence {
                 demand: Some(ProcessDemand {
                     peak_bytes: 20 * GIB,
-                    basis: ProcessDemandBasis::ClassPrior { platform: None },
+                    basis: ProcessDemandBasis::ClassPrior {
+                        platform: None,
+                        compiles: None,
+                    },
                     name: None,
                     suite: None,
                     measured_on: None,

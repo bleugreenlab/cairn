@@ -3547,7 +3547,10 @@ mod candidate_assembly_tests {
                                     suite: None,
                                     measured_on: None,
                                     kills_here: None,
-                                    basis: ProcessDemandBasis::ClassPrior { platform: None },
+                                    basis: ProcessDemandBasis::ClassPrior {
+                                        platform: None,
+                                        compiles: None,
+                                    },
                                 }),
                                 unmeasured_compile: true,
                                 ..ProcessEvidence::default()

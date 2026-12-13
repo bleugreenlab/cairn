@@ -224,10 +224,9 @@ pub(super) struct PreparedExecution {
     /// ([`resource_profiles::source_committed_at`]). `None` for scratch work,
     /// which runs no project source.
     pub(super) source_store: Option<PathBuf>,
-    /// The memory class of each of an agent batch's items, index-aligned,
-    /// that its submitter proved from the commit it runs at
-    /// (`narrow_compile`); empty, so every item heavy, for any other work.
-    pub(super) batch_memory_classes: Vec<crate::execution::selection::MemoryClass>,
+    /// Each item's compile closure verdict at the commit it runs at, in
+    /// batch order. Empty when the project declares no narrow memory class.
+    pub(super) batch_compile_closures: Vec<crate::execution::selection::CompileClosure>,
 }
 
 #[derive(Clone)]
@@ -3122,8 +3121,8 @@ impl Fleet {
         let executed = match stop.until(self.prepare_execution(orch, &mut request)).await {
             Some(Ok(mut prepared)) => {
                 if let Some(declaration) = narrow_declaration.as_ref() {
-                    prepared.batch_memory_classes =
-                        Box::pin(super::narrow_compile::batch_memory_classes(
+                    prepared.batch_compile_closures =
+                        Box::pin(super::narrow_compile::batch_compile_closures(
                             crate::jj::environment(&orch.jj_binary_path, &orch.config_dir),
                             prepared.source_store.as_deref(),
                             &request.base_commit,
@@ -3546,7 +3545,7 @@ impl Fleet {
                 object_plane: orch.object_plane.clone(),
                 db: orch.db.local.clone(),
                 source_store: None,
-                batch_memory_classes: Vec::new(),
+                batch_compile_closures: Vec::new(),
             });
         }
         let (local_repo_path, project_key) =
@@ -3654,7 +3653,7 @@ impl Fleet {
                 &orch.config_dir,
                 Path::new(project_path),
             )),
-            batch_memory_classes: Vec::new(),
+            batch_compile_closures: Vec::new(),
         })
     }
 
@@ -3843,7 +3842,7 @@ impl Fleet {
             cell_client_env,
             placement_policy,
             source_store,
-            batch_memory_classes,
+            batch_compile_closures,
         } = prepared;
         let mut request = request;
         if let Err(diagnostic) = require_colocated_population(&mut request, &executor_config) {
@@ -3855,11 +3854,11 @@ impl Fleet {
             }
             .into();
         }
-        let plan = ReservationPlan::with_memory_classes(
+        let plan = ReservationPlan::with_compile_closures(
             db.clone(),
             &request,
             batch.as_ref(),
-            &batch_memory_classes,
+            &batch_compile_closures,
         );
         let key = (request.request_id.clone(), request.attempt_id.clone());
         // Nothing queued after the stop could be waited on by anyone.
@@ -3884,13 +3883,9 @@ impl Fleet {
         let batch_suites: Vec<Option<String>> = plan
             .batch_suites
             .iter()
-            .map(|(_, suite, _)| suite.clone())
+            .map(|item| item.suite.clone())
             .collect();
-        let batch_classes: Vec<_> = plan
-            .batch_suites
-            .iter()
-            .map(|(_, _, class)| *class)
-            .collect();
+        let batch_classes: Vec<_> = plan.batch_suites.iter().map(|item| item.class).collect();
         let batch_items_share_the_machine = plan.parallel_width > 1;
         let profile_identity = request.command_resource_identity.clone();
         let seat = self.seat_of(&key);

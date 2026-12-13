@@ -283,6 +283,7 @@ impl ExposureCounts {
 /// `min(demand, prior_share_ceiling)`. The comparison is with the raw recorded charge, not the
 /// replayed one: the measured stamp only raises a charge and depends on machine capacity that
 /// changes mid-trace, so the raw charge over-approximates exposure in every reachable state.
+/// A pair the process fit refuses is not exposed to the charge.
 /// Only a missing record is unknown. A null budget or bound is what production saw, and
 /// `prior_share_ceiling` uses whichever is present, leaving the prior uncapped when neither is.
 fn class_prior_exposure(
@@ -303,7 +304,9 @@ fn class_prior_exposure(
     else {
         return Ok(Exposure::NotAbove);
     };
-    if arrival.reservation.source != ResourceReservationSource::Unmeasured {
+    if arrival.reservation.source != ResourceReservationSource::Unmeasured
+        || audit::hard_process_refusal(arrival, &machine.id)
+    {
         return Ok(Exposure::NotAbove);
     }
     // prior_share_ceiling reads only the budget and the service bound; every other capability
@@ -1494,7 +1497,10 @@ mod envelope_tests {
                     suite: None,
                     measured_on: None,
                     kills_here: None,
-                    basis: ProcessDemandBasis::ClassPrior { platform: None },
+                    basis: ProcessDemandBasis::ClassPrior {
+                        platform: None,
+                        compiles: None,
+                    },
                 }),
                 ..ProcessEvidence::default()
             };

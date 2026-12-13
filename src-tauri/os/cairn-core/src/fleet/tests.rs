@@ -4298,7 +4298,7 @@ async fn work_with_no_measurement_of_its_own_is_charged_its_class_prior() {
 /// names that suite; the same item unproved keeps cairn-core's.
 #[tokio::test]
 async fn a_proved_narrow_ad_hoc_compile_is_charged_the_narrow_prior() {
-    use crate::execution::selection::MemoryClass;
+    use crate::execution::selection::CompileClosure;
     const GIB: u64 = 1 << 30;
     let db = Arc::new(crate::storage::migrated_test_db("narrow-ad-hoc-charge.db").await);
     let mut capabilities = capabilities_with_cores(32);
@@ -4346,7 +4346,7 @@ async fn a_proved_narrow_ad_hoc_compile_is_charged_the_narrow_prior() {
         containment: None,
         node_scratch: None,
     };
-    let charged_suite = |classes: &'static [MemoryClass]| {
+    let charged_suite = |classes: &'static [CompileClosure]| {
         let (db, request, batch, capabilities) = (
             db.clone(),
             request.clone(),
@@ -4354,7 +4354,7 @@ async fn a_proved_narrow_ad_hoc_compile_is_charged_the_narrow_prior() {
             capabilities.clone(),
         );
         async move {
-            let plan = ReservationPlan::with_memory_classes(db, &request, Some(&batch), classes);
+            let plan = ReservationPlan::with_compile_closures(db, &request, Some(&batch), classes);
             let resolved = plan
                 .resolve_for(
                     &request,
@@ -4377,7 +4377,7 @@ async fn a_proved_narrow_ad_hoc_compile_is_charged_the_narrow_prior() {
             (charge.suite, charge.process_bytes, resolved.memory_basis())
         }
     };
-    let (suite, bytes, basis) = charged_suite(&[MemoryClass::Narrow]).await;
+    let (suite, bytes, basis) = charged_suite(&[CompileClosure::Narrow]).await;
     assert_eq!(suite.as_deref(), Some("rust-tests:narrow"));
     assert_eq!(bytes, 4 * GIB / 4 * 5);
     assert!(basis.contains("the narrow class prior"), "{basis}");
@@ -4385,6 +4385,220 @@ async fn a_proved_narrow_ad_hoc_compile_is_charged_the_narrow_prior() {
     assert_eq!(suite.as_deref(), Some("class:cargoTest"));
     assert_eq!(bytes, 24 * GIB / 4 * 5);
     assert!(basis.contains("the heavy class prior"), "{basis}");
+}
+
+#[tokio::test]
+async fn proved_heavy_ad_hoc_compiles_wait_for_a_capable_machine() {
+    use crate::execution::selection::CompileClosure::{self, Narrow, Reaches, Unprovable};
+    const SMALL: &str = "bgsrv-ub2";
+    const LARGE: &str = "large";
+    const TOTAL: u64 = 154 * GIB / 10;
+    const BOUND: u64 = 45 * GIB / 4;
+    let db = Arc::new(crate::storage::migrated_test_db("proved-heavy-placement.db").await);
+    let mut request = spillable_request();
+    request.command_class = CellCommandClass::CargoTest;
+
+    let now = unix_time_ms();
+    request.wait_horizon_unix_ms = now + 60_000;
+    let make_machine = |name, total, available, bound: Option<u64>| {
+        let (_, mut entry) = fleet_entry_at(name, "linux", 0, &[], now);
+        let caps = &mut Arc::make_mut(&mut entry.advertisement).capabilities;
+        caps.memory_budget_bytes = Some(total * 85 / 100);
+        caps.service_bounds = bound.map(|bytes| cairn_common::wire_vocabulary::ServiceBounds {
+            memory_max_bytes: Some(bytes),
+            ..Default::default()
+        });
+        measured_at(&mut entry, 0.01, available, 500 * GIB, now);
+        let health = Arc::make_mut(&mut entry.health);
+        health.machine.memory = Measurement::measured(
+            now,
+            MachineMemory {
+                total_bytes: total,
+                available_bytes: available,
+            },
+        );
+        health.memory_record.standing_bytes = Some(2 * GIB);
+        entry
+    };
+    let large = make_machine(LARGE, 62 * GIB, 0, None);
+    let context = ReservationPlan::context_for(
+        &large.identity.device_id,
+        LARGE,
+        &large.advertisement.capabilities,
+    );
+    for (suite, peak) in [
+        ("class:cargoTest", 33 * GIB),
+        ("class:cargoTest:narrow", 34 * GIB / 10),
+    ] {
+        resource_profiles::observe_suite(
+            db.clone(),
+            Some(&format!("{}/{suite}", request.project_id)),
+            CellCommandClass::CargoTest,
+            &context,
+            &CellExecutionMeta {
+                stop: None,
+                peak_process: Some(cairn_common::executor_protocol::PeakProcess {
+                    bytes: peak,
+                    name: Some("rustc".into()),
+                }),
+                ..resource_profiles::oom_killed_for_test(GIB, None, 0, 1)
+            },
+            resource_profiles::CompletionKind::Succeeded,
+            resource_profiles::MachineAdmission::default(),
+            resource_profiles::CompletedSource::default(),
+        )
+        .await;
+    }
+
+    let resources = "bun run test:rust -p cairn-resources --lib";
+    let core = "cargo test -p cairn-core";
+    let compound = "cargo test -p cairn-common && cargo test -p cairn-core";
+    type Case<'a> = (&'a [&'a str], &'a [CompileClosure], bool, bool, bool);
+    let cases: [Case<'_>; 7] = [
+        (
+            &[resources],
+            &[Reaches("cairn-core".into())],
+            true,
+            true,
+            false,
+        ),
+        (&[core], &[Reaches("cairn-core".into())], true, true, false),
+        (
+            &["bun run test:rust -p cairn-config --lib"],
+            &[Narrow],
+            true,
+            false,
+            false,
+        ),
+        (&[compound], &[Unprovable], true, false, true),
+        (&[core], &[], true, false, true),
+        (
+            &[compound, core],
+            &[Unprovable, Reaches("cairn-core".into())],
+            true,
+            true,
+            false,
+        ),
+        (
+            &[compound, core],
+            &[Unprovable, Reaches("cairn-core".into())],
+            false,
+            true,
+            false,
+        ),
+    ];
+    for (commands, closures, sequential, refused, deferred) in cases {
+        let pool = Fleet::default();
+        *pool.lock_connections() = HashMap::from([
+            (SMALL.into(), make_machine(SMALL, TOTAL, BOUND, Some(BOUND))),
+            (LARGE.into(), make_machine(LARGE, 62 * GIB, 0, None)),
+        ]);
+        announce_posted_rooms(&pool);
+        let batch = ProcessBatch {
+            preview: None,
+            files: Vec::new(),
+            runtime_packages: Vec::new(),
+            sequential,
+            stop_on_error: false,
+            sandbox_mode: ProcessSandboxMode::Unconfined,
+            timeout_bases: Vec::new(),
+            items: commands
+                .iter()
+                .map(|line| ProcessBatchItem {
+                    args: vec![(*line).into()],
+                    ..cache_batch_item(Vec::new())
+                })
+                .collect(),
+            runner_context_id: None,
+            execution_residency: None,
+            containment: None,
+            node_scratch: None,
+        };
+        let plan = Arc::new(ReservationPlan::with_compile_closures(
+            db.clone(),
+            &request,
+            Some(&batch),
+            closures,
+        ));
+        let (entry, _waiter) = pool
+            .queue
+            .enqueue(
+                queue::NewEntry {
+                    request: request.clone(),
+                    admission_kind: CellAdmissionKind::Command,
+                    interactive: true,
+                    execution_residency: None,
+                    seat: crate::fleet::seat::Seat::Ordinary,
+                },
+                now,
+            )
+            .unwrap();
+        let policy = ActivePlacementPolicy::default_profile();
+        let deliveries = pool
+            .join_dispatcher(&entry, &request, Some(plan.clone()), &policy)
+            .await
+            .expect("one machine can hold this work");
+        let account = pool
+            .placement_account(&entry, &HashMap::new(), None, now)
+            .unwrap();
+        let small_status = &account
+            .machines
+            .iter()
+            .find(|machine| machine.executor_name == SMALL)
+            .expect("small machine recorded")
+            .status;
+        if refused {
+            assert!(
+                matches!(
+                    small_status,
+                    CheckCandidateStatus::NotOffered(reason @ PlacementRejectionReason::ProcessTooLarge(_))
+                        if reason.describe().contains("proved to compile cairn-core")
+                ),
+                "{commands:?}: {small_status:?}"
+            );
+            let large_status = &account
+                .machines
+                .iter()
+                .find(|machine| machine.executor_name == LARGE)
+                .expect("capable machine recorded")
+                .status;
+            assert!(
+                matches!(large_status, CheckCandidateStatus::NoRoomFits { .. }),
+                "{large_status:?}"
+            );
+            pool.announce_room_with_memory_for_test(LARGE, 1, Some((60 * GIB, 62 * GIB)));
+        } else if deferred {
+            // The dispatcher may already have charged the room for this offer.
+            // Check that the prior did not exclude the small host, then check
+            // the assignment itself below.
+            assert!(
+                !matches!(
+                    small_status,
+                    CheckCandidateStatus::NotOffered(PlacementRejectionReason::ProcessTooLarge(_))
+                ),
+                "{commands:?}: {small_status:?}"
+            );
+        }
+
+        let placement = tokio::time::timeout(
+            Duration::from_secs(5),
+            pool.await_assignment(
+                &entry,
+                &request,
+                Some(&plan),
+                &policy,
+                &mut Some(deliveries),
+            ),
+        )
+        .await
+        .expect("a machine now has room")
+        .expect("assigned");
+        assert_eq!(
+            placement.selected.executor_id,
+            if refused { LARGE } else { SMALL },
+            "{commands:?}"
+        );
+    }
 }
 
 /// A caller's statement does not hide a measurement on any executor, grouped
@@ -8961,6 +9175,7 @@ async fn a_terminal_running_across_a_runner_restart_teaches_its_kills_and_refuse
         None,
         Some(&suite),
         cairn_common::executor_protocol::CellCommandClass::classify(command),
+        None,
         &context,
     )
     .await;
@@ -19786,6 +20001,7 @@ async fn an_identity_free_batch_teaches_each_items_suite_and_counts_its_kills() 
             Some(&identity),
             Some(&rows[0].0),
             cargo_test,
+            None,
             &context,
         )
         .await
@@ -19801,9 +20017,15 @@ async fn an_identity_free_batch_teaches_each_items_suite_and_counts_its_kills() 
             "{package} speaks for itself, not for the item before it"
         );
     }
-    let evidence =
-        resource_profiles::resolve_process_demand(db, None, Some(&rows[0].0), cargo_test, &context)
-            .await;
+    let evidence = resource_profiles::resolve_process_demand(
+        db,
+        None,
+        Some(&rows[0].0),
+        cargo_test,
+        None,
+        &context,
+    )
+    .await;
     assert_eq!(
         judge_process_evidence(
             &evidence,
