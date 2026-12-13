@@ -7,19 +7,22 @@
 -- as equal; its address is its tool-use id, probed per run of the job by the
 -- ledger's primary key.
 --
--- Repair before build: a later row repeating a callback id gives it up (it
--- stays addressable by its tool-use id); the earliest keeps it. Duplicates
--- found by
---   SELECT callback_id FROM write_replay_ledger WHERE callback_id IS NOT NULL
---    GROUP BY callback_id HAVING count(*) > 1
--- were none on the 12-11 live store (about 3k rows carry one).
+-- Rank non-NULL callbacks in one covering-index scan, without reading the
+-- wide reports or scanning earlier ledger rows for each callback. Keep the
+-- lowest rowid per callback; later rows remain addressable by tool-use id.
 
 UPDATE write_replay_ledger
    SET callback_id = NULL
- WHERE callback_id IS NOT NULL
-   AND EXISTS (SELECT 1 FROM write_replay_ledger o
-                WHERE o.callback_id = write_replay_ledger.callback_id
-                  AND o.rowid < write_replay_ledger.rowid);
+ WHERE rowid IN (
+   SELECT duplicate_rowid
+     FROM (
+       SELECT rowid AS duplicate_rowid,
+              ROW_NUMBER() OVER (PARTITION BY callback_id ORDER BY rowid) AS callback_rank
+         FROM write_replay_ledger INDEXED BY idx_write_replay_ledger_callback
+        WHERE callback_id IS NOT NULL
+     ) AS ranked
+    WHERE callback_rank > 1
+ );
 
 DROP INDEX idx_write_replay_ledger_callback;
 CREATE UNIQUE INDEX idx_write_replay_ledger_callback ON write_replay_ledger(callback_id);
