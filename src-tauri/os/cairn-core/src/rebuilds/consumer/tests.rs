@@ -315,14 +315,14 @@ fn operator() -> (PrincipalRef, AppearanceSnapshot) {
         device_id: "test-device".into(),
     };
     let verification = VerificationRecord::new(
-        VerificationMethod::DesktopCredential,
+        VerificationMethod::DeviceOwnerAuthentication,
         VerificationStatus::Verified,
-        None,
+        Some(cairn_common::identity::DEVICE_OWNER_AUTHENTICATION_ISSUER.into()),
         None,
         None,
         Some(CredentialRef::new("desktop_operator_credential").unwrap()),
-        VerificationStrength::new("local_shared_secret").unwrap(),
-        1,
+        VerificationStrength::new("device_owner_authentication").unwrap(),
+        chrono::Utc::now().timestamp_millis(),
         Vec::new(),
     )
     .unwrap();

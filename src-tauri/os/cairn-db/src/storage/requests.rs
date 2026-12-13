@@ -146,6 +146,7 @@ async fn get_conn(conn: &TrackedConnection, request: &str) -> DbResult<Option<Op
     let Some(r) = rows.next().await? else {
         return Ok(None);
     };
+    let kind: RequestKind = word(&r.text(3)?)?;
     let mut out = OperatorRequest {
         id: r.text(0)?,
         uri: cairn_uri::build_request_uri(
@@ -156,7 +157,7 @@ async fn get_conn(conn: &TrackedConnection, request: &str) -> DbResult<Option<Op
         workspace_id: r.text(1)?,
         cohort_id: r.text(2)?,
         member_request_ids: vec![],
-        kind: word(&r.text(3)?)?,
+        kind,
         target: r.opt_text(4)?,
         target_identity: r.text(5)?,
         coalescing_key: r.opt_text(6)?,
@@ -175,7 +176,7 @@ async fn get_conn(conn: &TrackedConnection, request: &str) -> DbResult<Option<Op
         unavailable_reason: Some(
             "consumer availability is supplied by the registered runner service".into(),
         ),
-        acceptance_policy: Default::default(),
+        verification_floor: kind.verification_floor(),
         headline: None,
         progress: None,
     };
@@ -3318,13 +3319,9 @@ async fn parent_provenance(
             a.kind.as_str()
         )));
     }
-    if !parent
-        .kind
-        .acceptance_policy()
-        .covers(a.kind.acceptance_policy())
-    {
+    if !parent.meets_chained_floor(a.kind.verification_floor()) {
         return Err(refuse(
-            "this kind's acceptance policy is stronger than its parent's",
+            "the parent's recorded verification does not meet this kind's floor",
         ));
     }
     if parent.operator != a.operator
@@ -5858,6 +5855,35 @@ mod tests {
             filing.contribution.requirements = RequestRequirements::default();
             let filed = file_request(db, &filing, 1).await.unwrap();
             let mut a = envelope(db, &filed.request.id).await;
+            let device_id = "test-install".to_owned();
+            a.operator = PrincipalRef::Machine {
+                device_id: device_id.clone(),
+            };
+            let verification = VerificationRecord::new(
+                VerificationMethod::DeviceOwnerAuthentication,
+                VerificationStatus::Verified,
+                Some(cairn_common::identity::DEVICE_OWNER_AUTHENTICATION_ISSUER.into()),
+                None,
+                None,
+                Some(
+                    cairn_common::identity::CredentialRef::new("desktop_operator_credential")
+                        .unwrap(),
+                ),
+                VerificationStrength::new("device_owner_authentication").unwrap(),
+                1,
+                vec![],
+            )
+            .unwrap();
+            let evidence = AppearanceEvidence::new(
+                AppearanceTransport::AuthenticatedDesktop,
+                Address::Desktop { device_id },
+                verification,
+                1,
+                None,
+            )
+            .unwrap();
+            a.appearance =
+                AppearanceSnapshot::new(a.operator.clone(), evidence, vec![], None).unwrap();
             a.target = Some(encoded);
             a.target_identity = act.executor_id.clone();
             a.candidate_commit = None;
@@ -6113,6 +6139,28 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_legacy_parent_credential_does_not_meet_the_child_floor() {
+            let db = db().await;
+            let mut parent = declared_parent(&db, "legacy", Some(RequestKind::Rebuild)).await;
+            (parent.operator, parent.appearance) = proof();
+            let attempt = accept_request(&db, &parent).await.unwrap();
+            land(&db, &parent, &attempt, &landed()).await;
+            let child = file_chained_request(&db, &parent.attempt_id, 0, &rebuild_input(), 6)
+                .await
+                .unwrap();
+            let acceptance = chained(&db, &parent, &child).await;
+            let error = accept_chained_request(&db, &acceptance)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("recorded verification"), "{error}");
+            assert_eq!(
+                get_request(&db, &child).await.unwrap().unwrap().state,
+                RequestState::Open
+            );
+        }
+
+        #[tokio::test]
         async fn the_chained_acceptance_is_filed_once_and_journals_its_parent() {
             let db = db().await;
             let parent = landed_parent(&db, "a", Some(RequestKind::Rebuild), &landed()).await;
@@ -6182,7 +6230,7 @@ mod tests {
             other_operator.appearance = {
                 let a = &parent.appearance;
                 let evidence = AppearanceEvidence::new(
-                    AppearanceTransport::AuthenticatedOperator,
+                    a.evidence().transport,
                     Address::Invoke { origin: None },
                     a.evidence().verification.clone(),
                     2,

@@ -516,6 +516,112 @@ pub enum VerificationMethod {
     Fido2SecurityKeyUserPresence,
 }
 
+/// The minimum verification an operator act requires, in increasing order.
+/// A verification level describes evidence, not the principal's identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationLevel {
+    OperatorCredential,
+    LocalUserVerification,
+    ProvablyHuman,
+}
+
+impl VerificationLevel {
+    pub fn satisfies(self, floor: Self) -> bool {
+        self >= floor
+    }
+}
+
+/// Per-act desktop evidence is good for 60 seconds, with 5 seconds of
+/// tolerated clock disagreement when the desktop is ahead of the runner.
+pub fn local_verification_is_fresh(verified_at_ms: i64, now_ms: i64) -> bool {
+    let age_ms = now_ms.saturating_sub(verified_at_ms);
+    verified_at_ms >= 0 && (-5_000..=60_000).contains(&age_ms)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserVerification {
+    None,
+    PresenceOnly,
+    Verified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MethodProperties {
+    pub per_act: bool,
+    pub runner_verifies_signature: bool,
+    pub independent_display: bool,
+    pub user_verification: UserVerification,
+    pub post_quantum: bool,
+    pub binds_enrolled_human: bool,
+}
+
+impl VerificationMethod {
+    /// | Method | Per act | Runner checks act signature | Independent display | User check | Enrolled Human |
+    /// | --- | --- | --- | --- | --- | --- |
+    /// | JWT or desktop credential | no | no | no | none | no |
+    /// | Device-owner authentication | yes | no | no | verified | no |
+    /// | FIDO2 security key | yes | yes | no | presence | no |
+    /// | Enrolled phone | yes | yes | yes | verified | yes |
+    ///
+    /// Device-owner authentication is trusted because the credential carries it.
+    ///
+    /// A Mac Secure Enclave signature verified by the runner would remain
+    /// local verification without an independent display. A Sigpad signature
+    /// with an independent display could reach the top rung if it also
+    /// verifies the user and binds an enrolled Human. Post-quantum strength
+    /// depends on the recorded proof algorithms and does not affect rank.
+    pub fn properties(self) -> Option<MethodProperties> {
+        let mut properties = MethodProperties {
+            per_act: false,
+            runner_verifies_signature: false,
+            independent_display: false,
+            user_verification: UserVerification::None,
+            post_quantum: false,
+            binds_enrolled_human: false,
+        };
+        match self {
+            Self::JwtOperator | Self::DesktopCredential => {}
+            Self::DeviceOwnerAuthentication => {
+                properties.per_act = true;
+                properties.user_verification = UserVerification::Verified;
+            }
+            Self::Fido2SecurityKeyUserPresence => {
+                properties.per_act = true;
+                properties.runner_verifies_signature = true;
+                properties.user_verification = UserVerification::PresenceOnly;
+            }
+            Self::SecureEnclaveUserPresence => {
+                properties.per_act = true;
+                properties.runner_verifies_signature = true;
+                properties.independent_display = true;
+                properties.user_verification = UserVerification::Verified;
+                properties.binds_enrolled_human = true;
+            }
+            Self::ChannelAllowlist
+            | Self::NodeSession
+            | Self::SourceCredential
+            | Self::ApiClientCredential => return None,
+        }
+        Some(properties)
+    }
+
+    pub fn level(self) -> Option<VerificationLevel> {
+        let properties = self.properties()?;
+        Some(if !properties.per_act {
+            VerificationLevel::OperatorCredential
+        } else if properties.runner_verifies_signature
+            && properties.independent_display
+            && properties.user_verification == UserVerification::Verified
+            && properties.binds_enrolled_human
+        {
+            VerificationLevel::ProvablyHuman
+        } else {
+            VerificationLevel::LocalUserVerification
+        })
+    }
+}
+
 /// The cryptography behind one proof a [`VerificationRecord`] rests on.
 ///
 /// The method names the ceremony and this names the signature algorithm, so a
@@ -715,6 +821,11 @@ pub enum SecretActPurpose {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "encoding", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SignedCoverage {
+    /// A native operator act's canonical signer envelope.
+    OperatorAct {
+        act_type: crate::operator_act::OperatorActType,
+        version: u32,
+    },
     /// An operator request's material projection (`requests::materiality`).
     MaterialProjection { version: u32 },
     /// A secret act's typed, domain-separated, salted encoding.
@@ -727,7 +838,9 @@ pub enum SignedCoverage {
 impl SignedCoverage {
     pub fn version(&self) -> u32 {
         match *self {
-            Self::MaterialProjection { version } | Self::SecretAct { version, .. } => version,
+            Self::MaterialProjection { version }
+            | Self::SecretAct { version, .. }
+            | Self::OperatorAct { version, .. } => version,
         }
     }
 }
@@ -746,6 +859,7 @@ pub struct SignedDigest {
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum SignedEncodingWire {
+    OperatorAct,
     MaterialProjection,
     SecretAct,
 }
@@ -755,6 +869,8 @@ struct SignedDigestWire {
     encoding: SignedEncodingWire,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     purpose: Option<SecretActPurpose>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    act_type: Option<crate::operator_act::OperatorActType>,
     version: u32,
     digest_sha256: String,
 }
@@ -793,11 +909,17 @@ impl SignedDigest {
 impl TryFrom<SignedDigestWire> for SignedDigest {
     type Error = IdentityValidationError;
     fn try_from(v: SignedDigestWire) -> Result<Self, Self::Error> {
-        let coverage = match (v.encoding, v.purpose) {
-            (SignedEncodingWire::MaterialProjection, None) => {
+        let coverage = match (v.encoding, v.purpose, v.act_type) {
+            (SignedEncodingWire::OperatorAct, None, Some(act_type)) => {
+                SignedCoverage::OperatorAct {
+                    act_type,
+                    version: v.version,
+                }
+            }
+            (SignedEncodingWire::MaterialProjection, None, None) => {
                 SignedCoverage::MaterialProjection { version: v.version }
             }
-            (SignedEncodingWire::SecretAct, Some(purpose)) => SignedCoverage::SecretAct {
+            (SignedEncodingWire::SecretAct, Some(purpose), None) => SignedCoverage::SecretAct {
                 purpose,
                 version: v.version,
             },
@@ -808,17 +930,21 @@ impl TryFrom<SignedDigestWire> for SignedDigest {
 }
 impl From<SignedDigest> for SignedDigestWire {
     fn from(v: SignedDigest) -> Self {
-        let (encoding, purpose) = match v.coverage {
+        let (encoding, purpose, act_type) = match v.coverage {
+            SignedCoverage::OperatorAct { act_type, .. } => {
+                (SignedEncodingWire::OperatorAct, None, Some(act_type))
+            }
             SignedCoverage::MaterialProjection { .. } => {
-                (SignedEncodingWire::MaterialProjection, None)
+                (SignedEncodingWire::MaterialProjection, None, None)
             }
             SignedCoverage::SecretAct { purpose, .. } => {
-                (SignedEncodingWire::SecretAct, Some(purpose))
+                (SignedEncodingWire::SecretAct, Some(purpose), None)
             }
         };
         Self {
             encoding,
             purpose,
+            act_type,
             version: v.coverage.version(),
             digest_sha256: v.digest_sha256,
         }
@@ -1194,6 +1320,25 @@ impl VerificationRecord {
     pub fn algorithms(&self) -> &[ProofAlgorithm] {
         &self.algorithms
     }
+    /// Properties of this verified appearance. The method provides the
+    /// ceremony properties; the recorded algorithms establish its strength.
+    pub fn method_properties(&self) -> Option<MethodProperties> {
+        if self.status != VerificationStatus::Verified {
+            return None;
+        }
+        let mut properties = self.method.properties()?;
+        properties.post_quantum = !self.algorithms.is_empty()
+            && self.algorithms.iter().all(|algorithm| {
+                matches!(
+                    algorithm,
+                    ProofAlgorithm::MlDsa65
+                        | ProofAlgorithm::MlDsa65Ed25519
+                        | ProofAlgorithm::MlDsa65P256
+                )
+            });
+        Some(properties)
+    }
+
     /// What the signature covers, when the record names it.
     pub fn signed(&self) -> Option<&SignedDigest> {
         self.signed.as_ref()
@@ -1571,6 +1716,42 @@ mod tests {
             Vec::new(),
         )
         .is_err());
+    }
+
+    #[test]
+    fn verification_method_ranks_and_floor_order() {
+        use VerificationLevel::*;
+        use VerificationMethod::*;
+
+        for (method, expected) in [
+            (JwtOperator, Some(OperatorCredential)),
+            (DesktopCredential, Some(OperatorCredential)),
+            (DeviceOwnerAuthentication, Some(LocalUserVerification)),
+            (Fido2SecurityKeyUserPresence, Some(LocalUserVerification)),
+            (SecureEnclaveUserPresence, Some(ProvablyHuman)),
+            (ChannelAllowlist, None),
+            (NodeSession, None),
+            (SourceCredential, None),
+            (ApiClientCredential, None),
+        ] {
+            assert_eq!(method.level(), expected, "{method:?}");
+        }
+        let levels = [OperatorCredential, LocalUserVerification, ProvablyHuman];
+        for (rank, level) in levels.into_iter().enumerate() {
+            for (minimum, floor) in levels.into_iter().enumerate() {
+                assert_eq!(level.satisfies(floor), rank >= minimum);
+            }
+        }
+    }
+
+    #[test]
+    fn local_verification_freshness_bounds() {
+        let now = 100_000;
+        assert!(local_verification_is_fresh(now - 60_000, now));
+        assert!(!local_verification_is_fresh(now - 60_001, now));
+        assert!(local_verification_is_fresh(now + 5_000, now));
+        assert!(!local_verification_is_fresh(now + 5_001, now));
+        assert!(!local_verification_is_fresh(-1, 0));
     }
 
     #[test]

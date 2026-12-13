@@ -297,6 +297,10 @@ fn operator() -> (PrincipalRef, AppearanceSnapshot) {
     let appearance = AppearanceSnapshot::new(principal.clone(), evidence, vec![], None).unwrap();
     (principal, appearance)
 }
+fn local_operator() -> (PrincipalRef, AppearanceSnapshot) {
+    fenced_command_acceptance::device_owner(chrono::Utc::now().timestamp_millis())
+}
+
 /// The accepted request, or a `changed` answer's summary as the error, so a
 /// test that expects acceptance reads as before.
 fn accepted(outcome: Result<AcceptOutcome, String>) -> Result<OperatorRequest, String> {
@@ -306,7 +310,7 @@ fn accepted(outcome: Result<AcceptOutcome, String>) -> Result<OperatorRequest, S
     }
 }
 async fn accept_card(orch: &Orchestrator, r: &OperatorRequest) -> Result<OperatorRequest, String> {
-    let (p, a) = operator();
+    let (p, a) = local_operator();
     accepted(
         accept(
             orch,
@@ -822,7 +826,7 @@ async fn main_advancing_republishes_the_candidate_and_an_old_card_answers_change
     let republished: ActorFacts = serde_json::from_value(current_facts.document.clone()).unwrap();
     assert_eq!(republished.candidate_commit, Some(commit('c')));
 
-    let (principal, appearance) = operator();
+    let (principal, appearance) = local_operator();
     let outcome = accept(
         &orch,
         &shown.id,
@@ -1073,7 +1077,7 @@ async fn a_drain_revision_alone_rebinds_and_a_new_drain_generation_answers_chang
         request,
         changes,
         summary,
-    } = accept_shown(&orch, &card, operator()).await
+    } = accept_shown(&orch, &card, local_operator()).await
     else {
         panic!("another operator drain must be re-read");
     };
@@ -1094,38 +1098,13 @@ async fn a_drain_revision_alone_rebinds_and_a_new_drain_generation_answers_chang
 }
 
 #[tokio::test]
-async fn a_signed_acceptance_is_never_rebound_and_the_next_signature_covers_current_facts() {
-    let orch = fixture().await;
-    let consumer = register(&orch, RequestKind::LiftDrain);
-    let card = file_machine_lift(&orch).await;
-    let shown = card.facts.as_ref().unwrap().version;
-    // Immaterial for a desktop press, which would rebind; a signature covers
-    // what was shown, so the phone is asked again.
-    consumer
-        .facts
-        .lock()
-        .unwrap()
-        .drain
-        .as_mut()
-        .unwrap()
-        .machine_revision = 10;
-    let AcceptOutcome::Changed { request, .. } = accept_shown(&orch, &card, phone_operator()).await
-    else {
-        panic!("a signed act is never rebound");
-    };
-    let republished = request.facts.as_ref().unwrap().version;
-    assert!(
-        republished > shown,
-        "the next signature needs a version to cover"
-    );
-    let AcceptOutcome::Accepted { request } = accept_shown(&orch, &request, phone_operator()).await
-    else {
-        panic!("the second signature covers the current facts");
-    };
-    let bound = &request.attempts[0].acceptance;
-    assert_eq!(bound.facts_version, republished);
-    assert_eq!(bound.shown_facts_version, None);
-    assert_eq!(bound.drain.as_ref().unwrap().machine_revision, 10);
+async fn durable_operator_requests_require_locally_carried_evidence() {
+    for kind in [RequestKind::Rebuild, RequestKind::LiftDrain] {
+        let credential = operator().1;
+        assert!(meets_policy(kind, &credential, None).is_err());
+        assert!(meets_policy(kind, &phone_operator().1, None).is_err());
+        assert!(meets_policy(kind, &local_operator().1, None).is_ok());
+    }
 }
 
 #[tokio::test]
@@ -3343,7 +3322,7 @@ mod production_lift_drain {
 
 /// The kind's assurance is enforced by the runner, not by the desktop's
 /// choice to prompt: a desktop that skipped the ceremony (a dropped or renamed
-/// `acceptance_policy` reads as the plain operator credential there) still
+/// `verification_floor` reads as the plain operator credential there) still
 /// cannot accept, and a refusal writes nothing.
 mod fenced_command_acceptance {
     use super::*;
@@ -4772,45 +4751,32 @@ mod restart_carry {
     /// now when nothing the operator reads moved, and a signed acceptance is
     /// never re-bound: the restart moved the machine revision it covered.
     #[tokio::test]
-    async fn a_desktop_acceptance_is_carried_and_a_signed_one_is_asked_again() {
-        for signed in [false, true] {
-            let orch = fixture().await;
-            register(&orch, RequestKind::LiftDrain);
-            let card = file_machine_lift(&orch).await;
-            let who = if signed { phone_operator() } else { operator() };
-            let AcceptOutcome::Accepted { request } = accept_shown(&orch, &card, who).await else {
-                panic!("the shown card is accepted");
-            };
-            let parent = request.attempts[0].clone();
-            let (orch, consumer) = restart(orch, RequestKind::LiftDrain).await;
-            consumer
-                .facts
-                .lock()
-                .unwrap()
-                .drain
-                .as_mut()
-                .unwrap()
-                .machine_revision = 10;
-            let outcome = carry::evaluate_gated(&orch, &parent).await.unwrap();
-            let after = get(&orch, &card.id).await.unwrap().unwrap();
-            if signed {
-                let carry::Carry::Reopened(why) = outcome else {
-                    panic!("a signed acceptance is asked again: {outcome:?}");
-                };
-                assert!(why.contains("signed"), "{why}");
-                assert_eq!(after.state, RequestState::Open);
-            } else {
-                let child = carried_child(&after, &parent.id);
-                assert_eq!(
-                    child.acceptance.drain.as_ref().unwrap().machine_revision,
-                    10
-                );
-                dispatch_accepted(&orch, &child.authorization_event_id)
-                    .await
-                    .unwrap();
-                assert_eq!(consumer.contexts.lock().unwrap().len(), 1);
-            }
-        }
+    async fn a_device_owner_acceptance_is_carried() {
+        let orch = fixture().await;
+        register(&orch, RequestKind::LiftDrain);
+        let card = file_machine_lift(&orch).await;
+        let request = accept_card(&orch, &card).await.unwrap();
+        let parent = request.attempts[0].clone();
+        let (orch, consumer) = restart(orch, RequestKind::LiftDrain).await;
+        consumer
+            .facts
+            .lock()
+            .unwrap()
+            .drain
+            .as_mut()
+            .unwrap()
+            .machine_revision = 10;
+        carry::evaluate_gated(&orch, &parent).await.unwrap();
+        let after = get(&orch, &card.id).await.unwrap().unwrap();
+        let child = carried_child(&after, &parent.id);
+        assert_eq!(
+            child.acceptance.drain.as_ref().unwrap().machine_revision,
+            10
+        );
+        dispatch_accepted(&orch, &child.authorization_event_id)
+            .await
+            .unwrap();
+        assert_eq!(consumer.contexts.lock().unwrap().len(), 1);
     }
 }
 

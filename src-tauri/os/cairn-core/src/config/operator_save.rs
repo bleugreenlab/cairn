@@ -38,9 +38,10 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use cairn_common::identity::PrincipalRef;
+use cairn_config::agents::{AgentFenceGate, AgentFenceWidening};
 use cairn_config::library::LibraryRoots;
 
 use super::checkout_fs::{self, PathError};
@@ -58,6 +59,53 @@ const MAX_LANDING_ATTEMPTS: usize = 3;
 
 tokio::task_local! {
     static OPERATOR_SAVE: Arc<OperatorSave>;
+    static AGENT_FENCE: AgentFenceMode;
+}
+
+enum AgentFenceMode {
+    Inspect(Arc<OnceLock<Option<AgentFenceWidening>>>),
+    Verified(AgentFenceWidening),
+}
+
+/// Inspect an agent definition save by stopping at the existing write guard.
+pub async fn inspect_agent_fence<F: Future>(
+    future: F,
+) -> (F::Output, Option<Option<AgentFenceWidening>>) {
+    let observed = Arc::new(OnceLock::new());
+    let result = AGENT_FENCE
+        .scope(AgentFenceMode::Inspect(observed.clone()), future)
+        .await;
+    (result, observed.get().cloned())
+}
+
+pub fn is_inspecting_agent_fence() -> bool {
+    AGENT_FENCE
+        .try_with(|mode| matches!(mode, AgentFenceMode::Inspect(_)))
+        .unwrap_or(false)
+}
+
+/// Scope the acknowledgement to one save and one resolved widening.
+pub async fn with_verified_agent_fence<F: Future>(
+    verified: AgentFenceWidening,
+    future: F,
+) -> F::Output {
+    AGENT_FENCE
+        .scope(AgentFenceMode::Verified(verified), future)
+        .await
+}
+
+pub fn with_agent_fence_gate<T>(apply: impl FnOnce(AgentFenceGate<'_>) -> T) -> T {
+    let mut apply = Some(apply);
+    match AGENT_FENCE.try_with(|mode| {
+        let gate = match mode {
+            AgentFenceMode::Inspect(observed) => AgentFenceGate::Inspect(observed),
+            AgentFenceMode::Verified(expected) => AgentFenceGate::Verified(expected),
+        };
+        apply.take().expect("fence gate invoked once")(gate)
+    }) {
+        Ok(result) => result,
+        Err(_) => apply.expect("fence gate not invoked")(AgentFenceGate::Unverified),
+    }
 }
 
 /// One operator save at a time on this runner, from the first write it stages

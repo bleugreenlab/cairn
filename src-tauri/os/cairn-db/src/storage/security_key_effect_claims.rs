@@ -74,7 +74,8 @@ fn act_of(context: &CeremonyContext) -> Option<&'static str> {
             SecretStoreAct::Reset => "reset",
             SecretStoreAct::Restore { .. } => "restore",
         }),
-        CeremonyContext::OperatorRequest(_)
+        CeremonyContext::OperatorAct { .. }
+        | CeremonyContext::OperatorRequest(_)
         | CeremonyContext::EnrollmentRegistration { .. }
         | CeremonyContext::EnrollmentPossession { .. } => None,
     }

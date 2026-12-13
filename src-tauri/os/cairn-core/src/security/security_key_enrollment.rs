@@ -604,7 +604,8 @@ pub async fn cancel_enrollment(
     let pending = match &ceremony.context {
         CeremonyContext::EnrollmentRegistration { .. } => None,
         CeremonyContext::EnrollmentPossession { key_id, .. } => SecurityKeyId::parse(key_id),
-        CeremonyContext::OperatorRequest(_)
+        CeremonyContext::OperatorAct { .. }
+        | CeremonyContext::OperatorRequest(_)
         | CeremonyContext::SecretSlotSupply(_)
         | CeremonyContext::SecretStore(_) => return Ok(false),
     };

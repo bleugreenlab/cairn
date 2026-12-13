@@ -1535,7 +1535,9 @@ pub fn projection_carries(
         SignedCoverage::MaterialProjection { version } => {
             return Err(ProjectionError::UnsupportedVersion { version })
         }
-        SignedCoverage::SecretAct { .. } => return Err(ProjectionError::NotAMaterialProjection),
+        SignedCoverage::SecretAct { .. } | SignedCoverage::OperatorAct { .. } => {
+            return Err(ProjectionError::NotAMaterialProjection)
+        }
     }
     Ok(hex::encode(project(kind, now, challenge_id)?.digest()) == signed.digest_sha256())
 }

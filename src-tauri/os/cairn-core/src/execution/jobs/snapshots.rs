@@ -1702,7 +1702,7 @@ mod host_snapshot_tests {
             "thread",
             serde_json::json!({ "selection": pin, "providerAccount": account }),
             None,
-            false,
+            None,
         )
         .await
         .unwrap();
@@ -1797,7 +1797,7 @@ mod host_snapshot_tests {
             "thread",
             serde_json::json!({ "prompt": edited.prompt }),
             None,
-            false,
+            None,
         )
         .await
         .unwrap();

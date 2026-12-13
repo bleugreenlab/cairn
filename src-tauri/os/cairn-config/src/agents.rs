@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use crate::agent_markdown::{agent_to_markdown, parse_agent_markdown, AgentExportData};
 use crate::agent_pins::{self, AgentPin};
@@ -315,6 +315,43 @@ fn resolve_for_write(
     }
 }
 
+/// The resolved widening checked under the definition write lock.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentFenceWidening {
+    pub id: String,
+    pub layer: Origin,
+    pub previous: Fence,
+    pub next: Fence,
+}
+
+pub enum AgentFenceGate<'a> {
+    Unverified,
+    Verified(&'a AgentFenceWidening),
+    Inspect(&'a OnceLock<Option<AgentFenceWidening>>),
+}
+
+impl AgentFenceGate<'_> {
+    fn check(self, widening: Option<AgentFenceWidening>) -> Result<(), String> {
+        match (self, widening) {
+            (Self::Inspect(out), widening) => {
+                out.set(widening)
+                    .map_err(|_| "Agent fence inspection already finished")?;
+                Err(FENCE_INSPECTION_COMPLETE.into())
+            }
+            (Self::Unverified, None) => Ok(()),
+            (Self::Verified(expected), Some(actual)) if *expected == actual => Ok(()),
+            (Self::Verified(_), _) => {
+                Err("The agent's fence changed; review the edit and verify it again".into())
+            }
+            (Self::Unverified, Some(_)) => Err(Fence::WIDENING_REFUSAL.into()),
+        }
+    }
+}
+
+/// A preview stops the real write path at its fence guard, before any mutation.
+pub const FENCE_INSPECTION_COMPLETE: &str = "Agent fence inspection complete";
+
 /// Save an agent into a definite layer.
 ///
 /// `layer` names where to write; `None` writes back where the agent was read
@@ -329,7 +366,7 @@ pub fn save_agent(
     roots: &LibraryRoots,
     agent: &FileAgent,
     layer: Option<&Origin>,
-    operator_authorized: bool,
+    gate: AgentFenceGate<'_>,
 ) -> Result<PathBuf, String> {
     // Read the destination and save under one lock, so a stale edit cannot
     // restore a wider fence after another save narrows it.
@@ -349,6 +386,7 @@ pub fn save_agent(
                 pack,
             ));
         }
+        gate.check(None)?;
         if pins.get(&agent.id).cloned().unwrap_or_default() != pin {
             pins.set(&agent.id, pin);
         }
@@ -364,24 +402,29 @@ pub fn save_agent(
             .ok_or("Project path required for project-scoped agent")?
             .join(format!("{}.md", agent.id))
     };
-    if !operator_authorized {
-        let previous = if path.is_file() {
-            match load_agent_file(&path, target.clone()) {
-                ConfigResult::Ok(file) => Some(file.fence.unwrap_or_default()),
-                ConfigResult::Err { error, .. } => return Err(error),
-            }
-        } else {
-            None
-        };
-        let in_force = resolve_for_write(roots, target, &agent.id, None)?
-            .map(|active| active.item.fence.unwrap_or_default());
-        let next = agent.fence.unwrap_or_default();
-        if next.widens(previous.or(in_force).unwrap_or_default())
-            || in_force.is_some_and(|fence| next.widens(fence))
-        {
-            return Err(Fence::WIDENING_REFUSAL.into());
+    let previous = if path.is_file() {
+        match load_agent_file(&path, target.clone()) {
+            ConfigResult::Ok(file) => Some(file.fence.unwrap_or_default()),
+            ConfigResult::Err { error, .. } => return Err(error),
         }
+    } else {
+        None
+    };
+    let in_force = resolve_for_write(roots, target, &agent.id, None)?
+        .map(|active| active.item.fence.unwrap_or_default());
+    // A save must not silently widen either the destination or the
+    // definition it shadows. Bind the more restrictive of the two.
+    let mut previous = previous.or(in_force).unwrap_or_default();
+    if let Some(active) = in_force.filter(|active| previous.widens(*active)) {
+        previous = active;
     }
+    let next = agent.fence.unwrap_or_default();
+    gate.check(next.widens(previous).then(|| AgentFenceWidening {
+        id: agent.id.clone(),
+        layer: target.clone(),
+        previous,
+        next,
+    }))?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("Failed to create agents directory: {e}"))?;
@@ -512,7 +555,7 @@ pub fn delete_agent(
     roots: &LibraryRoots,
     id: &str,
     layer: Option<&Origin>,
-    operator_authorized: bool,
+    gate: AgentFenceGate<'_>,
 ) -> Result<Option<PathBuf>, String> {
     let _guard = AGENT_WRITES
         .lock()
@@ -539,24 +582,28 @@ pub fn delete_agent(
             Err(error) => return Err(error.to_string()),
         },
     };
-    if !operator_authorized {
-        if let Some(fallback) = resolve_for_write(roots, &origin, id, Some(&origin))? {
-            // Removing an already-shadowed definition leaves the winner alone.
-            let active = resolve_for_write(roots, &origin, id, None)?;
-            if active
-                .as_ref()
-                .is_none_or(|active| active.origin != fallback.origin)
-            {
-                let previous = match load_agent_file(&path, origin.clone()) {
-                    ConfigResult::Ok(file) => file.fence.unwrap_or_default(),
-                    ConfigResult::Err { error, .. } => return Err(error),
-                };
-                if fallback.item.fence.unwrap_or_default().widens(previous) {
-                    return Err(Fence::WIDENING_REFUSAL.into());
-                }
-            }
+    let mut widening = None;
+    if let Some(fallback) = resolve_for_write(roots, &origin, id, Some(&origin))? {
+        // Removing an already-shadowed definition leaves the winner alone.
+        let active = resolve_for_write(roots, &origin, id, None)?;
+        if active
+            .as_ref()
+            .is_none_or(|active| active.origin != fallback.origin)
+        {
+            let previous = match load_agent_file(&path, origin.clone()) {
+                ConfigResult::Ok(file) => file.fence.unwrap_or_default(),
+                ConfigResult::Err { error, .. } => return Err(error),
+            };
+            let next = fallback.item.fence.unwrap_or_default();
+            widening = next.widens(previous).then(|| AgentFenceWidening {
+                id: id.to_owned(),
+                layer: origin.clone(),
+                previous,
+                next,
+            });
         }
     }
+    gate.check(widening)?;
     let changed = library::remove_definition(roots, LibraryKind::Agent, id, &origin, &path)?;
     // Deleting is the user's decision about the whole agent; a pin left
     // behind would silently re-apply to whatever resolves next.
@@ -692,13 +739,54 @@ mod tests {
         );
         agent.models = vec![AllotmentEntry::Pool("lg".into())];
         agent.icon = None;
-        save_agent(&roots, &agent, None, false).unwrap();
+        save_agent(&roots, &agent, None, AgentFenceGate::Unverified).unwrap();
 
         let text = std::fs::read_to_string(config_dir.join("agents/mine.md")).unwrap();
         assert!(text.contains("models: [lg]"), "{text}");
         assert!(agent_pins::load_pins(config_dir).get("mine").is_none());
         let reloaded = get_agent(&roots, "mine").unwrap().unwrap();
         assert_eq!(reloaded.icon, None);
+    }
+
+    #[test]
+    fn deleting_an_override_rechecks_the_fallback_after_verification() {
+        let temp = tempdir().unwrap();
+        let config_dir = temp.path();
+        install_pack_lock(config_dir, "core", &[]);
+        let shipped = write_item(
+            &pack_root(config_dir, "core"),
+            LibraryKind::Agent,
+            "audit",
+            &agent_body("Pack audit"),
+        );
+        let personal = write_item(
+            config_dir,
+            LibraryKind::Agent,
+            "audit",
+            &agent_body("Personal audit").replace("description: d", "description: d\nfence: deny"),
+        );
+        let roots = LibraryRoots::workspace(config_dir);
+        let observed = OnceLock::new();
+        let refusal = delete_agent(&roots, "audit", None, AgentFenceGate::Inspect(&observed));
+        assert_eq!(refusal.unwrap_err(), FENCE_INSPECTION_COMPLETE);
+        assert!(personal.exists(), "preview never removes the override");
+        let approved = observed.get().unwrap().as_ref().unwrap();
+        assert_eq!(
+            (approved.previous, approved.next),
+            (Fence::Deny, Fence::Ask)
+        );
+
+        std::fs::write(
+            shipped,
+            agent_body("Pack audit").replace("description: d", "description: d\nfence: allow"),
+        )
+        .unwrap();
+        let stale = delete_agent(&roots, "audit", None, AgentFenceGate::Verified(approved));
+        assert!(stale.unwrap_err().contains("fence changed"));
+        assert!(
+            personal.exists(),
+            "the earlier proof cannot expose a wider fallback"
+        );
     }
 
     /// Editing a pack's agent: a pin-only change touches only the pin
@@ -721,7 +809,7 @@ mod tests {
         let mut agent = get_agent(&roots, "build").unwrap().unwrap();
         assert_eq!(agent.origin, Origin::Pack { id: "core".into() });
         agent.icon = Some("hammer".into());
-        save_agent(&roots, &agent, None, false).unwrap();
+        save_agent(&roots, &agent, None, AgentFenceGate::Unverified).unwrap();
         assert_eq!(std::fs::read(&shipped).unwrap(), before);
         assert_eq!(
             get_agent(&roots, "build").unwrap().unwrap().icon.as_deref(),
@@ -729,9 +817,15 @@ mod tests {
         );
 
         agent.prompt = "Changed.".into();
-        save_agent(&roots, &agent, None, false).unwrap_err();
+        save_agent(&roots, &agent, None, AgentFenceGate::Unverified).unwrap_err();
 
-        let written = save_agent(&roots, &agent, Some(&Origin::Workspace), false).unwrap();
+        let written = save_agent(
+            &roots,
+            &agent,
+            Some(&Origin::Workspace),
+            AgentFenceGate::Unverified,
+        )
+        .unwrap();
         assert_eq!(written, config_dir.join("agents/build.md"));
         assert_eq!(std::fs::read(&shipped).unwrap(), before);
         let resolved = resolve_agent(&roots, "build").unwrap();
@@ -746,7 +840,7 @@ mod tests {
 
         // Deleting the workspace definition is plain deletion: the pack's
         // agent resolves again and nothing is recorded against the pack.
-        delete_agent(&roots, "build", None, false).unwrap();
+        delete_agent(&roots, "build", None, AgentFenceGate::Unverified).unwrap();
         assert!(!config_dir.join("agents/build.md").exists());
         let roots = LibraryRoots::workspace(config_dir);
         assert_eq!(

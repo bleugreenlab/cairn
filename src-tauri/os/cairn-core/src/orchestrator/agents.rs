@@ -72,11 +72,15 @@ impl ConfigResource for AgentResource {
         file: &Self::File,
         layer: Option<&Origin>,
     ) -> Result<PathBuf, String> {
-        config_agents::save_agent(roots, file, layer, crate::config::operator_save::in_scope())
+        crate::config::operator_save::with_agent_fence_gate(|gate| {
+            config_agents::save_agent(roots, file, layer, gate)
+        })
     }
 
     fn delete_file(roots: &LibraryRoots, id: &str) -> Result<Option<PathBuf>, String> {
-        config_agents::delete_agent(roots, id, None, crate::config::operator_save::in_scope())
+        crate::config::operator_save::with_agent_fence_gate(|gate| {
+            config_agents::delete_agent(roots, id, None, gate)
+        })
     }
 
     fn file_origin(file: &Self::File) -> Origin {

@@ -2,19 +2,12 @@
 //! these checks keep a key proof from managing its own enrollment or revocation.
 
 use cairn_common::identity::{
-    AppearanceSnapshot, AppearanceTransport, PrincipalRef, VerificationMethod, VerificationStatus,
+    AppearanceSnapshot, AppearanceTransport, PrincipalRef, VerificationStatus,
 };
 use cairn_db::storage::security_keys::{
     self as store, SecurityKeyEvent, SecurityKeyId, SecurityKeyScope,
 };
 use cairn_db::storage::LocalDb;
-
-const DEVICE_OWNER_FRESHNESS_MS: i64 = 60_000;
-const FUTURE_SKEW_MS: i64 = 5_000;
-
-fn fresh(at: i64, now: i64) -> bool {
-    at <= now.saturating_add(FUTURE_SKEW_MS) && at >= now.saturating_sub(DEVICE_OWNER_FRESHNESS_MS)
-}
 
 /// Internal assertion of a native LA result, not a signature verifier. Only a
 /// verified desktop-credential invoke may construct the supplied appearance.
@@ -28,7 +21,7 @@ pub(crate) fn require_device_owner(
     let evidence = appearance.evidence();
     let verification = &evidence.verification;
     if evidence.transport != AppearanceTransport::AuthenticatedDesktop
-        || verification.method() != VerificationMethod::DeviceOwnerAuthentication
+        || !cairn_common::operator_floor::Evidence::DeviceOwnerOnly.admits(verification.method())
         || verification.status() != VerificationStatus::Verified
         || verification
             .credential_ref()
@@ -36,7 +29,7 @@ pub(crate) fn require_device_owner(
             != Some(scope.credential_scope())
         || !appearance.delegation().is_empty()
         || appearance.terminal_represented().is_some()
-        || !fresh(verification.verified_at(), now_ms)
+        || !cairn_common::identity::local_verification_is_fresh(verification.verified_at(), now_ms)
     {
         return Err(
             "Security key management requires a fresh Touch ID or Mac password check in the desktop app"
@@ -87,26 +80,5 @@ pub async fn revoke(
     match outcome {
         store::Revocation::Revoked(entry) | store::Revocation::AlreadyRevoked(entry) => Ok(entry),
         store::Revocation::NotActive => Err("No active security key matches this record".into()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn device_owner_freshness_has_a_bounded_past_and_future() {
-        let now = 1_000_000;
-        for (at, accepted) in [
-            (now - DEVICE_OWNER_FRESHNESS_MS - 1, false),
-            (now - DEVICE_OWNER_FRESHNESS_MS, true),
-            (now, true),
-            (now + FUTURE_SKEW_MS, true),
-            (now + FUTURE_SKEW_MS + 1, false),
-            (i64::MIN, false),
-            (i64::MAX, false),
-        ] {
-            assert_eq!(fresh(at, now), accepted);
-        }
     }
 }

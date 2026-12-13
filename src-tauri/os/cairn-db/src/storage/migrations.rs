@@ -5758,6 +5758,85 @@ mod camps_conversations_migration_tests {
             .is_err());
     }
 
+    #[tokio::test]
+    async fn operator_act_migration_preserves_ceremony_receipts() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("ceremonies.turso.db"))
+            .await
+            .unwrap();
+        let name = "operator_act_ceremonies";
+        let before = TURSO_MIGRATIONS
+            .iter()
+            .take_while(|migration| migration.name() != name)
+            .copied()
+            .collect::<Vec<_>>();
+        let target = TURSO_MIGRATIONS
+            .iter()
+            .find(|migration| migration.name() == name)
+            .copied()
+            .expect("operator act migration");
+        MigrationRunner::new(before).run(&db).await.unwrap();
+
+        let request = format!("skc_{}", "1".repeat(32));
+        let secret = format!("skc_{}", "2".repeat(32));
+        db.execute_script(format!(
+            "INSERT INTO security_key_ceremonies
+                (id,installation_id,credential_scope,purpose,client_data_hash,context_json,
+                 state,created_at_ms,expires_at_ms,settled_at_ms)
+             VALUES
+                ('{request}','install','desktop','operator_request',zeroblob(32),'{{}}','consumed',1,100,2),
+                ('{secret}','install','desktop','secret_store',zeroblob(32),'{{}}','consumed',1,100,2);
+             INSERT INTO security_key_proofs
+                (ceremony_id,attempt_id,authorization_event_id,key_id,algorithm,protocol,
+                 user_verified,sign_count,coverage_json,client_data_hash,authenticator_data,
+                 signature,verified_at_ms)
+             VALUES ('{request}','attempt','event','key','ed25519','ctap2',
+                     0,42,'{{}}',zeroblob(32),zeroblob(37),x'00',2);
+             INSERT INTO security_key_effect_claims
+                (ceremony_id,act,key_id,algorithm,protocol,user_verified,sign_count,
+                 coverage_json,client_data_hash,authenticator_data,signature,claimed_at_ms,outcome)
+             VALUES ('{secret}','reset','key','ed25519','ctap2',0,43,
+                     '{{}}',zeroblob(32),zeroblob(37),x'00',2,'claimed');"
+        )).await.unwrap();
+
+        MigrationRunner::new(vec![target]).run(&db).await.unwrap();
+
+        assert_eq!(
+            db.query_opt_i64(
+                "SELECT p.sign_count FROM security_key_proofs p
+                 JOIN security_key_ceremonies c ON c.id=p.ceremony_id WHERE c.state='consumed'",
+                (),
+            )
+            .await
+            .unwrap(),
+            Some(42)
+        );
+        assert_eq!(
+            db.query_opt_i64(
+                "SELECT p.sign_count FROM security_key_effect_claims p
+                 JOIN security_key_ceremonies c ON c.id=p.ceremony_id WHERE c.state='consumed'",
+                (),
+            )
+            .await
+            .unwrap(),
+            Some(43)
+        );
+
+        let act = format!("skc_{}", "3".repeat(32));
+        db.execute_script(format!(
+            "INSERT INTO security_key_ceremonies
+                (id,installation_id,credential_scope,purpose,client_data_hash,context_json,
+                 state,created_at_ms,expires_at_ms)
+             VALUES ('{act}','install','desktop','operator_act',zeroblob(32),'{{}}','open',20,100);"
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) FROM security_key_ceremonies").await,
+            3
+        );
+    }
+
     /// The `operator` kind rebuilds `channel_outbound`: every row of every
     /// earlier kind and status keeps every value (attempts, guids, schedules),
     /// gains a NULL `read_at`, and the CHECK still refuses a kind it never

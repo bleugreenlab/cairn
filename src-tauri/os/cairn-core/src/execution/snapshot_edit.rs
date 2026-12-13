@@ -36,7 +36,7 @@ pub async fn update_execution_agent(
     agent_id: &str,
     agent_patch: serde_json::Value,
     actor: Option<&str>,
-    operator_authorized: bool,
+    verified_fence: Option<(crate::models::Fence, crate::models::Fence)>,
 ) -> Result<(), String> {
     let owning = crate::execution::routing::owning_db_for_execution(&orch.db, execution_id).await?;
     let db: &LocalDb = owning.as_ref();
@@ -60,10 +60,11 @@ pub async fn update_execution_agent(
         .ok_or("Agent patch must be an object")?;
     let mut normalized_snapshot = merge_agent_edit(snapshot.agents.get(agent_id), patch)?;
 
+    let transition = fence_edit(snapshot.agents.get(agent_id), &normalized_snapshot);
     authorize_fence_edit(
         snapshot.agents.get(agent_id),
         &normalized_snapshot,
-        operator_authorized,
+        verified_fence == Some(transition),
     )?;
 
     // A pin the edit changes is stored as the catalog spells it, which is what
@@ -169,17 +170,44 @@ pub(crate) fn merge_agent_edit(
     Ok(edited)
 }
 
+/// Resolve the exact transition a snapshot edit would make. The apply path
+/// still reads it again under the snapshot lock before persisting the edit.
+pub async fn inspect_fence_edit(
+    orch: &Orchestrator,
+    execution_id: &str,
+    agent_id: &str,
+    agent_patch: &serde_json::Value,
+) -> Result<(crate::models::Fence, crate::models::Fence), String> {
+    let db = crate::execution::routing::owning_db_for_execution(&orch.db, execution_id).await?;
+    let snapshot = load_execution_snapshot(&db, execution_id)
+        .await?
+        .ok_or("Execution has no snapshot")?;
+    let stored = snapshot.agents.get(agent_id);
+    let patch = agent_patch
+        .as_object()
+        .ok_or("Agent patch must be an object")?;
+    let edited = merge_agent_edit(stored, patch)?;
+    Ok(fence_edit(stored, &edited))
+}
+
+fn fence_edit(
+    stored: Option<&AgentSnapshot>,
+    edited: &AgentSnapshot,
+) -> (crate::models::Fence, crate::models::Fence) {
+    (
+        stored.and_then(|agent| agent.fence).unwrap_or_default(),
+        edited.fence.unwrap_or_default(),
+    )
+}
+
 pub(crate) fn authorize_fence_edit(
     stored: Option<&AgentSnapshot>,
     edited: &AgentSnapshot,
     operator_authorized: bool,
 ) -> Result<(), String> {
-    use crate::models::Fence;
-
-    let previous = stored.and_then(|agent| agent.fence).unwrap_or_default();
-    let next = edited.fence.unwrap_or_default();
+    let (previous, next) = fence_edit(stored, edited);
     if !operator_authorized && next.widens(previous) {
-        return Err(Fence::WIDENING_REFUSAL.into());
+        return Err(crate::models::Fence::WIDENING_REFUSAL.into());
     }
     Ok(())
 }

@@ -1,0 +1,993 @@
+//! Operator verification requirements shared by native proxies and the runner.
+use serde_json::Value;
+
+use crate::authorization::AuthorityLifetimeKind;
+use crate::identity::{VerificationLevel, VerificationMethod};
+use crate::requests::RequestKind;
+use VerificationLevel::{LocalUserVerification, OperatorCredential};
+
+#[derive(Clone, Copy)]
+pub enum FloorRule {
+    Fixed(VerificationLevel),
+    PerAct {
+        min: VerificationLevel,
+        max: VerificationLevel,
+        classify: fn(&Value) -> VerificationLevel,
+    },
+    PerRequestKind,
+    /// The runner compares the in-force fence with the proposed edit.
+    StoredFence,
+}
+
+impl FloorRule {
+    pub fn maximum(self) -> VerificationLevel {
+        match self {
+            Self::Fixed(level) | Self::PerAct { max: level, .. } => level,
+            Self::StoredFence => LocalUserVerification,
+            Self::PerRequestKind => RequestKind::ALL
+                .into_iter()
+                .map(RequestKind::verification_floor)
+                .max()
+                .unwrap_or(LocalUserVerification),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Evidence {
+    Any,
+    DeviceOwnerOnly,
+}
+
+impl Evidence {
+    pub fn admits(self, method: VerificationMethod) -> bool {
+        self == Self::Any || method == VerificationMethod::DeviceOwnerAuthentication
+    }
+}
+
+pub struct OperatorFloor {
+    pub command: &'static str,
+    pub rule: FloorRule,
+    pub evidence: Evidence,
+    pub reason: &'static str,
+}
+
+const fn fixed(
+    command: &'static str,
+    level: VerificationLevel,
+    evidence: Evidence,
+    reason: &'static str,
+) -> OperatorFloor {
+    OperatorFloor {
+        command,
+        rule: FloorRule::Fixed(level),
+        evidence,
+        reason,
+    }
+}
+
+pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
+    fixed(
+        "operator_act_key_prepare",
+        OperatorCredential,
+        Evidence::Any,
+        "Issues an operator-act challenge without applying it",
+    ),
+    fixed(
+        "operator_act_describe",
+        OperatorCredential,
+        Evidence::Any,
+        "Describes a stored act for the native verification prompt",
+    ),
+    fixed(
+        "security_keys_revoke",
+        LocalUserVerification,
+        Evidence::DeviceOwnerOnly,
+        "Changes which keys can verify future acts",
+    ),
+    OperatorFloor {
+        command: "accept_operator_request",
+        rule: FloorRule::PerRequestKind,
+        evidence: Evidence::Any,
+        reason: "Releases the privileged act frozen on a request card",
+    },
+    fixed(
+        "decline_operator_request",
+        OperatorCredential,
+        Evidence::Any,
+        "Closes a pending operator card without authorizing its act",
+    ),
+    fixed(
+        "cancel_operator_request",
+        OperatorCredential,
+        Evidence::Any,
+        "Stops an accepted act where the consumer permits cancellation",
+    ),
+    fixed(
+        "supply_secret_slot",
+        LocalUserVerification,
+        Evidence::Any,
+        "Binds a credential to a consumer",
+    ),
+    fixed(
+        "secret_store_issue_recovery_code",
+        LocalUserVerification,
+        Evidence::Any,
+        "Issues recovery material for the secret store",
+    ),
+    fixed(
+        "secret_store_recovery_code_dismissed",
+        OperatorCredential,
+        Evidence::Any,
+        "Releases a displayed code from the temporary scrub hold",
+    ),
+    fixed(
+        "secret_store_restore",
+        LocalUserVerification,
+        Evidence::Any,
+        "Restores custody of stored credentials",
+    ),
+    fixed(
+        "secret_store_reset",
+        LocalUserVerification,
+        Evidence::Any,
+        "Resets custody of stored credentials",
+    ),
+    fixed(
+        "secret_store_status_detail",
+        OperatorCredential,
+        Evidence::Any,
+        "Reads escrow metadata and its operator journal without revealing codes",
+    ),
+    fixed(
+        "storage_backend_check",
+        OperatorCredential,
+        Evidence::Any,
+        "Runs one storage probe using the slot's existing grant",
+    ),
+    fixed(
+        "storage_backup_instances",
+        OperatorCredential,
+        Evidence::Any,
+        "Lists backup instances from the configured backend",
+    ),
+    fixed(
+        "storage_backup_list",
+        OperatorCredential,
+        Evidence::Any,
+        "Lists snapshots from the configured backend",
+    ),
+    fixed(
+        "storage_backup_run",
+        OperatorCredential,
+        Evidence::Any,
+        "Runs a backup with the existing backend grant",
+    ),
+    fixed(
+        "storage_backup_verify",
+        OperatorCredential,
+        Evidence::Any,
+        "Verifies a snapshot using the existing backend grant",
+    ),
+    fixed(
+        "storage_restore",
+        OperatorCredential,
+        Evidence::Any,
+        "Restores a snapshot into an empty directory outside live paths",
+    ),
+    fixed(
+        "answer_tenet",
+        OperatorCredential,
+        Evidence::Any,
+        "Records the operator's answer to a tenet question",
+    ),
+    fixed(
+        "add_tenet_supersedes",
+        OperatorCredential,
+        Evidence::Any,
+        "Records which written guidance supersedes an older tenet",
+    ),
+    fixed(
+        "mark_headlines_seen",
+        OperatorCredential,
+        Evidence::Any,
+        "Advances the operator's unread state",
+    ),
+    fixed(
+        "approve_job",
+        OperatorCredential,
+        Evidence::Any,
+        "Releases a job awaiting operator approval",
+    ),
+    fixed(
+        "authorize_purpose_overlap",
+        OperatorCredential,
+        Evidence::Any,
+        "Allows work whose purpose overlaps ongoing work",
+    ),
+    fixed(
+        "clear_executor_legacy_drain",
+        OperatorCredential,
+        Evidence::Any,
+        "Clears a legacy executor admission hold",
+    ),
+    fixed(
+        "remove_remote_executor",
+        OperatorCredential,
+        Evidence::Any,
+        "Detaches a machine from the configured fleet",
+    ),
+    fixed(
+        "set_executor_drain_mode",
+        OperatorCredential,
+        Evidence::Any,
+        "Controls scheduler admission for work on a machine",
+    ),
+    fixed(
+        "set_machine_services",
+        OperatorCredential,
+        Evidence::Any,
+        "Changes a machine's advertised service assignments",
+    ),
+    fixed(
+        "copy_event_endpoint_secret",
+        OperatorCredential,
+        Evidence::Any,
+        "Copies the ingress signing secret into the operator's clipboard flow",
+    ),
+    fixed(
+        "create_project",
+        OperatorCredential,
+        Evidence::Any,
+        "Adds a project to the operator's installation",
+    ),
+    fixed(
+        "fork_github_repository",
+        OperatorCredential,
+        Evidence::Any,
+        "Creates a fork using the operator's GitHub access",
+    ),
+    fixed(
+        "clone_github_repository",
+        OperatorCredential,
+        Evidence::Any,
+        "Copies a GitHub repository into a local checkout",
+    ),
+    fixed(
+        "create_thread",
+        OperatorCredential,
+        Evidence::Any,
+        "Creates a conversation owned by the operator",
+    ),
+    fixed(
+        "update_thread",
+        OperatorCredential,
+        Evidence::Any,
+        "Allows operator-only thread edits; ordinary edits keep their agent permissions",
+    ),
+    fixed(
+        "create_child_task",
+        OperatorCredential,
+        Evidence::Any,
+        "Lets the operator create a child in a run's task tree",
+    ),
+    fixed(
+        "delete_orphaned_event_endpoint",
+        OperatorCredential,
+        Evidence::Any,
+        "Retires an ingress endpoint without an owning project",
+    ),
+    fixed(
+        "dismiss_operator_replacement",
+        OperatorCredential,
+        Evidence::Any,
+        "Drops the draft of a replacement delivery",
+    ),
+    fixed(
+        "enqueue_user_message",
+        OperatorCredential,
+        Evidence::Any,
+        "Queues a message as the operator",
+    ),
+    fixed(
+        "get_editable_operator_delivery",
+        OperatorCredential,
+        Evidence::Any,
+        "Reads the operator's delivery for editing",
+    ),
+    fixed(
+        "get_pending_operator_replacement",
+        OperatorCredential,
+        Evidence::Any,
+        "Reads the operator's pending replacement draft",
+    ),
+    fixed(
+        "replace_operator_delivery",
+        OperatorCredential,
+        Evidence::Any,
+        "Updates a previously delivered operator message",
+    ),
+    fixed(
+        "get_web_provider_choices",
+        OperatorCredential,
+        Evidence::Any,
+        "Reads the web provider choices available on this installation",
+    ),
+    fixed(
+        "inference_delete_profile",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's inference resources",
+    ),
+    fixed(
+        "inference_generate_start",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's inference resources",
+    ),
+    fixed(
+        "inference_load",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's inference resources",
+    ),
+    fixed(
+        "inference_register_model",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's inference resources",
+    ),
+    fixed(
+        "inference_reverify_profile",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's inference resources",
+    ),
+    fixed(
+        "inference_run",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's inference resources",
+    ),
+    fixed(
+        "inference_run_cancel",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's inference resources",
+    ),
+    fixed(
+        "inference_save_profile",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's inference resources",
+    ),
+    fixed(
+        "inference_set_pinned",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's inference resources",
+    ),
+    fixed(
+        "inference_set_unload_idle",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's inference resources",
+    ),
+    fixed(
+        "inference_set_warm",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's inference resources",
+    ),
+    fixed(
+        "inference_trial_cancel",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's inference resources",
+    ),
+    fixed(
+        "inference_trial_prompt",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's inference resources",
+    ),
+    fixed(
+        "inference_try",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's inference resources",
+    ),
+    fixed(
+        "inference_unload",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's inference resources",
+    ),
+    fixed(
+        "inference_verify_profile",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's inference resources",
+    ),
+    fixed(
+        "ingest_staged_attachment",
+        OperatorCredential,
+        Evidence::Any,
+        "Imports a desktop-staged attachment into a conversation",
+    ),
+    fixed(
+        "install_pack",
+        OperatorCredential,
+        Evidence::Any,
+        "Installs reusable definitions on the runner",
+    ),
+    fixed(
+        "list_approval_enrollments",
+        OperatorCredential,
+        Evidence::Any,
+        "Lists the approval phones available to the operator",
+    ),
+    OperatorFloor {
+        command: "operator_settings_save",
+        rule: FloorRule::StoredFence,
+        evidence: Evidence::Any,
+        reason:
+            "Settings saves that widen an agent definition's effective fence grant new authority",
+    },
+    fixed(
+        "move_queue_item",
+        OperatorCredential,
+        Evidence::Any,
+        "Changes the operator's queue ordering",
+    ),
+    fixed(
+        "park_queue_item",
+        OperatorCredential,
+        Evidence::Any,
+        "Removes a queued item from immediate scheduling",
+    ),
+    fixed(
+        "override_operator_hold",
+        OperatorCredential,
+        Evidence::Any,
+        "Releases a run from an operator hold",
+    ),
+    fixed(
+        "page_badge",
+        OperatorCredential,
+        Evidence::Any,
+        "Updates the badge for an operator-viewed page",
+    ),
+    fixed(
+        "page_log_event",
+        OperatorCredential,
+        Evidence::Any,
+        "Appends a page runtime event with the desktop's attribution",
+    ),
+    fixed(
+        "page_read",
+        OperatorCredential,
+        Evidence::Any,
+        "Lets the operator read the page's declared data",
+    ),
+    fixed(
+        "page_service",
+        OperatorCredential,
+        Evidence::Any,
+        "Calls a page's declared service with operator attribution",
+    ),
+    fixed(
+        "page_write",
+        OperatorCredential,
+        Evidence::Any,
+        "Lets the operator write a page's declared data",
+    ),
+    fixed(
+        "remove_stored_object",
+        OperatorCredential,
+        Evidence::Any,
+        "Removes an object from the installation's storage",
+    ),
+    OperatorFloor {
+        command: "update_execution_agent",
+        rule: FloorRule::StoredFence,
+        evidence: Evidence::Any,
+        reason: "A snapshot edit that widens the in-force fence grants new authority",
+    },
+    OperatorFloor {
+        command: "set_fence_command_accepted",
+        rule: FloorRule::PerAct {
+            min: OperatorCredential,
+            max: LocalUserVerification,
+            classify: accepted_fence_command_floor,
+        },
+        evidence: Evidence::Any,
+        reason: "Adding an accepted command widens containment; removing it narrows",
+    },
+    OperatorFloor {
+        command: "respond_to_permission",
+        rule: FloorRule::PerAct {
+            min: OperatorCredential,
+            max: LocalUserVerification,
+            classify: permission_floor,
+        },
+        evidence: Evidence::Any,
+        reason: "Long-lived grants and disabling a run's fence widen authority",
+    },
+    fixed(
+        "respond_to_prompt",
+        OperatorCredential,
+        Evidence::Any,
+        "Answers a question as the operator without minting authority",
+    ),
+    fixed(
+        "reregister_relay_channel",
+        OperatorCredential,
+        Evidence::Any,
+        "Refreshes an existing relay registration",
+    ),
+    fixed(
+        "restore_pack",
+        OperatorCredential,
+        Evidence::Any,
+        "Restores installed reusable definitions",
+    ),
+    fixed(
+        "revoke_authority_grant",
+        OperatorCredential,
+        Evidence::Any,
+        "Withdraws existing authority rather than creating it",
+    ),
+    fixed(
+        "revoke_project_library_trust",
+        OperatorCredential,
+        Evidence::Any,
+        "Stops trusting project-supplied definitions",
+    ),
+    fixed(
+        "revoke_served_api_client",
+        OperatorCredential,
+        Evidence::Any,
+        "Withdraws a served API client's access",
+    ),
+    fixed(
+        "set_served_api_client_correspondence",
+        OperatorCredential,
+        Evidence::Any,
+        "Changes the correspondence assigned to an existing API client",
+    ),
+    fixed(
+        "mint_served_api_client",
+        OperatorCredential,
+        Evidence::Any,
+        "Issues a credential for the served API",
+    ),
+    fixed(
+        "set_served_api_lan_access",
+        OperatorCredential,
+        Evidence::Any,
+        "Changes the served API's network reach",
+    ),
+    fixed(
+        "trust_project_library",
+        OperatorCredential,
+        Evidence::Any,
+        "Trusts project-supplied definitions",
+    ),
+    fixed(
+        "update_issue_status",
+        OperatorCredential,
+        Evidence::Any,
+        "Records the operator's lifecycle decision for an issue",
+    ),
+    fixed(
+        "update_job_status",
+        OperatorCredential,
+        Evidence::Any,
+        "Records the operator's lifecycle decision for a job",
+    ),
+    fixed(
+        "write_db_rows",
+        OperatorCredential,
+        Evidence::Any,
+        "Applies a direct mutation to stored project data",
+    ),
+    fixed(
+        "set_conversation_agent_text",
+        LocalUserVerification,
+        Evidence::Any,
+        "Changes whether agents can speak on an external channel",
+    ),
+    fixed(
+        "read_channel_resource",
+        OperatorCredential,
+        Evidence::Any,
+        "Reads the operator's channel tree and messages",
+    ),
+    fixed(
+        "write_channel_resource",
+        OperatorCredential,
+        Evidence::Any,
+        "Changes channel resources or answers an operator message",
+    ),
+    fixed(
+        "set_human_base_merge_policy",
+        LocalUserVerification,
+        Evidence::Any,
+        "Changes who must approve base merges",
+    ),
+    fixed(
+        "unpark_queue_item",
+        OperatorCredential,
+        Evidence::Any,
+        "Returns a parked item to ordinary queue admission",
+    ),
+    fixed(
+        "unpin_queue_item",
+        OperatorCredential,
+        Evidence::Any,
+        "Removes preferential queue ordering",
+    ),
+    fixed(
+        "start_recipe_execution",
+        OperatorCredential,
+        Evidence::Any,
+        "Starts a recipe on the operator's instruction",
+    ),
+    fixed(
+        "update_pack",
+        OperatorCredential,
+        Evidence::Any,
+        "Updates installed reusable definitions",
+    ),
+    fixed(
+        "voice_cancel_transcription",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's native voice service",
+    ),
+    fixed(
+        "voice_enable",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's native voice service",
+    ),
+    fixed(
+        "voice_disable",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's native voice service",
+    ),
+    fixed(
+        "voice_remove",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's native voice service",
+    ),
+    fixed(
+        "voice_download_model",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's native voice service",
+    ),
+    fixed(
+        "voice_set_preferred_model",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's native voice service",
+    ),
+    fixed(
+        "voice_set_dictation_mode",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's native voice service",
+    ),
+    fixed(
+        "voice_set_input_device",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's native voice service",
+    ),
+    fixed(
+        "voice_transcribe_file",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's native voice service",
+    ),
+    fixed(
+        "voice_stream_start",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's native voice service",
+    ),
+    fixed(
+        "voice_stream_feed",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's native voice service",
+    ),
+    fixed(
+        "voice_stream_finish",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's native voice service",
+    ),
+    fixed(
+        "voice_stream_cancel",
+        OperatorCredential,
+        Evidence::Any,
+        "Uses or manages the operator's native voice service",
+    ),
+    fixed(
+        "accept_operator_request_key_prepare",
+        OperatorCredential,
+        Evidence::Any,
+        "Prepares a challenge; submitting the act still requires proof",
+    ),
+    fixed(
+        "supply_secret_slot_key_prepare",
+        OperatorCredential,
+        Evidence::Any,
+        "Prepares a challenge; submitting the act still requires proof",
+    ),
+    fixed(
+        "secret_store_issue_recovery_code_key_prepare",
+        OperatorCredential,
+        Evidence::Any,
+        "Prepares a challenge; submitting the act still requires proof",
+    ),
+    fixed(
+        "secret_store_reset_key_prepare",
+        OperatorCredential,
+        Evidence::Any,
+        "Prepares a challenge; submitting the act still requires proof",
+    ),
+    fixed(
+        "secret_store_restore_key_prepare",
+        OperatorCredential,
+        Evidence::Any,
+        "Prepares a challenge; submitting the act still requires proof",
+    ),
+    fixed(
+        "security_key_ceremony_cancel",
+        OperatorCredential,
+        Evidence::Any,
+        "Discards an unfinished native key ceremony",
+    ),
+    fixed(
+        "security_key_ceremony_status",
+        OperatorCredential,
+        Evidence::Any,
+        "Checks the outcome of a native key ceremony",
+    ),
+    fixed(
+        "security_keys_list",
+        OperatorCredential,
+        Evidence::Any,
+        "Reads redacted enrollment and journal metadata",
+    ),
+    fixed(
+        "security_keys_prepare_enrollment",
+        OperatorCredential,
+        Evidence::Any,
+        "Begins the native key enrollment ceremony",
+    ),
+    fixed(
+        "security_keys_stage_registration",
+        OperatorCredential,
+        Evidence::Any,
+        "Stages a public key for the native enrollment ceremony",
+    ),
+    fixed(
+        "security_keys_finish_enrollment",
+        OperatorCredential,
+        Evidence::Any,
+        "Completes the native ceremony with possession proof",
+    ),
+    fixed(
+        "security_keys_cancel_enrollment",
+        OperatorCredential,
+        Evidence::Any,
+        "Cancels an unfinished native enrollment",
+    ),
+];
+
+pub fn declaration(command: &str) -> Option<&'static OperatorFloor> {
+    OPERATOR_FLOORS
+        .iter()
+        .find(|entry| entry.command == command)
+}
+
+pub fn floor_for(command: &str, args: &Value) -> Option<VerificationLevel> {
+    let rule = declaration(command)?.rule;
+    Some(match rule {
+        FloorRule::Fixed(level) => level,
+        FloorRule::PerAct { classify, .. } => classify(args),
+        // The runner resolves the kind from the stored request, never the args.
+        FloorRule::StoredFence
+            if command == "operator_settings_save" && !is_agent_definition_save(args) =>
+        {
+            OperatorCredential
+        }
+        FloorRule::PerRequestKind | FloorRule::StoredFence => rule.maximum(),
+    })
+}
+
+/// Only these Settings saves reach the agent-definition guard.
+pub fn is_agent_definition_save(args: &Value) -> bool {
+    match args["command"].as_str() {
+        Some(
+            "create_agent_config"
+            | "update_agent_config"
+            | "delete_agent_config"
+            | "import_agent_config",
+        ) => true,
+        Some("copy_config_to_scope" | "reset_config_to_default") => {
+            args["args"]["entityType"] == "agent"
+        }
+        _ => false,
+    }
+}
+
+pub fn local_verification_refusal(command: &str) -> String {
+    let act = match command {
+        "respond_to_permission" => "This permission answer",
+        "set_fence_command_accepted" => "Adding an accepted fence command",
+        "update_execution_agent" => "Widening an execution agent's fence",
+        "operator_settings_save" => "Widening an agent definition's fence",
+        "accept_operator_request" => "Accepting this request",
+        "set_human_base_merge_policy" => "Changing base-merge approval",
+        "set_conversation_agent_text" => "Changing who can send agent text",
+        "supply_secret_slot" => "Supplying a secret",
+        "security_keys_revoke" => "Removing a security key",
+        "secret_store_issue_recovery_code" | "secret_store_issue_recovery_code_key_prepare" => {
+            "Issuing a secret-store recovery code"
+        }
+        "secret_store_reset" | "secret_store_reset_key_prepare" => "Resetting the secret store",
+        "secret_store_restore" | "secret_store_restore_key_prepare" => "Restoring the secret store",
+        other => other,
+    };
+    let methods =
+        if declaration(command).is_some_and(|entry| entry.evidence == Evidence::DeviceOwnerOnly) {
+            "Touch ID or the Mac password"
+        } else {
+            "Touch ID, the Mac password, or an enrolled security key"
+        };
+    let mut refusal = format!(
+        "{act} requires local user verification on top of the operator credential: use {methods} in the macOS desktop. Signing in as an owner or admin supplies an operator credential, not local verification."
+    );
+    if matches!(
+        command,
+        "secret_store_restore" | "secret_store_restore_key_prepare"
+    ) {
+        refusal.push_str(
+            " Host-local restore via `cairn secret-store restore` is planned (cairn/8502).",
+        );
+    }
+    refusal
+}
+
+/// Shared vocabulary between the pure floor classifier and the invoke handler.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PermissionBehavior {
+    Allow,
+    AllowAll,
+    Deny,
+    Cancel,
+}
+
+impl PermissionBehavior {
+    pub fn parse(raw: &str) -> Option<Self> {
+        Some(match raw {
+            "allow" => Self::Allow,
+            "allowAll" => Self::AllowAll,
+            "deny" => Self::Deny,
+            "cancel" => Self::Cancel,
+            _ => return None,
+        })
+    }
+}
+
+fn accepted_fence_command_floor(args: &Value) -> VerificationLevel {
+    match args["accepted"].as_bool() {
+        Some(false) => OperatorCredential,
+        _ => LocalUserVerification,
+    }
+}
+
+fn permission_floor(args: &Value) -> VerificationLevel {
+    let response = &args["response"];
+    let lifetime = match &response["lifetime"] {
+        Value::Null => None,
+        Value::String(raw) => match AuthorityLifetimeKind::parse(raw) {
+            Ok(lifetime) => Some(lifetime),
+            Err(_) => return LocalUserVerification,
+        },
+        _ => return LocalUserVerification,
+    };
+    match (
+        response["behavior"]
+            .as_str()
+            .and_then(PermissionBehavior::parse),
+        lifetime,
+    ) {
+        (Some(PermissionBehavior::Deny | PermissionBehavior::Cancel), _)
+        | (Some(PermissionBehavior::Allow), None | Some(AuthorityLifetimeKind::Once)) => {
+            OperatorCredential
+        }
+        _ => LocalUserVerification,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn permission_floor_depends_on_behavior_and_lifetime() {
+        for (behavior, lifetime, floor) in [
+            ("allow", None, OperatorCredential),
+            ("allow", Some("once"), OperatorCredential),
+            ("allow", Some("turn"), LocalUserVerification),
+            ("allow", Some("session"), LocalUserVerification),
+            ("allow", Some("standing"), LocalUserVerification),
+            ("allow", Some("unknown"), LocalUserVerification),
+            ("allowAll", None, LocalUserVerification),
+            ("deny", Some("standing"), OperatorCredential),
+            ("cancel", None, OperatorCredential),
+            ("unknown", None, LocalUserVerification),
+        ] {
+            let args = json!({"response": {"behavior": behavior, "lifetime": lifetime}});
+            assert_eq!(floor_for("respond_to_permission", &args), Some(floor));
+        }
+    }
+
+    #[test]
+    fn removing_an_accepted_fence_command_never_needs_a_ceremony() {
+        for (args, expected) in [
+            (json!({"accepted": false}), OperatorCredential),
+            (json!({"accepted": true}), LocalUserVerification),
+            (json!({"accepted": "false"}), LocalUserVerification),
+            (json!({}), LocalUserVerification),
+        ] {
+            assert_eq!(
+                floor_for("set_fence_command_accepted", &args),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn only_agent_definition_settings_saves_consult_the_stored_fence() {
+        for (command, args, expected) in [
+            ("update_agent_config", json!({}), LocalUserVerification),
+            ("delete_agent_config", json!({}), LocalUserVerification),
+            (
+                "copy_config_to_scope",
+                json!({"entityType":"agent"}),
+                LocalUserVerification,
+            ),
+            (
+                "reset_config_to_default",
+                json!({"entityType":"agent"}),
+                LocalUserVerification,
+            ),
+            (
+                "copy_config_to_scope",
+                json!({"entityType":"skill"}),
+                OperatorCredential,
+            ),
+            ("upsert_mcp_server", json!({}), OperatorCredential),
+        ] {
+            let save = json!({"command": command, "args": args});
+            assert_eq!(floor_for("operator_settings_save", &save), Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_security_key_cannot_vouch_for_another_key() {
+        assert!(!Evidence::DeviceOwnerOnly.admits(VerificationMethod::Fido2SecurityKeyUserPresence));
+        assert!(Evidence::DeviceOwnerOnly.admits(VerificationMethod::DeviceOwnerAuthentication));
+    }
+}

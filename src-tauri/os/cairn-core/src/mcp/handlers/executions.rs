@@ -953,7 +953,7 @@ pub async fn edit_execution_agent(
         agent_id,
         snapshot_patch,
         actor.as_deref(),
-        false,
+        None,
     )
     .await?;
 

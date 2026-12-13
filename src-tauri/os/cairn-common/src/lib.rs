@@ -43,6 +43,8 @@ pub mod mcp_readiness;
 pub mod memory;
 pub mod net;
 pub mod object_grant;
+pub mod operator_act;
+pub mod operator_floor;
 pub mod operator_stop;
 pub mod path_suffix;
 pub mod paths;

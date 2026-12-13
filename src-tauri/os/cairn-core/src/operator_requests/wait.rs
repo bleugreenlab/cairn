@@ -997,7 +997,7 @@ pub mod testing {
             "revision": 1, "state": state, "created_at": 1, "updated_at": 1,
             "current_attempt": null, "fulfilled_by_attempt": null, "report": null,
             "requesters": [], "facts": null, "attempts": [], "available": true,
-            "unavailable_reason": null
+            "unavailable_reason": null, "verification_floor": kind.verification_floor()
         }))
         .unwrap()
     }

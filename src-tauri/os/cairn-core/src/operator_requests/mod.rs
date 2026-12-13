@@ -26,7 +26,6 @@ use std::sync::Arc;
 use cairn_common::authorization::ActBinding;
 use cairn_common::identity::{
     AppearanceSnapshot, AppearanceTransport, PrincipalRef, SignedAct, VerificationMethod,
-    VerificationStatus,
 };
 use cairn_common::protocol::CallbackRequest;
 use cairn_common::requests::*;
@@ -101,7 +100,7 @@ async fn decorate(orch: &Orchestrator, mut request: OperatorRequest) -> Operator
     request.unavailable_reason = request.unavailable_reason.map(scrub_text);
     request.available = request.unavailable_reason.is_none();
     if let Ok(definition) = registry::definition(request.kind.as_str()) {
-        request.acceptance_policy = definition.acceptance_policy;
+        request.verification_floor = definition.verification_floor;
     }
     request
 }
@@ -1122,13 +1121,6 @@ pub(crate) async fn refresh_facts(orch: &Orchestrator, id: &str) -> Result<(), S
     publish(orch, &request, adapter.as_ref()).await.map(|_| ())
 }
 
-/// How long a device-owner check counts for the acceptance it was run for.
-/// The desktop runs it immediately before forwarding, on a fresh context with
-/// no reuse window, so an earlier unlock can never stand in for this one.
-const LOCAL_VERIFICATION_WINDOW_MS: i64 = 60_000;
-/// Tolerated clock disagreement between the desktop and the runner.
-const LOCAL_VERIFICATION_SKEW_MS: i64 = 5_000;
-
 /// Whether an acceptance's appearance carries the assurance its kind requires.
 /// `now_ms` is the acceptance moment; a recheck at claim passes `None`, since
 /// freshness belonged to the acceptance and the appearance is immutable.
@@ -1137,42 +1129,26 @@ fn meets_policy(
     appearance: &AppearanceSnapshot,
     now_ms: Option<i64>,
 ) -> Result<(), String> {
-    match registry::definition(kind.as_str())?.acceptance_policy {
-        registry::AcceptancePolicy::OperatorCredential => Ok(()),
-        registry::AcceptancePolicy::LocalUserVerification => {
-            let evidence = appearance.evidence();
-            let verification = &evidence.verification;
-            // A key record states the projection it signed. Storage admits
-            // one only beside the ceremony proof that settled it.
-            let key = verification.method() == VerificationMethod::Fido2SecurityKeyUserPresence
-                && verification.signed().is_some_and(|signed| {
-                    matches!(
-                        signed.coverage(),
-                        cairn_common::identity::SignedCoverage::MaterialProjection { .. }
-                    )
-                });
-            if !(verification.method() == VerificationMethod::DeviceOwnerAuthentication || key)
-                || verification.status() != VerificationStatus::Verified
-                || evidence.transport != AppearanceTransport::AuthenticatedDesktop
-            {
-                return Err(format!(
-                    "{} requires local user verification: accept it in the Cairn desktop app on macOS, which asks for Touch ID or the Mac password",
-                    kind.as_str()
-                ));
-            }
-            if let Some(now) = now_ms {
-                let at = verification.verified_at();
-                if at > now + LOCAL_VERIFICATION_SKEW_MS || now - at > LOCAL_VERIFICATION_WINDOW_MS
-                {
-                    return Err(
-                        "The local user verification is not fresh; accept again to verify again"
-                            .into(),
-                    );
-                }
-            }
-            Ok(())
-        }
+    let floor = kind.verification_floor();
+    if !cairn_common::requests::appearance_meets_request_floor(appearance, floor) {
+        return Err(format!(
+            "{} requires local user verification: accept it in the Cairn desktop app on macOS with Touch ID, the Mac password, or an enrolled security key",
+            kind.as_str()
+        ));
     }
+    if floor != cairn_common::identity::VerificationLevel::OperatorCredential
+        && now_ms.is_some_and(|now| {
+            !cairn_common::identity::local_verification_is_fresh(
+                appearance.evidence().verification.verified_at(),
+                now,
+            )
+        })
+    {
+        return Err(
+            "The local user verification is not fresh; accept again to verify again".into(),
+        );
+    }
+    Ok(())
 }
 
 /// This is defense in depth, not a credential verifier. Only the invoke

@@ -426,11 +426,7 @@ async fn accept_child(
         .map_err(read)?
         .ok_or_else(|| Stop::Refuse("the chain's parent attempt is missing".into()))?;
     let parent = parent.acceptance;
-    if !parent
-        .kind
-        .acceptance_policy()
-        .covers(kind.acceptance_policy())
-    {
+    if !parent.meets_chained_floor(kind.verification_floor()) {
         return Err(Stop::Refuse(format!(
             "{} requires a stronger acceptance than its parent carried",
             kind.as_str()

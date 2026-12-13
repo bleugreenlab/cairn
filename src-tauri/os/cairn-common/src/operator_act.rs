@@ -1,0 +1,377 @@
+//! Canonical bytes accepted by native operator-act signers.
+use std::fmt::Write;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const VERSION: u16 = 1;
+pub const DOMAIN: &[u8] = b"cairn.operator_act.v1\0";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OperatorActType {
+    #[serde(rename = "permission.allow_lifetime")]
+    PermissionAllowLifetime,
+    #[serde(rename = "permission.allow_all")]
+    PermissionAllowAll,
+    #[serde(rename = "base_merge_policy.set")]
+    BaseMergePolicySet,
+    #[serde(rename = "conversation.agent_text.set")]
+    ConversationAgentTextSet,
+    #[serde(rename = "fence.widen_agent")]
+    FenceWidenAgent,
+    #[serde(rename = "fence.accept_command")]
+    FenceAcceptCommand,
+}
+
+impl OperatorActType {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PermissionAllowLifetime => "permission.allow_lifetime",
+            Self::PermissionAllowAll => "permission.allow_all",
+            Self::BaseMergePolicySet => "base_merge_policy.set",
+            Self::ConversationAgentTextSet => "conversation.agent_text.set",
+            Self::FenceWidenAgent => "fence.widen_agent",
+            Self::FenceAcceptCommand => "fence.accept_command",
+        }
+    }
+}
+
+pub enum OperatorAct<'a> {
+    PermissionAllowLifetime {
+        request_id: &'a str,
+        scope: &'a str,
+        mode: &'a str,
+        lifetime: &'a str,
+    },
+    PermissionAllowAll {
+        request_id: &'a str,
+        node: &'a str,
+        agent_id: &'a str,
+    },
+    BaseMergePolicySet {
+        project_id: &'a str,
+        state: &'a str,
+        approval_enrollment_id: Option<&'a str>,
+    },
+    ConversationAgentTextSet {
+        address: &'a str,
+        target: &'a str,
+        enabled: bool,
+    },
+    FenceWidenAgent {
+        target: &'a str,
+        from: &'a str,
+        to: &'a str,
+    },
+    FenceAcceptCommand {
+        project_id: &'a str,
+        command: &'a str,
+    },
+}
+
+enum Field<'a> {
+    String(&'a str),
+    Bool(bool),
+    Absent,
+}
+
+impl<'a> OperatorAct<'a> {
+    fn schema(&self) -> (OperatorActType, Vec<(&'static str, Field<'a>)>) {
+        use Field::{Absent, Bool, String as Text};
+        use OperatorActType::*;
+        match *self {
+            Self::PermissionAllowLifetime {
+                request_id,
+                scope,
+                mode,
+                lifetime,
+            } => (
+                PermissionAllowLifetime,
+                vec![
+                    ("request_id", Text(request_id)),
+                    ("scope", Text(scope)),
+                    ("mode", Text(mode)),
+                    ("lifetime", Text(lifetime)),
+                ],
+            ),
+            Self::PermissionAllowAll {
+                request_id,
+                node,
+                agent_id,
+            } => (
+                PermissionAllowAll,
+                vec![
+                    ("request_id", Text(request_id)),
+                    ("node", Text(node)),
+                    ("agent_id", Text(agent_id)),
+                ],
+            ),
+            Self::BaseMergePolicySet {
+                project_id,
+                state,
+                approval_enrollment_id,
+            } => (
+                BaseMergePolicySet,
+                vec![
+                    ("project_id", Text(project_id)),
+                    ("state", Text(state)),
+                    (
+                        "approval_enrollment_id",
+                        approval_enrollment_id.map_or(Absent, Text),
+                    ),
+                ],
+            ),
+            Self::ConversationAgentTextSet {
+                address,
+                target,
+                enabled,
+            } => (
+                ConversationAgentTextSet,
+                vec![
+                    ("address", Text(address)),
+                    ("target", Text(target)),
+                    ("enabled", Bool(enabled)),
+                ],
+            ),
+            Self::FenceWidenAgent { target, from, to } => (
+                FenceWidenAgent,
+                vec![
+                    ("target", Text(target)),
+                    ("from", Text(from)),
+                    ("to", Text(to)),
+                ],
+            ),
+            Self::FenceAcceptCommand {
+                project_id,
+                command,
+            } => (
+                FenceAcceptCommand,
+                vec![("project_id", Text(project_id)), ("command", Text(command))],
+            ),
+        }
+    }
+}
+
+pub struct Audience<'a> {
+    pub installation_id: &'a str,
+    pub rp_id: &'a str,
+}
+
+pub struct Challenge<'a> {
+    pub nonce: &'a [u8; 32],
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+pub struct EncodedAct {
+    pub act_type: OperatorActType,
+    pub bytes: Vec<u8>,
+    pub summary: String,
+}
+
+impl EncodedAct {
+    pub fn client_data_hash(&self) -> [u8; 32] {
+        Sha256::digest(&self.bytes).into()
+    }
+}
+
+const MAX_TEXT_BYTES: usize = 4 * 1024;
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum EncodingError {
+    #[error("The operator act's summary exceeds 4096 escaped bytes")]
+    SummaryTooLong,
+    #[error("The operator act's field {0} exceeds 4096 escaped bytes")]
+    FieldTooLong(&'static str),
+    #[error("The operator act's challenge expires before or at issue time")]
+    InvalidExpiry,
+    #[error("An operator act field does not fit its length prefix")]
+    LengthOverflow,
+}
+
+fn ascii(text: &str) -> String {
+    let mut escaped = String::new();
+    for ch in text.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            ' '..='~' => escaped.push(ch),
+            _ => write!(escaped, "\\u{{{:x}}}", ch as u32).expect("writing to a String"),
+        }
+    }
+    escaped
+}
+
+fn variable(bytes: &mut Vec<u8>, value: &[u8]) -> Result<(), EncodingError> {
+    let len = u32::try_from(value.len()).map_err(|_| EncodingError::LengthOverflow)?;
+    bytes.extend(len.to_be_bytes());
+    bytes.extend(value);
+    Ok(())
+}
+
+/// `summary` is the runner's rendering of validated, current act facts.
+/// Fields retain their original UTF-8 bytes. The signer uses the same escaping
+/// for display, which is injective because a literal backslash is doubled.
+pub fn encode(
+    act: &OperatorAct<'_>,
+    audience: Audience<'_>,
+    challenge: Challenge<'_>,
+    summary: &str,
+) -> Result<EncodedAct, EncodingError> {
+    if challenge.expires_at_ms <= challenge.issued_at_ms {
+        return Err(EncodingError::InvalidExpiry);
+    }
+    if summary.len() > MAX_TEXT_BYTES {
+        return Err(EncodingError::SummaryTooLong);
+    }
+    let summary = ascii(summary);
+    if summary.len() > MAX_TEXT_BYTES {
+        return Err(EncodingError::SummaryTooLong);
+    }
+    let (act_type, fields) = act.schema();
+    let mut bytes = DOMAIN.to_vec();
+    bytes.extend(VERSION.to_be_bytes());
+    variable(&mut bytes, act_type.as_str().as_bytes())?;
+    bytes.extend(VERSION.to_be_bytes());
+    variable(&mut bytes, audience.installation_id.as_bytes())?;
+    variable(&mut bytes, audience.rp_id.as_bytes())?;
+    bytes.extend(challenge.nonce);
+    bytes.extend(challenge.issued_at_ms.to_be_bytes());
+    bytes.extend(challenge.expires_at_ms.to_be_bytes());
+    variable(&mut bytes, summary.as_bytes())?;
+    bytes.extend((fields.len() as u16).to_be_bytes());
+    for (name, value) in fields {
+        variable(&mut bytes, name.as_bytes())?;
+        match value {
+            Field::String(value) => {
+                if value.len() > MAX_TEXT_BYTES || ascii(value).len() > MAX_TEXT_BYTES {
+                    return Err(EncodingError::FieldTooLong(name));
+                }
+                bytes.push(1);
+                variable(&mut bytes, value.as_bytes())?;
+            }
+            Field::Bool(value) => bytes.extend([3, u8::from(value)]),
+            Field::Absent => bytes.push(5),
+        }
+    }
+    Ok(EncodedAct {
+        act_type,
+        bytes,
+        summary,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::security_key::RP_ID;
+
+    fn fixture(act: &OperatorAct<'_>, summary: &str) -> Result<EncodedAct, EncodingError> {
+        encode(
+            act,
+            Audience {
+                installation_id: "install-1",
+                rp_id: RP_ID,
+            },
+            Challenge {
+                nonce: b"00000000000000000000000000000000",
+                issued_at_ms: 1000,
+                expires_at_ms: 121000,
+            },
+            summary,
+        )
+    }
+
+    #[test]
+    fn all_v1_schemas_match_published_vectors() {
+        let spec = include_str!("../../../../docs/security/operator-act-encoding.md");
+        let mut vectors = spec.split("Hex bytes:\n\n```text\n").skip(1).map(|block| {
+            let (bytes, rest) = block.split_once("\n```").expect("published hex block");
+            let (_, hash) = rest.split_once("SHA-256: `").expect("published digest");
+            let (hash, _) = hash.split_once('`').expect("closing digest delimiter");
+            (bytes, hash)
+        });
+        let mut assert_vector = |encoded: EncodedAct| {
+            let (bytes, hash) = vectors.next().expect("published signing vector");
+            assert_eq!(hex::encode(&encoded.bytes), bytes);
+            assert_eq!(hex::encode(encoded.client_data_hash()), hash);
+        };
+        let encoded = fixture(
+            &OperatorAct::PermissionAllowLifetime {
+                request_id: "r1",
+                scope: "workspace",
+                mode: "shell",
+                lifetime: "session",
+            },
+            "Allow shell for this session in the workspace",
+        )
+        .unwrap();
+        assert_vector(encoded);
+        let encoded = fixture(
+            &OperatorAct::PermissionAllowAll {
+                request_id: "r1",
+                node: "cairn://p/demo/1/1/builder",
+                agent_id: "builder",
+            },
+            "Turn off sandbox for builder in run 1",
+        )
+        .unwrap();
+        assert_vector(encoded);
+        let encoded = fixture(
+            &OperatorAct::BaseMergePolicySet {
+                project_id: "demo",
+                state: "disabled",
+                approval_enrollment_id: None,
+            },
+            "Disable phone approval for demo",
+        )
+        .unwrap();
+        assert_vector(encoded);
+        let encoded = fixture(
+            &OperatorAct::ConversationAgentTextSet {
+                address: "matrix:1",
+                target: "cairn://p/demo/general",
+                enabled: true,
+            },
+            "Allow agent text in Matrix room 1",
+        )
+        .unwrap();
+        assert_vector(encoded);
+        let encoded = fixture(
+            &OperatorAct::FenceWidenAgent {
+                target: "builder",
+                from: "deny",
+                to: "ask",
+            },
+            "Widen builder fence from deny to ask",
+        )
+        .unwrap();
+        assert_vector(encoded);
+        let encoded = fixture(
+            &OperatorAct::FenceAcceptCommand {
+                project_id: "demo",
+                command: "ls",
+            },
+            "Accept ls for demo's fence",
+        )
+        .unwrap();
+        assert_vector(encoded);
+        assert!(vectors.next().is_none(), "extra published vector");
+    }
+
+    #[test]
+    fn summary_is_ascii_and_never_truncated() {
+        let act = OperatorAct::FenceAcceptCommand {
+            project_id: "demo",
+            command: "ls",
+        };
+        assert_eq!(
+            fixture(&act, "Allow café\n").unwrap().summary,
+            r"Allow caf\u{e9}\u{a}",
+        );
+        assert!(fixture(&act, &"x".repeat(MAX_TEXT_BYTES)).is_ok());
+        assert!(matches!(
+            fixture(&act, &"x".repeat(MAX_TEXT_BYTES + 1)),
+            Err(EncodingError::SummaryTooLong)
+        ));
+    }
+}

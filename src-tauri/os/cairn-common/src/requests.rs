@@ -1,6 +1,6 @@
 //! Install-local operator request wire records. These records are not grants.
 use crate::authorization::ActBinding;
-use crate::identity::{AppearanceSnapshot, PrincipalRef};
+use crate::identity::{AppearanceSnapshot, PrincipalRef, VerificationLevel};
 use serde::{Deserialize, Serialize};
 
 pub mod materiality;
@@ -65,14 +65,14 @@ impl RequestKind {
     /// The assurance an acceptance of this kind must carry. The kind's code
     /// sets it, never the asker; the registry's definitions and storage's
     /// chained-acceptance check both read it here.
-    pub const fn acceptance_policy(self) -> AcceptancePolicy {
+    pub const fn verification_floor(self) -> VerificationLevel {
         match self {
-            Self::Rebuild | Self::LiftDrain | Self::CreateThread | Self::SearchUpgrade => {
-                AcceptancePolicy::OperatorCredential
-            }
-            Self::FencedCommand | Self::SecretSlot | Self::UpstreamContribution => {
-                AcceptancePolicy::LocalUserVerification
-            }
+            Self::CreateThread | Self::SearchUpgrade => VerificationLevel::OperatorCredential,
+            Self::Rebuild
+            | Self::LiftDrain
+            | Self::FencedCommand
+            | Self::SecretSlot
+            | Self::UpstreamContribution => VerificationLevel::LocalUserVerification,
         }
     }
 }
@@ -100,36 +100,6 @@ impl RequestState {
         }
     }
 }
-/// The assurance an acceptance must carry, set by the kind's definition in
-/// code and never by the asker. Served on each request so the desktop knows
-/// which ceremony to run before it forwards a decision; the runner checks the
-/// acceptance's appearance against it regardless.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum AcceptancePolicy {
-    /// The desktop operator credential, or an owner/admin JWT.
-    #[default]
-    OperatorCredential,
-    /// The desktop operator credential plus a local device-owner check (Touch
-    /// ID or the Mac password) performed for this one acceptance.
-    LocalUserVerification,
-}
-impl AcceptancePolicy {
-    /// Whether an acceptance that meets `self` also meets `other`.
-    /// `LocalUserVerification` is the desktop credential plus a device-owner
-    /// check, so it covers `OperatorCredential`; the reverse does not hold.
-    pub const fn covers(self, other: AcceptancePolicy) -> bool {
-        matches!(
-            (self, other),
-            (_, AcceptancePolicy::OperatorCredential)
-                | (
-                    AcceptancePolicy::LocalUserVerification,
-                    AcceptancePolicy::LocalUserVerification
-                )
-        )
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct RequestRequirements {
@@ -895,6 +865,37 @@ pub struct RequestAcceptance {
     pub accepted_at: i64,
 }
 
+/// Whether an appearance carries evidence admissible for a request acceptance.
+/// Signed material is compared and settled by the request storage path; an
+/// unrelated signature family can never substitute for a request projection.
+pub fn appearance_meets_request_floor(
+    appearance: &AppearanceSnapshot,
+    floor: VerificationLevel,
+) -> bool {
+    use crate::identity::{AppearanceTransport, SignedCoverage, VerificationStatus};
+
+    let evidence = appearance.evidence();
+    let verification = &evidence.verification;
+    verification.status() == VerificationStatus::Verified
+        && verification
+            .method()
+            .level()
+            .is_some_and(|level| level.satisfies(floor))
+        && (floor == VerificationLevel::OperatorCredential
+            || (evidence.transport == AppearanceTransport::AuthenticatedDesktop
+                && verification.signed().is_none_or(|signed| {
+                    matches!(signed.coverage(), SignedCoverage::MaterialProjection { .. })
+                })))
+}
+
+impl RequestAcceptance {
+    /// A chain inherits the evidence recorded on its parent, not the floor
+    /// currently declared for the parent's kind.
+    pub fn meets_chained_floor(&self, floor: VerificationLevel) -> bool {
+        appearance_meets_request_floor(&self.appearance, floor)
+    }
+}
+
 /// What a `secret_slot` supply stored and bound, frozen into its acceptance
 /// and journal event. Non-secret by construction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1056,8 +1057,7 @@ pub struct OperatorRequest {
     pub available: bool,
     pub unavailable_reason: Option<String>,
     /// What the kind's definition requires of an acceptance.
-    #[serde(default)]
-    pub acceptance_policy: AcceptancePolicy,
+    pub verification_floor: VerificationLevel,
     /// The newest live headline the asking thread's project holds about this
     /// request, its origin, or the origin's issue. Supplied by the runner when
     /// it serves the request; absent when no thread wrote one.

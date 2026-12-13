@@ -1024,6 +1024,7 @@ checks:
     when: write
     impact:
     - src-tauri/os/**
+    - docs/security/operator-act-encoding.md
     - fixtures/approvals/**
     - fixtures/executor-protocol-ledger-cases.json
     - fixtures/executor-protocol-peers/**
@@ -1778,6 +1779,7 @@ extraInputs:
   # build.rs compiles the identity's walk and hash from cairn-checkenv by #[path].
   - src-tauri/os/cairn-checkenv/src/source_identity.rs
   rust:cairn-common:
+  - docs/security/operator-act-encoding.md
   - packages/ui/src/generated/query-keys.json
   # pq/ is held to the shared post-quantum known-answer and interop vectors.
   - fixtures/pq/**

@@ -2716,6 +2716,7 @@ fn with_allow_all_note(notice: String, allow_all: bool) -> String {
 
 struct PermissionSnapshotTarget {
     execution_id: String,
+    job_id: String,
     agent_id: String,
     snapshot: Option<ExecutionSnapshot>,
 }
@@ -2731,7 +2732,7 @@ async fn load_permission_snapshot_target(
             let mut rows = conn
                 .query(
                     "
-                    SELECT j.execution_id, j.agent_config_id, e.snapshot
+                    SELECT j.execution_id, j.agent_config_id, e.snapshot, j.id
                     FROM permission_requests pr
                     JOIN runs r ON pr.run_id = r.id
                     JOIN jobs j ON COALESCE(pr.job_id, r.job_id) = j.id
@@ -2757,6 +2758,7 @@ async fn load_permission_snapshot_target(
                 .map_err(DbError::Row)?;
             Ok(PermissionSnapshotTarget {
                 execution_id,
+                job_id: row.text(3)?,
                 agent_id,
                 snapshot,
             })
@@ -4563,6 +4565,157 @@ async fn re_dispatch_output(
         "run" => Box::pin(crate::mcp::handlers::run::handle_run(orch, request)).await,
         other => format!("Cannot re-execute unknown verb '{other}' after approval"),
     }
+}
+
+/// Facts shown by a native ceremony for a durable permission answer.
+pub enum PermissionVerificationFacts {
+    Lifetime {
+        scope: String,
+        mode: String,
+        binding: String,
+    },
+    AllowAll {
+        node: String,
+        agent_id: String,
+        run_id: String,
+    },
+}
+
+pub async fn permission_verification_facts(
+    orch: &Orchestrator,
+    request_id: &str,
+    allow_all: bool,
+    lifetime: AuthorityLifetimeKind,
+) -> Result<PermissionVerificationFacts, String> {
+    let db = crate::execution::routing::owning_db_for_permission_request(&orch.db, request_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let record = get_permission_request_record(&db, request_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    if record.status != "pending" {
+        return Err("That permission request is no longer pending".into());
+    }
+    let authority = super::authority::parse_authority_detail(&record.tool_input);
+    if allow_all {
+        if authority.is_some() {
+            return Err("An authority request cannot turn off an agent's fence".into());
+        }
+        let target = load_permission_snapshot_target(&db, request_id).await?;
+        if !target
+            .snapshot
+            .is_some_and(|snapshot| snapshot.agents.contains_key(&target.agent_id))
+        {
+            return Err("The requesting agent is not in the execution snapshot".into());
+        }
+        let node = crate::jobs::queries::home_uri_for_job(&db, &target.job_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or("The requesting agent has no node address")?;
+        return Ok(PermissionVerificationFacts::AllowAll {
+            node,
+            agent_id: target.agent_id,
+            run_id: record.run_id,
+        });
+    }
+    let detail = authority.ok_or("The permission request does not mint an authority grant")?;
+    if detail.queue_move_ask || detail.authority.is_queue_move() {
+        return Err("A queue move can only be approved once".into());
+    }
+    Ok(PermissionVerificationFacts::Lifetime {
+        scope: detail.scope_shorthand(),
+        mode: detail.authority.mutation.as_str().into(),
+        binding: grant_verification_binding(&detail.principal, &detail.audience, lifetime)?,
+    })
+}
+
+fn grant_verification_binding(
+    principal: &cairn_common::authorization::AuthorityPrincipal,
+    audience: &cairn_common::authorization::AuthorityAudience,
+    lifetime: AuthorityLifetimeKind,
+) -> Result<String, String> {
+    if lifetime != AuthorityLifetimeKind::Standing {
+        let run = principal
+            .run_id
+            .as_deref()
+            .ok_or("The grant names no requesting run")?;
+        let subject = principal
+            .node_uri
+            .as_deref()
+            .or(principal.agent_id.as_deref());
+        return Ok(match subject {
+            Some(subject) => format!("{subject} in run {run}"),
+            None => format!("run {run}"),
+        });
+    }
+    // Standing ignores the original run, but still checks the exact audience
+    // and, when one was recorded, the actor.
+    let actor = match principal.actor.as_ref() {
+        None => "any caller".to_owned(),
+        Some(PrincipalRef::Human {
+            issuer,
+            subject,
+            organization,
+        }) => match organization {
+            Some(org) => format!("{subject} from {issuer} ({org})"),
+            None => format!("{subject} from {issuer}"),
+        },
+        Some(PrincipalRef::Machine { device_id }) => format!("machine {device_id}"),
+        Some(PrincipalRef::External {
+            provider,
+            namespace,
+            id,
+        }) => {
+            format!("{provider}/{namespace}/{id}")
+        }
+        Some(PrincipalRef::Agent { .. }) => {
+            return Err("A standing grant cannot bind an agent appearance".into())
+        }
+    };
+    let place = match audience.project_id.as_deref() {
+        Some(project) => format!("project {project}"),
+        None => format!("workspace {}", audience.workspace_id),
+    };
+    let mut binding = format!("{actor} in {place}");
+    if let Some(executor) = audience.executor_id.as_deref() {
+        binding.push_str(&format!(" on executor {executor}"));
+    }
+    if let Some(device) = audience.device_id.as_deref() {
+        binding.push_str(&format!(" on device {device}"));
+    }
+    Ok(binding)
+}
+
+#[cfg(test)]
+#[test]
+fn verification_label_follows_the_grants_actual_actor_binding() {
+    use cairn_common::authorization::{AuthorityAudience, AuthorityPrincipal};
+
+    let mut principal = AuthorityPrincipal {
+        run_id: Some("run-1".into()),
+        node_uri: Some("cairn://p/demo/1/1/builder".into()),
+        ..Default::default()
+    };
+    let mut audience = AuthorityAudience::workspace("desk");
+    for lifetime in [AuthorityLifetimeKind::Turn, AuthorityLifetimeKind::Session] {
+        assert_eq!(
+            grant_verification_binding(&principal, &audience, lifetime).unwrap(),
+            "cairn://p/demo/1/1/builder in run run-1",
+        );
+    }
+    let standing = AuthorityLifetimeKind::Standing;
+    assert_eq!(
+        grant_verification_binding(&principal, &audience, standing).unwrap(),
+        "any caller in workspace desk",
+    );
+    audience.project_id = Some("demo".into());
+    principal.actor = Some(PrincipalRef::Machine {
+        device_id: "mac".into(),
+    });
+    assert_eq!(
+        grant_verification_binding(&principal, &audience, standing).unwrap(),
+        "machine mac in project demo",
+    );
 }
 
 async fn get_permission_request_record(

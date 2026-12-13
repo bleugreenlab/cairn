@@ -182,7 +182,12 @@ pub(super) async fn apply_agent_create(
     apply_fields(&mut agent, payload)?;
     validate_roundtrip(&agent)?;
 
-    let path = config_agents::save_agent(&roots, &agent, None, false)?;
+    let path = config_agents::save_agent(
+        &roots,
+        &agent,
+        None,
+        config_agents::AgentFenceGate::Unverified,
+    )?;
     cairn_core::config::commit_config_paths(
         &config_agents::agent_stage_paths(&roots, &path),
         &format!("cairn: create agent {id}"),
@@ -218,7 +223,12 @@ pub(super) async fn apply_agent_patch(
     apply_fields(&mut agent, payload)?;
     validate_roundtrip(&agent)?;
 
-    let path = config_agents::save_agent(&roots, &agent, layer.as_ref(), false)?;
+    let path = config_agents::save_agent(
+        &roots,
+        &agent,
+        layer.as_ref(),
+        config_agents::AgentFenceGate::Unverified,
+    )?;
     cairn_core::config::commit_config_paths(
         &config_agents::agent_stage_paths(&roots, &path),
         &format!("cairn: update agent {agent_id}"),
@@ -240,8 +250,13 @@ pub(super) async fn apply_agent_delete(
 ) -> Result<String, String> {
     let roots = super::scope_roots(orch, request, explicit_project).await?;
     let agent = addressed_agent(&roots, agent_id, explicit_project)?;
-    let changed = config_agents::delete_agent(&roots, agent_id, Some(&agent.origin), false)?
-        .ok_or_else(|| not_found(agent_id, explicit_project))?;
+    let changed = config_agents::delete_agent(
+        &roots,
+        agent_id,
+        Some(&agent.origin),
+        config_agents::AgentFenceGate::Unverified,
+    )?
+    .ok_or_else(|| not_found(agent_id, explicit_project))?;
     cairn_core::config::commit_config_paths(
         &config_agents::agent_stage_paths(&roots, &changed),
         &format!("cairn: delete agent {agent_id}"),

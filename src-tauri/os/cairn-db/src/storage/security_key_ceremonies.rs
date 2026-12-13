@@ -78,6 +78,7 @@ impl std::fmt::Display for CeremonyId {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CeremonyPurpose {
+    OperatorAct,
     OperatorRequest,
     EnrollmentRegistration,
     EnrollmentPossession,
@@ -88,6 +89,7 @@ pub enum CeremonyPurpose {
 impl CeremonyPurpose {
     fn as_str(self) -> &'static str {
         match self {
+            Self::OperatorAct => "operator_act",
             Self::OperatorRequest => "operator_request",
             Self::EnrollmentRegistration => "enrollment_registration",
             Self::EnrollmentPossession => "enrollment_possession",
@@ -168,6 +170,11 @@ impl SecretStoreAct {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "purpose", content = "context", rename_all = "snake_case")]
 pub enum CeremonyContext {
+    OperatorAct {
+        act_type: cairn_common::operator_act::OperatorActType,
+        version: u32,
+        command: String,
+    },
     OperatorRequest(RequestCeremony),
     EnrollmentRegistration {
         label: String,
@@ -187,6 +194,7 @@ pub enum CeremonyContext {
 impl CeremonyContext {
     pub fn purpose(&self) -> CeremonyPurpose {
         match self {
+            Self::OperatorAct { .. } => CeremonyPurpose::OperatorAct,
             Self::OperatorRequest(_) => CeremonyPurpose::OperatorRequest,
             Self::EnrollmentRegistration { .. } => CeremonyPurpose::EnrollmentRegistration,
             Self::EnrollmentPossession { .. } => CeremonyPurpose::EnrollmentPossession,
@@ -527,6 +535,36 @@ pub(super) async fn consume_for_proof_conn(
         )),
         CounterAdvance::NotActive => Err(inactive()),
     }
+}
+
+/// Spend an operator-act challenge before dispatch, with its key counter.
+pub async fn consume_operator_act(
+    db: &LocalDb,
+    scope: &SecurityKeyScope,
+    proof: &KeyProof,
+    expected: &CeremonyContext,
+) -> DbResult<()> {
+    let (scope, proof, expected) = (scope.clone(), proof.clone(), expected.clone());
+    db.exclusive(move |conn| {
+        let (scope, proof, expected) = (scope.clone(), proof.clone(), expected.clone());
+        Box::pin(async move {
+            let ceremony = consume_for_proof_conn(
+                conn,
+                &scope,
+                &proof,
+                CeremonyPurpose::OperatorAct,
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await?;
+            if ceremony.context != expected {
+                return Err(refused(
+                    "the security-key ceremony was issued for another act",
+                ));
+            }
+            Ok(())
+        })
+    })
+    .await
 }
 
 /// What the runner checked for one consumed ceremony. Never the raw credential

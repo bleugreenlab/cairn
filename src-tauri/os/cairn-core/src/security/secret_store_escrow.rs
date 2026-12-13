@@ -34,7 +34,10 @@
 
 use std::sync::Arc;
 
-use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
+use cairn_common::identity::{
+    AppearanceSnapshot, AppearanceTransport, PrincipalRef, SecretActPurpose, SignedCoverage,
+    VerificationLevel, VerificationStatus,
+};
 use cairn_db::storage::secret_store_events::{self, EscrowAct};
 use cairn_secret_store::restore::{
     open_backup, RestoreKind, RestoreOptions, RestoreRefusal, Unlock,
@@ -77,12 +80,34 @@ pub struct IssuedRecoveryCode {
     pub issuance: u64,
 }
 
-fn issuer(principal: &PrincipalRef, appearance: &AppearanceSnapshot) -> Result<IssuedBy, String> {
+fn verify_custody(
+    principal: &PrincipalRef,
+    appearance: &AppearanceSnapshot,
+    purpose: SecretActPurpose,
+    claimed: bool,
+) -> Result<(), String> {
     crate::operator_requests::validate_operator(principal, appearance)?;
-    Ok(IssuedBy {
-        principal: principal.clone(),
-        appearance: appearance.clone(),
-    })
+    let evidence = appearance.evidence();
+    let verification = &evidence.verification;
+    let coverage_matches = match verification.signed().map(|signed| signed.coverage()) {
+        None => !claimed,
+        Some(SignedCoverage::SecretAct {
+            purpose: signed_for,
+            ..
+        }) => claimed && *signed_for == purpose,
+        _ => false,
+    };
+    if evidence.transport != AppearanceTransport::AuthenticatedDesktop
+        || verification.status() != VerificationStatus::Verified
+        || !verification
+            .method()
+            .level()
+            .is_some_and(|level| level.satisfies(VerificationLevel::LocalUserVerification))
+        || !coverage_matches
+    {
+        return Err("Secret custody requires local user verification for this act".into());
+    }
+    Ok(())
 }
 
 async fn blocking<T: Send + 'static>(
@@ -142,7 +167,16 @@ async fn issue(
     appearance: &AppearanceSnapshot,
     claim: Option<&CeremonyId>,
 ) -> Result<IssuedRecoveryCode, String> {
-    let issued_by = issuer(principal, appearance)?;
+    verify_custody(
+        principal,
+        appearance,
+        SecretActPurpose::Issue,
+        claim.is_some(),
+    )?;
+    let issued_by = IssuedBy {
+        principal: principal.clone(),
+        appearance: appearance.clone(),
+    };
     let code =
         blocking(move || store.issue_recovery_code(&issued_by, replacing.as_deref())).await?;
     settle_claim(orch, claim, code.is_ok()).await;
@@ -253,12 +287,16 @@ async fn restore_claimed(
     appearance: &AppearanceSnapshot,
     claim: Option<&CeremonyId>,
 ) -> Result<RestoreReport, RestoreRefused> {
-    crate::operator_requests::validate_operator(principal, appearance).map_err(|message| {
-        RestoreRefused {
-            reason: "unattributed",
-            message,
-            needs: None,
-        }
+    verify_custody(
+        principal,
+        appearance,
+        SecretActPurpose::Restore,
+        claim.is_some(),
+    )
+    .map_err(|message| RestoreRefused {
+        reason: "unattributed",
+        message,
+        needs: None,
     })?;
     let file_name = request.file_name.clone();
     // Only a typed refusal says the store was left as it was. A restore task
@@ -408,7 +446,12 @@ async fn reset_claimed(
     appearance: &AppearanceSnapshot,
     claim: Option<&CeremonyId>,
 ) -> Result<String, String> {
-    crate::operator_requests::validate_operator(principal, appearance)?;
+    verify_custody(
+        principal,
+        appearance,
+        SecretActPurpose::Reset,
+        claim.is_some(),
+    )?;
     let orphan = blocking(move || secret_store::reset_after_key_loss(&store)).await?;
     settle_claim(orch, claim, orphan.is_ok()).await;
     let orphan = orphan?;

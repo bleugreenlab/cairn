@@ -251,6 +251,17 @@ pub(crate) async fn issue(
     context: CeremonyContext,
     client_data_hash: [u8; 32],
 ) -> Result<ActChallenge, String> {
+    issue_at(db, scope, id, context, client_data_hash, now_ms()).await
+}
+
+async fn issue_at(
+    db: &LocalDb,
+    scope: &SecurityKeyScope,
+    id: CeremonyId,
+    context: CeremonyContext,
+    client_data_hash: [u8; 32],
+    created_at_ms: i64,
+) -> Result<ActChallenge, String> {
     let active = keys::active_keys(db, scope)
         .await
         .map_err(|error| error.to_string())?;
@@ -259,7 +270,6 @@ pub(crate) async fn issue(
             "No security key is enrolled on this Mac; choose Touch ID or the Mac password".into(),
         );
     }
-    let created_at_ms = now_ms();
     let expires_at_ms = created_at_ms + CEREMONY_LIFETIME_MS;
     ceremonies::prepare(
         db,
@@ -280,6 +290,61 @@ pub(crate) async fn issue(
         allow_credentials: active.into_iter().map(|key| key.credential_id).collect(),
         expires_at_ms,
     })
+}
+
+/// Issue an operator-act challenge with the actual persisted nonce and times.
+pub async fn prepare_operator_act(
+    db: &LocalDb,
+    scope: &SecurityKeyScope,
+    command: &str,
+    encode: impl FnOnce(&CeremonyId, i64, i64) -> Result<cairn_common::operator_act::EncodedAct, String>,
+) -> Result<(ActChallenge, String), String> {
+    let id = CeremonyId::mint();
+    let now = now_ms();
+    let encoded = encode(&id, now, now + CEREMONY_LIFETIME_MS)?;
+    let context = CeremonyContext::OperatorAct {
+        act_type: encoded.act_type,
+        version: u32::from(cairn_common::operator_act::VERSION),
+        command: command.into(),
+    };
+    let challenge = issue_at(db, scope, id, context, encoded.client_data_hash(), now).await?;
+    Ok((challenge, encoded.summary))
+}
+
+/// Rebuild the issued hash from current facts, verify the assertion and
+/// spend the challenge before any handler is allowed to apply its act.
+pub async fn claim_operator_act(
+    db: &LocalDb,
+    scope: &SecurityKeyScope,
+    command: &str,
+    presented: &ActAssertion,
+    template: &AppearanceSnapshot,
+    encode: impl FnOnce(&CeremonyId, i64, i64) -> Result<cairn_common::operator_act::EncodedAct, String>,
+) -> Result<AppearanceSnapshot, Refusal> {
+    desktop_template(template).map_err(Refusal::Refused)?;
+    let id = CeremonyId::parse(&presented.ceremony_id)
+        .ok_or_else(|| Refusal::Refused("That is not a security-key ceremony".into()))?;
+    let ceremony = open_ceremony(db, scope, &id, CeremonyPurpose::OperatorAct).await?;
+    let encoded = encode(&id, ceremony.created_at_ms, ceremony.expires_at_ms);
+    let matches = encoded.is_ok_and(|encoded| {
+        ceremony.context
+            == (CeremonyContext::OperatorAct {
+                act_type: encoded.act_type,
+                version: u32::from(cairn_common::operator_act::VERSION),
+                command: command.into(),
+            })
+            && ceremony.client_data_hash == encoded.client_data_hash()
+    });
+    if !matches {
+        burn(db, scope, &id, Burn::Changed).await;
+        return Err(Refusal::Changed);
+    }
+
+    let verified = verify_ceremony(db, scope, id, &ceremony, presented, template).await?;
+    ceremonies::consume_operator_act(db, scope, &verified.proof, &ceremony.context)
+        .await
+        .map_err(|error| Refusal::Refused(error.to_string()))?;
+    Ok(verified.appearance)
 }
 
 /// A verified, not yet consumed, key assertion for one act.
@@ -432,6 +497,12 @@ pub(crate) async fn verify_issued(
 /// another's. Enrollment ceremonies sign no act.
 fn coverage(context: &CeremonyContext) -> Option<SignedCoverage> {
     match context {
+        CeremonyContext::OperatorAct {
+            act_type, version, ..
+        } => Some(SignedCoverage::OperatorAct {
+            act_type: *act_type,
+            version: *version,
+        }),
         CeremonyContext::OperatorRequest(request) => Some(request.coverage),
         CeremonyContext::SecretSlotSupply(slot) => Some(slot.request.coverage),
         CeremonyContext::SecretStore(act) => Some(SignedCoverage::SecretAct {
@@ -544,6 +615,10 @@ pub async fn abandon(db: &LocalDb, scope: &SecurityKeyScope, id: &CeremonyId) {
         log::warn!("an unsettled security-key ceremony could not be ended: {error}");
     }
 }
+
+#[cfg(any(test, feature = "test-utils"))]
+#[path = "security_key_acts/test_authenticator.rs"]
+pub mod test_authenticator;
 
 #[cfg(test)]
 #[path = "security_key_acts/tests.rs"]

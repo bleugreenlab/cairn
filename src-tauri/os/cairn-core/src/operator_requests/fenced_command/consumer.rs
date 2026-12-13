@@ -2767,7 +2767,10 @@ mod tests {
                 {
                     let source = std::fs::read_to_string(&path).unwrap();
                     if source.contains("submit_operator_act")
-                        || source.contains("OperatorAct {")
+                        || source
+                            .replace("CeremonyContext::OperatorAct {", "")
+                            .replace("SignedCoverage::OperatorAct {", "")
+                            .contains("OperatorAct {")
                         || source.contains(unsandboxed)
                     {
                         offenders.push(path);

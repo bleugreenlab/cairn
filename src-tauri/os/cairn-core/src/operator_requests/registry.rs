@@ -27,14 +27,14 @@ pub const REGISTERED_KINDS: &[&str] = &[
     "search_upgrade",
 ];
 
-pub use cairn_common::requests::AcceptancePolicy;
+use cairn_common::identity::VerificationLevel;
 
 #[derive(Debug, Clone, Copy)]
 pub struct KindDefinition {
     pub name: &'static str,
     pub actor: &'static str,
     pub dependency: &'static str,
-    pub acceptance_policy: AcceptancePolicy,
+    pub verification_floor: VerificationLevel,
 }
 
 pub const DEFINITIONS: &[KindDefinition] = &[
@@ -42,44 +42,44 @@ pub const DEFINITIONS: &[KindDefinition] = &[
         name: "rebuild",
         actor: "devops.rebuild",
         dependency: "the macOS rebuild consumer, which only a macOS runner registers",
-        acceptance_policy: RequestKind::Rebuild.acceptance_policy(),
+        verification_floor: RequestKind::Rebuild.verification_floor(),
     },
     KindDefinition {
         name: "lift_drain",
         actor: "execution.fleet",
         dependency: "cairn/6383 execution-owned generation-attributed FleetConfig drain adapter",
-        acceptance_policy: RequestKind::LiftDrain.acceptance_policy(),
+        verification_floor: RequestKind::LiftDrain.verification_floor(),
     },
     KindDefinition {
         name: "fenced_command",
         actor: super::fenced_command::ACTOR,
         dependency:
             "the fenced_command consumer, which dispatches through the fleet's operator-act path",
-        acceptance_policy: RequestKind::FencedCommand.acceptance_policy(),
+        verification_floor: RequestKind::FencedCommand.verification_floor(),
     },
     KindDefinition {
         name: "secret_slot",
         actor: super::secret_slot::ACTOR,
         dependency: "the secret_slot component, which publishes the card and answers it by supply",
-        acceptance_policy: RequestKind::SecretSlot.acceptance_policy(),
+        verification_floor: RequestKind::SecretSlot.verification_floor(),
     },
     KindDefinition {
         name: "upstream_contribution",
         actor: super::upstream_contribution::ACTOR,
         dependency: "the upstream_contribution consumer, which adopts a fork PR's tip and fast-forwards its head branch on origin",
-        acceptance_policy: RequestKind::UpstreamContribution.acceptance_policy(),
+        verification_floor: RequestKind::UpstreamContribution.verification_floor(),
     },
     KindDefinition {
         name: "create_thread",
         actor: super::create_thread::ACTOR,
         dependency: "the create_thread consumer, which births the accepted thread",
-        acceptance_policy: RequestKind::CreateThread.acceptance_policy(),
+        verification_floor: RequestKind::CreateThread.verification_floor(),
     },
     KindDefinition {
         name: "search_upgrade",
         actor: super::search_upgrade::ACTOR,
         dependency: "the search_upgrade consumer, which every runner registers and which rebuilds the search index in process",
-        acceptance_policy: RequestKind::SearchUpgrade.acceptance_policy(),
+        verification_floor: RequestKind::SearchUpgrade.verification_floor(),
     },
 ];
 
