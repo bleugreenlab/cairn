@@ -11,7 +11,7 @@ use cairn_db::storage::events::history::{
 };
 use cairn_db::storage::message_replacements::{
     active_layout, derived_item_id, effects_notice_event, effects_notice_id, installed_history,
-    installed_revision, retained_carrier_items,
+    installed_revision, retained_carrier_items, ActiveLayout, HistoryReplacement, JournalRejected,
 };
 use cairn_db::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_db::turso::{params, Row, Value};
@@ -119,7 +119,17 @@ pub struct JobTranscriptWindow {
     /// of a split carrier are shown at the original message's slot. Every other
     /// row's position is `(runOrdinals[runId], sequence, item 0)`.
     pub logical_positions: std::collections::HashMap<String, LogicalPosition>,
+    /// Set when the job's replacement journal cannot be applied to its rows.
+    /// The window then shows physical history, every message as originally
+    /// sent, and this line tells the reader so. Context assembly still refuses
+    /// such a journal; only display degrades.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history_notice: Option<String>,
 }
+
+/// What the transcript says when it shows physical history in place of a
+/// journal it could not apply.
+pub const HISTORY_FALLBACK_NOTICE: &str = "An edit to a message in this thread could not be applied, so this view shows every message as it was originally sent.";
 
 /// A row's place in the active transcript: a physical slot, then `item` among
 /// the rows that slot hosts. Pages never split a slot's rows.
@@ -186,7 +196,14 @@ async fn read_job_transcript_window(
     };
     let job_runs = load_job_run_ordinals(db, job_id).await?;
     let mut reader = HistoryReader::new(db);
-    let history = resolve_active_history(db, &mut reader, job_id, &job_runs).await?;
+    let (history, history_notice) =
+        match resolve_active_history(db, &mut reader, job_id, &job_runs).await? {
+            Ok(history) => (history, None),
+            Err(rejected) => (
+                physical_history(db, job_id, &rejected).await?,
+                Some(HISTORY_FALLBACK_NOTICE.to_string()),
+            ),
+        };
     let Some(session_id) = resolve_job_transcript_session(db, job_id.to_string()).await? else {
         // A node that has never opened a session has an empty transcript, not an
         // error; echo the cursor so the caller holds position.
@@ -198,6 +215,7 @@ async fn read_job_transcript_window(
             streaming: None,
             history_revision: history.revision,
             logical_positions: std::collections::HashMap::new(),
+            history_notice,
         });
     };
 
@@ -266,7 +284,25 @@ async fn read_job_transcript_window(
         streaming,
         history_revision: history.revision,
         logical_positions,
+        history_notice,
     })
+}
+
+/// Physical history at the job's installed revision, for a display reader whose
+/// journal was refused. The revision is the installed one, so the read-retry
+/// check and the caller's revision comparisons agree with every other read.
+async fn physical_history(
+    db: &LocalDb,
+    job_id: &str,
+    rejected: &JournalRejected,
+) -> Result<ActiveWindowHistory, CairnError> {
+    log::warn!(
+        "job {job_id} transcript shows physical history: replacement journal refused: {rejected}"
+    );
+    let revision = installed_revision(db, job_id)
+        .await
+        .map_err(CairnError::from)?;
+    Ok(ActiveWindowHistory::physical(revision))
 }
 
 /// Where `event_id` sits in this job's active transcript, in the coordinates a
@@ -282,7 +318,10 @@ pub async fn locate_job_event(
 ) -> Result<Option<TranscriptPosition>, CairnError> {
     let job_runs = load_job_run_ordinals(db, job_id).await?;
     let mut reader = HistoryReader::new(db);
-    let history = resolve_active_history(db, &mut reader, job_id, &job_runs).await?;
+    let history = match resolve_active_history(db, &mut reader, job_id, &job_runs).await? {
+        Ok(history) => history,
+        Err(rejected) => physical_history(db, job_id, &rejected).await?,
+    };
     if let Some(slot) = history.slot_showing(event_id) {
         return Ok(Some(slot.position));
     }
@@ -309,9 +348,10 @@ pub async fn locate_job_event(
 /// windowed reader. Applying it to any page yields that page of
 /// `message_replacements::project_events` over the whole history: the same
 /// hidden suffix (including late rows of an abandoned run), and each corrected
-/// message at its original slot. It fails closed wherever that projection
-/// would: a journal naming a correction, cut or abandoned row the job does not
-/// hold never hides anything silently.
+/// message at its original slot. It never hides anything silently: a journal
+/// naming a correction, cut or abandoned row the job does not hold, or a suffix
+/// that does not follow its cut, is refused, and the window reader then shows
+/// [`ActiveWindowHistory::physical`] history with a notice instead.
 #[derive(Default)]
 struct ActiveWindowHistory {
     revision: i64,
@@ -342,6 +382,14 @@ struct PlacedNotice {
 }
 
 impl ActiveWindowHistory {
+    /// Every physical row as stored: nothing hidden and no slot relocated.
+    fn physical(revision: i64) -> Self {
+        Self {
+            revision,
+            ..Self::default()
+        }
+    }
+
     fn hides_at(&self, event_id: &str, run_id: &str, sequence: i64) -> bool {
         self.hidden.contains(event_id)
             || self
@@ -465,19 +513,26 @@ async fn fetch_event(
         })
 }
 
+/// The job's journal resolved for a windowed reader. A journal the job's rows
+/// refute is `Ok(Err(_))`, for the caller to fall back on; a failed read stays
+/// an error, so a transient fault never silently shows unedited history.
 async fn resolve_active_history(
     db: &LocalDb,
     reader: &mut HistoryReader<'_>,
     job_id: &str,
     job_runs: &[JobRun],
-) -> Result<ActiveWindowHistory, CairnError> {
+) -> Result<Result<ActiveWindowHistory, JournalRejected>, CairnError> {
     let replacements = installed_history(db, job_id)
         .await
         .map_err(CairnError::from)?;
     if replacements.is_empty() {
-        return Ok(ActiveWindowHistory::default());
+        return Ok(Ok(ActiveWindowHistory::default()));
     }
-    let layout = active_layout(&replacements).map_err(CairnError::from)?;
+    let layout = match active_layout(&replacements) {
+        Ok(layout) => layout,
+        Err(DbError::Row(reason)) => return Ok(Err(JournalRejected::new(None, reason))),
+        Err(error) => return Err(CairnError::from(error)),
+    };
     let wanted: HashSet<String> = replacements
         .iter()
         .flat_map(|change| {
@@ -493,12 +548,26 @@ async fn resolve_active_history(
         })
         .collect();
     let located = locate_job_events(db, reader, job_runs, wanted).await?;
-    let absent = || {
-        CairnError::from(DbError::Row(
-            "replacement history names an event this job does not hold".into(),
-        ))
-    };
-    let place = |event_id: &str| -> Result<(&str, TranscriptPosition), CairnError> {
+    Ok(place_journal(&replacements, layout, &located, job_runs))
+}
+
+/// Place a structurally valid layout on the job's rows, refusing a journal the
+/// rows contradict.
+fn place_journal(
+    replacements: &[HistoryReplacement],
+    layout: ActiveLayout,
+    located: &std::collections::HashMap<String, (String, i64)>,
+    job_runs: &[JobRun],
+) -> Result<ActiveWindowHistory, JournalRejected> {
+    let place = |operation_id: Option<&str>,
+                 event_id: &str|
+     -> Result<(String, TranscriptPosition), JournalRejected> {
+        let absent = || {
+            JournalRejected::new(
+                operation_id,
+                format!("replacement history names {event_id}, which this job does not hold"),
+            )
+        };
         let (run_id, sequence) = located.get(event_id).ok_or_else(absent)?;
         let ordinal = job_runs
             .iter()
@@ -506,7 +575,7 @@ async fn resolve_active_history(
             .map(|run| run.ordinal)
             .ok_or_else(absent)?;
         Ok((
-            run_id.as_str(),
+            run_id.clone(),
             TranscriptPosition {
                 run_seq: ordinal,
                 sequence: *sequence,
@@ -519,25 +588,28 @@ async fn resolve_active_history(
     // The explicit suffix may begin earlier, at the context boundary.
     let mut abandoned_from: std::collections::HashMap<String, i64> =
         std::collections::HashMap::new();
-    for change in &replacements {
-        let (_, cut) = place(&change.cut_event_id)?;
-        let (_, context) = place(&change.context_event_id)?;
+    for change in replacements {
+        let operation = Some(change.operation_id.as_str());
+        let (_, cut) = place(operation, &change.cut_event_id)?;
+        let (_, context) = place(operation, &change.context_event_id)?;
         if context > cut
             || !change
                 .abandoned_event_ids
                 .iter()
                 .any(|id| id == &change.context_event_id)
         {
-            return Err(CairnError::from(DbError::Row(
-                "replacement context boundary is absent or after its cut".into(),
-            )));
+            return Err(JournalRejected::new(
+                operation,
+                "replacement context boundary is absent or after its cut",
+            ));
         }
         for event_id in &change.abandoned_event_ids {
-            let (run_id, position) = place(event_id)?;
+            let (run_id, position) = place(operation, event_id)?;
             if position < context {
-                return Err(CairnError::from(DbError::Row(
-                    "replacement suffix does not match its exclusive cut".into(),
-                )));
+                return Err(JournalRejected::new(
+                    operation,
+                    format!("replacement suffix names {event_id}, which sits before its context boundary"),
+                ));
             }
             // Rows of a run older than the cut's sit before the cut, so only
             // their explicit ids are abandoned.
@@ -547,7 +619,7 @@ async fn resolve_active_history(
                 std::cmp::Ordering::Greater => i64::MIN,
             };
             abandoned_from
-                .entry(run_id.to_string())
+                .entry(run_id)
                 .and_modify(|current| *current = (*current).min(from))
                 .or_insert(from);
         }
@@ -562,44 +634,48 @@ async fn resolve_active_history(
         })
         .collect();
     for event_id in &layout.replacement_event_ids {
-        place(event_id)?;
+        place(None, event_id)?;
     }
 
     let mut slots = Vec::with_capacity(layout.slots.len());
     for slot in &layout.slots {
-        let (slot_run_id, position) = place(&slot.slot_event_id)?;
+        let (slot_run_id, position) = place(None, &slot.slot_event_id)?;
         let corrected = match &slot.corrected_event_id {
             Some(event_id) => {
-                let (run_id, at) = place(event_id)?;
+                let (run_id, at) = place(None, event_id)?;
                 // A correction is stored in a fresh run. One inside an abandoned
                 // run's tail would take its own reply down with the suffix.
                 if abandoned_from
-                    .get(run_id)
+                    .get(&run_id)
                     .is_some_and(|from| at.sequence >= *from)
                 {
-                    return Err(CairnError::from(DbError::Row(
-                        "replacement shares a run with its abandoned suffix".into(),
-                    )));
+                    return Err(JournalRejected::new(
+                        None,
+                        format!("correction {event_id} shares a run with an abandoned suffix"),
+                    ));
                 }
-                Some((event_id.clone(), run_id.to_string()))
+                Some((event_id.clone(), run_id))
             }
             None => None,
         };
         let mut notices = Vec::with_capacity(slot.effects_notices.len());
         for (operation_id, text) in &slot.effects_notices {
-            let event_id = correction_of
-                .get(operation_id.as_str())
-                .ok_or_else(absent)?;
-            let (run_id, _) = place(event_id)?;
+            let event_id = correction_of.get(operation_id.as_str()).ok_or_else(|| {
+                JournalRejected::new(
+                    Some(operation_id),
+                    "an effects notice names no installed correction",
+                )
+            })?;
+            let (run_id, _) = place(Some(operation_id), event_id)?;
             notices.push(PlacedNotice {
                 operation_id: operation_id.clone(),
                 text: text.clone(),
-                corrected: (event_id.to_string(), run_id.to_string()),
+                corrected: (event_id.to_string(), run_id),
             });
         }
         slots.push(PlacedSlot {
             position,
-            slot_run_id: slot_run_id.to_string(),
+            slot_run_id,
             slot_event_id: slot.slot_event_id.clone(),
             retained_items: slot.retained_items,
             notices,
@@ -3941,6 +4017,15 @@ mod tests {
     }
 
     async fn install_replacement(db: &LocalDb, cut_item_ordinal: i64, corrected: &str) {
+        install_replacement_with(db, cut_item_ordinal, corrected, r#"["A-ans","B","B-ans"]"#).await;
+    }
+
+    async fn install_replacement_with(
+        db: &LocalDb,
+        cut_item_ordinal: i64,
+        corrected: &str,
+        suffix: &str,
+    ) {
         db.execute(
             "INSERT INTO message_replacements
              (id,job_id,idempotency_key,request_payload,expected_history_revision,send_generation,
@@ -3949,9 +4034,9 @@ mod tests {
               new_turn_id,new_run_id,replacement_event_id,installed_revision,created_at,
               context_cut_event_id,effects_notice)
              VALUES ('op-1','job-1','key','{}',0,0,'delivery',0,'turn','sess-1','{}',
-                     'B',?1,'[\"A-ans\",\"B\",\"B-ans\"]','{}','installed','sess-2','turn-2',
+                     'B',?1,?3,'{}','installed','sess-2','turn-2',
                      'run-2',?2,1,3,'A-ans','EFFECTS_NOTICE')",
-            params![cut_item_ordinal, corrected],
+            params![cut_item_ordinal, corrected, suffix],
         )
         .await
         .unwrap();
@@ -4068,20 +4153,81 @@ mod tests {
         assert_eq!(delta.logical_positions["C"], slot(2));
     }
 
-    /// A journal whose correction is not stored must not hide the suffix it
-    /// names: every read fails instead.
+    /// A journal the job's rows refute never hides anything silently and never
+    /// makes the transcript unreadable: every window shows physical history at
+    /// the installed revision, and says so. One case names a correction that
+    /// was never stored; the other abandons a row before its context boundary,
+    /// as an edit after an opening session boundary stamped late once did.
     #[tokio::test]
-    async fn a_journal_naming_an_absent_correction_fails_closed() {
-        let db = cairn_db::storage::migrated_test_db("transcript-absent-correction.db").await;
+    async fn a_refuted_journal_shows_physical_history_with_a_notice() {
+        for (case, corrected, suffix) in [
+            (
+                "absent-correction",
+                "never-written",
+                r#"["A-ans","B","B-ans"]"#,
+            ),
+            ("before-context", "C", r#"["A","A-ans","B","B-ans"]"#),
+        ] {
+            let db =
+                cairn_db::storage::migrated_test_db(&format!("transcript-refuted-{case}.db")).await;
+            seed_replaced_history(&db).await;
+            let before = page(&db, TranscriptWindow::Tail { limit: 500 }).await;
+            assert_eq!(before.history_notice, None, "{case}");
+            let physical: Vec<String> = window_ids(&before)
+                .iter()
+                .map(|id| id.to_string())
+                .collect();
+
+            install_replacement_with(&db, 1, corrected, suffix).await;
+            let tail = page(&db, TranscriptWindow::Tail { limit: 500 }).await;
+            assert_eq!(window_ids(&tail), physical, "{case}");
+            assert_eq!(tail.history_revision, 1, "{case}");
+            assert_eq!(
+                tail.history_notice.as_deref(),
+                Some(HISTORY_FALLBACK_NOTICE),
+                "{case}"
+            );
+            assert!(tail.logical_positions.is_empty(), "{case}");
+
+            let older = page(
+                &db,
+                TranscriptWindow::Before {
+                    position: position(2, 1),
+                    limit: 500,
+                },
+            )
+            .await;
+            assert_eq!(older.history_revision, 1, "{case}");
+            assert!(older.history_notice.is_some(), "{case}");
+            assert_eq!(
+                window_ids(&older),
+                vec!["A", "A-ans", "B", "B-ans"],
+                "{case}"
+            );
+
+            let delta = page(&db, TranscriptWindow::After { rowid: 0 }).await;
+            assert_eq!(delta.history_revision, 1, "{case}");
+            assert_eq!(window_ids(&delta), vec!["C", "C-ans"], "{case}");
+
+            for (event, expected) in [("A", position(1, 1)), ("B", position(1, 3))] {
+                assert_eq!(
+                    locate_job_event(&db, "job-1", event).await.unwrap(),
+                    Some(expected),
+                    "{case} {event}"
+                );
+            }
+        }
+    }
+
+    /// A journal that cannot be read is a failed read, not a refuted journal:
+    /// the transcript errors rather than silently showing unedited history.
+    #[tokio::test]
+    async fn an_unreadable_journal_still_fails_the_read() {
+        let db = cairn_db::storage::migrated_test_db("transcript-unreadable-journal.db").await;
         seed_replaced_history(&db).await;
-        install_replacement(&db, 0, "never-written").await;
+        install_replacement_with(&db, 1, "C", "not a suffix").await;
         assert!(
             list_job_transcript_window(&db, "job-1", TranscriptWindow::Tail { limit: 500 })
-                .await
-                .is_err()
-        );
-        assert!(
-            list_job_transcript_window(&db, "job-1", TranscriptWindow::After { rowid: 0 })
                 .await
                 .is_err()
         );

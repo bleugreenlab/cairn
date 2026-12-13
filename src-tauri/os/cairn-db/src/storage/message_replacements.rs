@@ -45,6 +45,36 @@ pub struct HistoryReplacement {
     pub effects_notice: Option<String>,
 }
 
+/// An installed journal whose shape contradicts the history it names: an
+/// unsupported revision sequence, an absent cut, context or correction, or a
+/// suffix that does not follow its exclusive cut. Distinct from a failed read,
+/// so a display reader can fall back to physical history while context
+/// assembly still refuses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalRejected {
+    /// The operation whose row was refused, when one row is to blame.
+    pub operation_id: Option<String>,
+    pub reason: String,
+}
+
+impl JournalRejected {
+    pub fn new(operation_id: Option<&str>, reason: impl Into<String>) -> Self {
+        Self {
+            operation_id: operation_id.map(str::to_string),
+            reason: reason.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for JournalRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.operation_id {
+            Some(operation_id) => write!(f, "{} (operation {operation_id})", self.reason),
+            None => f.write_str(&self.reason),
+        }
+    }
+}
+
 const INSTALLED_HISTORY: &str = "SELECT id, installed_revision, cut_event_id, cut_item_ordinal,
         abandoned_event_ids, replacement_event_id,
         COALESCE(context_cut_event_id, cut_event_id), effects_notice

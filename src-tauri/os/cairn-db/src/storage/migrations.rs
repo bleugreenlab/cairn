@@ -6290,4 +6290,96 @@ mod publication_triggers_migration_tests {
             );
         }
     }
+
+    /// The repair narrows exactly the one installed suffix that named its
+    /// run's opening boundary, leaves every other row alone, and leaves
+    /// installed metadata immutable afterwards.
+    #[tokio::test]
+    async fn reseed_boundary_edit_repair_narrows_only_its_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("reseed-boundary.turso.db"))
+            .await
+            .unwrap();
+        let name = "repair_reseed_boundary_edit";
+        let before: Vec<_> = TURSO_MIGRATIONS
+            .iter()
+            .take_while(|migration| migration.name() != name)
+            .copied()
+            .collect();
+        let migration = *TURSO_MIGRATIONS
+            .iter()
+            .find(|migration| migration.name() == name)
+            .unwrap();
+        MigrationRunner::new(before).run(&db).await.unwrap();
+        const MESSAGE: &str = "f60b06d8-1a92-4935-bd30-d7a1990f2811";
+        const BOUNDARY: &str = "5682dcf0-b018-493f-8adc-54bfd090ea8a";
+        let bad_suffix = format!("[\"{MESSAGE}\",\"{BOUNDARY}\"]");
+        db.execute_script(
+            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES('p','default','P','p','/tmp/p',1,1);
+             INSERT INTO jobs(id, project_id, status, created_at, updated_at)
+               VALUES('j','p','running',1,1);",
+        )
+        .await
+        .unwrap();
+        for (id, key, revision, suffix) in [
+            (
+                "aadb8909-f0bb-4319-86a1-3125f58f0e64",
+                "k1",
+                1,
+                bad_suffix.as_str(),
+            ),
+            ("other", "k2", 2, bad_suffix.as_str()),
+        ] {
+            db.execute(
+                "INSERT INTO message_replacements
+                 (id,job_id,idempotency_key,request_payload,expected_history_revision,send_generation,
+                  target_delivery_id,target_revision,captured_turn_id,old_session_id,replacement_payload,
+                  cut_event_id,cut_item_ordinal,abandoned_event_ids,continuation,stage,new_session_id,
+                  new_turn_id,new_run_id,replacement_event_id,installed_revision,created_at)
+                 VALUES (?1,'j',?2,'{}',0,0,'delivery',0,'turn','s','{}',?3,0,?4,'{}','installed',
+                         ?2,?2,?2,?2,?5,1)",
+                crate::turso::params![id, key, MESSAGE, suffix, revision],
+            )
+            .await
+            .unwrap();
+        }
+        MigrationRunner::new(vec![migration])
+            .run(&db)
+            .await
+            .unwrap();
+
+        let suffixes = db
+            .query_all(
+                "SELECT id, abandoned_event_ids FROM message_replacements ORDER BY installed_revision",
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            suffixes,
+            vec![
+                (
+                    "aadb8909-f0bb-4319-86a1-3125f58f0e64".to_string(),
+                    format!("[\"{MESSAGE}\"]")
+                ),
+                ("other".to_string(), bad_suffix.clone()),
+            ]
+        );
+        let refused = db
+            .execute(
+                "UPDATE message_replacements SET abandoned_event_ids = '[]'
+                 WHERE id = 'aadb8909-f0bb-4319-86a1-3125f58f0e64'",
+                (),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("replacement terminal metadata is immutable"),
+            "{refused}"
+        );
+    }
 }
