@@ -1386,18 +1386,12 @@ fn build_output_artifact_section(
     section
 }
 
-/// The standing-node framing: the exact mirror of the output-artifact section.
-/// A node whose recipe gives it no terminal contract and no downstream action
-/// never finishes — it settles idle at clean turn-end and keeps taking wakes — so
-/// it needs to be told that ending a turn is the normal move, not a failure to
-/// deliver. Emitted only when [`resolve_is_long_running`] holds, which by
-/// construction excludes every node that has an output contract.
 /// The stewardship block for a node of an execution that stewards an existing
 /// upstream PR: the PR, the tip its branch starts at (once the operator has
-/// adopted it), the base it merges, that it never opens a PR, and, for the
-/// node that ends the round, that the round ends by filing the `update` act
-/// after the review that follows it has passed, and, for that review, where to
-/// send its verdict.
+/// adopted it), the base it merges, and that it never opens a PR. The node that
+/// ends the round is told it files the `update` act only once the latest review
+/// verdict approves its head, which Cairn enforces; the review is told its
+/// verdict is the round's review record and reaches the builder through Cairn.
 fn build_contribution_section(
     target: &crate::models::ContributionTarget,
     adopted_tip: Option<&str>,
@@ -1427,25 +1421,24 @@ fn build_contribution_section(
                 section.push_str(
                     " Each round is reviewed before it is published: when the round's work is \
                      done, end your turn so the review that follows you reads your branch, and \
-                     address what it reports. The reviewer messages you either way; after fixing \
-                     findings, reply to its message so it reviews again. File `update` only \
-                     after the review passes.",
+                     address what it reports. Cairn delivers each review verdict to you; after \
+                     fixing findings, reply to the reviewer's message so it reviews again (that \
+                     message is what starts a review round). File `update` only when the latest \
+                     verdict approves your current head: Cairn refuses it otherwise, and any \
+                     commit after the approval needs another review round unless only a \
+                     proven-unchanged base replay moved the head. If review has reached its round \
+                     limit, the refusal says to ask the issue's filer.",
                 );
             }
             true
         }
-        ContributionRole::Reviews { builder_uri } => {
-            let builder = builder_uri
-                .as_deref()
-                .map(|uri| format!("`{uri}`"))
-                .unwrap_or_else(|| "the builder's node URI".to_string());
-            section.push_str(&format!(
-                " You review this round before the operator is asked to publish it. There is no \
-                 Cairn PR or merge request for it, so nothing else tells the builder your result: \
-                 send your verdict as a direct message to the builder's node, {builder}, whether \
-                 it is findings or a pass, and never only to the issue. The builder files the \
-                 `update` request only after your pass."
-            ));
+        ContributionRole::Reviews => {
+            section.push_str(
+                " You review this round before the operator is asked to publish it. The round \
+                 has no PR: your verdict (`cairn:~/verdict`) is its review record, and Cairn \
+                 delivers it to the builder. The operator is asked to push only a head the latest \
+                 verdict approves.",
+            );
             false
         }
         ContributionRole::Other => false,
@@ -1471,11 +1464,8 @@ enum ContributionRole {
     EndsRound {
         reviewed: bool,
     },
-    /// A node the round-ender's control output fires (the review), and the
-    /// round-ender's node URI when it resolves.
-    Reviews {
-        builder_uri: Option<String>,
-    },
+    /// A node the round-ender's control output fires (the review).
+    Reviews,
     Other,
 }
 
@@ -1521,35 +1511,20 @@ fn resolve_contribution_section(
                     .filter(control)
                     .any(|edge| edge.source_node_id == node_id),
             }
-        } else if let Some(ender) = snapshot
+        } else if snapshot
             .recipe
             .edges
             .iter()
             .filter(control)
             .filter(|edge| edge.target_node_id == node_id)
-            .map(|edge| edge.source_node_id.as_str())
-            .find(|source| {
-                crate::execution::branch_target::ends_contribution_round(&snapshot, source)
+            .any(|edge| {
+                crate::execution::branch_target::ends_contribution_round(
+                    &snapshot,
+                    &edge.source_node_id,
+                )
             })
         {
-            let builder_job = db
-                .query_opt_text(
-                    "SELECT id FROM jobs
-                     WHERE execution_id = ?1 AND recipe_node_id = ?2
-                       AND parent_job_id IS NULL AND status <> 'cancelled'
-                     ORDER BY created_at DESC LIMIT 1",
-                    (execution_id.clone(), ender.to_string()),
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            let builder_uri = match builder_job {
-                Some(job_id) => crate::jobs::queries::home_uri_for_job(&db, &job_id)
-                    .await
-                    .ok()
-                    .flatten(),
-                None => None,
-            };
-            ContributionRole::Reviews { builder_uri }
+            ContributionRole::Reviews
         } else {
             ContributionRole::Other
         };
@@ -1568,6 +1543,12 @@ fn resolve_contribution_section(
     .flatten()
 }
 
+/// The standing-node framing: the exact mirror of the output-artifact section.
+/// A node whose recipe gives it no terminal contract and no downstream action
+/// never finishes — it settles idle at clean turn-end and keeps taking wakes — so
+/// it needs to be told that ending a turn is the normal move, not a failure to
+/// deliver. Emitted only when [`resolve_is_long_running`] holds, which by
+/// construction excludes every node that has an output contract.
 fn build_standing_node_section() -> String {
     "## Standing node\n\nThis node has no output artifact and never writes one — your recipe gives you no terminal contract, so there is nothing whose delivery would end the run. When a turn has nothing left to add, end it: the node settles idle and wakes again when something it is watching changes. The mission ends when the user closes the issue, not when you decide the work is done.".to_string()
 }
@@ -3939,7 +3920,9 @@ mod tests {
             "`main@upstream`",
             "Never open a PR",
             "act `update`",
-            "only after the review passes",
+            "only when the latest verdict approves your current head",
+            "Cairn refuses it otherwise",
+            "ask the issue's filer",
         ] {
             assert!(builder.contains(expected), "{expected}: {builder}");
         }
@@ -3949,28 +3932,22 @@ mod tests {
             &ContributionRole::EndsRound { reviewed: false },
         );
         assert!(unreviewed.contains("act `update`"), "{unreviewed}");
-        assert!(!unreviewed.contains("review passes"), "{unreviewed}");
+        assert!(!unreviewed.contains("latest verdict"), "{unreviewed}");
         let planner = build_contribution_section(&target, None, &ContributionRole::Other);
         assert!(planner.contains("Never open a PR"), "{planner}");
         assert!(!planner.contains("act `update`"), "{planner}");
 
-        // The review of a round has no PR to wake the builder, so it is told to
-        // send its verdict, a pass included, to the builder's node itself.
-        let review = build_contribution_section(
-            &target,
-            None,
-            &ContributionRole::Reviews {
-                builder_uri: Some("cairn://p/cairn/7/1/builder".into()),
-            },
-        );
+        // The review's verdict is the round's record and Cairn delivers it, so
+        // the reviewer is never told to message the builder itself.
+        let review = build_contribution_section(&target, None, &ContributionRole::Reviews);
         for expected in [
-            "no Cairn PR or merge request",
-            "`cairn://p/cairn/7/1/builder`",
-            "or a pass",
-            "never only to the issue",
+            "`cairn:~/verdict`",
+            "Cairn delivers it to the builder",
+            "only a head the latest verdict approves",
         ] {
             assert!(review.contains(expected), "{expected}: {review}");
         }
+        assert!(!review.contains("direct message"), "{review}");
         assert!(!review.contains("act `update`"), "{review}");
     }
 

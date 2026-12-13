@@ -830,6 +830,7 @@ pub async fn write_artifact_change(
         report_handoff,
         written_by_job_id.as_deref(),
         resume_gate,
+        defer_pr_sync,
     )
     .await
     {
@@ -1845,6 +1846,76 @@ async fn writing_agent_job(orch: &Orchestrator, request: &McpCallbackRequest) ->
         .map(|agent| agent.job_id)
 }
 
+/// The project store lock a review verdict's write holds from resolving the
+/// head it is stamped with until its row is inserted, so no bookmark move lands
+/// between the two. `None` when the job has no local project repository, where
+/// head resolution refuses the write anyway.
+async fn verdict_store_lock(
+    orch: &Orchestrator,
+    db: &crate::storage::LocalDb,
+    job_id: &str,
+) -> Result<Option<crate::orchestrator::JjStoreGuard>, String> {
+    let project_id = db
+        .query_opt_text(
+            "SELECT project_id FROM jobs WHERE id = ?1",
+            (job_id.to_string(),),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(project_id) = project_id else {
+        return Ok(None);
+    };
+    let repository = crate::projects::crud::resolve_local_repo_path_and_key(&orch.db, &project_id)
+        .await
+        .ok()
+        .and_then(|(path, _)| path)
+        .filter(|path| !path.trim().is_empty());
+    let Some(repository) = repository else {
+        return Ok(None);
+    };
+    let store = crate::jj::project_store_dir(&orch.config_dir, std::path::Path::new(&repository));
+    crate::mcp::vcs::acquire_store_lock(
+        orch,
+        Some(&store),
+        crate::orchestrator::StoreLockClass::Foreground,
+        "review verdict write",
+        crate::mcp::vcs::STORE_LOCK_TIMEOUT,
+    )
+    .await
+    .map_err(|busy| format!("The verdict was not recorded: {busy}"))
+}
+
+/// A parking point between a review verdict's head resolution and its insert,
+/// for a test to move a bookmark in exactly that window.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod verdict_pause {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, Mutex};
+    use tokio::sync::Notify;
+
+    type Pause = (Arc<Notify>, Arc<Notify>);
+    static PAUSES: LazyLock<Mutex<HashMap<String, Pause>>> = LazyLock::new(Default::default);
+
+    /// Park the next verdict write of `job_id` once its head is resolved.
+    /// Returns `(reached, resume)`.
+    pub fn after_head(job_id: &str) -> Pause {
+        let pause = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        PAUSES
+            .lock()
+            .unwrap()
+            .insert(job_id.to_string(), pause.clone());
+        pause
+    }
+
+    pub(super) async fn reached(job_id: &str) {
+        let pause = PAUSES.lock().unwrap().remove(job_id);
+        if let Some((reached, resume)) = pause {
+            reached.notify_one();
+            resume.notified().await;
+        }
+    }
+}
+
 /// Store the next version of `(job_id, output_name)`. `written_by_job_id` is
 /// the agent job whose run wrote it (see [`writing_agent_job`]), or `None`.
 #[allow(clippy::too_many_arguments)]
@@ -1868,13 +1939,16 @@ pub(crate) async fn store_artifact(
         report_handoff,
         written_by_job_id,
         false,
+        false,
     )
     .await
 }
 
 /// [`store_artifact`], marking the version a resume gate's when
 /// `resumes_producer`, in the same write that stores it, so no census reads it
-/// as a terminal chain's pending version in between.
+/// as a terminal chain's pending version in between. `holds_store_lock` is set
+/// when the calling write already holds the project's store lock, which a
+/// review verdict's write otherwise takes.
 #[allow(clippy::too_many_arguments)]
 async fn store_artifact_version(
     orch: &Orchestrator,
@@ -1886,26 +1960,36 @@ async fn store_artifact_version(
     report_handoff: bool,
     written_by_job_id: Option<&str>,
     resumes_producer: bool,
+    holds_store_lock: bool,
 ) -> Result<StoredArtifact, String> {
     let job_id = job_id.to_string();
     let artifact_type = artifact_type.to_string();
     let output_name = output_name.to_string();
     let written_by_job_id = written_by_job_id.map(str::to_string);
     let db = crate::execution::routing::owning_db_for_job(&orch.db, &job_id).await?;
-    let review = if artifact_type == crate::execution::review_rounds::VERDICT_TYPE {
+    let is_verdict = artifact_type == crate::execution::review_rounds::VERDICT_TYPE;
+    // Lock order: the store lock, then the database write, as every store
+    // writer that journals its move takes them. Held until this returns.
+    let _store_guard = if is_verdict && !holds_store_lock {
+        verdict_store_lock(orch, &db, &job_id).await?
+    } else {
+        None
+    };
+    let review = if is_verdict {
         let schema = cairn_workflow::output_schemas::load_embedded_preset_schema(&artifact_type)?;
         let value = serde_json::from_str(&data_json).map_err(|error| error.to_string())?;
         validate_against_schema(&schema, &value)?;
-        Some(
-            crate::artifacts::review_anchor::prepare_write(
-                orch,
-                &db,
-                &job_id,
-                &output_name,
-                written_by_job_id.as_deref(),
-            )
-            .await?,
+        let write = crate::artifacts::review_anchor::prepare_write(
+            orch,
+            &db,
+            &job_id,
+            &output_name,
+            written_by_job_id.as_deref(),
         )
+        .await?;
+        #[cfg(any(test, feature = "test-utils"))]
+        verdict_pause::reached(&job_id).await;
+        Some(write)
     } else {
         None
     };
@@ -3015,6 +3099,7 @@ mod capture_tests {
         let c = commit("builder changed after verdict");
         let d = commit("proven replay");
         let e = commit("unreadable replay");
+        let f = commit("moved during a verdict write");
         let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
         let store = crate::jj::project_store_dir(&orch.config_dir, checkout.path());
         crate::jj::ensure_project_store(&jj, &store, checkout.path()).unwrap();
@@ -3038,7 +3123,7 @@ mod capture_tests {
             .unwrap();
         reviewer.agent_config.as_mut().unwrap().rounds = None;
         let reviewer_id = reviewer.id.clone();
-        let snapshot = crate::models::ExecutionSnapshot::new(
+        let mut snapshot = crate::models::ExecutionSnapshot::new(
             crate::models::RecipeSnapshot {
                 id: recipe.id,
                 name: recipe.name,
@@ -3056,9 +3141,11 @@ mod capture_tests {
                 event_payload: None,
                 initiated_via: None,
             },
-        )
-        .to_json()
-        .unwrap();
+        );
+        // Shaped as a stewarding launch shapes it, so the closing approval
+        // gate finds the review that follows the builder on its branch.
+        crate::execution::branch_target::prune_for_contribution(&mut snapshot).unwrap();
+        let snapshot = snapshot.to_json().unwrap();
         db.execute(
             "UPDATE executions SET snapshot = ?1 WHERE id = 'e'",
             params![snapshot],
@@ -3219,7 +3306,7 @@ mod capture_tests {
         assert!(refusal.contains(&format!("Review `{e}`")), "{refusal}");
         assert_eq!(artifact_count(&db, "review").await, 2);
         assert_eq!(anchor().await.unwrap(), (3, e.clone()));
-        let stored = store_verdict(approval).await.unwrap();
+        let stored = store_verdict(approval.clone()).await.unwrap();
         let stamp = db
             .query_opt_text(
                 "SELECT written_at_commit FROM artifacts WHERE id = ?1",
@@ -3228,6 +3315,103 @@ mod capture_tests {
             .await
             .unwrap();
         assert_eq!(stamp.as_deref(), Some(e.as_str()));
+
+        // Only the reviewer writes its own verdict: the builder writing it, a
+        // sub-task writing it, and a task writing a verdict of its own are
+        // refused, and nothing is stored.
+        db.execute_script(
+            "INSERT INTO jobs(id, execution_id, issue_id, project_id, parent_job_id, branch, status, uri_segment, created_at, updated_at)
+                VALUES('sub','e','i','p','review','builder-branch','running','sub',1,1),
+                      ('adhoc','e','i','p','builder','builder-branch','running','adhoc',1,1);",
+        )
+        .await
+        .unwrap();
+        let write_as = |job: &'static str, writer: &'static str| {
+            super::store_artifact(
+                &orch,
+                job,
+                VERDICT_TYPE,
+                "verdict",
+                approval.to_string(),
+                true,
+                false,
+                Some(writer),
+            )
+        };
+        for (job, writer) in [("review", "builder"), ("review", "sub"), ("adhoc", "adhoc")] {
+            let refused = write_as(job, writer).await.err().unwrap();
+            assert!(
+                refused.contains("Only the reviewer producing the declared verdict"),
+                "{job} by {writer}: {refused}"
+            );
+        }
+        assert_eq!(artifact_count(&db, "review").await, 3);
+        assert_eq!(artifact_count(&db, "adhoc").await, 0);
+
+        // A bookmark move that arrives while a verdict write has resolved its
+        // head waits for the store lock, so the verdict is stamped with the
+        // head it resolved and the move lands after it.
+        let (reached, resume) = super::verdict_pause::after_head("review");
+        // Another task, as a concurrent writer is: the lock refuses re-entry
+        // from the task that holds it.
+        let mover = cairn_common::task::spawn({
+            let (orch, store, jj, f) = (orch.clone(), store.clone(), jj.clone(), f.clone());
+            async move {
+                reached.notified().await;
+                let blocked = orch
+                    .acquire_jj_store_lock_with_timeout(
+                        &store,
+                        crate::orchestrator::StoreLockClass::Foreground,
+                        "test bookmark move",
+                        Some(std::time::Duration::from_millis(300)),
+                    )
+                    .await;
+                assert!(blocked.is_err(), "the verdict write holds the store lock");
+                resume.notify_one();
+                let _guard = orch
+                    .acquire_jj_store_lock(
+                        &store,
+                        crate::orchestrator::StoreLockClass::Foreground,
+                        "test bookmark move",
+                    )
+                    .await;
+                crate::jj::set_bookmark_at(&jj, &store, "builder-branch", &f).unwrap();
+            }
+        });
+        let written = store_verdict(approval).await.unwrap();
+        mover.await.unwrap();
+        let stamp = db
+            .query_opt_text(
+                "SELECT written_at_commit FROM artifacts WHERE id = ?1",
+                params![written.artifact_id],
+            )
+            .await
+            .unwrap();
+        assert_eq!(stamp.as_deref(), Some(e.as_str()));
+        assert_eq!(
+            crate::jj::bookmark_commit(&jj, &store, "builder-branch").as_deref(),
+            Some(f.as_str())
+        );
+        let gate = |head: String| {
+            let (db, store) = (db.clone(), store.clone());
+            async move {
+                crate::execution::review_verdicts::require_approval(
+                    &db,
+                    &store,
+                    "e",
+                    "p",
+                    "builder-branch",
+                    &head,
+                )
+                .await
+            }
+        };
+        assert_eq!(gate(e.clone()).await.unwrap().commit, e);
+        let refused = gate(f.clone()).await.unwrap_err();
+        assert!(
+            refused.contains(&format!("approved `{e}`, not head `{f}`")),
+            "{refused}"
+        );
     }
 
     #[tokio::test]

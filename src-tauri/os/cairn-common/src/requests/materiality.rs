@@ -130,13 +130,14 @@ pub enum FactField {
     ContributionCommits,
     ContributionUpstream,
     ContributionNotice,
+    ContributionReview,
     // create_thread
     ThreadAct,
 }
 
 impl FactField {
     /// Every field, in declaration order.
-    pub const ALL: [FactField; 50] = [
+    pub const ALL: [FactField; 51] = [
         FactField::Availability,
         FactField::UnknownField,
         FactField::Requesters,
@@ -186,6 +187,7 @@ impl FactField {
         FactField::ContributionCommits,
         FactField::ContributionUpstream,
         FactField::ContributionNotice,
+        FactField::ContributionReview,
         FactField::ThreadAct,
     ];
 
@@ -209,6 +211,11 @@ impl FactField {
             ContributionTip | ContributionHead | ContributionPr => Class::Material,
             // Derived from the material heads, or shown and not bound.
             ContributionCommits | ContributionUpstream | ContributionNotice => Class::Printed,
+            // The review approving the head is shown, not bound: the head it
+            // approves is `ContributionHead`, and the approval gate itself
+            // runs again at acceptance and at claim, so a withdrawn approval
+            // refuses there rather than re-asking here.
+            ContributionReview => Class::Printed,
             // The act is frozen to the device, so a second press cannot help.
             ExecutorDevice => Class::Unacceptable,
             Availability | UnknownField | CredentialFloor | Interpreter | SandboxMode => {
@@ -290,6 +297,7 @@ impl FactField {
             ContributionCommits => "commits and diffs",
             ContributionUpstream => "upstream's default branch",
             ContributionNotice => "notes",
+            ContributionReview => "the review approving the head",
             ThreadAct => "the requested thread",
         }
     }
@@ -603,6 +611,7 @@ fn contribution_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
             "commits" | "commitCount" | "netDiff" | "roundDiff" => FactField::ContributionCommits,
             "upstream" => FactField::ContributionUpstream,
             "notes" | "credential" | "grandfathered" => FactField::ContributionNotice,
+            "review" => FactField::ContributionReview,
             "checks" => {
                 checks(w, a, b);
                 continue;
@@ -1687,6 +1696,7 @@ mod tests {
             | ContributionCommits
             | ContributionUpstream
             | ContributionNotice
+            | ContributionReview
             | ThreadAct => ordinal(field) < FactField::ALL.len(),
         }
     }
@@ -1782,6 +1792,33 @@ mod tests {
             drain: None,
             fenced_command: None,
         }
+    }
+
+    /// A newer approval of the same head republishes the card's review row
+    /// without re-asking: the head is what the operator authorises.
+    #[test]
+    fn a_newer_review_of_the_same_head_is_printed_not_material() {
+        let update = |version: i64| ActorFacts {
+            upstream_contribution: None,
+            document: json!({
+                "act": "update",
+                "review": {"verdictUri": "cairn://p/x/1/1/review/verdict", "version": version,
+                    "commit": "a".repeat(40), "reviewerNode": "cairn://p/x/1/1/review"},
+            }),
+            running_version: None,
+            main_commit: None,
+            candidate_commit: None,
+            base_commit: None,
+            policy_project_id: None,
+            drain: None,
+            fenced_command: None,
+        };
+        let changes = run(RequestKind::UpstreamContribution, &update(2), &update(3));
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(changes[0].field, FactField::ContributionReview);
+        assert_eq!(changes[0].class, Class::Printed);
+        assert!(needs_republish(&changes));
+        assert!(!needs_reask(&changes));
     }
 
     #[test]

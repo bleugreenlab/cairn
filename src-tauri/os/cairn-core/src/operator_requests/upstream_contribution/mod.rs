@@ -191,6 +191,33 @@ pub(crate) async fn freeze_update(
         .branch
         .filter(|branch| !branch.trim().is_empty())
         .ok_or("this job has no branch whose head could be pushed; nothing was filed")?;
+    // The early refusal: nothing is filed for a head the latest review has not
+    // approved. Facts and recheck bind the head and run the same gate again.
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, &job.project_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let store = store_for(orch, &db, &job.project_id).await?;
+    let (read_store, read_branch) = (store.clone(), branch.clone());
+    let targets = blocking("store read", move || {
+        cairn_vcs::local_bookmark_targets(&read_store, &read_branch)
+    })
+    .await?;
+    let [head] = targets.as_slice() else {
+        return Err(format!(
+            "this round's branch `{branch}` is absent or conflicted in the store; nothing was \
+             filed"
+        ));
+    };
+    crate::execution::review_verdicts::require_approval(
+        &db,
+        &store,
+        &execution_id,
+        &job.project_id,
+        &branch,
+        head,
+    )
+    .await
+    .map_err(|why| format!("{why} Nothing was filed."))?;
     encode(&Filing {
         act: ContributionAct::Update,
         project_id: job.project_id,
@@ -218,12 +245,29 @@ pub(crate) async fn db(orch: &Orchestrator, filing: &Filing) -> Result<Arc<Local
         .map_err(|error| error.to_string())
 }
 
-pub(crate) async fn repo(orch: &Orchestrator, filing: &Filing) -> Result<Repo, String> {
-    let db = db(orch, filing).await?;
-    let project = crate::projects::crud::get_db(&db, &filing.project_id)
+async fn project(db: &LocalDb, project_id: &str) -> Result<crate::db_records::DbProject, String> {
+    crate::projects::crud::get_db(db, project_id)
         .await
         .map_err(|error| error.to_string())?
-        .ok_or("the project this request belongs to no longer exists")?;
+        .ok_or_else(|| "the project this request belongs to no longer exists".to_string())
+}
+
+/// The project's store, without the upstream and origin reads [`repo`] makes.
+pub(crate) async fn store_for(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    project_id: &str,
+) -> Result<PathBuf, String> {
+    let project = project(db, project_id).await?;
+    Ok(crate::jj::project_store_dir(
+        &orch.config_dir,
+        Path::new(&project.repo_path),
+    ))
+}
+
+pub(crate) async fn repo(orch: &Orchestrator, filing: &Filing) -> Result<Repo, String> {
+    let db = db(orch, filing).await?;
+    let project = project(&db, &filing.project_id).await?;
     let upstream = project
         .upstream_full_name
         .ok_or("this project no longer records an upstream repository")?;

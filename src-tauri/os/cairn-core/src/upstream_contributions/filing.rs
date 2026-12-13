@@ -436,7 +436,8 @@ pub struct ContributionFiling {
 }
 
 /// Whether `recipe_id` can steward a PR: a builder node followed by a terminal
-/// PR node, which the `update` act replaces. Writes nothing.
+/// PR node, which the `update` act replaces, and a review that writes the
+/// verdict every `update` is gated on. Writes nothing.
 pub async fn check_recipe(
     orch: &Orchestrator,
     project_id: &str,
@@ -444,7 +445,11 @@ pub async fn check_recipe(
 ) -> Result<(), String> {
     let mut snapshot =
         crate::execution::recipe::snapshot_for_launch(orch, project_id, recipe_id).await?;
-    crate::execution::branch_target::prune_for_contribution(&mut snapshot)
+    crate::execution::branch_target::prune_for_contribution(&mut snapshot)?;
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    crate::execution::review_verdicts::require_verdict_node(&db, &snapshot).await
 }
 
 /// The execution a contribution filing starts: its id, minted before the

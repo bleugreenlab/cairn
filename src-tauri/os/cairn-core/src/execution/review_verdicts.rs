@@ -169,52 +169,115 @@ fn next_round(reviewer_node: &str, stopped: bool) -> String {
     }
 }
 
+/// The review whose verdict can approve a contribution round's `update`: a
+/// node that reviews the round on its own branch
+/// ([`reviews_contribution_round`](crate::execution::branch_target::reviews_contribution_round))
+/// and whose terminal contract is the review verdict. The one answer to
+/// whether a stewarding recipe produces a verdict, and to whose verdict counts.
+/// A round has one builder and one such review, so a recipe with more than one
+/// node that ends the round, or more than one verdict-producing review of it,
+/// has no unambiguous review and gets `None`.
+pub(crate) async fn verdict_node_conn<'s>(
+    conn: &TrackedConnection,
+    snapshot: &'s crate::models::ExecutionSnapshot,
+) -> Result<Option<&'s crate::models::RecipeNode>, DbError> {
+    let nodes = &snapshot.recipe.nodes;
+    let round_enders = nodes
+        .iter()
+        .filter(|node| crate::execution::branch_target::ends_contribution_round(snapshot, &node.id))
+        .count();
+    if round_enders != 1 {
+        return Ok(None);
+    }
+    let mut found = None;
+    for node in nodes.iter().filter(|node| {
+        crate::execution::branch_target::reviews_contribution_round(snapshot, &node.id)
+    }) {
+        let contract = super::jobs::find_downstream_artifact_schema_with_snapshot_conn(
+            conn, snapshot, &node.id,
+        )
+        .await?;
+        if matches!(contract.map(|contract| contract.schema), Some(crate::models::OutputSchema::Preset(preset)) if preset == VERDICT_TYPE)
+        {
+            if found.is_some() {
+                return Ok(None);
+            }
+            found = Some(node);
+        }
+    }
+    Ok(found)
+}
+
+/// The refusal for an execution stewarding an upstream PR on a recipe whose
+/// review writes no verdict: its `update` could never be approved.
+pub(crate) const NO_VERDICT_RECIPE: &str = "`contribution` needs a recipe with one builder whose \
+     one review follows it on its branch and produces a review verdict (`cairn:~/verdict`), such \
+     as `build`: an `update` is refused until the \
+     latest verdict approves the round's head. Nothing was filed.";
+
+/// Refuse a stewarding snapshot whose recipe produces no review verdict.
+pub(crate) async fn require_verdict_node(
+    db: &LocalDb,
+    snapshot: &crate::models::ExecutionSnapshot,
+) -> Result<(), String> {
+    let snapshot = std::sync::Arc::new(snapshot.clone());
+    let found = db
+        .read(|conn| {
+            let snapshot = snapshot.clone();
+            Box::pin(async move { Ok(verdict_node_conn(conn, &snapshot).await?.is_some()) })
+        })
+        .await
+        .map_err(|error| format!("The recipe's review could not be resolved: {error}"))?;
+    if found {
+        Ok(())
+    } else {
+        Err(NO_VERDICT_RECIPE.to_string())
+    }
+}
+
+fn no_verdict_recipe(head: &str) -> Gate {
+    // An execution started on such a recipe before stewardship required a
+    // verdict: no reviewer can approve it, so none is named.
+    Gate::Refused(format!(
+        "This execution's recipe has no single review of its builder that produces a review verdict, so head `{head}` can never be approved. Start a new round of this pull request on a recipe whose review writes one (`cairn:~/verdict`), such as `build`."
+    ))
+}
+
 async fn missing_verdict(
     conn: &TrackedConnection,
     execution_id: &str,
+    node: &crate::models::RecipeNode,
+    branch: &str,
     head: &str,
 ) -> Result<Gate, DbError> {
-    if let Some(snapshot) =
-        cairn_workflow::inputs::load_execution_snapshot_conn(conn, execution_id).await?
-    {
-        for node in &snapshot.recipe.nodes {
-            let contract = super::jobs::find_downstream_artifact_schema_with_snapshot_conn(
-                conn, &snapshot, &node.id,
-            )
-            .await?;
-            if !matches!(contract.map(|contract| contract.schema), Some(crate::models::OutputSchema::Preset(preset)) if preset == VERDICT_TYPE)
-            {
-                continue;
-            }
-            let mut rows = conn
-                .query(
-                    "SELECT id, rounds_stopped_at IS NOT NULL FROM jobs
-                  WHERE execution_id = ?1 AND recipe_node_id = ?2
-                  ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                    (execution_id, node.id.as_str()),
-                )
-                .await?;
-            let next = if let Some(row) = rows.next().await? {
-                let reviewer_node =
-                    crate::jobs::queries::home_uri_for_job_conn(conn, &row.text(0)?)
-                        .await?
-                        .unwrap_or_else(|| node.name.clone());
-                next_round(&reviewer_node, row.i64(1)? != 0)
-            } else {
-                format!("Hand off to the recipe's {} node and wait for it to review this head, then file again.", node.name)
-            };
-            return Ok(Gate::Refused(format!(
-                "No review verdict was recorded for head `{head}`. {next} Nothing was filed."
-            )));
-        }
-    }
+    let mut rows = conn
+        .query(
+            "SELECT id, rounds_stopped_at IS NOT NULL FROM jobs
+              WHERE execution_id = ?1 AND recipe_node_id = ?2 AND branch = ?3
+              ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            (execution_id, node.id.as_str(), branch),
+        )
+        .await?;
+    let next = if let Some(row) = rows.next().await? {
+        let reviewer_node = crate::jobs::queries::home_uri_for_job_conn(conn, &row.text(0)?)
+            .await?
+            .unwrap_or_else(|| node.name.clone());
+        next_round(&reviewer_node, row.i64(1)? != 0)
+    } else {
+        format!(
+            "Hand off to the recipe's {} node and wait for it to review this head, then file again.",
+            node.name
+        )
+    };
     Ok(Gate::Refused(format!(
-        "This execution has no review verdict or recipe reviewer for head `{head}`. Use a recipe such as build that produces a review verdict. Nothing was filed."
+        "No review verdict was recorded for head `{head}`. {next}"
     )))
 }
 
 /// Require the latest verdict in the execution to approve this exact head, or
 /// a predecessor reached only through accepted and proven-unchanged replays.
+/// A refusal says why and how to get a review; the caller appends what its
+/// refusal means (nothing filed, nothing pushed).
 pub async fn require_approval(
     db: &LocalDb,
     store: &Path,
@@ -234,17 +297,28 @@ pub async fn require_approval(
             execution_id.clone(), project_id.clone(), branch.clone(), requested_head.clone(),
         );
         Box::pin(async move {
+            // Only the verdict of the review that follows the builder on its
+            // branch counts; a row on any other job is not this round's review.
+            let Some(snapshot) =
+                cairn_workflow::inputs::load_execution_snapshot_conn(conn, &execution_id).await?
+            else {
+                return Ok(no_verdict_recipe(&head));
+            };
+            let Some(node) = verdict_node_conn(conn, &snapshot).await? else {
+                return Ok(no_verdict_recipe(&head));
+            };
             let mut rows = conn.query(
                 "SELECT a.version, a.written_at_commit, a.output_name, a.data, j.id,
                         j.rounds_stopped_at IS NOT NULL, j.recipe_node_id
                    FROM jobs j JOIN artifacts a ON a.job_id = j.id
                   WHERE j.execution_id = ?1 AND j.project_id = ?2 AND a.artifact_type = ?3
-                    AND a.written_by_job_id = j.id
+                    AND a.written_by_job_id = j.id AND j.recipe_node_id = ?4 AND j.branch = ?5
                   ORDER BY a.created_at DESC, a.version DESC, a.rowid DESC LIMIT 1",
-                (execution_id.as_str(), project_id.as_str(), VERDICT_TYPE),
+                (execution_id.as_str(), project_id.as_str(), VERDICT_TYPE, node.id.as_str(), branch.as_str()),
             ).await?;
             let Some(row) = rows.next().await? else {
-                return missing_verdict(conn, &execution_id, &head).await;
+                drop(rows);
+                return missing_verdict(conn, &execution_id, node, &branch, &head).await;
             };
             drop(rows);
             let job_id = row.text(4)?;
@@ -269,7 +343,7 @@ pub async fn require_approval(
             let next = next_round(&reviewer_node, row.i64(5)? != 0);
             let Some(commit) = row.opt_text(1)?.filter(|commit| !commit.is_empty()) else {
                 return Ok(Gate::Refused(format!(
-                    "Review verdict {verdict_uri} has no recorded commit for head `{head}`. {next} Nothing was filed."
+                    "Review verdict {verdict_uri} has no recorded commit for head `{head}`. {next}"
                 )));
             };
             let data: serde_json::Value = serde_json::from_str(&row.text(3)?)
@@ -287,7 +361,7 @@ pub async fn require_approval(
                     let findings = data.get("findings").and_then(serde_json::Value::as_array)
                         .map_or(0, Vec::len);
                     Ok(Gate::Refused(format!(
-                        "The latest review requested changes at `{commit}` ({findings} open findings; {verdict_uri}); head `{head}` is not approved. {next} Nothing was filed."
+                        "The latest review requested changes at `{commit}` ({findings} open findings; {verdict_uri}); head `{head}` is not approved. {next}"
                     )))
                 }
                 _ => Err(DbError::internal(format!("Unrecognized verdict at {verdict_uri}"))),
@@ -295,7 +369,7 @@ pub async fn require_approval(
         })
     })
     .await
-    .map_err(|error| format!("Could not verify approval of head `{head}`: {error}. Nothing was filed."))?;
+    .map_err(|error| format!("Could not verify approval of head `{head}`: {error}."))?;
     match gate {
         Gate::Approved(approval) => Ok(approval),
         Gate::Refused(reason) => Err(reason),
@@ -317,7 +391,7 @@ pub async fn require_approval(
             });
             let count = count.as_deref().unwrap_or("commit count unavailable");
             Err(format!(
-                "The latest review approved `{}`, not head `{head}` ({count}; {}). {next} Nothing was filed.",
+                "The latest review approved `{}`, not head `{head}` ({count}; {}). {next}",
                 approval.commit, approval.verdict_uri
             ))
         }
@@ -348,7 +422,7 @@ mod tests {
             .unwrap()
             .id
             .clone();
-        let snapshot = crate::models::ExecutionSnapshot::new(
+        let mut build = crate::models::ExecutionSnapshot::new(
             crate::models::RecipeSnapshot {
                 id: recipe.id,
                 name: recipe.name,
@@ -366,10 +440,11 @@ mod tests {
                 event_payload: None,
                 initiated_via: None,
             },
-        )
-        .to_json()
-        .unwrap()
-        .replace('\'', "''");
+        );
+        // Shaped as a stewarding launch shapes it: the review follows the
+        // builder on its branch.
+        crate::execution::branch_target::prune_for_contribution(&mut build).unwrap();
+        let snapshot = build.to_json().unwrap().replace('\'', "''");
         db.execute_script(format!(
             "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
                VALUES('p','default','P','proj','/nonexistent','1','1');
@@ -379,6 +454,7 @@ mod tests {
                VALUES('e','build','i','p','running',1,1,'{snapshot}');
              INSERT INTO jobs(id,execution_id,recipe_node_id,issue_id,project_id,node_name,uri_segment,status,created_at,updated_at)
                VALUES('review','e','{reviewer_id}','i','p','Review','review','idle',1,1);
+             UPDATE jobs SET branch = 'b' WHERE id = 'review';
              INSERT INTO artifacts(id, job_id, artifact_type, schema_version, data, version, output_name, created_at, updated_at, written_at_commit)
                VALUES('legacy','review','review',1,'{{\"approval\":\"approve\"}}',1,'review',9,9,'A'),
                      ('unattributed','review','review-verdict',1,'{{\"verdict\":\"approved\"}}',9,'old-verdict',9,9,'A');
@@ -436,5 +512,137 @@ mod tests {
         assert!(refused.contains("requested changes at `R2`"));
         assert!(refused.contains("1 open findings"));
         assert!(refused.contains("filer to grant another round"));
+        // The gate speaks for no caller's consequence.
+        assert!(!refused.contains("Nothing was"), "{refused}");
+
+        // Only the reviewer's own verdict counts. A row on the reviewer's job
+        // written by the builder is ignored, so the genuine approval decides.
+        db.execute_script(
+            "INSERT INTO jobs(id,execution_id,recipe_node_id,issue_id,project_id,node_name,uri_segment,status,created_at,updated_at)
+               VALUES('builder','e','builder-node','i','p','Builder','builder','idle',1,1);
+             INSERT INTO jobs(id,execution_id,parent_job_id,issue_id,project_id,node_name,uri_segment,status,created_at,updated_at)
+               VALUES('sub','e','review','i','p','Sub','sub','idle',1,1),
+                     ('adhoc','e','builder','i','p','PR Review','adhoc','idle',1,1);
+             INSERT INTO artifacts(id, job_id, artifact_type, schema_version, data, version, output_name, created_at, updated_at, written_at_commit, written_by_job_id)
+               VALUES('v3','review','review-verdict',1,'{\"verdict\":\"approved\"}',3,'verdict',10,10,'G','review'),
+                     ('forged','review','review-verdict',1,'{\"verdict\":\"changes_requested\",\"findings\":[{\"summary\":\"x\",\"detail\":\"y\"}]}',4,'verdict',11,11,'G','builder');",
+        )
+        .await
+        .unwrap();
+        assert_eq!(approval("G").await.unwrap().version, 3);
+        // A verdict a builder, a sub-task or an ad-hoc reviewer task wrote on
+        // its own job never approves anything.
+        for job in ["builder", "sub", "adhoc"] {
+            db.execute_script(format!(
+                "INSERT INTO artifacts(id, job_id, artifact_type, schema_version, data, version, output_name, created_at, updated_at, written_at_commit, written_by_job_id)
+                   VALUES('own','{job}','review-verdict',1,'{{\"verdict\":\"approved\"}}',1,'verdict',12,12,'Z','{job}');"
+            ))
+            .await
+            .unwrap();
+            assert!(approval("Z").await.is_err(), "{job}");
+            db.execute_script("DELETE FROM artifacts WHERE id = 'own';")
+                .await
+                .unwrap();
+        }
+
+        // An execution whose recipe produces no verdict (started before
+        // stewardship required one) names no reviewer to message.
+        let mut bare = build.clone();
+        bare.recipe.nodes.clear();
+        bare.recipe.edges.clear();
+        let bare_json = bare.to_json().unwrap().replace('\'', "''");
+        db.execute_script(format!(
+            "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+               VALUES('i2','p',8,'I2','active',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq,snapshot)
+               VALUES('e2','build','i2','p','running',1,1,'{bare_json}');"
+        ))
+        .await
+        .unwrap();
+        let stale = require_approval(&db, Path::new("/nonexistent"), "e2", "p", "b", "H")
+            .await
+            .unwrap_err();
+        assert!(
+            stale.contains(
+                "recipe has no single review of its builder that produces a review verdict"
+            ) && stale.contains("`build`")
+                && !stale.contains("Message"),
+            "{stale}"
+        );
+
+        // Stewardship accepts the bundled build recipe and refuses it without
+        // its verdict.
+        require_verdict_node(&db, &build).await.unwrap();
+        let mut unjudged = build.clone();
+        let verdict = unjudged
+            .recipe
+            .nodes
+            .iter()
+            .find(|node| node.name == "Verdict")
+            .unwrap()
+            .id
+            .clone();
+        unjudged.recipe.nodes.retain(|node| node.id != verdict);
+        unjudged
+            .recipe
+            .edges
+            .retain(|edge| edge.source_node_id != verdict && edge.target_node_id != verdict);
+        let refused = require_verdict_node(&db, &unjudged).await.unwrap_err();
+        assert!(refused.contains("such as `build`"), "{refused}");
+
+        // A review that keeps its verdict contract but mints its own branch
+        // cannot store a verdict for the builder, so it is refused too.
+        let mut isolated = build.clone();
+        isolated
+            .recipe
+            .nodes
+            .iter_mut()
+            .find(|node| node.name == "Review")
+            .and_then(|node| node.agent_config.as_mut())
+            .and_then(|config| config.git_config.as_mut())
+            .expect("the bundled review declares its branch mode")
+            .branch_mode = crate::models::BranchMode::Isolate;
+        let refused = require_verdict_node(&db, &isolated).await.unwrap_err();
+        assert!(refused.contains("follows it on its branch"), "{refused}");
+
+        // A round has one builder and one review. Two builder-and-review
+        // pairs, or a second verdict-producing review of the one builder, are
+        // refused rather than resolved by recipe order.
+        let duplicate = |snapshot: &crate::models::ExecutionSnapshot, names: &[&str]| {
+            let mut out = snapshot.clone();
+            let copied: std::collections::HashMap<String, String> = snapshot
+                .recipe
+                .nodes
+                .iter()
+                .filter(|node| names.contains(&node.name.as_str()))
+                .map(|node| (node.id.clone(), format!("{}-b", node.id)))
+                .collect();
+            for node in &snapshot.recipe.nodes {
+                if let Some(id) = copied.get(&node.id) {
+                    let mut copy = node.clone();
+                    copy.id = id.clone();
+                    out.recipe.nodes.push(copy);
+                }
+            }
+            for edge in &snapshot.recipe.edges {
+                let (source, target) = (
+                    copied.get(&edge.source_node_id),
+                    copied.get(&edge.target_node_id),
+                );
+                if source.is_none() && target.is_none() {
+                    continue;
+                }
+                let mut copy = edge.clone();
+                copy.id = format!("{}-b", edge.id);
+                copy.source_node_id = source.cloned().unwrap_or(copy.source_node_id);
+                copy.target_node_id = target.cloned().unwrap_or(copy.target_node_id);
+                out.recipe.edges.push(copy);
+            }
+            out
+        };
+        let two_pairs = duplicate(&build, &["Builder", "Review", "Verdict"]);
+        assert!(require_verdict_node(&db, &two_pairs).await.is_err());
+        let two_reviews = duplicate(&build, &["Review", "Verdict"]);
+        assert!(require_verdict_node(&db, &two_reviews).await.is_err());
     }
 }

@@ -216,14 +216,21 @@ async fn adopted() -> Option<Steward> {
     assert_eq!(row.head_repository, ORIGIN);
     let mut target = checked.target.clone();
     target.contribution_id = row.id.clone();
+    // The round runs the bundled build recipe as a contribution launch shapes
+    // it: its PR step pruned, its review and verdict kept.
+    let recipe = crate::models::RecipeFile::from_yaml(include_str!(
+        "../../../../../packs/core/recipes/build.yaml"
+    ))
+    .unwrap()
+    .into_recipe(Some("default".into()), None);
     let mut snapshot = crate::models::ExecutionSnapshot::new(
         crate::models::RecipeSnapshot {
-            id: "build".to_string(),
-            name: "Build".to_string(),
-            description: None,
-            trigger: crate::models::RecipeTrigger::Manual,
-            nodes: vec![],
-            edges: vec![],
+            id: recipe.id,
+            name: recipe.name,
+            description: recipe.description,
+            trigger: recipe.trigger,
+            nodes: recipe.nodes,
+            edges: recipe.edges,
         },
         Default::default(),
         Default::default(),
@@ -235,7 +242,19 @@ async fn adopted() -> Option<Steward> {
             initiated_via: None,
         },
     );
+    crate::execution::branch_target::prune_for_contribution(&mut snapshot).unwrap();
     snapshot.contribution = Some(target.clone());
+    let node_id = |name: &str| {
+        snapshot
+            .recipe
+            .nodes
+            .iter()
+            .find(|node| node.name == name)
+            .unwrap()
+            .id
+            .clone()
+    };
+    let (builder_node, review_node) = (node_id("Builder"), node_id("Review"));
     orch.db
         .local
         .execute(
@@ -335,12 +354,15 @@ async fn adopted() -> Option<Steward> {
     let backing = git_stdout(&checkout, &["for-each-ref", "--format=%(refname)"]);
     assert!(!backing.contains("contribution-observed"), "{backing}");
     assert!(!backing.contains(HEAD_REF), "{backing}");
+    // The round's builder, and the review its recipe runs after it on the
+    // same branch.
     orch.db
         .local
-        .execute(
-            "UPDATE jobs SET branch=?1 WHERE id='job'",
-            (BRANCH.to_string(),),
-        )
+        .execute_script(format!(
+            "UPDATE jobs SET branch='{BRANCH}', recipe_node_id='{builder_node}' WHERE id='job';
+             INSERT INTO jobs(id,execution_id,recipe_node_id,parent_job_id,issue_id,project_id,node_name,status,branch,created_at,updated_at,uri_segment)
+               VALUES('reviewer','execution','{review_node}','job','issue','project','Review','idle','{BRANCH}',1,1,'review');"
+        ))
         .await
         .unwrap();
     Some(Steward {
@@ -360,33 +382,70 @@ async fn adopted() -> Option<Steward> {
     })
 }
 
-/// The agent's work this round: one sealed commit on the round's branch.
-fn commit_round(steward: &Steward) -> String {
+/// One sealed commit on the round's branch, writing `file`; returns the new
+/// head.
+fn commit(steward: &Steward, file: &str, contents: &str) -> String {
     let workspace = steward.root.path().join("round");
-    crate::jj::add_workspace(
-        &steward.jj,
-        &steward.store,
-        &workspace,
-        BRANCH,
-        BRANCH,
-        None,
-    )
-    .unwrap();
-    std::fs::write(
-        workspace.join("prefill.rs"),
-        "pub fn prefill() {}\npub fn chunked() {}\n",
-    )
-    .unwrap();
-    crate::jj::seal(&steward.jj, &workspace, "prefill: chunk long prompts", None).unwrap();
+    if !workspace.exists() {
+        crate::jj::add_workspace(
+            &steward.jj,
+            &steward.store,
+            &workspace,
+            BRANCH,
+            BRANCH,
+            None,
+        )
+        .unwrap();
+    }
+    std::fs::write(workspace.join(file), contents).unwrap();
+    crate::jj::seal(&steward.jj, &workspace, &format!("write {file}"), None).unwrap();
     let head = crate::jj::bookmark_commit(&steward.jj, &steward.store, BRANCH).unwrap();
     assert_ne!(head, steward.tip);
     head
 }
 
-/// The round's job files `update`, naming only its act, and the operator
-/// accepts the card that freezes the fast-forward from the tip to `head`.
-async fn accepted_update(steward: &Steward, head: &str) -> OperatorRequest {
-    let filed = file(
+/// The agent's work this round: one sealed commit on the round's branch.
+fn commit_round(steward: &Steward) -> String {
+    commit(
+        steward,
+        "prefill.rs",
+        "pub fn prefill() {}\npub fn chunked() {}\n",
+    )
+}
+
+/// The round's review writes a verdict at `head`, as the newest version.
+/// Inserted directly: the write path has its own tests, and these test the
+/// gate that reads it.
+async fn verdict(steward: &Steward, head: &str, approved: bool) {
+    let data = if approved {
+        r#"{"verdict":"approved"}"#
+    } else {
+        r#"{"verdict":"changes_requested","findings":[{"summary":"Bound the chunk","detail":"A long prompt allocates without limit"}]}"#
+    };
+    steward
+        .orch
+        .db
+        .local
+        .execute(
+            "INSERT INTO artifacts(id, job_id, artifact_type, schema_version, data, version,
+                    output_name, created_at, updated_at, written_at_commit, written_by_job_id)
+             SELECT ?1, 'reviewer', 'review-verdict', 1, ?2, COALESCE(MAX(version), 0) + 1,
+                    'verdict', ?3, ?3, ?4, 'reviewer'
+               FROM artifacts WHERE job_id = 'reviewer' AND output_name = 'verdict'",
+            (
+                uuid::Uuid::new_v4().to_string(),
+                data.to_string(),
+                now_ms(),
+                head.to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+}
+
+/// The round's job files `update`, naming only its act.
+async fn file_update(steward: &Steward) -> Result<OperatorRequest, String> {
+    file(
         &steward.orch,
         &callback("run"),
         FileOperatorRequest {
@@ -399,11 +458,59 @@ async fn accepted_update(steward: &Steward, head: &str) -> OperatorRequest {
         },
     )
     .await
-    .unwrap();
-    let card = get(&steward.orch, &filed.request.id)
+    .map(|filed| filed.request)
+}
+
+/// How many `update` cards this round has.
+async fn update_cards(steward: &Steward) -> i64 {
+    steward
+        .orch
+        .db
+        .local
+        .query_one(
+            "SELECT COUNT(*) FROM requests WHERE coalescing_key = ?1",
+            ("upstream_contribution:update:execution".to_string(),),
+            |row| {
+                use crate::storage::RowExt;
+                row.i64(0)
+            },
+        )
         .await
         .unwrap()
-        .unwrap();
+}
+
+/// The card's review row and why it cannot be accepted, if it cannot.
+fn review_of(card: &OperatorRequest) -> (serde_json::Value, Option<String>) {
+    let facts = card.facts.as_ref().expect("the card has facts");
+    (
+        facts.document["document"]["review"].clone(),
+        facts.unavailable.clone(),
+    )
+}
+
+async fn reviewer_node(steward: &Steward) -> String {
+    crate::jobs::queries::home_uri_for_job(&steward.orch.db.local, "reviewer")
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// The review approves `head`, the round's job files `update`, and the
+/// operator accepts the card that freezes the fast-forward from the tip to
+/// `head`.
+async fn accepted_update(steward: &Steward, head: &str) -> OperatorRequest {
+    verdict(steward, head, true).await;
+    let filed = file_update(steward).await.unwrap();
+    // A filing that joins an open card leaves its facts as last published.
+    refresh_facts(&steward.orch, &filed.id).await.unwrap();
+    let card = get(&steward.orch, &filed.id).await.unwrap().unwrap();
+    let (review, unavailable) = review_of(&card);
+    assert_eq!(unavailable, None);
+    let reviewer = reviewer_node(steward).await;
+    assert_eq!(review["commit"], head);
+    assert_eq!(review["reviewerNode"], reviewer.as_str());
+    assert_eq!(review["verdictUri"], format!("{reviewer}/verdict"));
+    assert!(review["version"].as_i64().is_some(), "{review}");
     let accepted = accept_as(&steward.orch, &card, device_owner(now_ms()))
         .await
         .unwrap();
@@ -723,4 +830,231 @@ async fn a_stale_adopt_card_whose_reservation_was_taken_over_adopts_nothing() {
         rows::acts(db, &steward.contribution_id).await.unwrap(),
         acts_before
     );
+}
+
+/// Filing `update` is refused, and nothing is filed, unless the latest review
+/// approves the round's head: with no verdict the reviewer is named, and an
+/// approval of an earlier head names both heads.
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn an_update_the_latest_review_has_not_approved_files_nothing() {
+    let Some(steward) = adopted().await else {
+        return;
+    };
+    let first = commit_round(&steward);
+    let refused = file_update(&steward).await.unwrap_err();
+    let reviewer = reviewer_node(&steward).await;
+    assert!(
+        refused.contains("No review verdict was recorded")
+            && refused.contains(&format!("Message {reviewer}"))
+            && refused.contains("Nothing was filed"),
+        "{refused}"
+    );
+    verdict(&steward, &first, true).await;
+    let second = commit(&steward, "chunk.rs", "pub const CHUNK: usize = 512;\n");
+    let refused = file_update(&steward).await.unwrap_err();
+    assert!(
+        refused.contains(&format!("approved `{first}`, not head `{second}`"))
+            && refused.contains("Nothing was filed"),
+        "{refused}"
+    );
+    assert_eq!(update_cards(&steward).await, 0);
+}
+
+/// An execution started before stewardship required a verdict, on a recipe
+/// with no review that writes one, is told to start a new round rather than
+/// to message a reviewer that cannot approve anything.
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn an_update_from_a_round_whose_recipe_writes_no_verdict_is_refused() {
+    let Some(steward) = adopted().await else {
+        return;
+    };
+    let db = &steward.orch.db.local;
+    let text = db
+        .query_opt_text("SELECT snapshot FROM executions WHERE id = 'execution'", ())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut snapshot: crate::models::ExecutionSnapshot = serde_json::from_str(&text).unwrap();
+    snapshot.recipe.nodes.clear();
+    snapshot.recipe.edges.clear();
+    db.execute(
+        "UPDATE executions SET snapshot = ?1 WHERE id = 'execution'",
+        (snapshot.to_json().unwrap(),),
+    )
+    .await
+    .unwrap();
+    commit_round(&steward);
+    let refused = file_update(&steward).await.unwrap_err();
+    assert!(
+        refused
+            .contains("recipe has no single review of its builder that produces a review verdict")
+            && refused.contains("Start a new round")
+            && refused.contains("`build`")
+            && refused.contains("Nothing was filed")
+            && !refused.contains("Message"),
+        "{refused}"
+    );
+    assert_eq!(update_cards(&steward).await, 0);
+}
+
+/// An approval carries to a head reached from it only through an accepted
+/// replay whose comparison found the patch unchanged. Without that
+/// comparison (as a merge-mode catch-up leaves it) it does not.
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn an_approval_carries_only_across_a_replay_proven_unchanged() {
+    let Some(steward) = adopted().await else {
+        return;
+    };
+    let approved = commit_round(&steward);
+    verdict(&steward, &approved, true).await;
+    let replayed = commit(&steward, "replayed.rs", "// the same patch, replayed\n");
+    let db = &steward.orch.db.local;
+    db.execute(
+        "INSERT INTO branch_advance_acceptances
+           (id, project_id, store_path, branch, head_before, head_after, base_branch,
+            base_commit, captured_operation, dropped_commits_json, inherited_drops_json,
+            status, created_at)
+         VALUES('replay','project','/store',?1,?2,?3,'main@upstream','base','op','[]','[]','accepted',?4)",
+        (BRANCH.to_string(), approved.clone(), replayed.clone(), now_ms()),
+    )
+    .await
+    .unwrap();
+    let refused = file_update(&steward).await.unwrap_err();
+    assert!(
+        refused.contains(&format!("approved `{approved}`, not head `{replayed}`")),
+        "{refused}"
+    );
+    db.execute(
+        "INSERT INTO replay_comparisons
+           (project_id, store_path, bookmark, before_commit, after_commit, outcome, reason, observed_ms)
+         VALUES('project','/store',?1,?2,?3,'unchanged',NULL,?4)",
+        (BRANCH.to_string(), approved.clone(), replayed.clone(), now_ms()),
+    )
+    .await
+    .unwrap();
+    let filed = file_update(&steward).await.unwrap();
+    let card = get(&steward.orch, &filed.id).await.unwrap().unwrap();
+    let (review, unavailable) = review_of(&card);
+    assert_eq!(unavailable, None);
+    assert_eq!(review["commit"], approved.as_str());
+    let pushed = card.facts.as_ref().unwrap().document["upstreamContribution"]["newHead"].clone();
+    assert_eq!(pushed, replayed.as_str());
+}
+
+/// A commit after the card was filed leaves the open card unacceptable with
+/// the reason, and accepting it pushes nothing.
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn a_head_moved_after_filing_leaves_the_card_unacceptable() {
+    let Some(steward) = adopted().await else {
+        return;
+    };
+    let first = commit_round(&steward);
+    verdict(&steward, &first, true).await;
+    let filed = file_update(&steward).await.unwrap();
+    let second = commit(&steward, "chunk.rs", "pub const CHUNK: usize = 512;\n");
+    let origin_before = refs(&steward.origin);
+    refresh_facts(&steward.orch, &filed.id).await.unwrap();
+    let card = get(&steward.orch, &filed.id).await.unwrap().unwrap();
+    let (_, unavailable) = review_of(&card);
+    let unavailable = unavailable.expect("the card cannot be accepted");
+    assert!(
+        unavailable.contains(&format!("approved `{first}`, not head `{second}`")),
+        "{unavailable}"
+    );
+    assert!(accept_as(&steward.orch, &card, device_owner(now_ms()))
+        .await
+        .is_err());
+    assert_eq!(refs(&steward.origin), origin_before, "nothing was pushed");
+}
+
+/// Changes requested after the card was presented void it: before
+/// acceptance, acceptance is refused through the card's facts; after
+/// acceptance, the claim refuses and nothing is pushed or journalled. The
+/// `review` row is printed rather than material only because of these gates.
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn changes_requested_after_presentation_void_the_card_and_push_nothing() {
+    let Some(steward) = adopted().await else {
+        return;
+    };
+    let head = commit_round(&steward);
+    let origin_before = refs(&steward.origin);
+
+    verdict(&steward, &head, true).await;
+    let filed = file_update(&steward).await.unwrap();
+    let card = get(&steward.orch, &filed.id).await.unwrap().unwrap();
+    verdict(&steward, &head, false).await;
+    assert!(accept_as(&steward.orch, &card, device_owner(now_ms()))
+        .await
+        .is_err());
+    let card = get(&steward.orch, &filed.id).await.unwrap().unwrap();
+    let (_, unavailable) = review_of(&card);
+    assert!(
+        unavailable
+            .as_deref()
+            .is_some_and(|why| why.contains("requested changes")),
+        "{unavailable:?}"
+    );
+
+    let accepted = accepted_update(&steward, &head).await;
+    verdict(&steward, &head, false).await;
+    let refused = dispatch_accepted(&steward.orch, &accepted.attempts[0].authorization_event_id)
+        .await
+        .unwrap_err();
+    assert!(
+        refused.contains("requested changes") && refused.contains("Nothing was pushed"),
+        "{refused}"
+    );
+    assert_eq!(refs(&steward.origin), origin_before, "nothing was pushed");
+    let acts = rows::acts(&steward.orch.db.local, &steward.contribution_id)
+        .await
+        .unwrap();
+    assert!(!acts.iter().any(|act| act.act == "update"), "{acts:?}");
+}
+
+/// A withdrawal written while the claim's recheck is in its remote reads is
+/// seen: the approval is read after them, so the claim refuses and nothing is
+/// pushed. The push reads the approval once more itself, immediately before it
+/// starts.
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn a_withdrawal_during_the_claims_remote_reads_pushes_nothing() {
+    use crate::operator_requests::upstream_contribution as contribution;
+
+    let Some(steward) = adopted().await else {
+        return;
+    };
+    let head = commit_round(&steward);
+    let origin_before = refs(&steward.origin);
+    let accepted = accepted_update(&steward, &head).await;
+
+    let (reached, resume) = contribution::update::recheck_pause::after_remote_reads("execution");
+    let claim = cairn_common::task::spawn({
+        let orch = steward.orch.clone();
+        let event = accepted.attempts[0].authorization_event_id.clone();
+        async move { dispatch_accepted(&orch, &event).await }
+    });
+    reached.notified().await;
+    verdict(&steward, &head, false).await;
+    resume.notify_one();
+    let refused = claim.await.unwrap().unwrap_err();
+    assert!(
+        refused.contains("requested changes") && refused.contains("Nothing was pushed"),
+        "{refused}"
+    );
+    assert_eq!(refs(&steward.origin), origin_before, "nothing was pushed");
+
+    let (filing, act) = contribution::frozen(&accepted.attempts[0].acceptance).unwrap();
+    let report = contribution::update::dispatch(&steward.orch, &filing, act).await;
+    assert_eq!(
+        report.outcome,
+        cairn_common::requests::RequestAttemptOutcome::Failed
+    );
+    let error = report.document["error"].as_str().unwrap_or_default();
+    assert!(error.contains("requested changes"), "{error}");
+    assert_eq!(refs(&steward.origin), origin_before, "nothing was pushed");
 }

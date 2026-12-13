@@ -232,12 +232,7 @@ fn contribution_graph(
 /// own.
 pub fn ends_contribution_round(snapshot: &ExecutionSnapshot, node_id: &str) -> bool {
     let nodes = &snapshot.recipe.nodes;
-    let inherits = |node: &RecipeNode| {
-        node.agent_config
-            .as_ref()
-            .and_then(|config| config.git_config.as_ref())
-            .is_some_and(|git| git.branch_mode == BranchMode::Inherit)
-    };
+    let inherits = inherits_branch;
     let Some(node) = nodes.iter().find(|node| node.id == node_id) else {
         return false;
     };
@@ -258,6 +253,30 @@ pub fn ends_contribution_round(snapshot: &ExecutionSnapshot, node_id: &str) -> b
                     && successor.node_type == RecipeNodeType::Agent
                     && inherits(successor)
             })
+        })
+}
+
+fn inherits_branch(node: &RecipeNode) -> bool {
+    node.agent_config
+        .as_ref()
+        .and_then(|config| config.git_config.as_ref())
+        .is_some_and(|git| git.branch_mode == BranchMode::Inherit)
+}
+
+/// Whether `node_id` reviews a contribution round on the round's own branch:
+/// an agent that inherits its branch, fired by the node that ends the round.
+/// Only such a review's verdict can be stored and delivered to the builder, so
+/// only it can approve an `update`.
+pub fn reviews_contribution_round(snapshot: &ExecutionSnapshot, node_id: &str) -> bool {
+    let Some(node) = snapshot.recipe.nodes.iter().find(|node| node.id == node_id) else {
+        return false;
+    };
+    node.node_type == RecipeNodeType::Agent
+        && inherits_branch(node)
+        && snapshot.recipe.edges.iter().any(|edge| {
+            edge.edge_type == crate::models::RecipeEdgeType::Control
+                && edge.target_node_id == node_id
+                && ends_contribution_round(snapshot, &edge.source_node_id)
         })
 }
 
@@ -566,6 +585,23 @@ mod tests {
             .nodes
             .iter()
             .any(|node| node.node_type == RecipeNodeType::Pr));
+        // The review still writes its verdict, which gates every `update`.
+        let id = |name: &str| {
+            snapshot
+                .recipe
+                .nodes
+                .iter()
+                .find(|node| node.name == name)
+                .unwrap()
+                .id
+                .clone()
+        };
+        let (review, verdict) = (id("Review"), id("Verdict"));
+        assert!(snapshot.recipe.edges.iter().any(|edge| {
+            edge.source_node_id == review
+                && edge.source_handle == crate::models::CONTEXT_OUT_HANDLE
+                && edge.target_node_id == verdict
+        }));
     }
 
     /// A recipe with no PR step, a PR no agent builds, a node waiting on a PR

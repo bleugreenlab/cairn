@@ -714,9 +714,13 @@ async fn compose_launch_snapshot(
     snapshot.continuity = continuity.unwrap_or_default();
 
     // An execution stewarding an upstream PR publishes only through the
-    // operator-accepted `update` act, which replaces the recipe's PR step.
+    // operator-accepted `update` act, which replaces the recipe's PR step and
+    // is refused until the review's verdict approves the head. Checked here,
+    // after any launch-time graph edit, as well as at filing.
     if let Some(target) = contribution {
         crate::execution::branch_target::prune_for_contribution(&mut snapshot)?;
+        let db = resolve_owning_db_for_project(orch, project_id).await?;
+        crate::execution::review_verdicts::require_verdict_node(&db, &snapshot).await?;
         snapshot.contribution = Some(target);
     }
 

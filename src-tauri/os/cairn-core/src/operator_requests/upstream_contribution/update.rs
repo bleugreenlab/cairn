@@ -119,6 +119,18 @@ pub(crate) async fn facts(orch: &Orchestrator, filing: &Filing) -> Result<ActorF
             short(&new_head)
         ));
     }
+    // The head the card binds must be the one the latest review approved. A
+    // refusal at filing files nothing; on an open card it leaves the card
+    // unavailable with this reason, so it cannot be accepted.
+    let approval = crate::execution::review_verdicts::require_approval(
+        &db,
+        &repo.store,
+        &filing.execution_id,
+        &filing.project_id,
+        &job_branch,
+        &new_head,
+    )
+    .await?;
     let upstream_tip =
         cairn_vcs::resolve_coordinate(&repo.store, &format!("{}@upstream", repo.upstream_default))
             .await
@@ -170,6 +182,14 @@ pub(crate) async fn facts(orch: &Orchestrator, filing: &Filing) -> Result<ActorF
         "credential": CREDENTIAL_CARD,
         "grandfathered": grandfathered,
         "checks": checks,
+        // `commit` differs from the pushed head only across proven-unchanged
+        // base replays.
+        "review": {
+            "verdictUri": approval.verdict_uri,
+            "version": approval.version,
+            "commit": approval.commit,
+            "reviewerNode": approval.reviewer_node,
+        },
     });
     Ok(ActorFacts {
         document,
@@ -544,8 +564,75 @@ async fn checks_at(db: &crate::storage::LocalDb, project_id: &str, head: &str) -
     )
 }
 
+/// Whether the latest review still approves the accepted head. Read after
+/// every remote read the caller makes, so a verdict written while those reads
+/// were outstanding is seen.
+async fn still_approved(
+    orch: &Orchestrator,
+    filing: &Filing,
+    accepted: &UpstreamContributionAct,
+) -> Result<(), String> {
+    let new_head = accepted
+        .new_head
+        .as_deref()
+        .ok_or("the accepted act names no head; nothing was pushed")?;
+    let branch = filing
+        .branch
+        .as_deref()
+        .ok_or("the update names no branch to push; nothing was pushed")?;
+    let db = super::db(orch, filing).await?;
+    let store = super::store_for(orch, &db, &filing.project_id).await?;
+    crate::execution::review_verdicts::require_approval(
+        &db,
+        &store,
+        &filing.execution_id,
+        &filing.project_id,
+        branch,
+        new_head,
+    )
+    .await
+    .map(drop)
+    .map_err(|why| format!("{why} Nothing was pushed."))
+}
+
+/// A parking point after recheck's remote reads and before its approval read,
+/// for a test to write a verdict while those reads are outstanding.
+#[cfg(test)]
+pub mod recheck_pause {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, Mutex};
+    use tokio::sync::Notify;
+
+    type Pause = (Arc<Notify>, Arc<Notify>);
+    static PAUSES: LazyLock<Mutex<HashMap<String, Pause>>> = LazyLock::new(Default::default);
+
+    /// Park the next recheck of `execution_id`'s update once its remote reads
+    /// return. Returns `(reached, resume)`.
+    pub fn after_remote_reads(execution_id: &str) -> Pause {
+        let pause = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        PAUSES
+            .lock()
+            .unwrap()
+            .insert(execution_id.to_string(), pause.clone());
+        pause
+    }
+
+    pub(super) async fn reached(execution_id: &str) {
+        let pause = PAUSES.lock().unwrap().remove(execution_id);
+        if let Some((reached, resume)) = pause {
+            reached.notify_one();
+            resume.notified().await;
+        }
+    }
+}
+
 /// At acceptance and at claim: the PR, its head repository, and origin's tip
-/// stand as accepted. Anything moved re-presents the card; nothing is pushed.
+/// stand as accepted, and then the latest review still approves the accepted
+/// head. Anything moved re-presents the card; nothing is pushed. The approval
+/// is read last, after the remote reads, and is the latest verdict's, so one
+/// written before that read (changes requested, or an approval of a later
+/// head) voids the acceptance. [`dispatch`] reads it once more just before it
+/// pushes.
 pub(crate) async fn recheck(
     orch: &Orchestrator,
     filing: &Filing,
@@ -575,11 +662,15 @@ pub(crate) async fn recheck(
             short(&tip)
         ));
     }
-    Ok(())
+    #[cfg(test)]
+    recheck_pause::reached(&filing.execution_id).await;
+    still_approved(orch, filing, accepted).await
 }
 
 /// Push the accepted head. What is pushed is the frozen sha, never the
-/// branch's head now.
+/// branch's head now. The approval is read one last time immediately before
+/// the push starts; a verdict recorded after that read is not seen by this
+/// push.
 pub(crate) async fn dispatch(
     orch: &Orchestrator,
     filing: &Filing,
@@ -607,6 +698,12 @@ pub(crate) async fn dispatch(
             document(json!({"error": "the accepted act names no head; nothing was pushed"})),
         );
     };
+    if let Err(why) = still_approved(orch, filing, accepted).await {
+        return settled(
+            RequestAttemptOutcome::Failed,
+            document(json!({"error": why})),
+        );
+    }
     let (checkout, branch) = (repo.checkout.clone(), filing.contribution.head_ref.clone());
     let (old, upstream) = (accepted.expected_old.clone(), repo.upstream.clone());
     let pushed = blocking("push", move || {

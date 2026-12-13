@@ -147,7 +147,9 @@ pub(crate) async fn record_conn(conn: &TrackedConnection, artifact_id: &str) -> 
                     reviewer.id, COALESCE(reviewer.review_anchor_round, reviewer.rounds_run, 1), reviewer.issue_id,
                     builder.id,
                     (SELECT id FROM runs WHERE job_id = reviewer.id ORDER BY created_at DESC, id DESC LIMIT 1),
-                    (SELECT id FROM runs WHERE job_id = builder.id ORDER BY created_at DESC, id DESC LIMIT 1)
+                    (SELECT id FROM runs WHERE job_id = builder.id ORDER BY created_at DESC, id DESC LIMIT 1),
+                    (SELECT json_extract(e.snapshot, '$.contribution') IS NOT NULL
+                       FROM executions e WHERE e.id = reviewer.execution_id)
              FROM artifacts a
              JOIN jobs reviewer ON reviewer.id = a.job_id
              JOIN jobs builder ON builder.id = reviewer.parent_job_id
@@ -174,14 +176,15 @@ pub(crate) async fn record_conn(conn: &TrackedConnection, artifact_id: &str) -> 
     let builder = row.text(8)?;
     let sender_run_id = row.opt_text(9)?;
     let run_id_at_send = row.opt_text(10)?;
+    let stewarding = row.opt_i64(11)?.unwrap_or(0) != 0;
 
     let reviewer_uri = node_uri(conn, &reviewer).await?;
     let builder_uri = node_uri(conn, &builder).await?;
     let content = verdict.render(&reviewer_uri, &name, version, round, &head);
     let approved = matches!(verdict.verdict, VerdictKind::Approved);
-    // Stewarding is not yet part of an execution. When it is, its approvals
-    // need Steer here so the builder can file the upstream update.
-    let urgency = if approved {
+    // An approval in an execution stewarding an upstream PR is what lets the
+    // builder file its `update`, so it wakes the builder like findings do.
+    let urgency = if approved && !stewarding {
         DeliveryUrgency::Passive
     } else {
         DeliveryUrgency::Steer
@@ -409,6 +412,30 @@ mod tests {
             Ok((row.text(0)?, row.text(1)?))
         }).await.unwrap();
         assert_eq!(pushes, vec![("builder".into(), "passive".into())]);
+    }
+
+    /// In an execution stewarding an upstream PR an approval is what lets the
+    /// builder file its `update`, so it wakes the builder.
+    #[tokio::test]
+    async fn an_approval_steers_the_builder_of_a_stewarding_execution() {
+        let db = execution().await;
+        db.execute_script(
+            "UPDATE executions SET snapshot = '{\"contribution\":{\"contributionId\":\"c\"}}' WHERE id = 'e';",
+        )
+        .await
+        .unwrap();
+        store(&db, r#"{"verdict":"approved"}"#).await.unwrap();
+        let rows = db
+            .query_all(
+                "SELECT m.urgency, mr.wake FROM messages m
+                   JOIN message_recipients mr ON mr.message_id = m.id
+                  WHERE m.id LIKE 'review-verdict:%'",
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows, vec![("steer".into(), "wake".into())]);
     }
 
     #[tokio::test]
