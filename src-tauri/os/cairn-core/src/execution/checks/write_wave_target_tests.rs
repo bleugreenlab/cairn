@@ -545,6 +545,7 @@ async fn an_unrelated_write_requests_a_verdict_when_the_checkout_runtime_refuses
     let a_key = key_of(&at_a.keyed, "migrations").to_string();
     f.tools = old_tools;
     let coordinate = |head: &str, tree: &str| OwnedHeadVerdictKeys {
+        base_lint: None,
         tree_hash: tree.into(),
         input_hashes: HashMap::from([("migrations".into(), a_key.clone())]),
         job_id: "job-a".into(),

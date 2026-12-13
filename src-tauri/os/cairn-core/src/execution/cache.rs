@@ -315,6 +315,88 @@ fn passing_row_sql() -> String {
     )
 }
 
+/// The verdict row that projects observation `observation_id` of `check_name`
+/// at `input_hash`, while the cache still holds it: a later run at the same
+/// key replaces it.
+pub(crate) async fn check_result_for_observation_conn(
+    conn: &crate::storage::TrackedConnection,
+    project_id: &str,
+    check_name: &str,
+    input_hash: &str,
+    observation_id: &str,
+) -> DbResult<Option<CheckResultCacheEntry>> {
+    let sql = format!(
+        "SELECT project_id, tree_hash, input_hash, check_name, exit_code,
+                passed, output_tail, duration_ms, ran_at, target_results_json,
+                job_id, cached, failure_kind, executor_id, executor_device_id,
+                executor_connection_generation, executor_slot_id, executor_lease_epoch,
+                executor_started_at_unix_ms, executor_finished_at_unix_ms,
+                toolchain_fingerprint, infra_failure_streak,
+                json_object('source',config_source,'commit',defined_by_commit_sha,'project',config_project_id,'store',config_store_sha), source_observation_id, source_observation_evicted
+           FROM check_result_cache INDEXED BY {CHECK_RESULT_CACHE_KEY_INDEX}
+          WHERE project_id = ?1 AND check_name = ?2 AND input_hash = ?3
+            AND source_observation_id = ?4 AND {}
+          ORDER BY ran_at DESC LIMIT 1",
+        RowFamily::Verdict.predicate("row_family"),
+    );
+    let mut rows = conn
+        .query(
+            &sql,
+            (
+                project_id.to_string(),
+                check_name.to_string(),
+                input_hash.to_string(),
+                observation_id.to_string(),
+            ),
+        )
+        .await?;
+    match rows.next().await? {
+        Some(row) => Ok(Some(row_to_check_result(&row)?)),
+        None => Ok(None),
+    }
+}
+
+impl CheckResultCacheEntry {
+    /// A row standing for `observation` once the cache no longer holds the one
+    /// that projected it: its exit and its stored compact result, which
+    /// carries the run's own declaration but no finding set.
+    pub(crate) fn standing_for_observation(
+        project_id: &str,
+        observation: crate::execution::checks_status::RecordedObservation<'_>,
+    ) -> Self {
+        Self {
+            project_id: project_id.to_string(),
+            tree_hash: observation.tree_hash.to_string(),
+            input_hash: observation.input_hash.to_string(),
+            check_name: observation.check_name.to_string(),
+            exit_code: observation.exit_code,
+            passed: observation.exit_code == 0 && observation.failure_kind.is_none(),
+            output_tail: String::new(),
+            duration_ms: 0,
+            ran_at: 0,
+            target_results_json: observation
+                .verdict_result
+                .and_then(|parsed| serde_json::to_string(parsed).ok()),
+            job_id: None,
+            cached: None,
+            failure_kind: observation.failure_kind.map(str::to_string),
+            infra_failure_streak: 0,
+            executor_id: None,
+            executor_device_id: None,
+            executor_connection_generation: None,
+            executor_cell_id: None,
+            executor_lease_epoch: None,
+            executor_started_at_unix_ms: None,
+            executor_finished_at_unix_ms: None,
+            toolchain_fingerprint: None,
+            defined_by_commit_sha: None,
+            governing_revision: None,
+            source_observation_id: Some(observation.observation_id.to_string()),
+            source_observation_evicted: false,
+        }
+    }
+}
+
 /// The newest recorded finding set a lint result `parser` wrote carries for one
 /// `(check, input hash)` lane, of either verdict: the set describes the tree,
 /// not the verdict computed from it, so a branch run's red over its base and
@@ -520,11 +602,14 @@ pub(crate) struct HeadVerdictKeys<'a> {
     pub job_id: &'a str,
     pub commit_sha: &'a str,
     /// The merge base this head's lanes are judged against, when the reader
-    /// knows it. A base-subtracting lane's row is judged against its base's
-    /// recorded finding set at read time, and a row that subtracted another
-    /// base answers this head only when its tree is clean
-    /// (`lint_baseline::judge_recorded_row_conn`).
+    /// knows it. A base-subtracting lane's row is judged against a base's
+    /// recorded finding set at read time, this one's even when the row
+    /// subtracted another (`lint_baseline::judge_recorded_row_conn`).
     pub base_commit: Option<&'a str>,
+    /// `base_commit` keyed for each subtracting check, which a row that
+    /// subtracted another base is judged against; `None` when the reader could
+    /// not resolve the keys.
+    pub base_lint: Option<&'a crate::execution::lint_baseline::ReaderBaseKeys>,
     /// The keys earlier runner builds made for this head's checks, newest
     /// build first. Each finds only what that build recorded at this tree;
     /// none is a key anything is reused by. Empty where the caller holds no
@@ -555,6 +640,7 @@ pub(crate) struct OwnedHeadVerdictKeys {
     pub job_id: String,
     pub commit_sha: String,
     pub base_commit: Option<String>,
+    pub base_lint: Option<crate::execution::lint_baseline::ReaderBaseKeys>,
     pub earlier_builds: Vec<BuildInputHashes>,
     pub governing_revision: ConfigRevision,
     pub expected_toolchain: String,
@@ -568,6 +654,7 @@ impl OwnedHeadVerdictKeys {
             job_id: &self.job_id,
             commit_sha: &self.commit_sha,
             base_commit: self.base_commit.as_deref(),
+            base_lint: self.base_lint.as_ref(),
             earlier_builds: &self.earlier_builds,
             governing_revision: &self.governing_revision,
             expected_toolchain: &self.expected_toolchain,
@@ -583,6 +670,7 @@ impl From<HeadVerdictKeys<'_>> for OwnedHeadVerdictKeys {
             job_id: head.job_id.to_string(),
             commit_sha: head.commit_sha.to_string(),
             base_commit: head.base_commit.map(str::to_string),
+            base_lint: head.base_lint.cloned(),
             earlier_builds: head.earlier_builds.to_vec(),
             governing_revision: head.governing_revision.clone(),
             expected_toolchain: head.expected_toolchain.to_string(),
@@ -3775,6 +3863,11 @@ fn compact_verdict_result(json: Option<&str>) -> Option<String> {
         ingestion: Option<serde_json::Value>,
         #[serde(default)]
         report: Option<String>,
+        // A lint result's tree set and the base it subtracted: what judges
+        // the observation again once the cache row projecting it is
+        // replaced. Bounded by `MAX_LINT_TREE_FINDINGS`.
+        #[serde(default)]
+        lint_findings: Option<serde_json::Value>,
     }
     let summary: Summary = serde_json::from_str(json?).ok()?;
     let mut compact = serde_json::json!({
@@ -3799,6 +3892,9 @@ fn compact_verdict_result(json: Option<&str>) -> Option<String> {
             .map_or(serde_json::Value::Null, serde_json::Value::String);
     } else if let Some(ingestion) = summary.ingestion {
         compact["ingestion"] = ingestion;
+    }
+    if let Some(findings) = summary.lint_findings.filter(|findings| !findings.is_null()) {
+        compact["lintFindings"] = findings;
     }
     // Keep transfer losses even for producers without evidence accounting.
     // Existing compact rows retain their original shape unless they carry one.
@@ -6652,6 +6748,7 @@ pub(crate) mod tests {
             .map(|(name, hash)| (name.to_string(), hash.to_string()))
             .collect();
         let head = OwnedHeadVerdictKeys {
+            base_lint: None,
             tree_hash: tree_hash.to_string(),
             input_hashes,
             job_id: job_id.to_string(),
@@ -8922,6 +9019,7 @@ pub(crate) mod tests {
         // With both rows standing, the lane readers have something to choose
         // between: the answer is shown and the death is noted beside it.
         let head = OwnedHeadVerdictKeys {
+            base_lint: None,
             tree_hash: "tree-commit-1".to_string(),
             input_hashes: [("rust".to_string(), "input-rust".to_string())].into(),
             job_id: "job-1".to_string(),
@@ -9371,6 +9469,7 @@ pub(crate) mod tests {
                         conn,
                         "project-a",
                         HeadVerdictKeys {
+                            base_lint: None,
                             tree_hash: "tree",
                             input_hashes: &input_hashes,
                             job_id: "job-1",

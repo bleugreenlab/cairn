@@ -9,6 +9,9 @@ use cairn_core::internal::execution::cache::{
     get_check_result_observation_by_id, CheckResultObservationProjection,
 };
 use cairn_core::internal::execution::checks::requests;
+use cairn_core::internal::execution::checks_status::{
+    declared_observation_verdict, observation_verdict, ObservationVerdict,
+};
 use cairn_core::internal::mcp::handlers::branch::resolve_for_read;
 use cairn_core::internal::mcp::handlers::run_context::project_id_by_key;
 use cairn_core::internal::mcp::types::McpCallbackRequest;
@@ -70,7 +73,7 @@ pub(super) async fn read_project_check_observation(
                 Err(error) => return Err(format!("Unable to read check observation: {error}")),
             };
         return match get_check_result_observation_by_id(db.clone(), &project_id, &id) {
-            Ok(Some(observation)) => Ok(render_ledger_row(orch, project, &observation)),
+            Ok(Some(observation)) => Ok(render_ledger_row(orch, &db, project, &observation)),
             Ok(None) => {
                 cairn_platform::stack::off_frame(|| {
                     missing_numbered_observation(&db, project, &project_id, number)
@@ -81,7 +84,7 @@ pub(super) async fn read_project_check_observation(
         };
     }
     let legacy = |observation: &CheckResultObservationProjection| {
-        let page = render_ledger_row(orch, project, observation);
+        let page = render_ledger_row(orch, &db, project, observation);
         match observation.number {
             Some(number) => format!(
                 "{}\n\n{page}",
@@ -94,7 +97,7 @@ pub(super) async fn read_project_check_observation(
         }
     };
     let Some(uuid) = uuid else {
-        return match get_check_result_observation_by_handle(db, &project_id, handle) {
+        return match get_check_result_observation_by_handle(db.clone(), &project_id, handle) {
             Ok(Some(observation)) => Ok(legacy(&observation)),
             Ok(None) => Err("Check observation not found".to_string()),
             Err(error) => Err(format!("Unable to read check observation: {error}")),
@@ -102,7 +105,7 @@ pub(super) async fn read_project_check_observation(
     };
     // A UUID is either a raw observation row id or a check request id; only a
     // lookup tells which, and an address naming neither is simply not found.
-    match get_check_result_observation_by_id(db, &project_id, &uuid) {
+    match get_check_result_observation_by_id(db.clone(), &project_id, &uuid) {
         Ok(Some(observation)) => return Ok(legacy(&observation)),
         Ok(None) => {}
         Err(error) => return Err(format!("Unable to read check observation: {error}")),
@@ -143,6 +146,7 @@ async fn missing_numbered_observation(
 /// handle; a row recorded before handles existed cites its commit coordinate.
 fn render_ledger_row(
     orch: &Orchestrator,
+    db: &std::sync::Arc<cairn_db::storage::LocalDb>,
     project: &str,
     observation: &CheckResultObservationProjection,
 ) -> String {
@@ -163,7 +167,7 @@ fn render_ledger_row(
     let citation = observation
         .number
         .map(|number| cairn_uri::build_project_check_observation_uri(project, number));
-    render_observation(
+    render_observation_page(
         project,
         &observation.source_commit_sha,
         &observation.source_commit_sha,
@@ -171,7 +175,9 @@ fn render_ledger_row(
         observation,
         citation.as_deref(),
         ran_on(orch, observation).as_deref(),
+        Some(&judged_verdict(db, observation)),
     )
+    .body
 }
 
 /// The lowercase hyphenated form of a 36-character UUID, or `None` for any
@@ -226,7 +232,7 @@ pub(super) fn render_answer_lines(value: &serde_json::Value) -> Vec<String> {
                     no_verdict["cause"].as_str().unwrap_or("")
                 ),
                 (_, Some(true)) if result["verified"] == false => format!(
-                    "passed, unverified: {}",
+                    "unverified \u{2014} {}",
                     result["unverifiedReason"]
                         .as_str()
                         .unwrap_or("no verdict witness")
@@ -542,7 +548,7 @@ pub(super) async fn read_project_check_results_page(
     }
 
     match get_check_result_observation_at_revision(
-        db,
+        db.clone(),
         &project_id,
         &resolution.commit_id,
         &query.suite,
@@ -562,6 +568,7 @@ pub(super) async fn read_project_check_results_page(
             &observation,
             None,
             ran_on(orch, &observation).as_deref(),
+            Some(&judged_verdict(&db, &observation)),
         )),
         Ok(None) => Ok(RecordPage {
             body: render_miss(
@@ -650,6 +657,7 @@ fn verdict_runtime_line(observation: &CheckResultObservationProjection) -> Strin
     )
 }
 
+#[cfg(test)]
 fn render_observation(
     project: &str,
     revision: &str,
@@ -667,6 +675,7 @@ fn render_observation(
         observation,
         permalink,
         ran_on,
+        None,
     )
     .body
 }
@@ -751,6 +760,27 @@ fn governing_revision_label(
     }
 }
 
+/// An observation's verdict judged as every surface judges it
+/// ([`observation_verdict`]), or as its run declared it when the store cannot
+/// be read to judge it.
+fn judged_verdict(
+    db: &std::sync::Arc<cairn_db::storage::LocalDb>,
+    observation: &CheckResultObservationProjection,
+) -> ObservationVerdict {
+    observation_verdict(db.clone(), &observation.project_id, observation.into()).unwrap_or_else(
+        |error| {
+            log::debug!(
+                "observation {} judged as declared: {error}",
+                observation.observation_id
+            );
+            declared_observation_verdict(&observation.project_id, observation.into())
+        },
+    )
+}
+
+/// `verdict` is the observation's judged verdict; `None` reads it as its run
+/// declared it.
+#[allow(clippy::too_many_arguments)]
 fn render_observation_page(
     project: &str,
     revision: &str,
@@ -759,7 +789,16 @@ fn render_observation_page(
     observation: &CheckResultObservationProjection,
     permalink: Option<&str>,
     ran_on: Option<&str>,
+    verdict: Option<&ObservationVerdict>,
 ) -> RecordPage {
+    let declared;
+    let verdict = match verdict {
+        Some(verdict) => verdict,
+        None => {
+            declared = declared_observation_verdict(&observation.project_id, observation.into());
+            &declared
+        }
+    };
     let short_commit = commit.get(..12).unwrap_or(commit);
     let handle = format!("{}@{short_commit}", observation.check_name);
     let params = encode_query_params(&[
@@ -850,7 +889,7 @@ fn render_observation_page(
         format!("- Source content hash: {}", observation.source_input_hash),
         format!(
             "- Verdict: {} (exit {})",
-            observation.verdict, observation.exit_code
+            verdict.words, observation.exit_code
         ),
         verdict_platform_line(observation, ran_on),
         verdict_runtime_line(observation),
@@ -872,6 +911,17 @@ fn render_observation_page(
                 .unwrap_or("unrecorded (legacy row)")
         ),
     ];
+    // The judged verdict's own lines sit under it: what the run recorded when
+    // the judgement read now differs, and a lint row's findings.
+    if let Some(at) = body.iter().position(|line| line.starts_with("- Verdict: ")) {
+        let extra = verdict
+            .recorded
+            .iter()
+            .map(|recorded| format!("- Recorded: {recorded}"))
+            .chain(verdict.report.iter().map(|line| format!("  {line}")))
+            .collect::<Vec<_>>();
+        body.splice(at + 1..at + 1, extra);
+    }
     body.extend(count_lines);
     if count_mismatch {
         body.push(format!(
@@ -1505,6 +1555,77 @@ mod tests {
             page,
             "Invalid check observation address: expected its number"
         );
+    }
+
+    /// The observation page leads with the judged verdict: a lint run that
+    /// disowned its green reads `unverified — <reason>`, never `passed`, and
+    /// once its base's set lands it reads the verdict that set gives, naming
+    /// what the run recorded and the finding it adds. Judged from the stored
+    /// result alone: no cache row projects this observation.
+    #[tokio::test]
+    async fn the_observation_page_leads_with_the_judged_verdict() {
+        const REASON: &str = "no baseline for main tree base-tree (no recorded result carries a finding set for its inputs)";
+        let platform = cairn_core::internal::execution::check_identity::gating_platform();
+        let (_root, orch) = request_fixture().await;
+        let db = orch.db.for_project("proj").await;
+        let result = serde_json::json!({
+            "parser": "rust-lint", "complete": true, "selection": "unknown",
+            "passed": 0, "failed": 0, "skipped": 0, "deferred": 0, "failures": [],
+            "unverified": REASON,
+            "lintFindings": { "tree": ["clippy|type_complexity|port.rs|very complex type"],
+                "baseline": { "base": "main", "commit": "base", "tree": "base-tree",
+                    "inputHash": "base-input", "missing": "no recorded finding set" } }
+        });
+        db.execute(
+            "INSERT INTO check_result_observations
+               (id,public_handle,project_id,commit_sha,tree_hash,check_name,input_hash,
+                environment_fingerprint,exit_code,verdict,complete,reusable,non_reusable_reason,
+                parser_version,result_schema_version,ran_at,duration_ms,cadence,output_tail,
+                verdict_result_json,verdict_platform)
+             VALUES('obs-lint','a1b2c3d4e5f6a1b2c3d4e5f6','p','head','head-tree','rust-lint',
+                'head-input','env',0,'passed',1,0,'the run declared its own result unverified',
+                1,1,1000,1,'review','',?1,?2)",
+            (result.to_string(), platform.to_string()),
+        )
+        .await
+        .unwrap();
+        let page = read_project_check_observation(&orch, "proj", "1")
+            .await
+            .unwrap();
+        assert!(
+            page.contains(&format!("- Verdict: unverified \u{2014} {REASON} (exit 0)")),
+            "{page}"
+        );
+
+        db.execute(
+            "INSERT INTO check_result_cache(project_id, tree_hash, input_hash, check_name,
+                     environment_fingerprint, exit_code, passed, output_tail, duration_ms, ran_at,
+                     target_results_json, verdict_platform)
+             VALUES ('p', 'base-tree', 'base-input', 'rust-lint', 'env-base', 0, 1, '', 1, 2000,
+                     ?1, ?2)",
+            (
+                serde_json::json!({
+                    "schemaVersion": 1, "parser": "rust-lint", "complete": true,
+                    "selection": "unknown", "passed": 0, "failed": 0, "skipped": 0,
+                    "failures": [], "lintFindings": { "tree": [] }
+                })
+                .to_string(),
+                platform.to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+        let page = read_project_check_observation(&orch, "proj", "1")
+            .await
+            .unwrap();
+        assert!(page.contains("- Verdict: failed (exit 0)"), "{page}");
+        assert!(
+            page.contains(&format!(
+                "- Recorded: unverified \u{2014} {REASON} (judged now against base base)"
+            )),
+            "{page}"
+        );
+        assert!(page.contains("port.rs type_complexity"), "{page}");
     }
 
     #[tokio::test]

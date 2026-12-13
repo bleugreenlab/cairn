@@ -6,7 +6,9 @@
 //! Agent-facing only. The operator's merge never renders it and it is never
 //! told to the operator (tenets 1359 and 1500).
 
-use super::resolution::{short_head, LaneAtResolution, LaneSnapshot, MainOwn, NoVerdict};
+use super::resolution::{
+    short_head, LaneAtResolution, LaneObservation, LaneSnapshot, MainOwn, NoVerdict,
+};
 
 /// What the paragraph says beside the lanes themselves.
 pub(super) struct MergeLaneContext<'a> {
@@ -186,6 +188,23 @@ fn no_verdict_reason(lane: &LaneAtResolution) -> String {
 
 fn no_verdict_on_head(lane: &LaneAtResolution, in_wave: impl Fn(&str) -> String) -> String {
     match &lane.no_verdict {
+        // A row the run itself disowned: the lane's words, with the
+        // observation that holds them.
+        Some(NoVerdict::Ended {
+            detail: Some(detail),
+        }) if lane.state == "unverified" => {
+            let cited = match &lane.observation {
+                Some(LaneObservation::Cited { uri: Some(uri), .. }) => format!(" ({uri})"),
+                Some(LaneObservation::Cited { id, uri: None }) => {
+                    format!(" (observation `{id}`)")
+                }
+                _ => String::new(),
+            };
+            format!(
+                "unverified \u{2014} {}{cited}",
+                detail.trim_end_matches('.')
+            )
+        }
         Some(NoVerdict::Queued) => in_wave("queued"),
         Some(NoVerdict::Running) => in_wave("running"),
         Some(NoVerdict::NeverRan) => "never ran on this head".to_string(),
@@ -227,6 +246,36 @@ fn main_own_clause(name: &str, own: &MainOwn) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lane whose row its run disowned names the run's reason in the words
+    /// every surface uses, and the observation that holds them.
+    #[test]
+    fn an_unverified_lane_names_its_reason_and_observation() {
+        const REASON: &str = "no baseline for main tree e67e1b2a197b (no recorded result carries a finding set for its inputs)";
+        let mut unverified = lane(
+            "rust-lint",
+            "review",
+            "unverified",
+            Some(NoVerdict::Ended {
+                detail: Some(REASON.to_string()),
+            }),
+        );
+        unverified.observation = Some(LaneObservation::Cited {
+            id: "obs".into(),
+            uri: Some("cairn://p/cairn/check-observations/369655".into()),
+        });
+        let reply = merge_lanes_paragraph(Ok(&snapshot(vec![unverified])), &AGENT);
+        assert!(
+            reply.contains(&format!(
+                "\n- rust-lint: unverified \u{2014} {REASON} (cairn://p/cairn/check-observations/369655)"
+            )),
+            "{reply}"
+        );
+        assert!(
+            reply.contains("1 of 1 that apply to this change had no verdict"),
+            "{reply}"
+        );
+    }
 
     fn lane(
         name: &str,
@@ -331,7 +380,7 @@ mod tests {
              - rust-tests: queued in review wave `att-1`, no verdict\n\
              - frontend-tests: running in review wave `att-1`, no verdict\n\
              - typecheck: never ran on this head\n\
-             - lint: ended without a verdict (no test ran)\n\
+             - lint: unverified — no test ran\n\
              - novel: this build cannot run it\n\
              Merged without verdicts from: rust-tests, frontend-tests, typecheck, lint, novel \
              (tenet 1529: an agent merges a head only once each branch lane that applies has a verdict on it, and not over a red of its own).\n\

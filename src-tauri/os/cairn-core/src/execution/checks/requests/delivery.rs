@@ -201,7 +201,8 @@ pub(super) async fn restore_requester_wake(
 }
 
 /// The one-word outcome a notice leads with. Only a recorded run of the check
-/// is `passed` or `failed`; everything else says it has no verdict.
+/// is `passed`, `failed` or `unverified`; everything else says it has no
+/// verdict.
 fn outcome(answer: &CheckRequestAnswer) -> &'static str {
     use CheckRequestAnswer as A;
     match answer {
@@ -210,6 +211,7 @@ fn outcome(answer: &CheckRequestAnswer) -> &'static str {
         {
             "no verdict"
         }
+        A::Complete { result } if result.passed && !result.verified => "unverified",
         A::Complete { result } if result.passed => "passed",
         A::Complete { .. } => "failed",
         A::Cancelled { .. } => "cancelled, no verdict",
@@ -217,6 +219,15 @@ fn outcome(answer: &CheckRequestAnswer) -> &'static str {
         A::RegenerationPending { .. } => "no verdict owed",
         A::ConflictsWithBase { .. } | A::Failed { .. } => "no verdict",
         A::Queued { .. } | A::Running { .. } | A::Parked { .. } => "not settled",
+    }
+}
+
+/// The outcome and its words; an unverified answer's words already lead with
+/// the outcome.
+fn summary(answer: &CheckRequestAnswer) -> String {
+    match outcome(answer) {
+        "unverified" => verdict_words(answer),
+        outcome => format!("{outcome}: {}", verdict_words(answer)),
     }
 }
 
@@ -231,6 +242,7 @@ pub(crate) async fn settled_notice(
     row: &CheckRequestRow,
     answer: &CheckRequestAnswer,
 ) -> String {
+    let answer = &super::judged_answer(db, &row.project_id, answer.clone()).await;
     let result = match answer {
         CheckRequestAnswer::Complete { result } => Some(result.as_ref()),
         _ => None,
@@ -244,10 +256,9 @@ pub(crate) async fn settled_notice(
         .map(|commit| format!(" at `{}`", &commit[..commit.len().min(12)]))
         .unwrap_or_default();
     let mut out = format!(
-        "[Check request settled] `{}` on `{revision}`{at} \u{2014} {}: {}.",
+        "[Check request settled] `{}` on `{revision}`{at} \u{2014} {}.",
         row.suite,
-        outcome(answer),
-        verdict_words(answer)
+        summary(answer)
     );
     if let Some(carried) = carried_clause(db, row).await {
         out.push_str(&format!("\n{carried}"));
@@ -539,6 +550,112 @@ pub(super) async fn announce_cut_off_settlements(orch: &Orchestrator) {
 #[cfg(test)]
 mod tests {
     use super::waits_on;
+
+    /// A requested lint run's answer is judged as its observation is: the
+    /// settle notice says what the run declared until its base's set lands,
+    /// then the verdict that set gives, without a rerun.
+    #[tokio::test]
+    async fn a_requested_lint_answer_settles_as_its_observation_is_judged() {
+        use crate::execution::lint_baseline::fixture;
+        let db = crate::execution::cache::testing::cache_db().await;
+        fixture::record_unverified_lint_observation(&db);
+        let parsed = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "parser": "rust-lint", "complete": true, "selection": "unknown",
+            "passed": 0, "failed": 0, "skipped": 0, "failures": [], "unverified": fixture::REASON,
+        }))
+        .unwrap();
+        let outcome = crate::execution::checks::CheckOutcome {
+            left_running: None,
+            consumer_guard: None,
+            cancelled: None,
+            name: "rust-lint".into(),
+            passed: true,
+            exit_code: Some(0),
+            failure_kind: None,
+            parsed: Some(parsed),
+            output_tail: String::new(),
+            cached: false,
+            duration_ms: 1,
+            suppressed_after: None,
+            recorded: Some(crate::execution::cache::RecordedCheckObservation {
+                id: "obs-lint".into(),
+                number: 7,
+                ran_at: 100,
+                environment_fingerprint: "env-1".into(),
+                executor_id: None,
+                reusable: false,
+            }),
+            not_recorded: None,
+        };
+        let answer = super::CheckRequestAnswer::Complete {
+            result: Box::new(crate::execution::checks::manual::manual_configured_check_result(
+                "rust-lint",
+                "cairn",
+                "head".into(),
+                "head-tree".into(),
+                "head-input".into(),
+                Some("bun run check:rust"),
+                outcome,
+            )),
+        };
+        let observation = "cairn://p/cairn/check-observations/7";
+        let judged = super::super::judged_answer(&db, "project-a", answer.clone()).await;
+        assert_eq!(
+            super::summary(&judged),
+            format!("unverified \u{2014} {} (fresh), {observation}", fixture::REASON)
+        );
+        fixture::land_clean_base(&db).await;
+        let judged = super::super::judged_answer(&db, "project-a", answer).await;
+        assert_eq!(
+            super::summary(&judged),
+            format!("failed: recorded failed (fresh), {observation}")
+        );
+    }
+
+    /// A green whose run declared it unverified settles as `unverified —
+    /// <reason>`, never `passed` (tenet 1529; cairn/9072's lint request).
+    #[test]
+    fn a_disowned_green_settles_as_unverified_in_its_own_words() {
+        const REASON: &str = "no baseline for main tree e67e1b2a197b (no recorded result carries a finding set for its inputs)";
+        let parsed = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "parser": "rust-lint", "complete": true, "selection": "unknown",
+            "passed": 0, "failed": 0, "skipped": 0, "failures": [], "unverified": REASON,
+        }))
+        .unwrap();
+        let outcome = crate::execution::checks::CheckOutcome {
+            left_running: None,
+            consumer_guard: None,
+            cancelled: None,
+            name: "rust-lint".into(),
+            passed: true,
+            exit_code: Some(0),
+            failure_kind: None,
+            parsed: Some(parsed),
+            output_tail: String::new(),
+            cached: false,
+            duration_ms: 1,
+            suppressed_after: None,
+            recorded: None,
+            not_recorded: None,
+        };
+        let result = crate::execution::checks::manual::manual_configured_check_result(
+            "rust-lint",
+            "cairn",
+            "head".into(),
+            "tree".into(),
+            "input".into(),
+            Some("bun run check:rust"),
+            outcome,
+        );
+        let answer = super::CheckRequestAnswer::Complete {
+            result: Box::new(result),
+        };
+        assert_eq!(super::outcome(&answer), "unverified");
+        assert_eq!(
+            super::summary(&answer),
+            format!("unverified \u{2014} {REASON} (fresh), not recorded")
+        );
+    }
 
     #[test]
     fn a_checks_wait_names_the_requests_it_waits_on() {

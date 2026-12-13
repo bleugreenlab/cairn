@@ -191,6 +191,12 @@ pub(crate) struct WavePlan {
     /// plan recorded before captures existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture: Option<crate::execution::checks::CheckCapture>,
+    /// `base` keyed for each subtracting check, from the document the wave
+    /// shipped its lint lanes, so a reader of the plan judges a lint row that
+    /// subtracted another base against this one without the checkout. Absent
+    /// from a plan recorded before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_lint: Option<crate::execution::lint_baseline::ReaderBaseKeys>,
 }
 
 /// [`WavePlan::unsupported`] as recorded in `plan_json`: each check together
@@ -2956,6 +2962,9 @@ async fn run_turn_end_checks_inner(
         expected_toolchain,
         unsupported,
         capture: Some(crate::execution::checks::CheckCapture::of(&capture)),
+        base_lint: base_findings
+            .as_ref()
+            .map(crate::execution::lint_baseline::reader_base_keys),
     });
     record_wave_plan(&owning_db, job_id, attempt_id, &plan).await;
     cancel.set_runtime_status(attempt_id, plan);
@@ -4505,8 +4514,8 @@ fn push_check_lines(
             }
             NodeCheckState::Unverified => {
                 let annotation = format_status_annotation(status)
-                    .map(|a| format!(" — {a}"))
-                    .unwrap_or_default();
+                    .map(|a| format!(": unverified \u{2014} {a}"))
+                    .unwrap_or_else(|| ": unverified".to_string());
                 out.push_str(&format!(
                     "- ⚠ {}{annotation}{}\n",
                     status.name,
@@ -6157,6 +6166,7 @@ mod tests {
                 transition_turn_end_attempt(&orch, job, id, "submitted", None).unwrap();
             }
             let plan = std::sync::Arc::new(WavePlan {
+                base_lint: None,
                 capture: None,
                 head: "old-head-0123456789".into(),
                 governing_revision: None,

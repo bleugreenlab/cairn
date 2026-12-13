@@ -2611,7 +2611,9 @@ pub(crate) async fn recover_manual_check_result(
             consumer_guard: None,
             cancelled: None,
             name: check_name.clone(),
-            passed: row.text(12)? == "passed",
+            // The exit, not the stored `verdict` word: whether the green is a
+            // verdict is the run's own declaration, which the result judges.
+            passed: row.i64(11)? == 0 && row.opt_text(13)?.is_none(),
             exit_code: Some(row.i64(11)? as i32),
             failure_kind: row.opt_text(13)?.as_deref().and_then(CheckFailureKind::from_stored),
             parsed,

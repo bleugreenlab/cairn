@@ -2024,6 +2024,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({"command": "true", "when": "review"}))
                 .unwrap();
         let plan = crate::execution::checks_turn_end::WavePlan {
+            base_lint: None,
             capture: None,
             governing_revision: None,
             head: "feedfacecafe0123".to_string(),

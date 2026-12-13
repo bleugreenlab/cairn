@@ -7192,6 +7192,7 @@ mod tests {
             serde_yaml::from_str("command: bun run ownership-check\nwhen: review\n").unwrap();
         let name = "ownership-check".to_string();
         let plan = crate::execution::checks_turn_end::WavePlan {
+            base_lint: None,
             capture: None,
             governing_revision: None,
             head: "head".into(),

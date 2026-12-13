@@ -3027,11 +3027,14 @@ async fn open_questions_census(db: &LocalDb, job_id: &str, base_uri: &str, now: 
 }
 
 /// Oldest first again: the newest observation of a check name replaces the
-/// one before it, so each child ends with one current verdict per check. Read
-/// from `idx_check_result_observations_job` alone; an observation's row
-/// carries its output tail.
+/// one before it, so each child ends with one current observation per check,
+/// named by where it sits in its job's ledger and judged afterwards
+/// ([`job_observation_verdicts`]). Read from `idx_check_result_observations_job`
+/// alone; an observation's row carries its output tail.
+///
+/// [`job_observation_verdicts`]: cairn_core::internal::execution::checks_status::job_observation_verdicts
 const CHILD_CHECKS_SQL: &str = concat!(
-    "SELECT child.id, o.check_name, o.verdict
+    "SELECT child.id, o.check_name, o.job_id, o.ran_at
        FROM issues child INDEXED BY idx_issues_parent_thread_id
        JOIN jobs j ON j.issue_id = child.id
        JOIN check_result_observations o ON o.job_id = j.id
@@ -3159,7 +3162,11 @@ struct ChildStatus {
     failures: Vec<String>,
     pr: Option<(i64, String)>,
     /// The newest verdict per check name across this child's jobs.
-    checks: Vec<(String, String)>,
+    /// Each check's newest observation, judged.
+    checks: Vec<(
+        String,
+        cairn_core::internal::execution::checks_status::VerdictState,
+    )>,
     unanswered_questions: i64,
     last_activity_at: Option<i64>,
     /// When the child reached its resolution, which is what orders resolved
@@ -3397,21 +3404,25 @@ impl ChildStatus {
         if self.checks.is_empty() {
             return None;
         }
-        let failing: Vec<&str> = self
-            .checks
-            .iter()
-            .filter(|(_, verdict)| verdict != "passed")
-            .map(|(name, _)| name.as_str())
-            .collect();
-        if failing.is_empty() {
-            return Some(format!("checks {}✓", self.checks.len()));
+        use cairn_core::internal::execution::checks_status::VerdictState;
+        let named = |state: VerdictState| -> Vec<&str> {
+            self.checks
+                .iter()
+                .filter(|(_, verdict)| *verdict == state)
+                .map(|(name, _)| name.as_str())
+                .collect()
+        };
+        let (unverified, failing) = (named(VerdictState::Unverified), named(VerdictState::Failed));
+        let mut summary = format!(
+            "checks {}✓",
+            self.checks.len() - unverified.len() - failing.len()
+        );
+        for (names, mark) in [(unverified, "⚠"), (failing, "✗")] {
+            if !names.is_empty() {
+                summary.push_str(&format!(" {}{mark} ({})", names.len(), names.join(", ")));
+            }
         }
-        Some(format!(
-            "checks {}✓ {}✗ ({})",
-            self.checks.len() - failing.len(),
-            failing.len(),
-            failing.join(", ")
-        ))
+        Some(summary)
     }
 }
 
@@ -3825,20 +3836,44 @@ async fn load_children(
     }
 
     let checks = thread_rows(db, CHILD_CHECKS_SQL, thread_id, |row| {
-        Ok(match (row.text(0), row.text(1), row.text(2)) {
-            (Ok(issue_id), Ok(name), Ok(verdict)) => Some((issue_id, name, verdict)),
+        Ok(match (row.text(0), row.text(1), row.text(2), row.i64(3)) {
+            (Ok(issue_id), Ok(name), Ok(job_id), Ok(ran_at)) => {
+                Some((issue_id, name, job_id, ran_at))
+            }
             _ => None,
         })
     })
     .await
     .unwrap_or_default();
-    for (issue_id, name, verdict) in checks {
-        let Some(child) = at.get(&issue_id).map(|index| &mut children[*index]) else {
+    // Each child's newest observation per check, then each judged once.
+    let mut newest: Vec<(usize, String, String, i64)> = Vec::new();
+    for (issue_id, name, job_id, ran_at) in checks {
+        let Some(&index) = at.get(&issue_id) else {
             continue;
         };
-        match child.checks.iter_mut().find(|(known, _)| *known == name) {
-            Some(entry) => entry.1 = verdict,
-            None => child.checks.push((name, verdict)),
+        match newest
+            .iter_mut()
+            .find(|(child, known, _, _)| *child == index && *known == name)
+        {
+            Some(entry) => (entry.2, entry.3) = (job_id, ran_at),
+            None => newest.push((index, name, job_id, ran_at)),
+        }
+    }
+    let verdicts = cairn_core::internal::execution::checks_status::job_observation_verdicts(
+        db,
+        newest
+            .iter()
+            .map(|(_, name, job_id, ran_at)| (job_id.clone(), name.clone(), *ran_at))
+            .collect(),
+    )
+    .await
+    .unwrap_or_else(|error| {
+        log::debug!("thread {thread_id} child checks unjudged: {error}");
+        Vec::new()
+    });
+    for ((index, name, _, _), verdict) in newest.into_iter().zip(verdicts) {
+        if let Some(verdict) = verdict {
+            children[index].checks.push((name, verdict.state));
         }
     }
 
@@ -4939,7 +4974,8 @@ mod tests {
                  environment_fingerprint, exit_code, verdict, complete, reusable,
                  parser_version, result_schema_version, ran_at, duration_ms, job_id,
                  cadence, output_tail
-             ) VALUES (?1,'p','sha','tree',?2,'input','env',0,?3,1,1,1,1,?4,1,'job-open-build','write','')",
+             ) VALUES (?1,'p','sha','tree',?2,'input','env',
+                       CASE WHEN ?3 = 'passed' THEN 0 ELSE 1 END,?3,1,1,1,1,?4,1,'job-open-build','write','')",
             params![format!("obs-{ran_at}"), check_name, verdict, ran_at],
         )
         .await
@@ -5320,6 +5356,38 @@ mod tests {
         )
         .await;
         assert_deferred_plan_census(&content, "72d");
+    }
+
+    /// A check whose newest observation is no verdict is counted and named
+    /// apart from both the passing and the failing ones.
+    #[test]
+    fn the_census_counts_and_names_unverified_checks_apart() {
+        use cairn_core::internal::execution::checks_status::VerdictState;
+        let child = ChildStatus {
+            uri: "cairn://p/prj/23".into(),
+            title: "Lint the port".into(),
+            status: "active".into(),
+            nodes: vec![],
+            failures: vec![],
+            pr: None,
+            checks: vec![
+                ("typecheck".into(), VerdictState::Passed),
+                ("rust-lint".into(), VerdictState::Unverified),
+                ("api".into(), VerdictState::Failed),
+            ],
+            unanswered_questions: 0,
+            last_activity_at: None,
+            resolved_at: None,
+            done_report: None,
+            held: vec![],
+            wont_start: vec![],
+            approvals: vec![],
+            missing_outputs: vec![],
+        };
+        assert_eq!(
+            child.check_summary().as_deref(),
+            Some("checks 1✓ 1⚠ (rust-lint) 1✗ (api)")
+        );
     }
 
     #[test]

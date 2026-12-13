@@ -3452,19 +3452,21 @@ pub(crate) async fn head_verdicts_conn(
             None => reused.into_iter().collect(),
         };
         if subtracting {
+            let platforms = crate::execution::check_identity::verdict_platforms(check);
+            let reader =
+                head.base_commit
+                    .map(|commit| crate::execution::lint_baseline::ReaderBase {
+                        commit,
+                        keys: head.base_lint,
+                    });
             let mut judged = Vec::with_capacity(candidates.len());
             for row in candidates {
                 judged.extend(
-                    crate::execution::lint_baseline::judge_recorded_row_conn(
-                        conn,
-                        project_id,
-                        name,
-                        check,
-                        row,
-                        head.base_commit,
-                        workspace,
+                    crate::execution::checks_status::judged_row_verdict_conn(
+                        conn, project_id, name, &platforms, row, reader, workspace,
                     )
-                    .await?,
+                    .await?
+                    .map(|(row, _)| row),
                 );
             }
             candidates = judged;

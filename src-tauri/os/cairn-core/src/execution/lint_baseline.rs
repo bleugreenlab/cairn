@@ -51,8 +51,8 @@
 //! ([`judge_recorded_row_conn`]). A base whose set lands after a lane ran
 //! re-judges that lane without a rerun, and two bases with different sets
 //! still never share a verdict: the reuse predicate serves only a clean tree,
-//! which passes over every base, and a row that subtracted another base
-//! answers a head only when its tree is clean. Every caller resolves the
+//! which passes over every base, and a row that subtracted another base is
+//! judged again against the reading head's base ([`ReaderBase`]). Every caller resolves the
 //! document once, with [`lint_baseline_for`], and both keys and ships that one
 //! value. The own-base document gives no check an entry, so a run of the base
 //! keys exactly as it did before the set existed, which is what lets the
@@ -677,28 +677,80 @@ pub(crate) fn judge_tree(tree: &[String], base: Option<&[String]>) -> TreeJudgme
     }
 }
 
+/// A head's merge base keyed for each subtracting check, by check name: the
+/// base's name, commit, tree and lint input key, with no set read. An entry
+/// whose `missing` names an absence has no key. Recorded on a wave's plan, so
+/// a reader of the plan judges by it without the checkout.
+pub(crate) type ReaderBaseKeys = BTreeMap<String, LintBaselineRecord>;
+
+/// [`ReaderBaseKeys`] of a resolved document. A run of its own base keys no
+/// check against a distinct base, so it has none.
+pub(crate) fn reader_base_keys(baselines: &LintBaselines) -> ReaderBaseKeys {
+    let LintBaselines::Against(entries) = baselines else {
+        return ReaderBaseKeys::new();
+    };
+    entries
+        .iter()
+        .filter_map(|(parser, entry)| {
+            Some((
+                check_for_parser(parser)?.to_string(),
+                LintBaselineRecord {
+                    base: entry.base.clone(),
+                    commit: entry.commit.clone(),
+                    tree: entry.tree.clone(),
+                    input_hash: entry.input_hash.clone(),
+                    inherited: None,
+                    resolved: None,
+                    missing: entry.missing.clone(),
+                },
+            ))
+        })
+        .collect()
+}
+
+/// The merge base a reader judges a head's lint rows against.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReaderBase<'a> {
+    pub(crate) commit: &'a str,
+    /// That base keyed for each subtracting check, or `None` when the keys
+    /// could not be resolved.
+    pub(crate) keys: Option<&'a ReaderBaseKeys>,
+}
+
 /// One recorded row of `check_name`, as the verdict it gives a head whose
-/// merge base is `reader_base` (`None` when the reader does not know it):
-/// a branch row's tree set judged against its base's set as the store records
-/// it now, so a base set that landed after the lane ran decides the lane
-/// without a rerun. `None` when the row no longer answers the lane.
+/// merge base is `reader` (`None` when the reader does not know it, in which
+/// case the row is judged against its own base): a branch row's tree set
+/// judged against a base's set as the store records it now, so a base set that
+/// landed after the lane ran decides the lane without a rerun. `None` when the
+/// row no longer answers the lane. `verdict_platforms` are the check's, the
+/// only platforms whose rows are a base's set (tenet 1525).
 ///
 /// Only a complete branch measurement is judged again. A row of any other
 /// check, an attempt that ended without a measurement, a compile failure (red
 /// over every base, and recording no set), and a run of its own base (whose
 /// verdict is the whole tree, not a subtraction) are returned as recorded.
-/// A row that subtracted a base other than the reader's answers only when its
-/// tree is clean. A branch row past the finding cap recorded no tree set, so
-/// it cannot be judged again: it stands as recorded while its base's set is
-/// in the state it was judged against, and stops answering once a set lands
-/// for a base it found without one.
+///
+/// A row's tree set does not depend on the base it subtracted, so a row that
+/// subtracted a base other than the reader's is judged against the reader's
+/// base: passed or failed against that base's recorded set, unverified when
+/// that base has none (a clean tree still passes), and unverified, naming
+/// both bases, when the row recorded no tree set to judge. When the reader's
+/// base has no key to look its set up by, the row is judged against its own
+/// base and its report says so. A row that exists is never dropped for its
+/// base.
+///
+/// A branch row past the finding cap recorded no tree set, so it cannot be
+/// judged again against its own base either: it stands as recorded while that
+/// base's set is in the state it was judged against, and once a set lands for
+/// a base it found without one it is no verdict saying so. Every row it is
+/// given comes back; the `Option` is for callers that read it as an answer.
 pub(crate) async fn judge_recorded_row_conn(
     conn: &crate::storage::TrackedConnection,
     project_id: &str,
     check_name: &str,
-    check: &CheckCommand,
+    verdict_platforms: &[String],
     row: CheckResultCacheEntry,
-    reader_base: Option<&str>,
+    reader: Option<ReaderBase<'_>>,
     workspace: bool,
 ) -> crate::storage::DbResult<Option<CheckResultCacheEntry>> {
     let Some(parser) = finding_set_parser(check_name) else {
@@ -725,8 +777,45 @@ pub(crate) async fn judge_recorded_row_conn(
         return Ok(Some(row));
     };
     let tree = parsed.lint_tree_findings().map(<[String]>::to_vec);
-    if reader_base.is_some_and(|reader| reader != baseline.commit) {
-        return Ok(tree.is_some_and(|tree| tree.is_empty()).then_some(row));
+    let mut unkeyed_reader = None;
+    if let Some(reader) = reader.filter(|reader| reader.commit != baseline.commit) {
+        let entry = reader
+            .keys
+            .and_then(|keys| keys.get(check_name))
+            .filter(|entry| entry.missing.is_none() && entry.commit == reader.commit);
+        match (entry, &tree) {
+            (Some(entry), Some(tree)) => {
+                let head_base_set = crate::execution::cache::latest_lint_tree_findings_conn(
+                    conn,
+                    project_id,
+                    check_name,
+                    parser,
+                    &entry.input_hash,
+                    verdict_platforms,
+                    workspace,
+                )
+                .await?;
+                let judgment = judge_tree(tree, head_base_set.as_deref());
+                return Ok(Some(with_judgment(
+                    row,
+                    parsed,
+                    tree,
+                    entry.clone(),
+                    judgment,
+                    Some(&baseline),
+                )));
+            }
+            (Some(_), None) => {
+                let reason = format!(
+                    "judged against {} @ {}, not this head's base {}",
+                    baseline.base,
+                    short(&baseline.commit),
+                    short(reader.commit)
+                );
+                return Ok(Some(no_verdict_without_tree_set(row, parsed, reason)));
+            }
+            (None, _) => unkeyed_reader = Some(reader.commit),
+        }
     }
     let base_set = crate::execution::cache::latest_lint_tree_findings_conn(
         conn,
@@ -734,26 +823,85 @@ pub(crate) async fn judge_recorded_row_conn(
         check_name,
         parser,
         &baseline.input_hash,
-        &crate::execution::check_identity::verdict_platforms(check),
+        verdict_platforms,
         workspace,
     )
     .await?;
-    let Some(tree) = tree else {
-        return Ok((baseline.missing.is_none() || base_set.is_none()).then_some(row));
+    let judged = match tree {
+        None if baseline.missing.is_none() || base_set.is_none() => Some(row),
+        // Judged against a base found without a set that has one now: the
+        // recorded verdict no longer holds, and no tree set judges it again.
+        None => {
+            let reason = format!(
+                "judged against {} @ {} before its finding set was recorded, and the run recorded no tree set to judge again",
+                baseline.base,
+                short(&baseline.commit)
+            );
+            Some(no_verdict_without_tree_set(row, parsed, reason))
+        }
+        Some(tree) => {
+            let judgment = judge_tree(&tree, base_set.as_deref());
+            Some(with_judgment(
+                row,
+                parsed,
+                &tree,
+                baseline.clone(),
+                judgment,
+                None,
+            ))
+        }
     };
-    let judgment = judge_tree(&tree, base_set.as_deref());
-    Ok(Some(with_judgment(row, parsed, &tree, baseline, judgment)))
+    Ok(judged.map(|mut row| {
+        if let Some(reader) = unkeyed_reader {
+            row.output_tail.push_str(&format!(
+                "\nℹ️  judged against the base this run subtracted, {} @ {}: this head's base {} has no lint key to read its finding set by",
+                baseline.base,
+                short(&baseline.commit),
+                short(reader)
+            ));
+        }
+        row
+    }))
 }
 
-/// `row` carrying `judgment` in place of the verdict its run computed, or
-/// unchanged when the two agree, so a row whose base did not move reads
-/// exactly as its run wrote it.
+/// A row past the finding cap, which recorded no tree set, whose recorded
+/// verdict no longer answers the reader: kept, as no verdict naming `reason`,
+/// rather than dropped.
+fn no_verdict_without_tree_set(
+    mut row: CheckResultCacheEntry,
+    mut parsed: ParsedCheckResult,
+    reason: String,
+) -> CheckResultCacheEntry {
+    let label = if parsed.parser == RUST_LINT_PARSER {
+        "clippy"
+    } else {
+        "lint"
+    };
+    let report = format!(
+        "⚠ {label}: no verdict — {reason}\n{}",
+        parsed.report.as_deref().unwrap_or(&row.output_tail)
+    );
+    parsed.unverified = Some(reason);
+    parsed.report = Some(report.clone());
+    row.passed = true;
+    row.exit_code = 0;
+    row.output_tail = report;
+    row.target_results_json = serde_json::to_string(&parsed).ok();
+    row
+}
+
+/// `row` carrying `judgment` against `baseline` in place of the verdict its
+/// run computed, or unchanged when the two agree, so a row whose base did not
+/// move reads exactly as its run wrote it. `subtracted` is the base the run
+/// itself subtracted when `baseline` is another one, the reader's: the row is
+/// then always rewritten, so it names the base it was judged against.
 fn with_judgment(
     mut row: CheckResultCacheEntry,
     mut parsed: ParsedCheckResult,
     tree: &[String],
     mut baseline: LintBaselineRecord,
     judgment: TreeJudgment,
+    subtracted: Option<&LintBaselineRecord>,
 ) -> CheckResultCacheEntry {
     let (label, noun) = if parsed.parser == RUST_LINT_PARSER {
         ("clippy", "clippy finding")
@@ -790,12 +938,25 @@ fn with_judgment(
             (true, Vec::new(), Some(reason), header)
         }
     };
-    if passed == row.passed
+    if subtracted.is_none()
+        && passed == row.passed
         && unverified.is_some() == parsed.unverified.is_some()
         && failures.len() == parsed.failures.len()
     {
         return row;
     }
+    let judged_note = match subtracted {
+        Some(subtracted) => format!(
+            "ℹ️  judged when read against this head's base {against}: the run subtracted {} @ {}, and its recorded tree set ({} finding(s)) does not depend on the base",
+            subtracted.base,
+            short(&subtracted.commit),
+            tree.len()
+        ),
+        None => format!(
+            "ℹ️  judged when read: this run's recorded tree set ({} finding(s)) against {against}'s set as recorded now, which differs from what the run was shipped",
+            tree.len()
+        ),
+    };
     let details: Vec<String> = failures
         .iter()
         .map(|failure: &CheckFailure| match &failure.message {
@@ -806,10 +967,7 @@ fn with_judgment(
     let report = [header]
         .into_iter()
         .chain(details)
-        .chain([format!(
-            "ℹ️  judged when read: this run's recorded tree set ({} finding(s)) against {against}'s set as recorded now, which differs from what the run was shipped",
-            tree.len()
-        )])
+        .chain([judged_note])
         .collect::<Vec<_>>()
         .join("\n");
     match judgment {
@@ -862,6 +1020,75 @@ fn finding_failure(print: &str) -> CheckFailure {
             name: print.to_string(),
             message: None,
         },
+    }
+}
+
+/// One recorded rust-lint observation that is no verdict, shared by the tests
+/// that hold every surface to the same words.
+#[cfg(test)]
+pub(crate) mod fixture {
+    use super::*;
+
+    pub(crate) const REASON: &str = "no baseline for main tree base-tree (no recorded result carries a finding set for its inputs)";
+    pub(crate) const FINDING: &str = "clippy|type_complexity|port.rs|very complex type used";
+
+    /// Observation `obs-lint` of `rust-lint` in `project-a` (job `job-1`,
+    /// `ran_at` 100) at tree `head-tree`: one finding in its tree, measured
+    /// against base `base` (input `base-input`) before that base's set was
+    /// recorded, so the run declared [`REASON`].
+    pub(crate) fn record_unverified_lint_observation(db: &Arc<LocalDb>) {
+        let mut observation =
+            crate::execution::cache::testing::observation("obs-lint", "head", "env-1");
+        observation.check_name = "rust-lint".to_string();
+        observation.tree_hash = "head-tree".to_string();
+        observation.input_hash = "head-input".to_string();
+        observation.verdict_platform =
+            Some(crate::execution::check_identity::gating_platform().to_string());
+        observation.tests = Vec::new();
+        observation.reusable = false;
+        observation.non_reusable_reason =
+            Some("the run declared its own result unverified".to_string());
+        observation.target_results_json = Some(
+            serde_json::json!({
+                "schemaVersion": 1, "parser": RUST_LINT_PARSER, "complete": true,
+                "selection": "unknown", "passed": 0, "failed": 0, "skipped": 0,
+                "failures": [], "unverified": REASON,
+                "lintFindings": { "tree": [FINDING], "baseline": {
+                    "base": "main", "commit": "base", "tree": "base-tree",
+                    "inputHash": "base-input", "missing": "no recorded finding set"
+                } }
+            })
+            .to_string(),
+        );
+        observation.sealed_coordinate = crate::execution::cache::SealedCheckCoordinate::new(
+            observation.commit_sha.clone(),
+            observation.governing_revision.clone(),
+            observation.tree_hash.clone(),
+            observation.input_hash.clone(),
+        );
+        crate::execution::cache::record_fresh_check_observation(db.clone(), observation).unwrap();
+    }
+
+    /// The base's own whole-tree rust-lint row lands, with no findings.
+    pub(crate) async fn land_clean_base(db: &LocalDb) {
+        let document = serde_json::json!({
+            "schemaVersion": 1, "parser": RUST_LINT_PARSER, "complete": true,
+            "selection": "unknown", "passed": 0, "failed": 0, "skipped": 0,
+            "failures": [], "lintFindings": { "tree": [] }
+        });
+        db.execute(
+            "INSERT INTO check_result_cache(project_id, tree_hash, input_hash, check_name,
+                     environment_fingerprint, exit_code, passed, output_tail, duration_ms, ran_at,
+                     target_results_json, verdict_platform)
+                 VALUES ('project-a', 'base-tree', 'base-input', 'rust-lint', 'env-base', 0, 1,
+                         '', 1, 200, ?1, ?2)",
+            (
+                document.to_string(),
+                crate::execution::check_identity::gating_platform().to_string(),
+            ),
+        )
+        .await
+        .unwrap();
     }
 }
 
@@ -1152,15 +1379,17 @@ mod tests {
     /// The row the shared head-verdict computation shows for `check_name` at
     /// a head whose merge base is `base`.
     fn head_lane(db: &Arc<LocalDb>, check_name: &str, base: &str) -> Option<CheckResultCacheEntry> {
-        head_lane_with(db, check_name, base, &[]).map(|lane| lane.row)
+        head_lane_with(db, check_name, base, &[], None).map(|lane| lane.row)
     }
 
-    /// [`head_lane`] with the keys earlier runner builds made for the head.
+    /// [`head_lane`] with the keys earlier runner builds made for the head,
+    /// and the head's base keyed for each subtracting check.
     fn head_lane_with(
         db: &Arc<LocalDb>,
         check_name: &str,
         base: &str,
         earlier_builds: &[crate::execution::cache::BuildInputHashes],
+        base_lint: Option<&ReaderBaseKeys>,
     ) -> Option<crate::execution::checks_status::LaneRow> {
         let command = match check_name {
             "lint" => "command: bun run check:lint\n",
@@ -1177,6 +1406,7 @@ mod tests {
             "project-a",
             &checks,
             crate::execution::cache::HeadVerdictKeys {
+                base_lint,
                 tree_hash: HEAD_TREE,
                 input_hashes: &input_hashes,
                 job_id: "job",
@@ -1267,12 +1497,12 @@ mod tests {
                 None,
                 "{check:?}: this build's key alone finds nothing"
             );
-            let before = head_lane_with(&db, check.0, "base", &earlier).unwrap();
+            let before = head_lane_with(&db, check.0, "base", &earlier, None).unwrap();
             assert!(is_unverified(&before.row), "{check:?}: no set, no verdict");
             assert_eq!(before.earlier_build.as_deref(), Some(build));
 
             land_base(&db, check, &["f|r|a.rs|old"]).await;
-            let after = head_lane_with(&db, check.0, "base", &earlier).unwrap();
+            let after = head_lane_with(&db, check.0, "base", &earlier, None).unwrap();
             assert_eq!(evidence(&after.row), VerdictEvidence::Verified, "{check:?}");
             assert_eq!(after.earlier_build.as_deref(), Some(build), "{check:?}");
         }
@@ -1314,7 +1544,11 @@ mod tests {
             assert!(is_unverified(&before));
             assert_eq!(before.output_tail, "as run", "returned as recorded");
             land_base(&db, check, &[]).await;
-            assert_eq!(head_lane(&db, check.0, "base"), None, "{check:?}");
+            assert_eq!(
+                words(&head_lane(&db, check.0, "base").unwrap()),
+                "unverified \u{2014} judged against main @ base before its finding set was recorded, and the run recorded no tree set to judge again",
+                "{check:?}: kept as no verdict, never dropped"
+            );
 
             let db = Arc::new(crate::execution::cache::testing::cache_db().await);
             record_branch_row(&db, check, None, "base", false).await;
@@ -1324,17 +1558,231 @@ mod tests {
         }
     }
 
-    /// A row that subtracted another base is that base's verdict, not this
-    /// head's: it answers only when its tree is clean.
+    const READER_INPUT: &str = "reader-input";
+    const PORT_FINDING: &str = "clippy|type_complexity|port.rs|very complex type used";
+
+    /// The reading head's base, `base`, keyed for `check_name`.
+    fn reader_keys(check_name: &str) -> ReaderBaseKeys {
+        ReaderBaseKeys::from([(
+            check_name.to_string(),
+            LintBaselineRecord {
+                base: "main".to_string(),
+                commit: "base".to_string(),
+                tree: "reader-tree".to_string(),
+                input_hash: READER_INPUT.to_string(),
+                inherited: None,
+                resolved: None,
+                missing: None,
+            },
+        )])
+    }
+
+    /// The reading head's base's own whole-tree row lands with `findings`.
+    async fn land_reader_base(db: &LocalDb, check: (&str, &str), findings: &[&str]) {
+        record_row(
+            db,
+            check,
+            READER_INPUT,
+            Some(crate::execution::check_identity::gating_platform()),
+            20,
+            findings,
+        )
+        .await;
+    }
+
+    /// The lane a head whose base is `base`, keyed by `keys`, reads.
+    fn reading_lane(
+        db: &Arc<LocalDb>,
+        check_name: &str,
+        keys: Option<&ReaderBaseKeys>,
+    ) -> Option<CheckResultCacheEntry> {
+        head_lane_with(db, check_name, "base", &[], keys).map(|lane| lane.row)
+    }
+
+    fn words(row: &CheckResultCacheEntry) -> String {
+        evidence(row).words()
+    }
+
+    /// The testing thread's ruling (cairn/9072's shape): a row's tree set does
+    /// not depend on the base it subtracted, so a row that subtracted another
+    /// base is judged against the head's base: red naming the finding the
+    /// head's base lacks, green with it inherited when the base holds it.
     #[tokio::test]
-    async fn a_row_judged_against_another_base_does_not_answer_with_findings() {
+    async fn a_row_that_subtracted_another_base_is_judged_against_the_heads_base() {
+        use crate::execution::checks_status::VerdictEvidence;
         for check in [LINT, RUST_LINT] {
+            let keys = reader_keys(check.0);
             let db = Arc::new(crate::execution::cache::testing::cache_db().await);
-            record_branch_row(&db, check, Some(&["f|r|a.rs|m"]), "other", true).await;
-            land_base(&db, check, &["f|r|a.rs|m"]).await;
-            assert_eq!(head_lane(&db, check.0, "base"), None, "{check:?}");
-            assert!(head_lane(&db, check.0, "other").is_some());
+            record_branch_row(&db, check, Some(&[PORT_FINDING]), "other", true).await;
+            land_reader_base(&db, check, &[]).await;
+            let lane = reading_lane(&db, check.0, Some(&keys)).unwrap();
+            assert_eq!(evidence(&lane), VerdictEvidence::Failed, "{check:?}");
+            let parsed: ParsedCheckResult =
+                serde_json::from_str(lane.target_results_json.as_deref().unwrap()).unwrap();
+            let names: Vec<&str> = parsed.failures.iter().map(|f| f.name.as_str()).collect();
+            assert_eq!(names, ["port.rs type_complexity"], "{check:?}");
+
+            let db = Arc::new(crate::execution::cache::testing::cache_db().await);
+            record_branch_row(&db, check, Some(&[PORT_FINDING]), "other", true).await;
+            land_reader_base(&db, check, &[PORT_FINDING]).await;
+            let lane = reading_lane(&db, check.0, Some(&keys)).unwrap();
+            assert_eq!(evidence(&lane), VerdictEvidence::Verified, "{check:?}");
+            let parsed: ParsedCheckResult =
+                serde_json::from_str(lane.target_results_json.as_deref().unwrap()).unwrap();
+            let baseline = parsed.lint_findings.unwrap().baseline.unwrap();
+            assert_eq!(
+                (baseline.commit.as_str(), baseline.inherited),
+                ("base", Some(1)),
+                "{check:?}: named against the head's base"
+            );
         }
+    }
+
+    /// A row that subtracted another base is never read as absent: with no
+    /// set for the head's base it is no verdict naming that base (a clean tree
+    /// still passes), past the finding cap it names both bases, and with no
+    /// key for the head's base it is judged against its own and says so. Only
+    /// a head with no row reads as having none.
+    #[tokio::test]
+    async fn a_row_that_subtracted_another_base_always_answers_the_head() {
+        use crate::execution::checks_status::VerdictEvidence;
+        for check in [LINT, RUST_LINT] {
+            let keys = reader_keys(check.0);
+            let db = Arc::new(crate::execution::cache::testing::cache_db().await);
+            assert_eq!(reading_lane(&db, check.0, Some(&keys)), None, "no row");
+            record_branch_row(&db, check, Some(&[PORT_FINDING]), "other", true).await;
+            assert_eq!(
+                words(&reading_lane(&db, check.0, Some(&keys)).unwrap()),
+                "unverified \u{2014} no baseline for main tree reader-tree (no recorded result carries a finding set for its inputs)",
+                "{check:?}"
+            );
+            let unkeyed = reading_lane(&db, check.0, None).unwrap();
+            assert!(is_unverified(&unkeyed), "{check:?}");
+            assert!(
+                unkeyed
+                    .output_tail
+                    .contains("this head's base base has no lint key"),
+                "{check:?}: {}",
+                unkeyed.output_tail
+            );
+
+            let db = Arc::new(crate::execution::cache::testing::cache_db().await);
+            record_branch_row(&db, check, Some(&[]), "other", true).await;
+            let clean = reading_lane(&db, check.0, Some(&keys)).unwrap();
+            assert_eq!(evidence(&clean), VerdictEvidence::Verified, "{check:?}");
+
+            let db = Arc::new(crate::execution::cache::testing::cache_db().await);
+            record_branch_row(&db, check, None, "other", true).await;
+            land_reader_base(&db, check, &[]).await;
+            assert_eq!(
+                words(&reading_lane(&db, check.0, Some(&keys)).unwrap()),
+                "unverified \u{2014} judged against main @ other, not this head's base base",
+                "{check:?}"
+            );
+        }
+    }
+
+    /// The issue's criterion: one lint row that is no verdict reads in the
+    /// same words on `/checks`, in the settlement wake, on its observation
+    /// page and in the thread census, and when its base's set lands every one
+    /// of them reads the verdict it judges, the observation naming what the
+    /// run recorded. (The settle notice and the merge reply are held to the
+    /// same words in their own modules.)
+    #[tokio::test]
+    async fn one_unverified_lint_row_reads_the_same_on_every_surface() {
+        use crate::execution::checks_status::{
+            format_check_wake_body, job_observation_verdicts, observation_verdict, LaneRow,
+            VerdictState,
+        };
+        use super::fixture::REASON;
+        let expected = format!("unverified \u{2014} {REASON}");
+        let db = crate::execution::cache::testing::cache_db().await;
+        super::fixture::record_unverified_lint_observation(&db);
+        let projection = || {
+            crate::execution::cache::get_check_result_observation_by_id(
+                db.clone(),
+                "project-a",
+                "obs-lint",
+            )
+            .unwrap()
+            .unwrap()
+        };
+
+        let lane = head_lane(&db, "rust-lint", "base").unwrap();
+        assert_eq!(words(&lane), expected, "/checks");
+        let wake = format_check_wake_body(
+            &[LaneRow::from(lane)],
+            &[],
+            &[],
+            &BTreeMap::new(),
+            &HashMap::new(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            wake.contains(&format!("\u{2298} rust-lint \u{2014} {expected}")),
+            "{wake}"
+        );
+        let page = observation_verdict(db.clone(), "project-a", (&projection()).into()).unwrap();
+        assert_eq!(page.words, expected, "observation page");
+        assert_eq!(page.recorded, None);
+        let census = job_observation_verdicts(
+            &db,
+            vec![("job-1".to_string(), "rust-lint".to_string(), 100)],
+        )
+        .await
+        .unwrap();
+        let census = census[0].as_ref().unwrap();
+        assert_eq!(
+            (census.state, census.words.as_str()),
+            (VerdictState::Unverified, expected.as_str())
+        );
+
+        land_base(&db, RUST_LINT, &[]).await;
+        assert_eq!(
+            words(&head_lane(&db, "rust-lint", "base").unwrap()),
+            "failed"
+        );
+        let page = observation_verdict(db.clone(), "project-a", (&projection()).into()).unwrap();
+        assert_eq!(page.words, "failed");
+        assert_eq!(
+            page.recorded,
+            Some(format!("{expected} (judged now against base base)"))
+        );
+        assert!(
+            page.report
+                .iter()
+                .any(|line| line.contains("port.rs type_complexity")),
+            "{:?}",
+            page.report
+        );
+
+        // A later run replaces the cache slot that projected the observation:
+        // its stored result still carries what judges it, so it keeps its
+        // verdict rather than falling back to what the run declared.
+        db.execute(
+            "DELETE FROM check_result_cache WHERE source_observation_id = 'obs-lint'",
+            (),
+        )
+        .await
+        .unwrap();
+        let page = observation_verdict(db.clone(), "project-a", (&projection()).into()).unwrap();
+        assert_eq!(page.words, "failed", "observation page past its cache slot");
+        assert_eq!(
+            page.recorded,
+            Some(format!("{expected} (judged now against base base)"))
+        );
+        let census = job_observation_verdicts(
+            &db,
+            vec![("job-1".to_string(), "rust-lint".to_string(), 100)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            census[0].as_ref().map(|verdict| verdict.state),
+            Some(VerdictState::Failed),
+            "census past its cache slot"
+        );
     }
 
     /// Each entry is found by its parser, so no two subtracting checks may

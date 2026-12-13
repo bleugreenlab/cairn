@@ -8223,6 +8223,7 @@ async fn the_head_listing_and_commit_alias_borrow_only_same_runtime_verdicts() {
             "project-a",
             &checks,
             crate::execution::cache::HeadVerdictKeys {
+                base_lint: None,
                 tree_hash: "tree-other",
                 input_hashes: &input_hashes,
                 job_id: "job-other",
@@ -8603,6 +8604,7 @@ fn frontend_head_verdicts(
         "project-a",
         &checks,
         crate::execution::cache::HeadVerdictKeys {
+            base_lint: None,
             tree_hash,
             input_hashes: &input_hashes,
             job_id,

@@ -511,6 +511,7 @@ mod tests {
         let check: crate::config::project_settings::CheckCommand =
             serde_yaml::from_str("command: bun run check\nwhen: review\n").unwrap();
         crate::execution::checks_turn_end::WavePlan {
+            base_lint: None,
             capture: None,
             governing_revision: None,
             head: head.to_string(),
@@ -608,6 +609,7 @@ mod tests {
         let notice = "needs a newer Cairn, or the key is misspelled: `fromAFutureCairn` is not \
                       a check key this build understands";
         let plan = crate::execution::checks_turn_end::WavePlan {
+            base_lint: None,
             unsupported: [(
                 "migrations".to_string(),
                 crate::config::project_settings::UnsupportedCheck {

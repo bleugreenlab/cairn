@@ -503,6 +503,11 @@ impl ChecksSnapshot {
         let state = self.state_label(status);
         let citation = status.citation_suffix();
         let line = match annotation {
+            // A green its run disowned reads in the words every surface uses.
+            Some(annotation) if state == "unverified" => format!(
+                "- {}: unverified \u{2014} {annotation}{citation}",
+                status.name
+            ),
             Some(annotation) => format!("- {} [{state}] {annotation}{citation}", status.name),
             None => format!("- {} [{state}]{citation}", status.name),
         };

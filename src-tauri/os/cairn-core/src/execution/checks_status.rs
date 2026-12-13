@@ -116,6 +116,9 @@ struct RangeKeys {
     earlier_builds: Vec<BuildInputHashes>,
     applicable_names: Option<HashSet<String>>,
     runner_refusal: Option<String>,
+    /// The range's base keyed for each subtracting check
+    /// ([`HeadVerdictKeys::base_lint`]).
+    base_lint: Option<crate::execution::lint_baseline::ReaderBaseKeys>,
 }
 
 /// Range keys by range, under the contract memo's discipline: no
@@ -255,6 +258,495 @@ pub(crate) fn verdict_evidence_with_expectation(
     VerdictEvidence::Unverified(reason)
 }
 
+/// The word a row's verdict leads with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VerdictState {
+    Passed,
+    Failed,
+    Unverified,
+}
+
+impl VerdictState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::Unverified => "unverified",
+        }
+    }
+}
+
+impl VerdictEvidence {
+    pub(crate) fn state(&self) -> VerdictState {
+        match self {
+            Self::Failed => VerdictState::Failed,
+            Self::Verified => VerdictState::Passed,
+            Self::Unverified(_) => VerdictState::Unverified,
+        }
+    }
+
+    /// Why an unverified verdict is none, in the run's words when declared.
+    pub(crate) fn reason(&self) -> Option<String> {
+        match self {
+            Self::Unverified(reason) => Some(reason.to_string()),
+            _ => None,
+        }
+    }
+
+    /// The only text for a row's verdict, on every surface that shows one:
+    /// `passed`, `failed`, or `unverified — <reason>`, a run's declared
+    /// reason in its own words.
+    pub(crate) fn words(&self) -> String {
+        match self {
+            Self::Unverified(reason) => format!("unverified \u{2014} {reason}"),
+            other => other.state().as_str().to_string(),
+        }
+    }
+}
+
+/// [`verdict_evidence`] of one stored row, as a lane reads it: a green with
+/// no structured result is the command's exit code, which counts as a verdict
+/// exactly as [`row_existence`] counts it `Complete`.
+pub(crate) fn entry_evidence(row: &CheckResultCacheEntry) -> VerdictEvidence {
+    let parsed = row
+        .target_results_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<ParsedCheckResult>(json).ok());
+    match verdict_evidence(row.passed, parsed.as_ref()) {
+        VerdictEvidence::Unverified(UnverifiedReason::NoStructuredResult) => {
+            VerdictEvidence::Verified
+        }
+        evidence => evidence,
+    }
+}
+
+/// One recorded row of `check_name` as the verdict it gives a reader whose
+/// head's merge base is `reader`: a lint row judged against a base's finding
+/// set as recorded now ([`crate::execution::lint_baseline::judge_recorded_row_conn`]),
+/// then classified. The one row verdict every surface holding a row reads, so
+/// no two of them can name one row differently. `None` when the row no longer
+/// answers its lane. Computed on read and never written back.
+pub(crate) async fn judged_row_verdict_conn(
+    conn: &crate::storage::TrackedConnection,
+    project_id: &str,
+    check_name: &str,
+    verdict_platforms: &[String],
+    row: CheckResultCacheEntry,
+    reader: Option<crate::execution::lint_baseline::ReaderBase<'_>>,
+    workspace: bool,
+) -> crate::storage::DbResult<Option<(CheckResultCacheEntry, VerdictEvidence)>> {
+    let judged = crate::execution::lint_baseline::judge_recorded_row_conn(
+        conn,
+        project_id,
+        check_name,
+        verdict_platforms,
+        row,
+        reader,
+        workspace,
+    )
+    .await?;
+    Ok(judged.map(|row| {
+        let evidence = entry_evidence(&row);
+        (row, evidence)
+    }))
+}
+
+/// What a reader with no head knows of one recorded observation: enough to
+/// find the row that projects it, or to stand in for that row once retention
+/// replaced it.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordedObservation<'a> {
+    pub observation_id: &'a str,
+    pub check_name: &'a str,
+    pub tree_hash: &'a str,
+    pub input_hash: &'a str,
+    pub exit_code: i32,
+    pub failure_kind: Option<&'a str>,
+    /// The stored compact result (`verdict_result_json`), which carries the
+    /// run's own declaration but no finding set.
+    pub verdict_result: Option<&'a ParsedCheckResult>,
+    /// The platform the run executed on, standing for the check's verdict
+    /// platforms when its base's set is looked up: a reader of one
+    /// observation resolves no configuration.
+    pub verdict_platform: Option<&'a str>,
+    pub workspace: bool,
+}
+
+impl<'a> From<&'a crate::execution::cache::CheckResultObservationProjection>
+    for RecordedObservation<'a>
+{
+    fn from(observation: &'a crate::execution::cache::CheckResultObservationProjection) -> Self {
+        Self {
+            observation_id: &observation.observation_id,
+            check_name: &observation.check_name,
+            tree_hash: &observation.source_tree_hash,
+            input_hash: &observation.source_input_hash,
+            exit_code: observation.exit_code,
+            failure_kind: observation.failure_kind.as_deref(),
+            verdict_result: observation.verdict_result.as_ref(),
+            verdict_platform: observation.verdict_platform.as_deref(),
+            workspace: matches!(
+                observation.governing_revision,
+                Some(ConfigRevision::WorkspaceCommit { .. })
+            ),
+        }
+    }
+}
+
+/// One observation's verdict as every surface names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservationVerdict {
+    pub state: VerdictState,
+    /// [`VerdictEvidence::words`].
+    pub words: String,
+    /// Why an `unverified` verdict is none, without the leading word.
+    pub reason: Option<String>,
+    /// What the run itself recorded, when the verdict judged now differs from
+    /// it (a lint row whose base's set landed after it ran).
+    pub recorded: Option<String>,
+    /// A lint row's judged report: its header and the findings it names.
+    pub report: Vec<String>,
+}
+
+/// The most report lines an observation's verdict carries.
+const OBSERVATION_REPORT_LINES: usize = 40;
+
+/// One observation's verdict, judged against its own base: the row that
+/// projects it when the cache still holds one (only it carries a lint
+/// result's finding sets), otherwise the observation's own stored result. The
+/// run's declaration is read from its structured result, never from the
+/// observation's `verdict` column, which records the exit.
+pub async fn observation_verdict_conn(
+    conn: &crate::storage::TrackedConnection,
+    project_id: &str,
+    observation: RecordedObservation<'_>,
+) -> crate::storage::DbResult<ObservationVerdict> {
+    let row = match crate::execution::cache::check_result_for_observation_conn(
+        conn,
+        project_id,
+        observation.check_name,
+        observation.input_hash,
+        observation.observation_id,
+    )
+    .await?
+    {
+        Some(row) => row,
+        None => crate::execution::cache::CheckResultCacheEntry::standing_for_observation(
+            project_id,
+            observation,
+        ),
+    };
+    let recorded = entry_evidence(&row);
+    let platforms = vec![observation
+        .verdict_platform
+        .unwrap_or_else(|| crate::execution::check_identity::gating_platform())
+        .to_string()];
+    let judged = judged_row_verdict_conn(
+        conn,
+        project_id,
+        observation.check_name,
+        &platforms,
+        row,
+        None,
+        observation.workspace,
+    )
+    .await?;
+    let Some((row, evidence)) = judged else {
+        return Ok(ObservationVerdict {
+            state: recorded.state(),
+            words: recorded.words(),
+            reason: recorded.reason(),
+            recorded: None,
+            report: Vec::new(),
+        });
+    };
+    let parsed = row
+        .target_results_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<ParsedCheckResult>(json).ok());
+    let report = parsed
+        .as_ref()
+        .filter(|_| {
+            crate::execution::lint_baseline::subtracts_base_findings(observation.check_name)
+        })
+        .and_then(|parsed| parsed.report.as_deref())
+        .map(|report| {
+            report
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .take(OBSERVATION_REPORT_LINES)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let recorded = (recorded != evidence).then(|| {
+        let against = parsed
+            .as_ref()
+            .and_then(|parsed| parsed.lint_findings.as_ref()?.baseline.as_ref())
+            .map(|baseline| {
+                format!(
+                    " (judged now against base {})",
+                    &baseline.commit[..baseline.commit.len().min(12)]
+                )
+            })
+            .unwrap_or_default();
+        format!("{}{against}", recorded.words())
+    });
+    Ok(ObservationVerdict {
+        state: evidence.state(),
+        words: evidence.words(),
+        reason: evidence.reason(),
+        recorded,
+        report,
+    })
+}
+
+/// The verdict of each observation named by where it sits in its job's ledger
+/// (job, check, `ran_at`), judged as [`observation_verdict_conn`] judges one,
+/// in one read. `None` for one the ledger does not hold.
+pub async fn job_observation_verdicts(
+    db: &LocalDb,
+    observations: Vec<(String, String, i64)>,
+) -> Result<Vec<Option<ObservationVerdict>>, String> {
+    db.read(move |conn| {
+        Box::pin(async move {
+            let mut verdicts = Vec::with_capacity(observations.len());
+            for (job_id, check_name, ran_at) in &observations {
+                verdicts.push(
+                    stored_observation_verdict_conn(
+                        conn,
+                        "job_id = ?1 AND ran_at = ?2 AND check_name = ?3",
+                        (job_id.clone(), *ran_at, check_name.clone()),
+                    )
+                    .await?,
+                );
+            }
+            Ok(verdicts)
+        })
+    })
+    .await
+    .map_err(|error| format!("Failed to judge the observations' verdicts: {error}"))
+}
+
+/// The verdict of observation `observation_id` in `project_id`, judged as
+/// [`observation_verdict_conn`] judges it; `None` when the ledger does not
+/// hold it.
+pub async fn observation_verdict_by_id(
+    db: &LocalDb,
+    project_id: &str,
+    observation_id: &str,
+) -> Result<Option<ObservationVerdict>, String> {
+    let key = (project_id.to_string(), observation_id.to_string());
+    db.read(move |conn| {
+        Box::pin(async move {
+            stored_observation_verdict_conn(conn, "project_id = ?1 AND id = ?2", key).await
+        })
+    })
+    .await
+    .map_err(|error| format!("Failed to judge the observation's verdict: {error}"))
+}
+
+/// The verdict of the first observation `filter` selects.
+async fn stored_observation_verdict_conn(
+    conn: &crate::storage::TrackedConnection,
+    filter: &str,
+    params: impl cairn_db::turso::IntoParams,
+) -> crate::storage::DbResult<Option<ObservationVerdict>> {
+    let mut rows = conn
+        .query(
+            &format!(
+                "SELECT id, project_id, tree_hash, input_hash, exit_code, failure_kind,
+                        verdict_result_json, verdict_platform, config_source, check_name
+                   FROM check_result_observations
+                  WHERE {filter}
+                  LIMIT 1"
+            ),
+            params,
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(None);
+    };
+    let (id, project_id, tree_hash, input_hash) =
+        (row.text(0)?, row.text(1)?, row.text(2)?, row.text(3)?);
+    let failure_kind = row.opt_text(5)?;
+    let verdict_result = row
+        .opt_text(6)?
+        .and_then(|json| serde_json::from_str::<ParsedCheckResult>(&json).ok());
+    let verdict_platform = row.opt_text(7)?;
+    let workspace = row.opt_text(8)?.as_deref() == Some("workspace");
+    let check_name = row.text(9)?;
+    let exit_code = row.i64(4)? as i32;
+    drop(rows);
+    let observation = RecordedObservation {
+        observation_id: &id,
+        check_name: &check_name,
+        tree_hash: &tree_hash,
+        input_hash: &input_hash,
+        exit_code,
+        failure_kind: failure_kind.as_deref(),
+        verdict_result: verdict_result.as_ref(),
+        verdict_platform: verdict_platform.as_deref(),
+        workspace,
+    };
+    Ok(Some(
+        observation_verdict_conn(conn, &project_id, observation).await?,
+    ))
+}
+
+/// One check's newest row in a project and its verdict, judged against the
+/// row's own base: what the desktop project checks list shows.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LatestCheckVerdict {
+    #[serde(flatten)]
+    pub entry: CheckResultCacheEntry,
+    pub state: VerdictState,
+    /// Why the row is no verdict, in the run's own words when it declared it.
+    pub reason: Option<String>,
+}
+
+/// [`crate::execution::cache::list_latest_check_results_for_project`], each
+/// row with its judged verdict.
+pub fn list_latest_check_verdicts_for_project(
+    db: Arc<LocalDb>,
+    project_id: &str,
+) -> Result<Vec<LatestCheckVerdict>, String> {
+    let rows =
+        crate::execution::cache::list_latest_check_results_for_project(db.clone(), project_id)?;
+    let project_id = project_id.to_string();
+    crate::execution::cache::run_checkpoint_cache_db(async move {
+        db.read(move |conn| {
+            Box::pin(async move {
+                let platforms =
+                    vec![crate::execution::check_identity::gating_platform().to_string()];
+                let mut out = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let check_name = row.check_name.clone();
+                    let workspace = matches!(
+                        row.governing_revision,
+                        Some(ConfigRevision::WorkspaceCommit { .. })
+                    );
+                    let (entry, evidence) = match judged_row_verdict_conn(
+                        conn,
+                        &project_id,
+                        &check_name,
+                        &platforms,
+                        row.clone(),
+                        None,
+                        workspace,
+                    )
+                    .await?
+                    {
+                        Some(judged) => judged,
+                        None => {
+                            let evidence = entry_evidence(&row);
+                            (row, evidence)
+                        }
+                    };
+                    let reason = match &evidence {
+                        VerdictEvidence::Unverified(reason) => Some(reason.to_string()),
+                        _ => None,
+                    };
+                    out.push(LatestCheckVerdict {
+                        entry,
+                        state: evidence.state(),
+                        reason,
+                    });
+                }
+                Ok::<_, crate::storage::DbError>(out)
+            })
+        })
+        .await
+        .map_err(|error| format!("Failed to judge the latest check results: {error}"))
+    })
+}
+
+/// An observation's verdict as its run declared it, judged against nothing:
+/// the answer when the store cannot be read to judge it.
+pub fn declared_observation_verdict(
+    project_id: &str,
+    observation: RecordedObservation<'_>,
+) -> ObservationVerdict {
+    let evidence = entry_evidence(
+        &crate::execution::cache::CheckResultCacheEntry::standing_for_observation(
+            project_id,
+            observation,
+        ),
+    );
+    ObservationVerdict {
+        state: evidence.state(),
+        words: evidence.words(),
+        reason: evidence.reason(),
+        recorded: None,
+        report: Vec::new(),
+    }
+}
+
+/// [`observation_verdict_conn`] on its own read.
+pub fn observation_verdict(
+    db: Arc<LocalDb>,
+    project_id: &str,
+    observation: RecordedObservation<'_>,
+) -> Result<ObservationVerdict, String> {
+    let project_id = project_id.to_string();
+    let observation = OwnedRecordedObservation::from(observation);
+    crate::execution::cache::run_checkpoint_cache_db(async move {
+        db.read(move |conn| {
+            Box::pin(async move {
+                observation_verdict_conn(conn, &project_id, observation.borrowed()).await
+            })
+        })
+        .await
+        .map_err(|error| format!("Failed to judge the observation's verdict: {error}"))
+    })
+}
+
+struct OwnedRecordedObservation {
+    observation_id: String,
+    check_name: String,
+    tree_hash: String,
+    input_hash: String,
+    exit_code: i32,
+    failure_kind: Option<String>,
+    verdict_result: Option<ParsedCheckResult>,
+    verdict_platform: Option<String>,
+    workspace: bool,
+}
+
+impl From<RecordedObservation<'_>> for OwnedRecordedObservation {
+    fn from(observation: RecordedObservation<'_>) -> Self {
+        Self {
+            observation_id: observation.observation_id.to_string(),
+            check_name: observation.check_name.to_string(),
+            tree_hash: observation.tree_hash.to_string(),
+            input_hash: observation.input_hash.to_string(),
+            exit_code: observation.exit_code,
+            failure_kind: observation.failure_kind.map(str::to_string),
+            verdict_result: observation.verdict_result.cloned(),
+            verdict_platform: observation.verdict_platform.map(str::to_string),
+            workspace: observation.workspace,
+        }
+    }
+}
+
+impl OwnedRecordedObservation {
+    fn borrowed(&self) -> RecordedObservation<'_> {
+        RecordedObservation {
+            observation_id: &self.observation_id,
+            check_name: &self.check_name,
+            tree_hash: &self.tree_hash,
+            input_hash: &self.input_hash,
+            exit_code: self.exit_code,
+            failure_kind: self.failure_kind.as_deref(),
+            verdict_result: self.verdict_result.as_ref(),
+            verdict_platform: self.verdict_platform.as_deref(),
+            workspace: self.workspace,
+        }
+    }
+}
+
 pub(crate) fn check_state_from_facts(
     passed: bool,
     parsed: Option<&VerdictFacts<'_>>,
@@ -349,7 +841,7 @@ impl LaneExistence {
             }
             Self::Empty => "the selection matched no tests".to_string(),
             Self::Incomplete(reason) => reason.to_string(),
-            Self::Unverified(reason) => format!("unverified: {reason}"),
+            Self::Unverified(reason) => format!("unverified \u{2014} {reason}"),
             other => other.label().to_string(),
         }
     }
@@ -505,9 +997,8 @@ pub(crate) fn earlier_build_note(lane: &LaneRow) -> Option<String> {
 pub(crate) fn newer_attempt_note(lane: &LaneRow) -> Option<String> {
     let attempt = lane.newer_attempt.as_ref()?;
     let answer = match entry_existence(&lane.row) {
-        LaneExistence::NoSelectableWork => "not applicable",
-        _ if lane.row.passed => "passed",
-        _ => "failed",
+        LaneExistence::NoSelectableWork => "not applicable".to_string(),
+        _ => entry_evidence(&lane.row).words(),
     };
     let at = crate::clock::stamp_millis(lane.row.ran_at)
         .map(|stamp| format!(" at {stamp}"))
@@ -1706,6 +2197,7 @@ async fn plan_verdict_rows(
         job_id: job_id.to_string(),
         commit_sha: plan.head.clone(),
         base_commit: Some(plan.base.clone()),
+        base_lint: plan.base_lint.clone(),
         // A plan records its own build's keys and no tree to derive another
         // build's from; the rows it reads are the ones that build wrote.
         earlier_builds: Vec::new(),
@@ -2276,6 +2768,7 @@ async fn statuses_at_range(
                             job_id: &status_job_id,
                             commit_sha: &logical_head,
                             base_commit: base.as_deref(),
+                            base_lint: keys.base_lint.as_ref(),
                             earlier_builds: &keys.earlier_builds,
                             expected_toolchain: &key.expected_toolchain,
                             governing_revision: &status_contract.governing_revision,
@@ -2565,6 +3058,9 @@ fn derive_range_keys(
             earlier_builds: earlier_builds.unwrap_or_default(),
             applicable_names,
             runner_refusal,
+            base_lint: lint
+                .as_ref()
+                .map(|keys| crate::execution::lint_baseline::reader_base_keys(keys.unread())),
         },
         complete,
     }
@@ -3900,6 +4396,7 @@ fn wake_no_verdict_detail(row: &CheckResultCacheEntry, existence: &LaneExistence
             };
             format!("no verdict \u{2014} {reason}")
         }
+        LaneExistence::Unverified(_) => entry_evidence(row).words(),
         other => format!("no verdict \u{2014} {}", other.describe()),
     }
 }
@@ -4348,6 +4845,7 @@ mod tests {
             panic!("`when: landing` is unsupported without the variant");
         };
         let plan = WavePlan {
+            base_lint: None,
             capture: None,
             governing_revision: None,
             head: "head".to_string(),
@@ -5454,6 +5952,7 @@ pub(crate) mod complete_input_projection_tests {
             basis: ChangeBasis<'_>,
         ) -> OwnedHeadVerdictKeys {
             OwnedHeadVerdictKeys {
+                base_lint: None,
                 tree_hash: format!("tree-{head}"),
                 input_hashes: self.hashes_under(
                     tree,
@@ -6081,6 +6580,7 @@ pub(crate) mod complete_input_projection_tests {
             let mut head = f.keys(&tree, "head", against(&authored));
             let template = head.clone();
             let recorded_at = |at: &str, input_hash: String| OwnedHeadVerdictKeys {
+                base_lint: None,
                 tree_hash: format!("tree-{at}"),
                 commit_sha: at.into(),
                 governing_revision: ConfigRevision::InTreeCommit(at.into()),
@@ -6334,6 +6834,7 @@ pub(crate) mod complete_input_projection_tests {
             .checks
             .unwrap();
         let keys = |tree: &str, commit: &str| OwnedHeadVerdictKeys {
+            base_lint: None,
             tree_hash: tree.into(),
             input_hashes: f
                 .checks
@@ -6360,6 +6861,7 @@ pub(crate) mod complete_input_projection_tests {
         .await
         .unwrap();
         let plan = WavePlan {
+            base_lint: None,
             capture: None,
             governing_revision: None,
             head: head.commit_sha.clone(),
@@ -6836,6 +7338,7 @@ mod moved_wave_projection_tests {
         let store = crate::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
         let judged = captured_keys(&f, &jj, &store, &head, &base);
         let plan = Arc::new(WavePlan {
+            base_lint: None,
             capture: None,
             governing_revision: None,
             head: head.clone(),
@@ -7038,6 +7541,7 @@ mod moved_wave_projection_tests {
         let store = crate::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
         let judged = captured_keys(&f, &jj, &store, &head, &base);
         let plan = WavePlan {
+            base_lint: None,
             capture: None,
             governing_revision: None,
             head: head.clone(),
@@ -7178,6 +7682,7 @@ mod moved_wave_projection_tests {
         let judged = captured_keys(&f, &jj, &store, &head, &base);
         // The head declares four lanes; the change selected two of them.
         let plan = WavePlan {
+            base_lint: None,
             capture: None,
             governing_revision: None,
             head: head.clone(),
@@ -7636,6 +8141,7 @@ mod moved_wave_projection_tests {
             },
         );
         OwnedHeadVerdictKeys {
+            base_lint: None,
             tree_hash,
             input_hashes,
             job_id: "job-a".into(),
@@ -7655,6 +8161,7 @@ mod capture_provenance_tests {
 
     fn plan() -> WavePlan {
         WavePlan {
+            base_lint: None,
             head: "judged-original-head".into(),
             governing_revision: None,
             tree_hash: "original-logical-hash".into(),

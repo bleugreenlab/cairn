@@ -2593,6 +2593,53 @@ pub async fn request_answer(
     db: Arc<LocalDb>,
     row: &CheckRequestRow,
 ) -> Result<CheckRequestAnswer, String> {
+    let answer = request_answer_as_recorded(orch, db.clone(), row).await?;
+    Ok(judged_answer(&db, &row.project_id, answer).await)
+}
+
+/// A complete answer of a base-subtracting check, its verdict judged as every
+/// surface judges its recorded observation: the run's measurement against the
+/// base it subtracted, whose set may have landed since the run declared it had
+/// none. Any other answer, or one whose observation cannot be read, is
+/// returned as recorded.
+pub(crate) async fn judged_answer(
+    db: &LocalDb,
+    project_id: &str,
+    answer: CheckRequestAnswer,
+) -> CheckRequestAnswer {
+    use crate::execution::checks_status::VerdictState;
+    let CheckRequestAnswer::Complete { mut result } = answer else {
+        return answer;
+    };
+    let judged = match result.observation_id.as_deref() {
+        Some(id)
+            if result.no_verdict.is_none()
+                && result.placement_unmet.is_none()
+                && crate::execution::lint_baseline::subtracts_base_findings(&result.check_name) =>
+        {
+            crate::execution::checks_status::observation_verdict_by_id(db, project_id, id)
+                .await
+                .inspect_err(|error| log::debug!("check request answer judged as recorded: {error}"))
+                .ok()
+                .flatten()
+        }
+        _ => None,
+    };
+    if let Some(verdict) = judged {
+        (result.passed, result.verified, result.unverified_reason) = match verdict.state {
+            VerdictState::Passed => (true, true, None),
+            VerdictState::Failed => (false, false, None),
+            VerdictState::Unverified => (true, false, verdict.reason),
+        };
+    }
+    CheckRequestAnswer::Complete { result }
+}
+
+async fn request_answer_as_recorded(
+    orch: &Orchestrator,
+    db: Arc<LocalDb>,
+    row: &CheckRequestRow,
+) -> Result<CheckRequestAnswer, String> {
     if let Some(outcome) = &row.outcome_json {
         return serde_json::from_str(outcome)
             .map_err(|error| format!("decode check request {} answer: {error}", row.id));
@@ -2730,13 +2777,23 @@ pub fn verdict_words(answer: &CheckRequestAnswer) -> String {
                     Some(selection) => format!("{}; {selection}", result.disposition),
                     None => result.disposition.clone(),
                 };
-                let verdict = if result.passed { "passed" } else { "failed" };
                 let afresh = if result.disposition == "cached" {
                     format!(". {RUN_AFRESH}")
                 } else {
                     String::new()
                 };
-                format!("recorded {verdict} ({how}), {reference}{afresh}")
+                if result.passed && !result.verified {
+                    // A green its own run disowned is no verdict (tenet 1529),
+                    // named in the words every surface uses.
+                    let reason = result
+                        .unverified_reason
+                        .as_deref()
+                        .unwrap_or("no verdict witness");
+                    format!("unverified \u{2014} {reason} ({how}), {reference}{afresh}")
+                } else {
+                    let verdict = if result.passed { "passed" } else { "failed" };
+                    format!("recorded {verdict} ({how}), {reference}{afresh}")
+                }
             }
         }
         A::Failed { error } => format!("failed without a verdict: {error}"),

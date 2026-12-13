@@ -41,7 +41,7 @@ pub async fn derive_agent_state(
     #[cfg(test)]
     DERIVED_JOBS.with(|jobs| jobs.borrow_mut().push(job_id.to_string()));
     let job_id = job_id.to_string();
-    let checks_sql = format!("SELECT check_name, passed, {VERDICT_FACTS_SQL} FROM check_result_cache c WHERE job_id=?1 AND NOT EXISTS (SELECT 1 FROM check_result_cache n WHERE n.job_id=c.job_id AND n.check_name=c.check_name AND (n.ran_at>c.ran_at OR (n.ran_at=c.ran_at AND n.tree_hash>c.tree_hash) OR (n.ran_at=c.ran_at AND n.tree_hash=c.tree_hash AND n.input_hash>c.input_hash))) ORDER BY check_name");
+    let checks_sql = format!("SELECT check_name, passed, {VERDICT_FACTS_SQL}, project_id, input_hash, source_observation_id FROM check_result_cache c WHERE job_id=?1 AND NOT EXISTS (SELECT 1 FROM check_result_cache n WHERE n.job_id=c.job_id AND n.check_name=c.check_name AND (n.ran_at>c.ran_at OR (n.ran_at=c.ran_at AND n.tree_hash>c.tree_hash) OR (n.ran_at=c.ran_at AND n.tree_hash=c.tree_hash AND n.input_hash>c.input_hash))) ORDER BY check_name");
     use crate::jobs::queries::JOB_PENDING_PERMISSION_SQL;
     db.read(|conn| Box::pin(async move {
         let Some(base) = conn.query(&format!("SELECT node_name, status, started_at, completed_at,
@@ -66,12 +66,50 @@ pub async fn derive_agent_state(
         let pull_request = conn.query("SELECT github_pr_number, CASE WHEN status='merged' THEN 'MERGED' ELSE COALESCE(github_state,status) END, COALESCE(additions,0), COALESCE(deletions,0), github_review FROM merge_requests WHERE job_id=?1 ORDER BY updated_at DESC LIMIT 1", params![job_id.as_str()]).await?.next().await?.map(|r| -> DbResult<_> { Ok(PullRequestState { number:r.opt_i64(0)?.unwrap_or(0), status:r.text(1)?, additions:r.i64(2)?, deletions:r.i64(3)?, review_status:r.opt_text(4)? }) }).transpose()?;
         let mut rows = conn.query(&checks_sql, params![job_id.as_str()]).await?;
         let mut checks = Vec::new();
+        // A base-subtracting row's verdict is judged when read, as every
+        // surface judges it; only those rows pay for loading their result.
+        let mut lint_rows = Vec::new();
         while let Some(row) = rows.next().await? {
             let facts = row
                 .opt_text(2)?
                 .and_then(|projection| VerdictFacts::from_projection(&projection));
             let verdict = card_check_verdict(row.i64(1)? != 0, facts.as_ref());
-            checks.push(CheckState { name: row.text(0)?, verdict });
+            let name = row.text(0)?;
+            if let (true, Some(observation)) = (
+                crate::execution::lint_baseline::subtracts_base_findings(&name),
+                row.opt_text(5)?,
+            ) {
+                lint_rows.push((checks.len(), row.text(3)?, row.text(4)?, observation));
+            }
+            checks.push(CheckState { name, verdict });
+        }
+        drop(rows);
+        let platforms = vec![crate::execution::check_identity::gating_platform().to_string()];
+        for (index, project_id, input_hash, observation) in lint_rows {
+            let name = checks[index].name.clone();
+            let Some(entry) = crate::execution::cache::check_result_for_observation_conn(
+                conn, &project_id, &name, &input_hash, &observation,
+            )
+            .await?
+            else {
+                continue;
+            };
+            let workspace = matches!(
+                entry.governing_revision,
+                Some(cairn_config::project_source::ConfigRevision::WorkspaceCommit { .. })
+            );
+            if let Some((_, evidence)) = crate::execution::checks_status::judged_row_verdict_conn(
+                conn, &project_id, &name, &platforms, entry, None, workspace,
+            )
+            .await?
+            {
+                use crate::execution::checks_status::VerdictState;
+                checks[index].verdict = match evidence.state() {
+                    VerdictState::Passed => CheckVerdict::Passed,
+                    VerdictState::Failed => CheckVerdict::Failed,
+                    VerdictState::Unverified => CheckVerdict::Unverified,
+                };
+            }
         }
         Ok(Some(AgentCardState { subject_uri, agent_name: base.opt_text(0)?.unwrap_or_else(|| "agent".into()), phase, started_at: base.opt_i64(2)?.unwrap_or(0), completed_at: base.opt_i64(3)?, active_todo: base.opt_text(6)?, todos: TodoProgress { total: base.i64(4)? as u32, completed: base.i64(5)? as u32 }, pull_request, checks }))
     })).await.map_err(|e| e.to_string())

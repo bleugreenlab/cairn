@@ -1616,9 +1616,18 @@ async fn merge_attributed(key: &str, agent: bool) -> (String, Vec<String>, Strin
     let (reply, notices) = if agent {
         let attribution =
             actions::PrResolutionAttribution::agent(format!("cairn://p/{key}/1/1/builder"));
-        let reply = actions::merge_pr_for_job(&orch, &job, None, Some(attribution), None)
-            .await
-            .unwrap();
+        // The entry a write to the PR node (`action:"merge"`) dispatches to,
+        // with the attribution an authenticated run's write carries.
+        let reply = actions::merge_pr_for_job_preserving_run(
+            &orch,
+            &job,
+            None,
+            Some(attribution),
+            None,
+            Some("run-merging"),
+        )
+        .await
+        .unwrap();
         (reply, Vec::new())
     } else {
         let attribution = actions::PrResolutionAttribution::operator_ui();
