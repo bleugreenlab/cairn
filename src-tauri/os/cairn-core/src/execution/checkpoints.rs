@@ -711,6 +711,7 @@ async fn journal_refusal(
         request_uri: Some(home.unwrap_or_else(|| job_id.to_string())),
         grant_id: None,
         request_acceptance: None,
+        slot_use: None,
         decision_actor: attribution.as_ref().map(|(actor, _)| actor.clone()),
         appearance_snapshot: attribution.map(|(_, appearance)| appearance),
         decided_at: now,

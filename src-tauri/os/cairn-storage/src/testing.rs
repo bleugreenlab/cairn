@@ -319,6 +319,9 @@ struct Inner {
     raw: Vec<(String, String)>,
     parts_seen: usize,
     faults: Faults,
+    /// The secret key signatures verify against; the static test key when
+    /// empty.
+    secret_key: String,
 }
 
 /// The server, and a handle on its state. Dropping it stops the server.
@@ -360,6 +363,20 @@ impl MockS3 {
             retry_base: Duration::ZERO,
             ..S3Options::default()
         }
+    }
+
+    /// A mock whose requests verify against `secret_key`, for a caller that
+    /// signs with its own credentials.
+    pub async fn start_with_secret(secret_key: &str) -> Self {
+        let mock = Self::start().await;
+        mock.inner.lock().unwrap().secret_key = secret_key.to_string();
+        mock
+    }
+
+    /// Where the mock listens (path-style, bucket [`BUCKET`], region
+    /// [`REGION`]), for a caller that brings its own signer.
+    pub fn endpoint(&self) -> &url::Url {
+        &self.endpoint
     }
 
     /// A backend signed with the static test credentials.
@@ -516,7 +533,11 @@ async fn handle(State(state): State<Arc<Mutex<Inner>>>, request: Request) -> Res
     let (parts, body) = request.into_parts();
     let body = to_bytes(body, MAX_BODY).await.unwrap();
     let target = parts.uri.to_string();
-    verify_signature(&parts.method, &target, &parts.headers, &body);
+    let secret = match state.lock().unwrap().secret_key.as_str() {
+        "" => SECRET_KEY.to_string(),
+        key => key.to_string(),
+    };
+    verify_signature(&parts.method, &target, &parts.headers, &body, &secret);
     let (path, query) = target.split_once('?').unwrap_or((&target, ""));
     let query: BTreeMap<String, String> = query
         .split('&')
@@ -737,9 +758,15 @@ async fn handle(State(state): State<Arc<Mutex<Inner>>>, request: Request) -> Res
     }
 }
 
-/// Recompute the SigV4 signature from the request as received, with the
-/// static test credentials, and panic on a mismatch.
-fn verify_signature(method: &Method, target: &str, headers: &HeaderMap, body: &[u8]) {
+/// Recompute the SigV4 signature from the request as received, with
+/// `secret_key`, and panic on a mismatch.
+fn verify_signature(
+    method: &Method,
+    target: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    secret_key: &str,
+) {
     use hmac::{Hmac, Mac};
     fn hmac(key: &[u8], value: &[u8]) -> Vec<u8> {
         let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
@@ -798,7 +825,7 @@ fn verify_signature(method: &Method, target: &str, headers: &HeaderMap, body: &[
         Sha256::digest(canonical.as_bytes())
     );
     let key = hmac(
-        format!("AWS4{SECRET_KEY}").as_bytes(),
+        format!("AWS4{secret_key}").as_bytes(),
         &date.as_bytes()[..8],
     );
     let key = hmac(&key, REGION.as_bytes());

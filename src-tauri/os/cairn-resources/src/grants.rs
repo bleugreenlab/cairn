@@ -298,14 +298,66 @@ fn render_decision(event: &AuthorizationEventRecord) -> String {
         Some(id) => format!(" · grant `{}`", render_uuid_id(id)),
         None => String::new(),
     };
+    let slot_use = event
+        .slot_use
+        .as_ref()
+        .map(|record| format!(" · {}", render_slot_use(record)))
+        .unwrap_or_default();
     format!(
-        "- `{}` — **{}** ({}) · {}{}",
+        "- `{}` — **{}** ({}) · {}{}{}",
         event.scope.shorthand(),
         event.outcome,
         event.reason,
         event.summary,
+        slot_use,
         cited
     )
+}
+
+/// What a storage backend's slot use recorded beside its decision: an
+/// operation opening, one window of its uses, or a single act.
+fn render_slot_use(record: &cairn_common::authorization::SlotUseRecord) -> String {
+    use cairn_common::authorization::{PresignRecipient, SlotUsePhase};
+    let purpose = record.purpose.as_str();
+    let operation = record
+        .operation
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_else(|| record.operation_id.clone());
+    let at = |ms: i64| {
+        chrono::DateTime::from_timestamp_millis(ms)
+            .map(|time| time.format("%Y-%m-%d %H:%M:%SZ").to_string())
+            .unwrap_or_else(|| ms.to_string())
+    };
+    match (record.phase, &record.window) {
+        (SlotUsePhase::Window, Some(window)) => {
+            let ended = window
+                .ended
+                .map(|ended| format!(", ended: {}", ended.as_str()))
+                .unwrap_or_default();
+            format!(
+                "{purpose} window #{}: {} uses, {} objects, {} bytes, {}–{}{ended}",
+                window.seq,
+                window.use_count,
+                window.object_count,
+                window.bytes,
+                at(window.window_start_ms),
+                at(window.window_end_ms),
+            )
+        }
+        (SlotUsePhase::Open, _) => format!("{purpose} opened ({operation})"),
+        _ => match &record.recipient {
+            Some(PresignRecipient::Principal(principal)) => format!(
+                "{purpose} to {}",
+                serde_json::to_string(principal).unwrap_or_default()
+            ),
+            Some(PresignRecipient::Address(address)) => format!(
+                "{purpose} to {}",
+                serde_json::to_string(address).unwrap_or_default()
+            ),
+            None => format!("{purpose} ({operation})"),
+        },
+    }
 }
 
 /// One grant as the operator's Settings → Grants page lists it. Every field

@@ -87,25 +87,44 @@ use cairn_storage::backend::BlobBackend;
 /// works against. Settings that cannot be used leave the file archive
 /// readable and refuse every write, so archival halts with the reason rather
 /// than writing somewhere the operator did not choose.
+///
+/// The S3 backend signs through an `ArchiveSigner` whose uses are caused by
+/// this installation's orchestrator, its machine principal.
 pub async fn install_private_archive(
     local: &Arc<LocalDb>,
     config_dir: &Path,
 ) -> Option<Arc<RemoteArchive>> {
-    install_archive_with(
+    let signed = Arc::new(std::sync::Mutex::new(None));
+    let archive = install_archive_with(
         local,
         config_dir,
         cairn_config::storage::load_storage_settings(config_dir),
         |settings: StorageSettings| {
             let local = local.clone();
+            let signed = signed.clone();
             async move {
-                crate::object_storage::s3_backend(local, &settings)
-                    .await?
-                    .map(|backend| Arc::new(backend) as Arc<dyn BlobBackend>)
-                    .ok_or_else(|| "storage.backend is not S3".to_string())
+                let device_id = crate::account::anon_device::installation_device_id(&local)
+                    .await
+                    .map_err(|error| format!("this installation's machine id: {error}"))?;
+                let cause = crate::security::broker::slot::storage_use::StorageCause::orchestrator(
+                    &device_id,
+                );
+                let (backend, signer) =
+                    crate::object_storage::archive_backend(local, &settings, cause)
+                        .await?
+                        .ok_or_else(|| "storage.backend is not S3".to_string())?;
+                let remote = Arc::new(backend.clone()) as Arc<dyn BlobBackend>;
+                *signed.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(crate::archival::remote::SignedArchive { backend, signer });
+                Ok(remote)
             }
         },
     )
-    .await
+    .await?;
+    if let Some(signed) = signed.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        archive.attach_signer(signed);
+    }
+    Some(archive)
 }
 
 /// [`install_private_archive`] with the settings already read and the S3

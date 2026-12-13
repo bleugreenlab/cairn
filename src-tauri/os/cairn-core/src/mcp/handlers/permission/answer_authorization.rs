@@ -47,6 +47,7 @@ pub(super) async fn authorize(
             request_uri: Some(record.id.clone()),
             grant_id: None,
             request_acceptance: None,
+            slot_use: None,
             decision_actor,
             appearance_snapshot: answer
                 .decision_attribution()

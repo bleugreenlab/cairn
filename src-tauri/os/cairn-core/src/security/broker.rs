@@ -1388,7 +1388,8 @@ pub mod slot {
     use std::sync::{Arc, OnceLock};
 
     use cairn_common::authorization::{
-        AuthorityAction, AuthorityMutation, AuthorityRequest, AuthorityScope, SlotConsumer, SlotUse,
+        AuthorityAction, AuthorityDecision, AuthorityMutation, AuthorityPrincipal,
+        AuthorityRequest, AuthorityScope, SlotConsumer, SlotUse, SlotUseRecord,
     };
     use cairn_common::secret_slot::{HttpOrigin, SlotScope};
     use cairn_db::storage::secret_slots;
@@ -1655,12 +1656,35 @@ pub mod slot {
         Recorded,
     }
 
-    /// Whether [`admit`] is answering an actual use, which is journaled, or a
-    /// probe that uses nothing.
+    /// Whether [`admit`] is answering an actual use, which is journaled, a use
+    /// under a grant already journaled ([`Pin`]), or a probe that uses
+    /// nothing.
     #[derive(Clone, Copy)]
     pub(crate) enum Asking<'a> {
         Probe,
-        Use { run_id: Option<&'a str> },
+        /// Admitted only by the same grant at the same generation as `Pin`,
+        /// whose decision an operation's opening row already journaled. Not
+        /// journaled again.
+        Pinned(&'a Pin),
+        Use {
+            principal: &'a AuthorityPrincipal,
+            record: Option<&'a SlotUseRecord>,
+        },
+        /// A probe that journals the decision only when it refuses: what a
+        /// refused storage session asks when its refusal row is due, so a
+        /// grant found live writes no allowed row ahead of the opening that
+        /// will use it.
+        RefusalOnly {
+            principal: &'a AuthorityPrincipal,
+            record: &'a SlotUseRecord,
+        },
+    }
+
+    /// The grant and generation an operation's journaled opening admitted.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct Pin {
+        pub grant_id: String,
+        pub generation: u64,
     }
 
     /// Why [`admit`] did not admit.
@@ -1683,6 +1707,20 @@ pub mod slot {
         pub row: secret_slots::SecretSlotRow,
         pub consumer: SlotConsumer,
         pub audience: Option<HttpOrigin>,
+        /// The grant that admitted the use.
+        pub grant_id: String,
+        /// The request the grant was checked against, which a use's later
+        /// journal rows repeat.
+        pub request: AuthorityRequest,
+    }
+
+    impl Admitted {
+        pub(crate) fn pin(&self) -> Pin {
+            Pin {
+                grant_id: self.grant_id.clone(),
+                generation: self.meta.generation,
+            }
+        }
     }
 
     /// The one definition of "this consumer may use this slot", shared by the
@@ -1708,7 +1746,7 @@ pub mod slot {
                 Asking::Use { .. } => {
                     log::warn!("secret slot {name} refused for {purpose}: {cause}")
                 }
-                Asking::Probe => {
+                Asking::Probe | Asking::Pinned(_) | Asking::RefusalOnly { .. } => {
                     log::debug!("secret slot {name} not admitted for {purpose}: {cause}")
                 }
             }
@@ -1719,8 +1757,8 @@ pub mod slot {
             .lookup(&locator)
             .map_err(|error| {
                 Refused::Unavailable(match asking {
-                    Asking::Use { .. } => unavailable(name, &error),
-                    Asking::Probe => unavailable_reason(name, &error),
+                    Asking::Use { .. } | Asking::Pinned(_) => unavailable(name, &error),
+                    Asking::Probe | Asking::RefusalOnly { .. } => unavailable_reason(name, &error),
                 })
             })?
             .ok_or(Refused::Absent)?;
@@ -1763,21 +1801,61 @@ pub mod slot {
             audience: audience.clone(),
             generation: meta.generation,
         });
+        // The journal writes are boxed: every secret-slot use in the app awaits
+        // this function, and held inline their futures enlarge each caller's
+        // enough to overflow the stack of deep callers.
         let decision = match asking {
-            Asking::Use { run_id } => crate::authorization::slot_use(db, &request, run_id).await,
-            Asking::Probe => crate::authorization::slot_grant(db, &request).await,
+            Asking::Use { principal, record } => {
+                Box::pin(crate::authorization::slot_use(
+                    db,
+                    &request,
+                    principal.clone(),
+                    record.cloned(),
+                ))
+                .await
+            }
+            Asking::Probe | Asking::Pinned(_) => {
+                crate::authorization::slot_grant(db, &request).await
+            }
+            Asking::RefusalOnly { principal, record } => {
+                let decision = crate::authorization::slot_grant(db, &request).await;
+                if let Some(refused) = decision.as_ref().ok().filter(|d| !d.is_allowed()) {
+                    if let Err(error) = Box::pin(crate::authorization::journal_slot(
+                        db,
+                        &request,
+                        principal,
+                        refused,
+                        Some(record.clone()),
+                        chrono::Utc::now().timestamp_millis(),
+                    ))
+                    .await
+                    {
+                        log::warn!("secret slot {name}: a refusal was not journaled: {error}");
+                    }
+                }
+                decision
+            }
         }
         .map_err(deny)?;
-        if !decision.is_allowed() {
+        let AuthorityDecision::AllowedByGrant { grant_id, .. } = decision else {
             return Err(deny(
                 "no grant binds this consumer, audience and generation".into(),
             ));
+        };
+        if let Asking::Pinned(pin) = asking {
+            if grant_id != pin.grant_id || meta.generation != pin.generation {
+                return Err(deny(
+                    "the grant this operation opened under no longer admits it".into(),
+                ));
+            }
         }
         Ok(Admitted {
             meta,
             row,
             consumer,
             audience,
+            grant_id,
+            request,
         })
     }
 
@@ -1849,26 +1927,57 @@ pub mod slot {
         run_id: Option<&str>,
         purpose: &str,
     ) -> Result<SlotValues, SlotUseError> {
-        let refuse = |cause: String| {
-            log::warn!("secret slot {name} refused for {purpose}: {cause}");
-            SlotUseError::Refused(refusal(name))
+        let principal = AuthorityPrincipal {
+            run_id: run_id.map(str::to_string),
+            ..Default::default()
         };
-        let Admitted { meta, row, .. } = admit(
+        let admitted = admit(
             backend,
             db,
             scope,
             name,
             fields,
             Bound::To { consumer, audience },
-            Asking::Use { run_id },
+            Asking::Use {
+                principal: &principal,
+                record: None,
+            },
             purpose,
         )
         .await
-        .map_err(|refused| match refused {
+        .map_err(|refused| use_error(name, purpose, refused))?;
+        unseal(backend, scope, name, fields, optional, &admitted, purpose)
+    }
+
+    /// [`admit`]'s refusal as a use's error.
+    pub(crate) fn use_error(name: &str, purpose: &str, refused: Refused) -> SlotUseError {
+        match refused {
             Refused::Unavailable(reason) => SlotUseError::StoreUnavailable(reason),
             Refused::Denied(reason) => SlotUseError::Refused(reason),
-            Refused::Absent => refuse("the store holds no slot".into()),
-        })?;
+            Refused::Absent => {
+                log::warn!("secret slot {name} refused for {purpose}: the store holds no slot");
+                SlotUseError::Refused(refusal(name))
+            }
+        }
+    }
+
+    /// Unseal `fields` (and each of `optional` the slot declares) of the
+    /// generation `admitted` authorized, refused if the slot has moved past
+    /// it. Only an admitted use reaches this.
+    pub(crate) fn unseal(
+        backend: &dyn SecretBackend,
+        scope: &SlotScope,
+        name: &str,
+        fields: &[String],
+        optional: &[String],
+        admitted: &Admitted,
+        purpose: &str,
+    ) -> Result<SlotValues, SlotUseError> {
+        let Admitted { meta, row, .. } = admitted;
+        let refuse = |cause: String| {
+            log::warn!("secret slot {name} refused for {purpose}: {cause}");
+            SlotUseError::Refused(refusal(name))
+        };
         let declared = |field: &String| row.fields.iter().any(|known| known.name == *field);
         let wanted: Vec<&str> = fields
             .iter()
@@ -1915,15 +2024,13 @@ pub mod slot {
         pub path_style: bool,
     }
 
-    const S3_SIGN: &str = "storage_backend sign";
-    const S3_PRESIGN: &str = "storage_backend presign";
     const S3_ACCESS_KEY: &str = "accessKeyId";
     const S3_SECRET_KEY: &str = "secretAccessKey";
     const S3_SESSION_TOKEN: &str = "sessionToken";
 
-    /// Which secret store a signer resolves through: the process's, looked up
-    /// on every call because it opens beside startup, or (in tests) a given
-    /// one.
+    /// Which secret store a binding resolves through: the process's, looked
+    /// up on every call because it opens beside startup, or (in tests) a
+    /// given one.
     pub(crate) enum StoreSource {
         Global,
         #[cfg(test)]
@@ -1940,40 +2047,38 @@ pub mod slot {
         }
     }
 
-    /// The signer a storage backend is given: it signs S3 requests with the
-    /// secret slot `credentials` names, for the one origin `target` sends to.
+    /// The secret slot a storage backend signs with, bound to the one origin
+    /// `target` sends to.
     ///
-    /// Nothing is looked up, granted or unsealed here. Every signing call
-    /// checks the request's exact origin first (reading nothing), then uses
-    /// the slot as [`SlotConsumer::StorageBackend`] through [`resolve_in`]:
-    /// the store's lookup, the standing grant against that generation
-    /// (journaled), the generation-pinned unseal and registration. The
-    /// credentials are borrowed for that one call and dropped before it
-    /// returns. There is no other source of keys: no environment, no file, no
-    /// fallback.
-    pub async fn s3_signer(
+    /// Nothing is looked up, granted or unsealed here, and the binding signs
+    /// nothing itself: it has no [`cairn_storage::signing::S3RequestSigner`]
+    /// impl. Signing happens through a [`storage_use::StorageUse`] the binding
+    /// opens for one purpose and cause, so no request is signed without the
+    /// purpose it is journaled under. There is no other source of keys: no
+    /// environment, no file, no fallback.
+    pub async fn s3_binding(
         db: Arc<LocalDb>,
         credentials: &cairn_config::storage::CredentialSlotRef,
         target: &S3Target,
-    ) -> Result<Arc<dyn cairn_storage::signing::S3RequestSigner>, String> {
-        Ok(Arc::new(
-            s3_signer_in(StoreSource::Global, db, credentials, target).await?,
-        ))
+    ) -> Result<Arc<SlotS3Binding>, String> {
+        s3_binding_in(StoreSource::Global, db, credentials, target)
+            .await
+            .map(Arc::new)
     }
 
-    pub(crate) async fn s3_signer_in(
+    pub(crate) async fn s3_binding_in(
         store: StoreSource,
         db: Arc<LocalDb>,
         credentials: &cairn_config::storage::CredentialSlotRef,
         target: &S3Target,
-    ) -> Result<SlotS3Signer, String> {
+    ) -> Result<SlotS3Binding, String> {
         let scope = match &credentials.project {
             None => SlotScope::Workspace,
             Some(project) => SlotScope::Project {
                 project_id: project_id(&db, project).await?,
             },
         };
-        Ok(SlotS3Signer {
+        Ok(SlotS3Binding {
             db,
             scope,
             name: credentials.slot.clone(),
@@ -2015,9 +2120,9 @@ pub mod slot {
             .map_err(|_| "the storage endpoint is not an http(s) origin".to_string())
     }
 
-    /// [`s3_signer`]'s signer. Holds no credential: only where the slot is,
+    /// [`s3_binding`]'s binding. Holds no credential: only where the slot is,
     /// and the origin, region and bucket it may sign for.
-    pub(crate) struct SlotS3Signer {
+    pub struct SlotS3Binding {
         db: Arc<LocalDb>,
         scope: SlotScope,
         name: String,
@@ -2028,22 +2133,44 @@ pub mod slot {
         store: StoreSource,
     }
 
-    impl SlotS3Signer {
-        /// Why `url` is outside what this signer may sign, if it is: on a
-        /// path-style endpoint another bucket shares the origin, so the path
-        /// must sit in the configured bucket. A presigned URL is a bearer
-        /// credential, so it must also name exactly one object, with no
-        /// query (a bucket listing or subresource is never presigned).
-        fn out_of_bounds(&self, url: &url::Url, presign: bool) -> Option<&'static str> {
+    impl SlotS3Binding {
+        /// The slot's name.
+        pub fn name(&self) -> &str {
+            &self.name
+        }
+
+        /// The object key `url`'s path names in the configured bucket
+        /// (still percent-encoded, `""` for the bucket itself), or `None`
+        /// when the path is in another bucket.
+        fn key_in<'a>(&self, url: &'a url::Url) -> Option<&'a str> {
             let path = url.path();
-            let key = if self.path_style {
+            if self.path_style {
                 match path.strip_prefix(&format!("/{}", self.bucket)) {
-                    Some("") => "",
-                    Some(rest) if rest.starts_with('/') => &rest[1..],
-                    _ => return Some("the request is for another bucket"),
+                    Some("") => Some(""),
+                    Some(rest) if rest.starts_with('/') => Some(&rest[1..]),
+                    _ => None,
                 }
             } else {
-                path.strip_prefix('/').unwrap_or(path)
+                Some(path.strip_prefix('/').unwrap_or(path))
+            }
+        }
+
+        /// The object `url` names, decoded, or `None` for a bucket-level
+        /// request.
+        fn object_key(&self, url: &url::Url) -> Option<String> {
+            self.key_in(url)
+                .filter(|key| !key.is_empty())
+                .map(percent_decoded)
+        }
+
+        /// Why `url` is outside what this binding may sign for, if it is: on
+        /// a path-style endpoint another bucket shares the origin, so the
+        /// path must sit in the configured bucket. A presigned URL is a
+        /// bearer credential, so it must also name exactly one object, with
+        /// no query (a bucket listing or subresource is never presigned).
+        fn out_of_bounds(&self, url: &url::Url, presign: bool) -> Option<&'static str> {
+            let Some(key) = self.key_in(url) else {
+                return Some("the request is for another bucket");
             };
             if presign && key.is_empty() {
                 return Some("a presigned URL must name one object");
@@ -2054,17 +2181,22 @@ pub mod slot {
             None
         }
 
-        /// The slot's fields for one request to `url` in `region`, or why
-        /// not. A request to any origin or region but the bound one is
-        /// refused before the store, the grant or the database is read.
-        async fn resolve(
+        /// Refuse a request to any origin or region but the bound one, and
+        /// one outside the bucket, before the store, the grant or the
+        /// database is read.
+        fn check_target(
             &self,
             url: &url::Url,
             region: &str,
+            presign: bool,
             purpose: &str,
-        ) -> Result<SlotValues, cairn_storage::signing::SignerError> {
+        ) -> Result<(), cairn_storage::signing::SignerError> {
             use cairn_storage::signing::SignerError;
             let name = &self.name;
+            if let Some(cause) = self.out_of_bounds(url, presign) {
+                log::warn!("secret slot {name} refused for {purpose}: {cause}");
+                return Err(SignerError::Denied(refusal(name)));
+            }
             // `of_url`'s error quotes the URL, which can name an object key,
             // so only the origin is ever logged.
             let Ok(origin) = HttpOrigin::of_url(url.as_str()) else {
@@ -2086,27 +2218,54 @@ pub mod slot {
                 );
                 return Err(SignerError::Denied(refusal(name)));
             }
-            let backend = self
-                .store
-                .backend()
-                .map_err(|error| SignerError::Unavailable(unavailable(name, &error)))?;
-            resolve_in(
-                &*backend,
+            Ok(())
+        }
+
+        fn backend(&self) -> Result<Arc<dyn SecretBackend>, cairn_storage::signing::SignerError> {
+            self.store.backend().map_err(|error| {
+                cairn_storage::signing::SignerError::Unavailable(unavailable(&self.name, &error))
+            })
+        }
+
+        /// [`admit`] for this binding's consumer and origin.
+        async fn admit_use(
+            &self,
+            backend: &dyn SecretBackend,
+            asking: Asking<'_>,
+            purpose: &str,
+        ) -> Result<Admitted, Refused> {
+            admit(
+                backend,
                 &self.db,
                 &self.scope,
-                name,
+                &self.name,
                 &[S3_ACCESS_KEY.to_string(), S3_SECRET_KEY.to_string()],
-                &[S3_SESSION_TOKEN.to_string()],
-                SlotConsumer::StorageBackend,
-                Some(origin),
-                None,
+                Bound::To {
+                    consumer: SlotConsumer::StorageBackend,
+                    audience: Some(self.origin.clone()),
+                },
+                asking,
                 purpose,
             )
             .await
-            .map_err(|error| match error {
-                SlotUseError::Refused(text) => SignerError::Denied(text),
-                SlotUseError::StoreUnavailable(text) => SignerError::Unavailable(text),
-            })
+        }
+
+        /// [`unseal`] of the keys for the generation `admitted` authorized.
+        fn unseal_keys(
+            &self,
+            backend: &dyn SecretBackend,
+            admitted: &Admitted,
+            purpose: &str,
+        ) -> Result<SlotValues, SlotUseError> {
+            unseal(
+                backend,
+                &self.scope,
+                &self.name,
+                &[S3_ACCESS_KEY.to_string(), S3_SECRET_KEY.to_string()],
+                &[S3_SESSION_TOKEN.to_string()],
+                admitted,
+                purpose,
+            )
         }
 
         /// Run `sign` with credentials borrowed from `values` for the call.
@@ -2131,72 +2290,29 @@ pub mod slot {
         }
     }
 
-    #[async_trait::async_trait]
-    impl cairn_storage::signing::S3RequestSigner for SlotS3Signer {
-        async fn sign_request(
-            &self,
-            request: &cairn_storage::signing::SignableS3Request,
-        ) -> Result<cairn_storage::signing::SignedS3Headers, cairn_storage::signing::SignerError>
-        {
-            if let Some(cause) = self.out_of_bounds(&request.url, false) {
-                log::warn!("secret slot {} refused for {S3_SIGN}: {cause}", self.name);
-                return Err(cairn_storage::signing::SignerError::Denied(refusal(
-                    &self.name,
-                )));
+    /// A URL path segment with its `%XX` escapes decoded. Object keys are
+    /// percent-encoded exactly once on the wire.
+    fn percent_decoded(encoded: &str) -> String {
+        let bytes = encoded.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let hex = |b: u8| (b as char).to_digit(16);
+            match (bytes[i], bytes.get(i + 1), bytes.get(i + 2)) {
+                (b'%', Some(&hi), Some(&lo)) if hex(hi).is_some() && hex(lo).is_some() => {
+                    out.push((hex(hi).unwrap() * 16 + hex(lo).unwrap()) as u8);
+                    i += 3;
+                }
+                (byte, ..) => {
+                    out.push(byte);
+                    i += 1;
+                }
             }
-            let values = self.resolve(&request.url, &request.region, S3_SIGN).await?;
-            self.with_credentials(&values, |credentials| {
-                cairn_storage::signing::sign_request_with(credentials, request)
-            })
         }
-
-        async fn presign_url(
-            &self,
-            request: &cairn_storage::signing::PresignS3Request,
-        ) -> Result<cairn_storage::signing::PresignedUrl, cairn_storage::signing::SignerError>
-        {
-            use cairn_storage::signing::SignerError;
-            // A lifetime or method the helper would refuse is refused before
-            // the slot is touched.
-            let ttl = request.ttl;
-            if ttl.subsec_nanos() != 0
-                || ttl.is_zero()
-                || ttl > cairn_storage::signing::MAX_PRESIGN_TTL
-            {
-                return Err(SignerError::InvalidTtl);
-            }
-            if !matches!(
-                request.method,
-                reqwest::Method::GET | reqwest::Method::PUT | reqwest::Method::HEAD
-            ) {
-                return Err(SignerError::InvalidRequest("presign method"));
-            }
-            // A URL already dead when signed could not be held for scrubbing.
-            if request
-                .signing_time
-                .checked_add(ttl)
-                .is_none_or(|expires| expires <= std::time::SystemTime::now())
-            {
-                return Err(SignerError::Expired);
-            }
-            if let Some(cause) = self.out_of_bounds(&request.url, true) {
-                log::warn!(
-                    "secret slot {} refused for {S3_PRESIGN}: {cause}",
-                    self.name
-                );
-                return Err(SignerError::Denied(refusal(&self.name)));
-            }
-            let values = self
-                .resolve(&request.url, &request.region, S3_PRESIGN)
-                .await?;
-            let url = self.with_credentials(&values, |credentials| {
-                cairn_storage::signing::presign_url_with(credentials, request)
-            })?;
-            // Only a URL whose signature is held for scrubbing is returned.
-            presigned::hold(&self.scope, &self.name, &url)?;
-            Ok(url)
-        }
+        String::from_utf8_lossy(&out).into_owned()
     }
+
+    pub mod storage_use;
 
     /// Presigned URLs stay scrubbed for as long as they authorize anything.
     ///

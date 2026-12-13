@@ -1,0 +1,14 @@
+-- lineage: private
+-- cairn/9099: a storage backend's use of a secret slot is journaled per
+-- operation, not per signed request. An operation's opening row (or a per-act
+-- purpose's single row) and each closed window of its uses carry what the
+-- decision alone does not: the purpose, the operation, and for a window its
+-- use, object and byte counts and a digest over its object keys. That record
+-- is one JSON column, written only beside an allowed or forbidden secret-slot
+-- decision.
+--
+-- An added column, not a rebuild: the journal's no-update and no-delete
+-- triggers and its indexes stay as they are, and no existing row is
+-- rewritten. Rows journaled one per request before this column stay valid
+-- with it NULL.
+ALTER TABLE authorization_events ADD COLUMN slot_use_json TEXT;

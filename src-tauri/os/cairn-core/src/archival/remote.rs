@@ -27,6 +27,7 @@ use async_trait::async_trait;
 use cairn_storage::backend::BlobBackend;
 use cairn_storage::tiered::TieredContentStore;
 
+use crate::security::broker::slot::storage_use::{ArchiveSigner, StorageUse};
 use crate::storage::content_store::{ContentStore, ContentStoreError};
 use crate::storage::FileContentStore;
 
@@ -42,6 +43,16 @@ pub struct RemoteArchive {
     legacy: Option<FileContentStore>,
     /// Where the remote is, for logs and status: no key, header or secret.
     description: String,
+    /// The broker's archive signer and the S3 backend it signs for, when the
+    /// remote is the configured bucket: what the drain derives its own
+    /// journaled session from, and what shutdown finishes.
+    signed: std::sync::OnceLock<SignedArchive>,
+}
+
+/// The archive backend as the broker signs it.
+pub struct SignedArchive {
+    pub backend: cairn_storage::s3::S3Backend,
+    pub signer: Arc<ArchiveSigner>,
 }
 
 impl RemoteArchive {
@@ -54,6 +65,46 @@ impl RemoteArchive {
             tiered,
             legacy,
             description,
+            signed: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Record that the remote is `signed`'s backend. Set once, at install.
+    pub fn attach_signer(&self, signed: SignedArchive) {
+        if self.signed.set(signed).is_err() {
+            log::warn!("archive: a signer is already attached; keeping it");
+        }
+    }
+
+    /// The backend one drain pass sends through: the archive's own S3
+    /// backend under the pass's `archive_drain` session, or, with no broker
+    /// signer attached (a test's backend), the archive backend itself with
+    /// no session.
+    pub fn drain_backend(&self) -> (Arc<dyn BlobBackend>, Option<Arc<StorageUse>>) {
+        match self.signed.get() {
+            Some(signed) => {
+                let session = signed.signer.binding().session(
+                    cairn_common::authorization::StorageUsePurpose::ArchiveDrain,
+                    signed.signer.cause().clone().with_operation(
+                        cairn_common::authorization::OperationRef::new(
+                            "archive_drain",
+                            chrono::Utc::now().timestamp_millis().to_string(),
+                        ),
+                    ),
+                );
+                (
+                    Arc::new(signed.backend.with_signer(session.clone())),
+                    Some(session),
+                )
+            }
+            None => (self.backend().clone(), None),
+        }
+    }
+
+    /// Append the archive sessions' last windows at shutdown.
+    pub async fn finish_journal(&self) {
+        if let Some(signed) = self.signed.get() {
+            signed.signer.finish().await;
         }
     }
 

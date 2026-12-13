@@ -3973,6 +3973,7 @@ mod tests {
             decision_actor: None,
             appearance_snapshot: None,
             request_acceptance: None,
+            slot_use: None,
             decided_at: 1,
         };
         assert!(authority::append_event(&db, event)
@@ -4141,6 +4142,7 @@ mod tests {
             decision_actor: journal.decision_actor,
             appearance_snapshot: journal.appearance_snapshot,
             request_acceptance: Some(a.clone()),
+            slot_use: None,
             decided_at: 5,
         };
         assert!(authority::append_event(&db, e).await.is_err());
@@ -5079,9 +5081,14 @@ mod tests {
             .iter()
             .find(|m| m.name() == "create_thread_requests")
             .unwrap();
+        // Accepting a request journals through today's authorization_events
+        // writer, which names the column a later migration added; it only
+        // adds that column, so it applies early.
+        let early =
+            |m: &&crate::storage::Migration| m.name().ends_with("authorization_events_slot_use");
         let prior = TURSO_MIGRATIONS
             .iter()
-            .filter(|m| m.version() < migration.version())
+            .filter(|m| m.version() < migration.version() || early(m))
             .copied()
             .collect::<Vec<_>>();
         MigrationRunner::new(prior).run(&db).await.unwrap();
@@ -5176,7 +5183,7 @@ mod tests {
         let filed = file_thread_request(&db, &thread, 6).await.unwrap();
         let later = TURSO_MIGRATIONS
             .iter()
-            .filter(|m| m.version() > migration.version())
+            .filter(|m| m.version() > migration.version() && !early(m))
             .copied()
             .collect::<Vec<_>>();
         MigrationRunner::new(later).run(&db).await.unwrap();
@@ -5918,6 +5925,7 @@ mod tests {
                     || m.name() == "request_outcome_reaches_its_filer"
                     || m.name() == "request_facts_unavailable"
                     || m.name().ends_with("request_chains_publication")
+                    || m.name().ends_with("authorization_events_slot_use")
             })
             .copied()
             .collect::<Vec<_>>();

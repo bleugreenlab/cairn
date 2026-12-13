@@ -77,6 +77,7 @@ mod tests {
             region: "us-east-1".into(),
             headers,
             payload_sha256: EMPTY_SHA256.into(),
+            payload_len: 0,
             signing_time: may_24_2013(),
         };
         let headers = signer()

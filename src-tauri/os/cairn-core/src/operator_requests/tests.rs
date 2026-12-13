@@ -5973,12 +5973,15 @@ mod secret_slot_supply {
         .await
         .is_err());
         // Only slot_use reads the slot's grant.
-        assert!(
-            crate::authorization::slot_use(&orch.db.local, &witnessed, None)
-                .await
-                .unwrap()
-                .is_allowed()
-        );
+        assert!(crate::authorization::slot_use(
+            &orch.db.local,
+            &witnessed,
+            Default::default(),
+            None
+        )
+        .await
+        .unwrap()
+        .is_allowed());
     }
 
     fn local_server(script: &str) -> crate::config::mcp_servers::McpServerConfig {
@@ -6388,7 +6391,7 @@ mod secret_slot_supply {
                 "name": name, "label": "bglab S3",
                 "fields": fields.iter().map(|(field, _)| json!({"name": field, "label": field})).collect::<Vec<_>>(),
                 "consumer": consumer,
-                "audience": AUDIENCE
+                "audience": binding.audience.clone()
             },
             "rotate": false
         });
@@ -6427,39 +6430,100 @@ mod secret_slot_supply {
         .unwrap();
     }
 
-    /// The signer for slot `name` (in `project`, else the workspace), aimed at
-    /// [`AUDIENCE`] with bucket `cairn`, resolving through `store`.
-    async fn signer_in(
+    use crate::security::broker::slot::storage_use::{
+        ArchiveSigner, Clock, StorageCause, StorageUse, WindowPolicy,
+    };
+    use crate::security::broker::slot::SlotS3Binding;
+    use cairn_common::authorization::{
+        PresignRecipient, SlotUseEnded, SlotUsePhase, SlotUseRecord, StorageUsePurpose,
+    };
+
+    /// The binding for slot `name` (in `project`, else the workspace), aimed
+    /// at [`AUDIENCE`] with bucket `cairn`, resolving through `store`.
+    async fn binding_in(
         orch: &Orchestrator,
         store: &Arc<Watched>,
         name: &str,
         project: Option<&str>,
         path_style: bool,
-    ) -> crate::security::broker::slot::SlotS3Signer {
-        crate::security::broker::slot::s3_signer_in(
-            crate::security::broker::slot::StoreSource::Fixed(store.clone()),
-            orch.db.local.clone(),
-            &cairn_config::storage::CredentialSlotRef {
-                slot: name.into(),
-                project: project.map(str::to_string),
-            },
-            &crate::security::broker::slot::S3Target {
-                endpoint: url::Url::parse(AUDIENCE).unwrap(),
-                bucket: "cairn".into(),
-                region: "us-east-1".into(),
-                path_style,
-            },
+    ) -> Arc<SlotS3Binding> {
+        Arc::new(
+            crate::security::broker::slot::s3_binding_in(
+                crate::security::broker::slot::StoreSource::Fixed(store.clone()),
+                orch.db.local.clone(),
+                &cairn_config::storage::CredentialSlotRef {
+                    slot: name.into(),
+                    project: project.map(str::to_string),
+                },
+                &crate::security::broker::slot::S3Target {
+                    endpoint: url::Url::parse(AUDIENCE).unwrap(),
+                    bucket: "cairn".into(),
+                    region: "us-east-1".into(),
+                    path_style,
+                },
+            )
+            .await
+            .unwrap(),
         )
-        .await
-        .unwrap()
     }
 
-    async fn signer_for(
+    async fn binding_for(
         orch: &Orchestrator,
         store: &Arc<Watched>,
         name: &str,
-    ) -> crate::security::broker::slot::SlotS3Signer {
-        signer_in(orch, store, name, None, true).await
+    ) -> Arc<SlotS3Binding> {
+        binding_in(orch, store, name, None, true).await
+    }
+
+    /// The verified invoker these tests' invoked acts are attributed to.
+    fn invoker() -> cairn_common::identity::PrincipalRef {
+        cairn_common::identity::PrincipalRef::Machine {
+            device_id: "storage-test-desktop".into(),
+        }
+    }
+
+    fn invoked() -> StorageCause {
+        StorageCause::invoked(invoker())
+    }
+
+    /// A `check` session: one act per session.
+    fn checking(binding: &Arc<SlotS3Binding>) -> Arc<StorageUse> {
+        binding.session(StorageUsePurpose::Check, invoked())
+    }
+
+    fn presigning(binding: &Arc<SlotS3Binding>) -> Arc<StorageUse> {
+        binding.session(StorageUsePurpose::Presign, invoked())
+    }
+
+    fn recipient() -> PresignRecipient {
+        PresignRecipient::Principal(cairn_common::identity::PrincipalRef::Human {
+            issuer: "https://auth.cairn.test".into(),
+            subject: "reader-1".into(),
+            organization: None,
+        })
+    }
+
+    /// A clock the test moves, in milliseconds.
+    fn clock_at(start: i64) -> (Arc<std::sync::atomic::AtomicI64>, Clock) {
+        let now = Arc::new(std::sync::atomic::AtomicI64::new(start));
+        let read = now.clone();
+        (
+            now,
+            Arc::new(move || read.load(std::sync::atomic::Ordering::SeqCst)),
+        )
+    }
+
+    fn advance(clock: &std::sync::atomic::AtomicI64, ms: i64) {
+        clock.fetch_add(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    const MINUTE_MS: i64 = 60_000;
+
+    fn policy(max_uses: u64) -> WindowPolicy {
+        WindowPolicy {
+            max_uses,
+            ..WindowPolicy::PRODUCTION
+        }
     }
 
     /// The AWS GET-object example request, sent to `url`.
@@ -6472,8 +6536,18 @@ mod secret_slot_supply {
             region: "us-east-1".into(),
             headers,
             payload_sha256: EMPTY_SHA256.into(),
+            payload_len: 0,
             // 2013-05-24T00:00:00Z, the AWS example's signing time.
             signing_time: std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_369_353_600),
+        }
+    }
+
+    /// A PUT of object `key` in bucket `cairn` carrying `len` payload bytes.
+    fn put_object(key: &str, len: u64) -> cairn_storage::signing::SignableS3Request {
+        cairn_storage::signing::SignableS3Request {
+            method: reqwest::Method::PUT,
+            payload_len: len,
+            ..get_object(&format!("{AUDIENCE}/cairn/{key}"))
         }
     }
 
@@ -6529,21 +6603,30 @@ mod secret_slot_supply {
             .unwrap()
     }
 
-    /// The journal rows of the storage backend's uses of `name`, as (summary,
-    /// outcome, principal): the summary's purpose is the only place the
-    /// consumer shows.
-    async fn storage_uses(orch: &Orchestrator, name: &str) -> Vec<(String, String, String)> {
+    /// Every journal row, every column this change could touch, in order:
+    /// an earlier snapshot must stay a prefix of every later one.
+    async fn journal_snapshot(orch: &Orchestrator) -> Vec<String> {
+        use crate::storage::RowExt;
         orch.db
             .local
             .query_all(
-                "SELECT summary, outcome, principal_json FROM authorization_events \
-                 WHERE summary LIKE ?1 ORDER BY decided_at",
-                (format!("use secret slot {name} (storage_backend %"),),
+                "SELECT id, scope_json, summary, outcome, reason, principal_json, grant_id, \
+                 decided_at, slot_use_json FROM authorization_events ORDER BY rowid",
+                (),
                 |row| {
-                    Ok((
-                        crate::storage::RowExt::text(row, 0)?,
-                        crate::storage::RowExt::text(row, 1)?,
-                        crate::storage::RowExt::text(row, 2)?,
+                    Ok(format!(
+                        "{:?}",
+                        (
+                            row.text(0)?,
+                            row.text(1)?,
+                            row.text(2)?,
+                            row.text(3)?,
+                            row.text(4)?,
+                            row.text(5)?,
+                            row.opt_text(6)?,
+                            row.i64(7)?,
+                            row.opt_text(8)?,
+                        )
                     ))
                 },
             )
@@ -6551,12 +6634,106 @@ mod secret_slot_supply {
             .unwrap()
     }
 
-    /// The signer signs exactly what the storage helper signs with the same
-    /// keys (whose AWS vector storage's own fixtures pin), unsealing once per
-    /// call, and each use journals one allowed row naming no principal: the
-    /// operator who starts a check authorizes the check, not the slot's use.
+    fn assert_appended(before: &[String], after: &[String]) {
+        assert!(after.len() >= before.len(), "rows disappeared");
+        assert_eq!(&after[..before.len()], before, "an earlier row changed");
+    }
+
+    /// One storage use of a slot as journaled.
+    #[derive(Debug)]
+    struct UseRow {
+        outcome: String,
+        principal: serde_json::Value,
+        grant_id: Option<String>,
+        record: Option<SlotUseRecord>,
+    }
+
+    impl UseRow {
+        fn record(&self) -> &SlotUseRecord {
+            self.record
+                .as_ref()
+                .expect("a storage use journals its record")
+        }
+
+        fn phase(&self) -> SlotUsePhase {
+            self.record().phase
+        }
+    }
+
+    /// The journal rows of the storage backend's uses of `name`, in order.
+    async fn storage_uses(orch: &Orchestrator, name: &str) -> Vec<UseRow> {
+        use crate::storage::RowExt;
+        orch.db
+            .local
+            .query_all(
+                "SELECT outcome, principal_json, grant_id, slot_use_json FROM authorization_events \
+                 WHERE summary LIKE ?1 ORDER BY rowid",
+                (format!("use secret slot {name} (storage_backend %"),),
+                |row| {
+                    Ok(UseRow {
+                        outcome: row.text(0)?,
+                        principal: serde_json::from_str(&row.text(1)?).unwrap(),
+                        grant_id: row.opt_text(2)?,
+                        record: row
+                            .opt_text(3)?
+                            .map(|json| serde_json::from_str(&json).unwrap()),
+                    })
+                },
+            )
+            .await
+            .unwrap()
+    }
+
+    fn windows(rows: &[UseRow]) -> Vec<&cairn_common::authorization::SlotUseWindow> {
+        rows.iter()
+            .filter_map(|row| row.record().window.as_ref())
+            .collect()
+    }
+
+    fn principal_of(actor: cairn_common::identity::PrincipalRef) -> serde_json::Value {
+        serde_json::to_value(cairn_common::authorization::AuthorityPrincipal {
+            actor: Some(actor),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    async fn revoke_slot(orch: &Orchestrator, name: &str) {
+        let row = cairn_db::storage::secret_slots::get_slot(
+            &orch.db.local,
+            crate::authorization::WORKSPACE_ID,
+            &SlotScope::Workspace,
+            name,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(crate::authorization::revoke_grant(
+            &orch.db.local,
+            &row.grant_id,
+            Some("operator")
+        )
+        .await
+        .unwrap());
+    }
+
+    /// A slot supplied for the storage backend with [`ACCESS`] and `secret`.
+    async fn supplied(orch: &Orchestrator, name: &str, secret: &str) {
+        let filed = file_slot(orch, name, false).await;
+        supply(orch, &filed.request, secret).await.unwrap();
+    }
+
+    async fn rotate(orch: &Orchestrator, name: &str, secret: &str) {
+        let filed = file_slot(orch, name, true).await;
+        supply(orch, &filed.request, secret).await.unwrap();
+    }
+
+    /// A check signs exactly what the storage helper signs with the same keys
+    /// (whose AWS vector storage's own fixtures pin), unsealing once per
+    /// request, and journals one `check` act naming its verified invoker; a
+    /// presign journals one act naming its recipient.
     #[tokio::test]
-    async fn the_signer_signs_for_its_bound_origin() {
+    async fn a_check_signs_for_its_bound_origin_as_one_act() {
         use cairn_storage::signing::S3RequestSigner;
         let orch = installed().await;
         let name = "s3.signs";
@@ -6567,55 +6744,54 @@ mod secret_slot_supply {
         )
         .await;
         let store = Watched::over_process_store();
-        let signer = signer_for(&orch, &store, name).await;
+        let binding = binding_for(&orch, &store, name).await;
+        let check = checking(&binding);
         let request = get_object(&format!("{AUDIENCE}/cairn/test.txt"));
-        let headers = signer.sign_request(&request).await.unwrap().into_headers();
+        let headers = check.sign_request(&request).await.unwrap().into_headers();
         assert_eq!(
             headers["authorization"].to_str().unwrap(),
             authorization_with(AWS_ACCESS, AWS_SECRET, None, &request)
         );
         assert!(headers.get("x-amz-security-token").is_none());
         assert_eq!(store.unseal_count(), 1);
+        // The act's one row is there once its first request is signed.
+        let uses = storage_uses(&orch, name).await;
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].phase(), SlotUsePhase::Act);
+        assert_eq!(uses[0].record().purpose, StorageUsePurpose::Check);
+        assert_eq!(uses[0].outcome, "allowed_by_grant");
+        assert!(uses[0].grant_id.is_some());
+        assert_eq!(uses[0].principal, principal_of(invoker()));
+        check.sign_request(&request).await.unwrap();
+        check.finish().await;
+        assert_eq!(storage_uses(&orch, name).await.len(), 1);
 
         let presign = presign_get(
             &format!("{AUDIENCE}/cairn/blobs/key"),
             std::time::Duration::from_secs(60),
         );
-        let url = signer.presign_url(&presign).await.unwrap();
+        let url = presigning(&binding)
+            .presign(&presign, recipient())
+            .await
+            .unwrap();
         let direct = cairn_storage::signing::presign_url_with(
             &credentials(AWS_ACCESS, AWS_SECRET, None),
             &presign,
         )
         .unwrap();
         assert_eq!(url.expose().unwrap(), direct.expose().unwrap());
-        assert_eq!(store.unseal_count(), 2);
-
         let uses = storage_uses(&orch, name).await;
-        let summaries: Vec<&str> = uses.iter().map(|(summary, ..)| summary.as_str()).collect();
-        assert_eq!(
-            summaries,
-            [
-                format!("use secret slot {name} (storage_backend sign)"),
-                format!("use secret slot {name} (storage_backend presign)"),
-            ]
-        );
-        let empty =
-            serde_json::to_value(cairn_common::authorization::AuthorityPrincipal::default())
-                .unwrap();
-        for (_, outcome, principal) in &uses {
-            assert!(outcome.starts_with("allowed"), "{outcome}");
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(principal).unwrap(),
-                empty
-            );
-        }
+        assert_eq!(uses.len(), 2);
+        assert_eq!(uses[1].record().purpose, StorageUsePurpose::Presign);
+        assert_eq!(uses[1].record().recipient, Some(recipient()));
     }
 
     /// A request to any origin but the bound one (another host, port or
     /// scheme, or the other bucket style) or to another region is refused
-    /// with the one sentence before anything is read: the store is locked,
-    /// so a lookup would have answered with its reason instead, nothing is
-    /// unsealed or journaled, and the log names the origin, never the key.
+    /// with the one sentence before anything is read, even inside an open
+    /// window: the store is locked, so a lookup would have answered with its
+    /// reason instead, nothing is unsealed or journaled, and the log names the
+    /// origin, never the key.
     #[tokio::test]
     async fn another_origin_port_or_scheme_is_refused_before_lookup() {
         use cairn_storage::signing::{S3RequestSigner, SignerError};
@@ -6629,8 +6805,15 @@ mod secret_slot_supply {
         .await;
         crate::test_support::capture_log(BROKER_LOG);
         let store = Watched::over_process_store();
-        let path_style = signer_in(&orch, &store, name, None, true).await;
-        let hosted = signer_in(&orch, &store, name, None, false).await;
+        let path_style = binding_in(&orch, &store, name, None, true).await;
+        let hosted = binding_in(&orch, &store, name, None, false).await;
+        // A drain whose window is already open.
+        let drain = path_style.session(
+            StorageUsePurpose::ArchiveDrain,
+            StorageCause::orchestrator("origin-test"),
+        );
+        drain.sign_request(&put_object("opened", 1)).await.unwrap();
+        let unseals = store.unseal_count();
         store
             .locked
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -6638,34 +6821,51 @@ mod secret_slot_supply {
         let refused = Some(SignerError::Denied(crate::security::broker::slot::refusal(
             name,
         )));
-        for (signer, url) in [
-            (&path_style, "http://other.lan:9000/cairn/hidden-object-key"),
+        let presigner = presigning(&path_style);
+        let hosted_presigner = presigning(&hosted);
+        for (session, presigner, url) in [
             (
-                &path_style,
+                &drain,
+                &presigner,
+                "http://other.lan:9000/cairn/hidden-object-key",
+            ),
+            (
+                &drain,
+                &presigner,
                 "http://s3.bglab.lan:9001/cairn/hidden-object-key",
             ),
             (
-                &path_style,
+                &drain,
+                &presigner,
                 "https://s3.bglab.lan:9000/cairn/hidden-object-key",
             ),
             (
-                &path_style,
+                &drain,
+                &presigner,
                 "http://cairn.s3.bglab.lan:9000/hidden-object-key",
             ),
-            (&hosted, "http://s3.bglab.lan:9000/cairn/hidden-object-key"),
+            (
+                &checking(&hosted),
+                &hosted_presigner,
+                "http://s3.bglab.lan:9000/cairn/hidden-object-key",
+            ),
         ] {
             assert_eq!(
-                signer.sign_request(&get_object(url)).await.err(),
+                session.sign_request(&get_object(url)).await.err(),
                 refused,
                 "{url}"
             );
             let presign = presign_get(url, std::time::Duration::from_secs(60));
-            assert_eq!(signer.presign_url(&presign).await.err(), refused, "{url}");
+            assert_eq!(
+                presigner.presign(&presign, recipient()).await.err(),
+                refused,
+                "{url}"
+            );
         }
         let mut elsewhere = get_object(&format!("{AUDIENCE}/cairn/hidden-object-key"));
         elsewhere.region = "eu-west-1".into();
-        assert_eq!(path_style.sign_request(&elsewhere).await.err(), refused);
-        assert_eq!(store.unseal_count(), 0);
+        assert_eq!(drain.sign_request(&elsewhere).await.err(), refused);
+        assert_eq!(store.unseal_count(), unseals);
         assert_eq!(journal_rows(&orch).await, before);
         let logged = crate::test_support::captured_log(BROKER_LOG);
         assert!(
@@ -6697,7 +6897,9 @@ mod secret_slot_supply {
         )
         .await;
         let store = Watched::over_process_store();
-        let signer = signer_for(&orch, &store, name).await;
+        let binding = binding_for(&orch, &store, name).await;
+        let check = checking(&binding);
+        let presigner = presigning(&binding);
         let refused = Some(SignerError::Denied(crate::security::broker::slot::refusal(
             name,
         )));
@@ -6707,12 +6909,15 @@ mod secret_slot_supply {
             format!("{AUDIENCE}/cairnx/key"),
         ] {
             assert_eq!(
-                signer.sign_request(&get_object(&url)).await.err(),
+                check.sign_request(&get_object(&url)).await.err(),
                 refused,
                 "{url}"
             );
             assert_eq!(
-                signer.presign_url(&presign_get(&url, minute)).await.err(),
+                presigner
+                    .presign(&presign_get(&url, minute), recipient())
+                    .await
+                    .err(),
                 refused,
                 "{url}"
             );
@@ -6724,28 +6929,34 @@ mod secret_slot_supply {
             format!("{AUDIENCE}/cairn/key?uploads"),
         ] {
             assert_eq!(
-                signer.presign_url(&presign_get(&url, minute)).await.err(),
+                presigner
+                    .presign(&presign_get(&url, minute), recipient())
+                    .await
+                    .err(),
                 refused,
                 "{url}"
             );
         }
         assert_eq!(store.unseal_count(), 0);
         let listing = get_object(&format!("{AUDIENCE}/cairn/?list-type=2&max-keys=1&prefix="));
-        assert!(signer.sign_request(&listing).await.is_ok());
+        assert!(check.sign_request(&listing).await.is_ok());
         assert_eq!(store.unseal_count(), 1);
 
-        // A virtual-hosted signer: the bucket is the host, so its root is the
-        // bucket and is refused for presigning.
-        let hosted = signer_in(&orch, &store, name, None, false).await;
+        // A virtual-hosted binding: the bucket is the host, so its root is
+        // the bucket and is refused for presigning.
+        let hosted = binding_in(&orch, &store, name, None, false).await;
         let root = presign_get("http://cairn.s3.bglab.lan:9000/", minute);
-        assert_eq!(hosted.presign_url(&root).await.err(), refused);
+        assert_eq!(
+            presigning(&hosted).presign(&root, recipient()).await.err(),
+            refused
+        );
     }
 
     /// A presign whose URL would already be dead cannot be held for
     /// scrubbing, so it is refused before the slot is used.
     #[tokio::test]
     async fn an_already_expired_presign_is_refused() {
-        use cairn_storage::signing::{S3RequestSigner, SignerError};
+        use cairn_storage::signing::SignerError;
         let orch = installed().await;
         let name = "s3.expired";
         supply_fields(
@@ -6755,17 +6966,81 @@ mod secret_slot_supply {
         )
         .await;
         let store = Watched::over_process_store();
-        let signer = signer_for(&orch, &store, name).await;
+        let binding = binding_for(&orch, &store, name).await;
         let mut stale = presign_get(
             &format!("{AUDIENCE}/cairn/key"),
             std::time::Duration::from_secs(60),
         );
         stale.signing_time -= std::time::Duration::from_secs(120);
         assert_eq!(
-            signer.presign_url(&stale).await.err(),
+            presigning(&binding)
+                .presign(&stale, recipient())
+                .await
+                .err(),
             Some(SignerError::Expired)
         );
         assert_eq!(store.unseal_count(), 0);
+    }
+
+    /// A presign names a valid recipient before anything is read, and the
+    /// signer trait's recipient-less presign is refused outright. Each
+    /// presign is its own act row.
+    #[tokio::test]
+    async fn a_presign_names_its_recipient_or_is_refused_first() {
+        use cairn_storage::signing::{S3RequestSigner, SignerError};
+        let orch = installed().await;
+        let name = "s3.recipient";
+        supply_fields(
+            &orch,
+            name,
+            &[("accessKeyId", AWS_ACCESS), ("secretAccessKey", AWS_SECRET)],
+        )
+        .await;
+        let store = Watched::over_process_store();
+        let binding = binding_for(&orch, &store, name).await;
+        let presigner = presigning(&binding);
+        let request = presign_get(
+            &format!("{AUDIENCE}/cairn/key"),
+            std::time::Duration::from_secs(60),
+        );
+        store
+            .locked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let nobody = PresignRecipient::Principal(cairn_common::identity::PrincipalRef::Human {
+            issuer: String::new(),
+            subject: String::new(),
+            organization: None,
+        });
+        assert_eq!(
+            presigner.presign(&request, nobody).await.err(),
+            Some(SignerError::InvalidRequest("presign recipient"))
+        );
+        assert_eq!(
+            presigner.presign_url(&request).await.err(),
+            Some(SignerError::InvalidRequest("presign names a recipient"))
+        );
+        assert_eq!(
+            checking(&binding)
+                .presign(&request, recipient())
+                .await
+                .err(),
+            Some(SignerError::InvalidRequest("presign is its own purpose"))
+        );
+        assert!(storage_uses(&orch, name).await.is_empty());
+        store
+            .locked
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let other = PresignRecipient::Principal(invoker());
+        presigner.presign(&request, recipient()).await.unwrap();
+        presigner.presign(&request, other.clone()).await.unwrap();
+        let uses = storage_uses(&orch, name).await;
+        let recipients: Vec<_> = uses
+            .iter()
+            .map(|row| row.record().recipient.clone())
+            .collect();
+        assert_eq!(recipients, [Some(recipient()), Some(other)]);
+        assert!(uses.iter().all(|row| row.phase() == SlotUsePhase::Act));
+        assert_ne!(uses[0].record().operation_id, uses[1].record().operation_id);
     }
 
     /// A slot never supplied, and one granted to an MCP server at this very
@@ -6778,8 +7053,7 @@ mod secret_slot_supply {
         let request = get_object(&format!("{AUDIENCE}/cairn/key"));
         let never = "s3.never";
         assert_eq!(
-            signer_for(&orch, &store, never)
-                .await
+            checking(&binding_for(&orch, &store, never).await)
                 .sign_request(&request)
                 .await
                 .err(),
@@ -6810,8 +7084,7 @@ mod secret_slot_supply {
         )
         .await;
         assert_eq!(
-            signer_for(&orch, &store, name)
-                .await
+            checking(&binding_for(&orch, &store, name).await)
                 .sign_request(&request)
                 .await
                 .err(),
@@ -6822,18 +7095,21 @@ mod secret_slot_supply {
         assert_eq!(store.unseal_count(), 0);
     }
 
-    /// A rotation that lands between the grant check and the unseal refuses
-    /// that one signature (the generation authorized is gone), and the next
-    /// call signs with the new keys.
+    /// A rotation that lands between the grant check and the unseal never
+    /// signs with the generation authorized (it is gone): the archive's
+    /// session ends superseded, and the same request signs under a fresh
+    /// session with the new keys.
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
-    async fn rotation_between_grant_and_unseal_is_refused_then_retry_succeeds() {
-        use cairn_storage::signing::{S3RequestSigner, SignerError};
+    async fn rotation_between_grant_and_unseal_reopens_the_archive_session() {
+        use cairn_storage::signing::S3RequestSigner;
         let orch = installed().await;
         let name = "s3.rotating";
-        let filed = file_slot(&orch, name, false).await;
-        supply(&orch, &filed.request, SECRET).await.unwrap();
+        supplied(&orch, name, SECRET).await;
         let store = Watched::over_process_store();
-        let signer = Arc::new(signer_for(&orch, &store, name).await);
+        let signer = ArchiveSigner::new(
+            binding_for(&orch, &store, name).await,
+            StorageCause::orchestrator("rotation-test"),
+        );
         let (entered, entered_rx) = std::sync::mpsc::channel();
         let (release, release_rx) = std::sync::mpsc::channel();
         *store.pause.lock().unwrap() = Some((entered, release_rx));
@@ -6842,28 +7118,28 @@ mod secret_slot_supply {
             let signer = signer.clone();
             let url = url.clone();
             cairn_common::task::spawn(async move {
-                signer.sign_request(&get_object(&url)).await.map(|_| ())
+                signer
+                    .sign_request(&get_object(&url))
+                    .await
+                    .map(|signed| signed.into_headers())
             })
         };
         tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
             .await
             .unwrap();
         let rotated = "rotated-wJalrXUtnFEMI/K7MDENG+signer";
-        let rotate = file_slot(&orch, name, true).await;
-        supply(&orch, &rotate.request, rotated).await.unwrap();
+        rotate(&orch, name, rotated).await;
         release.send(()).unwrap();
-        assert_eq!(
-            first.await.unwrap().err(),
-            Some(SignerError::Denied(crate::security::broker::slot::refusal(
-                name
-            )))
-        );
-        let request = get_object(&url);
-        let headers = signer.sign_request(&request).await.unwrap().into_headers();
+        let headers = first.await.unwrap().unwrap();
         assert_eq!(
             headers["authorization"].to_str().unwrap(),
-            authorization_with(ACCESS, rotated, None, &request)
+            authorization_with(ACCESS, rotated, None, &get_object(&url))
         );
+        let ended: Vec<_> = windows(&storage_uses(&orch, name).await)
+            .iter()
+            .map(|w| w.ended)
+            .collect();
+        assert_eq!(ended, [Some(SlotUseEnded::Superseded)]);
     }
 
     /// A locked store answers a granted use and an ungranted one (the same
@@ -6874,14 +7150,13 @@ mod secret_slot_supply {
         use cairn_storage::signing::{S3RequestSigner, SignerError};
         let orch = installed().await;
         let name = "s3.locked";
-        let filed = file_slot(&orch, name, false).await;
-        supply(&orch, &filed.request, SECRET).await.unwrap();
+        supplied(&orch, name, SECRET).await;
         let store = Watched::over_process_store();
-        let granted = signer_in(&orch, &store, name, None, true).await;
-        let ungranted = signer_in(&orch, &store, name, Some("project"), true).await;
+        let granted = checking(&binding_in(&orch, &store, name, None, true).await);
+        let ungranted = binding_in(&orch, &store, name, Some("project"), true).await;
         let request = get_object(&format!("{AUDIENCE}/cairn/key"));
         assert!(matches!(
-            ungranted.sign_request(&request).await.err(),
+            checking(&ungranted).sign_request(&request).await.err(),
             Some(SignerError::Denied(_))
         ));
         store
@@ -6889,7 +7164,7 @@ mod secret_slot_supply {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let before = journal_rows(&orch).await;
         let a = granted.sign_request(&request).await.err();
-        let b = ungranted.sign_request(&request).await.err();
+        let b = checking(&ungranted).sign_request(&request).await.err();
         assert_eq!(a, b);
         let Some(SignerError::Unavailable(reason)) = a else {
             panic!("expected the store's reason, got {a:?}");
@@ -6897,6 +7172,11 @@ mod secret_slot_supply {
         assert!(reason.contains("locked"), "{reason}");
         assert_eq!(journal_rows(&orch).await, before);
         assert_eq!(store.unseal_count(), 0);
+        // A locked store does not end the session: it signs once unlocked.
+        store
+            .locked
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(granted.sign_request(&request).await.is_ok());
     }
 
     /// Each presigned URL's signature is scrubbed from output while the URL
@@ -6906,7 +7186,7 @@ mod secret_slot_supply {
     async fn a_presigned_url_is_scrubbed_while_it_lives() {
         use crate::security::broker::slot::presigned;
         use crate::security::registry::registry;
-        use cairn_storage::signing::{S3RequestSigner, SignerError};
+        use cairn_storage::signing::SignerError;
         let orch = installed().await;
         let name = "s3.presigned";
         supply_fields(
@@ -6916,14 +7196,14 @@ mod secret_slot_supply {
         )
         .await;
         let store = Watched::over_process_store();
-        let signer = signer_for(&orch, &store, name).await;
+        let presigner = presigning(&binding_for(&orch, &store, name).await);
         for ttl in [0, 901] {
             let request = presign_get(
                 &format!("{AUDIENCE}/cairn/a"),
                 std::time::Duration::from_secs(ttl),
             );
             assert_eq!(
-                signer.presign_url(&request).await.err(),
+                presigner.presign(&request, recipient()).await.err(),
                 Some(SignerError::InvalidTtl)
             );
         }
@@ -6934,7 +7214,7 @@ mod secret_slot_supply {
                 &format!("{AUDIENCE}/cairn/{key}"),
                 std::time::Duration::from_secs(ttl),
             );
-            urls.push(signer.presign_url(&request).await.unwrap());
+            urls.push(presigner.presign(&request, recipient()).await.unwrap());
         }
         let signature = |url: &cairn_storage::signing::PresignedUrl| {
             url.expose()
@@ -6983,8 +7263,7 @@ mod secret_slot_supply {
             ],
         )
         .await;
-        let headers = signer_for(&orch, &store, with)
-            .await
+        let headers = checking(&binding_for(&orch, &store, with).await)
             .sign_request(&request)
             .await
             .unwrap()
@@ -6996,10 +7275,8 @@ mod secret_slot_supply {
         assert_eq!(headers["x-amz-security-token"], AWS_TOKEN);
 
         let without = "s3.without-token";
-        let filed = file_slot(&orch, without, false).await;
-        supply(&orch, &filed.request, SECRET).await.unwrap();
-        let headers = signer_for(&orch, &store, without)
-            .await
+        supplied(&orch, without, SECRET).await;
+        let headers = checking(&binding_for(&orch, &store, without).await)
             .sign_request(&request)
             .await
             .unwrap()
@@ -7010,8 +7287,7 @@ mod secret_slot_supply {
         supply_fields(&orch, missing, &[("accessKeyId", AWS_ACCESS)]).await;
         let unseals = store.unseal_count();
         assert_eq!(
-            signer_for(&orch, &store, missing)
-                .await
+            checking(&binding_for(&orch, &store, missing).await)
                 .sign_request(&request)
                 .await
                 .err(),
@@ -7020,6 +7296,1112 @@ mod secret_slot_supply {
             )))
         );
         assert_eq!(store.unseal_count(), unseals);
+    }
+
+    // ── Windowed journaling (cairn/9099) ──
+
+    /// A windowed operation journals its opening, citing the grant, before
+    /// its first request is signed; a crash (the session forgotten, its drop
+    /// never run) leaves that row, so the operation's having run survives.
+    #[tokio::test]
+    async fn the_opening_row_precedes_the_first_request_and_survives_a_crash() {
+        use cairn_storage::signing::S3RequestSigner;
+        let orch = installed().await;
+        let name = "s3.window-open";
+        supplied(&orch, name, SECRET).await;
+        let store = Watched::over_process_store();
+        let binding = binding_for(&orch, &store, name).await;
+        let drain = binding.session(
+            StorageUsePurpose::ArchiveDrain,
+            StorageCause::orchestrator("crash-test"),
+        );
+        assert!(storage_uses(&orch, name).await.is_empty());
+        drain.sign_request(&put_object("a", 1)).await.unwrap();
+        let uses = storage_uses(&orch, name).await;
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].phase(), SlotUsePhase::Open);
+        assert_eq!(uses[0].outcome, "allowed_by_grant");
+        assert!(uses[0].grant_id.is_some());
+        for key in ["b", "c"] {
+            drain.sign_request(&put_object(key, 1)).await.unwrap();
+        }
+        std::mem::forget(drain);
+        assert_eq!(storage_uses(&orch, name).await.len(), 1);
+    }
+
+    /// Windows close at the use cap: seq 1 and 2 with three uses each, the
+    /// final one with what remains, each with its first use's time, its last
+    /// use's time, its distinct objects, payload bytes and key digest. No
+    /// earlier row is ever rewritten.
+    #[tokio::test]
+    async fn windows_close_at_the_use_cap_and_count_what_they_covered() {
+        use cairn_storage::signing::S3RequestSigner;
+        use sha2::Digest;
+        assert_eq!(
+            (
+                WindowPolicy::PRODUCTION.max_age,
+                WindowPolicy::PRODUCTION.max_uses
+            ),
+            (std::time::Duration::from_secs(15 * 60), 10_000)
+        );
+        let orch = installed().await;
+        let name = "s3.window-cap";
+        supplied(&orch, name, SECRET).await;
+        let store = Watched::over_process_store();
+        let binding = binding_for(&orch, &store, name).await;
+        let start = 1_800_000_000_000;
+        let (clock, read) = clock_at(start);
+        let drain = binding.session_with(
+            StorageUsePurpose::ArchiveDrain,
+            StorageCause::orchestrator("cap-test"),
+            policy(3),
+            read,
+        );
+        let mut snapshot = journal_snapshot(&orch).await;
+        for i in 1..=7u64 {
+            drain
+                .sign_request(&put_object(&format!("k{i}"), i * 10))
+                .await
+                .unwrap();
+            advance(&clock, 1_000);
+            let after = journal_snapshot(&orch).await;
+            assert_appended(&snapshot, &after);
+            snapshot = after;
+        }
+        drain.finish().await;
+        assert_appended(&snapshot, &journal_snapshot(&orch).await);
+        let uses = storage_uses(&orch, name).await;
+        assert_eq!(uses.len(), 4, "{uses:?}");
+        let operation = &uses[0].record().operation_id;
+        assert!(
+            uses.iter()
+                .all(|row| &row.record().operation_id == operation
+                    && row.grant_id == uses[0].grant_id)
+        );
+        let digest = |keys: &[&str]| format!("{:x}", sha2::Sha256::digest(keys.join("\n")));
+        let at = |i: i64| start + (i - 1) * 1_000;
+        let windows = windows(&uses);
+        let shape: Vec<_> = windows
+            .iter()
+            .map(|w| {
+                (
+                    w.seq,
+                    w.use_count,
+                    w.object_count,
+                    w.bytes,
+                    w.window_start_ms,
+                    w.window_end_ms,
+                    w.first_key.clone(),
+                    w.last_key.clone(),
+                    w.keys_sha256.clone(),
+                    w.is_final,
+                    w.ended,
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (
+                    1,
+                    3,
+                    3,
+                    60,
+                    at(1),
+                    at(3),
+                    Some("k1".to_string()),
+                    Some("k3".to_string()),
+                    digest(&["k1", "k2", "k3"]),
+                    false,
+                    None
+                ),
+                (
+                    2,
+                    3,
+                    3,
+                    150,
+                    at(4),
+                    at(6),
+                    Some("k4".to_string()),
+                    Some("k6".to_string()),
+                    digest(&["k4", "k5", "k6"]),
+                    false,
+                    None
+                ),
+                (
+                    3,
+                    1,
+                    1,
+                    70,
+                    at(7),
+                    at(7),
+                    Some("k7".to_string()),
+                    Some("k7".to_string()),
+                    digest(&["k7"]),
+                    true,
+                    Some(SlotUseEnded::Finished)
+                ),
+            ]
+        );
+    }
+
+    /// A window closes at its age before the next use is counted, and an
+    /// idle session closes an aged window that has uses, never an empty one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn windows_close_at_their_age_and_while_idle_only_with_uses() {
+        use cairn_storage::signing::S3RequestSigner;
+        let orch = installed().await;
+        let name = "s3.window-age";
+        supplied(&orch, name, SECRET).await;
+        let store = Watched::over_process_store();
+        let binding = binding_for(&orch, &store, name).await;
+        let (clock, read) = clock_at(1_800_000_000_000);
+        let aged = binding.session_with(
+            StorageUsePurpose::ArchiveRead,
+            StorageCause::orchestrator("age-test"),
+            WindowPolicy::PRODUCTION,
+            read.clone(),
+        );
+        aged.sign_request(&get_object(&format!("{AUDIENCE}/cairn/a")))
+            .await
+            .unwrap();
+        advance(&clock, 15 * MINUTE_MS);
+        aged.sign_request(&get_object(&format!("{AUDIENCE}/cairn/b")))
+            .await
+            .unwrap();
+        aged.flush().await;
+        let windows_now = |rows: Vec<UseRow>| {
+            rows.iter()
+                .filter_map(|row| row.record().window.clone())
+                .map(|w| (w.seq, w.use_count, w.first_key))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            windows_now(storage_uses(&orch, name).await),
+            [(1, 1, Some("a".to_string()))]
+        );
+        aged.finish().await;
+
+        let idle_name = "s3.window-idle";
+        supplied(&orch, idle_name, SECRET).await;
+        let idle_binding = binding_for(&orch, &store, idle_name).await;
+        let idle = idle_binding.session_with(
+            StorageUsePurpose::ArchiveWrite,
+            StorageCause::orchestrator("idle-test"),
+            WindowPolicy {
+                idle_check: std::time::Duration::from_millis(20),
+                ..WindowPolicy::PRODUCTION
+            },
+            read,
+        );
+        idle.sign_request(&put_object("x", 5)).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            storage_uses(&orch, idle_name).await.len(),
+            1,
+            "not aged yet"
+        );
+        advance(&clock, 15 * MINUTE_MS);
+        let mut closed = Vec::new();
+        for _ in 0..100 {
+            closed = windows_now(storage_uses(&orch, idle_name).await);
+            if !closed.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(closed, [(1, 1, Some("x".to_string()))]);
+        // Many more idle checks over an empty window write nothing.
+        advance(&clock, 60 * MINUTE_MS);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(storage_uses(&orch, idle_name).await.len(), 2);
+        // A session that never signed writes nothing at all.
+        let unused = idle_binding.session(
+            StorageUsePurpose::ArchiveRead,
+            StorageCause::orchestrator("idle-test"),
+        );
+        unused.finish().await;
+        assert_eq!(storage_uses(&orch, idle_name).await.len(), 2);
+    }
+
+    /// Concurrent workers sharing one session number their windows uniquely
+    /// and lose no use.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_windows_are_numbered_uniquely_and_count_every_use() {
+        use cairn_storage::signing::S3RequestSigner;
+        let orch = installed().await;
+        let name = "s3.window-concurrent";
+        supplied(&orch, name, SECRET).await;
+        let store = Watched::over_process_store();
+        let binding = binding_for(&orch, &store, name).await;
+        let drain = binding.session_with(
+            StorageUsePurpose::ArchiveDrain,
+            StorageCause::orchestrator("concurrency-test"),
+            policy(5),
+            crate::security::broker::slot::storage_use::wall_clock(),
+        );
+        let tasks: Vec<_> = (0..32)
+            .map(|task| {
+                let drain = drain.clone();
+                cairn_common::task::spawn(async move {
+                    let mut i = task;
+                    while i < 200 {
+                        drain
+                            .sign_request(&put_object(&format!("o{i}"), 1))
+                            .await
+                            .unwrap();
+                        i += 32;
+                    }
+                })
+            })
+            .collect();
+        for task in tasks {
+            task.await.unwrap();
+        }
+        drain.finish().await;
+        let uses = storage_uses(&orch, name).await;
+        let windows = windows(&uses);
+        let mut seqs: Vec<u64> = windows.iter().map(|w| w.seq).collect();
+        seqs.sort_unstable();
+        assert_eq!(seqs, (1..=windows.len() as u64).collect::<Vec<_>>());
+        assert_eq!(windows.iter().map(|w| w.use_count).sum::<u64>(), 200);
+        assert_eq!(windows.iter().filter(|w| w.is_final).count(), 1);
+    }
+
+    /// A per-act operation's one row is written before its first request is
+    /// signed, and it is the only row however many requests follow, even if
+    /// the operation is cut off.
+    #[tokio::test]
+    async fn a_restore_is_one_act_row_written_first() {
+        use cairn_storage::signing::S3RequestSigner;
+        let orch = installed().await;
+        let name = "s3.restore-act";
+        supplied(&orch, name, SECRET).await;
+        let store = Watched::over_process_store();
+        let binding = binding_for(&orch, &store, name).await;
+        let restore = binding.session(
+            StorageUsePurpose::Restore,
+            invoked().with_operation(cairn_common::authorization::OperationRef::new(
+                "restore", "r-1",
+            )),
+        );
+        restore
+            .sign_request(&get_object(&format!("{AUDIENCE}/cairn/0")))
+            .await
+            .unwrap();
+        assert_eq!(storage_uses(&orch, name).await.len(), 1);
+        for i in 1..20 {
+            restore
+                .sign_request(&get_object(&format!("{AUDIENCE}/cairn/{i}")))
+                .await
+                .unwrap();
+        }
+        std::mem::forget(restore);
+        let uses = storage_uses(&orch, name).await;
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].phase(), SlotUsePhase::Act);
+        assert_eq!(
+            uses[0].record().operation.as_ref().map(ToString::to_string),
+            Some("restore:r-1".to_string())
+        );
+        assert_eq!(uses[0].principal, principal_of(invoker()));
+    }
+
+    /// The orchestrator's own work is attributed to this installation's
+    /// machine; an invoked act to its verified invoker.
+    #[tokio::test]
+    async fn the_cause_is_the_row_principal() {
+        use cairn_storage::signing::S3RequestSigner;
+        let orch = installed().await;
+        let name = "s3.cause";
+        supplied(&orch, name, SECRET).await;
+        let store = Watched::over_process_store();
+        let binding = binding_for(&orch, &store, name).await;
+        let machine = cairn_common::identity::PrincipalRef::Machine {
+            device_id: "this-installation".into(),
+        };
+        let pass = binding.session(
+            StorageUsePurpose::BackupPass,
+            StorageCause::orchestrator("this-installation").with_operation(
+                cairn_common::authorization::OperationRef::new("backup_run", "7"),
+            ),
+        );
+        pass.sign_request(&put_object("p", 1)).await.unwrap();
+        pass.finish().await;
+        let (operator, appearance) = device_owner(chrono::Utc::now().timestamp_millis());
+        binding
+            .session(
+                StorageUsePurpose::Check,
+                StorageCause::invoked_as(operator.clone(), appearance.clone()),
+            )
+            .sign_request(&get_object(&format!("{AUDIENCE}/cairn/")))
+            .await
+            .unwrap();
+        let uses = storage_uses(&orch, name).await;
+        let principals: Vec<_> = uses.iter().map(|row| row.principal.clone()).collect();
+        assert_eq!(
+            principals,
+            [
+                principal_of(machine.clone()),
+                principal_of(machine),
+                principal_of(operator)
+            ]
+        );
+        // The invoker's own evidence rides on its act row; the machine's own
+        // work carries none.
+        let appearances: Vec<_> = uses
+            .iter()
+            .map(|row| row.record().appearance.clone())
+            .collect();
+        assert_eq!(appearances, [None, None, Some(appearance)]);
+        assert_eq!(
+            uses[0].record().operation.as_ref().map(ToString::to_string),
+            Some("backup_run:7".to_string())
+        );
+    }
+
+    /// Revoked mid-window, a scoped operation refuses, closes its window as
+    /// refused with the uses it had, journals one refusal, and then nothing.
+    #[tokio::test]
+    async fn a_revocation_ends_a_scoped_operation_with_one_refusal() {
+        use cairn_storage::signing::{S3RequestSigner, SignerError};
+        let orch = installed().await;
+        let name = "s3.revoked-mid";
+        supplied(&orch, name, SECRET).await;
+        let store = Watched::over_process_store();
+        let binding = binding_for(&orch, &store, name).await;
+        let drain = binding.session(
+            StorageUsePurpose::ArchiveDrain,
+            StorageCause::orchestrator("revoke-test"),
+        );
+        for key in ["a", "b"] {
+            drain.sign_request(&put_object(key, 1)).await.unwrap();
+        }
+        revoke_slot(&orch, name).await;
+        let refused = Some(SignerError::Denied(crate::security::broker::slot::refusal(
+            name,
+        )));
+        assert_eq!(drain.sign_request(&put_object("c", 1)).await.err(), refused);
+        let uses = storage_uses(&orch, name).await;
+        let shape: Vec<_> = uses
+            .iter()
+            .map(|row| {
+                let window = row.record().window.as_ref();
+                (
+                    row.outcome.clone(),
+                    row.phase(),
+                    window.map(|w| (w.use_count, w.is_final, w.ended)),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("allowed_by_grant".into(), SlotUsePhase::Open, None),
+                (
+                    "allowed_by_grant".into(),
+                    SlotUsePhase::Window,
+                    Some((2, true, Some(SlotUseEnded::Refused)))
+                ),
+                ("forbidden".into(), SlotUsePhase::Act, None),
+            ]
+        );
+        for _ in 0..3 {
+            assert_eq!(drain.sign_request(&put_object("d", 1)).await.err(), refused);
+        }
+        drain.finish().await;
+        assert_eq!(storage_uses(&orch, name).await.len(), 3);
+    }
+
+    /// Rotated mid-window, a scoped operation refuses and closes its window
+    /// superseded, with no refusal row: nothing was refused, a newer grant
+    /// stands, and the next operation opens under it.
+    #[tokio::test]
+    async fn a_rotation_supersedes_a_scoped_operation() {
+        use cairn_storage::signing::{S3RequestSigner, SignerError};
+        let orch = installed().await;
+        let name = "s3.rotated-mid";
+        supplied(&orch, name, SECRET).await;
+        let store = Watched::over_process_store();
+        let binding = binding_for(&orch, &store, name).await;
+        let pass = binding.session(
+            StorageUsePurpose::BackupPass,
+            StorageCause::orchestrator("rotate-test"),
+        );
+        for key in ["a", "b"] {
+            pass.sign_request(&put_object(key, 1)).await.unwrap();
+        }
+        rotate(&orch, name, "rotated-secret-key-for-mid-window").await;
+        assert_eq!(
+            pass.sign_request(&put_object("c", 1)).await.err(),
+            Some(SignerError::Denied(crate::security::broker::slot::refusal(
+                name
+            )))
+        );
+        let uses = storage_uses(&orch, name).await;
+        assert!(uses.iter().all(|row| row.outcome == "allowed_by_grant"));
+        let windows = windows(&uses);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(
+            (windows[0].use_count, windows[0].is_final, windows[0].ended),
+            (2, true, Some(SlotUseEnded::Superseded))
+        );
+    }
+
+    /// The archive's process-lifetime signer survives a rotation: the old
+    /// session's window ends superseded and the same request signs under a
+    /// fresh opening citing the new grant.
+    #[tokio::test]
+    async fn the_archive_signer_reopens_after_a_rotation() {
+        use cairn_storage::signing::S3RequestSigner;
+        let orch = installed().await;
+        let name = "s3.archive-rotation";
+        supplied(&orch, name, SECRET).await;
+        let store = Watched::over_process_store();
+        let signer = ArchiveSigner::new(
+            binding_for(&orch, &store, name).await,
+            StorageCause::orchestrator("archive-test"),
+        );
+        let url = format!("{AUDIENCE}/cairn/blob");
+        signer.sign_request(&get_object(&url)).await.unwrap();
+        let rotated = "rotated-archive-wJalrXUtnFEMI-key";
+        rotate(&orch, name, rotated).await;
+        let request = get_object(&url);
+        let headers = signer.sign_request(&request).await.unwrap().into_headers();
+        assert_eq!(
+            headers["authorization"].to_str().unwrap(),
+            authorization_with(ACCESS, rotated, None, &request)
+        );
+        let uses = storage_uses(&orch, name).await;
+        let shape: Vec<_> = uses
+            .iter()
+            .map(|row| {
+                (
+                    row.phase(),
+                    row.record().window.as_ref().and_then(|w| w.ended),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (SlotUsePhase::Open, None),
+                (SlotUsePhase::Window, Some(SlotUseEnded::Superseded)),
+                (SlotUsePhase::Open, None),
+            ]
+        );
+        assert_ne!(uses[0].grant_id, uses[2].grant_id);
+        assert_ne!(uses[0].record().operation_id, uses[2].record().operation_id);
+        assert_eq!(uses[0].grant_id, uses[1].grant_id);
+    }
+
+    /// Revoked, the archive's signer refuses every request and journals a
+    /// refusal at most once per window, not per request; re-granted, the next
+    /// request signs under a fresh opening.
+    #[tokio::test]
+    async fn the_archive_signer_refuses_quietly_until_regranted() {
+        use cairn_storage::signing::S3RequestSigner;
+        let orch = installed().await;
+        let name = "s3.archive-revoked";
+        supplied(&orch, name, SECRET).await;
+        let store = Watched::over_process_store();
+        let (clock, read) = clock_at(1_800_000_000_000);
+        let signer = ArchiveSigner::with_policy(
+            binding_for(&orch, &store, name).await,
+            StorageCause::orchestrator("archive-test"),
+            WindowPolicy::PRODUCTION,
+            read,
+        );
+        signer.sign_request(&put_object("first", 1)).await.unwrap();
+        revoke_slot(&orch, name).await;
+        for i in 0..10 {
+            if i == 5 {
+                advance(&clock, 15 * MINUTE_MS);
+            }
+            assert!(signer
+                .sign_request(&put_object(&format!("r{i}"), 1))
+                .await
+                .is_err());
+        }
+        let forbidden =
+            |rows: &[UseRow]| rows.iter().filter(|row| row.outcome == "forbidden").count();
+        assert_eq!(forbidden(&storage_uses(&orch, name).await), 2);
+        supplied(&orch, name, SECRET).await;
+        signer.sign_request(&put_object("after", 1)).await.unwrap();
+        let uses = storage_uses(&orch, name).await;
+        let last = uses.last().unwrap();
+        assert_eq!(
+            (last.outcome.as_str(), last.phase()),
+            ("allowed_by_grant", SlotUsePhase::Open)
+        );
+        assert_eq!(forbidden(&uses), 2);
+    }
+
+    fn forbidden(rows: &[UseRow]) -> usize {
+        rows.iter().filter(|row| row.outcome == "forbidden").count()
+    }
+
+    /// A burst of first requests against a revoked slot journals one
+    /// refusal for a scoped operation, and one for the archive's cold signer
+    /// across both its sessions: the opening ends the session where it is
+    /// serialized, and the archive's refusals share one gate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_burst_of_first_requests_against_a_revoked_slot_journals_one_refusal() {
+        use cairn_storage::signing::S3RequestSigner;
+        let orch = installed().await;
+        let name = "s3.burst-revoked";
+        supplied(&orch, name, SECRET).await;
+        revoke_slot(&orch, name).await;
+        let store = Watched::over_process_store();
+        let binding = binding_for(&orch, &store, name).await;
+        let drain = binding.session(
+            StorageUsePurpose::ArchiveDrain,
+            StorageCause::orchestrator("burst-test"),
+        );
+        let burst = (0..16).map(|i| {
+            let drain = drain.clone();
+            cairn_common::task::spawn(async move {
+                drain.sign_request(&put_object(&format!("b{i}"), 1)).await
+            })
+        });
+        for request in burst.collect::<Vec<_>>() {
+            assert!(request.await.unwrap().is_err());
+        }
+        drain.finish().await;
+        assert_eq!(forbidden(&storage_uses(&orch, name).await), 1);
+
+        let archive_name = "s3.burst-archive";
+        supplied(&orch, archive_name, SECRET).await;
+        revoke_slot(&orch, archive_name).await;
+        let signer = ArchiveSigner::new(
+            binding_for(&orch, &store, archive_name).await,
+            StorageCause::orchestrator("burst-test"),
+        );
+        let burst = (0..16).map(|i| {
+            let signer = signer.clone();
+            cairn_common::task::spawn(async move {
+                let key = format!("c{i}");
+                if i % 2 == 0 {
+                    signer.sign_request(&put_object(&key, 1)).await
+                } else {
+                    signer
+                        .sign_request(&get_object(&format!("{AUDIENCE}/cairn/{key}")))
+                        .await
+                }
+            })
+        });
+        for request in burst.collect::<Vec<_>>() {
+            assert!(request.await.unwrap().is_err());
+        }
+        signer.finish().await;
+        assert_eq!(forbidden(&storage_uses(&orch, archive_name).await), 1);
+    }
+
+    /// With both archive sessions open, a revocation refused by a read and
+    /// a write in the same window journals one refusal for the signer, and
+    /// each session's final window.
+    #[tokio::test]
+    async fn both_archive_directions_refused_journal_one_refusal() {
+        use cairn_storage::signing::S3RequestSigner;
+        let orch = installed().await;
+        let name = "s3.archive-both";
+        supplied(&orch, name, SECRET).await;
+        let store = Watched::over_process_store();
+        let signer = ArchiveSigner::new(
+            binding_for(&orch, &store, name).await,
+            StorageCause::orchestrator("both-test"),
+        );
+        let read = get_object(&format!("{AUDIENCE}/cairn/r"));
+        signer.sign_request(&read).await.unwrap();
+        signer.sign_request(&put_object("w", 1)).await.unwrap();
+        revoke_slot(&orch, name).await;
+        assert!(signer.sign_request(&read).await.is_err());
+        assert!(signer.sign_request(&put_object("w2", 1)).await.is_err());
+        let uses = storage_uses(&orch, name).await;
+        assert_eq!(forbidden(&uses), 1, "{uses:?}");
+        let ended: Vec<_> = windows(&uses).iter().map(|w| w.ended).collect();
+        assert_eq!(
+            ended,
+            [Some(SlotUseEnded::Refused), Some(SlotUseEnded::Refused)]
+        );
+        // Recovery opens anew: one allowed opening, no allowed act.
+        supplied(&orch, name, SECRET).await;
+        signer.sign_request(&read).await.unwrap();
+        let after = storage_uses(&orch, name).await;
+        let added: Vec<_> = after[uses.len()..]
+            .iter()
+            .map(|row| (row.outcome.as_str(), row.phase()))
+            .collect();
+        assert_eq!(added, [("allowed_by_grant", SlotUsePhase::Open)]);
+    }
+
+    /// Requests cancelled at any point (a drain stopping its workers) never
+    /// lose a window they closed: the windows are numbered without gaps and
+    /// count every use the session counted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancelled_requests_never_lose_a_closed_window() {
+        use cairn_storage::signing::S3RequestSigner;
+        let orch = installed().await;
+        let name = "s3.window-cancel";
+        supplied(&orch, name, SECRET).await;
+        let store = Watched::over_process_store();
+        let binding = binding_for(&orch, &store, name).await;
+        let drain = binding.session_with(
+            StorageUsePurpose::ArchiveDrain,
+            StorageCause::orchestrator("cancel-test"),
+            policy(3),
+            crate::security::broker::slot::storage_use::wall_clock(),
+        );
+        drain.sign_request(&put_object("first", 1)).await.unwrap();
+        let mut cancelled = 0;
+        for i in 0..150u64 {
+            let bound = std::time::Duration::from_micros(i % 7 * 150);
+            let request = put_object(&format!("k{i}"), 1);
+            if tokio::time::timeout(bound, drain.sign_request(&request))
+                .await
+                .is_err()
+            {
+                cancelled += 1;
+            }
+        }
+        drain.finish().await;
+        let uses = storage_uses(&orch, name).await;
+        let windows = windows(&uses);
+        let seqs: Vec<u64> = windows.iter().map(|w| w.seq).collect();
+        assert_eq!(seqs, (1..=windows.len() as u64).collect::<Vec<_>>());
+        assert_eq!(
+            windows.iter().map(|w| w.use_count).sum::<u64>(),
+            drain.counted(),
+            "{cancelled} requests were cancelled"
+        );
+        assert_eq!(windows.iter().filter(|w| w.is_final).count(), 1);
+    }
+
+    /// A request signed while the session ends is either counted in the final
+    /// window or refused: it never returns headers the journal does not
+    /// count.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_racing_the_end_is_counted_or_refused() {
+        use cairn_storage::signing::S3RequestSigner;
+        let orch = installed().await;
+        let name = "s3.release-race";
+        supplied(&orch, name, SECRET).await;
+        let store = Watched::over_process_store();
+        let drain = binding_for(&orch, &store, name).await.session(
+            StorageUsePurpose::ArchiveDrain,
+            StorageCause::orchestrator("race-test"),
+        );
+        drain.sign_request(&put_object("counted", 1)).await.unwrap();
+        let (at_count, release) = drain.hold_count();
+        let late = {
+            let drain = drain.clone();
+            cairn_common::task::spawn(async move {
+                drain.sign_request(&put_object("late", 1)).await.map(|_| ())
+            })
+        };
+        at_count.await.unwrap();
+        drain.finish().await;
+        release.send(()).unwrap();
+        assert!(
+            late.await.unwrap().is_err(),
+            "a request after the end is refused"
+        );
+        let uses = storage_uses(&orch, name).await;
+        let windows = windows(&uses);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(
+            (windows[0].use_count, windows[0].ended),
+            (1, Some(SlotUseEnded::Finished))
+        );
+        assert_eq!(drain.counted(), 1);
+    }
+
+    /// The opening belongs to no request: a request cancelled after the act's
+    /// row is written does not make the next request write another, so a
+    /// restore stays exactly one act.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_opening_is_not_journaled_twice() {
+        use cairn_storage::signing::S3RequestSigner;
+        let orch = installed().await;
+        let name = "s3.opening-cancel";
+        supplied(&orch, name, SECRET).await;
+        let store = Watched::over_process_store();
+        let restore = binding_for(&orch, &store, name)
+            .await
+            .session(StorageUsePurpose::Restore, invoked());
+        let (at_open, release) = restore.hold_opening();
+        let first = {
+            let restore = restore.clone();
+            cairn_common::task::spawn(async move {
+                restore
+                    .sign_request(&get_object(&format!("{AUDIENCE}/cairn/0")))
+                    .await
+                    .map(|_| ())
+            })
+        };
+        at_open.await.unwrap();
+        first.abort();
+        assert!(first.await.is_err(), "the first request was cancelled");
+        release.send(()).unwrap();
+        restore
+            .sign_request(&get_object(&format!("{AUDIENCE}/cairn/1")))
+            .await
+            .unwrap();
+        restore.finish().await;
+        let uses = storage_uses(&orch, name).await;
+        assert_eq!(uses.len(), 1, "{uses:?}");
+        assert_eq!(uses[0].phase(), SlotUsePhase::Act);
+    }
+
+    /// A session ended while its opening is still being written gets its
+    /// final window once the opening lands, so a committed opening always
+    /// has a final row after a clean end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_end_during_the_opening_still_closes_the_operation() {
+        use cairn_storage::signing::S3RequestSigner;
+        let orch = installed().await;
+        let name = "s3.opening-end";
+        supplied(&orch, name, SECRET).await;
+        let store = Watched::over_process_store();
+        let drain = binding_for(&orch, &store, name).await.session(
+            StorageUsePurpose::ArchiveDrain,
+            StorageCause::orchestrator("opening-end-test"),
+        );
+        let (at_open, release) = drain.hold_opening();
+        let first = {
+            let drain = drain.clone();
+            cairn_common::task::spawn(async move {
+                drain.sign_request(&put_object("a", 1)).await.map(|_| ())
+            })
+        };
+        at_open.await.unwrap();
+        // `finish` waits for the opening under way, so it completes only
+        // once that opening is released and its final row is written.
+        let finishing = {
+            let drain = drain.clone();
+            cairn_common::task::spawn(async move { drain.finish().await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!finishing.is_finished(), "finish waits for the opening");
+        release.send(()).unwrap();
+        finishing.await.unwrap();
+        let uses = storage_uses(&orch, name).await;
+        assert!(first.await.unwrap().is_err());
+        let shape: Vec<_> = uses
+            .iter()
+            .map(|row| {
+                let window = row.record().window.as_ref();
+                (row.phase(), window.map(|w| (w.use_count, w.ended)))
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (SlotUsePhase::Open, None),
+                (
+                    SlotUsePhase::Window,
+                    Some((0, Some(SlotUseEnded::Finished)))
+                ),
+            ]
+        );
+    }
+
+    /// Once the archive's signer is shut down, a request on its recovery
+    /// path opens nothing: no session replaces the finished ones.
+    #[tokio::test]
+    async fn a_shut_archive_signer_opens_nothing_new() {
+        use cairn_storage::signing::S3RequestSigner;
+        let orch = installed().await;
+        let name = "s3.archive-shut";
+        supplied(&orch, name, SECRET).await;
+        let store = Watched::over_process_store();
+        let signer = ArchiveSigner::new(
+            binding_for(&orch, &store, name).await,
+            StorageCause::orchestrator("shutdown-test"),
+        );
+        signer.sign_request(&put_object("a", 1)).await.unwrap();
+        revoke_slot(&orch, name).await;
+        assert!(signer.sign_request(&put_object("b", 1)).await.is_err());
+        signer.finish().await;
+        supplied(&orch, name, SECRET).await;
+        let before = storage_uses(&orch, name).await.len();
+        assert!(signer.sign_request(&put_object("c", 1)).await.is_err());
+        assert!(signer
+            .sign_request(&get_object(&format!("{AUDIENCE}/cairn/c")))
+            .await
+            .is_err());
+        assert_eq!(storage_uses(&orch, name).await.len(), before);
+    }
+
+    /// Shutdown closes the archive's admission at once: while it waits on a
+    /// read opening still in flight, a write neither opens nor signs, and no
+    /// write row is journaled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn archive_shutdown_admits_nothing_while_it_drains() {
+        use cairn_storage::signing::S3RequestSigner;
+        let orch = installed().await;
+        let name = "s3.archive-shutdown-drain";
+        supplied(&orch, name, SECRET).await;
+        let store = Watched::over_process_store();
+        let signer = ArchiveSigner::new(
+            binding_for(&orch, &store, name).await,
+            StorageCause::orchestrator("shutdown-drain-test"),
+        );
+        let (at_open, release) = signer.read_session().hold_opening();
+        let read = {
+            let signer = signer.clone();
+            cairn_common::task::spawn(async move {
+                signer
+                    .sign_request(&get_object(&format!("{AUDIENCE}/cairn/r")))
+                    .await
+                    .map(|_| ())
+            })
+        };
+        at_open.await.unwrap();
+        let finishing = {
+            let signer = signer.clone();
+            cairn_common::task::spawn(async move { signer.finish().await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !finishing.is_finished(),
+            "shutdown waits on the read opening"
+        );
+        assert!(signer.sign_request(&put_object("w", 1)).await.is_err());
+        release.send(()).unwrap();
+        finishing.await.unwrap();
+        assert!(read.await.unwrap().is_err());
+        let uses = storage_uses(&orch, name).await;
+        assert!(
+            uses.iter()
+                .all(|row| row.record().purpose == StorageUsePurpose::ArchiveRead),
+            "{uses:?}"
+        );
+    }
+
+    /// A backup pass signs through its own session derived from its tick's or
+    /// trigger's context, opening and finishing under `backup_run:<id>` with
+    /// the cause that started it; the context it came from journals nothing.
+    #[tokio::test]
+    async fn a_backup_pass_signs_under_its_own_run() {
+        use cairn_storage::testing::{MockS3, BUCKET, REGION};
+        let orch = installed().await;
+        let s3 = MockS3::start_with_secret(SECRET).await;
+        let origin = s3.endpoint().as_str().trim_end_matches('/').to_string();
+        let name = "s3.backup-pass";
+        supply_fields_to(
+            &orch,
+            name,
+            &[("accessKeyId", ACCESS), ("secretAccessKey", SECRET)],
+            json!({"kind": "storage_backend"}),
+            SecretSlotBinding {
+                scope: SlotScope::Workspace,
+                consumer: SlotConsumerSpec::StorageBackend,
+                audience: Some(origin),
+            },
+        )
+        .await;
+        let store = Watched::over_process_store();
+        let binding = Arc::new(
+            crate::security::broker::slot::s3_binding_in(
+                crate::security::broker::slot::StoreSource::Fixed(store.clone()),
+                orch.db.local.clone(),
+                &cairn_config::storage::CredentialSlotRef {
+                    slot: name.into(),
+                    project: None,
+                },
+                &crate::security::broker::slot::S3Target {
+                    endpoint: s3.endpoint().clone(),
+                    bucket: BUCKET.into(),
+                    region: REGION.into(),
+                    path_style: true,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let cause = StorageCause::orchestrator("backup-test");
+        let tick = binding.session(StorageUsePurpose::BackupPass, cause.clone());
+        let s3_backend = cairn_storage::s3::S3Backend::new(
+            s3.endpoint().clone(),
+            BUCKET.into(),
+            REGION.into(),
+            true,
+            tick.clone(),
+            MockS3::small_part_options(),
+        )
+        .unwrap();
+        let mut ctx = crate::backup::JobContext::with_backend(
+            &orch,
+            Arc::new(s3_backend.clone()),
+            &cairn_config::storage::StorageSettings::default(),
+            tokio::sync::watch::channel(false).1,
+        )
+        .await
+        .unwrap();
+        ctx.signed = Some(crate::backup::SignedContext {
+            s3: s3_backend,
+            binding,
+            session: tick,
+            cause,
+        });
+        let pass = ctx.for_pass(42).expect("a signed context derives its pass");
+        assert!(pass.backend.head("probe").await.unwrap().is_none());
+        pass.finish().await;
+        ctx.finish().await;
+        let uses = storage_uses(&orch, name).await;
+        let shape: Vec<_> = uses
+            .iter()
+            .map(|row| {
+                (
+                    row.phase(),
+                    row.record().operation.as_ref().map(ToString::to_string),
+                    row.principal.clone(),
+                )
+            })
+            .collect();
+        let machine = principal_of(cairn_common::identity::PrincipalRef::Machine {
+            device_id: "backup-test".into(),
+        });
+        let run = Some("backup_run:42".to_string());
+        assert_eq!(
+            shape,
+            [
+                (SlotUsePhase::Open, run.clone(), machine.clone()),
+                (SlotUsePhase::Window, run, machine),
+            ]
+        );
+    }
+
+    /// A whole drain pass over a real S3 transport, through the broker: about
+    /// forty objects, two of them multipart uploads, journal exactly one
+    /// opening and one final window, whose use count is every request the
+    /// remote saw.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_drain_pass_journals_two_rows_however_many_requests() {
+        use crate::archival::remote::{RemoteArchive, SignedArchive};
+        use crate::archival::remote_migration::{run_migration_pass, MigrateBudget};
+        use crate::storage::content_store::{content_hash, ContentStore};
+        use cairn_storage::testing::{MockS3, BUCKET, REGION};
+        let orch = installed().await;
+        let s3 = MockS3::start_with_secret(SECRET).await;
+        let origin = s3.endpoint().as_str().trim_end_matches('/').to_string();
+        let name = "s3.drain";
+        supply_fields_to(
+            &orch,
+            name,
+            &[("accessKeyId", ACCESS), ("secretAccessKey", SECRET)],
+            json!({"kind": "storage_backend"}),
+            SecretSlotBinding {
+                scope: SlotScope::Workspace,
+                consumer: SlotConsumerSpec::StorageBackend,
+                audience: Some(origin),
+            },
+        )
+        .await;
+        let store = Watched::over_process_store();
+        let binding = Arc::new(
+            crate::security::broker::slot::s3_binding_in(
+                crate::security::broker::slot::StoreSource::Fixed(store.clone()),
+                orch.db.local.clone(),
+                &cairn_config::storage::CredentialSlotRef {
+                    slot: name.into(),
+                    project: None,
+                },
+                &crate::security::broker::slot::S3Target {
+                    endpoint: s3.endpoint().clone(),
+                    bucket: BUCKET.into(),
+                    region: REGION.into(),
+                    path_style: true,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let signer = ArchiveSigner::new(binding, StorageCause::orchestrator("drain-test"));
+        let backend = cairn_storage::s3::S3Backend::new(
+            s3.endpoint().clone(),
+            BUCKET.into(),
+            REGION.into(),
+            true,
+            signer.clone(),
+            MockS3::small_part_options(),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let root = base.join("archive");
+        let legacy = crate::storage::FileContentStore::open(&root);
+        let large = |seed: u32| -> Vec<u8> {
+            (0..6 * 1024 * 1024u32)
+                .map(|i| ((i + seed) % 251) as u8)
+                .collect()
+        };
+        let mut objects: Vec<Vec<u8>> = (0..38)
+            .map(|i| format!("object {i}").into_bytes())
+            .collect();
+        objects.extend([large(1), large(2)]);
+        for bytes in &objects {
+            legacy.put(&content_hash(bytes), bytes).await.unwrap();
+        }
+        let tiered = cairn_storage::tiered::TieredContentStore::open(
+            Arc::new(backend.clone()),
+            base.join("blob-cache"),
+            1 << 20,
+        )
+        .await
+        .unwrap();
+        let archive = RemoteArchive::new(
+            tiered,
+            Some(crate::storage::FileContentStore::open_existing(&root)),
+            "test".into(),
+        );
+        archive.attach_signer(SignedArchive { backend, signer });
+        s3.clear_requests();
+        let budget = MigrateBudget {
+            pass_time: std::time::Duration::from_secs(3600),
+            concurrency: 4,
+            batch_objects: 8,
+            batch_bytes: u64::MAX,
+            read_bytes_per_sec: 0,
+            pause_between_batches: std::time::Duration::ZERO,
+            chunk_bytes: 1024 * 1024,
+            batch_time: std::time::Duration::from_secs(3600),
+            floor_bytes_per_sec: 1,
+        };
+        let report = run_migration_pass(&orch.db.local, &archive, budget).await;
+        assert_eq!(report.migrated, 40, "{report}");
+        assert!(s3
+            .requests()
+            .iter()
+            .any(|(method, path)| method == "POST" && path.contains("uploads")));
+        let uses = storage_uses(&orch, name).await;
+        let shape: Vec<_> = uses
+            .iter()
+            .map(|row| (row.record().purpose, row.phase()))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (StorageUsePurpose::ArchiveDrain, SlotUsePhase::Open),
+                (StorageUsePurpose::ArchiveDrain, SlotUsePhase::Window),
+            ]
+        );
+        let window = windows(&uses)[0];
+        assert_eq!(
+            (window.is_final, window.ended),
+            (true, Some(SlotUseEnded::Finished))
+        );
+        assert_eq!(window.use_count, s3.requests().len() as u64);
+        assert_eq!(window.object_count, 40);
+        assert_eq!(
+            uses[0]
+                .record()
+                .operation
+                .as_ref()
+                .map(|op| op.kind.clone()),
+            Some("archive_drain".to_string())
+        );
     }
 
     const LINEAR_TOKEN: &str = "lin_api_wJalrXUtnFEMIK7MDENGbPxRfiCY";

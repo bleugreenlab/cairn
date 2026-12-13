@@ -2,16 +2,20 @@
 //!
 //! Settings name where objects go and which secret slot signs for them; they
 //! never hold a key. [`s3_backend`] builds an `S3Backend` whose only signer is
-//! the broker's (`security::broker::slot::s3_signer`), so every request it
-//! sends was signed through the slot's standing grant. Named apart from
+//! a broker session (`security::broker::slot::storage_use::StorageUse`) for
+//! one purpose and cause, so every request it sends was signed through the
+//! slot's standing grant and journaled under that operation. Named apart from
 //! `crate::storage`, which is the local database.
 use std::sync::Arc;
 
+use cairn_common::authorization::StorageUsePurpose;
 use cairn_config::storage::{StorageBackendSettings, StorageSettings};
 use cairn_storage::backend::BlobBackend;
 use cairn_storage::s3::{S3Backend, S3Options};
 
-use crate::security::broker::slot::{s3_origin, s3_signer, S3Target};
+pub use crate::security::broker::slot::storage_use::StorageCause;
+use crate::security::broker::slot::storage_use::{ArchiveSigner, StorageUse};
+use crate::security::broker::slot::{s3_binding, s3_origin, S3Target, SlotS3Binding};
 use crate::storage::LocalDb;
 
 /// Where `settings` send S3 requests, or `None` for local storage.
@@ -57,16 +61,24 @@ pub fn s3_bucket_prefix(settings: &StorageSettings) -> Result<Option<(String, St
     Ok(Some((bucket.clone(), prefix)))
 }
 
-pub async fn s3_backend(
+/// The slot binding `settings` configure, with where it sends, or `None` for
+/// local storage.
+pub async fn s3_binding_for(
     db: Arc<LocalDb>,
     settings: &StorageSettings,
-) -> Result<Option<S3Backend>, String> {
+) -> Result<Option<(Arc<SlotS3Binding>, S3Target)>, String> {
     let (Some(target), StorageBackendSettings::S3 { credentials, .. }) =
         (s3_target(settings)?, &settings.backend)
     else {
         return Ok(None);
     };
-    let signer = s3_signer(db, credentials, &target).await?;
+    Ok(Some((s3_binding(db, credentials, &target).await?, target)))
+}
+
+fn backend_over(
+    target: S3Target,
+    signer: Arc<dyn cairn_storage::signing::S3RequestSigner>,
+) -> Result<S3Backend, String> {
     S3Backend::new(
         target.endpoint,
         target.bucket,
@@ -75,8 +87,49 @@ pub async fn s3_backend(
         signer,
         S3Options::default(),
     )
-    .map(Some)
     .map_err(|error| error.to_string())
+}
+
+/// An S3 backend signing through one operation's session.
+pub struct SessionBackend {
+    pub backend: S3Backend,
+    pub binding: Arc<SlotS3Binding>,
+    pub session: Arc<StorageUse>,
+}
+
+/// The S3 backend `settings` configure, signing through a session opened for
+/// `purpose` on behalf of `cause`, or `None` for local storage. The caller
+/// finishes the session when the operation ends.
+pub async fn s3_backend(
+    db: Arc<LocalDb>,
+    settings: &StorageSettings,
+    purpose: StorageUsePurpose,
+    cause: StorageCause,
+) -> Result<Option<SessionBackend>, String> {
+    let Some((binding, target)) = s3_binding_for(db, settings).await? else {
+        return Ok(None);
+    };
+    let session = binding.session(purpose, cause);
+    Ok(Some(SessionBackend {
+        backend: backend_over(target, session.clone())?,
+        binding,
+        session,
+    }))
+}
+
+/// The process-lifetime archive backend `settings` configure, signing
+/// through an [`ArchiveSigner`] caused by this installation's orchestrator,
+/// or `None` for local storage.
+pub async fn archive_backend(
+    db: Arc<LocalDb>,
+    settings: &StorageSettings,
+    cause: StorageCause,
+) -> Result<Option<(S3Backend, Arc<ArchiveSigner>)>, String> {
+    let Some((binding, target)) = s3_binding_for(db, settings).await? else {
+        return Ok(None);
+    };
+    let signer = ArchiveSigner::new(binding, cause);
+    Ok(Some((backend_over(target, signer.clone())?, signer)))
 }
 
 /// What [`check`] found: where the backend points and whether one listing
@@ -97,21 +150,31 @@ pub struct BackendCheck {
 pub async fn check_configured(
     db: Arc<LocalDb>,
     config_dir: &std::path::Path,
+    cause: StorageCause,
 ) -> Result<BackendCheck, String> {
     check(
         db,
         &cairn_config::storage::load_storage_settings(config_dir)?,
+        cause,
     )
     .await
 }
 
 /// List one key under the configured prefix through the configured backend:
 /// the smallest request that proves the slot, its grant and the remote all
-/// answer. `Err` is the broker's refusal, the store's reason, or the
-/// remote's error, never a credential.
-pub async fn check(db: Arc<LocalDb>, settings: &StorageSettings) -> Result<BackendCheck, String> {
+/// answer, journaled as one `check` act caused by `cause`. `Err` is the
+/// broker's refusal, the store's reason, or the remote's error, never a
+/// credential.
+pub async fn check(
+    db: Arc<LocalDb>,
+    settings: &StorageSettings,
+    cause: StorageCause,
+) -> Result<BackendCheck, String> {
     let migration = crate::archival::remote_migration::status(&db).await?;
-    let Some(backend) = s3_backend(db, settings).await? else {
+    let Some(SessionBackend {
+        backend, session, ..
+    }) = s3_backend(db, settings, StorageUsePurpose::Check, cause).await?
+    else {
         return Ok(BackendCheck {
             backend: "local",
             origin: None,
@@ -126,10 +189,9 @@ pub async fn check(db: Arc<LocalDb>, settings: &StorageSettings) -> Result<Backe
     };
     let prefix = cairn_storage::keys::normalize_prefix(prefix.as_deref().unwrap_or(""))
         .map_err(|_| "invalid storage.backend.prefix".to_string())?;
-    let page = backend
-        .list_prefix(&prefix, None, 1)
-        .await
-        .map_err(|error| error.to_string())?;
+    let page = backend.list_prefix(&prefix, None, 1).await;
+    session.finish().await;
+    let page = page.map_err(|error| error.to_string())?;
     Ok(BackendCheck {
         backend: "s3",
         origin: request_origin(settings)?,

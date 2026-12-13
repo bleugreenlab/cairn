@@ -61,18 +61,11 @@ impl AnonDeviceManager {
             }
         }
         let db = self.db.clone();
-        let resolved = block_on_anon_db(async move {
-            if let Some(row) = get_anon_device(&db).await? {
-                return Ok(row.device_id);
-            }
-            let id = uuid::Uuid::new_v4().to_string();
-            insert_anon_device(&db, &id).await?;
-            Ok(id)
-        })
-        .unwrap_or_else(|e| {
-            log::warn!("resolving machine device_id failed, using a process-local id: {e}");
-            uuid::Uuid::new_v4().to_string()
-        });
+        let resolved = block_on_anon_db(async move { installation_device_id(&db.local).await })
+            .unwrap_or_else(|e| {
+                log::warn!("resolving machine device_id failed, using a process-local id: {e}");
+                uuid::Uuid::new_v4().to_string()
+            });
         // get_or_insert makes concurrent first-callers converge on one value.
         self.device_id_cache
             .lock()
@@ -224,6 +217,26 @@ pub async fn stored_anon_jwt(db: &crate::storage::LocalDb) -> Result<Option<Stri
     }
 }
 
+/// This installation's stable machine id (see
+/// [`AnonDeviceManager::device_id`]), minted and persisted on first use. The
+/// one reader for code that runs before the orchestrator exists.
+pub(crate) async fn installation_device_id(
+    local: &crate::storage::LocalDb,
+) -> Result<String, String> {
+    let stored = local
+        .query_opt("SELECT device_id FROM anon_device LIMIT 1", (), |row| {
+            row.text(0)
+        })
+        .await
+        .map_err(|e| format!("Failed to get anon device: {e}"))?;
+    if let Some(id) = stored {
+        return Ok(id);
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    insert_anon_device_in(local, &id).await?;
+    Ok(id)
+}
+
 async fn get_anon_device(db: &DbState) -> Result<Option<AnonDeviceRow>, String> {
     db.local
         .read(|conn| {
@@ -251,8 +264,15 @@ async fn get_anon_device(db: &DbState) -> Result<Option<AnonDeviceRow>, String> 
 }
 
 async fn insert_anon_device(db: &DbState, device_id: &str) -> Result<(), String> {
+    insert_anon_device_in(&db.local, device_id).await
+}
+
+async fn insert_anon_device_in(
+    local: &crate::storage::LocalDb,
+    device_id: &str,
+) -> Result<(), String> {
     let device_id = device_id.to_string();
-    db.local
+    local
         .write(|conn| {
             let device_id = device_id.clone();
             Box::pin(async move {

@@ -46,6 +46,7 @@ fn request(
         region: "us-east-1".into(),
         headers: map,
         payload_sha256: payload.into(),
+        payload_len: 0,
         signing_time: may_24_2013(),
     }
 }

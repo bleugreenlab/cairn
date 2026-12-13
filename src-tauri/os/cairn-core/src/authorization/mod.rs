@@ -278,25 +278,88 @@ pub async fn client_grant(
 /// served-API client grants) answers; this function does not consult that
 /// classification, and it never returns `Direct` or `ApprovalRequired`.
 ///
-/// Both outcomes are journaled. `run_id` is the run whose act triggered the
-/// resolution, recorded as provenance only: it is never part of the binding.
+/// Both outcomes are journaled under `principal`, whoever caused the use (a
+/// run, a verified invoker, or this installation's orchestrator), recorded as
+/// provenance only: it is never part of the binding.
+///
+/// A storage backend's use carries `record`, its purpose and operation. For
+/// such a use a journal append that fails is this call's error, so the use is
+/// refused rather than made unrecorded; any other use's failed append is
+/// logged.
 pub async fn slot_use(
     db: &Arc<LocalDb>,
     request: &AuthorityRequest,
-    run_id: Option<&str>,
+    principal: AuthorityPrincipal,
+    record: Option<cairn_common::authorization::SlotUseRecord>,
 ) -> Result<AuthorityDecision, String> {
     let decision = slot_grant(db, request).await?;
-    let actor = AuthorityActor {
-        principal: AuthorityPrincipal {
-            run_id: run_id.map(str::to_string),
-            ..Default::default()
-        },
-        audience: AuthorityAudience::workspace(WORKSPACE_ID),
-        context: slot_context(),
-        db: db.clone(),
-    };
-    journal(&actor, request, &decision).await;
+    let strict = record.is_some();
+    match journal_slot(db, request, &principal, &decision, record, now()).await {
+        Ok(_) => {}
+        Err(error) if strict => {
+            return Err(format!("the slot use could not be journaled: {error}"));
+        }
+        Err(error) => log::warn!("failed to journal authorization decision: {error}"),
+    }
     Ok(decision)
+}
+
+/// Journal one decision about a secret slot under `principal`, with what a
+/// storage backend's use records beside it, decided at `decided_at`: an
+/// opening or act row, a closed window, or a refusal. The decision actor and
+/// appearance are the cited grant's, as on every slot row.
+pub(crate) async fn journal_slot(
+    db: &LocalDb,
+    request: &AuthorityRequest,
+    principal: &AuthorityPrincipal,
+    decision: &AuthorityDecision,
+    record: Option<cairn_common::authorization::SlotUseRecord>,
+    decided_at: i64,
+) -> Result<String, String> {
+    let reason = decision
+        .reason()
+        .ok_or("a direct decision is not journaled")?;
+    let grant_id = match decision {
+        AuthorityDecision::AllowedByGrant { grant_id, .. } => Some(grant_id.clone()),
+        _ => None,
+    };
+    let (decision_actor, appearance_snapshot) = match grant_id.as_deref() {
+        Some(grant_id) => match store::get_grant(db, grant_id).await {
+            Ok(Some(grant)) => (
+                grant.provenance.decision_actor,
+                grant.provenance.appearance_snapshot,
+            ),
+            Ok(None) => {
+                log::warn!("authority decision cites missing grant {grant_id}");
+                (None, None)
+            }
+            Err(error) => {
+                log::warn!("failed to load authority decision evidence: {error}");
+                (None, None)
+            }
+        },
+        None => (None, None),
+    };
+    let event = NewAuthorizationEvent {
+        scope: request.scope.clone(),
+        mutation: request.mutation.as_str().to_string(),
+        summary: request.summary.clone(),
+        outcome: decision.as_str().to_string(),
+        reason: reason.as_str().to_string(),
+        principal: principal.clone(),
+        audience: AuthorityAudience::workspace(WORKSPACE_ID),
+        run_id: principal.run_id.clone(),
+        request_uri: principal.node_uri.clone(),
+        grant_id,
+        decision_actor,
+        appearance_snapshot,
+        request_acceptance: None,
+        slot_use: record,
+        decided_at,
+    };
+    store::append_event(db, event)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 fn slot_context() -> AuthorityContext {
@@ -368,6 +431,7 @@ pub async fn journal_served_api_decision(
         decision_actor: actor.principal.actor.clone(),
         appearance_snapshot: Some(appearance.clone()),
         request_acceptance: None,
+        slot_use: None,
         decided_at: now(),
     };
     if let Err(error) = store::append_event(&actor.db, event).await {
@@ -446,6 +510,7 @@ pub async fn journal_dev_instance_launch(
         decision_actor: None,
         appearance_snapshot: None,
         request_acceptance: None,
+        slot_use: None,
         decided_at: now(),
     };
     if let Err(error) = store::append_event(&db, event).await {
@@ -486,6 +551,7 @@ pub async fn journal_operator_act(
         decision_actor: Some(operator),
         appearance_snapshot: Some(appearance),
         request_acceptance: None,
+        slot_use: None,
         decided_at: now(),
     };
     store::append_event(db, event).await
@@ -533,6 +599,7 @@ pub async fn journal_project_library_act(
         decision_actor: None,
         appearance_snapshot: None,
         request_acceptance: None,
+        slot_use: None,
         decided_at: now(),
     };
     match store::append_event(db, event).await {
@@ -591,6 +658,7 @@ pub async fn journal_instrumented_write(
             decision_actor: actor.principal.actor.clone(),
             appearance_snapshot: Some(appearance.clone()),
             request_acceptance: None,
+            slot_use: None,
             decided_at: now(),
         };
         if let Err(error) = store::append_event(&actor.db, event).await {
@@ -811,6 +879,7 @@ async fn journal(
         decision_actor,
         appearance_snapshot,
         request_acceptance: None,
+        slot_use: None,
         decided_at: now(),
     };
     match store::append_event(&actor.db, event).await {

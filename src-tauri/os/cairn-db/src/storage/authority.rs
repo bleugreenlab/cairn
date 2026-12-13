@@ -14,7 +14,7 @@
 
 use cairn_common::authorization::{
     AuthorityAudience, AuthorityConstraintSet, AuthorityGrant, AuthorityLifetime,
-    AuthorityPrincipal, AuthorityProvenance, AuthorityScope,
+    AuthorityPrincipal, AuthorityProvenance, AuthorityScope, SlotUseRecord,
 };
 
 use super::{DbError, DbResult, LocalDb, RowExt};
@@ -442,6 +442,11 @@ pub struct NewAuthorizationEvent {
     pub decision_actor: Option<PrincipalRef>,
     pub appearance_snapshot: Option<AppearanceSnapshot>,
     pub request_acceptance: Option<cairn_common::requests::RequestAcceptance>,
+    /// What a storage backend's use of a secret slot journals beside the
+    /// decision: its purpose, operation and, for a window, its counts. Only
+    /// on a `SecretSlot` row whose outcome is `allowed_by_grant` or
+    /// `forbidden`.
+    pub slot_use: Option<SlotUseRecord>,
     pub decided_at: i64,
 }
 
@@ -462,12 +467,13 @@ pub struct AuthorizationEventRecord {
     pub decision_actor: Option<PrincipalRef>,
     pub appearance_snapshot: Option<AppearanceSnapshot>,
     pub request_acceptance: Option<cairn_common::requests::RequestAcceptance>,
+    pub slot_use: Option<SlotUseRecord>,
     pub decided_at: i64,
 }
 
 const EVENT_COLUMNS: &str = "id,scope_json,mutation,summary,outcome,reason,principal_json,\
      audience_json,run_id,request_uri,grant_id,decided_at,actor_principal_json,\
-     appearance_snapshot_json,request_acceptance_json";
+     appearance_snapshot_json,request_acceptance_json,slot_use_json";
 
 fn event_from_row(row: &crate::turso::Row) -> DbResult<AuthorizationEventRecord> {
     let (decision_actor, appearance_snapshot) =
@@ -489,6 +495,10 @@ fn event_from_row(row: &crate::turso::Row) -> DbResult<AuthorizationEventRecord>
         request_acceptance: row
             .opt_text(14)?
             .map(|s| decode("request acceptance", &s))
+            .transpose()?,
+        slot_use: row
+            .opt_text(15)?
+            .map(|s| decode("slot use", &s))
             .transpose()?,
         decided_at: row.i64(11)?,
     })
@@ -590,6 +600,7 @@ pub(super) async fn append_request_acceptance_conn(
         decision_actor: Some(acceptance.operator.clone()),
         appearance_snapshot: Some(acceptance.appearance.clone()),
         request_acceptance: Some(acceptance.clone()),
+        slot_use: None,
         decided_at: acceptance.accepted_at,
     };
     insert_event_conn(conn, &uuid::Uuid::new_v4().to_string(), &event).await
@@ -604,17 +615,32 @@ async fn insert_event_conn(
             "an allowed_by_grant authorization event must cite its grant",
         ));
     }
+    if let Some(record) = &event.slot_use {
+        if !matches!(
+            event.scope.place,
+            cairn_common::authorization::AuthorityPlace::SecretSlot { .. }
+        ) || !matches!(event.outcome.as_str(), "allowed_by_grant" | "forbidden")
+        {
+            return Err(DbError::internal(
+                "a slot use is journaled only on an allowed or forbidden secret slot decision",
+            ));
+        }
+        if let Some(invalid) = record.invalid() {
+            return Err(DbError::internal(format!("invalid slot use: {invalid}")));
+        }
+    }
     let (actor, snapshot) = encode_attribution(
         event.decision_actor.as_ref(),
         event.appearance_snapshot.as_ref(),
     )?;
-    conn.execute("INSERT INTO authorization_events(id,scope_key,place_kind,action,scope_json,mutation,summary,outcome,reason,principal_json,audience_json,workspace_id,run_id,request_uri,grant_id,decided_at,actor_principal_json,appearance_snapshot_json,request_acceptance_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+    conn.execute("INSERT INTO authorization_events(id,scope_key,place_kind,action,scope_json,mutation,summary,outcome,reason,principal_json,audience_json,workspace_id,run_id,request_uri,grant_id,decided_at,actor_principal_json,appearance_snapshot_json,request_acceptance_json,slot_use_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
         params![id,event.scope.shorthand(),event.scope.place_kind().to_string(),event.scope.action.as_str(),serde_json::to_string(&event.scope).map_err(|e|DbError::internal(e.to_string()))?,
         event.mutation.clone(),event.summary.clone(),event.outcome.clone(),event.reason.clone(),
         serde_json::to_string(&event.principal).map_err(|e|DbError::internal(e.to_string()))?,
         serde_json::to_string(&event.audience).map_err(|e|DbError::internal(e.to_string()))?,
         event.audience.workspace_id.clone(),event.run_id.clone(),event.request_uri.clone(),event.grant_id.clone(),event.decided_at,actor,snapshot,
-        event.request_acceptance.as_ref().map(serde_json::to_string).transpose().map_err(|e|DbError::internal(e.to_string()))?]).await?;
+        event.request_acceptance.as_ref().map(serde_json::to_string).transpose().map_err(|e|DbError::internal(e.to_string()))?,
+        event.slot_use.as_ref().map(serde_json::to_string).transpose().map_err(|e|DbError::internal(e.to_string()))?]).await?;
     Ok(id.to_string())
 }
 
@@ -1036,6 +1062,7 @@ mod tests {
             decision_actor: None,
             appearance_snapshot: None,
             request_acceptance: None,
+            slot_use: None,
             decided_at: 3000,
         };
         assert!(append_event(&db, base.clone()).await.is_err());
@@ -1049,6 +1076,123 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].outcome, "allowed_by_grant");
         assert_eq!(events[0].scope, tool_scope("linear"));
+    }
+
+    /// A storage slot use is journaled only beside an allowed or forbidden
+    /// secret-slot decision, and only well formed: a window with its counts,
+    /// `ended` only on a final window, a presign naming its recipient. A
+    /// valid one reads back exactly.
+    #[tokio::test]
+    async fn a_slot_use_is_journaled_only_where_and_as_it_belongs() {
+        use cairn_common::authorization::{
+            AuthorityAction, AuthorityPlace, PresignRecipient, SlotUseEnded, SlotUsePhase,
+            SlotUseWindow, StorageUsePurpose,
+        };
+        let db = db().await;
+        let slot = AuthorityScope::new(
+            AuthorityPlace::SecretSlot {
+                workspace_id: "default".into(),
+                slot_ref: "ref-1".into(),
+                scope: "ws".into(),
+                name: "s3.cairn".into(),
+            },
+            AuthorityAction::Run,
+        );
+        let window = SlotUseWindow {
+            seq: 1,
+            window_start_ms: 10,
+            window_end_ms: 20,
+            use_count: 2,
+            object_count: 1,
+            bytes: 5,
+            keys_sha256: "00".into(),
+            first_key: Some("k".into()),
+            last_key: Some("k".into()),
+            is_final: true,
+            ended: Some(SlotUseEnded::Finished),
+        };
+        let record = SlotUseRecord {
+            purpose: StorageUsePurpose::ArchiveDrain,
+            operation_id: "op-1".into(),
+            phase: SlotUsePhase::Window,
+            operation: None,
+            window: Some(window.clone()),
+            recipient: None,
+            appearance: None,
+        };
+        let event =
+            |scope: AuthorityScope, outcome: &str, record: SlotUseRecord| NewAuthorizationEvent {
+                scope,
+                mutation: "update".to_string(),
+                summary: "use secret slot s3.cairn (storage_backend archive_drain)".to_string(),
+                outcome: outcome.to_string(),
+                reason: "secret_slot_use".to_string(),
+                principal: AuthorityPrincipal::default(),
+                audience: AuthorityAudience::workspace("default"),
+                run_id: None,
+                request_uri: None,
+                grant_id: Some("g-slot".to_string()),
+                decision_actor: None,
+                appearance_snapshot: None,
+                request_acceptance: None,
+                slot_use: Some(record),
+                decided_at: 20,
+            };
+        let refused = [
+            event(tool_scope("linear"), "allowed_by_grant", record.clone()),
+            event(slot.clone(), "approval_required", record.clone()),
+            event(
+                slot.clone(),
+                "allowed_by_grant",
+                SlotUseRecord {
+                    window: Some(SlotUseWindow {
+                        is_final: false,
+                        ..window.clone()
+                    }),
+                    ..record.clone()
+                },
+            ),
+            event(
+                slot.clone(),
+                "allowed_by_grant",
+                SlotUseRecord {
+                    window: None,
+                    ..record.clone()
+                },
+            ),
+            event(
+                slot.clone(),
+                "allowed_by_grant",
+                SlotUseRecord {
+                    purpose: StorageUsePurpose::Presign,
+                    phase: SlotUsePhase::Act,
+                    window: None,
+                    ..record.clone()
+                },
+            ),
+            event(
+                slot.clone(),
+                "allowed_by_grant",
+                SlotUseRecord {
+                    purpose: StorageUsePurpose::Check,
+                    phase: SlotUsePhase::Act,
+                    window: None,
+                    recipient: Some(PresignRecipient::Principal(PrincipalRef::Machine {
+                        device_id: "d".into(),
+                    })),
+                    ..record.clone()
+                },
+            ),
+        ];
+        for event in refused {
+            assert!(append_event(&db, event.clone()).await.is_err(), "{event:?}");
+        }
+        append_event(&db, event(slot, "allowed_by_grant", record.clone()))
+            .await
+            .unwrap();
+        let events = events_citing_grant(&db, "g-slot").await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].slot_use, Some(record));
     }
 
     #[tokio::test]
@@ -1071,6 +1215,7 @@ mod tests {
                 decision_actor: Some(actor.clone()),
                 appearance_snapshot: Some(snapshot.clone()),
                 request_acceptance: None,
+                slot_use: None,
                 decided_at: 3000,
             },
         )
@@ -1123,6 +1268,7 @@ mod tests {
                 decision_actor: None,
                 appearance_snapshot: None,
                 request_acceptance: None,
+                slot_use: None,
                 decided_at: 3000,
             },
         )

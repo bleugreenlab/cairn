@@ -1060,6 +1060,7 @@ fn s3_credentials_are_signed_with_only_in_the_broker() {
         ],
         &[
             "security/broker.rs",
+            "security/broker/slot/storage_use.rs",
             "cairn-storage/src/signing.rs",
             "cairn-storage/tests/signing_contract.rs",
         ],
@@ -1067,6 +1068,22 @@ fn s3_credentials_are_signed_with_only_in_the_broker() {
     assert!(
         offenders.is_empty(),
         "S3 signing credentials must be built and used only inside broker::slot: {offenders:?}"
+    );
+}
+
+/// The slot binding signs nothing itself: only a storage session, opened for a
+/// purpose and a cause, signs, so no request is signed without the operation
+/// it is journaled under.
+#[test]
+fn the_slot_binding_is_not_a_signer() {
+    let offenders = offenders_outside(
+        &workspace_rust_files(),
+        &["S3RequestSigner for SlotS3Binding"],
+        &["tests/main/source_structure.rs"],
+    );
+    assert!(
+        offenders.is_empty(),
+        "SlotS3Binding must not implement S3RequestSigner: {offenders:?}"
     );
 }
 

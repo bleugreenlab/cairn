@@ -660,9 +660,13 @@ async fn a_jj_store_backs_up_incrementally_and_restores_loadable() {
 async fn the_kill_switch_refuses_manual_passes_and_the_summary_reports_runs() {
     let (orch, _root) = orchestrator(None).await;
     let _ = orch.backups.allowed.set(false);
-    let refused = trigger_manual(&orch, ManualRequest::default())
-        .await
-        .unwrap_err();
+    let refused = trigger_manual(
+        &orch,
+        ManualRequest::default(),
+        crate::object_storage::StorageCause::orchestrator("test-device"),
+    )
+    .await
+    .unwrap_err();
     assert!(refused.contains(KILL_SWITCH_ENV), "{refused}");
 
     let db = &orch.db.local;

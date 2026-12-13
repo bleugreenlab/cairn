@@ -23,6 +23,8 @@ use super::{
     Subject, KILL_SWITCH_ENV,
 };
 use crate::orchestrator::Orchestrator;
+use crate::security::broker::slot::storage_use::StorageCause;
+use cairn_common::authorization::StorageUsePurpose;
 
 const FIRST_TICK: Duration = Duration::from_secs(10 * 60);
 const TICK: Duration = Duration::from_secs(5 * 60);
@@ -124,17 +126,29 @@ async fn run(orch: Orchestrator, mut shutdown: tokio::sync::watch::Receiver<bool
     }
 }
 
+/// One scheduled tick: the orchestrator's own `backup_pass` work, its subject
+/// discovery journaled under the tick's session and each due pass under its
+/// own.
 async fn tick(orch: &Orchestrator, shutdown: &tokio::sync::watch::Receiver<bool>) {
-    let ctx = match JobContext::configured(orch, shutdown.clone()).await {
-        Ok(Some(ctx)) => Arc::new(ctx),
-        Ok(None) => return,
-        Err(error) => {
-            log::warn!("backup: not configured: {error}");
-            return;
-        }
-    };
+    let cause = StorageCause::orchestrator(&orch.anon_device_manager.device_id());
+    let ctx =
+        match JobContext::configured(orch, shutdown.clone(), StorageUsePurpose::BackupPass, cause)
+            .await
+        {
+            Ok(Some(ctx)) => Arc::new(ctx),
+            Ok(None) => return,
+            Err(error) => {
+                log::warn!("backup: not configured: {error}");
+                return;
+            }
+        };
+    run_due(&ctx, shutdown).await;
+    ctx.finish().await;
+}
+
+async fn run_due(ctx: &Arc<JobContext>, shutdown: &tokio::sync::watch::Receiver<bool>) {
     for job in jobs() {
-        let subjects = match job.subjects(&ctx).await {
+        let subjects = match job.subjects(ctx).await {
             Ok(subjects) => subjects,
             Err(error) => {
                 log::warn!("backup: {} subjects: {error}", job.stream().as_str());
@@ -156,7 +170,7 @@ async fn tick(orch: &Orchestrator, shutdown: &tokio::sync::watch::Receiver<bool>
                 last_failure.as_ref(),
             );
             if due.is_none_or(|at| at <= now_ms()) {
-                run_pass(&ctx, job.clone(), subject, BackupTrigger::Schedule, None).await;
+                run_pass(ctx, job.clone(), subject, BackupTrigger::Schedule, None).await;
             }
         }
     }
@@ -194,7 +208,10 @@ pub(crate) async fn run_pass(
         .ok()
         .flatten();
     let started = std::time::Instant::now();
-    let pass_ctx = ctx.clone();
+    // The pass is its own `backup_pass` operation, naming its run, under the
+    // cause of the tick or trigger that started it.
+    let own_ctx = ctx.for_pass(id);
+    let pass_ctx = own_ctx.clone().unwrap_or_else(|| ctx.clone());
     let pass_subject = subject.clone();
     let outcome = cairn_common::task::spawn(async move {
         job.run(&pass_ctx, &pass_subject, last_ok.as_ref()).await
@@ -210,6 +227,9 @@ pub(crate) async fn run_pass(
     };
     if finish.outcome == BackupOutcome::Failed && ctx.cancelled() {
         finish.outcome = BackupOutcome::Interrupted;
+    }
+    if let Some(own_ctx) = own_ctx {
+        own_ctx.finish().await;
     }
     // Each pass removed its own staging; drop the roots it left empty. A
     // verify's scratch keeps its root, since removing a full directory fails.
@@ -249,20 +269,27 @@ pub struct ManualRequest {
 }
 
 /// Record a pass for every subject the request names and run them in the
-/// background, one after another; returns the pass ids at once.
+/// background, one after another; returns the pass ids at once. The passes
+/// are caused by `cause`, the verified invoker who asked for them.
 pub async fn trigger_manual(
     orch: &Orchestrator,
     request: ManualRequest,
+    cause: StorageCause,
 ) -> Result<Vec<i64>, String> {
     if !orch.backups.allowed() {
         return Err(kill_switch_refusal());
     }
-    let ctx = JobContext::configured(orch, orch.backups.cancel())
-        .await?
-        .ok_or_else(|| {
-            "Backups need storage.backend.kind s3 and storage.backup.enabled in settings.yaml."
-                .to_string()
-        })?;
+    let ctx = JobContext::configured(
+        orch,
+        orch.backups.cancel(),
+        StorageUsePurpose::BackupPass,
+        cause,
+    )
+    .await?
+    .ok_or_else(|| {
+        "Backups need storage.backend.kind s3 and storage.backup.enabled in settings.yaml."
+            .to_string()
+    })?;
     trigger_with(Arc::new(ctx), request).await
 }
 
@@ -295,6 +322,7 @@ pub(crate) async fn trigger_with(
         }
     }
     if planned.is_empty() {
+        ctx.finish().await;
         return Err("Nothing matched: no subject of that stream or project to back up.".into());
     }
     let ids = planned.iter().map(|(_, _, id)| *id).collect();
@@ -302,6 +330,7 @@ pub(crate) async fn trigger_with(
         for (job, subject, id) in planned {
             run_pass(&ctx, job, subject, BackupTrigger::Manual, Some(id)).await;
         }
+        ctx.finish().await;
     });
     Ok(ids)
 }

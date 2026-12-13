@@ -711,6 +711,273 @@ pub struct SlotUse {
     pub generation: u64,
 }
 
+/// Why the storage backend used its slot. Closed: each purpose is either
+/// journaled in windows (a bulk operation the orchestrator or one decision
+/// carries out in many requests) or once per act (an act a principal
+/// authorized on its own).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageUsePurpose {
+    /// The archive's writes: offload and sweep.
+    ArchiveWrite,
+    /// The archive's reads: hydration and read-back.
+    ArchiveRead,
+    /// One pass of the drain from the file archive into the bucket.
+    ArchiveDrain,
+    /// One backup pass, or a scheduler tick's subject discovery.
+    BackupPass,
+    /// Listing snapshots or the instances with backups.
+    Catalog,
+    /// The storage backend check.
+    Check,
+    /// A restore of one snapshot.
+    Restore,
+    /// A verify of one snapshot.
+    Verify,
+    /// One presigned URL handed to a named recipient.
+    Presign,
+}
+
+impl StorageUsePurpose {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ArchiveWrite => "archive_write",
+            Self::ArchiveRead => "archive_read",
+            Self::ArchiveDrain => "archive_drain",
+            Self::BackupPass => "backup_pass",
+            Self::Catalog => "catalog",
+            Self::Check => "check",
+            Self::Restore => "restore",
+            Self::Verify => "verify",
+            Self::Presign => "presign",
+        }
+    }
+
+    /// Whether uses under this purpose are journaled as windows (an opening
+    /// row, then one row per window) rather than as one row for the act.
+    pub fn coalesced(self) -> bool {
+        matches!(
+            self,
+            Self::ArchiveWrite
+                | Self::ArchiveRead
+                | Self::ArchiveDrain
+                | Self::BackupPass
+                | Self::Catalog
+        )
+    }
+}
+
+/// Which row of a storage operation a journal row is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotUsePhase {
+    /// A windowed operation's decision, written before its first request.
+    Open,
+    /// One closed window of a windowed operation's uses.
+    Window,
+    /// A per-act purpose's single row, written before its first request; also
+    /// the refusal row a session writes when its grant is withdrawn.
+    Act,
+}
+
+/// Why a windowed operation's final window closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotUseEnded {
+    /// The operation finished.
+    Finished,
+    /// The grant the operation was opened under was revoked, or the slot is
+    /// gone.
+    Refused,
+    /// Another grant or generation now admits the slot (a rotation or a new
+    /// supply); the next use opens anew under it.
+    Superseded,
+    /// The operation was dropped without finishing.
+    Dropped,
+    /// The runner shut down.
+    Shutdown,
+}
+
+impl SlotUseEnded {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Finished => "finished",
+            Self::Refused => "refused",
+            Self::Superseded => "superseded",
+            Self::Dropped => "dropped",
+            Self::Shutdown => "shutdown",
+        }
+    }
+}
+
+/// Who a presigned URL is handed to: a Cairn principal, or an address when
+/// the recipient is not one. Typed and validated, never free text, so the
+/// journal names a recipient rather than repeating a caller's claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    try_from = "PresignRecipientWire"
+)]
+pub enum PresignRecipient {
+    Principal(crate::identity::PrincipalRef),
+    Address(crate::identity::Address),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+enum PresignRecipientWire {
+    Principal(crate::identity::PrincipalRef),
+    Address(crate::identity::Address),
+}
+
+impl PresignRecipient {
+    /// Refuse a recipient that names no one.
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Principal(principal) => principal
+                .validate_at(crate::identity::PrincipalPosition::DurableSubject)
+                .map_err(|error| format!("invalid presign recipient: {error}")),
+            Self::Address(address) => address
+                .validate()
+                .map_err(|error| format!("invalid presign recipient: {error}")),
+        }
+    }
+}
+
+impl TryFrom<PresignRecipientWire> for PresignRecipient {
+    type Error = String;
+
+    fn try_from(wire: PresignRecipientWire) -> Result<Self, Self::Error> {
+        let recipient = match wire {
+            PresignRecipientWire::Principal(principal) => Self::Principal(principal),
+            PresignRecipientWire::Address(address) => Self::Address(address),
+        };
+        recipient.validate()?;
+        Ok(recipient)
+    }
+}
+
+/// The operation a storage slot use belongs to, as `kind:id`
+/// (`backup_run:42`, `archive_drain:<start ms>`, `restore:<uuid>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperationRef {
+    pub kind: String,
+    pub id: String,
+}
+
+impl OperationRef {
+    pub fn new(kind: impl Into<String>, id: impl Into<String>) -> Self {
+        Self {
+            kind: kind.into(),
+            id: id.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for OperationRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.kind, self.id)
+    }
+}
+
+/// What a storage slot use journals beside its decision: which operation it
+/// belongs to and, for a window, what the window covered. The causing
+/// principal is the row's own principal, never repeated here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlotUseRecord {
+    pub purpose: StorageUsePurpose,
+    /// One operation's id, shared by its opening, window and final rows.
+    pub operation_id: String,
+    pub phase: SlotUsePhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<OperationRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<SlotUseWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<PresignRecipient>,
+    /// How the invoker who caused the operation verifiably appeared, on its
+    /// opening or act row. The row's decision actor and appearance are the
+    /// grant's decider; this is the caller's own evidence, which tells two
+    /// acts by one machine principal apart (a desktop operator's check from
+    /// the orchestrator's own work).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appearance: Option<crate::identity::AppearanceSnapshot>,
+}
+
+/// One window's counts. `bytes` is request payload bytes only (a download's
+/// body is not counted); `keys_sha256` is the SHA-256 of the window's sorted
+/// distinct object keys joined by `\n`, so the window can be matched against
+/// the bucket later.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlotUseWindow {
+    pub seq: u64,
+    pub window_start_ms: i64,
+    pub window_end_ms: i64,
+    pub use_count: u64,
+    pub object_count: u64,
+    pub bytes: u64,
+    pub keys_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_key: Option<String>,
+    #[serde(rename = "final")]
+    pub is_final: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<SlotUseEnded>,
+}
+
+impl SlotUseRecord {
+    /// Why this record cannot be journaled, if it cannot: a window row
+    /// carries its counts and only a window row does, `ended` only on a
+    /// final window, and a presign names its recipient.
+    pub fn invalid(&self) -> Option<&'static str> {
+        if self.operation_id.trim().is_empty() {
+            return Some("a slot use names its operation id");
+        }
+        match (self.phase, &self.window) {
+            (SlotUsePhase::Window, None) => return Some("a window row carries its counts"),
+            (SlotUsePhase::Open | SlotUsePhase::Act, Some(_)) => {
+                return Some("only a window row carries counts")
+            }
+            _ => {}
+        }
+        if let Some(window) = &self.window {
+            if window.ended.is_some() && !window.is_final {
+                return Some("only a final window says why it ended");
+            }
+            if window.window_end_ms < window.window_start_ms {
+                return Some("a window ends after it starts");
+            }
+        }
+        // A windowed purpose opens and closes windows; a per-act purpose
+        // writes only its act row. An `Act` row is also any purpose's refusal.
+        if self.appearance.is_some() && self.phase == SlotUsePhase::Window {
+            return Some("the invoker's appearance rides on the opening or act row");
+        }
+        if !self.purpose.coalesced() && self.phase != SlotUsePhase::Act {
+            return Some("a per-act purpose writes only its act row");
+        }
+        if self.purpose == StorageUsePurpose::Presign {
+            match &self.recipient {
+                None => return Some("a presign names its recipient"),
+                Some(recipient) if recipient.validate().is_err() => {
+                    return Some("a presign's recipient is invalid")
+                }
+                Some(_) => {}
+            }
+        } else if self.recipient.is_some() {
+            return Some("only a presign names a recipient");
+        }
+        None
+    }
+}
+
 /// A normalized authorization request: the resolved scope plus the concrete
 /// mutation and the typed facts derived from it, ready for policy
 /// classification and grant matching.

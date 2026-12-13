@@ -77,13 +77,16 @@ pub trait S3RequestSigner: Send + Sync {
 ///
 /// `headers` holds every header to be sent besides those the signer derives;
 /// all of them are signed. `payload_sha256` is the lowercase hex SHA-256 of the
-/// exact body bytes; unsigned payloads are refused.
+/// exact body bytes; unsigned payloads are refused. `payload_len` is that
+/// body's length, which is not signed (`Content-Length` is added after
+/// signing) and is only reported to the signer for its accounting.
 pub struct SignableS3Request {
     pub method: Method,
     pub url: Url,
     pub region: String,
     pub headers: HeaderMap,
     pub payload_sha256: String,
+    pub payload_len: u64,
     pub signing_time: SystemTime,
 }
 

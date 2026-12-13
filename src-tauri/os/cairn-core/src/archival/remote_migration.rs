@@ -644,12 +644,12 @@ async fn unlink(path: &Path) -> Result<(), String> {
 /// read through to EOF. A length alone proves nothing about a key something
 /// other than a verifying writer may have filled.
 async fn remote_matches(
-    archive: &RemoteArchive,
+    backend: &dyn cairn_storage::backend::BlobBackend,
     key: &str,
     hash: &str,
     pacer: &Pacer,
 ) -> Result<bool, StorageError> {
-    let Some(mut stream) = archive.backend().get_stream(key).await? else {
+    let Some(mut stream) = backend.get_stream(key).await? else {
         return Ok(false);
     };
     let mut digest = Sha256::new();
@@ -669,6 +669,7 @@ async fn remote_matches(
 
 async fn migrate_one(
     archive: &RemoteArchive,
+    backend: &dyn cairn_storage::backend::BlobBackend,
     pacer: &Arc<Pacer>,
     chunk: usize,
     entry: &Entry,
@@ -683,10 +684,9 @@ async fn migrate_one(
         Ok(key) => key,
         Err(error) => return Outcome::Failed(error),
     };
-    let backend = archive.backend();
     match backend.head(&key).await {
         Ok(Some(meta)) if meta.length == len => {
-            match remote_matches(archive, &key, &entry.hash, pacer).await {
+            match remote_matches(backend, &key, &entry.hash, pacer).await {
                 Ok(true) => {
                     return Outcome::Verified {
                         bytes: len,
@@ -730,6 +730,11 @@ fn add(total: &mut i64, n: u64) {
 
 /// Run one drain pass: batches until the walk ends, the time budget is spent,
 /// or a fault halts it.
+///
+/// The pass is one `archive_drain` operation caused by the orchestrator: it
+/// sends through its own journaled session (shared by its workers) and
+/// finishes that session on every exit, so a pass journals an opening row and
+/// its windows, however many requests it makes.
 pub async fn run_migration_pass(
     db: &LocalDb,
     archive: &RemoteArchive,
@@ -740,7 +745,21 @@ pub async fn run_migration_pass(
     match archive.legacy_root() {
         None => report.halted = Some("there is no file archive to drain".into()),
         Some(root) => {
-            if let Err(error) = drain(db, archive, root, budget, started, &mut report).await {
+            let (backend, session) = archive.drain_backend();
+            let drained = drain(
+                db,
+                archive,
+                backend.as_ref(),
+                root,
+                budget,
+                started,
+                &mut report,
+            )
+            .await;
+            if let Some(session) = session {
+                session.finish().await;
+            }
+            if let Err(error) = drained {
                 report.halted = Some(error);
             }
         }
@@ -752,6 +771,7 @@ pub async fn run_migration_pass(
 async fn drain(
     db: &LocalDb,
     archive: &RemoteArchive,
+    backend: &dyn cairn_storage::backend::BlobBackend,
     root: &Path,
     budget: MigrateBudget,
     started: Instant,
@@ -766,6 +786,7 @@ async fn drain(
     let outcome = walk(
         db,
         archive,
+        backend,
         root,
         budget,
         started,
@@ -803,6 +824,7 @@ async fn drain(
 async fn walk(
     db: &LocalDb,
     archive: &RemoteArchive,
+    backend: &dyn cairn_storage::backend::BlobBackend,
     root: &Path,
     budget: MigrateBudget,
     started: Instant,
@@ -857,7 +879,7 @@ async fn walk(
         // `Send` for every lifetime, which a spawned pass requires.
         let work: Vec<_> = batch
             .iter()
-            .map(|entry| migrate_one(archive, &pacer, budget.chunk_bytes, entry))
+            .map(|entry| migrate_one(archive, backend, &pacer, budget.chunk_bytes, entry))
             .collect();
         // The permit is held for a bounded time however slowly the remote
         // transfers: a fixed allowance plus the batch's bytes at a floor

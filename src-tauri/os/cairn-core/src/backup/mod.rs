@@ -52,7 +52,9 @@ use serde::Serialize;
 use tokio::sync::watch;
 
 use crate::orchestrator::Orchestrator;
+use crate::security::broker::slot::storage_use::{StorageCause, StorageUse};
 use crate::storage::LocalDb;
+use cairn_common::authorization::StorageUsePurpose;
 
 /// The stream type, under the name callers outside the crate use.
 pub use cairn_db::storage::backups::BackupStream as BackupStreamName;
@@ -128,26 +130,106 @@ pub struct JobContext {
     pub cancel: watch::Receiver<bool>,
     /// The Cairn home (the orchestrator's config directory).
     pub home: PathBuf,
+    /// The storage session `backend` signs through, and what derives another
+    /// operation's; `None` over a backend that signs no slot (a test's).
+    pub signed: Option<SignedContext>,
+}
+
+/// A context's S3 backend as the broker signs it: its binding, the session
+/// this context's requests are journaled under, and that session's cause.
+#[derive(Clone)]
+pub struct SignedContext {
+    pub s3: cairn_storage::s3::S3Backend,
+    pub binding: Arc<crate::security::broker::slot::SlotS3Binding>,
+    pub session: Arc<StorageUse>,
+    pub cause: StorageCause,
 }
 
 impl JobContext {
     /// The context the workspace settings configure, or `None` when backups
     /// are not active (a local backend, or `storage.backup.enabled: false`).
+    /// Its requests are journaled as one `purpose` operation caused by
+    /// `cause`; [`Self::finish`] ends it.
     pub async fn configured(
         orch: &Orchestrator,
         cancel: watch::Receiver<bool>,
+        purpose: StorageUsePurpose,
+        cause: StorageCause,
     ) -> Result<Option<Self>, String> {
         let settings = cairn_config::storage::load_storage_settings(&orch.config_dir)?;
         if !settings.backup_active() {
             return Ok(None);
         }
         let db = orch.db.local.clone();
-        let Some(backend) = crate::object_storage::s3_backend(db.clone(), &settings).await? else {
+        let Some(signed) =
+            crate::object_storage::s3_backend(db.clone(), &settings, purpose, cause.clone())
+                .await?
+        else {
             return Ok(None);
         };
-        Self::with_backend(orch, Arc::new(backend), &settings, cancel)
-            .await
-            .map(Some)
+        let mut ctx =
+            Self::with_backend(orch, Arc::new(signed.backend.clone()), &settings, cancel).await?;
+        ctx.signed = Some(SignedContext {
+            s3: signed.backend,
+            binding: signed.binding,
+            session: signed.session,
+            cause,
+        });
+        Ok(Some(ctx))
+    }
+
+    /// This context for another operation: the same bucket and settings,
+    /// signing through a fresh session for `purpose` caused by `cause`.
+    /// `None` when this context signs no slot.
+    pub fn for_operation(&self, purpose: StorageUsePurpose, cause: StorageCause) -> Option<Self> {
+        let signed = self.signed.as_ref()?;
+        let session = signed.binding.session(purpose, cause.clone());
+        let s3 = signed.s3.with_signer(session.clone());
+        Some(Self {
+            orch: self.orch.clone(),
+            db: self.db.clone(),
+            backend: Arc::new(s3.clone()),
+            prefix: self.prefix.clone(),
+            instance_id: self.instance_id.clone(),
+            source_instance: self.source_instance.clone(),
+            settings: self.settings.clone(),
+            archive: self.archive.clone(),
+            cancel: self.cancel.clone(),
+            home: self.home.clone(),
+            signed: Some(SignedContext {
+                s3,
+                binding: signed.binding.clone(),
+                session,
+                cause,
+            }),
+        })
+    }
+
+    /// The context one pass signs through: its own `backup_pass` session,
+    /// naming `backup_run:<id>`, under the cause of the tick or trigger that
+    /// started it. `None` over a backend that signs no slot.
+    pub(crate) fn for_pass(&self, id: i64) -> Option<Arc<Self>> {
+        let cause =
+            self.cause()?
+                .clone()
+                .with_operation(cairn_common::authorization::OperationRef::new(
+                    "backup_run",
+                    id.to_string(),
+                ));
+        self.for_operation(StorageUsePurpose::BackupPass, cause)
+            .map(Arc::new)
+    }
+
+    /// The cause this context's operation was opened for.
+    pub fn cause(&self) -> Option<&StorageCause> {
+        self.signed.as_ref().map(|signed| &signed.cause)
+    }
+
+    /// End this context's storage operation, journaling its last window.
+    pub async fn finish(&self) {
+        if let Some(signed) = &self.signed {
+            signed.session.finish().await;
+        }
     }
 
     /// A context over `backend`, with the bucket and prefix `settings` name.
@@ -184,6 +266,7 @@ impl JobContext {
             archive,
             cancel,
             home: orch.config_dir.clone(),
+            signed: None,
         })
     }
 
@@ -272,8 +355,10 @@ pub fn parse_stream(name: &str) -> Result<BackupStream, String> {
 pub(crate) async fn read_context(
     orch: &Orchestrator,
     instance: Option<String>,
+    purpose: StorageUsePurpose,
+    cause: StorageCause,
 ) -> Result<Arc<JobContext>, String> {
-    JobContext::configured(orch, orch.backups.cancel())
+    JobContext::configured(orch, orch.backups.cancel(), purpose, cause)
         .await?
         .ok_or_else(|| {
             "Snapshots live in the S3 backend: set storage.backend.kind s3 in settings.yaml."
@@ -285,14 +370,18 @@ pub(crate) async fn read_context(
 
 /// Committed snapshots, newest first: of one stream or both, of this
 /// instance or `instance`, and for the jj stream of one project or every one
-/// the source instance backed up.
+/// the source instance backed up. One `catalog` operation caused by `cause`.
 pub async fn list(
     orch: &Orchestrator,
     stream: Option<BackupStream>,
     project: Option<String>,
     instance: Option<String>,
+    cause: StorageCause,
 ) -> Result<Vec<SnapshotSummary>, String> {
-    list_with(&*read_context(orch, instance).await?, stream, project).await
+    let ctx = read_context(orch, instance, StorageUsePurpose::Catalog, cause).await?;
+    let listed = list_with(&ctx, stream, project).await;
+    ctx.finish().await;
+    listed
 }
 
 pub(crate) async fn list_with(
@@ -392,11 +481,16 @@ pub(crate) async fn discover(ctx: &JobContext) -> Result<Vec<InstanceSummary>, B
     Ok(found.into_values().collect())
 }
 
-/// The instances with backups in the configured bucket.
-pub async fn instances(orch: &Orchestrator) -> Result<Vec<InstanceSummary>, String> {
-    discover(&*read_context(orch, None).await?)
-        .await
-        .map_err(backup_error)
+/// The instances with backups in the configured bucket. One `catalog`
+/// operation caused by `cause`.
+pub async fn instances(
+    orch: &Orchestrator,
+    cause: StorageCause,
+) -> Result<Vec<InstanceSummary>, String> {
+    let ctx = read_context(orch, None, StorageUsePurpose::Catalog, cause).await?;
+    let found = discover(&ctx).await.map_err(backup_error);
+    ctx.finish().await;
+    found
 }
 
 /// The recorded passes with these ids, for a caller waiting on them.

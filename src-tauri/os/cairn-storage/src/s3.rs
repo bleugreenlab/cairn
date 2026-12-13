@@ -139,6 +139,15 @@ impl S3Backend {
             uploads,
         })
     }
+    /// This backend signing through `signer` instead, sharing its client and
+    /// its upload gate: the same remote, used under another signer.
+    pub fn with_signer(&self, signer: Arc<dyn S3RequestSigner>) -> Self {
+        Self {
+            signer,
+            ..self.clone()
+        }
+    }
+
     fn url(&self, key: &str, query: &[(&str, String)]) -> Result<Url, StorageError> {
         let encoded = if key.is_empty() {
             String::new()
@@ -199,6 +208,7 @@ impl S3Backend {
                 region: self.region.clone(),
                 headers: headers.clone(),
                 payload_sha256: format!("{:x}", Sha256::digest(&body)),
+                payload_len: body.len() as u64,
                 signing_time: (self.options.clock)(),
             };
             // A signing failure returns at once and is never retried: a

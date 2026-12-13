@@ -16,7 +16,9 @@ use serde::Serialize;
 
 use super::{job_for, now_ms, remove_tree, JobContext, DB_SUBJECT};
 use crate::orchestrator::Orchestrator;
+use crate::security::broker::slot::storage_use::StorageCause;
 use crate::storage::RowExt;
+use cairn_common::authorization::{OperationRef, StorageUsePurpose};
 
 #[derive(Debug, Clone, Default)]
 pub struct RestoreOptions {
@@ -258,8 +260,23 @@ fn publish(work: &Path, into: &Path) -> Result<(), String> {
     })
 }
 
-async fn context(orch: &Orchestrator, instance: Option<String>) -> Result<Arc<JobContext>, String> {
-    super::read_context(orch, instance).await
+/// The context one restore or verify reads through: a single `purpose` act
+/// caused by `cause`, naming the operation `id`.
+async fn context(
+    orch: &Orchestrator,
+    instance: Option<String>,
+    purpose: StorageUsePurpose,
+    cause: StorageCause,
+    id: &str,
+) -> Result<Arc<JobContext>, String> {
+    let (kind, uuid) = id.split_once('-').unwrap_or(("operation", id));
+    super::read_context(
+        orch,
+        instance,
+        purpose,
+        cause.with_operation(OperationRef::new(kind, uuid)),
+    )
+    .await
 }
 
 impl Orchestrator {
@@ -282,15 +299,39 @@ impl Orchestrator {
     }
 
     /// Check the request, then restore in the background. Returns its id.
-    pub async fn start_backup_restore(&self, request: RestoreRequest) -> Result<String, String> {
-        let ctx = context(self, request.instance.clone()).await?;
-        self.start_restore_with(ctx, request).await
+    /// The restore is one act caused by `cause`, the verified invoker.
+    pub async fn start_backup_restore(
+        &self,
+        request: RestoreRequest,
+        cause: StorageCause,
+    ) -> Result<String, String> {
+        let id = format!("restore-{}", uuid::Uuid::new_v4());
+        let ctx = context(
+            self,
+            request.instance.clone(),
+            StorageUsePurpose::Restore,
+            cause,
+            &id,
+        )
+        .await?;
+        self.start_restore_as(ctx, request, id).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn start_restore_with(
         &self,
         ctx: Arc<JobContext>,
         request: RestoreRequest,
+    ) -> Result<String, String> {
+        let id = format!("restore-{}", uuid::Uuid::new_v4());
+        self.start_restore_as(ctx, request, id).await
+    }
+
+    async fn start_restore_as(
+        &self,
+        ctx: Arc<JobContext>,
+        request: RestoreRequest,
+        id: String,
     ) -> Result<String, String> {
         let snapshot = SnapshotId::parse(&request.snapshot)?;
         let subject = subject_for(self, request.stream, request.project.as_deref()).await?;
@@ -298,7 +339,6 @@ impl Orchestrator {
         if let Some(refused) = refusal(&request.into, &live_paths(self).await) {
             return Err(refused);
         }
-        let id = format!("restore-{}", uuid::Uuid::new_v4());
         record(
             self,
             RestoreStatus {
@@ -335,35 +375,40 @@ impl Orchestrator {
                 }
                 Err(error) => Err(error),
             };
+            ctx.finish().await;
             settle(&orch, &task_id, outcome);
         });
         Ok(id)
     }
 
     /// Download a snapshot and check every hash in the background, keeping
-    /// nothing. Returns its id.
+    /// nothing. Returns its id. The verify is one act caused by `cause`, the
+    /// verified invoker.
     pub async fn start_backup_verify(
         &self,
         stream: BackupStream,
         project: Option<String>,
         snapshot: String,
         instance: Option<String>,
+        cause: StorageCause,
     ) -> Result<String, String> {
-        let ctx = context(self, instance).await?;
-        self.start_verify_with(ctx, stream, project, snapshot).await
+        let id = format!("verify-{}", uuid::Uuid::new_v4());
+        let ctx = context(self, instance, StorageUsePurpose::Verify, cause, &id).await?;
+        self.start_verify_as(ctx, stream, project, snapshot, id)
+            .await
     }
 
-    pub(crate) async fn start_verify_with(
+    async fn start_verify_as(
         &self,
         ctx: Arc<JobContext>,
         stream: BackupStream,
         project: Option<String>,
         snapshot: String,
+        id: String,
     ) -> Result<String, String> {
         let snapshot = SnapshotId::parse(&snapshot)?;
         let subject = subject_for(self, stream, project.as_deref()).await?;
         let job = job_for(stream).ok_or("no job for that stream")?;
-        let id = format!("verify-{}", uuid::Uuid::new_v4());
         record(
             self,
             RestoreStatus {
@@ -384,6 +429,7 @@ impl Orchestrator {
         let task_id = id.clone();
         cairn_common::task::spawn(async move {
             let outcome = job.verify(&ctx, &subject, &snapshot).await;
+            ctx.finish().await;
             settle(&orch, &task_id, outcome);
         });
         Ok(id)
