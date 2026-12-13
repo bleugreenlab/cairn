@@ -61,7 +61,7 @@ pub(crate) const TOOL_CALLBACK_WATCHDOG: Reporter = Reporter {
 pub(crate) const UPSTREAM_SYNC: Reporter = Reporter {
     name: "upstream sync",
     uri: "cairn://reporters/upstream-sync",
-    reports: "A fork's automatic sync with its upstream blocked (a conflict, unrelated histories, or a landing that failed), told to the project's general thread once per blocked episode, naming upstream's tip, the conflicted paths and the Sync with upstream issue.",
+    reports: "A fork's automatic sync with its upstream blocked (a conflict, unrelated histories, or a landing that failed), told to the project's oldest open thread once per blocked episode, naming upstream's tip, the conflicted paths and the Sync with upstream issue.",
     urgency: DeliveryUrgency::Queue,
     urgency_reason: "The fork's default branch is untouched and the issue already started a build, so it can wait for the thread's next turn.",
 };

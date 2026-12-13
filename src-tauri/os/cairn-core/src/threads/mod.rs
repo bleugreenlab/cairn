@@ -248,6 +248,31 @@ pub async fn active_thread_in_project(
     Ok(active.then_some(resolved))
 }
 
+/// An open thread found by something other than its address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenThread {
+    pub thread_id: String,
+    pub home: cairn_uri::ThreadHome,
+}
+
+/// The project's oldest open top-level thread, whatever it is called: the one
+/// answer to "which thread takes what is owed to this project but addressed
+/// to none of its threads". It is base camp's longest-standing member, read
+/// through the same query. `None` when the project has no open thread; a
+/// caller reports that and never creates or reopens one.
+pub async fn oldest_open_thread(
+    db: &crate::storage::LocalDb,
+    project_id: &str,
+) -> crate::storage::DbResult<Option<OpenThread>> {
+    Ok(db
+        .oldest_open_thread(project_id)
+        .await?
+        .map(|(thread_id, name)| OpenThread {
+            thread_id,
+            home: cairn_uri::ThreadHome::top(name),
+        }))
+}
+
 /// The one answer to "which job runs this thread's session", addressed the way
 /// a URI addresses a thread.
 pub async fn session_job_id_by_home_conn(

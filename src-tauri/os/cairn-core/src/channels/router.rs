@@ -241,12 +241,12 @@ fn ambient_help(project: &str) -> String {
 /// The `/help` answer outside an ambient conversation: the one command, and
 /// where unaddressed text goes.
 fn channel_help(default_project: Option<&str>) -> String {
-    let general = match default_project {
-        Some(project) => format!("the {project} general thread"),
-        None => "the default project's general thread".to_string(),
+    let fallback = match default_project {
+        Some(project) => format!("the oldest open thread of {project}"),
+        None => "the oldest open thread of the default project".to_string(),
     };
     format!(
-        "Commands: /help. Reply to a thread's message to answer it. Other text goes to the thread that last messaged you here within 24 hours, otherwise to {general}."
+        "Commands: /help. Reply to a thread's message to answer it. Other text goes to the thread that last messaged you here within 24 hours, otherwise to {fallback}."
     )
 }
 
@@ -323,7 +323,7 @@ fn is_channel_command(text: &str) -> bool {
 enum FreeTextFallback {
     /// Route it as unaddressed text: to the sender of the latest operator
     /// message on this transport within 24 h, else to the default project's
-    /// general thread.
+    /// oldest open thread.
     Unaddressed,
     /// Never: an ambient conversation's free text is the route engine's, and
     /// reaching the fallback from there is a router bug.
@@ -2192,6 +2192,29 @@ impl ChannelRouter {
     /// append the desktop composer takes — the message becomes visible in the
     /// thread and its session is steered, warm or cold. An issue node takes the
     /// ordinary queue-at-send job path.
+    /// Deliver `text` into the thread with id `thread_id` as this channel's
+    /// sender.
+    async fn append_to_thread(
+        &self,
+        db: &crate::storage::LocalDb,
+        thread_id: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        crate::messages::delivery::append_thread_message(
+            &self.orch,
+            db,
+            thread_id,
+            crate::messages::delivery::ThreadSender::from_parts(
+                None,
+                &channel_sender_name(self.provider_id),
+            ),
+            text,
+            crate::messages::queued::DeliveryUrgency::Steer,
+        )
+        .await
+        .map(|_| ())
+    }
+
     async fn route_to_target(&self, target: &BindingTarget, text: &str) -> Result<(), String> {
         let db = self.orch.db.for_project(target.project()).await;
         let sender_name = channel_sender_name(self.provider_id);
@@ -2205,16 +2228,7 @@ impl ChannelRouter {
                 .await
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| format!("{project} has no thread named {name}"))?;
-                crate::messages::delivery::append_thread_message(
-                    &self.orch,
-                    &db,
-                    &thread_id,
-                    crate::messages::delivery::ThreadSender::from_parts(None, &sender_name),
-                    text,
-                    crate::messages::queued::DeliveryUrgency::Steer,
-                )
-                .await
-                .map(|_| ())
+                self.append_to_thread(&db, &thread_id, text).await
             }
             BindingTarget::Issue { project, number } => {
                 let job_id = db.query_opt(
@@ -4543,7 +4557,8 @@ impl ChannelRouter {
     /// Free text with no reply-to that no ask claimed. It goes to the thread
     /// whose operator message is the latest sent into this conversation on
     /// this transport within 24 hours, answering that message; failing that, to
-    /// the default project's general thread; failing that, nowhere, by name.
+    /// the default project's oldest open thread; failing that, nowhere, by
+    /// name. No thread is created or reopened to take it.
     async fn resolve_unaddressed(
         &self,
         conversation: &str,
@@ -4571,45 +4586,41 @@ impl ChannelRouter {
                 .await;
         }
         let project = super::default_project::resolve(&self.orch).await?;
-        let refusal = match &project {
-            None => Some("there is no project".to_string()),
-            Some(project)
-                if !super::default_project::open_general_thread(&self.orch, &project.key)
-                    .await? =>
-            {
-                Some(format!(
-                    "project {} has no open general thread",
-                    project.key
-                ))
-            }
-            Some(_) => None,
+        let destination = match &project {
+            None => Err("there is no project".to_string()),
+            Some(project) => super::default_project::fallback_thread(&self.orch, &project.key)
+                .await?
+                .ok_or_else(|| format!("project {} has no open thread", project.key)),
         };
-        let (Some(project), None) = (project, refusal.as_ref()) else {
+        let (Some(project), Ok(thread)) = (project, destination.as_ref()) else {
             self.store_rejected(None, conversation, sender, text, "no_default_thread", false)
                 .await?;
             let notice = format!(
                 "No thread can take this: {}. Set Settings > Channels > Default project.",
-                refusal.unwrap_or_default()
+                destination.err().unwrap_or_default()
             );
             return self.send_notice(conversation, &notice).await;
         };
-        let target = BindingTarget::Thread {
-            project: project.key.clone(),
-            name: crate::projects::crud::GENERAL_THREAD_NAME.to_string(),
-        };
-        self.deliver_inbound(
+        // By the id just selected, never its name again: a rename and a
+        // younger thread taking the old name in between would otherwise
+        // receive the text.
+        let db = self.orch.db.for_project(&project.key).await;
+        self.append_to_thread(&db, &thread.thread_id, text).await?;
+        self.admit_message(AdmittedMessage {
             conversation,
             sender,
             text,
-            None,
-            &target,
-            None,
-            None,
-            Some(ledger::InboundAddress::DefaultProject {
+            binding_kind: None,
+            target_uri: thread.uri.clone(),
+            project_key: project.key.clone(),
+            addressed: true,
+            reply_of: None,
+            addressed_by: Some(ledger::InboundAddress::DefaultProject {
                 project: project.key,
             }),
-        )
-        .await
+        })
+        .await;
+        Ok(())
     }
 
     async fn resolve_record(
@@ -10282,12 +10293,24 @@ mod tests {
         );
     }
 
+    /// The fixture's oldest thread, renamed so no assertion can lean on the
+    /// name `general`: the fallback is the oldest open thread by creation.
+    async fn rename_oldest_thread_to_welcome(db: &LocalDb) {
+        db.execute(
+            "UPDATE threads SET name = 'welcome' WHERE id = 't-general'",
+            (),
+        )
+        .await
+        .unwrap();
+    }
+
     /// Rule 3: an operator message older than 24 hours no longer keeps the
-    /// text, so it goes to the default project's general thread.
+    /// text, so it goes to the default project's oldest open thread.
     #[tokio::test]
-    async fn bare_text_after_24h_falls_to_the_default_projects_general() {
+    async fn bare_text_after_24h_falls_to_the_default_projects_oldest_open_thread() {
         let (orch, db) = route_test_orchestrator("stale-operator-message.db").await;
         let session = seed_threads_and_an_issue(&db).await;
+        rename_oldest_thread_to_welcome(&db).await;
         let router = agent_message_router(orch, Arc::new(RecordingProvider::new()), "imessage");
         sent_operator_message(
             &router,
@@ -10312,7 +10335,7 @@ mod tests {
                 .into_iter()
                 .map(|(_, target, kind)| (target, kind))
                 .collect::<Vec<_>>(),
-            vec![("cairn://p/cairn/general".to_string(), "none".to_string())]
+            vec![("cairn://p/cairn/welcome".to_string(), "none".to_string())]
         );
         assert_eq!(
             addressed_by(&db).await,
@@ -10324,17 +10347,19 @@ mod tests {
         );
     }
 
-    /// With no `channels.defaultProject`, the oldest project's general thread
-    /// takes unaddressed text; setting it moves the text there.
+    /// With no `channels.defaultProject`, the oldest project's oldest open
+    /// thread takes unaddressed text; setting it moves the text there.
     #[tokio::test]
     async fn default_project_unset_uses_the_oldest_project() {
         let (orch, db) = route_test_orchestrator("default-project-oldest.db").await;
         seed_threads_and_an_issue(&db).await;
+        rename_oldest_thread_to_welcome(&db).await;
         db.execute_batch(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
                VALUES ('p-older', 'w', 'Older', 'older', '/tmp/older', 0, 0);
              INSERT INTO threads (id, project_id, name, status, created_at, updated_at)
-               VALUES ('t-older', 'p-older', 'general', 'active', 1, 1);",
+               VALUES ('t-older', 'p-older', 'intake', 'active', 1, 1),
+                      ('t-newer', 'p-older', 'archive', 'active', 2, 2);",
         )
         .await
         .unwrap();
@@ -10355,6 +10380,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(thread_messages(&db, "t-older").await, vec!["unset"]);
+        assert!(thread_messages(&db, "t-newer").await.is_empty());
         assert_eq!(thread_messages(&db, "t-general").await, vec!["set"]);
         assert_eq!(
             addressed_by(&db).await,
@@ -10365,12 +10391,54 @@ mod tests {
         );
     }
 
+    /// Closing the oldest open thread hands unaddressed text to the next
+    /// oldest, and never reopens the closed one.
     #[tokio::test]
-    async fn no_open_general_thread_refuses_by_name() {
+    async fn closing_the_oldest_thread_moves_unaddressed_text_to_the_next() {
+        let (orch, db) = route_test_orchestrator("default-project-next.db").await;
+        seed_threads_and_an_issue(&db).await;
+        rename_oldest_thread_to_welcome(&db).await;
+        db.execute(
+            "UPDATE threads SET status = 'closed' WHERE id = 't-general'",
+            (),
+        )
+        .await
+        .unwrap();
+        let router = agent_message_router(orch, Arc::new(RecordingProvider::new()), "imessage");
+
+        router
+            .handle_inbound(bare("operator", "next"))
+            .await
+            .unwrap();
+
+        assert_eq!(thread_messages(&db, "t-perf").await, vec!["next"]);
+        assert!(thread_messages(&db, "t-general").await.is_empty());
+        assert_eq!(
+            db.query_opt_text("SELECT status FROM threads WHERE id = 't-general'", ())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("closed")
+        );
+    }
+
+    async fn assert_refused_as_no_default_thread(db: &LocalDb) {
+        assert!(admitted_inbound(db).await.is_empty());
+        assert_eq!(
+            db.query_opt_text("SELECT rejection_reason FROM channel_inbound", ())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("no_default_thread")
+        );
+    }
+
+    #[tokio::test]
+    async fn no_open_thread_refuses_by_name() {
         let (orch, db) = route_test_orchestrator("default-project-closed.db").await;
         seed_threads_and_an_issue(&db).await;
         db.execute(
-            "UPDATE threads SET status = 'closed' WHERE id = 't-general'",
+            "UPDATE threads SET status = 'closed' WHERE project_id = 'p'",
             (),
         )
         .await
@@ -10384,13 +10452,48 @@ mod tests {
             .unwrap();
 
         assert!(thread_messages(&db, "t-general").await.is_empty());
-        assert!(admitted_inbound(&db).await.is_empty());
+        assert!(thread_messages(&db, "t-perf").await.is_empty());
+        assert_refused_as_no_default_thread(&db).await;
         assert_eq!(
-            db.query_opt_text("SELECT rejection_reason FROM channel_inbound", ())
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("no_default_thread")
+            db.query_opt_i64(
+                "SELECT COUNT(*) FROM threads WHERE project_id = 'p' AND status != 'closed'",
+                ()
+            )
+            .await
+            .unwrap(),
+            Some(0),
+            "nothing is reopened to take the text"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_project_with_no_thread_refuses_unaddressed_text() {
+        let (orch, db) = route_test_orchestrator("default-project-empty.db").await;
+        seed_threads_and_an_issue(&db).await;
+        db.execute(
+            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES ('p-empty', 'w', 'Empty', 'empty', '/tmp/empty', 0, 0)",
+            (),
+        )
+        .await
+        .unwrap();
+        let router = agent_message_router(orch, Arc::new(RecordingProvider::new()), "imessage");
+
+        router
+            .handle_inbound(bare("operator", "hello?"))
+            .await
+            .unwrap();
+
+        assert_refused_as_no_default_thread(&db).await;
+        assert_eq!(
+            db.query_opt_i64(
+                "SELECT COUNT(*) FROM threads WHERE project_id = 'p-empty'",
+                ()
+            )
+            .await
+            .unwrap(),
+            Some(0),
+            "no thread is created to take the text"
         );
     }
 
@@ -12476,7 +12579,7 @@ mod tests {
             .is_empty());
         assert!(
             thread_messages(&db, "t-general").await.is_empty(),
-            "ambient text never falls through to the general thread"
+            "ambient text never falls through to the oldest open thread"
         );
         assert!(provider
             .deliveries
@@ -12806,7 +12909,7 @@ mod tests {
         );
         assert_eq!(rows[0].fields["target"], "cairn://p/cairn/general");
         // Unaddressed text, and a reply to a message the ledger never sent,
-        // reach the default project's general thread.
+        // reach the default project's oldest open thread.
         assert_eq!(rows[1].fields["target"], "cairn://p/cairn/general");
         assert_eq!(rows[2].fields["target"], "cairn://p/cairn/general");
         assert_eq!(admitted_inbound(&db).await.len(), 3);

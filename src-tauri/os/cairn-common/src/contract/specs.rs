@@ -21,7 +21,7 @@ pub(crate) const CHANNEL_PURPOSE: KeySpec = KeySpec::new(
 pub(crate) const CHANNEL_DEFAULT_PROJECT: KeySpec = KeySpec::new(
     "defaultProject",
     KeyType::Str,
-    "the project key whose general thread takes unaddressed phone text; empty clears it to the oldest project",
+    "the project key whose oldest open thread takes unaddressed phone text; empty clears it to the oldest project",
 );
 pub(crate) const OPERATOR_CONTENT: KeySpec = KeySpec::new(
     "content",

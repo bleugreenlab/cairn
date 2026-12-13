@@ -378,10 +378,37 @@ pub async fn set_camp_status_conn(
     Ok(true)
 }
 
-/// Every member of a camp, longest standing first.
+/// Base camp's members, longest standing first: the project (`?1`)'s open
+/// top-level threads by creation. Thread ids are random, so `rowid` breaks a
+/// tie between two threads born in the same second.
 ///
-/// Base camp's members are its project's open threads, since each was born.
-/// A camp's members. Base camp's are the project's open top-level threads:
+/// The project's oldest open thread is this query's first row, so the thread
+/// that takes a fallback and base camp's longest-standing member are one
+/// answer.
+const BASE_CAMP_THREADS: &str = "FROM threads
+     WHERE project_id = ?1 AND status != 'closed' AND parent_thread_id IS NULL
+     ORDER BY created_at, rowid";
+
+/// The project's oldest open top-level thread, as `(id, name)`, whatever it
+/// is called: the thread that takes what is owed to the project but addressed
+/// to no thread. `None` when the project has no open thread.
+pub async fn oldest_open_thread_conn(
+    conn: &TrackedConnection,
+    project_id: &str,
+) -> DbResult<Option<(String, String)>> {
+    let mut rows = conn
+        .query(
+            format!("SELECT id, name {BASE_CAMP_THREADS} LIMIT 1"),
+            params![project_id],
+        )
+        .await?;
+    rows.next()
+        .await?
+        .map(|row| Ok((row.text(0)?, row.text(1)?)))
+        .transpose()
+}
+
+/// A camp's members, longest standing first. Base camp's are the project's open top-level threads:
 /// a child thread is never in it, so neither the census nor a queued
 /// receipt's revalidation (both of which read through here) delivers a
 /// project-wide notice to a child. A camp's are its member rows, minus closed
@@ -393,9 +420,7 @@ pub async fn camp_members_conn(conn: &TrackedConnection, camp: &Camp) -> DbResul
     if camp.is_base() {
         let mut rows = conn
             .query(
-                "SELECT id, created_at FROM threads
-                 WHERE project_id = ?1 AND status != 'closed' AND parent_thread_id IS NULL
-                 ORDER BY created_at, id",
+                format!("SELECT id, created_at {BASE_CAMP_THREADS}"),
                 params![camp.project_id.as_str()],
             )
             .await?;
@@ -520,6 +545,15 @@ impl LocalDb {
         self.read(move |conn| {
             let camp = camp.clone();
             Box::pin(async move { camp_members_conn(conn, &camp).await })
+        })
+        .await
+    }
+
+    pub async fn oldest_open_thread(&self, project_id: &str) -> DbResult<Option<(String, String)>> {
+        let project_id = project_id.to_string();
+        self.read(move |conn| {
+            let project_id = project_id.clone();
+            Box::pin(async move { oldest_open_thread_conn(conn, &project_id).await })
         })
         .await
     }

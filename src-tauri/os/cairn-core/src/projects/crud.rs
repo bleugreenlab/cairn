@@ -308,16 +308,10 @@ async fn create_with_source(
         }
     }
 
-    // A project is born with its general thread and base camp, or not at all:
-    // a usable project without base camp would have nowhere to deliver a
-    // notice owed to all of its threads.
-    let born = match ensure_general_thread(db, &db_project.id).await {
-        Ok(_) => crate::camps::ensure_project_base_camp(db, &db_project.id)
-            .await
-            .map(|_| ()),
-        Err(error) => Err(error),
-    };
-    if let Err(error) = born {
+    // A project is born with its base camp, or not at all: a usable project
+    // without base camp would have nowhere to deliver a notice owed to all of
+    // its threads.
+    if let Err(error) = crate::camps::ensure_project_base_camp(db, &db_project.id).await {
         let store_note = match begun_store {
             Some(created) => tokio::task::spawn_blocking(move || discarded_note(created))
                 .await
@@ -347,46 +341,6 @@ fn discarded_note(created: crate::config::project_config_store::CreatedStore) ->
     match created.discard() {
         Ok(()) => "; the workspace config store it began was removed".to_string(),
         Err(error) => format!("; the workspace config store it began was retained: {error}"),
-    }
-}
-
-/// The thread every project is born with: the project's general thread, and
-/// the one a restriction of base camp's posting would leave beside the
-/// operator (`docs/camps.md`).
-pub const GENERAL_THREAD_NAME: &str = "general";
-
-/// The project's general thread, created if the project has none.
-async fn ensure_general_thread(db: &LocalDb, project_id: &str) -> Result<String, CairnError> {
-    let find = || async {
-        crate::threads::thread_id_in_project(
-            db,
-            project_id,
-            &cairn_uri::ThreadHome::top(GENERAL_THREAD_NAME),
-        )
-        .await
-    };
-    if let Some(id) = find().await? {
-        return Ok(id);
-    }
-    let created = crate::threads::crud::create(
-        db,
-        crate::models::CreateThread {
-            parent_thread_id: None,
-            project_id: project_id.to_string(),
-            name: Some(GENERAL_THREAD_NAME.to_string()),
-            jurisdiction: None,
-            definition: None,
-            model: None,
-        },
-    )
-    .await;
-    match created {
-        Ok(thread) => Ok(thread.id),
-        // A concurrent birth created it first; its thread is ours too.
-        Err(error) => match find().await? {
-            Some(id) => Ok(id),
-            None => Err(error),
-        },
     }
 }
 

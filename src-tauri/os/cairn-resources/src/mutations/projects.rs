@@ -1391,8 +1391,8 @@ mod tests {
                 .unwrap(),
             principal
         );
-        // A project is born with its general thread, so an agent's create is
-        // refused at the door; the operator's own creation carries on below.
+        // Only the operator adds a project, so an agent's create is refused
+        // at the door; the operator's own creation carries on below.
         let refused = super::super::dispatch::dispatch_resource_change(
             orch,
             &request,
@@ -1407,7 +1407,9 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            refused.error.contains("only the operator does"),
+            refused
+                .error
+                .contains("Only the operator can add a project"),
             "{}",
             refused.error
         );

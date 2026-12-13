@@ -157,7 +157,7 @@ pub struct AppChannelConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelsConfig {
-    /// The project whose general thread takes unaddressed phone text that no
+    /// The project whose oldest open thread takes unaddressed phone text that no
     /// reply-to and no recent operator message claims. Absent means the
     /// workspace's oldest project, resolved when the text arrives.
     #[serde(default, skip_serializing_if = "Option::is_none")]

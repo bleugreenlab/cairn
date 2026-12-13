@@ -687,7 +687,7 @@ pub async fn render_channels(
 const DEFAULT_PROJECT_HOW: &str = "the operator sets it under Settings > Channels > Default project, or with patch {defaultProject} on cairn://channels from the desktop; empty clears it";
 
 /// The `cairn://channels` section saying where bare phone text goes, ending
-/// with the general thread the third rule resolves to right now.
+/// with the thread the third rule resolves to right now.
 async fn unaddressed_text_section(orch: &Orchestrator) -> String {
     let resolved = match default_project::resolve(orch).await {
         Err(error) => format!("unknown; the default project could not be read: {error}"),
@@ -695,23 +695,23 @@ async fn unaddressed_text_section(orch: &Orchestrator) -> String {
             "none; the workspace has no project, so unaddressed text is refused".to_string()
         }
         Ok(Some(project)) => {
-            let uri = default_project::general_thread_uri(&project.key);
             let source = format!(
                 "default project: {}, {}",
                 project.key,
                 project.source.word()
             );
-            match default_project::open_general_thread(orch, &project.key).await {
-                Ok(true) => format!("{uri} ({source})"),
-                Ok(false) => format!(
-                    "none; {uri} is missing or closed ({source}), so unaddressed text is refused with no_default_thread"
+            match default_project::fallback_thread(orch, &project.key).await {
+                Ok(Some(thread)) => format!("{} ({source})", thread.uri),
+                Ok(None) => format!(
+                    "none; project {} has no open thread ({source}), so unaddressed text is refused with no_default_thread",
+                    project.key
                 ),
-                Err(error) => format!("{uri} ({source}); whether it is open could not be read: {error}"),
+                Err(error) => format!("unknown ({source}); its open threads could not be read: {error}"),
             }
         }
     };
     format!(
-        "\n## Unaddressed text\n\nBare text the operator sends on iMessage or Telegram goes to the first of:\n\n1. the message it natively replies to (reply-to wins);\n2. else the thread whose operator message on that transport is the latest within 24 h;\n3. else the default project's general thread.\n\nA single outstanding question or permission ask from the same handle still takes bare text first.\n\n- general thread: {resolved}\n- default project: {DEFAULT_PROJECT_HOW}\n"
+        "\n## Unaddressed text\n\nBare text the operator sends on iMessage or Telegram goes to the first of:\n\n1. the message it natively replies to (reply-to wins);\n2. else the thread whose operator message on that transport is the latest within 24 h;\n3. else the default project's oldest open thread.\n\nA single outstanding question or permission ask from the same handle still takes bare text first.\n\n- fallback thread: {resolved}\n- default project: {DEFAULT_PROJECT_HOW}\n"
     )
 }
 
@@ -1249,7 +1249,7 @@ fn inbound_rejection(reason: &str, default_project: Option<&str>) -> String {
         "unbound_conversation" => "this channel is bound to no Cairn thread".to_string(),
         "no_default_thread" => match default_project {
             Some(project) => {
-                format!("the default project {project} has no open general thread")
+                format!("the default project {project} has no open thread")
             }
             None => "the workspace has no project to be the default".to_string(),
         },
@@ -1356,7 +1356,7 @@ async fn inbound_reason(
             )
         }
         ledger::InboundAddress::DefaultProject { .. } => format!(
-            "delivered to {target}: no reply-to and no operator message on {} in the last 24 h, so the default project's general thread",
+            "delivered to {target}: no reply-to and no operator message on {} in the last 24 h, so the default project's oldest open thread",
             provider.id()
         ),
     }
@@ -2514,41 +2514,39 @@ mod tests {
             "delivered to cairn://p/prj/channels, as your reply to cairn://operator/m-1 (sent 2026-11-12 05:29:18.189Z)",
             "delivered to cairn://p/prj/channels: no reply-to, and cairn://p/prj/channels sent you the latest operator message on discord within 24 h (cairn://operator/m-1, sent 2026-11-12 05:29:18.189Z)",
             "delivered to cairn://p/prj/channels, as your reply to out out-gone\n",
-            "rejected: no_default_thread (the default project prj has no open general thread)",
+            "rejected: no_default_thread (the default project prj has no open thread)",
         ] {
             assert!(rendered.contains(expected), "{expected}\n{rendered}");
         }
     }
 
-    /// The root says where bare text goes and which general thread the third
-    /// rule resolves to now, and says so when that thread is not open.
+    /// The root says where bare text goes and which thread the third rule
+    /// resolves to now, and says so when the project has no open thread.
     #[tokio::test]
-    async fn the_root_names_the_general_thread_unaddressed_text_reaches() {
+    async fn the_root_names_the_thread_unaddressed_text_reaches() {
         let orch = conversation_orchestrator().await;
         let request = operator_request("read_batch");
-        let closed = render_channels(&orch, &request, &[]).await.unwrap();
+        let open = render_channels(&orch, &request, &[]).await.unwrap();
         assert!(
-            closed.contains("## Unaddressed text")
-                && closed.contains("reply-to wins")
-                && closed.contains("latest within 24 h")
-                && closed.contains("A single outstanding question or permission ask")
-                && closed.contains("- general thread: none; cairn://p/prj/general is missing or closed (default project: prj, oldest project)"),
-            "{closed}"
+            open.contains("## Unaddressed text")
+                && open.contains("reply-to wins")
+                && open.contains("latest within 24 h")
+                && open.contains("else the default project's oldest open thread")
+                && open.contains("A single outstanding question or permission ask")
+                && open.contains(
+                    "- fallback thread: cairn://p/prj/channels (default project: prj, oldest project)"
+                ),
+            "{open}"
         );
         orch.db
             .local
-            .execute_script(
-                "INSERT INTO threads (id, project_id, name, status, created_at, updated_at)
-                 VALUES ('t-general', 'p', 'general', 'active', 1, 1);",
-            )
+            .execute_script("UPDATE threads SET status = 'closed' WHERE id = 't-channels';")
             .await
             .unwrap();
-        let open = render_channels(&orch, &request, &[]).await.unwrap();
+        let closed = render_channels(&orch, &request, &[]).await.unwrap();
         assert!(
-            open.contains(
-                "- general thread: cairn://p/prj/general (default project: prj, oldest project)"
-            ),
-            "{open}"
+            closed.contains("- fallback thread: none; project prj has no open thread (default project: prj, oldest project), so unaddressed text is refused with no_default_thread"),
+            "{closed}"
         );
     }
 

@@ -31,7 +31,7 @@
 //!
 //! A blocked sync is one episode per project (`upstream_sync_episodes`, at
 //! most one open), surfaced as a hold. Its first observation posts once to the
-//! project's general thread; a conflict also opens one Sync with upstream
+//! project's oldest open thread; a conflict also opens one Sync with upstream
 //! build issue, and every later conflicting advance in the episode comments on
 //! that issue instead of opening another. A policy refusal is quiet: the switch
 //! said so before it was turned on.
@@ -1197,7 +1197,8 @@ pub(crate) fn consent_given(orch: &Orchestrator, db: &Arc<LocalDb>, project_id: 
 
 /// Record a blocked attempt in the project's episode, under the project's
 /// upstream gate so two attempts can never open two episodes or two issues.
-/// The first observation of an episode posts to the general thread (except a
+/// The first observation of an episode posts to the project's oldest open
+/// thread (except a
 /// policy refusal, which the switch announced); a conflict opens the Sync
 /// with upstream issue, or comments on the one already open.
 #[allow(clippy::too_many_arguments)]
@@ -1305,7 +1306,7 @@ async fn block(
 /// Finish what an open episode owes, each effect recorded on the episode
 /// once done, so a pass that stopped part way is completed by the next one
 /// and nothing is done twice: a conflict's Sync with upstream issue, linked
-/// to the episode, and the episode's one general-thread post (none for a
+/// to the episode, and the episode's one thread post (none for a
 /// policy block). `advanced` says this pass found a new conflicting tip, which
 /// an issue that already exists is told about. The caller holds the project's
 /// upstream gate.
@@ -1537,18 +1538,18 @@ fn sync_issue_description(
     )
 }
 
-/// How a post to the general thread ended.
+/// How a post to the project's oldest open thread ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Posted {
     Delivered,
-    /// The project has no open general thread: there is no one to tell, and
-    /// nothing to retry.
+    /// The project has no open thread: there is no one to tell, and nothing to
+    /// retry.
     NoThread,
     /// The post itself failed; the next pass tries again.
     Failed,
 }
 
-/// Tell the project's general thread about the episode.
+/// Tell the project's oldest open thread about the episode.
 async fn post(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1558,23 +1559,15 @@ async fn post(
     episode: &EpisodeRow,
     pair: Pair<'_>,
 ) -> Posted {
-    let thread = crate::threads::active_thread_in_project(
-        db,
-        project_id,
-        &cairn_uri::ThreadHome::top(crate::projects::crud::GENERAL_THREAD_NAME),
-    )
-    .await;
-    let thread_id = match thread {
+    let thread_id = match crate::threads::oldest_open_thread(db, project_id).await {
         Ok(Some(thread)) => thread.thread_id,
         Ok(None) => {
-            log::info!(
-                "upstream sync of project {project_id} blocked; no open general thread to tell"
-            );
+            log::info!("upstream sync of project {project_id} blocked; no open thread to tell");
             return Posted::NoThread;
         }
         Err(error) => {
             log::warn!(
-                "upstream sync of project {project_id}: the general thread is unreadable: {error}"
+                "upstream sync of project {project_id}: its open threads are unreadable: {error}"
             );
             return Posted::Failed;
         }
@@ -1608,7 +1601,7 @@ async fn post(
         Ok(_) => Posted::Delivered,
         Err(error) => {
             log::warn!(
-                "upstream sync of project {project_id}: the general thread was not told: {error}"
+                "upstream sync of project {project_id}: its oldest open thread was not told: {error}"
             );
             Posted::Failed
         }

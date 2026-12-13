@@ -1,7 +1,7 @@
 //! A fork's automatic sync with its upstream, end to end against a real store
 //! and origin: a fork only behind upstream fast-forwards to upstream's tip; a
 //! diverged fork takes one two-parent merge; a conflict leaves `main` alone and
-//! opens exactly one Sync with upstream issue and one general-thread post per
+//! opens exactly one Sync with upstream issue and one thread post per
 //! episode, however often upstream advances; a pair is attempted once; and the
 //! switch is the only consent.
 
@@ -181,7 +181,8 @@ async fn a_fork_syncs_by_fast_forward_or_merge_and_a_conflict_opens_one_issue() 
         crate::models::CreateThread {
             parent_thread_id: None,
             project_id: PROJECT.to_string(),
-            name: Some(crate::projects::crud::GENERAL_THREAD_NAME.to_string()),
+            // Any name: the notice goes to the oldest open thread.
+            name: Some("release-train".to_string()),
             jurisdiction: None,
             definition: None,
             model: None,
@@ -322,6 +323,43 @@ async fn a_fork_syncs_by_fast_forward_or_merge_and_a_conflict_opens_one_issue() 
             .unwrap(),
         "its pull request lands merge-shaped"
     );
+
+    // A project with no open thread has no one to tell: the episode keeps its
+    // claim, so no later pass retries, and no thread is created or reopened.
+    let threads = "SELECT COUNT(*) FROM threads";
+    let thread_count = count(&fx, threads).await;
+    db.execute_script(
+        "UPDATE threads SET status = 'closed';
+         UPDATE upstream_sync_episodes SET posted_at = NULL;
+         DELETE FROM messages WHERE content LIKE 'Syncing `main` with%';",
+    )
+    .await
+    .unwrap();
+    sync(&fx).await;
+    sync(&fx).await;
+    assert_eq!(count(&fx, posts).await, 0, "no open thread is told nothing");
+    assert_eq!(
+        count(
+            &fx,
+            "SELECT COUNT(*) FROM upstream_sync_episodes WHERE posted_at IS NOT NULL"
+        )
+        .await,
+        1,
+        "the episode keeps its claim rather than retrying"
+    );
+    assert_eq!(
+        count(&fx, threads).await,
+        thread_count,
+        "no thread is created"
+    );
+    assert_eq!(
+        count(&fx, "SELECT COUNT(*) FROM threads WHERE status != 'closed'").await,
+        0,
+        "no thread is reopened"
+    );
+    db.execute("UPDATE threads SET status = 'active'", ())
+        .await
+        .unwrap();
 
     // A pass that stopped after recording the episode, having filed the issue
     // but before linking it and before posting: the next pass, in the same

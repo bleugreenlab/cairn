@@ -374,7 +374,7 @@ const FILE_CHANGE_STATUSES: &[&str] = &["added", "modified", "deleted", "renamed
 /// How a `channel_message` reached its target: the conversation's structural
 /// or ambient binding, or no binding at all (a reply, or unaddressed text
 /// routed to the last thread that messaged the operator or to the default
-/// project's general thread).
+/// project's oldest open thread).
 const CHANNEL_BINDING_KINDS: &[&str] = &["structural", "ambient", "none"];
 
 /// The value vocabulary for one fact field. Fields not named here are free text.

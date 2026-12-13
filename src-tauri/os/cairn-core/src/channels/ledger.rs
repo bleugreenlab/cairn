@@ -1561,7 +1561,7 @@ pub enum InboundAddress {
     /// [`UNADDRESSED_WINDOW_MS`].
     RecentOperatorMessage { outbound: String },
     /// Unaddressed text with no recent operator message, delivered to the
-    /// default project's general thread.
+    /// default project's oldest open thread.
     DefaultProject { project: String },
 }
 

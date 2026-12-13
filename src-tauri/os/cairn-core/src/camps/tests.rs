@@ -38,10 +38,11 @@ async fn bare_project(db: &LocalDb, id: &str, key: &str, threads: &[(&str, &str)
     }
 }
 
-/// A project is born with its general thread and its base camp, whose one
-/// member is that thread; establishing base camp again writes nothing.
+/// A project is born with its base camp and no thread; establishing base camp
+/// again writes nothing. The first thread the operator starts is base camp's
+/// one member and the thread a fallback goes to.
 #[tokio::test]
-async fn a_project_is_born_with_a_general_thread_and_base_camp() {
+async fn a_project_is_born_with_base_camp_and_no_thread() {
     let db = migrated_test_db("camps-birth").await;
     crate::projects::crud::create(
         &db,
@@ -60,21 +61,58 @@ async fn a_project_is_born_with_a_general_thread_and_base_camp() {
     )
     .await
     .unwrap();
-    let general = db
-        .query_opt_text(
-            "SELECT id FROM threads WHERE project_id = 'p-new' AND name = 'general'",
-            (),
+    assert_eq!(
+        db.query_opt_i64(
+            "SELECT COUNT(*) FROM threads WHERE project_id = 'p-new'",
+            ()
         )
         .await
+        .unwrap(),
+        Some(0),
+        "birth creates no thread"
+    );
+    let camp = db
+        .list_camps("p-new")
+        .await
         .unwrap()
-        .expect("birth created the general thread");
-    let camp = ensure_project_base_camp(&db, "p-new").await.unwrap();
-    assert!(camp.is_base());
-    let members = db.camp_members(&camp).await.unwrap();
-    assert_eq!(members.len(), 1);
-    assert_eq!(members[0].subject_key, general);
+        .into_iter()
+        .find(|camp| camp.is_base())
+        .expect("birth established base camp");
+    assert!(db.camp_members(&camp).await.unwrap().is_empty());
     let again = ensure_project_base_camp(&db, "p-new").await.unwrap();
     assert_eq!(again.id, camp.id, "birth is idempotent");
+    assert_eq!(
+        crate::threads::oldest_open_thread(&db, "p-new")
+            .await
+            .unwrap(),
+        None
+    );
+
+    let first = crate::threads::crud::create(
+        &db,
+        crate::models::CreateThread {
+            parent_thread_id: None,
+            project_id: "p-new".to_string(),
+            name: Some("onboarding".to_string()),
+            jurisdiction: None,
+            definition: None,
+            model: None,
+        },
+    )
+    .await
+    .unwrap();
+    let members = db.camp_members(&camp).await.unwrap();
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].subject_key, first.id);
+    assert_eq!(
+        crate::threads::oldest_open_thread(&db, "p-new")
+            .await
+            .unwrap(),
+        Some(crate::threads::OpenThread {
+            thread_id: first.id,
+            home: cairn_uri::ThreadHome::top("onboarding"),
+        })
+    );
 }
 
 /// The boot backfill gives a project with no base camp one and leaves every
