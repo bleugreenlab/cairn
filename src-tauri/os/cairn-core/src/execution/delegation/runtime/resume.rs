@@ -508,7 +508,7 @@ struct TaskToolResultDelivery {
 pub struct ParentResumesInFlight {
     entries: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
     /// Fails the next resume this orchestrator prepares, once.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fail_next_prepare: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -520,13 +520,13 @@ impl ParentResumesInFlight {
     }
 
     /// Make the next resume this orchestrator prepares fail, once.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn fail_next_prepare(&self) {
         self.fail_next_prepare
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     fn take_injected_prepare_failure(&self) -> bool {
         self.fail_next_prepare
             .swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -1550,7 +1550,7 @@ fn resume_parent_after_task_settled(
                 mode,
             )
             .await;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-utils"))]
             let prepared = if in_flight.set.take_injected_prepare_failure() {
                 Err("injected prepare failure".to_string())
             } else {

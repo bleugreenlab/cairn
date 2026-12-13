@@ -199,7 +199,7 @@ async fn three_cut_relaunches_give_the_episode_up_and_tell_the_operator_once() {
         "{entries:?}"
     );
     assert!(prompts.lock().unwrap().is_empty(), "no fourth launch");
-    assert_eq!(
+    assert!(
         db.query_opt_text(
             "SELECT group_concat(detail_json, ' ') FROM operator_notifications
               WHERE job_id = 'j' AND cause_open = 1",
@@ -208,7 +208,6 @@ async fn three_cut_relaunches_give_the_episode_up_and_tell_the_operator_once() {
         .await
         .unwrap()
         .is_some_and(|detail| detail.contains("its provider failed the turn")),
-        true,
         "the operator is told what cut it"
     );
     assert_eq!(

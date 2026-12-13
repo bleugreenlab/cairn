@@ -171,7 +171,7 @@ impl LaunchAdmissionWaits {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn set_backoff(&self, backoff: Vec<Duration>) {
         *self.backoff.lock().unwrap_or_else(PoisonError::into_inner) = backoff;
     }

@@ -1015,11 +1015,8 @@ fn attend_owed_resume(
         if ledger.outage_held.as_deref() == Some(reason.as_str()) {
             return Ok(Attended::NotDue);
         }
-        if let Outage::ProviderUnreachable {
-            backend, account, ..
-        } = &outage
-        {
-            arm_unreachable_provider_hold(orch, owed, backend, account.as_deref(), &reason, now)?;
+        if let Outage::ProviderUnreachable { backend, .. } = &outage {
+            arm_unreachable_provider_hold(orch, owed, backend, &reason, now)?;
         }
         log::info!(
             "cut-turn resume of job {} is held: {reason}",
@@ -1291,11 +1288,7 @@ enum Outage {
     HostOffline { episode_id: String },
     /// The provider could not be reached while this host could: a resume hold
     /// re-checks it on the supply clock.
-    ProviderUnreachable {
-        backend: String,
-        account: Option<String>,
-        overloaded: bool,
-    },
+    ProviderUnreachable { backend: String, overloaded: bool },
 }
 
 impl Outage {
@@ -1362,20 +1355,17 @@ fn outage_now(
         }
         let session = db
             .query_opt(
-                "SELECT s.backend, s.account_id FROM jobs j
+                "SELECT s.backend FROM jobs j
                    JOIN sessions s ON s.id = j.current_session_id WHERE j.id = ?1",
                 (job_id,),
-                |row| Ok((row.text(0)?, row.opt_text(1)?)),
+                |row| row.text(0),
             )
             .await
             .map_err(|error| error.to_string())?;
-        Ok(
-            session.map(|(backend, account)| Outage::ProviderUnreachable {
-                backend,
-                account,
-                overloaded,
-            }),
-        )
+        Ok(session.map(|backend| Outage::ProviderUnreachable {
+            backend,
+            overloaded,
+        }))
     })
 }
 
@@ -1387,7 +1377,6 @@ fn arm_unreachable_provider_hold(
     orch: &crate::orchestrator::Orchestrator,
     owed: &OwedResume,
     backend: &str,
-    account: Option<&str>,
     reason: &str,
     now: i64,
 ) -> Result<(), String> {

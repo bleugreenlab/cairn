@@ -551,3 +551,357 @@ async fn a_replaced_task_message_resumes_the_parked_parent_once() {
         "the task keeps its address across the replacement"
     );
 }
+
+mod restart_park {
+    use super::{count, text, Duration, Orchestrator};
+    use cairn_core::internal::execution::delegation::runtime::resume::resume_stranded_markers;
+    use cairn_core::internal::execution::delegation::runtime::spawn::unstarted_child_tests::{
+        await_successor, boot_recovery, delivered_tool_result, fail_next_parent_resume_prepare,
+        spawn_and_park, stored_tool_result, strand_marker_with_dead_park_claim, successor_count,
+    };
+    use cairn_core::internal::runs::queries::resume_owed_restart_turns;
+
+    async fn await_park_delivery(orch: &Orchestrator) {
+        // The tool result is visible before the detached launch records delivery.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while text(
+                orch,
+                "SELECT CAST(delivered_at AS TEXT) FROM task_parks WHERE id = 'park-cut'",
+            )
+            .await
+            .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the answer is recorded as delivered");
+    }
+
+    /// cairn/9067: a host restart cut this task's turn and its resume gave up.
+    /// The host committed the task's park and died before the detached wake
+    /// told the spawner, so the park stands unreported. The next restart-resume
+    /// pass answers the parked parent from the park, exactly once, and records
+    /// the delivery only after the park's report.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restart_park_whose_wake_was_lost_answers_the_parked_parent_once() {
+        let (orch, child, _requests) = spawn_and_park("restart-park-lost-wake.db").await;
+        orch.db
+            .local
+            .execute_script(format!(
+                "INSERT OR IGNORE INTO sessions(id,job_id,backend,status,sequence,created_at,updated_at)
+                   VALUES('session-cut','{child}','codex','open',1,3,3);
+                 INSERT INTO runs(id,job_id,issue_id,project_id,session_id,status,exit_reason,start_mode,
+                                  created_at,started_at,updated_at)
+                   VALUES('run-cut','{child}','i','p','session-cut','exited','runner_shutdown','fresh',3,3,4);
+                 INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,end_reason,
+                                   created_at,started_at,ended_at,updated_at)
+                   VALUES('turn-cut','session-cut','run-cut','{child}',1,'interrupted','initial',
+                          'host_restart',3,3,4,4);
+                 UPDATE jobs SET status='pending', started_at=3, current_session_id='session-cut',
+                        current_turn_id='turn-cut' WHERE id='{child}';
+                 INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,created_at)
+                   VALUES('given-up-cut','run-cut','session-cut','turn-cut',1,5,
+                          'system:restart_resume_given_up',
+                          '{{\"eventType\":\"system:restart_resume_given_up\",\"raw\":{{\"reason\":\"no executor could place it\",\"attempts\":10,\"permanent\":false}}}}',
+                          5);
+                 INSERT INTO task_parks(id,job_id,turn_id,parked_at,cause,reason)
+                   VALUES('park-cut','{child}','turn-cut',5,'restart_resume_given_up',
+                          'no executor could place it');"
+            ))
+            .await
+            .unwrap();
+        let pass = |now: i64| {
+            let orch = orch.clone();
+            async move {
+                tokio::task::spawn_blocking(move || resume_owed_restart_turns(&orch, now))
+                    .await
+                    .unwrap()
+            }
+        };
+        let told = "SELECT COUNT(*) FROM events WHERE turn_id = 'turn-cut'
+                     AND event_type = 'system:restart_resume_told'";
+
+        pass(1_000).await;
+        await_successor(&orch).await;
+        assert_eq!(successor_count(&orch).await, 1);
+        let delivered = delivered_tool_result(&orch)
+            .await
+            .expect("the park answers the spawning call");
+        assert!(
+            delivered.contains("cut off, and Cairn gave up resuming it")
+                && delivered.contains("no executor could place it"),
+            "{delivered}"
+        );
+        assert!(
+            text(
+                &orch,
+                "SELECT CAST(reported_at AS TEXT) FROM task_parks WHERE id = 'park-cut'"
+            )
+            .await
+            .is_some(),
+            "the park is reported"
+        );
+
+        // The delivery is recorded once the report is seen, and nothing more
+        // reaches the parent.
+        pass(1_030).await;
+        pass(1_060).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(count(&orch, told).await, 1);
+        assert_eq!(successor_count(&orch).await, 1, "told exactly once");
+    }
+
+    /// cairn/9139: a delivery path claimed the park's report and its process
+    /// died before the answer was persisted: `reported_at` is set by another
+    /// process, nothing is delivered, no push, no tool result. The next pass
+    /// releases the dead claim and answers the parked parent exactly once,
+    /// and records the delivery.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_park_claimed_by_a_dead_process_is_answered_once() {
+        let (orch, child, _requests) = spawn_and_park("park-dead-claim.db").await;
+        orch.db
+            .local
+            .execute_script(format!(
+                "INSERT OR IGNORE INTO sessions(id,job_id,backend,status,sequence,created_at,updated_at)
+                   VALUES('session-cut','{child}','codex','open',1,3,3);
+                 INSERT INTO runs(id,job_id,issue_id,project_id,session_id,status,exit_reason,start_mode,
+                                  created_at,started_at,updated_at)
+                   VALUES('run-cut','{child}','i','p','session-cut','exited','runner_shutdown','fresh',3,3,4);
+                 INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,end_reason,
+                                   created_at,started_at,ended_at,updated_at)
+                   VALUES('turn-cut','session-cut','run-cut','{child}',1,'interrupted','initial',
+                          'host_restart',3,3,4,4);
+                 UPDATE jobs SET status='pending', started_at=3, current_session_id='session-cut',
+                        current_turn_id='turn-cut' WHERE id='{child}';
+                 INSERT INTO task_parks(id,job_id,turn_id,parked_at,cause,reason,reported_at,
+                                        report_claimant)
+                   VALUES('park-cut','{child}','turn-cut',5,'restart_resume_given_up',
+                          'no executor could place it',6,'a-process-that-died');"
+            ))
+            .await
+            .unwrap();
+        let sweep = || {
+            let orch = orch.clone();
+            async move { boot_recovery(&orch).await.1 }
+        };
+
+        assert_eq!(sweep().await, 1, "the dead claim's task is woken again");
+        await_successor(&orch).await;
+        assert_eq!(successor_count(&orch).await, 1);
+        let delivered = delivered_tool_result(&orch)
+            .await
+            .expect("the park answers the spawning call");
+        assert!(
+            delivered.contains("cut off, and Cairn gave up resuming it")
+                && delivered.contains("no executor could place it"),
+            "{delivered}"
+        );
+        await_park_delivery(&orch).await;
+
+        assert_eq!(sweep().await, 0, "a delivered park is never answered again");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(successor_count(&orch).await, 1, "exactly one answer");
+    }
+
+    /// cairn/9139: the parked-parent path claimed the parent's resume marker
+    /// and the park's report, then its process died before the tool result or
+    /// the launch, in the same second the next host booted. The marker heads
+    /// the parent, so no claim can be taken again and an owed notice defers to
+    /// it. Boot adopts the marker: the spawning call is answered with the park
+    /// exactly once, the park is recorded delivered, and a second boot finds
+    /// nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resume_marker_a_dead_process_committed_is_answered_once() {
+        let (orch, child, _requests) = spawn_and_park("park-dead-marker.db").await;
+        strand_marker_with_dead_park_claim(&orch, &child).await;
+
+        let (adopted, _) = boot_recovery(&orch).await;
+        assert_eq!(adopted, 1, "the stranded marker is adopted");
+        let delivered = delivered_tool_result(&orch)
+            .await
+            .expect("the park answers the spawning call");
+        assert!(
+            delivered.contains("cut off, and Cairn gave up resuming it")
+                && delivered.contains("no executor could place it"),
+            "{delivered}"
+        );
+        await_park_delivery(&orch).await;
+
+        assert_eq!(
+            boot_recovery(&orch).await,
+            (0, 0),
+            "a delivered answer is never recovered again"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            successor_count(&orch).await,
+            1,
+            "one marker, never re-claimed"
+        );
+        assert_eq!(
+            count(
+                &orch,
+                "SELECT COUNT(*) FROM events WHERE run_id='run-parent' AND event_type='tool_result' \
+                 AND json_extract(data,'$.toolUseId')='tool-write'"
+            )
+            .await,
+            1,
+            "exactly one answer"
+        );
+    }
+    /// A delivery whose preparation fails once (a read error after the marker
+    /// and the park claim) keeps the marker owed and gives the park back. The
+    /// next process sweep adopts it and answers the parent once, with no
+    /// operator message.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_resume_that_fails_to_prepare_once_is_answered_by_the_next_sweep() {
+        let (orch, child, _requests) = spawn_and_park("park-prepare-fails.db").await;
+        strand_marker_with_dead_park_claim(&orch, &child).await;
+        let sweep = || {
+            let orch = orch.clone();
+            async move {
+                tokio::task::spawn_blocking(move || resume_stranded_markers(&orch))
+                    .await
+                    .unwrap()
+            }
+        };
+
+        fail_next_parent_resume_prepare(&orch);
+        assert_eq!(sweep().await, 1, "the marker is attempted");
+        assert!(stored_tool_result(&orch).await.is_none());
+        assert_eq!(
+            text(
+                &orch,
+                "SELECT COALESCE(end_reason, 'owed') FROM turns WHERE id = 'marker-cut'"
+            )
+            .await
+            .as_deref(),
+            Some("owed"),
+            "a failed preparation never retires the marker"
+        );
+        assert!(
+            text(
+                &orch,
+                "SELECT CAST(delivered_at AS TEXT) FROM task_parks WHERE id = 'park-cut'"
+            )
+            .await
+            .is_none(),
+            "nothing is recorded delivered"
+        );
+
+        assert_eq!(sweep().await, 1, "the next sweep adopts it again");
+        let delivered = delivered_tool_result(&orch)
+            .await
+            .expect("the park answers the spawning call");
+        assert!(
+            delivered.contains("cut off, and Cairn gave up resuming it")
+                && delivered.contains("no executor could place it"),
+            "{delivered}"
+        );
+        await_park_delivery(&orch).await;
+        assert_eq!(sweep().await, 0, "nothing is owed once it launched");
+        assert_eq!(
+            count(
+                &orch,
+                "SELECT COUNT(*) FROM events WHERE run_id='run-parent' AND event_type='tool_result' \
+                 AND json_extract(data,'$.toolUseId')='tool-write'"
+            )
+            .await,
+            1,
+            "exactly one answer"
+        );
+    }
+}
+
+mod launch_failure {
+    use super::{count, text};
+    use cairn_core::internal::execution::delegation::runtime::spawn::unstarted_child_tests::{
+        await_successor, delivered_tool_result, exhaust_launch_admission,
+        outlived_spawning_turn_delivers_by_notice, spawn_and_park, successor_count,
+    };
+    use cairn_core::internal::execution::jobs::mark_job_start_failed;
+
+    /// A child that fails before it ever had a run reaches the parent that
+    /// spawned it, with the failure: through the resume of the turn parked on
+    /// it, or, when the provider ended the spawning turn and a later turn
+    /// became the head while the call was still waiting, as a `tasks:` notice
+    /// that wakes the parent onto its real head. The notice comes whether the
+    /// inline budget then ran out or the child settled inside it (cairn/7764).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn start_failure_of_a_never_started_child_reaches_its_parent() {
+        for settles_inside_budget in [false, true] {
+            outlived_spawning_turn_delivers_by_notice(settles_inside_budget).await;
+        }
+
+        // The parent parked on its task.
+        let (orch, child, _requests) = spawn_and_park("unstarted-child-start-failure.db").await;
+        assert_eq!(
+            count(
+                &orch,
+                &format!("SELECT COUNT(*) FROM runs WHERE job_id = '{child}'")
+            )
+            .await,
+            0,
+            "the child never had a run"
+        );
+
+        mark_job_start_failed(
+            &orch,
+            &orch.db.local,
+            &child,
+            "branch preparation failed: store unavailable",
+            true,
+        )
+        .await;
+
+        await_successor(&orch).await;
+        assert_eq!(successor_count(&orch).await, 1);
+        let delivered = delivered_tool_result(&orch)
+            .await
+            .expect("the wake delivers the failure to the spawning call");
+        assert!(delivered.contains("failed"), "{delivered}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_launch_refused_through_every_attempt_fails_and_answers_the_parent() {
+        let (orch, child, _requests) = spawn_and_park("refused-admission-exhausted.db").await;
+        exhaust_launch_admission(&orch, &child);
+
+        await_successor(&orch).await;
+        assert_eq!(successor_count(&orch).await, 1);
+        let delivered = delivered_tool_result(&orch)
+            .await
+            .expect("the wake delivers the failure to the spawning call");
+        assert!(delivered.contains("failed"), "{delivered}");
+        assert_eq!(
+            text(
+                &orch,
+                &format!("SELECT status FROM jobs WHERE id = '{child}'")
+            )
+            .await
+            .as_deref(),
+            Some("failed")
+        );
+        let reason = text(
+            &orch,
+            &format!("SELECT error_message FROM runs WHERE job_id = '{child}'"),
+        )
+        .await
+        .unwrap_or_default();
+        assert!(
+            reason.contains("its launch was never admitted: 1 attempts were refused")
+                && reason.contains("this launch waited 30 s"),
+            "{reason}"
+        );
+        // cairn/6099 comment 1: the parent is told that reason, as Cairn's
+        // failure rather than the task's.
+        assert!(
+            delivered.contains("infrastructure failure, not a failure of the task's own work")
+                && delivered.contains("its launch was never admitted: 1 attempts were refused")
+                && delivered.contains("Read it at cairn://p/prj/7/1/builder/task/"),
+            "{delivered}"
+        );
+        assert!(orch.launch_admission_waits.get(&child).is_none());
+    }
+}

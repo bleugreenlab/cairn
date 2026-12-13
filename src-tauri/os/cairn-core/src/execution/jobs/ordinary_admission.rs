@@ -4525,7 +4525,16 @@ mod tests {
         orch.db
             .local
             .execute(
-                "UPDATE runs SET status='exited', exited_at=2, updated_at=2 WHERE id=?1",
+                "UPDATE runs SET status='crashed', exit_reason='crash', exited_at=2, updated_at=2 WHERE id=?1",
+                [rival],
+            )
+            .await
+            .unwrap();
+        orch.db
+            .local
+            .execute(
+                "UPDATE turns SET state='interrupted', end_reason='crash', ended_at=2, updated_at=2
+                   WHERE run_id=?1 AND state='running'",
                 [rival],
             )
             .await
@@ -4533,7 +4542,7 @@ mod tests {
         assert_eq!(
             derived().await,
             crate::models::JobStatus::Pending,
-            "with its live run gone the job rests resumable; a failed turn would read failed"
+            "with the rival gone and any served turn cut, the job rests resumable"
         );
     }
 
