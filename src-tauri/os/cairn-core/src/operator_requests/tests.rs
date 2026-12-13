@@ -3747,7 +3747,7 @@ mod raw_act_recovery {
         started_on("exec-1").await
     }
 
-    /// An accepted act for `executor`, sent to it and still running there.
+    /// An accepted act sent to `executor` and not yet settled.
     async fn started_on(executor: &str) -> (Orchestrator, OperatorRequest, String) {
         let orch = fixture().await;
         let mut act = act();
@@ -3820,7 +3820,13 @@ mod raw_act_recovery {
 
     /// The machine's snapshot holding `attempt` granted and, beside it, the
     /// preparation or execution `entry` (JSON under `key`).
-    fn account_with(orch: &Orchestrator, attempt: &str, key: &str, entry: serde_json::Value) {
+    fn account_with(
+        orch: &Orchestrator,
+        executor: &str,
+        attempt: &str,
+        key: &str,
+        entry: serde_json::Value,
+    ) {
         let mut snapshot = serde_json::to_value(FleetSnapshot::default()).unwrap();
         snapshot[key] = serde_json::json!([entry]);
         let mut snapshot: FleetSnapshot = serde_json::from_value(snapshot).unwrap();
@@ -3828,7 +3834,22 @@ mod raw_act_recovery {
             request_id: format!("fenced_command:{attempt}"),
             attempt_id: attempt.into(),
         });
-        post_snapshot(orch, "exec-1", snapshot);
+        post_snapshot(orch, executor, snapshot);
+    }
+
+    const REPORTED_START_MS: i64 = 1_000;
+
+    fn account_running_on(orch: &Orchestrator, executor: &str, attempt: &str) {
+        account_with(
+            orch,
+            executor,
+            attempt,
+            "executingRequests",
+            serde_json::json!({
+                "requestId": format!("fenced_command:{attempt}"), "attemptId": attempt,
+                "startedAtUnixMs": REPORTED_START_MS, "processIds": [1],
+            }),
+        );
     }
 
     fn post_snapshot(orch: &Orchestrator, executor: &str, snapshot: FleetSnapshot) {
@@ -3915,6 +3936,7 @@ mod raw_act_recovery {
                 // The machine holds it back to run alone: still not started.
                 account_with(
                     &orch,
+                    "exec-1",
                     attempt,
                     "preparingRequests",
                     serde_json::json!({
@@ -3930,18 +3952,10 @@ mod raw_act_recovery {
                     .unwrap()
                     .starts_with("not started;"));
                 // Its command spawned: running since the machine's own start.
-                account_with(
-                    &orch,
-                    attempt,
-                    "executingRequests",
-                    serde_json::json!({
-                        "requestId": request_id, "attemptId": attempt,
-                        "startedAtUnixMs": 1_000, "processIds": [1],
-                    }),
-                );
+                account_running_on(&orch, "exec-1", attempt);
                 let execution = orch.fleet.operator_act_state(attempt).unwrap();
                 assert_eq!(execution["state"], "running", "{execution}");
-                assert_eq!(execution["since_ms"], 1_000);
+                assert_eq!(execution["since_ms"], REPORTED_START_MS);
             }
             complete(&orch, attempt);
         }
@@ -4029,12 +4043,11 @@ mod raw_act_recovery {
         let (orch, consumer) = restart(orch).await;
         consumer.recover(&orch).await.unwrap();
         let _executor = orch.fleet.attach_unreported_machine_for_test(HERE);
-        account_on(&orch, HERE, Some(&attempt));
+        account_running_on(&orch, HERE, &attempt);
         consumer.recover(&orch).await.unwrap();
-        assert_eq!(
-            orch.fleet.operator_act_state(&attempt).unwrap()["state"],
-            "running"
-        );
+        let execution = orch.fleet.operator_act_state(&attempt).unwrap();
+        assert_eq!(execution["state"], "running", "{execution}");
+        assert_eq!(execution["since_ms"], REPORTED_START_MS);
 
         let rebuild = fixture_on(orch.clone());
         let (_, id) = launched(&rebuild).await;
