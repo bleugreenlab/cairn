@@ -651,6 +651,12 @@ pub struct FencedCommandFacts {
     /// card and the filing reply print. Absent when it shares the machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alone: Option<FencedCommandAlone>,
+    /// The `cairn://` read that covers this command (Cairn's logs, or this
+    /// project's pull requests), when one does: the filing reply names it, and
+    /// the harness measure counts requests that carry it. Derived from the
+    /// frozen command, and never printed on the card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_alternative: Option<String>,
 }
 
 /// Why a run request's command will hold its machine alone while it runs.

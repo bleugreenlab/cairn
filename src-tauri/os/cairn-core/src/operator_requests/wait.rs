@@ -106,14 +106,16 @@ fn all_adjustments(filed: &FiledOperatorRequest, parsed: &[Adjustment]) -> Vec<A
 /// The applied-change summary for a filing, waiting or not, with each
 /// adjustment its payload was read with on the lines after it.
 pub fn filed_summary(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -> String {
-    cairn_common::adjustment::with_summary(
-        format!(
-            "{} operator request {}",
-            if filed.created { "Filed" } else { "Joined" },
-            filed.request.uri
-        ),
-        &all_adjustments(filed, adjustments),
-    )
+    let mut summary = format!(
+        "{} operator request {}",
+        if filed.created { "Filed" } else { "Joined" },
+        filed.request.uri
+    );
+    if let Some(line) = super::fenced_command::read_alternative::reply_line(&filed.request) {
+        summary.push('\n');
+        summary.push_str(&line);
+    }
+    cairn_common::adjustment::with_summary(summary, &all_adjustments(filed, adjustments))
 }
 
 /// What a filing that does not wait answers with: the request's address, kind
@@ -220,10 +222,12 @@ pub fn filed_reply(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -> 
         ),
         _ => format!("it has already settled; read {uri} for its outcome."),
     };
-    let text = cairn_common::adjustment::with_summary(
-        format!("{head}: {body}"),
-        &all_adjustments(filed, adjustments),
-    );
+    let mut text = format!("{head}: {body}");
+    if let Some(line) = super::fenced_command::read_alternative::reply_line(request) {
+        text.push('\n');
+        text.push_str(&line);
+    }
+    let text = cairn_common::adjustment::with_summary(text, &all_adjustments(filed, adjustments));
     let mut data = request_data(request);
     data["joined"] = Value::Bool(!filed.created);
     (text, data)

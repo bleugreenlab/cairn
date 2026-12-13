@@ -3872,6 +3872,23 @@ impl Orchestrator {
         cairn_common::task::spawn(async move { orch.run_delegated_packet_backfill().await });
     }
 
+    /// Fill `merge_requests.changed_files` for pull requests merged before
+    /// refresh recorded it, on its own task (cairn/9089). Gated by
+    /// `merge_request_changed_files_backfill_state`, so once it has finished
+    /// every later start pays one read.
+    pub fn spawn_changed_files_backfill(&self) {
+        let db = self.db.local.clone();
+        cairn_common::task::spawn(async move {
+            match crate::pr_data::changed_files_backfill::run_changed_files_backfill(&db).await {
+                Ok(report) if report.filled > 0 || report.unreadable > 0 => {
+                    log::info!("changed-files backfill: {report:?}");
+                }
+                Ok(_) => {}
+                Err(error) => log::warn!("{error}"),
+            }
+        });
+    }
+
     /// Drop plain passes from `check_result_cache` results earlier builds
     /// stored (cairn/7748), resuming wherever the last start stopped. Gated by
     /// `cached_result_slimming_state`, so once the walk has finished every

@@ -176,6 +176,7 @@ resource_samples! {
         request_id: "req-1".to_string(),
     } => Parser,
     ProjectPreviews { project: project() } => Parser,
+    ProjectPullRequests { project: project() } => Parser,
     ProjectMetrics { project: project() } => Parser,
     ProjectMetric { project: project(), name: "execution.queue-wait-p95".to_string() } => Parser,
     ProjectSymbols { project: project(), symbol: Some("build_widget".to_string()) } => Parser,

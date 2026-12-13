@@ -512,6 +512,42 @@ pub(crate) const PROJECT_MESSAGES_CONTRACT: ResourceContract =
         }],
     };
 
+pub(crate) const PROJECT_PULL_REQUESTS_CONTRACT: ResourceContract = ResourceContract {
+    kind: ResourceKind::ProjectPullRequests,
+    uri_template: "cairn://p/{project}/pull-requests",
+    name: "Project pull requests",
+    description: "The project's pull requests as Cairn records them, newest opened first: one row each with its number, state, opened and resolved times (UTC), changed files, additions and deletions, issue and title. These are the pull requests Cairn opened or bound for the project, read from its own ledger, never from GitHub at read time. State is Cairn's record, so a pull request Cairn merged reads merged although GitHub reports it closed. Changed files is GitHub's count while open and the merge commit's file count once merged; — where neither is known. For another repository's pull requests, or anything this listing does not carry, use a run with GitHub access.",
+    read_projections: &[
+        ProjectionSpec {
+            key: "state",
+            values: "open | merged | closed | all (default all), as Cairn recorded it",
+        },
+        ProjectionSpec {
+            key: "since",
+            values: "opened at or after: epoch seconds, YYYY-MM-DD (a local day), or RFC 3339 (inclusive)",
+        },
+        ProjectionSpec {
+            key: "until",
+            values: "opened at or before: epoch seconds, YYYY-MM-DD (a local day), or RFC 3339 (inclusive)",
+        },
+        ProjectionSpec {
+            key: "offset",
+            values: "N pull requests skipped, newest first; -N reads the oldest N (a page's footer names the next page)",
+        },
+        ProjectionSpec {
+            key: "limit",
+            values: "N (default 50, at most 1000)",
+        },
+        ProjectionSpec {
+            key: "format",
+            values: "json: an array of {number, url, state, githubState, openedAt, mergedAt, closedAt, changedFiles, additions, deletions, issue, title, sourceBranch, targetBranch} (absent = Markdown)",
+        },
+    ],
+    related: NO_RELATED,
+    cross_actions: NO_CROSS_ACTIONS,
+    mutations: NO_MUTATIONS,
+};
+
 pub(crate) const PROJECT_TERMINAL_CONTRACT: ResourceContract =
     ResourceContract {
         kind: ResourceKind::ProjectTerminal,

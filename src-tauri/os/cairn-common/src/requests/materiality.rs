@@ -94,6 +94,7 @@ pub enum FactField {
     ExecutorOs,
     Consequence,
     ScratchHead,
+    ReadAlternative,
     // lift_drain
     DrainTarget,
     DrainGeneration,
@@ -137,7 +138,7 @@ pub enum FactField {
 
 impl FactField {
     /// Every field, in declaration order.
-    pub const ALL: [FactField; 51] = [
+    pub const ALL: [FactField; 52] = [
         FactField::Availability,
         FactField::UnknownField,
         FactField::Requesters,
@@ -155,6 +156,7 @@ impl FactField {
         FactField::ExecutorOs,
         FactField::Consequence,
         FactField::ScratchHead,
+        FactField::ReadAlternative,
         FactField::DrainTarget,
         FactField::DrainGeneration,
         FactField::DrainOwners,
@@ -234,6 +236,9 @@ impl FactField {
             // accepted values to stand.
             ConnectionGeneration | ExecutorBuild | BootGeneration | FloorFingerprint
             | FloorMeasuredAt | ScratchHead => Class::Immaterial,
+            // A pointer to a read, derived from the frozen command; the card
+            // never prints it and the operator never accepts it.
+            ReadAlternative => Class::Immaterial,
             Requesters
             | DrainMachineRevision
             | DrainOwnerGenerations
@@ -265,6 +270,7 @@ impl FactField {
             ExecutorOs => "machine OS",
             Consequence => "consequence",
             ScratchHead => "$TMPDIR contents",
+            ReadAlternative => "the read that covers this command",
             DrainTarget => "the machine being lifted",
             DrainGeneration => "the operator drain",
             DrainOwners => "other drain owners",
@@ -763,8 +769,9 @@ fn frozen_act<W: Walk>(w: &mut W, shown: &FencedCommandAct, current: &FencedComm
 
 /// The document keys [`FencedCommandFacts`] reads, by level. Serde drops any
 /// other key silently, so [`unruled_keys`] names it instead.
-const FENCED_DOCUMENT_KEYS: [&str; 11] = [
+const FENCED_DOCUMENT_KEYS: [&str; 12] = [
     "alone",
+    "readAlternative",
     "executor",
     "commit",
     "cwd",
@@ -819,6 +826,7 @@ fn fenced_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
         consequence,
         declaration,
         alone,
+        read_alternative,
     } = &shown_card;
     let now = &current_card;
     let FencedCommandExecutorFacts {
@@ -916,6 +924,12 @@ fn fenced_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
     // Derived from the frozen command, the machine's name and the timeout,
     // so it can only move with them: printed, like the consequence.
     w.typed(FactField::Consequence, "document.alone", alone, &now.alone);
+    w.typed(
+        FactField::ReadAlternative,
+        "document.readAlternative",
+        read_alternative,
+        &now.read_alternative,
+    );
     w.typed(
         FactField::FrozenAct,
         "document.declaration",
@@ -1689,6 +1703,7 @@ mod tests {
             | ExecutorOs
             | Consequence
             | ScratchHead
+            | ReadAlternative
             | DrainTarget
             | DrainGeneration
             | DrainOwners
@@ -1724,6 +1739,26 @@ mod tests {
             | ContributionReview
             | ThreadAct => ordinal(field) < FactField::ALL.len(),
         }
+    }
+
+    /// The covered read is shown to the filer, never to the operator, so its
+    /// appearing or changing neither republishes the card nor asks again.
+    #[test]
+    fn a_read_alternative_never_republishes_or_reasks() {
+        let shown = fenced(1, "refused", "studio", None);
+        let mut current = shown.clone();
+        current.document["readAlternative"] = json!("cairn://logs?process=orch");
+        let changes = run(RequestKind::FencedCommand, &shown, &current);
+        assert!(!changes.is_empty(), "the difference is seen");
+        assert!(
+            changes
+                .iter()
+                .all(|change| change.field == FactField::ReadAlternative
+                    && change.class == Class::Immaterial),
+            "{changes:?}"
+        );
+        assert!(!needs_republish(&changes));
+        assert!(!needs_reask(&changes));
     }
 
     #[test]

@@ -143,6 +143,7 @@ pub fn paging(kind: ResourceKind) -> Paging {
         | K::ThreadDb
         | K::ThreadDbTable
         | K::ProjectIssues
+        | K::ProjectPullRequests
         | K::ProjectCheckResults
         | K::ProjectVcsLog
         | K::ProjectVcsBlame

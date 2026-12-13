@@ -384,8 +384,10 @@ pub struct PullRequest {
     pub(crate) mergeable_state: Option<String>,
     pub(crate) additions: i32,
     pub(crate) deletions: i32,
-    /// How many files GitHub counts in the pull request. Recorded beside
-    /// `additions` and `deletions` as a cross-check on the store's own count.
+    /// How many files GitHub counts in the pull request. `merge_requests`
+    /// holds this while GitHub is fetched, and the merge commit's own count
+    /// against its first parent for pull requests merged before it was
+    /// (`pr_data::changed_files_backfill`).
     #[serde(default)]
     pub(crate) changed_files: Option<i64>,
     pub(crate) merged: bool,

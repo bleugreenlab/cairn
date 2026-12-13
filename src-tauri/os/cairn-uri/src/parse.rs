@@ -678,6 +678,11 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         [PROJECT_SCOPE, project, "previews"] => Some(CairnResource::ProjectPreviews {
             project: canonical_project(project),
         }),
+        // Must precede the thread arm below: a literal `pull-requests` segment
+        // names the project's pull-request listing, not a thread of that name.
+        [PROJECT_SCOPE, project, "pull-requests"] => Some(CairnResource::ProjectPullRequests {
+            project: canonical_project(project),
+        }),
         // Must precede the thread arm below: a literal `metrics` segment names
         // the project's metrics collection, not a thread of that name. A
         // metric name is one opaque segment; its dots are not path structure.

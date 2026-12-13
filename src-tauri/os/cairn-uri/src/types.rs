@@ -1082,6 +1082,11 @@ pub enum CairnResource {
     ProjectPreviews {
         project: String,
     },
+    /// The project's pull requests as Cairn's `merge_requests` ledger records
+    /// them, newest opened first.
+    ProjectPullRequests {
+        project: String,
+    },
     /// The project's metrics: named, owned numbers Cairn reads on a schedule.
     ProjectMetrics {
         project: String,
@@ -1701,6 +1706,7 @@ impl CairnResource {
             Self::ProjectBrowser { .. } => ResourceKind::ProjectBrowser,
             Self::ProjectBrowserNetworkRequest { .. } => ResourceKind::ProjectBrowserNetworkRequest,
             Self::ProjectPreviews { .. } => ResourceKind::ProjectPreviews,
+            Self::ProjectPullRequests { .. } => ResourceKind::ProjectPullRequests,
             Self::IssuePreview { .. } => ResourceKind::IssuePreview,
             Self::NodePreview { .. } => ResourceKind::NodePreview,
             Self::ProjectMetrics { .. } => ResourceKind::ProjectMetrics,

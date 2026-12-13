@@ -63,7 +63,7 @@ use cairn_core::internal::mcp::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_platform::stack::off_frame;
 use cairn_uri::{parse_uri, CairnResource};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// The query keys an executors read accepts beside `format`, and whether it
 /// asked for the typed JSON projection (`format=json`) rather than Markdown.
@@ -1299,239 +1299,6 @@ fn render_sql_json_lines(
     lines.join("\n")
 }
 
-// ============================================================================
-// cairn://logs — read-only projection of the app's JSONL log entries
-// ============================================================================
-
-/// The model-facing tail window of a daily log file. Code reads start at the
-/// beginning; the shared view applies any line window the caller requested.
-const LOGS_TAIL_MAX_BYTES: u64 = 4 * 1024 * 1024;
-
-/// The model-facing entry window within the byte tail. Code reads retain all
-/// entries before the shared view applies the caller's explicit window.
-const LOGS_MAX_ENTRIES: usize = 2_000;
-
-/// Map the `process` selector to the log file prefixes written by
-/// `cairn_common::logging` (`ProcessTag::prefix`). The `mcp` source keeps the
-/// older `cairn-mcp` prefix readable after the binary was renamed to `cairn-cmd`.
-fn logs_process_prefixes(process: &str) -> Option<&'static [&'static str]> {
-    match process {
-        "app" => Some(&["cairn-app"]),
-        "mcp" => Some(&["cairn-cmd", "cairn-mcp"]),
-        "server" => Some(&["cairn-server"]),
-        _ => None,
-    }
-}
-
-fn date_from_log_filename(name: &str) -> Option<&str> {
-    name.strip_suffix(".jsonl")?
-        .rsplit_once('.')
-        .map(|(_, date)| date)
-}
-
-/// Resolve log files for `prefixes`, optionally pinned to `date` (`YYYY-MM-DD`).
-/// Without a date, all files for the newest available date in the selected
-/// source are returned so same-day `cairn-mcp` and `cairn-cmd` logs remain visible
-/// across an upgrade.
-fn resolve_log_files(dir: &Path, prefixes: &[&str], date: Option<&str>) -> Vec<PathBuf> {
-    let mut matches: Vec<(String, PathBuf)> = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !name.ends_with(".jsonl") || !prefixes.iter().any(|prefix| name.starts_with(prefix)) {
-            continue;
-        }
-        let Some(entry_date) = date_from_log_filename(&name) else {
-            continue;
-        };
-        if date.is_some_and(|date| date != entry_date) {
-            continue;
-        }
-        matches.push((entry_date.to_string(), entry.path()));
-    }
-
-    if date.is_none() {
-        let Some(newest_date) = matches.iter().map(|(date, _)| date.clone()).max() else {
-            return Vec::new();
-        };
-        matches.retain(|(entry_date, _)| entry_date == &newest_date);
-    }
-    matches.sort_by(|(_, a), (_, b)| a.cmp(b));
-    matches.into_iter().map(|(_, path)| path).collect()
-}
-
-/// Read a daily log whole for code, or for a model up to [`LOGS_MAX_ENTRIES`]
-/// trailing lines bounded to the last [`LOGS_TAIL_MAX_BYTES`], and whether
-/// earlier lines were left unread. A mid-file seek can land inside a line, so
-/// the first (possibly partial) line of a seeked read is dropped.
-fn read_log_tail_lines(path: &Path, limits: ReadLimits) -> std::io::Result<(Vec<String>, bool)> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path)?;
-    let size = file.metadata()?.len();
-    let start = if limits == ReadLimits::Paged {
-        size.saturating_sub(LOGS_TAIL_MAX_BYTES)
-    } else {
-        0
-    };
-    file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    let text = String::from_utf8_lossy(&bytes);
-    let mut lines: Vec<&str> = text.lines().collect();
-    if start > 0 && !lines.is_empty() {
-        lines.remove(0);
-    }
-    let take_from = if limits == ReadLimits::Paged {
-        lines.len().saturating_sub(LOGS_MAX_ENTRIES)
-    } else {
-        0
-    };
-    Ok((
-        lines[take_from..].iter().map(|s| s.to_string()).collect(),
-        start > 0 || take_from > 0,
-    ))
-}
-
-/// Escape control characters so each rendered entry stays a single greppable
-/// line (the universal grep path treats one entry as one line).
-fn escape_log_text(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('\r', "\\r")
-        .replace('\n', "\\n")
-}
-
-/// Render a non-string structured field value compactly for `key=value` tails.
-fn log_field_value(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
-}
-
-/// Render one JSONL log line as a single plain text line:
-/// `TIMESTAMP LEVEL target: message [key=value ...]`. Returns `None` for blank
-/// or unparseable lines. Extra structured fields beyond `message` are appended
-/// in sorted-key order for determinism.
-fn render_log_entry(line: &str) -> Option<String> {
-    let line = line.trim();
-    if line.is_empty() {
-        return None;
-    }
-    let value: serde_json::Value = serde_json::from_str(line).ok()?;
-    let timestamp = value
-        .get("timestamp")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let level = value
-        .get("level")
-        .and_then(|v| v.as_str())
-        .unwrap_or("INFO");
-    let target = value.get("target").and_then(|v| v.as_str()).unwrap_or("");
-    let fields = value.get("fields");
-    let message = fields
-        .and_then(|f| f.get("message"))
-        .and_then(|m| m.as_str())
-        .unwrap_or("");
-
-    let mut rendered = format!(
-        "{timestamp} {level:<5} {target}: {}",
-        escape_log_text(message)
-    );
-
-    if let Some(serde_json::Value::Object(map)) = fields {
-        let mut extras: Vec<(&String, &serde_json::Value)> = map
-            .iter()
-            .filter(|(key, _)| key.as_str() != "message")
-            .collect();
-        extras.sort_by(|a, b| a.0.cmp(b.0));
-        for (key, val) in extras {
-            rendered.push(' ');
-            rendered.push_str(key);
-            rendered.push('=');
-            rendered.push_str(&escape_log_text(&log_field_value(val)));
-        }
-    }
-    Some(rendered)
-}
-
-/// Body producer for `cairn://logs`: validate the `process`/`date` selectors,
-/// resolve the daily file under `dir`, and render its recent entries as plain
-/// lines (most recent last). `offset`/`limit`/grep are consumed by the shared
-/// view layer before this is called, so only `process`/`date` reach here.
-fn logs_resource_body(
-    dir: &Path,
-    params: &[QueryParam],
-    limits: ReadLimits,
-) -> Result<String, String> {
-    for param in params {
-        if param.key != "process" && param.key != "date" {
-            return Err(format!(
-                "Unsupported query parameter '{}' for cairn://logs (supported: process, date)",
-                param.key
-            ));
-        }
-    }
-
-    let process = find_query_value(params, "process").unwrap_or("app");
-    let prefixes = match logs_process_prefixes(process) {
-        Some(prefixes) => prefixes,
-        None => {
-            return Err(format!(
-                "Unknown process '{process}' for cairn://logs (expected app, mcp, or server)"
-            ))
-        }
-    };
-    let date = find_query_value(params, "date");
-
-    // No log files is an empty log, said in words, not a failed read.
-    if !dir.exists() {
-        return Ok(format!(
-            "No log files found: {} does not exist",
-            dir.display()
-        ));
-    }
-
-    let paths = resolve_log_files(dir, prefixes, date);
-    if paths.is_empty() {
-        return Ok(match date {
-            Some(date) => format!("No {process} log file for {date} in {}", dir.display()),
-            None => format!("No {process} log files in {}", dir.display()),
-        });
-    }
-
-    let mut rendered = Vec::new();
-    for path in &paths {
-        let (lines, earlier_unread) = match read_log_tail_lines(path, limits) {
-            Ok(read) => read,
-            Err(error) => return Err(format!("Failed to read {}: {error}", path.display())),
-        };
-        // The read pages within the tail it took; say so where a reader
-        // starting at the top would otherwise take this for the file's start.
-        if earlier_unread {
-            rendered.push(format!(
-                "(earlier entries of {} are not shown: a read takes at most the last {LOGS_MAX_ENTRIES} entries within the file's final {} MiB; read the file itself for the rest)",
-                path.display(),
-                LOGS_TAIL_MAX_BYTES / (1024 * 1024)
-            ));
-        }
-        rendered.extend(lines.iter().filter_map(|line| render_log_entry(line)));
-    }
-
-    if rendered.is_empty() {
-        let file_list = paths
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        Ok(format!("(no log entries in {file_list})"))
-    } else {
-        Ok(rendered.join("\n"))
-    }
-}
-
 /// Grep-family params consumed by the universal grep stage before the body is
 /// rendered. `glob` is deliberately excluded: it is `/changed`'s own pushdown
 /// filter, applied by the renderer before grep, and is rejected on every other
@@ -2046,6 +1813,18 @@ pub async fn produce_cairn_resource(
                     value: GREP_RECORD_RENDER_LIMIT.to_string(),
                 });
             }
+            // A log grep streams the window's scrubbed entries; a day's log is
+            // too large to render as one body first.
+            if let Some(found) = off_frame(|| {
+                super::logs::grep_logs(orch, request, &resource, &split.params, &payload)
+            })
+            .await
+            {
+                return match found {
+                    Ok(window) => RenderedResource::grep(window, affordance),
+                    Err(error) => RenderedResource::failed(error, affordance),
+                };
+            }
             if let Some(found) =
                 off_frame(|| grep_chat_transcript(orch, &resource, &body_params, &payload)).await
             {
@@ -2535,6 +2314,10 @@ async fn produce_record_page(
             let db = orch.db.for_project(project).await;
             super::tenets::collection_page(&db, project, params, limits).await
         }
+        CairnResource::ProjectPullRequests { project } => {
+            let db = orch.db.for_project(project).await;
+            super::pull_requests::list_page(&db, project, params, limits).await
+        }
         CairnResource::ProjectMessages { project } => {
             let db = orch.db.for_project(project).await;
             super::messages::project_messages_page(orch, &db, project, params, limits).await
@@ -2994,11 +2777,9 @@ async fn render_resource_body(
                 .into_body()
         }).await?,
         CairnResource::DevPid => off_frame(|| async move {produce_dev_pid_resource(&params, None).await.into_body()}).await?,
-        CairnResource::Logs => logs_resource_body(
-            &cairn_common::paths::cairn_log_dir(),
-            &params,
-            ReadLimits::for_request(request),
-        )?,
+        CairnResource::Logs => off_frame(|| async move {
+            super::logs::read_logs_body(orch, request, &params).await
+        }).await?,
         CairnResource::Channels => off_frame(|| async move {crate::channels::render_channels(orch, request, &params).await}).await?,
         CairnResource::ChannelsProvider { provider } => off_frame(|| async move {
             crate::channels::render_provider(
@@ -4235,6 +4016,12 @@ async fn render_resource_body(
         }
         CairnResource::ProjectPreviews { project } => off_frame(|| async move {
             super::previews::read_project_previews(orch, &project, &params).await
+        })
+        .await?,
+        CairnResource::ProjectPullRequests { project } => off_frame(|| async move {
+            super::pull_requests::list_page(db, &project, &params, ReadLimits::for_request(request))
+                .await
+                .map(|page| page.body)
         })
         .await?,
         CairnResource::ProjectMetrics { project } => off_frame(|| async move {
@@ -7345,128 +7132,6 @@ line2', X'0001020AFF', 2.5),
         assert_eq!(page_lines[0]["limit"], 1);
         assert_eq!(page_lines[0]["hasMore"], true);
         assert_eq!(page_lines[1]["values"], serde_json::json!([2]));
-    }
-
-    // =========================================================================
-    // cairn://logs
-    // =========================================================================
-
-    fn log_line(timestamp: &str, level: &str, target: &str, message: &str) -> String {
-        format!(
-            r#"{{"timestamp":"{timestamp}","level":"{level}","target":"{target}","fields":{{"message":"{message}"}}}}"#
-        )
-    }
-
-    fn write_log_file(dir: &Path, name: &str, lines: &[String]) {
-        let mut body = lines.join("\n");
-        body.push('\n');
-        std::fs::write(dir.join(name), body).unwrap();
-    }
-
-    #[test]
-    fn render_log_entry_appends_extra_fields_sorted_and_escapes_newlines() {
-        let line = r#"{"timestamp":"t","level":"INFO","target":"x","fields":{"message":"line1\nline2","zeta":"z","alpha":1}}"#;
-        let rendered = render_log_entry(line).unwrap();
-        // Single physical line: the embedded newline was escaped.
-        assert_eq!(rendered.lines().count(), 1);
-    }
-
-    #[test]
-    fn render_log_entry_skips_blank_and_invalid_lines() {
-        assert!(render_log_entry("not json").is_none());
-    }
-
-    #[test]
-    fn logs_resource_body_renders_recent_entries_most_recent_last() {
-        let dir = tempfile::tempdir().unwrap();
-        write_log_file(
-            dir.path(),
-            "cairn-app.2026-06-13.jsonl",
-            &[
-                log_line("2026-06-13T01:00:00Z", "INFO", "x", "first"),
-                log_line("2026-06-13T02:00:00Z", "ERROR", "x", "second"),
-            ],
-        );
-        let body = logs_resource_body(dir.path(), &[], ReadLimits::Paged).unwrap();
-        let lines: Vec<&str> = body.lines().collect();
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].contains("first"));
-        assert!(lines[1].contains("second"));
-
-        // A model's read takes the file's tail and says that its start is not
-        // shown, rather than passing the tail off as the whole day; a read from
-        // code takes the whole file.
-        let long: Vec<String> = (0..=LOGS_MAX_ENTRIES)
-            .map(|i| log_line("t", "INFO", "x", &format!("entry {i}")))
-            .collect();
-        write_log_file(dir.path(), "cairn-app.2026-06-13.jsonl", &long);
-        let body = logs_resource_body(dir.path(), &[], ReadLimits::Paged).unwrap();
-        let lines: Vec<&str> = body.lines().collect();
-        assert_eq!(lines.len(), LOGS_MAX_ENTRIES + 1);
-        assert!(
-            lines[0].starts_with("(earlier entries of ") && lines[0].contains("last 2000 entries"),
-            "{}",
-            lines[0]
-        );
-        assert!(lines[1].ends_with("entry 1"), "{}", lines[1]);
-        let whole = logs_resource_body(dir.path(), &[], ReadLimits::Whole).unwrap();
-        assert_eq!(whole.lines().count(), LOGS_MAX_ENTRIES + 1);
-        assert!(
-            whole.lines().next().unwrap().ends_with("entry 0"),
-            "{whole}"
-        );
-        assert!(!whole.contains("(earlier entries of "), "{whole}");
-    }
-
-    #[test]
-    fn logs_resource_body_process_selector_picks_file_family() {
-        let dir = tempfile::tempdir().unwrap();
-        write_log_file(
-            dir.path(),
-            "cairn-app.2026-06-13.jsonl",
-            &[log_line("t", "INFO", "x", "app-entry")],
-        );
-        write_log_file(
-            dir.path(),
-            "cairn-cmd.2026-06-13.jsonl",
-            &[log_line("t", "INFO", "x", "mcp-entry")],
-        );
-        write_log_file(
-            dir.path(),
-            "cairn-mcp.2026-06-13.jsonl",
-            &[log_line("t", "INFO", "x", "old-mcp-entry")],
-        );
-
-        let app =
-            logs_resource_body(dir.path(), &db_params("process=app"), ReadLimits::Paged).unwrap();
-        assert!(app.contains("app-entry") && !app.contains("mcp-entry"));
-
-        let mcp =
-            logs_resource_body(dir.path(), &db_params("process=mcp"), ReadLimits::Paged).unwrap();
-        assert!(mcp.contains("mcp-entry") && mcp.contains("old-mcp-entry"));
-        assert!(!mcp.contains("app-entry"));
-    }
-
-    #[test]
-    fn logs_resource_body_defaults_to_newest_file() {
-        let dir = tempfile::tempdir().unwrap();
-        write_log_file(
-            dir.path(),
-            "cairn-app.2026-06-12.jsonl",
-            &[log_line("t", "INFO", "x", "older")],
-        );
-        write_log_file(
-            dir.path(),
-            "cairn-app.2026-06-13.jsonl",
-            &[log_line("t", "INFO", "x", "newer")],
-        );
-        let body = logs_resource_body(dir.path(), &[], ReadLimits::Paged).unwrap();
-        assert!(body.contains("newer") && !body.contains("older"));
-
-        let pinned =
-            logs_resource_body(dir.path(), &db_params("date=2026-06-12"), ReadLimits::Paged)
-                .unwrap();
-        assert!(pinned.contains("older") && !pinned.contains("newer"));
     }
 
     /// End-to-end: reading a thread descendant through the real read router

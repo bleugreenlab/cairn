@@ -882,6 +882,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     ),
     keep("delegated_packet_backfill_state", MARKER),
     keep("cached_result_slimming_state", MARKER),
+    keep("merge_request_changed_files_backfill_state", MARKER),
     keep("skill_prompt_sharing_state", MARKER),
     keep("check_pass_backlog_state", MARKER),
     keep("attention_push_retirement_backfill", MARKER),

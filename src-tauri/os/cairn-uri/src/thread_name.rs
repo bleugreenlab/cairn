@@ -26,6 +26,7 @@ pub const RESERVED_PROJECT_SEGMENTS: &[&str] = &[
     "pages",
     "previews",
     "publish",
+    "pull-requests",
     "queue",
     "recipes",
     "references",

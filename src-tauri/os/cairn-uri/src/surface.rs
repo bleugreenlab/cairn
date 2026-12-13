@@ -369,6 +369,7 @@ impl CairnResource {
             | Self::ProjectVcsBlame { .. }
             | Self::ProjectBrowserNetworkRequest { .. }
             | Self::ProjectPreviews { .. }
+            | Self::ProjectPullRequests { .. }
             | Self::ProjectSymbols { .. }
             | Self::ProjectSearch { .. }
             | Self::ProjectReferences { .. }

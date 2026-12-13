@@ -152,6 +152,7 @@ pub fn lookup(kind: K) -> Lookup {
         | K::ProjectAttachments
         | K::ProjectMessages
         | K::ProjectPreviews
+        | K::ProjectPullRequests
         | K::ProjectMetrics
         | K::ProjectThreads
         | K::ThreadChildren

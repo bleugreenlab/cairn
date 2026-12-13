@@ -100,6 +100,7 @@ const COPY: &[&str] = &[
     "jobs",
     "labels",
     "merge_attempt_events",
+    "merge_request_changed_files_backfill_state",
     "merge_requests",
     "message_recipients",
     "message_replacements",

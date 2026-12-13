@@ -115,6 +115,7 @@ pub(crate) use inference_run::stage_said as inference_run_stage_said;
 mod issue;
 mod labels;
 mod library_scope;
+mod logs;
 mod messages;
 mod metrics;
 pub(crate) mod models;
@@ -132,6 +133,7 @@ mod progress;
 mod project;
 mod project_map;
 mod publications;
+mod pull_requests;
 pub mod queue;
 mod read;
 #[cfg(test)]

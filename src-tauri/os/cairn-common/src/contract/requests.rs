@@ -21,7 +21,7 @@ pub(crate) const REQUESTS_CONTRACT: ResourceContract = ResourceContract {
     mutations: &[MutationSpec {
         mode: ChangeMode::Append,
         required: &[
-            KeySpec::new("kind", KeyType::Str, "rebuild | lift_drain | fenced_command (run one command once in the operator's shell) | secret_slot (the operator stores a named secret for one consumer; you never see the value) | upstream_contribution (only from a job stewarding an upstream PR: the operator accepts one act on it). create_thread is filed only by appending {name, jurisdiction} to a threads collection, never here. search_upgrade is filed only by Cairn when a local index upgrade is pending"),
+            KeySpec::new("kind", KeyType::Str, "rebuild | lift_drain | fenced_command (run one command once in the operator's shell; Cairn's own logs and this project's pull requests are reads, cairn://logs and cairn://p/PROJECT/pull-requests; a plain gh pr list of this repository is answered with the listing) | secret_slot (the operator stores a named secret for one consumer; you never see the value) | upstream_contribution (only from a job stewarding an upstream PR: the operator accepts one act on it). create_thread is filed only by appending {name, jurisdiction} to a threads collection, never here. search_upgrade is filed only by Cairn when a local index upgrade is pending"),
             KeySpec::new("rationale", KeyType::Str, "nonblank requester rationale; untrusted content"),
         ],
         optional: &[

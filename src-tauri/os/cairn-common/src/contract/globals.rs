@@ -189,11 +189,13 @@ pub(crate) const LOGS_CONTRACT: ResourceContract =
     ResourceContract {
         kind: ResourceKind::Logs,
         uri_template: "cairn://logs",
-        name: "App logs",
-        description: "Read-only projection of the running app's JSONL log entries — the same files behind Settings \u{2192} Logs. Selects one daily file by ?process= (and optional ?date=) and renders recent entries as plain greppable lines, most recent last. Filter by level/target/text with universal grep (e.g. ?grep=ERROR); window with offset/limit (negative offset tails the most recent N).",
+        name: "Cairn logs",
+        description: "Read-only projection of Cairn's daily JSONL logs (the files under ~/.cairn/logs, also behind Settings \u{2192} Logs), every entry rendered as one plain line and scrubbed of registered credentials. Without a window it shows the newest file's last entries; with since=/until= it seeks to that span anywhere in a day (or across up to 7 days) and streams it, and grep streams the window too, so a 1 GB orchestrator day is searchable: e.g. ?process=orch&date=2026-12-11&since=19:55&until=22:30&grep=retention pass. A read scans a fixed budget; when it stops early it names the span it covered and gives a continue: read. process=orch|exec is the install owner's cross-project record, served only to a run acting for the install owner.",
         read_projections: &[
-            ProjectionSpec { key: "process", values: "app (default) | mcp | server — which log file family" },
-            ProjectionSpec { key: "date", values: "YYYY-MM-DD; default is the newest available file for the process" },
+            ProjectionSpec { key: "process", values: "app (default) | mcp | server | orch (the orchestrator) | exec (the executor); orch and exec only for a run acting for the install owner" },
+            ProjectionSpec { key: "date", values: "YYYY-MM-DD, a UTC day (files rotate at UTC midnight); default is the newest file for the process" },
+            ProjectionSpec { key: "since", values: "window start: RFC 3339 instant, or HH:MM[:SS] UTC on date=" },
+            ProjectionSpec { key: "until", values: "window end (inclusive): RFC 3339 instant, or HH:MM[:SS] UTC on date=" },
             ProjectionSpec { key: "offset", values: "N lines to skip (negative tails the most recent N)" },
             ProjectionSpec { key: "limit", values: "N lines to return" },
         ],

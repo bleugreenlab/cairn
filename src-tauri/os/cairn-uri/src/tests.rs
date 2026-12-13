@@ -2287,6 +2287,7 @@ fn project_parser_literals_are_reserved_thread_names() {
         "messages",
         "metrics",
         "publish",
+        "pull-requests",
         "recipes",
         "references",
         "responses",

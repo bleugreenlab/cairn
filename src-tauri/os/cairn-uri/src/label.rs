@@ -403,6 +403,7 @@ impl CairnResource {
                 request_id,
             } => in_project(project, format!("browser {slug} / request {request_id}")),
             Self::ProjectPreviews { project } => in_project(project, "previews"),
+            Self::ProjectPullRequests { project } => in_project(project, "pull requests"),
             Self::ProjectMetrics { project } => in_project(project, "metrics"),
             Self::ProjectMetric { project, name } => in_project(project, format!("metric {name}")),
             Self::ProjectSymbols { project, symbol } => in_project(project, symbol_leaf(symbol)),

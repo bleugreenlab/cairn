@@ -505,6 +505,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "main_incident_sources",
             "main_incidents",
             "merge_attempt_events",
+            "merge_request_changed_files_backfill_state",
             "node_scratch_replicas",
             "node_scratches",
             "paced_account_drains",

@@ -5,6 +5,7 @@
 //! that are used by both the Tauri app and headless server.
 
 pub mod actions;
+pub mod changed_files_backfill;
 pub mod helpers;
 pub mod ports;
 pub mod publication;

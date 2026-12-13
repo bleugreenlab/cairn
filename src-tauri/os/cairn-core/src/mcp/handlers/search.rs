@@ -558,10 +558,12 @@ impl Read for ControlledReader {
 }
 
 /// A content source for a single-file grep: a filesystem path (live directory
-/// walk) or an in-memory byte slice (single-file read / archival reconstruction).
+/// walk), an in-memory byte slice (single-file read / archival reconstruction),
+/// or a stream too large to materialize (a log window).
 enum GrepSource<'a> {
     Path(&'a Path, SearchControl),
     Bytes(&'a [u8]),
+    Reader(Box<dyn Read + 'a>),
 }
 
 /// Run a configured searcher over one source. Files use a deadline-aware reader
@@ -579,6 +581,7 @@ fn run_search<S: grep_searcher::Sink>(
             searcher.search_reader(matcher, ControlledReader { file, control }, sink)
         }
         GrepSource::Bytes(bytes) => searcher.search_slice(matcher, bytes, sink),
+        GrepSource::Reader(reader) => searcher.search_reader(matcher, reader, sink),
     }
 }
 
@@ -1356,12 +1359,7 @@ pub(crate) fn collect_single_file_grep(
     )
 }
 
-fn collect_grep_bytes(
-    bytes: &[u8],
-    label: &str,
-    payload: &GrepPayload,
-    binary_detection: grep_searcher::BinaryDetection,
-) -> Result<Vec<GrepLine>, String> {
+fn single_source_output_mode(payload: &GrepPayload) -> Result<&str, String> {
     let output_mode = payload.output_mode.as_deref().unwrap_or("content");
     if !matches!(output_mode, "files_with_matches" | "count" | "content") {
         return Err(format!(
@@ -1369,6 +1367,16 @@ fn collect_grep_bytes(
             output_mode
         ));
     }
+    Ok(output_mode)
+}
+
+fn collect_grep_bytes(
+    bytes: &[u8],
+    label: &str,
+    payload: &GrepPayload,
+    binary_detection: grep_searcher::BinaryDetection,
+) -> Result<Vec<GrepLine>, String> {
+    let output_mode = single_source_output_mode(payload)?;
     let matcher = build_grep_matcher(payload)?;
     let mut searcher = build_grep_searcher(payload, binary_detection);
     let mut collected: Vec<GrepLine> = Vec::new();
@@ -1565,6 +1573,37 @@ pub fn grep_materialized_body(body: &str, payload: &GrepPayload) -> Result<GrepW
         "",
         payload,
         grep_searcher::BinaryDetection::none(),
+    )?;
+    window_single_file_grep(collected, payload)
+}
+
+/// [`grep_materialized_body`] over text streamed from `reader`, for a body too
+/// large to build (a log window). The same matcher, searcher and window decide
+/// the result, so the two agree on any text both can hold; line numbers count
+/// the lines `reader` yields. A line window needs the body's length up front,
+/// so it is refused here.
+pub fn grep_reader<'a>(
+    reader: impl Read + 'a,
+    payload: &GrepPayload,
+) -> Result<GrepWindow, String> {
+    if payload.line_window.is_some() {
+        return Err(
+            "A streamed grep searches its whole source; offset/limit cannot choose its lines"
+                .to_string(),
+        );
+    }
+    let output_mode = single_source_output_mode(payload)?;
+    let matcher = build_grep_matcher(payload)?;
+    let mut searcher = build_grep_searcher(payload, grep_searcher::BinaryDetection::none());
+    let mut collected: Vec<GrepLine> = Vec::new();
+    grep_collect_into(
+        &mut searcher,
+        &matcher,
+        "",
+        GrepSource::Reader(Box::new(reader)),
+        output_mode,
+        None,
+        &mut collected,
     )?;
     window_single_file_grep(collected, payload)
 }

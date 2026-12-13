@@ -3493,6 +3493,37 @@ mod fenced_command_acceptance {
         );
     }
 
+    /// A covered command's read is a fact of the stored request, so both
+    /// filing replies name it: the non-waiting reply, and the summary a
+    /// waiting filing returns while its request is still open.
+    #[tokio::test]
+    async fn a_covered_request_carries_its_read_and_both_replies_name_it() {
+        let orch = fixture().await;
+        let (mut request, _) = filed_with(&orch, act()).await;
+        request.facts.as_mut().unwrap().document = json!({
+            "executor": {"name": "studio"},
+            "readAlternative": "cairn://logs?process=orch&date=2026-12-11",
+        });
+        assert_eq!(request.state, RequestState::Open);
+        let filer = origin(&orch, &callback("run")).await.unwrap();
+        let filed = FiledOperatorRequest {
+            contribution_id: String::new(),
+            request,
+            created: true,
+            origin_uri: filer.uri,
+            wake_destination: filer.home,
+            adjustments: Vec::new(),
+        };
+        let line = fenced_command::read_alternative::covered_line(
+            "cairn://logs?process=orch&date=2026-12-11",
+            "studio",
+        );
+        let (text, _) = wait::filed_reply(&filed, &[]);
+        assert!(text.ends_with(&line), "{text}");
+        let summary = wait::filed_summary(&filed, &[]);
+        assert!(summary.ends_with(&line), "{summary}");
+    }
+
     async fn authorization_events(orch: &Orchestrator) -> i64 {
         orch.db
             .local

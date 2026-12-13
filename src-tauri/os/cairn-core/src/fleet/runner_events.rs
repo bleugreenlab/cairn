@@ -135,10 +135,13 @@ pub enum RunnerEventKind {
     /// An executor completed an ordinary byte-floor episode: how many bound
     /// residents it exposed and how many it stopped without write evidence.
     ResidentFloorEpisode,
+    /// A run request was answered with a `cairn://` read and nothing was
+    /// filed; the detail names the requester and the read.
+    FencedCommandServedByRead,
 }
 
 impl RunnerEventKind {
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 33] = [
         Self::RunnerStarted,
         Self::RunnerHandoff,
         Self::RuntimeStall,
@@ -171,6 +174,7 @@ impl RunnerEventKind {
         Self::PreviewSeedFailed,
         Self::IssueResolutionSettled,
         Self::ResidentFloorEpisode,
+        Self::FencedCommandServedByRead,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -207,6 +211,7 @@ impl RunnerEventKind {
             Self::PreviewSeedFailed => "preview_seed_failed",
             Self::IssueResolutionSettled => "issue_resolution_settled",
             Self::ResidentFloorEpisode => "resident_floor_episode",
+            Self::FencedCommandServedByRead => "fenced_command_served_by_read",
         }
     }
 }

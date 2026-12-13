@@ -79,18 +79,34 @@ pub(crate) async fn run_blocking_group(
                     "Request filing requires payload",
                 );
             };
-            match cairn_core::operator_requests::wait::file_and_wait(orch, request, payload).await {
-                Ok((filed, summary, outcome)) => BlockingGroupOutcome {
+            use cairn_core::operator_requests::fenced_command::read_alternative;
+            if let Some(served) = read_alternative::serve_filing(orch, request, payload).await {
+                return BlockingGroupOutcome {
                     blocking: Some(BlockingResult {
-                        text: outcome,
-                        artifact_uri: Some(filed.request.uri.clone()),
+                        text: read_alternative::served_reply(&served.uri, &served.content),
+                        artifact_uri: None,
                         answers: None,
                     }),
+                    applied: vec![BlockingApplied {
+                        index,
+                        summary: format!("Answered by {}; nothing was filed", served.uri),
+                        data: serde_json::json!({ "servedBy": served.uri }),
+                    }],
+                    failures: Vec::new(),
+                };
+            }
+            match cairn_core::operator_requests::wait::file_and_wait(orch, request, payload).await {
+                Ok((filed, summary, outcome)) => BlockingGroupOutcome {
                     applied: vec![BlockingApplied {
                         index,
                         summary,
                         data: serde_json::to_value(&filed).unwrap_or_default(),
                     }],
+                    blocking: Some(BlockingResult {
+                        text: outcome,
+                        artifact_uri: Some(filed.request.uri.clone()),
+                        answers: None,
+                    }),
                     failures: Vec::new(),
                 },
                 Err(error) => BlockingGroupOutcome::refuse_all(indices, error),

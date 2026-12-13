@@ -32,6 +32,7 @@ use crate::orchestrator::Orchestrator;
 pub(crate) mod consumer;
 pub(crate) mod declared;
 pub mod offer;
+pub mod read_alternative;
 pub(crate) use offer::offer_for;
 
 pub(crate) const KIND: &str = "fenced_command";
@@ -802,7 +803,8 @@ pub(crate) async fn facts(orch: &Orchestrator, target: Option<&str>) -> Result<A
     let scratch_head = node_scratch_now(orch, &act)
         .await?
         .and_then(|scratch| scratch.head_commit);
-    let document = card(&act, &floor);
+    let mut document = card(&act, &floor);
+    document.read_alternative = read_alternative::for_act(orch, &act).await;
     Ok(ActorFacts {
         upstream_contribution: None,
         document: serde_json::to_value(document)
@@ -855,6 +857,7 @@ fn card(act: &FencedCommandAct, floor: &ExecutorFloor) -> FencedCommandFacts {
             .map(|declared| declared::card_consequence(act, declared, &floor.name)),
         declaration: act.declaration.clone(),
         alone: alone(act, &floor.name),
+        read_alternative: None,
     }
 }
 

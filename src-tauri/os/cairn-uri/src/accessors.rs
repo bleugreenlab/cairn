@@ -104,6 +104,7 @@ impl CairnResource {
             | NodePreview { project, .. }
             | IssuePreview { project, .. }
             | ProjectPreviews { project }
+            | ProjectPullRequests { project }
             | ProjectMetrics { project }
             | ProjectMetric { project, .. }
             | NodeMetrics { project, .. }
@@ -259,6 +260,7 @@ impl CairnResource {
             | Self::NodePreview { project, .. }
             | Self::IssuePreview { project, .. }
             | Self::ProjectPreviews { project }
+            | Self::ProjectPullRequests { project }
             | Self::ProjectMetrics { project }
             | Self::ProjectMetric { project, .. }
             | Self::NodeMetrics { project, .. }
@@ -519,6 +521,7 @@ impl CairnResource {
             | Self::ProjectBrowser { .. }
             | Self::ProjectBrowserNetworkRequest { .. }
             | Self::ProjectPreviews { .. }
+            | Self::ProjectPullRequests { .. }
             | Self::ProjectMetrics { .. }
             | Self::ProjectMetric { .. }
             | Self::Packs

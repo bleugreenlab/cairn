@@ -396,6 +396,10 @@ pub fn build_project_previews_uri(project: &str) -> String {
     format!("{}/previews", build_project_uri(project))
 }
 
+pub fn build_project_pull_requests_uri(project: &str) -> String {
+    format!("{}/pull-requests", build_project_uri(project))
+}
+
 pub fn build_project_metrics_uri(project: &str) -> String {
     format!("{}/metrics", build_project_uri(project))
 }
@@ -1976,6 +1980,7 @@ impl CairnResource {
             } => build_node_preview_uri(project, *number, *exec_seq, node_id),
             Self::IssuePreview { project, number } => build_issue_preview_uri(project, *number),
             Self::ProjectPreviews { project } => build_project_previews_uri(project),
+            Self::ProjectPullRequests { project } => build_project_pull_requests_uri(project),
             Self::ProjectMetrics { project } => build_project_metrics_uri(project),
             Self::ProjectMetric { project, name } => build_project_metric_uri(project, name),
             Self::NodeMetrics {
