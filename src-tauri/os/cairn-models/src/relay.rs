@@ -2,9 +2,11 @@
 //! read for usage as they pass.
 //!
 //! Every byte the client receives is a byte the provider sent, never a
-//! re-serialized line. The one exception is removal: the usage-only chunk Cairn
-//! asked for on a client's behalf is dropped whole, with the blank line that
-//! ends its event.
+//! re-serialized line, with two exceptions. The usage-only chunk Cairn asked for
+//! on a client's behalf is dropped whole, with the blank line that ends its
+//! event. And where the route asks for a [`ModelRename`], a `model` value that
+//! echoes the engine's served name is spliced to the name the client asked by,
+//! in place in the line or body the tap already holds.
 
 use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,10 +37,56 @@ pub struct TapMode {
     pub success: bool,
 }
 
+/// A reply's `model` to replace: where the wire's own model field decodes to
+/// `from`, its value becomes `to`. Any other value, and any `model` nested
+/// elsewhere in the reply (a caller's metadata, a tool call's arguments),
+/// passes through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelRename {
+    from: String,
+    to_json: Vec<u8>,
+}
+
+impl ModelRename {
+    pub fn new(from: &str, to: &str) -> Self {
+        Self {
+            from: from.to_string(),
+            to_json: serde_json::to_vec(to).unwrap_or_default(),
+        }
+    }
+
+    /// Replaces, in place, the model field of the JSON object that opens at
+    /// the first `{` in `bytes` (a whole body, or one SSE `data:` line that
+    /// has already parsed). The field is the root `model`, and for a Responses
+    /// reply also `response.model`, the one its stream events carry. The value
+    /// is compared decoded, so any valid spelling of `from` matches, and only
+    /// its own byte span is spliced. True when one was replaced.
+    fn apply(&self, bytes: &mut Vec<u8>, door: RelayDoor) -> bool {
+        let Some(root) = bytes.iter().position(|byte| *byte == b'{') else {
+            return false;
+        };
+        let mut spans = members(bytes, root, "model");
+        if door == RelayDoor::Responses {
+            for response in members(bytes, root, "response") {
+                if bytes[response.start] == b'{' {
+                    spans.extend(members(bytes, response.start, "model"));
+                }
+            }
+        }
+        spans.retain(|span| decodes_to(&bytes[span.clone()], &self.from));
+        spans.sort_by_key(|span| span.start);
+        for span in spans.iter().rev() {
+            bytes.splice(span.clone(), self.to_json.iter().copied());
+        }
+        !spans.is_empty()
+    }
+}
+
 /// The relayed body, read by whoever answers the client.
 pub struct RelayBody {
     reader: BufReader<Box<dyn Read + Send>>,
     mode: TapMode,
+    rename: Option<ModelRename>,
     cancel: Arc<AtomicBool>,
     usage: RelayUsage,
     whole: Vec<u8>,
@@ -58,6 +106,7 @@ impl RelayBody {
         Self {
             reader: BufReader::new(reader),
             mode,
+            rename: None,
             cancel,
             usage: RelayUsage {
                 upstream_request_id,
@@ -69,6 +118,14 @@ impl RelayBody {
             finished: false,
             cancelled: false,
         }
+    }
+
+    /// Renames the model in a successful reply. A whole reply is then held
+    /// until it ends, so its `model` can be replaced wherever it sits; one past
+    /// [`WHOLE_BODY_USAGE_LIMIT`] is flushed as it was sent from there on.
+    pub fn renaming(mut self, rename: Option<ModelRename>) -> Self {
+        self.rename = rename;
+        self
     }
 
     /// What the tap has read so far; complete once [`Self::next_chunk`] has
@@ -107,8 +164,12 @@ impl RelayBody {
                 }
                 Ok(None) => {
                     self.finished = true;
-                    self.finish_whole();
-                    return None;
+                    let held = self.finish_whole();
+                    if held.is_empty() {
+                        return None;
+                    }
+                    self.usage.bytes += held.len() as u64;
+                    return Some(Ok(held));
                 }
                 Err(error) => {
                     self.finished = true;
@@ -151,6 +212,10 @@ impl RelayBody {
             self.drop_next_blank = true;
             return Ok(Some(Vec::new()));
         }
+        drop(text);
+        if let Some(rename) = &self.rename {
+            rename.apply(&mut line, self.mode.door);
+        }
         Ok(Some(line))
     }
 
@@ -182,7 +247,14 @@ impl RelayBody {
         if self.mode.success && !self.whole_overflowed {
             if self.whole.len() + read > WHOLE_BODY_USAGE_LIMIT {
                 self.whole_overflowed = true;
-                self.whole = Vec::new();
+                let mut held = std::mem::take(&mut self.whole);
+                if self.rename.is_some() {
+                    held.extend_from_slice(&buffer);
+                    return Ok(Some(held));
+                }
+            } else if self.rename.is_some() {
+                self.whole.extend_from_slice(&buffer);
+                return Ok(Some(Vec::new()));
             } else {
                 self.whole.extend_from_slice(&buffer);
             }
@@ -190,15 +262,25 @@ impl RelayBody {
         Ok(Some(buffer))
     }
 
-    fn finish_whole(&mut self) {
+    /// Reads a whole reply's usage once it ends, and returns what the tap held
+    /// back for a rename (empty when it held nothing).
+    fn finish_whole(&mut self) -> Vec<u8> {
         if self.mode.sse || !self.mode.success || self.whole_overflowed {
-            return;
+            return Vec::new();
         }
-        let whole = std::mem::take(&mut self.whole);
+        let mut whole = std::mem::take(&mut self.whole);
         if let Ok(reply) = serde_json::from_slice::<Value>(&whole) {
             if let Some(usage) = reply.get("usage").filter(|usage| usage.is_object()) {
                 self.record(usage);
             }
+            if let Some(rename) = &self.rename {
+                rename.apply(&mut whole, self.mode.door);
+            }
+        }
+        if self.rename.is_some() {
+            whole
+        } else {
+            Vec::new()
         }
     }
 
@@ -237,6 +319,108 @@ fn turn_usage(door: RelayDoor, usage: &Value) -> TurnUsage {
         cost,
         cost_details: None,
     })
+}
+
+/// The byte spans of the values of every member named `key` in the JSON
+/// object whose `{` is at `open`, skipping nested values whole. Stops at the
+/// first malformed byte; the caller only scans text that has already parsed.
+fn members(bytes: &[u8], open: usize, key: &str) -> Vec<std::ops::Range<usize>> {
+    let mut spans = Vec::new();
+    let mut at = skip_whitespace(bytes, open + 1);
+    while bytes.get(at) == Some(&b'"') {
+        let Some(key_end) = string_end(bytes, at) else {
+            break;
+        };
+        let named = decodes_to(&bytes[at..key_end], key);
+        let colon = skip_whitespace(bytes, key_end);
+        if bytes.get(colon) != Some(&b':') {
+            break;
+        }
+        let value = skip_whitespace(bytes, colon + 1);
+        let Some(value_end) = value_end(bytes, value) else {
+            break;
+        };
+        if named {
+            spans.push(value..value_end);
+        }
+        at = skip_whitespace(bytes, value_end);
+        if bytes.get(at) != Some(&b',') {
+            break;
+        }
+        at = skip_whitespace(bytes, at + 1);
+    }
+    spans
+}
+
+fn skip_whitespace(bytes: &[u8], mut at: usize) -> usize {
+    while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+        at += 1;
+    }
+    at
+}
+
+/// The index just past the JSON string literal whose opening quote is at `at`.
+fn string_end(bytes: &[u8], mut at: usize) -> Option<usize> {
+    at += 1;
+    while let Some(byte) = bytes.get(at) {
+        match byte {
+            b'\\' => at += 2,
+            b'"' => return Some(at + 1),
+            _ => at += 1,
+        }
+    }
+    None
+}
+
+/// The index just past the JSON value that starts at `at`.
+fn value_end(bytes: &[u8], at: usize) -> Option<usize> {
+    match bytes.get(at)? {
+        b'"' => string_end(bytes, at),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut index = at;
+            while let Some(byte) = bytes.get(index) {
+                match byte {
+                    b'"' => {
+                        index = string_end(bytes, index)?;
+                        continue;
+                    }
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(index + 1);
+                        }
+                    }
+                    _ => {}
+                }
+                index += 1;
+            }
+            None
+        }
+        _ => {
+            let mut index = at;
+            while bytes.get(index).is_some_and(|byte| {
+                !matches!(byte, b',' | b'}' | b']') && !byte.is_ascii_whitespace()
+            }) {
+                index += 1;
+            }
+            Some(index)
+        }
+    }
+}
+
+/// Whether `literal`, a JSON value's bytes, is a string that decodes to
+/// `expected`, however it is escaped.
+fn decodes_to(literal: &[u8], expected: &str) -> bool {
+    if literal.first() != Some(&b'"') {
+        return false;
+    }
+    if !literal.contains(&b'\\') {
+        return literal.len() == expected.len() + 2
+            && &literal[1..literal.len() - 1] == expected.as_bytes();
+    }
+    serde_json::from_slice::<String>(literal).is_ok_and(|decoded| decoded == expected)
 }
 
 /// The chunk a provider sends only because usage was asked for: no choices,
@@ -358,6 +542,167 @@ event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{
         );
         assert_eq!(drain(&mut relayed), reply);
         assert_eq!(relayed.usage().input_tokens, None);
+    }
+
+    const ENGINE: &str = "Inkling-2-Mini";
+    const LISTED: &str = "thinkingmachines/Inkling-2-Mini";
+
+    fn renamed(text: &str, mode: TapMode) -> RelayBody {
+        body(text, mode).renaming(Some(ModelRename::new(ENGINE, LISTED)))
+    }
+
+    fn whole(door: RelayDoor, success: bool) -> TapMode {
+        TapMode {
+            door,
+            sse: false,
+            strip_usage_chunk: false,
+            success,
+        }
+    }
+
+    #[test]
+    fn a_stream_names_the_listed_model_in_every_event_and_keeps_every_other_byte() {
+        let stream = "data: {\"id\":\"c1\",\"model\":\"Inkling-2-Mini\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\r\n\r\n\
+: keep-alive\n\n\
+data: {\"id\":\"c1\", \"model\" : \"Inkling-2-Mini\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+data: {\"id\":\"c1\",\"model\":\"Inkling-2-Mini\",\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}\n\n\
+data: [DONE]\n\n";
+        let mut relayed = renamed(stream, sse(RelayDoor::ChatCompletions, true));
+        let seen = drain(&mut relayed);
+        assert_eq!(
+            seen,
+            "data: {\"id\":\"c1\",\"model\":\"thinkingmachines/Inkling-2-Mini\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\r\n\r\n\
+: keep-alive\n\n\
+data: {\"id\":\"c1\", \"model\" : \"thinkingmachines/Inkling-2-Mini\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+data: [DONE]\n\n"
+        );
+        assert_eq!(relayed.usage().input_tokens, Some(12));
+        assert_eq!(relayed.usage().bytes, seen.len() as u64);
+    }
+
+    #[test]
+    fn a_responses_stream_renames_response_model_and_still_reads_usage() {
+        let stream = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"model\":\"Inkling-2-Mini\"}}\n\n\
+event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"a\"}\n\n\
+event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"Inkling-2-Mini\",\"usage\":{\"input_tokens\":40,\"output_tokens\":7}}}\n\n";
+        let mut relayed = renamed(stream, sse(RelayDoor::Responses, false));
+        assert_eq!(
+            drain(&mut relayed),
+            stream.replace("\"Inkling-2-Mini\"", "\"thinkingmachines/Inkling-2-Mini\"")
+        );
+        assert_eq!(relayed.usage().input_tokens, Some(40));
+        assert_eq!(relayed.usage().output_tokens, Some(7));
+    }
+
+    #[test]
+    fn a_whole_completion_and_embeddings_name_the_listed_model() {
+        let reply = r#"{"id":"c1","model":"Inkling-2-Mini","choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":4,"completion_tokens":2}}"#;
+        let mut relayed = renamed(reply, whole(RelayDoor::ChatCompletions, true));
+        let seen = drain(&mut relayed);
+        assert_eq!(
+            seen,
+            reply.replace(
+                r#""Inkling-2-Mini""#,
+                r#""thinkingmachines/Inkling-2-Mini""#
+            )
+        );
+        assert_eq!(relayed.usage().output_tokens, Some(2));
+        assert_eq!(relayed.usage().bytes, seen.len() as u64);
+
+        let reply = r#"{"object":"list","data":[{"embedding":[0.1]}],"model":"Inkling-2-Mini","usage":{"prompt_tokens":9}}"#;
+        let mut relayed = renamed(reply, whole(RelayDoor::Embeddings, true));
+        assert_eq!(
+            drain(&mut relayed),
+            reply.replace(
+                r#""Inkling-2-Mini""#,
+                r#""thinkingmachines/Inkling-2-Mini""#
+            )
+        );
+        assert_eq!(relayed.usage().input_tokens, Some(9));
+    }
+
+    #[test]
+    fn only_an_exact_echo_of_the_engines_name_is_renamed() {
+        let other = r#"{"model":"Inkling-2-Mini-20261201","choices":[]}"#;
+        assert_eq!(
+            drain(&mut renamed(other, whole(RelayDoor::ChatCompletions, true))),
+            other
+        );
+
+        let arguments = "data: {\"model\":\"Inkling-2-Mini\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"model\\\":\\\"Inkling-2-Mini\\\"}\"}}]}}]}\n\n";
+        assert_eq!(
+            drain(&mut renamed(
+                arguments,
+                sse(RelayDoor::ChatCompletions, false)
+            )),
+            arguments.replacen("Inkling-2-Mini", LISTED, 1)
+        );
+
+        let failure = r#"{"error":{"message":"bad"},"model":"Inkling-2-Mini"}"#;
+        assert_eq!(
+            drain(&mut renamed(
+                failure,
+                whole(RelayDoor::ChatCompletions, false)
+            )),
+            failure
+        );
+
+        let unrenamed = r#"{"model":"Inkling-2-Mini","choices":[]}"#;
+        assert_eq!(
+            drain(&mut body(
+                unrenamed,
+                whole(RelayDoor::ChatCompletions, true)
+            )),
+            unrenamed
+        );
+    }
+
+    #[test]
+    fn only_the_wire_model_field_is_renamed_and_nested_models_keep_their_bytes() {
+        let reply = r#"{"id":"r1","metadata":{"model":"Inkling-2-Mini"},"model":"Inkling-2-Mini","output":[{"model":"Inkling-2-Mini"}]}"#;
+        assert_eq!(
+            drain(&mut renamed(reply, whole(RelayDoor::Responses, true))),
+            r#"{"id":"r1","metadata":{"model":"Inkling-2-Mini"},"model":"thinkingmachines/Inkling-2-Mini","output":[{"model":"Inkling-2-Mini"}]}"#
+        );
+
+        let stream = "data: {\"type\":\"response.created\",\"response\":{\"metadata\":{\"model\":\"Inkling-2-Mini\"},\"model\":\"Inkling-2-Mini\"}}\n\n";
+        assert_eq!(
+            drain(&mut renamed(stream, sse(RelayDoor::Responses, false))),
+            "data: {\"type\":\"response.created\",\"response\":{\"metadata\":{\"model\":\"Inkling-2-Mini\"},\"model\":\"thinkingmachines/Inkling-2-Mini\"}}\n\n"
+        );
+
+        // Only a Responses reply carries its model inside `response`.
+        let chat = r#"{"response":{"model":"Inkling-2-Mini"},"choices":[]}"#;
+        assert_eq!(
+            drain(&mut renamed(chat, whole(RelayDoor::ChatCompletions, true))),
+            chat
+        );
+    }
+
+    #[test]
+    fn any_valid_spelling_of_the_engines_name_is_renamed_in_its_own_span() {
+        let reply = r#"{ "model" :  "Inkling-2-Mini" , "note":"a\"b,\"model\":\"x","choices":[]}"#;
+        assert_eq!(
+            drain(&mut renamed(reply, whole(RelayDoor::ChatCompletions, true))),
+            r#"{ "model" :  "thinkingmachines/Inkling-2-Mini" , "note":"a\"b,\"model\":\"x","choices":[]}"#
+        );
+
+        // `BS` stands for a backslash: the key and name in `\uXXXX` spellings.
+        let escaped = r#"{"modBSu0065l":"BSu0049nkling-2-Mini","choices":[]}"#.replace("BS", "\\");
+        assert_eq!(
+            drain(&mut renamed(
+                &escaped,
+                whole(RelayDoor::ChatCompletions, true)
+            )),
+            r#"{"modBSu0065l":"thinkingmachines/Inkling-2-Mini","choices":[]}"#.replace("BS", "\\")
+        );
+
+        let rename = ModelRename::new("a\"b", "c/d");
+        let mut bytes = br#"{"kind":"model","x":["model","a\"b"],"model":"a\"bc"}"#.to_vec();
+        assert!(!rename.apply(&mut bytes, RelayDoor::ChatCompletions));
+        let mut bytes = r#"{"model":"aBSu0022b"}"#.replace("BS", "\\").into_bytes();
+        assert!(rename.apply(&mut bytes, RelayDoor::ChatCompletions));
+        assert_eq!(bytes, br#"{"model":"c/d"}"#);
     }
 
     #[test]

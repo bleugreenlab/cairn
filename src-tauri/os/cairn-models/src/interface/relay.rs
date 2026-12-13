@@ -1,6 +1,8 @@
 //! The facet's relay door: an outside client's OpenAI-compatible or System One
 //! request sent to the provider that serves its model, with the provider's
-//! bytes returned unchanged.
+//! bytes returned unchanged but for one rename: where the route sent an
+//! internal name for the model ([`RelayRoute::reply_model`]), the reply's echo
+//! of it is replaced with the name the client asked by.
 //!
 //! The other verbs build their own bodies and read typed replies. A relay does
 //! neither, because an outside client sends the whole OpenAI surface (tools,
@@ -136,6 +138,11 @@ pub struct RelayRoute {
     pub provider_name: String,
     /// The model name the provider is sent, replacing the client's.
     pub sent_model: String,
+    /// The name the reply gives the model wherever the provider echoes
+    /// `sent_model` back: set when `sent_model` is an internal key Cairn
+    /// substituted (an engine's served name), so the client reads the name it
+    /// asked by. Any other id the provider answers with passes through.
+    pub reply_model: Option<String>,
     /// The account whose credential the headers carry, when one does.
     pub account_id: Option<String>,
     /// Set when Cairn can withdraw what serves this route (one of its own
@@ -165,6 +172,7 @@ impl std::fmt::Debug for RelayRoute {
             .field("backend_key", &self.backend_key)
             .field("provider_name", &self.provider_name)
             .field("sent_model", &self.sent_model)
+            .field("reply_model", &self.reply_model)
             .field("account_id", &self.account_id)
             .field("withdrawal", &self.withdrawal)
             .finish()

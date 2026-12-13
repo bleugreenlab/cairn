@@ -24,10 +24,11 @@ use serde_json::{json, Value};
 use std::{collections::HashMap, time::Instant};
 
 pub const OVERLAP_VERSION: u32 = 2;
-// The labeled-pair calibration in bench/queue-overlap/labels.json used stored
-// description-only vectors mixed with title-plus-description checkpoints.
-// Recalibrate when the active model or its source-text representation changes.
-const CALIBRATED_FLOORS: &[(&str, u32, f32)] = &[("nvidia/Nemotron-3-Embed-8B-BF16", 4096, 0.556)];
+// The 2026-12-12 calibration used labels.json and stored title-plus-description
+// vectors in float16 checkpoints (bench/queue-overlap/results/nemotron-3-embed-1b-bf16-2048.json).
+// Each floor is valid only for its exact (model, dims). Recalibrate when the
+// embedding space or source-text representation changes.
+const CALIBRATED_FLOORS: &[(&str, u32, f32)] = &[("nvidia/Nemotron-3-Embed-1B-BF16", 2048, 0.559)];
 fn calibrated_floor(model: &str, dims: u32) -> Option<f32> {
     CALIBRATED_FLOORS
         .iter()
@@ -1125,26 +1126,30 @@ mod tests {
         assert_eq!(subject_retry_delay(&health), 60);
         health.retry_at = Some(std::time::SystemTime::now() + Duration::from_secs(90));
         assert!((88..=90).contains(&subject_retry_delay(&health)));
-        let model = "nvidia/Nemotron-3-Embed-8B-BF16";
-        assert_eq!(calibrated_floor(model, 4096), Some(0.556));
-        assert_eq!(calibrated_floor(model, 2048), None);
-        assert_eq!(calibrated_floor("other", 4096), None);
-        let calibrated = floor_provenance(model, 4096);
-        assert_eq!(calibrated["calibration"], "calibrated");
-        assert_eq!(calibrated["floor"], json!(0.556f32));
-        assert_eq!(calibrated["effective_floor"], json!(0.556f32));
+        let model = "nvidia/Nemotron-3-Embed-1B-BF16";
+        assert_eq!(calibrated_floor(model, 2048), Some(0.559));
+        assert_eq!(calibrated_floor(model, 4096), None);
         assert_eq!(
-            floor_provenance(model, 2048),
+            calibrated_floor("nvidia/Nemotron-3-Embed-8B-BF16", 4096),
+            None
+        );
+        assert_eq!(calibrated_floor("other", 2048), None);
+        let calibrated = floor_provenance(model, 2048);
+        assert_eq!(calibrated["calibration"], "calibrated");
+        assert_eq!(calibrated["floor"], json!(0.559f32));
+        assert_eq!(calibrated["effective_floor"], json!(0.559f32));
+        assert_eq!(
+            floor_provenance(model, 4096),
             json!({"floor":"uncalibrated","effective_floor":0.0,"calibration":"uncalibrated"})
         );
-        let mut cached = json!({"space":{"model":model,"dims":4096},"similarity":0.552,"result":"same","skipped_below_floor":false});
+        let mut cached = json!({"space":{"model":model,"dims":2048},"similarity":0.552,"result":"same","skipped_below_floor":false});
         assert!(!above_floor(&cached));
         cached["similarity"] = json!(0.561);
         assert!(above_floor(&cached));
         cached["skipped_below_floor"] = json!(true);
         assert!(!above_floor(&cached));
         cached["skipped_below_floor"] = json!(false);
-        cached["space"]["dims"] = json!(2048);
+        cached["space"]["dims"] = json!(4096);
         cached["similarity"] = json!(0.1);
         assert!(above_floor(&cached));
         assert_ne!(context_version("m", 2), context_version("other", 2));

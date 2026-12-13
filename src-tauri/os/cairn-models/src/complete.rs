@@ -4,6 +4,7 @@ use crate::interface::complete::{
     Complete, CompletionCall, CompletionError, CompletionReply, CompletionWire, Delivery,
 };
 use crate::interface::relay::{prepare_body, Relay, RelayBody, RelayCall, RelayError, Relayed};
+use crate::relay::ModelRename;
 use crate::relay::TapMode;
 use crate::wire::withdrawal::{self, SendError};
 use crate::wire::{
@@ -187,6 +188,11 @@ impl Relay for HttpComplete {
             }
         }
         let success = (200..300).contains(&status);
+        let rename = route
+            .reply_model
+            .as_deref()
+            .filter(|reply_model| *reply_model != route.sent_model)
+            .map(|reply_model| ModelRename::new(&route.sent_model, reply_model));
         Ok(Relayed {
             status,
             headers,
@@ -200,7 +206,8 @@ impl Relay for HttpComplete {
                 },
                 cancel,
                 upstream_request_id,
-            ),
+            )
+            .renaming(rename),
             stream: prepared.stream,
         })
     }
@@ -339,6 +346,7 @@ mod tests {
             backend_key: "openrouter".into(),
             provider_name: "OpenRouter".into(),
             sent_model: "deepseek/served".into(),
+            reply_model: None,
             account_id: Some("acct".into()),
             withdrawal: None,
         }
@@ -397,6 +405,68 @@ mod tests {
             serde_json::from_str(&request[request.find("\r\n\r\n").unwrap() + 4..]).unwrap();
         assert_eq!(body["model"], "deepseek/served");
         assert_eq!(body["stream_options"]["include_usage"], true);
+    }
+
+    fn request_body(request: &str) -> serde_json::Value {
+        serde_json::from_str(&request[request.find("\r\n\r\n").unwrap() + 4..]).unwrap()
+    }
+
+    #[test]
+    fn a_local_route_renames_the_engines_name_in_a_stream_and_a_whole_reply() {
+        let local = |base: String, stream: bool| RelayCall {
+            route: RelayRoute {
+                sent_model: "Inkling-2-Mini".into(),
+                reply_model: Some("thinkingmachines/Inkling-2-Mini".into()),
+                ..route(base)
+            },
+            ..call(
+                RelayDoor::ChatCompletions,
+                String::new(),
+                serde_json::json!({
+                    "model": "thinkingmachines/Inkling-2-Mini", "stream": stream, "messages": []
+                }),
+            )
+        };
+
+        let stream = "data: {\"model\":\"Inkling-2-Mini\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"model\":\"Inkling-2-Mini\",\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n";
+        let (base, request) = upstream("200 OK", "text/event-stream", stream);
+        let mut relayed = HttpComplete.relay(local(base, true)).unwrap();
+        assert_eq!(
+            drain(&mut relayed),
+            "data: {\"model\":\"thinkingmachines/Inkling-2-Mini\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n"
+        );
+        assert_eq!(
+            request_body(&request.recv().unwrap())["model"],
+            "Inkling-2-Mini"
+        );
+
+        let reply = r#"{"model":"Inkling-2-Mini","choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":4}}"#;
+        let (base, request) = upstream("200 OK", "application/json", reply);
+        let mut relayed = HttpComplete.relay(local(base, false)).unwrap();
+        assert_eq!(
+            drain(&mut relayed),
+            r#"{"model":"thinkingmachines/Inkling-2-Mini","choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":4}}"#
+        );
+        assert_eq!(relayed.body.usage().input_tokens, Some(4));
+        assert_eq!(
+            request_body(&request.recv().unwrap())["model"],
+            "Inkling-2-Mini"
+        );
+    }
+
+    #[test]
+    fn a_remote_providers_more_specific_id_passes_through() {
+        let reply =
+            r#"{"model":"openai/gpt-4o-2024-08-06","choices":[],"usage":{"prompt_tokens":1}}"#;
+        let (base, _request) = upstream("200 OK", "application/json", reply);
+        let mut relayed = HttpComplete
+            .relay(call(
+                RelayDoor::ChatCompletions,
+                base,
+                serde_json::json!({"model": "openai/gpt-4o", "messages": []}),
+            ))
+            .unwrap();
+        assert_eq!(drain(&mut relayed), reply);
     }
 
     #[test]

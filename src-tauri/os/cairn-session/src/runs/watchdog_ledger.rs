@@ -596,8 +596,10 @@ async fn write_watchdog_progress(
     .map(|changed| changed == 1)
 }
 
-/// The shortest phase deadline any lease writer stores: Codex's post-tool
-/// silence window. Each writer asserts its own timeouts are at least this.
+/// A floor under every phase deadline a lease writer stores; each writer
+/// asserts its own timeouts are at least this. It sits below the shortest
+/// real phase (Codex's post-tool silence window), so that window can move
+/// without changing the progress write cadence derived from this floor.
 pub const WATCHDOG_SHORTEST_PHASE_SECS: i64 = 45;
 
 /// The least lead a progressing lease's durable deadline keeps over now.
@@ -1638,15 +1640,11 @@ mod tests {
         )
         .await
         .unwrap());
-        assert!(end_watchdog_retry(
-            &db,
-            &identity,
-            WatchdogPhase::ProviderProgress,
-            750,
-            450
-        )
-        .await
-        .unwrap());
+        assert!(
+            end_watchdog_retry(&db, &identity, WatchdogPhase::ProviderProgress, 750, 450)
+                .await
+                .unwrap()
+        );
         assert!(!renew_watchdog_retry(&db, &identity, "cairn-turn", retry)
             .await
             .unwrap());

@@ -300,6 +300,18 @@ fn a_model_with_a_chat_and_an_embedding_deployment_serves_the_union() {
     assert_eq!(discovered(&model).context_window, Some(32_768));
 }
 
+/// A relayed request goes to the engine under its served name, and its reply
+/// is renamed back to the id the listing shows.
+#[test]
+fn the_relay_route_sends_the_served_name_and_renames_the_reply_to_the_listed_id() {
+    let route = adapter::relay_route(&embedder_ready(), "Qwen/Qwen3-Embedding-4B");
+    assert_eq!(route.sent_model, "qwen3-embedding-4b");
+    assert_eq!(
+        route.reply_model.as_deref(),
+        Some("Qwen/Qwen3-Embedding-4B")
+    );
+}
+
 /// The embedder's deployment as its head serves it once healthy.
 fn embedder_ready() -> Route {
     Route {

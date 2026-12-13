@@ -91,14 +91,20 @@ pub(super) fn embed_route(route: &Route) -> cairn_models::interface::embed::Embe
 
 /// The relay route to `route`'s deployment: its API base and key, and the
 /// engine's own name for the model, whatever name the client asked by. The
-/// outside client's own credential is Cairn's to check, never forwarded.
-pub(super) fn relay_route(route: &Route) -> cairn_models::interface::relay::RelayRoute {
+/// reply's echo of that engine name is renamed back to `model`, the id the
+/// listing shows. The outside client's own credential is Cairn's to check,
+/// never forwarded.
+pub(super) fn relay_route(
+    route: &Route,
+    model: &str,
+) -> cairn_models::interface::relay::RelayRoute {
     cairn_models::interface::relay::RelayRoute {
         base_url: route.api_base.clone(),
         headers: authorization(route).into_iter().collect(),
         backend_key: INFERENCE_BACKEND_KEY.to_string(),
         provider_name: INFERENCE_BACKEND_NAME.to_string(),
         sent_model: route.served_name.clone(),
+        reply_model: Some(model.to_string()),
         account_id: None,
         withdrawal: Some(route.withdrawal.clone()),
     }

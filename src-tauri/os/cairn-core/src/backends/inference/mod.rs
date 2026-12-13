@@ -555,7 +555,7 @@ impl AgentBackend for InferenceBackend {
             |said| (wait.waiting)(said),
         )
         .map_err(|error| crate::backends::relay::RelayRefusal::of_wait(error, &wait, started))?;
-        Ok(adapter::relay_route(&route))
+        Ok(adapter::relay_route(&route, model))
     }
 
     fn completion_shape(&self) -> CompletionShape {

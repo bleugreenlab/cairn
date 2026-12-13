@@ -141,6 +141,7 @@ use cairn_models::wire::codex_app_server::{
     CodexTurnUsageAccumulator, Notification, ProviderTurnStatus,
 };
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -176,7 +177,7 @@ pub(crate) fn codex_turn_completion(
 }
 
 pub(crate) const CODEX_TURN_NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-pub(crate) const CODEX_POST_TOOL_SILENCE_TIMEOUT: Duration = Duration::from_secs(45);
+pub(crate) const CODEX_POST_TOOL_SILENCE_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const CODEX_TURN_WATCHDOG_POLL: Duration = Duration::from_secs(1);
 pub(crate) const CODEX_TURN_WATCHDOG_HEARTBEAT: Duration = Duration::from_secs(15);
 // The ledger's progress coalescing is derived from the shortest phase deadline.
@@ -760,8 +761,7 @@ impl WatchdogWorker {
             match refreshed {
                 None => {}
                 Some(Ok(true)) => {
-                    let phase_changed =
-                        self.last_phase.is_some() && self.last_phase != Some(phase);
+                    let phase_changed = self.last_phase.is_some() && self.last_phase != Some(phase);
                     self.last_persisted_progress = progress;
                     if phase_changed {
                         if let Err(error) = watchdog_lifecycle(
@@ -1062,7 +1062,7 @@ pub(crate) struct CodexTurnWatchdogExpiry {
     elapsed: Duration,
     /// The last thing the provider said before going quiet, and how long
     /// before the expiry it said it.
-    last_notification: Option<(&'static str, Duration)>,
+    last_notification: Option<(Cow<'static, str>, Duration)>,
     reasoning_items_since_tool: u32,
 }
 
@@ -1073,9 +1073,10 @@ impl CodexTurnWatchdogExpiry {
         serde_json::json!({
             "provider_turn_id": self.turn_id,
             "elapsed_ms": self.elapsed.as_millis() as u64,
-            "last_notification": self.last_notification.map(|(label, _)| label),
+            "last_notification": self.last_notification.as_ref().map(|(label, _)| label),
             "last_notification_age_ms": self
                 .last_notification
+                .as_ref()
                 .map(|(_, age)| age.as_millis() as u64),
             "reasoning_items_since_tool": self.reasoning_items_since_tool,
         })
@@ -1083,8 +1084,10 @@ impl CodexTurnWatchdogExpiry {
 }
 
 /// A stable label for a notification, for the watchdog's record of the last
-/// thing the provider said. Items carry their type.
-pub(crate) fn notification_label(notification: &Notification<'_>) -> &'static str {
+/// thing the provider said. Items carry their type, and a method this reader
+/// does not model carries its method name, so an expiry after one can say
+/// what arrived.
+pub(crate) fn notification_label(notification: &Notification<'_>) -> Cow<'static, str> {
     fn item_label(prefix_started: bool, item: &Value) -> &'static str {
         let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
         match (prefix_started, item_type) {
@@ -1093,6 +1096,7 @@ pub(crate) fn notification_label(notification: &Notification<'_>) -> &'static st
             (true, "commandExecution") => "item/started:commandExecution",
             (true, "fileChange") => "item/started:fileChange",
             (true, "mcpToolCall") => "item/started:mcpToolCall",
+            (true, "contextCompaction") => "item/started:contextCompaction",
             (true, _) => "item/started:other",
             (false, "reasoning") => "item/completed:reasoning",
             (false, "agentMessage") => "item/completed:agentMessage",
@@ -1103,7 +1107,10 @@ pub(crate) fn notification_label(notification: &Notification<'_>) -> &'static st
             (false, _) => "item/completed:other",
         }
     }
-    match notification {
+    let label = match notification {
+        Notification::Unknown {
+            method: Some(method),
+        } => return Cow::Owned(format!("unknown:{method}")),
         Notification::ServerRequest { .. } => "server_request",
         Notification::AuthTokensRefreshRequest { .. } => "auth_tokens_refresh",
         Notification::TurnStarted { .. } => "turn/started",
@@ -1118,8 +1125,9 @@ pub(crate) fn notification_label(notification: &Notification<'_>) -> &'static st
         Notification::RateLimitsUpdated { .. } => "account/rateLimits/updated",
         Notification::CommandOutputDelta { .. } => "item/commandExecution/outputDelta",
         Notification::Ignored { .. } => "ignored",
-        Notification::Unknown { .. } => "unknown",
-    }
+        Notification::Unknown { method: None } => "unknown",
+    };
+    Cow::Borrowed(label)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1149,7 +1157,7 @@ pub(crate) struct CodexTurnProgressWatchdog {
     fired: bool,
     progress_sequence: u64,
     /// The last notification the reader saw, whatever it was, and when.
-    last_notification: Option<(&'static str, Instant)>,
+    last_notification: Option<(Cow<'static, str>, Instant)>,
     /// Reasoning items the provider started since the last tool boundary.
     reasoning_items_since_tool: u32,
 }
@@ -1189,8 +1197,8 @@ impl CodexTurnProgressWatchdog {
 
     /// Note the last notification heard, for the expiry's diagnostics. It is
     /// not progress: only what [`Self::record_forward_progress`] counts is.
-    pub fn observe_notification(&mut self, label: &'static str, now: Instant) {
-        self.last_notification = Some((label, now));
+    pub fn observe_notification(&mut self, label: impl Into<Cow<'static, str>>, now: Instant) {
+        self.last_notification = Some((label.into(), now));
     }
 
     /// The provider started or finished a reasoning item. A reasoning model
@@ -1202,6 +1210,15 @@ impl CodexTurnProgressWatchdog {
         if started && self.active_turn_id.is_some() {
             self.reasoning_items_since_tool = self.reasoning_items_since_tool.saturating_add(1);
         }
+        self.record_forward_progress(now);
+    }
+
+    /// The provider started a context compaction. Codex compacts after a
+    /// turn's tools finish and before its follow-up request, sending nothing
+    /// until the compaction completes, which can take minutes. A running
+    /// compaction is progress, judged by the general timeout rather than the
+    /// post-tool one.
+    pub fn record_compaction_started(&mut self, now: Instant) {
         self.record_forward_progress(now);
     }
 
@@ -1341,7 +1358,8 @@ impl CodexTurnProgressWatchdog {
             elapsed,
             last_notification: self
                 .last_notification
-                .map(|(label, at)| (label, now.saturating_duration_since(at))),
+                .as_ref()
+                .map(|(label, at)| (label.clone(), now.saturating_duration_since(*at))),
             reasoning_items_since_tool: self.reasoning_items_since_tool,
         })
     }
@@ -2113,6 +2131,11 @@ impl CodexRuntime {
                             "reasoning" => {
                                 if let Ok(mut watchdog) = progress_watchdog.lock() {
                                     watchdog.record_reasoning_item(true, Instant::now());
+                                }
+                            }
+                            "contextCompaction" => {
+                                if let Ok(mut watchdog) = progress_watchdog.lock() {
+                                    watchdog.record_compaction_started(Instant::now());
                                 }
                             }
                             _ => {
@@ -3357,13 +3380,13 @@ mod tests {
     }
     /// cairn/4634: a completed read, then the model reasons. Codex shows that
     /// reasoning only as `reasoning` item boundaries (summaries are off), and
-    /// the 45 s post-tool window used to cut it off. A reasoning item moves
-    /// the turn back to the general timeout.
+    /// the post-tool window would cut it off. A reasoning item moves the turn
+    /// back to the general timeout.
     #[test]
     fn a_reasoning_item_after_a_completed_read_holds_the_turn_past_the_post_tool_window() {
         let start = Instant::now();
         let general = Duration::from_secs(300);
-        let post_tool = Duration::from_secs(45);
+        let post_tool = CODEX_POST_TOOL_SILENCE_TIMEOUT;
         let mut watchdog = CodexTurnProgressWatchdog::new(general, post_tool);
         watchdog.start_turn("turn-1", start);
         assert_eq!(
@@ -3393,7 +3416,7 @@ mod tests {
     fn a_completed_reasoning_item_resets_the_clock() {
         let start = Instant::now();
         let general = Duration::from_secs(300);
-        let mut watchdog = CodexTurnProgressWatchdog::new(general, Duration::from_secs(45));
+        let mut watchdog = CodexTurnProgressWatchdog::new(general, CODEX_POST_TOOL_SILENCE_TIMEOUT);
         watchdog.start_turn("turn-1", start);
         watchdog.start_tool("tool-1".into(), start);
         watchdog.complete_tool(Some("tool-1"), start);
@@ -3413,7 +3436,7 @@ mod tests {
     #[test]
     fn silence_after_a_tool_result_still_expires_the_post_tool_window_and_says_why() {
         let start = Instant::now();
-        let post_tool = Duration::from_secs(45);
+        let post_tool = CODEX_POST_TOOL_SILENCE_TIMEOUT;
         let mut watchdog = CodexTurnProgressWatchdog::new(Duration::from_secs(300), post_tool);
         watchdog.start_turn("turn-1", start);
         watchdog.start_tool("tool-1".into(), start);
@@ -3438,6 +3461,75 @@ mod tests {
             details["last_notification"],
             "item/completed:commandExecution"
         );
+    }
+
+    /// Codex compacts context after a turn's tools finish and before its
+    /// follow-up request, silent until the compaction completes. A started
+    /// compaction holds the turn past the post-tool window, and the general
+    /// timeout still catches one that never finishes.
+    #[test]
+    fn a_started_compaction_holds_the_turn_past_the_post_tool_window() {
+        let started = json!({
+            "method": "item/started",
+            "params": {"item": {"id": "compact-1", "type": "contextCompaction"}}
+        });
+        assert_eq!(
+            notification_label(&Notification::parse(&started)),
+            "item/started:contextCompaction"
+        );
+
+        let start = Instant::now();
+        let general = Duration::from_secs(300);
+        let post_tool = Duration::from_secs(120);
+        let mut watchdog = CodexTurnProgressWatchdog::new(general, post_tool);
+        watchdog.start_turn("turn-1", start);
+        watchdog.start_tool("tool-1".into(), start);
+        watchdog.complete_tool(Some("tool-1"), start);
+        assert_eq!(watchdog.phase, CodexTurnWatchdogPhase::PostToolContinuation);
+
+        let compacting = start + Duration::from_secs(2);
+        watchdog.record_compaction_started(compacting);
+        watchdog.observe_notification("item/started:contextCompaction", compacting);
+        assert_eq!(watchdog.phase, CodexTurnWatchdogPhase::ProviderProgress);
+        assert_eq!(watchdog.expired(start + post_tool), None);
+        assert_eq!(
+            watchdog.expired(compacting + general - Duration::from_millis(1)),
+            None
+        );
+        let expiry = watchdog
+            .expired(compacting + general)
+            .expect("a compaction that never finishes still meets the general timeout");
+        assert_eq!(expiry.phase, CodexTurnWatchdogPhase::ProviderProgress);
+        assert_eq!(
+            expiry.details()["last_notification"],
+            "item/started:contextCompaction"
+        );
+    }
+
+    #[test]
+    fn an_expiry_after_an_unknown_notification_names_its_method() {
+        let msg = json!({"method": "thread/somethingNew", "params": {}});
+        let label = notification_label(&Notification::parse(&msg));
+        assert_eq!(label, "unknown:thread/somethingNew");
+        assert_eq!(
+            notification_label(&Notification::parse(&json!({"params": {}}))),
+            "unknown"
+        );
+
+        let start = Instant::now();
+        let post_tool = Duration::from_secs(120);
+        let mut watchdog = CodexTurnProgressWatchdog::new(Duration::from_secs(300), post_tool);
+        watchdog.start_turn("turn-1", start);
+        watchdog.start_tool("tool-1".into(), start);
+        watchdog.complete_tool(Some("tool-1"), start);
+        watchdog.observe_notification(label, start + Duration::from_secs(5));
+
+        let details = watchdog
+            .expired(start + post_tool)
+            .expect("silence after an unknown notification is still caught")
+            .details();
+        assert_eq!(details["last_notification"], "unknown:thread/somethingNew");
+        assert_eq!(details["last_notification_age_ms"], 115_000);
     }
 
     #[test]

@@ -176,6 +176,7 @@ impl AgentBackend for OpenRouterBackend {
             backend_key: OPENROUTER_BACKEND_KEY.to_string(),
             provider_name: OPENROUTER_BACKEND_NAME.to_string(),
             sent_model: request.model.to_string(),
+            reply_model: None,
             account_id: Some(account_id),
             withdrawal: None,
         })
