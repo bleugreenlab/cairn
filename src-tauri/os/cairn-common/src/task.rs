@@ -59,12 +59,12 @@ where
 
 // Box at the public entry points, before forwarding or capturing the future:
 // carrying it inline through those frames multiplies large callers' stack use.
+// Erase the boxed future so Tokio only specializes the task by output type.
 #[track_caller]
-fn spawn_boxed_on<F>(handle: &Handle, future: Pin<Box<F>>) -> JoinHandle<F::Output>
-where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
-{
+fn spawn_boxed_on<T: Send + 'static>(
+    handle: &Handle,
+    future: Pin<Box<dyn Future<Output = T> + Send + 'static>>,
+) -> JoinHandle<T> {
     // Construct outside the async body: cancellation before first poll must
     // retire the count too. Capturing the guard also covers spawn panics.
     let guard = Guard::new(handle, Location::caller());
@@ -215,6 +215,23 @@ mod tests {
     }
 
     #[test]
+    fn distinct_futures_with_the_same_output_keep_their_own_sites() {
+        let rt = runtime();
+        rt.block_on(async {
+            let first = line!() + 1;
+            let cancelled = spawn_on(rt.handle(), std::future::ready(1));
+            let second = line!() + 1;
+            let completed = spawn(async { 2 });
+            let sites = snapshot(rt.handle(), 2).top_sites;
+            assert_eq!([sites[0].line, sites[1].line], [first, second]);
+            cancelled.abort();
+            assert!(cancelled.await.unwrap_err().is_cancelled());
+            assert_eq!(completed.await.unwrap(), 2);
+            assert_eq!(snapshot(rt.handle(), 2).total_live, 0);
+        });
+    }
+
+    #[test]
     fn lifecycle_completion_panic_cancel_unpolled_and_shutdown() {
         let rt = runtime();
         let handle = rt.handle().clone();
@@ -254,6 +271,7 @@ mod tests {
             let (entered, has_entered) = tokio::sync::oneshot::channel();
             let (resume, resumed) = tokio::sync::oneshot::channel::<()>();
             let (finished, has_finished) = tokio::sync::oneshot::channel();
+            let site = line!() + 1;
             let waiter = to_completion(async move {
                 entered.send(()).unwrap();
                 resumed.await.unwrap();
@@ -261,8 +279,10 @@ mod tests {
             });
             has_entered.await.unwrap();
             drop(waiter);
+            assert_eq!(snapshot(rt.handle(), 1).top_sites[0].line, site);
             resume.send(()).unwrap();
             assert_eq!(has_finished.await.unwrap(), 7);
+            assert_eq!(snapshot(rt.handle(), 1).total_live, 0);
             assert_eq!(to_completion(async { 7 }).await, 7);
         });
     }

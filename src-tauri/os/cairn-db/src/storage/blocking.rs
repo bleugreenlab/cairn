@@ -1,6 +1,7 @@
 use std::any::Any;
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::pin::Pin;
 use std::sync::OnceLock;
 
 use cairn_platform::runtime_regions::hand_off_and_block;
@@ -91,6 +92,27 @@ where
     F: FnOnce() -> Fut + Send,
     Fut: Future<Output = Result<T, String>>,
 {
+    // Keep both the future and its result type out of the runtime machinery.
+    // Only the factory crosses threads; it borrows the slot until the driver returns.
+    let mut result = None;
+    let slot = &mut result;
+    drive(
+        installed,
+        Box::new(move || {
+            off_frame_local(move || {
+                let future = make_future();
+                async move {
+                    *slot = Some(future.await);
+                }
+            })
+        }),
+    )?;
+    result.expect("database future completed without recording its result")
+}
+
+type Factory<'a> = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + 'a>> + Send + 'a>;
+
+fn drive(installed: Option<&Handle>, make_future: Factory<'_>) -> Result<(), String> {
     match Handle::try_current() {
         Ok(current) if current.runtime_flavor() == RuntimeFlavor::MultiThread => {
             hand_off_and_block(|| on_this_thread(&current, make_future))
@@ -103,25 +125,12 @@ where
     }
 }
 
-fn on_this_thread<T, F, Fut>(runtime: &Handle, make_future: F) -> Result<T, String>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<T, String>>,
-{
-    // Boxed because the future's state would otherwise land on the caller's
-    // stack, which on a worker is already part-way down a task's poll.
-    catch_unwind(AssertUnwindSafe(|| {
-        runtime.block_on(off_frame_local(make_future))
-    }))
-    .map_err(|payload| database_task_panicked(&*payload))?
+fn on_this_thread(runtime: &Handle, make_future: Factory<'_>) -> Result<(), String> {
+    catch_unwind(AssertUnwindSafe(|| runtime.block_on(make_future())))
+        .map_err(|payload| database_task_panicked(&*payload))
 }
 
-fn on_a_scoped_thread<T, F, Fut>(make_future: F) -> Result<T, String>
-where
-    T: Send,
-    F: FnOnce() -> Fut + Send,
-    Fut: Future<Output = Result<T, String>>,
-{
+fn on_a_scoped_thread(make_future: Factory<'_>) -> Result<(), String> {
     std::thread::scope(|scope| {
         scope
             .spawn(move || {
@@ -129,7 +138,8 @@ where
                     .enable_all()
                     .build()
                     .map_err(|e| format!("Failed to start database runtime: {e}"))?
-                    .block_on(make_future())
+                    .block_on(make_future());
+                Ok(())
             })
             .join()
             .map_err(|payload| database_task_panicked(&*payload))?
@@ -155,6 +165,42 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn factory_builds_a_local_future_before_runtime_entry_on_the_selected_thread() {
+        let runtime = runner_runtime();
+        let input = String::from("borrowed");
+        for installed in [None, Some(runtime.handle())] {
+            let output = bridge(installed, || {
+                assert!(Handle::try_current().is_err());
+                let created = thread::current().id();
+                let local = std::rc::Rc::new(input.as_str());
+                async move {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    assert_eq!(created, thread::current().id());
+                    Ok((*local, created))
+                }
+            })
+            .unwrap();
+            assert!(std::ptr::eq(output.0, input.as_str()));
+            assert_eq!(output.1 == thread::current().id(), installed.is_some());
+        }
+    }
+
+    #[test]
+    fn both_drivers_distinguish_factory_and_poll_panics_from_returned_errors() {
+        let runtime = runner_runtime();
+        for installed in [None, Some(runtime.handle())] {
+            let factory = bridge(installed, || -> std::future::Ready<Result<(), String>> {
+                panic!("factory")
+            });
+            assert_eq!(factory, Err("Database task panicked: factory".into()));
+            let poll = bridge::<(), _, _>(installed, || async { panic!("poll") });
+            assert_eq!(poll, Err("Database task panicked: poll".into()));
+            let error = bridge::<(), _, _>(installed, || async { Err("unchanged".into()) });
+            assert_eq!(error, Err("unchanged".into()));
+        }
     }
 
     #[test]
