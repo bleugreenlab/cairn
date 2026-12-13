@@ -316,6 +316,7 @@ const REBUILD_PHASES: &[&str] = &[
     "voice-engine",
     "executor-coverage",
     "backup",
+    "relaunch-wait",
     "stop-runner",
     "quit-desktop",
     "resume-previous",

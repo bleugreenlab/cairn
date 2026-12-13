@@ -2832,6 +2832,7 @@ async fn run_batch(orch: &Orchestrator, spec: BatchSpec<'_>) -> BatchOutcome {
         containment: None,
         timeout_bases: Vec::new(),
         items: vec![ProcessBatchItem {
+            stop_grace_ms: None,
             stated_admission: None,
             header: spec.header.to_string(),
             stream_id: format!("{request_id}:item-0"),

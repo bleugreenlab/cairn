@@ -3053,6 +3053,7 @@ pub mod testing {
         generation: u64,
     ) -> crate::fleet::CellOutcome {
         let item = cairn_common::executor_protocol::ProcessBatchItemOutcome {
+            teardown: None,
             header: header.into(),
             body: String::new(),
             succeeded: true,

@@ -217,6 +217,7 @@ mod tests {
         cpu_ms: Option<u64>,
     ) -> ProcessBatchItemOutcome {
         ProcessBatchItemOutcome {
+            teardown: None,
             header: header.into(),
             body: "out".into(),
             succeeded: true,

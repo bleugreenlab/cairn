@@ -424,3 +424,129 @@ pub enum PrepareStep {
     /// Fetching and installing a native engine's pinned artifact.
     Runtime,
 }
+
+/// Why a command ended without a result about itself, when neither its own
+/// exit nor its elapsed-time bound decided it: the executor ended it, or the
+/// kernel took part of its process tree.
+///
+/// A stop is never a result about the command's tree, and readers must not
+/// turn it into one: a stalled check is a named non-verdict, a cancelled one is
+/// a withdrawal, and an out-of-memory kill is the machine's capacity.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(
+    tag = "cause",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum CommandStop {
+    /// The command's process tree wrote no output, burned less than the
+    /// executor's progress threshold of CPU, and moved less than its threshold
+    /// of storage I/O for `quiet_ms`, with no member waiting on storage when
+    /// the stop was decided and nothing on the executor's side holding it up.
+    Silent {
+        quiet_ms: u64,
+        /// When the command last wrote anything. `None` when it wrote nothing
+        /// at all after it started.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_output_unix_ms: Option<u64>,
+        /// CPU the whole tree used across the quiet window, as sampled.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cpu_ms_in_window: Option<u64>,
+        /// Bytes the whole tree read from or wrote to storage across the quiet
+        /// window, as sampled. `None` from an executor that does not measure it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        storage_io_bytes_in_window: Option<u64>,
+        /// The tree as the executor read it just before ending it, waiting
+        /// members first, so a hung tree and a disk-bound one read differently
+        /// after the fact. Bounded; empty when it could not be read.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tree: Vec<StoppedProcess>,
+    },
+    /// The request the command belonged to was withdrawn while it ran.
+    Cancelled,
+    /// The executor was stopping, because its runner shut it down or it was
+    /// sent a stop signal, and ended the command rather than abandon it.
+    ExecutorStopping {
+        /// Why the executor was stopping, as its runner or the signal said.
+        reason: String,
+    },
+    /// The kernel's out-of-memory killer killed a process of the command's tree
+    /// while it ran, and the command then failed. Whatever exit code the leader
+    /// chose afterwards (a cargo whose rustc was killed exits 101) is the
+    /// consequence of the kill, not a verdict on the code.
+    ///
+    /// Named from the executor's cgroup `oom_kill` counter and the tree member
+    /// that left when it advanced, never from the exit code alone.
+    OomKilled {
+        pid: u32,
+        /// The victim's largest size the executor saw: resident plus swapped
+        /// where the platform reports swap per process.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rss_bytes: Option<u64>,
+        /// The machine's physical memory.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine_total_bytes: Option<u64>,
+        /// The victim's short name (`rustc`), when the executor read it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        process_name: Option<String>,
+        /// The executor's own memory bound, when that bound is what the kill
+        /// enforced: the unit's cgroup counted an out-of-memory event of its
+        /// own alongside the kill. `None` for a kill the whole machine
+        /// running out made.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bound_bytes: Option<u64>,
+    },
+}
+
+/// One process of a stalled command's tree, read just before the stop ended it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StoppedProcess {
+    pub pid: u32,
+    /// The kernel's state letter for it: `D` is an uninterruptible wait,
+    /// almost always on storage. `None` where the platform does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// The kernel function it was sleeping in (Linux `/proc/<pid>/wchan`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wchan: Option<String>,
+    /// CPU it had used since it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_ms: Option<u64>,
+    /// Bytes it had read from or written to storage since it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_io_bytes: Option<u64>,
+    /// Its command line, truncated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+}
+
+/// A signal a command's teardown sent its process tree.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum TeardownSignal {
+    #[serde(rename = "SIGTERM")]
+    Term,
+    #[serde(rename = "SIGKILL")]
+    Kill,
+}
+
+/// What the executor's teardown did to a command it ended, as only the
+/// executor can know it: the signals it sent, whether the tree was gone
+/// before the grace ran out, and whether it verified nothing was left.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandTeardown {
+    /// When the teardown began.
+    pub at_unix_ms: u64,
+    /// The SIGTERM-to-SIGKILL grace it allowed.
+    pub grace_ms: u64,
+    /// The signals it sent, in order. Empty when the tree had already ended.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signals: Vec<TeardownSignal>,
+    /// Whether every process of the tree ended before the grace ran out, so
+    /// no SIGKILL was needed and the command's own exit handlers could run.
+    pub exited_within_grace: bool,
+    /// Whether the executor verified that no process of the tree it could
+    /// attribute was left alive.
+    pub tree_confirmed_gone: bool,
+}

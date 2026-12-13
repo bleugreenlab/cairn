@@ -324,6 +324,7 @@ mod tests {
 
     fn item(command: &str) -> ProcessBatchItem {
         ProcessBatchItem {
+            stop_grace_ms: None,
             stated_admission: None,
             header: "item".into(),
             stream_id: "s:0".into(),
@@ -386,6 +387,7 @@ mod tests {
         // An item whose submitter named its identity is a configured check,
         // whose own declaration splits it.
         let configured = ProcessBatchItem {
+            stop_grace_ms: None,
             command_resource_identity: Some(
                 cairn_common::executor_protocol::CommandResourceIdentity {
                     version: 1,
@@ -397,6 +399,7 @@ mod tests {
         };
         // A shell item whose positional arguments the text does not show.
         let positional = ProcessBatchItem {
+            stop_grace_ms: None,
             args: vec![
                 "cargo test -p cairn-common".into(),
                 "-p".into(),

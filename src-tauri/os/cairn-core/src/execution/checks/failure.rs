@@ -2246,7 +2246,10 @@ pub(super) fn stopped_command_failure(
         // failure, so nothing is charged to the platform it ran on. A
         // preemption for an inference load is the one cancellation that is
         // presented again, and it names the machine it was taken from.
-        cairn_common::executor_protocol::CommandStop::Cancelled => {
+        // A stopping executor ends a check the way a cancellation does: the
+        // check has no verdict, and the boot re-drive runs it again.
+        cairn_common::executor_protocol::CommandStop::Cancelled
+        | cairn_common::executor_protocol::CommandStop::ExecutorStopping { .. } => {
             match cancelled_check(cancel_cause(account)) {
                 CheckExecutionFailure::Substrate(failure) => failure,
                 cancelled => return cancelled,

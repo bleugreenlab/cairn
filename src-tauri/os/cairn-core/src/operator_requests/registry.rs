@@ -185,6 +185,16 @@ pub(crate) trait RequestConsumer: Send + Sync {
     ) -> Result<(), String> {
         Err(format!("{} has no bounded cancel", self.kind()))
     }
+    /// An operator-proven request that an acting attempt stop waiting and go
+    /// on. Only a consumer with a wait the operator may end answers it.
+    async fn proceed(
+        &self,
+        _orch: &Orchestrator,
+        _context: &AcceptedRequestContext,
+        _operator: &cairn_common::identity::PrincipalRef,
+    ) -> Result<(), String> {
+        Err(format!("{} has no wait to end", self.kind()))
+    }
 }
 
 /// Registration is runner code, never a resource mutation, plugin payload or

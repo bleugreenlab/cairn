@@ -748,6 +748,15 @@ pub struct FencedCommandReport {
     /// above are then that second attempt's: the one that counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_refusal: Option<FencedCommandRefusedAttempt>,
+    /// Why the executor ended the command, when it did rather than the
+    /// command ending itself or reaching its timeout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<crate::wire_vocabulary::CommandStop>,
+    /// How the executor's teardown ended the command, when it ended it (a
+    /// stop or the timeout): the signals, the grace, and whether the tree
+    /// was confirmed gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teardown: Option<crate::wire_vocabulary::CommandTeardown>,
     /// When the attempt's command first spawned, by its executor's clock: the
     /// end of everything it waited on after the acceptance (the queue, its
     /// machine's preparation, any wait to run alone). For a rerun with no

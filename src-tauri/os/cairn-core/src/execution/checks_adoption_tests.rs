@@ -92,6 +92,7 @@ pub(super) async fn boot(home: &Path, local: Arc<LocalDb>) -> Orchestrator {
 pub(super) fn result(orch: &Orchestrator) -> crate::fleet::UnboundResult {
     let environment = cairn_checkenv::verdict_environment_hash(Vec::<String>::new(), |_| None);
     let item = ProcessBatchItemOutcome {
+        teardown: None,
         header: "smoke".into(),
         body: "remote smoke passed".into(),
         succeeded: true,
@@ -1385,6 +1386,7 @@ pub(super) fn batch_item(
     crate::fleet::PureVerdictBatchItem {
         result_identity: crate::execution::cache::CheckResultIdentity::new("p", name, input),
         process: ProcessBatchItem {
+            stop_grace_ms: None,
             stated_admission: None,
             header: name.into(),
             stream_id: stream.into(),

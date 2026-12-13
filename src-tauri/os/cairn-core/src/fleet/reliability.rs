@@ -50,7 +50,9 @@ impl CommandOutcome {
         selected_nothing: bool,
     ) -> Option<Self> {
         match stop {
-            Some(CommandStop::Cancelled) => return None,
+            // Withdrawn, or ended because its executor was stopping: neither
+            // says anything about the machine.
+            Some(CommandStop::Cancelled | CommandStop::ExecutorStopping { .. }) => return None,
             Some(CommandStop::Silent { .. }) => return Some(Self::Stalled),
             // The kernel SIGKILLed part of the tree for want of memory on this
             // machine: the same signal death a wrapper reports as 137, so the

@@ -7,7 +7,7 @@
 use cairn_common::executor_protocol::{
     CellCommandClass, CellOutcome, CellRequest, ExecutorSelector, PlacementMobility,
     PlacementWorkClass, ProcessBatch, ProcessBatchExecution, ProcessBatchItem, ProcessEnvironment,
-    ProcessSandboxMode, RepositoryLocator,
+    ProcessSandboxMode, RepositoryLocator, OPERATOR_ACT_STOP_GRACE_MS,
 };
 use cairn_common::run_contract::RUN_BATCH_CEILING_MS;
 use cairn_common::wire_vocabulary::CellPriority;
@@ -99,6 +99,9 @@ fn operator_act_batch(act: &OperatorAct, runner_context_id: String) -> ProcessBa
             .then(credential_floor_envelope),
         timeout_bases: Vec::new(),
         items: vec![ProcessBatchItem {
+            // Every stop Cairn makes of the act, its own shutdown included,
+            // leaves the command's exit handlers this long to run.
+            stop_grace_ms: Some(OPERATOR_ACT_STOP_GRACE_MS),
             stated_admission: None,
             header: "fenced_command".into(),
             stream_id: format!("{}:item-0", act.cell_request_id()),
@@ -124,8 +127,8 @@ fn operator_act_batch(act: &OperatorAct, runner_context_id: String) -> ProcessBa
 
 /// The cell request and batch an act becomes, built together so the request
 /// requires every peer feature its batch carries: placement then refuses an
-/// executor too old to run the act as accepted (in the login-shell
-/// environment, or with no sandbox) rather than letting it drop the field and
+/// executor too old to run the act as accepted (with its stop grace, and a
+/// record of any stop Cairn makes) rather than letting it drop the field and
 /// run it otherwise.
 pub(super) fn operator_act_submission(
     act: &OperatorAct,
@@ -145,6 +148,19 @@ impl Fleet {
         orch: &Orchestrator,
         act: &OperatorAct,
     ) -> (CellRequest, CellOutcome) {
+        let key = (
+            act.cell_request_id().to_string(),
+            act.cell_attempt_id().to_string(),
+        );
+        // Held until this submission ends, so a waiting relaunch counts the
+        // act from now, through placement and the run.
+        let _admitted = match self
+            .await_relaunch_hold(&act.act().executor_id, act.grant_record(), &key)
+            .await
+        {
+            Ok(admitted) => admitted,
+            Err(stopped) => return (operator_act_request(act), *stopped),
+        };
         self.register_operator_act(act);
         let runner_context_id = uuid::Uuid::new_v4().to_string();
         let output = output_guard::RelayedOutput::shared();
@@ -186,7 +202,7 @@ impl Fleet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_common::executor_protocol::PolicyMode;
+    use cairn_common::executor_protocol::{PeerFeature, PolicyMode};
     use cairn_common::requests::{FencedCommandAct, FencedCommandSandbox};
 
     fn act(sandbox: Option<FencedCommandSandbox>) -> FencedCommandAct {
@@ -208,8 +224,9 @@ mod tests {
     /// An act with no sandbox carries no containment envelope in its batch,
     /// because the floor's evidence does not describe a spawn with no
     /// profile, while its cell request still places it only where the floor
-    /// is measured refused. It keeps the act's whole timeout, and passes both
-    /// the dispatch-side and the executor-side envelope relation.
+    /// is measured refused. Every act carries the operator stop grace and so
+    /// needs an executor that honours it, keeps the act's whole timeout, and
+    /// passes both the dispatch-side and the executor-side envelope relation.
     #[test]
     fn an_unsandboxed_act_is_placed_by_the_floor_but_carries_no_envelope() {
         let unsandboxed = OperatorAct::for_test(act(Some(FencedCommandSandbox::Unsandboxed)));
@@ -220,7 +237,15 @@ mod tests {
         assert_eq!(selector.containment, Some(credential_floor_envelope()));
         assert_eq!(
             request.required_peer_features,
+            vec![PeerFeature::OperatorActStop]
+        );
+        assert_eq!(
+            request.required_peer_features,
             batch.required_peer_features()
+        );
+        assert_eq!(
+            batch.items[0].stop_grace_ms,
+            Some(OPERATOR_ACT_STOP_GRACE_MS)
         );
         assert_eq!(batch.items[0].timeout_ms, 90_000);
         assert_eq!(request.timeout_ms, 90_000);
@@ -238,7 +263,7 @@ mod tests {
             .is_ok());
 
         let floored = OperatorAct::for_test(act(None));
-        let (_, batch) = operator_act_submission(&floored, "context".into());
+        let (request, batch) = operator_act_submission(&floored, "context".into());
         assert_eq!(batch.sandbox_mode, ProcessSandboxMode::CredentialFloor);
         assert_eq!(batch.containment, Some(credential_floor_envelope()));
         assert!(batch
@@ -247,5 +272,9 @@ mod tests {
             .unwrap()
             .matches_policy_mode(PolicyMode::of(batch.sandbox_mode))
             .is_ok());
+        assert_eq!(
+            request.required_peer_features,
+            vec![PeerFeature::OperatorActStop]
+        );
     }
 }

@@ -147,6 +147,32 @@ impl OperatorAct {
             ..Self::for_test(act)
         }
     }
+
+    /// This act as its attempt's first cell, whose grant is recorded before
+    /// it is sent.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn recording_its_grant(self) -> Self {
+        Self {
+            grant_record: GrantRecord::RecordBeforeSend(GrantMarker {
+                attempt_id: self.cell_attempt_id.clone(),
+                claim_id: "claim".into(),
+            }),
+            ..self
+        }
+    }
+
+    /// Submit this act on the fleet's operator-act path, as the consumer
+    /// does, on a task of its own.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn submitted_on_a_task(
+        self,
+        orch: Orchestrator,
+    ) -> tokio::task::JoinHandle<(
+        cairn_common::executor_protocol::CellRequest,
+        cairn_common::executor_protocol::CellOutcome,
+    )> {
+        cairn_common::task::spawn(async move { orch.fleet.submit_operator_act(&orch, &self).await })
+    }
 }
 
 /// How a run request's result names the confinement a run ran under.

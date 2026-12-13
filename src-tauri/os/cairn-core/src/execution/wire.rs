@@ -264,6 +264,7 @@ pub(crate) fn build_check_batch_wire(
                 &item.input_hash,
             ),
             process: ProcessBatchItem {
+                stop_grace_ms: None,
                 stated_admission: None,
                 header: item.name.clone(),
                 stream_id: item.stream_id.clone(),

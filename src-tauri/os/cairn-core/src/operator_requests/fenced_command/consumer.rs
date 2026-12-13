@@ -46,9 +46,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cairn_common::executor_protocol::{
-    CellOutcome, CellRequest, CellUnavailableReason, MutationPolicy, NodeScratchGrant,
-    OperatorEnvironment, ProcessBatchItemOutcome, ProcessSandboxMode, ProfileRefusal,
-    ScratchWriteBackOutcome,
+    CellOutcome, CellRequest, CellUnavailableReason, CommandStop, CommandTeardown, MutationPolicy,
+    NodeScratchGrant, OperatorEnvironment, ProcessBatchItemOutcome, ProcessSandboxMode,
+    ProfileRefusal, ScratchWriteBackOutcome,
 };
 use cairn_common::requests::{
     DeclaredPublish, FencedCommandAcceptance, FencedCommandAct, FencedCommandExecutorReport,
@@ -326,6 +326,10 @@ pub(crate) enum Observed {
         /// The sandbox refusal the executor recognised in the output, when
         /// the spawn carried a profile.
         profile_refusal: Option<ProfileRefusal>,
+        /// Why the executor ended the command, when it did.
+        stopped: Option<Box<CommandStop>>,
+        /// How the executor's teardown ended it, when it ended it.
+        teardown: Option<Box<CommandTeardown>>,
         /// When the command spawned, by its executor's clock.
         started_at_ms: Option<u64>,
     },
@@ -343,6 +347,8 @@ struct ActItem {
     output: String,
     environment: Option<OperatorEnvironment>,
     profile_refusal: Option<ProfileRefusal>,
+    stopped: Option<CommandStop>,
+    teardown: Option<CommandTeardown>,
     started_at_ms: Option<u64>,
 }
 
@@ -360,6 +366,8 @@ fn act_item(exit_code: Option<i32>, timed_out: bool, output: &str) -> ActItem {
                 output: item.body,
                 environment: item.operator_environment,
                 profile_refusal: item.profile_refusal,
+                stopped: item.stop,
+                teardown: item.teardown,
                 started_at_ms: (item.started_at_unix_ms > 0).then_some(item.started_at_unix_ms),
             }
         }
@@ -369,6 +377,8 @@ fn act_item(exit_code: Option<i32>, timed_out: bool, output: &str) -> ActItem {
             output: output.to_string(),
             environment: None,
             profile_refusal: None,
+            stopped: None,
+            teardown: None,
             started_at_ms: None,
         },
     }
@@ -393,6 +403,8 @@ fn observe(outcome: &CellOutcome) -> Observed {
                 connection_generation: metadata.executor_connection_generation,
                 environment: item.environment,
                 profile_refusal: item.profile_refusal,
+                stopped: item.stopped.map(Box::new),
+                teardown: item.teardown.map(Box::new),
                 started_at_ms: item.started_at_ms,
             }
         }
@@ -527,6 +539,8 @@ fn empty_report(attempt_id: &str) -> FencedCommandReport {
         sealed_commit: None,
         base: None,
         sandbox_refusal: None,
+        stopped: None,
+        teardown: None,
         started_at_ms: None,
     }
 }
@@ -552,6 +566,8 @@ fn apply_observed(
             connection_generation,
             environment,
             profile_refusal: _,
+            stopped,
+            teardown,
             started_at_ms,
         } => {
             report.started_at_ms = started_at_ms;
@@ -591,10 +607,17 @@ fn apply_observed(
                 connection_generation,
                 hostname: None,
             });
+            let stopped_by_cairn = stopped.as_deref().is_some_and(CommandStop::is_cairns_own);
+            report.stopped = stopped.map(|stop| *stop);
+            report.teardown = teardown.map(|teardown| *teardown);
             // A non-zero exit or a timeout is still the act performed: the
-            // command ran and failed.
+            // command ran and failed. A command Cairn itself stopped did not
+            // get to finish, which is a failed run, never an unknown one: the
+            // request reopens for the operator to accept again.
             if retargeted {
                 RequestAttemptOutcome::Inconclusive
+            } else if stopped_by_cairn {
+                RequestAttemptOutcome::Failed
             } else {
                 RequestAttemptOutcome::Done
             }
@@ -814,6 +837,13 @@ fn unclean(observed: &Observed, accepted_device: &str) -> Option<LandsEnd> {
                 "the command ran on device {device_id}, not the accepted {accepted_device}; nothing lands"
             )))
         }
+        Observed::Ran {
+            stopped: Some(stop),
+            ..
+        } if stop.is_cairns_own() => Some(LandsEnd::Failed(format!(
+            "Cairn stopped the command ({}); nothing lands",
+            stop.describe()
+        ))),
         Observed::Ran {
             exit_code: Some(0),
             timed_out: false,
@@ -2034,6 +2064,8 @@ mod tests {
             connection_generation: generation,
             environment: None,
             profile_refusal: None,
+            stopped: None,
+            teardown: None,
             started_at_ms: Some(5_000),
         }
     }
@@ -2060,6 +2092,8 @@ mod tests {
                 line: LOG_REFUSAL.into(),
                 tool: None,
             }),
+            stopped: None,
+            teardown: None,
             started_at_ms: Some(1_000),
         }
     }
@@ -2202,6 +2236,73 @@ mod tests {
                 None => assert!(!body.detail.unwrap_or_default().contains("rerun")),
             }
         }
+    }
+
+    /// cairn/9125: an act its executor halted while stopping (a runner
+    /// restart) ran and failed; it is never 'whether the command ran is
+    /// unknown'. The report keeps the cause, the teardown and the output, and
+    /// the request page and the filer's wake say Cairn stopped it.
+    #[tokio::test]
+    async fn an_act_its_executor_stopped_is_a_failed_run_saying_so() {
+        use cairn_common::executor_protocol::TeardownSignal;
+        let cause = CommandStop::ExecutorStopping {
+            reason: "Cairn's runner is stopping or restarting".into(),
+        };
+        let teardown = CommandTeardown {
+            at_unix_ms: 1_797_050_032_000,
+            grace_ms: 2_000,
+            signals: vec![TeardownSignal::Term, TeardownSignal::Kill],
+            exited_within_grace: false,
+            tree_confirmed_gone: true,
+        };
+        let item = json!([{
+            "header": "fenced_command", "body": "flashing bench image\n", "succeeded": false,
+            "suspended": false, "startedAtUnixMs": 1, "finishedAtUnixMs": 2, "durationMs": 98_000,
+            "stop": {"cause": "executorStopping", "reason": "Cairn's runner is stopping or restarting"},
+            "teardown": teardown,
+        }]);
+        let read_back = act_item(Some(1), false, &item.to_string());
+        assert_eq!(read_back.stopped, Some(cause.clone()));
+        assert_eq!(read_back.teardown, Some(teardown.clone()));
+
+        let mut stopped = ran(143, "device-1", 4);
+        if let Observed::Ran {
+            stopped: s,
+            teardown: t,
+            output,
+            duration_ms,
+            exit_code,
+            ..
+        } = &mut stopped
+        {
+            *s = Some(Box::new(cause));
+            *t = Some(Box::new(teardown));
+            *output = "flashing bench image\n".into();
+            *duration_ms = Some(98_000);
+            *exit_code = None;
+        }
+        let (_, report) = perform(&accepted(), vec![act_run(stopped)], Ok(())).await;
+        assert_eq!(report.outcome, RequestAttemptOutcome::Failed);
+        let body = read(&report);
+        assert!(body.ran);
+        assert!(body.stopped.is_some() && body.teardown.is_some());
+        assert_eq!(body.output, "flashing bench image\n");
+        let text = crate::operator_requests::wait::render_fenced_command(
+            "cairn://requests/229",
+            &body,
+            &report.outcome,
+            crate::operator_requests::wait::FencedCommandOutput::Window,
+        );
+        assert!(
+            text.starts_with("Operator request cairn://requests/229: the act ran and Cairn stopped the command at 04:33:52Z after 98.0 s, because its executor was stopping (Cairn's runner is stopping or restarting)."),
+            "{text}"
+        );
+        assert!(
+            text.contains("Stopped with: SIGTERM, then SIGKILL after the 2 s grace, so the command's exit handlers may not have finished; process tree confirmed gone"),
+            "{text}"
+        );
+        assert!(text.contains("flashing bench image"), "{text}");
+        assert!(!text.contains("unknown"), "{text}");
     }
 
     #[tokio::test]
@@ -2577,6 +2678,8 @@ mod tests {
                 output: "plain".into(),
                 environment: None,
                 profile_refusal: None,
+                stopped: None,
+                teardown: None,
                 started_at_ms: None,
             }
         );

@@ -691,6 +691,8 @@ mod declared_lands {
                     duration_ms: None,
                     environment: None,
                     profile_refusal: None,
+                    stopped: None,
+                    teardown: None,
                     started_at_ms: None,
                     device_id: String::new(),
                     connection_generation: 4,

@@ -3,7 +3,7 @@ use serde_json::json;
 
 /// The frozen fixtures' capture era: their runner and every machine spoke protocol 192. A
 /// historical fact, written as a literal and never derived from the current protocol constants.
-pub(in crate::fleet::placement_sim) const HISTORICAL_FIXTURE_PEER_PROTOCOL: u32 = 192;
+pub(in crate::fleet::placement_sim) const HISTORICAL_FIXTURE_PEER_PROTOCOL: u32 = 193;
 
 /// The fixture carried forward to the era of the oldest live gate, with that gate. Once the
 /// supported minimum reaches the frozen era, no machine older than it is accepted and no gate

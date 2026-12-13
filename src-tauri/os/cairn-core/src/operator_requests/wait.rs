@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use cairn_common::adjustment::Adjustment;
 use cairn_common::callback_contract::INLINE_DURABLE_WAIT_BUDGET;
+use cairn_common::executor_protocol::CommandStop;
 use cairn_common::protocol::CallbackRequest;
 use cairn_common::requests::{
     FencedCommandReport, FileOperatorRequest, FiledOperatorRequest, OperatorRequest,
@@ -703,10 +704,30 @@ pub fn render_fenced_command(
     outcome: &RequestAttemptOutcome,
     output_view: FencedCommandOutput<'_>,
 ) -> String {
+    let stopped_by_cairn = report.stopped.as_ref().filter(|stop| stop.is_cairns_own());
     let headline = if !report.ran && *outcome == RequestAttemptOutcome::Inconclusive {
         "whether the command ran is unknown".to_string()
     } else if !report.ran {
         "the act did not run".to_string()
+    } else if let Some(stop) = stopped_by_cairn {
+        let at = report
+            .teardown
+            .as_ref()
+            .map(|teardown| format!(" at {}", utc_clock(teardown.at_unix_ms)))
+            .unwrap_or_default();
+        let after = report
+            .duration_ms
+            .map(|ms| format!(" after {}", duration(ms)))
+            .unwrap_or_default();
+        match stop {
+            CommandStop::ExecutorStopping { reason } => format!(
+                "the act ran and Cairn stopped the command{at}{after}, because its executor was stopping ({reason})"
+            ),
+            other => format!(
+                "the act ran and Cairn stopped the command{at}{after}: {}",
+                other.describe()
+            ),
+        }
     } else if report.timed_out {
         "the act ran and the command timed out".to_string()
     } else {
@@ -718,6 +739,9 @@ pub fn render_fenced_command(
     let mut lines = vec![format!("Operator request {uri}: {headline}.")];
     if let Some(ms) = report.duration_ms {
         lines.push(format!("Duration: {}", duration(ms)));
+    }
+    if let Some(teardown) = &report.teardown {
+        lines.push(format!("Stopped with: {}", teardown.describe()));
     }
     if let Some(executor) = &report.executor {
         lines.push(format!(
@@ -825,6 +849,17 @@ pub fn render_fenced_command(
         lines.push("The command printed no output.".to_string());
     }
     lines.join("\n")
+}
+
+/// `04:33:52Z`: a wall-clock moment as the UTC time of day.
+fn utc_clock(unix_ms: u64) -> String {
+    let seconds = (unix_ms / 1_000) % 86_400;
+    format!(
+        "{:02}:{:02}:{:02}Z",
+        seconds / 3_600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
 }
 
 fn duration(ms: u64) -> String {
@@ -996,6 +1031,8 @@ mod tests {
             sealed_commit: None,
             base: None,
             sandbox_refusal: None,
+            stopped: None,
+            teardown: None,
             started_at_ms: None,
         }, "builtCommit": null})
     }

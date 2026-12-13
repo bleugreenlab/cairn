@@ -22,6 +22,15 @@ pub(super) struct OperatorAdoptions {
     /// while the submission is in flight. Every `fenced_command` cell has one;
     /// placement refuses to send one that does not.
     grant_records: HashMap<RequestIdentity, GrantRecord>,
+    /// While a rebuild waits to relaunch, a new operator act for this Mac's
+    /// executor waits before it is placed, so it neither starts under a
+    /// runner about to stop nor keeps the wait going ([`Fleet::set_relaunch_hold`]).
+    relaunch_hold: bool,
+    /// Acts for this Mac that passed the hold while it was released, by
+    /// request attempt, with when (Unix ms): each counts as held until its
+    /// submission ends, granted or not, so an act already queued for
+    /// placement when the hold engages is waited for rather than missed.
+    relaunch_admitted: HashMap<String, i64>,
     /// Holds each grant-record write until released, so a test can park it.
     #[cfg(test)]
     grant_mark_gate: Option<Arc<tokio::sync::Semaphore>>,
@@ -661,6 +670,103 @@ impl Fleet {
         }
     }
 
+    /// Engage or release the relaunch hold. Released, every act waiting on it
+    /// goes on to placement. Only the macOS rebuild consumer relaunches this
+    /// runner, so the hold is engaged and its held acts read there alone.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn set_relaunch_hold(&self, held: bool) {
+        let mut state = self.operator_adoptions.lock().unwrap();
+        if state.relaunch_hold != held {
+            state.relaunch_hold = held;
+            state.changed.notify_waiters();
+        }
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn relaunch_hold_for_test(&self) -> bool {
+        self.operator_adoptions.lock().unwrap().relaunch_hold
+    }
+
+    /// Wait while the relaunch hold stands for an act bound for this Mac's
+    /// executor, then admit it. The admission is taken under the same lock
+    /// the hold is set under, and counts the act as held until it drops at
+    /// the end of its submission, so a rebuild sees every act that passed
+    /// before the hold engaged, placed yet or not.
+    ///
+    /// Acts on other machines never wait: a rebuild stops only this one.
+    /// Neither does a later cell of an attempt already sent (a rerun with no
+    /// sandbox, a `lands` run on a moved tip): the attempt's grant already
+    /// holds the relaunch, and parking its next cell would wait on itself.
+    /// `Err` is the runner stopping first: the act is withdrawn before any
+    /// grant, so a restart carries its acceptance (tenet 1512).
+    pub(super) async fn await_relaunch_hold(
+        &self,
+        executor_id: &str,
+        grant: &GrantRecord,
+        key: &RequestIdentity,
+    ) -> Result<Option<RelaunchAdmission>, Box<CellOutcome>> {
+        let GrantRecord::RecordBeforeSend(marker) = grant else {
+            return Ok(None);
+        };
+        if executor_id != COLOCATED_EXECUTOR_ID {
+            return Ok(None);
+        }
+        let changed = self.operator_adoptions.lock().unwrap().changed.clone();
+        loop {
+            let notified = changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = self.operator_adoptions.lock().unwrap();
+                if !state.relaunch_hold {
+                    state
+                        .relaunch_admitted
+                        .insert(marker.attempt_id.clone(), unix_time_ms() as i64);
+                    return Ok(Some(RelaunchAdmission {
+                        state: self.operator_adoptions.clone(),
+                        attempt: marker.attempt_id.clone(),
+                    }));
+                }
+            }
+            tokio::select! {
+                biased;
+                at = self.runner_stop.stopped() => return Err(Box::new(self.stopped_outcome(at, key, None))),
+                () = &mut notified => {}
+            }
+        }
+    }
+
+    /// What a waiting relaunch holds for: every act for this Mac sent to it
+    /// and unsettled, and every act admitted past the hold and not yet
+    /// finished. The admissions are read first: one that finishes before the
+    /// store read is either granted there or never ran.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) async fn relaunch_held_acts(
+        &self,
+        db: &crate::storage::LocalDb,
+    ) -> Result<Vec<RelaunchHeldAct>, String> {
+        self.relaunch_held_acts_on(db, COLOCATED_EXECUTOR_ID).await
+    }
+
+    /// [`Fleet::relaunch_held_acts`] for the acts accepted for `executor_id`.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) async fn relaunch_held_acts_on(
+        &self,
+        db: &crate::storage::LocalDb,
+        executor_id: &str,
+    ) -> Result<Vec<RelaunchHeldAct>, String> {
+        let admitted = self
+            .operator_adoptions
+            .lock()
+            .unwrap()
+            .relaunch_admitted
+            .clone();
+        let unsettled = store::unsettled_operator_acts_on(db, executor_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(relaunch_held_acts(&unsettled, &admitted))
+    }
+
     /// Only the consumer calls this, after its request report commits.
     pub(crate) fn finish_operator_act(&self, attempt_id: &str) {
         let claim = self
@@ -885,6 +991,72 @@ impl Fleet {
     }
 }
 
+/// One operator act this Mac's executor is running: what a rebuild's
+/// relaunch waits for.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RelaunchHeldAct {
+    /// The request's `cairn://requests/N`.
+    pub request: String,
+    pub attempt: String,
+    /// When its act was sent to the machine.
+    pub started_at_unix_ms: i64,
+    /// Its start plus its own timeout: no wait for it lasts longer.
+    pub deadline_unix_ms: i64,
+}
+
+/// An act's admission past the relaunch hold; dropping it ends the act's
+/// count against a waiting relaunch.
+pub(crate) struct RelaunchAdmission {
+    state: Arc<Mutex<OperatorAdoptions>>,
+    attempt: String,
+}
+
+impl Drop for RelaunchAdmission {
+    fn drop(&mut self) {
+        self.state
+            .lock()
+            .unwrap()
+            .relaunch_admitted
+            .remove(&self.attempt);
+    }
+}
+
+/// The acts a relaunch waits for, from the unsettled acts for this Mac and
+/// the admissions past the hold. A sent act counts from its grant until its
+/// own timeout. One admitted and not yet sent counts from its admission, and
+/// may still wait out a placement as long as any batch's before its timeout.
+/// One neither sent nor admitted is parked behind the hold, or carried, and
+/// cannot start before the runner stops.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn relaunch_held_acts(
+    unsettled: &[store::UnsettledFencedAct],
+    admitted: &HashMap<String, i64>,
+) -> Vec<RelaunchHeldAct> {
+    unsettled
+        .iter()
+        .filter_map(|act| {
+            let (started, placement) = match (act.granted_at, admitted.get(&act.attempt_id)) {
+                (Some(granted), _) => (granted, 0),
+                (None, Some(at)) => (
+                    *at,
+                    i64::from(cairn_common::run_contract::RUN_BATCH_CEILING_MS),
+                ),
+                (None, None) => return None,
+            };
+            Some(RelaunchHeldAct {
+                request: act.request_uri.clone(),
+                attempt: act.attempt_id.clone(),
+                started_at_unix_ms: started,
+                deadline_unix_ms: started
+                    .saturating_add(placement)
+                    .saturating_add(act.timeout_ms),
+            })
+        })
+        .collect()
+}
+
 /// Attach must finish this before opening Ready/result ingestion. Failure is
 /// not an empty registry: retry while the existing boot gate stays closed.
 pub(super) async fn preload(
@@ -968,6 +1140,108 @@ mod tests {
             .unwrap()
             .register("attempt", "executor", reloaded);
         fleet
+    }
+
+    /// cairn/9125: while a rebuild waits to relaunch, a new act for this
+    /// Mac's executor waits before placement, an act for another machine
+    /// does not, releasing the hold lets the waiter go, and a runner stop
+    /// during the hold withdraws it before any grant.
+    ///
+    /// An act admitted before the hold engaged stays counted, sent or not,
+    /// until its submission ends; a later cell of an attempt already sent is
+    /// never parked, since the attempt's own grant is what the wait counts.
+    #[tokio::test]
+    async fn the_relaunch_hold_parks_only_new_acts_for_this_mac() {
+        let fleet = Fleet::default();
+        let key = (request_id("held"), "held".to_string());
+        let first = GrantRecord::RecordBeforeSend(GrantMarker {
+            attempt_id: "held".into(),
+            claim_id: "claim".into(),
+        });
+        let admitted = fleet
+            .await_relaunch_hold(COLOCATED_EXECUTOR_ID, &first, &key)
+            .await
+            .unwrap()
+            .expect("an act for this Mac is admitted");
+        fleet.set_relaunch_hold(true);
+        assert!(fleet
+            .operator_adoptions
+            .lock()
+            .unwrap()
+            .relaunch_admitted
+            .contains_key("held"));
+        drop(admitted);
+        assert!(fleet
+            .operator_adoptions
+            .lock()
+            .unwrap()
+            .relaunch_admitted
+            .is_empty());
+
+        assert!(fleet
+            .await_relaunch_hold("studio", &first, &key)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(fleet
+            .await_relaunch_hold(COLOCATED_EXECUTOR_ID, &GrantRecord::AlreadyGranted, &key)
+            .await
+            .unwrap()
+            .is_none());
+        let parked = fleet.await_relaunch_hold(COLOCATED_EXECUTOR_ID, &first, &key);
+        tokio::pin!(parked);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut parked)
+                .await
+                .is_err(),
+            "a new act for this Mac goes on while the hold stands"
+        );
+        fleet.set_relaunch_hold(false);
+        assert!(parked.await.unwrap().is_some());
+
+        fleet.set_relaunch_hold(true);
+        let parked = fleet.await_relaunch_hold(COLOCATED_EXECUTOR_ID, &first, &key);
+        fleet.runner_stop.begin(unix_time_ms());
+        assert!(matches!(
+            parked.await.map_err(|stopped| *stopped),
+            Err(CellOutcome::Unavailable {
+                reason: CellUnavailableReason::RunnerStopping { .. },
+                ..
+            })
+        ));
+    }
+
+    /// A relaunch waits for every act sent to this Mac until its timeout,
+    /// and for one admitted before the hold that placement has not sent yet;
+    /// an act neither sent nor admitted cannot start, so it is not waited for.
+    #[test]
+    fn the_relaunch_waits_for_sent_and_admitted_acts_only() {
+        let act = |attempt: &str, granted_at| store::UnsettledFencedAct {
+            attempt_id: attempt.into(),
+            request_uri: format!("cairn://requests/{attempt}"),
+            granted_at,
+            timeout_ms: 60_000,
+        };
+        let unsettled = [
+            act("sent", Some(1_000)),
+            act("queued", None),
+            act("parked", None),
+        ];
+        let admitted = HashMap::from([("queued".to_string(), 2_000)]);
+        let held = relaunch_held_acts(&unsettled, &admitted);
+        assert_eq!(
+            held.iter()
+                .map(|act| act.attempt.as_str())
+                .collect::<Vec<_>>(),
+            ["sent", "queued"]
+        );
+        assert_eq!(held[0].started_at_unix_ms, 1_000);
+        assert_eq!(held[0].deadline_unix_ms, 61_000);
+        assert_eq!(held[1].started_at_unix_ms, 2_000);
+        assert_eq!(
+            held[1].deadline_unix_ms,
+            2_000 + i64::from(cairn_common::run_contract::RUN_BATCH_CEILING_MS) + 60_000
+        );
     }
 
     fn result(key: &RequestIdentity) -> CellOutcome {

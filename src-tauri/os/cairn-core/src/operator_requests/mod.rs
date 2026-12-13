@@ -1512,9 +1512,47 @@ pub async fn cancel(
     appearance: &AppearanceSnapshot,
 ) -> Result<OperatorRequest, String> {
     validate_operator(principal, appearance)?;
+    let (adapter, context) = acting_attempt(orch, id, "cancelled").await?;
+    adapter
+        .cancel(orch, &context, principal)
+        .await
+        .map_err(scrub_text)?;
+    require_request(orch, id).await
+}
+
+/// Operator-proven end of an acting attempt's wait: a rebuild waiting to
+/// relaunch for operator acts still running goes ahead now. Authorized as a
+/// cancel is; the consumer refuses outside its wait.
+pub async fn proceed(
+    orch: &Orchestrator,
+    id: &str,
+    principal: &PrincipalRef,
+    appearance: &AppearanceSnapshot,
+) -> Result<OperatorRequest, String> {
+    validate_operator(principal, appearance)?;
+    let (adapter, context) = acting_attempt(orch, id, "told to go ahead").await?;
+    adapter
+        .proceed(orch, &context, principal)
+        .await
+        .map_err(scrub_text)?;
+    require_request(orch, id).await
+}
+
+/// The consumer and checked context of a request's acting attempt.
+async fn acting_attempt(
+    orch: &Orchestrator,
+    id: &str,
+    verb: &str,
+) -> Result<
+    (
+        std::sync::Arc<dyn registry::RequestConsumer>,
+        AcceptedRequestContext,
+    ),
+    String,
+> {
     let request = require_request(orch, id).await?;
     if request.state != RequestState::Acting {
-        return Err("Only an acting operator request can be cancelled".into());
+        return Err(format!("Only an acting operator request can be {verb}"));
     }
     let attempt = request
         .attempts
@@ -1529,7 +1567,7 @@ pub async fn cancel(
                 .iter()
                 .find(|attempt| attempt.state == RequestState::Acting)
         })
-        .ok_or("The request has no acting attempt to cancel")?;
+        .ok_or("The request has no acting attempt")?;
     let adapter = orch.operator_requests.consumer(request.kind.as_str())?;
     let context = recover_claimed_request(
         orch,
@@ -1538,11 +1576,7 @@ pub async fn cancel(
         adapter.clone(),
     )
     .await?;
-    adapter
-        .cancel(orch, &context, principal)
-        .await
-        .map_err(scrub_text)?;
-    require_request(orch, id).await
+    Ok((adapter, context))
 }
 
 /// A runner-owned checked reference, deliberately neither serializable nor

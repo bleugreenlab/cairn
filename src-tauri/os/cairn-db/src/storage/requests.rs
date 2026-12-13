@@ -2086,6 +2086,72 @@ pub async fn attempt_granted(db: &LocalDb, attempt: &str) -> DbResult<bool> {
     .await
 }
 
+/// One unsettled `fenced_command` attempt accepted for an executor, as a
+/// rebuild's relaunch reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsettledFencedAct {
+    pub attempt_id: String,
+    /// Its first member request's `cairn://requests/N`.
+    pub request_uri: String,
+    /// When its act was marked sent to the machine (Unix ms), if it was.
+    pub granted_at: Option<i64>,
+    pub timeout_ms: i64,
+}
+
+/// Every unsettled `fenced_command` attempt, raw or `lands`, accepted for
+/// `executor_id`, whatever state its request shows: no page bound, so no
+/// number of other requests can hide one.
+pub async fn unsettled_operator_acts_on(
+    db: &LocalDb,
+    executor_id: &str,
+) -> DbResult<Vec<UnsettledFencedAct>> {
+    let executor_id = executor_id.to_string();
+    db.read(move |conn| {
+        let executor_id = executor_id.clone();
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT a.id, r.number, a.granted_at, COALESCE(json_extract(a.acceptance_json,'$.fenced_command.act.timeout_ms'),0) FROM request_attempts a LEFT JOIN requests r ON r.id=json_extract(a.acceptance_json,'$.request_ids[0]') WHERE a.state IN ('accepted','acting') AND a.settled=0 AND json_extract(a.acceptance_json,'$.kind')='fenced_command' AND json_extract(a.acceptance_json,'$.fenced_command.act.executor_id')=?1 ORDER BY a.id",
+                    params![executor_id],
+                )
+                .await?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next().await? {
+                out.push(UnsettledFencedAct {
+                    attempt_id: row.text(0)?,
+                    request_uri: cairn_uri::build_request_uri(
+                        row.opt_i64(1)?
+                            .and_then(|number| u64::try_from(number).ok())
+                            .unwrap_or_default(),
+                    ),
+                    granted_at: row.opt_i64(2)?,
+                    timeout_ms: row.i64(3)?,
+                });
+            }
+            Ok(out)
+        })
+    })
+    .await
+}
+
+/// When `attempt`'s act was marked sent to a machine (Unix ms), if it was.
+pub async fn attempt_granted_at(db: &LocalDb, attempt: &str) -> DbResult<Option<i64>> {
+    let attempt = attempt.to_string();
+    db.read(move |conn| {
+        let attempt = attempt.clone();
+        Box::pin(async move {
+            Ok(text(
+                conn,
+                "SELECT CAST(granted_at AS TEXT) FROM request_attempts WHERE id=?1 AND granted_at IS NOT NULL",
+                params![attempt],
+            )
+            .await?
+            .and_then(|at| at.parse().ok()))
+        })
+    })
+    .await
+}
+
 /// `fenced_command` attempts written before `before` (seconds: accepted, or
 /// carried, before this boot), unsettled, and never sent to a machine: the
 /// acceptances a runner restart may carry.

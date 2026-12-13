@@ -566,6 +566,7 @@ mod tests {
         };
 
         let wire = ProcessBatchItemOutcome {
+            teardown: None,
             header: "bun dev".into(),
             body: "listening".into(),
             succeeded: true,

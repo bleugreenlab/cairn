@@ -1408,6 +1408,7 @@ impl RebuildConsumer {
             .await
             .map_err(|error| error.to_string())?;
         self.sync_adoption(orch, &job, &rows).await;
+        self.sync_relaunch_hold(orch, &rows).await;
         let mut reported = 0;
         for row in &rows {
             match self.settle(orch, row, actor).await {
@@ -1424,6 +1425,30 @@ impl RebuildConsumer {
             }
         }
         Ok(reported)
+    }
+
+    /// Hold new operator acts for this Mac while a rebuild waits to relaunch
+    /// or stops the runner, and answer the waiting actor with what is still
+    /// running here. An answer that cannot be read or written leaves the
+    /// actor to proceed after its silence bound, as rebuilds always have.
+    async fn sync_relaunch_hold(&self, orch: &Orchestrator, rows: &[RebuildRecord]) {
+        let (held, waiting) = relaunch_hold(rows);
+        orch.fleet.set_relaunch_hold(held);
+        let Some(row) = waiting else {
+            return;
+        };
+        let running = match orch.fleet.relaunch_held_acts(&orch.db.local).await {
+            Ok(running) => running,
+            Err(error) => {
+                tracing::warn!(rebuild = %row.id, %error, "could not list the operator acts a relaunch waits for");
+                return;
+            }
+        };
+        let document = relaunch_document(&running, chrono::Utc::now().timestamp_millis());
+        let path = self.host.rebuilds.join(&row.id).join("relaunch.json");
+        if let Err(error) = replace_private(&path, format!("{document}\n").as_bytes()) {
+            tracing::warn!(rebuild = %row.id, %error, "could not answer the relaunch wait");
+        }
     }
 
     pub(crate) async fn reconcile(&self, orch: &Orchestrator) -> Result<usize, String> {
@@ -1895,14 +1920,98 @@ impl RequestConsumer for RebuildConsumer {
         }
         // The actor polls this marker and owns its own stop fence, so a marker
         // that races stop-runner is reported by the actor as too late.
-        let marker = self.host.rebuilds.join(&id).join("cancel");
-        let content = json!({"requestedAt": chrono::Utc::now().to_rfc3339(), "operator": operator});
-        match write_private(&marker, format!("{content}\n").as_bytes(), 0o600) {
-            Ok(()) => Ok(()),
-            Err(_) if marker.is_file() => Ok(()),
-            Err(error) => Err(error),
+        write_marker(&self.host.rebuilds.join(&id).join("cancel"), operator)
+    }
+
+    /// Relaunch now: the actor stops waiting for operator acts still running
+    /// on this Mac and goes on to stop the runner, which stops them.
+    async fn proceed(
+        &self,
+        orch: &Orchestrator,
+        context: &AcceptedRequestContext,
+        operator: &PrincipalRef,
+    ) -> Result<(), String> {
+        let id = rebuild_id(&context.acceptance().attempt_id);
+        super::ingest_once(
+            &orch.db.local,
+            &self.host.rebuilds,
+            self.launchd.state().await.state,
+        )
+        .await?;
+        let row = ledger::get(&orch.db.local, &id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or("this attempt has not launched a rebuild actor")?;
+        if row.outcome.is_some() || open_phase_name(&row) != Some(RELAUNCH_WAIT) {
+            return Err("the rebuild is not waiting to relaunch".into());
+        }
+        write_marker(&self.host.rebuilds.join(&id).join("proceed"), operator)
+    }
+}
+
+/// Write an operator's marker for the actor; an existing one stands.
+fn write_marker(marker: &Path, operator: &PrincipalRef) -> Result<(), String> {
+    let content = json!({"requestedAt": chrono::Utc::now().to_rfc3339(), "operator": operator});
+    match write_private(marker, format!("{content}\n").as_bytes(), 0o600) {
+        Ok(()) => Ok(()),
+        Err(_) if marker.is_file() => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// The phase in which the actor waits for operator acts running on this Mac
+/// before it stops the runner (`awaitRelaunchClearance` in `rebuild-lib.ts`).
+const RELAUNCH_WAIT: &str = "relaunch-wait";
+
+fn open_phase_name(row: &RebuildRecord) -> Option<&str> {
+    row.phases
+        .iter()
+        .rev()
+        .find(|phase| phase.ended.is_none())
+        .map(|phase| phase.name.as_str())
+}
+
+/// Whether a rebuild holds new operator acts for this Mac, and the one
+/// waiting to relaunch, if any. The hold covers the wait, the runner stop
+/// that follows it, and the moment between the two, when the journal shows
+/// the wait ended and the stop not yet begun. It ends with the row's outcome
+/// or any later phase.
+fn relaunch_hold(rows: &[RebuildRecord]) -> (bool, Option<&RebuildRecord>) {
+    let mut held = false;
+    let mut waiting = None;
+    for row in rows.iter().filter(|row| row.outcome.is_none()) {
+        let latest =
+            open_phase_name(row).or_else(|| row.phases.last().map(|phase| phase.name.as_str()));
+        let open = open_phase_name(row).is_some();
+        match latest {
+            Some(RELAUNCH_WAIT) if open => {
+                held = true;
+                waiting = Some(row);
+            }
+            Some(RELAUNCH_WAIT | "stop-runner") => held = true,
+            _ => {}
         }
     }
+    (held, waiting)
+}
+
+/// What `relaunch.json` says: the acts held, and `clear` when there are none.
+fn relaunch_document(holding: &[impl serde::Serialize], written_at_unix_ms: i64) -> Value {
+    json!({
+        "writtenAt": written_at_unix_ms,
+        "holding": holding,
+        "clear": holding.is_empty(),
+    })
+}
+
+/// Replace `path` whole, so the actor never reads a partial answer.
+fn replace_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let staged = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    write_private(&staged, bytes, 0o600)?;
+    fs::rename(&staged, path).map_err(|error| {
+        let _ = fs::remove_file(&staged);
+        format!("could not replace {}: {error}", path.display())
+    })
 }
 
 /// Register the consumer and start its reconciler. Hosts call this once,
@@ -1927,4 +2036,4 @@ pub(crate) fn install(orch: &Orchestrator) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

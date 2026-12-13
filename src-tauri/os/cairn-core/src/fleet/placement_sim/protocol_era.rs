@@ -44,7 +44,7 @@ pub struct RetiredPeerFeature {
 
 /// Closed: a recorded name that is neither here nor in `PeerFeature::ALL` is refused, never
 /// dropped. Each entry is historical source, read at the last commit that still had the variant.
-pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 8] = [
+pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 9] = [
     // `Older executors: gated by [`PeerFeature::WholeMemoryCharge`]` under `Version 185` in
     // `executor_protocol.rs` at 1c70cbb9c7a8 (protocol 192). 2350a07c8702 (protocol 193)
     // replaced that line with a raise of the minimum to 185 and deleted the variant.
@@ -114,6 +114,14 @@ pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 8] = [
         gated_at: "70e03abd78918530a5cbfafca11560df31d60651",
         retired_by: "cairn://p/cairn/9095",
         minimum_raised_to: 192,
+    },
+    RetiredPeerFeature {
+        name: "PreviewSandbox",
+        since: 193,
+        retired_in: 201,
+        gated_at: "b648a486960f38875489d8c5e4724729c40ed877",
+        retired_by: "cairn://p/cairn/9125",
+        minimum_raised_to: 193,
     },
 ];
 
@@ -608,6 +616,14 @@ mod tests {
                     "cairn://p/cairn/9095",
                     192
                 ),
+                (
+                    "PreviewSandbox",
+                    193,
+                    201,
+                    "b648a486960f38875489d8c5e4724729c40ed877",
+                    "cairn://p/cairn/9125",
+                    193
+                ),
             ]
         );
         assert!(RETIRED_PEER_FEATURES
@@ -655,41 +671,41 @@ mod tests {
         assert_eq!(corpus.header.peer_protocol_basis, HISTORICAL);
         let mut resident = corpus.traces[0].arrivals[0].clone();
         resident.id = "retired-resident".into();
-        resident.required_peer_features =
-            vec!["ItemSandboxMode".into(), "WholeMemoryCharge".into()];
+        resident.required_peer_features = vec!["LiveStorageGuard".into(), "ItemSandboxMode".into()];
         corpus.traces[0].initial_running.push(InitialRunning {
             arrival: resident,
             machine: "m01".into(),
             remaining_ms: 500,
         });
-        corpus.traces[0].arrivals[0].required_peer_features = vec!["WholeMemoryCharge".into()];
+        corpus.traces[0].arrivals[0].required_peer_features = vec!["ItemSandboxMode".into()];
         let bytes = corpus.to_jsonl().unwrap();
         let text = String::from_utf8(bytes.clone()).unwrap();
-        let arrival = r#""required_peer_features":["WholeMemoryCharge"]"#;
-        let seeded = r#""required_peer_features":["ItemSandboxMode","WholeMemoryCharge"]"#;
+        let arrival = r#""required_peer_features":["ItemSandboxMode"]"#;
+        let seeded = r#""required_peer_features":["LiveStorageGuard","ItemSandboxMode"]"#;
         assert!(text.contains(arrival) && text.contains(seeded));
         let parsed = Corpus::parse_jsonl(&bytes, Split::Tuning).unwrap();
         assert_eq!(parsed.to_jsonl().unwrap(), bytes);
         assert_eq!(
             parsed.peer_protocol_inventory().unwrap().to_json(),
-            json!({"basis": 192, "machine_versions": {"192": 1}, "capacity_event_versions": {},
+            json!({"basis": 193, "machine_versions": {"193": 1}, "capacity_event_versions": {},
                 "retired_requirements": {
                     "BlobPeerTransfer": {"arrivals": 0, "seeded_occupants": 0},
                     "BoundedBatchPreparation": {"arrivals": 0, "seeded_occupants": 0},
                     "HealthOnlyUpdate": {"arrivals": 0, "seeded_occupants": 0},
-                    "ItemSandboxMode": {"arrivals": 0, "seeded_occupants": 1},
-                    "LiveStorageGuard": {"arrivals": 0, "seeded_occupants": 0},
+                    "ItemSandboxMode": {"arrivals": 1, "seeded_occupants": 1},
+                    "LiveStorageGuard": {"arrivals": 0, "seeded_occupants": 1},
                     "OperatorLoginShell": {"arrivals": 0, "seeded_occupants": 0},
                     "OperatorUnsandboxed": {"arrivals": 0, "seeded_occupants": 0},
-                    "WholeMemoryCharge": {"arrivals": 1, "seeded_occupants": 1}},
+                    "PreviewSandbox": {"arrivals": 0, "seeded_occupants": 0},
+                    "WholeMemoryCharge": {"arrivals": 0, "seeded_occupants": 0}},
                 "derived_satisfaction": true})
         );
         // The basis is required and must be one this runner can replay.
-        let unbased = text.replacen("\"peer_protocol_basis\":192,", "", 1);
+        let unbased = text.replacen("\"peer_protocol_basis\":193,", "", 1);
         assert_ne!(unbased, text);
         assert!(Corpus::parse_jsonl(unbased.as_bytes(), Split::Tuning).is_err());
         let zero = text.replacen(
-            "\"peer_protocol_basis\":192",
+            "\"peer_protocol_basis\":193",
             "\"peer_protocol_basis\":0",
             1,
         );
@@ -697,10 +713,10 @@ mod tests {
         assert!(error.contains("peer_protocol_basis 0"), "{error}");
         // At its retirement a retired name is refused, and an unknown name is never dropped.
         let mut retired = corpus.clone();
-        retired.header.peer_protocol_basis = 193;
-        retired.machines[0].peer_protocol_version = 193;
+        retired.header.peer_protocol_basis = 194;
+        retired.machines[0].peer_protocol_version = 194;
         let error = retired.validate().unwrap_err();
-        assert!(error.contains("WholeMemoryCharge"), "{error}");
+        assert!(error.contains("ItemSandboxMode"), "{error}");
         let mut unknown = fixture();
         unknown.traces[0].arrivals[1].required_peer_features = vec!["Unknown".into()];
         let error = unknown.validate().unwrap_err();
@@ -747,7 +763,7 @@ mod tests {
             remaining_ms: 500,
         });
         seeded.validate().unwrap();
-        for name in ["PreviewSandbox", "Unknown"] {
+        for name in ["ResidencySupersededRefusal", "Unknown"] {
             let mut invalid = seeded.clone();
             let occupant = &mut invalid.traces[0].initial_running[0].arrival;
             occupant.required_peer_features = vec![name.into()];

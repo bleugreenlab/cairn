@@ -137,6 +137,7 @@ fn answered(
     mutation_delta: Option<crate::fleet::MutationDelta>,
 ) -> CellOutcome {
     let item = ProcessBatchItemOutcome {
+        teardown: None,
         header: header.into(),
         body: String::new(),
         succeeded: true,

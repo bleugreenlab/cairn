@@ -3188,6 +3188,7 @@ mod tests {
                 input_hash: "original-input".into(),
             },
             process: ProcessBatchItem {
+                stop_grace_ms: None,
                 stated_admission: None,
                 header: "rust-tests".into(),
                 stream_id: "sole-manual:0".into(),

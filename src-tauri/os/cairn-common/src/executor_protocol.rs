@@ -10,9 +10,10 @@ use crate::wire_vocabulary::{
     ResidentRelayId, ResidentRuntimeAsset, ServiceBounds,
 };
 /// Shared with the operator-request records, which name the confinement and
-/// environment an act ran under.
+/// environment an act ran under, and how the executor stopped it.
 pub use crate::wire_vocabulary::{
-    OperatorEnvironment, ProcessSandboxMode, ProfileRefusal, ProfileRefusalSignature,
+    CommandStop, CommandTeardown, OperatorEnvironment, ProcessSandboxMode, ProfileRefusal,
+    ProfileRefusalSignature, StoppedProcess, TeardownSignal,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -11200,7 +11201,10 @@ pub struct LearnedResourceEstimate {
 /// older executor: that executor cannot decode the mode, so a preview batch
 /// would fail to start with a decode error rather than a stated refusal. An
 /// older runner never sends the mode.
-/// Older executors: gated by [`PeerFeature::PreviewSandbox`].
+/// Older executors: raises the minimum to this version, because cairn/9125's
+/// version would otherwise widen the supported range past
+/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`], and every attached executor runs
+/// v199 (`cairn://executors`, 12-12).
 ///
 /// Version 194 (cairn/8397) adds
 /// [`CellUnavailableReason::ResidencySuperseded`], the refusal an executor
@@ -11526,7 +11530,26 @@ pub struct LearnedResourceEstimate {
 /// original command. For older executors that omit the field, the runner
 /// preserves the pre-rendered refusal and adds an offer only if it is missing.
 /// The field is not an authorization fact.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 200;
+///
+/// Version 201 (cairn/9125) lets a batch item name the grace between the
+/// SIGTERM and the SIGKILL of every stop the executor makes of it
+/// ([`ProcessBatchItem::stop_grace_ms`]), and records how the executor ended
+/// a command it stopped or timed out ([`ProcessBatchItemOutcome::teardown`]).
+/// A stopping executor now ends each running command through that command's
+/// own stop, [`CommandStop::ExecutorStopping`], and retains the result, so a
+/// restarted runner learns that Cairn stopped the command, when, with which
+/// signals, and what it had printed. What a runner gets wrong talking to an
+/// older executor: that executor drops the grace and allows the command
+/// 500 ms, and its shutdown aborts a running command with no result, so an
+/// operator act it ran reads 'whether the command ran is unknown'. Every
+/// operator act carries the grace, so acts are placed only on a peer at this
+/// version. An older runner never reads the new stop or record, because an
+/// executor accepts a Ready only at its own version. `CommandStop`,
+/// `StoppedProcess`, `TeardownSignal` and `CommandTeardown` move to
+/// `wire_vocabulary.rs` with their serde attributes verbatim, so the run
+/// request's record can name them; their methods stay here.
+/// Older executors: gated by [`PeerFeature::OperatorActStop`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 201;
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -11632,9 +11655,6 @@ impl std::fmt::Display for PeerProtocol {
 /// version, the variant and its gate line are deleted together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
-    /// [`ProcessSandboxMode::Preview`] and the [`PreviewSandbox`] it reads. An
-    /// older peer cannot decode the mode, so no preview batch is placed there.
-    PreviewSandbox,
     /// A bound batch whose residency was replaced before it started is refused
     /// as [`CellUnavailableReason::ResidencySuperseded`]. An older peer refuses
     /// it as `Provisioning`, which the runner settles as before; nothing is
@@ -11665,11 +11685,16 @@ pub enum PeerFeature {
     /// [`EdgeId::OperatorLoginReachable`] edge that measures it. An older peer
     /// still hands them the login; `cairn://executors` says so on its row.
     WithheldLogins,
+    /// A batch item's own stop grace ([`ProcessBatchItem::stop_grace_ms`]),
+    /// the teardown record a stopped command's outcome carries, and a stopping
+    /// executor's stop of its running commands with their results retained.
+    /// An older peer allows any command 500 ms and loses a command its
+    /// shutdown cuts, so no operator act is placed there.
+    OperatorActStop,
 }
 
 impl PeerFeature {
     pub const ALL: [Self; 8] = [
-        Self::PreviewSandbox,
         Self::ResidencySupersededRefusal,
         Self::LocalWeightReuse,
         Self::ResidencyBesideAlone,
@@ -11677,6 +11702,7 @@ impl PeerFeature {
         Self::StatedAdmission,
         Self::ObjectPlaneMirror,
         Self::WithheldLogins,
+        Self::OperatorActStop,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -11687,7 +11713,6 @@ impl PeerFeature {
     /// The variant's name, as a ledger gate line spells it.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::PreviewSandbox => "PreviewSandbox",
             Self::ResidencySupersededRefusal => "ResidencySupersededRefusal",
             Self::LocalWeightReuse => "LocalWeightReuse",
             Self::ResidencyBesideAlone => "ResidencyBesideAlone",
@@ -11695,13 +11720,13 @@ impl PeerFeature {
             Self::StatedAdmission => "StatedAdmission",
             Self::ObjectPlaneMirror => "ObjectPlaneMirror",
             Self::WithheldLogins => "WithheldLogins",
+            Self::OperatorActStop => "OperatorActStop",
         }
     }
 
     /// What it is, in the words a placement wait reason uses.
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::PreviewSandbox => "a branch preview's confinement",
             Self::ResidencySupersededRefusal => {
                 "a typed refusal for a batch whose residency was replaced before it started"
             }
@@ -11715,6 +11740,9 @@ impl PeerFeature {
                 "Git objects fetched from or served as an object-plane mirror"
             }
             Self::WithheldLogins => "the operator's signed-in logins withheld from fenced runs",
+            Self::OperatorActStop => {
+                "an operator act's stop grace and the record of a stop Cairn made"
+            }
         }
     }
 }
@@ -11833,8 +11861,8 @@ mod peer_protocol_tests {
         }
     }
 
-    /// The frames a deployed v192 executor sends, as v192's serializer writes
-    /// them (its wire shape is v184's recording with v192's number), read by
+    /// The frames a deployed v193 executor sends, as v193's serializer writes
+    /// them (its wire shape is v184's recording with v193's number), read by
     /// today's decoder. A field this build added to a frame
     /// an executor sends must default, or the oldest accepted executor stops
     /// decoding; re-recorded from the binding commit whenever the minimum rises.
@@ -11845,32 +11873,32 @@ mod peer_protocol_tests {
             document["frame"].to_string()
         }
         let hello = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v192/hello.json"
+            "../../../../fixtures/executor-protocol-peers/v193/hello.json"
         ));
         let claim = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v192/claim_report.json"
+            "../../../../fixtures/executor-protocol-peers/v193/claim_report.json"
         ));
         let result = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v192/process_batch_result.json"
+            "../../../../fixtures/executor-protocol-peers/v193/process_batch_result.json"
         ));
         let ExecutorMessage::Hello {
             protocol_version, ..
         } = decode_executor_message(&hello).unwrap()
         else {
-            panic!("a v192 Hello decodes as a Hello");
+            panic!("a v193 Hello decodes as a Hello");
         };
         assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
         assert!(PeerProtocol::accept(protocol_version).is_some());
         assert!(matches!(
             decode_executor_message(&claim).unwrap(),
-            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v192"
+            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v193"
         ));
         let ExecutorMessage::Result {
             outcome: CellOutcome::Completed { output, .. },
             ..
         } = decode_executor_message(&result).unwrap()
         else {
-            panic!("a v192 batch Result decodes as a completed outcome");
+            panic!("a v193 batch Result decodes as a completed outcome");
         };
         let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
         assert_eq!(items.len(), 1);
@@ -12760,6 +12788,27 @@ pub const SERVICE_MANAGER_EXIT_TIMEOUT_MS: u64 = 20_000;
 /// (cairn/5135). Sized so that this plus the runtime shutdown that follows
 /// clears the runner's grace before it escalates.
 pub const EXECUTOR_STOP_DEADLINE_MS: u64 = 3_500;
+
+/// The SIGTERM-to-SIGKILL grace of a command teardown whose item names none
+/// ([`ProcessBatchItem::stop_grace_ms`]).
+pub const COMMAND_TERM_GRACE_MS: u64 = 500;
+
+/// What a command teardown allows after its grace: the SIGKILL, the census
+/// that verifies the tree gone, and room for the attempt's result to be
+/// written.
+pub const COMMAND_KILL_VERIFY_MS: u64 = 1_000;
+
+/// The stop grace every operator act carries. Long enough for a `trap ...
+/// EXIT` to restore a file or release a lock; a stop at the executor's own
+/// shutdown must still finish, kill included, inside
+/// [`EXECUTOR_STOP_DEADLINE_MS`], and lengthening that deadline would push the
+/// retirement past the service manager's window below. Work whose cleanup
+/// needs longer is waited for before a rebuild relaunches, not stopped.
+pub const OPERATOR_ACT_STOP_GRACE_MS: u64 = 2_000;
+
+const _: () = assert!(COMMAND_TERM_GRACE_MS + COMMAND_KILL_VERIFY_MS < EXECUTOR_STOP_DEADLINE_MS);
+const _: () =
+    assert!(OPERATOR_ACT_STOP_GRACE_MS + COMMAND_KILL_VERIFY_MS < EXECUTOR_STOP_DEADLINE_MS);
 
 const _: () = assert!(
     EXECUTOR_RESIDENT_STOP_BUDGET_MS + EXECUTOR_SHUTDOWN_BUDGET_MS < EXECUTOR_RETIREMENT_GRACE_MS
@@ -30473,8 +30522,8 @@ impl ProcessBatch {
         }) {
             features.push(PeerFeature::StatedAdmission);
         }
-        if self.sandbox_mode == ProcessSandboxMode::Preview {
-            features.push(PeerFeature::PreviewSandbox);
+        if self.items.iter().any(|item| item.stop_grace_ms.is_some()) {
+            features.push(PeerFeature::OperatorActStop);
         }
         if self
             .execution_residency
@@ -30994,6 +31043,13 @@ pub struct ProcessBatchItem {
     /// reservation; the executor echoes it ([`BuildJobs::caller_stated`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stated_admission: Option<StatedAdmission>,
+    /// How long every stop the executor makes of this item (its timeout, a
+    /// cancellation, a stall, the executor's own shutdown) waits between the
+    /// SIGTERM and the SIGKILL, in milliseconds, so the command's own exit
+    /// handlers can run. Absent means [`COMMAND_TERM_GRACE_MS`]. The runner
+    /// sets [`OPERATOR_ACT_STOP_GRACE_MS`] on an operator act.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_grace_ms: Option<u64>,
 }
 
 /// The text a directly executed command is classified from: its program and
@@ -31084,96 +31140,6 @@ impl ProcessBatchItem {
             Some(own) => Ok(own),
         }
     }
-}
-
-/// Why a command ended without a result about itself, when neither its own
-/// exit nor its elapsed-time bound decided it: the executor ended it, or the
-/// kernel took part of its process tree.
-///
-/// A stop is never a result about the command's tree, and readers must not
-/// turn it into one: a stalled check is a named non-verdict, a cancelled one is
-/// a withdrawal, and an out-of-memory kill is the machine's capacity.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(
-    tag = "cause",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-pub enum CommandStop {
-    /// The command's process tree wrote no output, burned less than the
-    /// executor's progress threshold of CPU, and moved less than its threshold
-    /// of storage I/O for `quiet_ms`, with no member waiting on storage when
-    /// the stop was decided and nothing on the executor's side holding it up.
-    Silent {
-        quiet_ms: u64,
-        /// When the command last wrote anything. `None` when it wrote nothing
-        /// at all after it started.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        last_output_unix_ms: Option<u64>,
-        /// CPU the whole tree used across the quiet window, as sampled.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        cpu_ms_in_window: Option<u64>,
-        /// Bytes the whole tree read from or wrote to storage across the quiet
-        /// window, as sampled. `None` from an executor that does not measure it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        storage_io_bytes_in_window: Option<u64>,
-        /// The tree as the executor read it just before ending it, waiting
-        /// members first, so a hung tree and a disk-bound one read differently
-        /// after the fact. Bounded; empty when it could not be read.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        tree: Vec<StoppedProcess>,
-    },
-    /// The request the command belonged to was withdrawn while it ran.
-    Cancelled,
-    /// The kernel's out-of-memory killer killed a process of the command's tree
-    /// while it ran, and the command then failed. Whatever exit code the leader
-    /// chose afterwards (a cargo whose rustc was killed exits 101) is the
-    /// consequence of the kill, not a verdict on the code.
-    ///
-    /// Named from the executor's cgroup `oom_kill` counter and the tree member
-    /// that left when it advanced, never from the exit code alone.
-    OomKilled {
-        pid: u32,
-        /// The victim's largest size the executor saw: resident plus swapped
-        /// where the platform reports swap per process.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        rss_bytes: Option<u64>,
-        /// The machine's physical memory.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        machine_total_bytes: Option<u64>,
-        /// The victim's short name (`rustc`), when the executor read it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        process_name: Option<String>,
-        /// The executor's own memory bound, when that bound is what the kill
-        /// enforced: the unit's cgroup counted an out-of-memory event of its
-        /// own alongside the kill. `None` for a kill the whole machine
-        /// running out made.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        bound_bytes: Option<u64>,
-    },
-}
-
-/// One process of a stalled command's tree, read just before the stop ended it.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct StoppedProcess {
-    pub pid: u32,
-    /// The kernel's state letter for it: `D` is an uninterruptible wait,
-    /// almost always on storage. `None` where the platform does not say.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state: Option<String>,
-    /// The kernel function it was sleeping in (Linux `/proc/<pid>/wchan`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wchan: Option<String>,
-    /// CPU it had used since it started.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cpu_ms: Option<u64>,
-    /// Bytes it had read from or written to storage since it started.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub storage_io_bytes: Option<u64>,
-    /// Its command line, truncated.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command: Option<String>,
 }
 
 impl StoppedProcess {
@@ -31296,6 +31262,9 @@ impl CommandStop {
                 )
             }
             Self::Cancelled => "cancelled by its requester while it ran".to_string(),
+            Self::ExecutorStopping { reason } => {
+                format!("stopped because its executor was stopping ({reason})")
+            }
             Self::OomKilled {
                 pid,
                 rss_bytes,
@@ -31336,9 +31305,47 @@ impl CommandStop {
     /// Whether Cairn itself ended the command, rather than the kernel.
     pub fn is_cairns_own(&self) -> bool {
         match self {
-            Self::Silent { .. } | Self::Cancelled => true,
+            Self::Silent { .. } | Self::Cancelled | Self::ExecutorStopping { .. } => true,
             Self::OomKilled { .. } => false,
         }
+    }
+}
+
+impl TeardownSignal {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Term => "SIGTERM",
+            Self::Kill => "SIGKILL",
+        }
+    }
+}
+
+impl CommandTeardown {
+    /// `SIGTERM, then SIGKILL after the 2 s grace, so the command's exit
+    /// handlers may not have finished; process tree confirmed gone`.
+    pub fn describe(&self) -> String {
+        let grace = if self.grace_ms.is_multiple_of(1_000) {
+            format!("{} s", self.grace_ms / 1_000)
+        } else {
+            format!("{} ms", self.grace_ms)
+        };
+        let signals = if self.signals.is_empty() {
+            "its process tree had already ended, so no signal was sent".to_string()
+        } else if self.signals.contains(&TeardownSignal::Kill) {
+            if self.signals.contains(&TeardownSignal::Term) {
+                format!("SIGTERM, then SIGKILL after the {grace} grace, so the command's exit handlers may not have finished")
+            } else {
+                "SIGKILL with no grace, so the command's exit handlers did not run".to_string()
+            }
+        } else {
+            format!("SIGTERM, and it exited within the {grace} grace")
+        };
+        let tree = if self.tree_confirmed_gone {
+            "process tree confirmed gone"
+        } else {
+            "some of its process tree could not be confirmed gone"
+        };
+        format!("{signals}; {tree}")
     }
 }
 
@@ -31430,6 +31437,10 @@ pub struct ProcessBatchItemOutcome {
     /// itself. A stopped item is not a verdict, whatever its exit code says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop: Option<CommandStop>,
+    /// How the executor's teardown ended this command, when the executor ended
+    /// it (a stop or its timeout) rather than the command ending itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teardown: Option<CommandTeardown>,
     /// Why the runner did not acknowledge this item's cache checkpoint
     /// callback, when it did not. The checkpoint is bookkeeping about a command
     /// that already finished, so its failure never fails the item: it travels

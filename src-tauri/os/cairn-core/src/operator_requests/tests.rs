@@ -3621,9 +3621,16 @@ mod raw_act_recovery {
     use fenced_command::consumer::FencedCommandConsumer;
 
     async fn started() -> (Orchestrator, OperatorRequest, String) {
+        started_on("exec-1").await
+    }
+
+    /// An accepted act for `executor`, sent to it and still running there.
+    async fn started_on(executor: &str) -> (Orchestrator, OperatorRequest, String) {
         let orch = fixture().await;
         let mut act = act();
-        act.device_id = "device-exec-1".into();
+        act.executor_id = executor.into();
+        // The device the test machine for `executor` reports.
+        act.device_id = format!("device-{executor}");
         act.timeout_ms = 6 * 60 * 60 * 1_000;
         let (card, _) = filed_with(&orch, act).await;
         let accepted = accept_as(
@@ -3647,7 +3654,7 @@ mod raw_act_recovery {
             .await
             .unwrap();
         let _executor = orch.fleet.attach_reported_machine_for_test(
-            "exec-1",
+            executor,
             &[(&format!("fenced_command:{attempt}"), &attempt)],
         );
         (orch, card, attempt)
@@ -3674,6 +3681,10 @@ mod raw_act_recovery {
     }
 
     fn account(orch: &Orchestrator, attempt: Option<&str>) {
+        account_on(orch, "exec-1", attempt);
+    }
+
+    fn account_on(orch: &Orchestrator, executor: &str, attempt: Option<&str>) {
         let mut snapshot = FleetSnapshot::default();
         if let Some(attempt) = attempt {
             snapshot.granted_attempts.push(GrantedAttempt {
@@ -3681,7 +3692,7 @@ mod raw_act_recovery {
                 attempt_id: attempt.into(),
             });
         }
-        post_snapshot(orch, snapshot);
+        post_snapshot(orch, executor, snapshot);
     }
 
     /// The machine's snapshot holding `attempt` granted and, beside it, the
@@ -3694,13 +3705,13 @@ mod raw_act_recovery {
             request_id: format!("fenced_command:{attempt}"),
             attempt_id: attempt.into(),
         });
-        post_snapshot(orch, snapshot);
+        post_snapshot(orch, "exec-1", snapshot);
     }
 
-    fn post_snapshot(orch: &Orchestrator, snapshot: FleetSnapshot) {
+    fn post_snapshot(orch: &Orchestrator, executor: &str, snapshot: FleetSnapshot) {
         orch.fleet.handle_executor_message(
-            "exec-1",
-            orch.fleet.link_generation("exec-1").unwrap(),
+            executor,
+            orch.fleet.link_generation(executor).unwrap(),
             ExecutorMessage::SnapshotUpdated {
                 snapshot,
                 health: ExecutorSubstrateReport::default(),
@@ -3713,10 +3724,14 @@ mod raw_act_recovery {
     }
 
     fn complete_cell(orch: &Orchestrator, attempt: &str, cell_attempt: &str) {
+        complete_cell_on(orch, "exec-1", attempt, cell_attempt);
+    }
+
+    fn complete_cell_on(orch: &Orchestrator, executor: &str, attempt: &str, cell_attempt: &str) {
         let request_id = format!("fenced_command:{attempt}");
         orch.fleet.handle_executor_message(
-            "exec-1",
-            orch.fleet.link_generation("exec-1").unwrap(),
+            executor,
+            orch.fleet.link_generation(executor).unwrap(),
             ExecutorMessage::Result {
                 request_id: request_id.clone(),
                 attempt_id: cell_attempt.into(),
@@ -3835,6 +3850,129 @@ mod raw_act_recovery {
         ));
         consumer.recover(&orch).await.unwrap();
         assert!(orch.fleet.operator_act_state(attempt).is_none());
+    }
+
+    /// cairn/9125, the relaunch's acceptance path on production-shaped rows:
+    /// an accepted act its machine was sent is held, by its request's address
+    /// and its own deadline, read through the store's query of unsettled acts;
+    /// it stays held until its real result settles the request with its exit
+    /// code and output; then nothing is held, which the rebuild answers as
+    /// `clear`. An act for another machine is never held.
+    #[tokio::test]
+    async fn a_relaunch_holds_a_sent_act_until_its_real_result_settles_it() {
+        let (orch, card, attempt) = started().await;
+        let held = orch
+            .fleet
+            .relaunch_held_acts_on(&orch.db.local, "exec-1")
+            .await
+            .unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].attempt, attempt);
+        assert_eq!(held[0].request, card.uri);
+        assert_eq!(held[0].started_at_unix_ms, 1);
+        assert_eq!(held[0].deadline_unix_ms, 1 + 6 * 60 * 60 * 1_000);
+        assert!(orch
+            .fleet
+            .relaunch_held_acts(&orch.db.local)
+            .await
+            .unwrap()
+            .is_empty());
+
+        let (orch, consumer) = restart(orch).await;
+        follow_existing_cell(orch.clone(), consumer, &card.id, &attempt, false, false).await;
+        assert!(orch
+            .fleet
+            .relaunch_held_acts_on(&orch.db.local, "exec-1")
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    /// cairn/9125, one rebuild's relaunch against a real act on this Mac, in
+    /// one fixture: while the act runs, the reconciler's answer names its
+    /// request and is not clear, and a second act for this Mac is parked
+    /// before placement and is not counted; the first act's real result
+    /// settles its request with its exit code and output, and the answer
+    /// turns clear with the second still parked; the rebuild's outcome
+    /// releases the hold and the second act goes on to placement.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_relaunch_waits_on_a_running_act_and_parks_the_next_until_released() {
+        use crate::rebuilds::consumer::tests::{fixture_on, launched};
+        use cairn_config::fleet::COLOCATED_EXECUTOR_ID as HERE;
+        use std::time::Duration;
+
+        let (orch, card, attempt) = started_on(HERE).await;
+        let (orch, consumer) = restart(orch).await;
+        consumer.recover(&orch).await.unwrap();
+        let _executor = orch.fleet.attach_unreported_machine_for_test(HERE);
+        account_on(&orch, HERE, Some(&attempt));
+        consumer.recover(&orch).await.unwrap();
+        assert_eq!(
+            orch.fleet.operator_act_state(&attempt).unwrap()["state"],
+            "running"
+        );
+
+        let rebuild = fixture_on(orch.clone());
+        let (_, id) = launched(&rebuild).await;
+        let acting = get(&orch, &card.id).await.unwrap().unwrap();
+        assert_eq!(acting.state, RequestState::Acting, "{acting:#?}");
+        rebuild.append(
+            &id,
+            json!({"type":"phase","name":"relaunch-wait","state":"started"}),
+        );
+        rebuild.consumer.reconcile(&orch).await.unwrap();
+        let answer = rebuild.host().rebuilds.join(&id).join("relaunch.json");
+        let read = || -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(&answer).unwrap()).unwrap()
+        };
+        let written = read();
+        assert_eq!(written["clear"], json!(false));
+        assert_eq!(written["holding"].as_array().unwrap().len(), 1);
+        assert_eq!(written["holding"][0]["request"], json!(card.uri));
+        assert_eq!(written["holding"][0]["attempt"], json!(attempt));
+
+        let mut next = act();
+        next.executor_id = HERE.into();
+        let next = fenced_command::OperatorAct::for_test_cell(next, "fenced_command:next", "next")
+            .recording_its_grant();
+        let submitting = next.submitted_on_a_task(orch.clone());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !submitting.is_finished(),
+            "the next act went on during the wait"
+        );
+        assert!(orch.fleet.operator_act_state("next").is_none());
+        rebuild.consumer.reconcile(&orch).await.unwrap();
+        assert_eq!(read()["holding"].as_array().unwrap().len(), 1);
+
+        complete_cell_on(&orch, HERE, &attempt, &attempt);
+        consumer.recover(&orch).await.unwrap();
+        let done = get(&orch, &card.id).await.unwrap().unwrap();
+        assert_eq!(done.state, RequestState::Done, "{done:#?}");
+        let evidence = &done.attempts[0].report.as_ref().unwrap()["evidence"];
+        assert_eq!(evidence["exitCode"], 23);
+        assert_eq!(evidence["output"], "stress iteration 10 completed\n");
+        rebuild.consumer.reconcile(&orch).await.unwrap();
+        let written = read();
+        assert_eq!(written["clear"], json!(true));
+        assert_eq!(written["holding"], json!([]));
+        assert!(!submitting.is_finished(), "a clear answer is not a release");
+        assert!(orch.fleet.operator_act_state("next").is_none());
+
+        rebuild.append(
+            &id,
+            json!({"type":"outcome","outcome":"failed","summary":"the build was cancelled"}),
+        );
+        rebuild.consumer.reconcile(&orch).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while orch.fleet.operator_act_state("next").is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("released, the next act goes on to placement");
+        submitting.abort();
     }
 
     const RESTART_PHASE: &str = "CAIRN_TEST_OPERATOR_RESTART_PHASE";

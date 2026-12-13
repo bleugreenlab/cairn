@@ -182,21 +182,21 @@ impl SourceStore for FixedSource {
     }
 }
 
-struct Fixture {
+pub(crate) struct Fixture {
     orch: Orchestrator,
     root: PathBuf,
     launchd: Arc<FakeLaunchd>,
-    consumer: Arc<RebuildConsumer>,
+    pub(crate) consumer: Arc<RebuildConsumer>,
 }
 
 impl Fixture {
-    fn host(&self) -> &RebuildHost {
+    pub(crate) fn host(&self) -> &RebuildHost {
         &self.consumer.host
     }
     fn journal(&self, id: &str) -> PathBuf {
         self.host().rebuilds.join(format!("{id}.jsonl"))
     }
-    fn append(&self, id: &str, body: Value) {
+    pub(crate) fn append(&self, id: &str, body: Value) {
         let mut event = json!({"event": uuid::Uuid::new_v4().to_string(), "rebuild": id, "at": "2026-11-08T15:00:00Z"});
         event
             .as_object_mut()
@@ -290,6 +290,26 @@ async fn fixture() -> Fixture {
     fixture_with(ActorState::Absent, true).await
 }
 
+/// A rebuild consumer registered on an orchestrator another test module built
+/// and seeded with this module's project, issue and run, so one test can join
+/// a rebuild to that module's requests.
+pub(crate) fn fixture_on(orch: Orchestrator) -> Fixture {
+    let root = tempfile::tempdir().unwrap().keep();
+    let launchd = FakeLaunchd::new(ActorState::Absent);
+    let consumer = Arc::new(RebuildConsumer::new(
+        host(&root),
+        launchd.clone(),
+        Arc::new(FixedSource),
+    ));
+    orch.operator_requests.register(consumer.clone()).unwrap();
+    Fixture {
+        orch,
+        root,
+        launchd,
+        consumer,
+    }
+}
+
 fn operator() -> (PrincipalRef, AppearanceSnapshot) {
     let principal = PrincipalRef::Machine {
         device_id: "test-device".into(),
@@ -368,7 +388,7 @@ async fn get(orch: &Orchestrator, id: &str) -> OperatorRequest {
 }
 
 /// File, accept and deliver the dispatch intent: the one way in.
-async fn launched(f: &Fixture) -> (OperatorRequest, String) {
+pub(crate) async fn launched(f: &Fixture) -> (OperatorRequest, String) {
     let request = file(&f.orch).await;
     let accepted = accept(&f.orch, &request).await.unwrap();
     crate::operator_requests::delivery::drain_once(&f.orch)
@@ -1036,6 +1056,71 @@ async fn cancel_writes_the_marker_and_is_refused_past_stop_runner() {
     assert!(!marker.exists());
     // Cancelling never settles the attempt itself.
     assert_eq!(get(&f.orch, &request.id).await.state, RequestState::Acting);
+}
+
+/// cairn/9125: while the actor waits to relaunch, the reconciler holds new
+/// operator acts for this Mac and answers with what is running there (here,
+/// nothing: `clear`). Relaunch now is accepted only during that wait; the
+/// hold stands through stop-runner and ends with the rebuild's outcome.
+#[tokio::test]
+async fn the_relaunch_wait_holds_acts_answers_the_actor_and_takes_relaunch_now() {
+    let f = fixture().await;
+    let (request, id) = launched(&f).await;
+    let (principal, appearance) = operator();
+    let answer = f.host().rebuilds.join(&id).join("relaunch.json");
+    let proceed = f.host().rebuilds.join(&id).join("proceed");
+
+    f.append(
+        &id,
+        json!({"type":"phase","name":"backup","state":"started"}),
+    );
+    f.consumer.reconcile(&f.orch).await.unwrap();
+    assert!(!f.orch.fleet.relaunch_hold_for_test());
+    assert!(!answer.exists());
+    requests::proceed(&f.orch, &request.id, &principal, &appearance)
+        .await
+        .unwrap_err();
+    assert!(!proceed.exists());
+
+    f.append(
+        &id,
+        json!({"type":"phase","name":"backup","state":"ended","outcome":"ok"}),
+    );
+    f.append(
+        &id,
+        json!({"type":"phase","name":"relaunch-wait","state":"started"}),
+    );
+    f.consumer.reconcile(&f.orch).await.unwrap();
+    assert!(f.orch.fleet.relaunch_hold_for_test());
+    let written: Value = serde_json::from_str(&fs::read_to_string(&answer).unwrap()).unwrap();
+    assert_eq!(written["clear"], json!(true));
+    assert_eq!(written["holding"], json!([]));
+    assert!(written["writtenAt"].as_i64().unwrap() > 0);
+    requests::proceed(&f.orch, &request.id, &principal, &appearance)
+        .await
+        .unwrap();
+    assert!(proceed.is_file());
+
+    // Between the wait's end and the stop's start, nothing parked may go on.
+    f.append(
+        &id,
+        json!({"type":"phase","name":"relaunch-wait","state":"ended","outcome":"ok"}),
+    );
+    f.consumer.reconcile(&f.orch).await.unwrap();
+    assert!(f.orch.fleet.relaunch_hold_for_test());
+    f.append(
+        &id,
+        json!({"type":"phase","name":"stop-runner","state":"started"}),
+    );
+    f.consumer.reconcile(&f.orch).await.unwrap();
+    assert!(f.orch.fleet.relaunch_hold_for_test());
+
+    f.append(
+        &id,
+        json!({"type":"outcome","outcome":"failed","summary":"stop-runner failed"}),
+    );
+    f.consumer.reconcile(&f.orch).await.unwrap();
+    assert!(!f.orch.fleet.relaunch_hold_for_test());
 }
 
 #[test]

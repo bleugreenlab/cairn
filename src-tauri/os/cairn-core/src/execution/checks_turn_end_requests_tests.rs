@@ -54,6 +54,7 @@ fn review_contract() -> String {
 /// exited zero.
 fn passed_batch(request: &CellRequest, header: &str, generation: u64) -> CellOutcome {
     let item = ProcessBatchItemOutcome {
+        teardown: None,
         header: header.into(),
         body: String::new(),
         succeeded: true,

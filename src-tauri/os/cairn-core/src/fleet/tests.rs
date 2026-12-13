@@ -2276,6 +2276,7 @@ pub(super) async fn test_orchestrator(config_dir: &Path) -> Orchestrator {
 
 fn cache_batch_item(env: Vec<(String, String)>) -> ProcessBatchItem {
     ProcessBatchItem {
+        stop_grace_ms: None,
         stated_admission: None,
         header: "item".into(),
         stream_id: "stream:0".into(),
@@ -2720,6 +2721,7 @@ fn a_placed_shell_batch_preserves_procedure_arguments() {
 #[test]
 fn the_sdk_travels_with_javascript_batches_by_either_route() {
     let item = |execution, program: &str, args: Vec<&str>| ProcessBatchItem {
+        stop_grace_ms: None,
         stated_admission: None,
         header: "item".into(),
         stream_id: "item".into(),
@@ -3546,6 +3548,7 @@ async fn a_stated_admission_floors_resolved_evidence_and_never_becomes_a_measure
     let mut request = provenance_request();
     request.command_class = CellCommandClass::Other;
     let inline = |body: &str, stated: Option<StatedAdmission>| ProcessBatchItem {
+        stop_grace_ms: None,
         execution: ProcessBatchExecution::Direct,
         program: "uv".into(),
         args: vec!["run".into(), "-".into()],
@@ -3702,6 +3705,7 @@ async fn a_stated_admission_floors_resolved_evidence_and_never_becomes_a_measure
     // A body carried in argv (bun, the python3 fallback) is cut from the
     // classified text, but two bodies are still two commands.
     let argv_body = |program: &str, flag: &str, body: &str| ProcessBatchItem {
+        stop_grace_ms: None,
         execution: ProcessBatchExecution::Direct,
         program: program.into(),
         args: vec![flag.into(), body.into()],
@@ -4046,10 +4050,12 @@ async fn a_class_suites_build_jobs_never_price_an_ad_hoc_compile() {
         }
     };
     let ad_hoc = ProcessBatchItem {
+        stop_grace_ms: None,
         args: vec!["cargo test -p cairn-codec --lib".into()],
         ..cache_batch_item(Vec::new())
     };
     let configured = ProcessBatchItem {
+        stop_grace_ms: None,
         command_resource_identity: Some(CommandResourceIdentity {
             version: 1,
             key: "rust-tests:cold".into(),
@@ -4105,6 +4111,7 @@ async fn a_class_suites_build_jobs_never_price_an_ad_hoc_compile() {
     )
     .await;
     let measured = resolve(ProcessBatchItem {
+        stop_grace_ms: None,
         args: vec!["cargo test -p cairn-codec --lib -- one::test".into()],
         ..cache_batch_item(Vec::new())
     })
@@ -4181,6 +4188,7 @@ async fn work_with_no_measurement_of_its_own_is_charged_its_class_prior() {
                 sandbox_mode: ProcessSandboxMode::Unconfined,
                 timeout_bases: Vec::new(),
                 items: vec![ProcessBatchItem {
+                    stop_grace_ms: None,
                     args: vec!["cargo test -p cairn-common --lib".into()],
                     ..cache_batch_item(Vec::new())
                 }],
@@ -4329,6 +4337,7 @@ async fn a_proved_narrow_ad_hoc_compile_is_charged_the_narrow_prior() {
         sandbox_mode: ProcessSandboxMode::Unconfined,
         timeout_bases: Vec::new(),
         items: vec![ProcessBatchItem {
+            stop_grace_ms: None,
             args: vec!["cargo test -p cairn-common --lib".into()],
             ..cache_batch_item(Vec::new())
         }],
@@ -4423,6 +4432,7 @@ async fn a_declared_reservation_is_refused_at_an_ungrouped_bound_by_its_measured
         sandbox_mode: ProcessSandboxMode::Unconfined,
         timeout_bases: Vec::new(),
         items: vec![ProcessBatchItem {
+            stop_grace_ms: None,
             args: vec!["cargo test --workspace".into()],
             command_resource_identity: Some(CommandResourceIdentity {
                 version: 1,
@@ -7564,6 +7574,7 @@ fn batch_confinement_follows_the_fence_dial_on_every_repository_shape() {
 #[test]
 fn check_batches_materialize_content_environment() {
     let item = ProcessBatchItem {
+        stop_grace_ms: None,
         stated_admission: None,
         header: "protocol".into(),
         stream_id: "protocol".into(),
@@ -7608,6 +7619,7 @@ fn check_batches_materialize_content_environment() {
 
 fn env_only_check_item(env: Vec<(String, String)>) -> ProcessBatchItem {
     ProcessBatchItem {
+        stop_grace_ms: None,
         stated_admission: None,
         header: "compile".into(),
         stream_id: "compile".into(),
@@ -7662,6 +7674,7 @@ fn check_process_batch_preserves_an_explicit_cargo_incremental() {
 #[test]
 fn check_batches_discard_declared_duration_kill_budgets() {
     let item = |header: &str, timeout_ms| ProcessBatchItem {
+        stop_grace_ms: None,
         stated_admission: None,
         header: header.into(),
         stream_id: header.into(),
@@ -9195,6 +9208,7 @@ async fn a_terminal_command_a_batch_measured_is_judged_on_that_measurement() {
         sandbox_mode: ProcessSandboxMode::Unconfined,
         timeout_bases: Vec::new(),
         items: vec![ProcessBatchItem {
+            stop_grace_ms: None,
             args: vec![gate.into()],
             ..cache_batch_item(Vec::new())
         }],
@@ -9328,6 +9342,7 @@ async fn a_stated_floor_no_machine_admits_is_refused_at_once_naming_each_machine
         sandbox_mode: ProcessSandboxMode::Unconfined,
         timeout_bases: Vec::new(),
         items: vec![ProcessBatchItem {
+            stop_grace_ms: None,
             execution: ProcessBatchExecution::Direct,
             program: "uv".into(),
             args: vec!["run".into(), "-".into()],
@@ -19200,6 +19215,7 @@ fn passed_check_batch(request: &CellRequest, generation: u64) -> CellOutcome {
     let mut outcome = completed_for(request, COLOCATED_EXECUTOR_ID, generation);
     if let CellOutcome::Completed { output, .. } = &mut outcome {
         *output = serde_json::to_string(&[ProcessBatchItemOutcome {
+            teardown: None,
             header: "item".into(),
             body: "ok".into(),
             succeeded: true,
@@ -19596,6 +19612,7 @@ async fn an_identity_free_batch_teaches_each_items_suite_and_counts_its_kills() 
         .iter()
         .enumerate()
         .map(|(index, command)| ProcessBatchItem {
+            stop_grace_ms: None,
             header: command.to_string(),
             stream_id: format!("stream:{index}"),
             args: vec![command.to_string()],
@@ -19621,6 +19638,7 @@ async fn an_identity_free_batch_teaches_each_items_suite_and_counts_its_kills() 
                     peak: u64,
                     stop: Option<cairn_common::executor_protocol::CommandStop>| {
             ProcessBatchItemOutcome {
+                teardown: None,
                 header: header.into(),
                 body: "output".into(),
                 succeeded: stop.is_none(),
@@ -19829,6 +19847,7 @@ async fn a_check_item_teaches_the_memory_class_its_runner_declared() {
         .into_iter()
         .enumerate()
         .map(|(index, identity)| ProcessBatchItem {
+            stop_grace_ms: None,
             header: format!("rust-tests-{index}"),
             stream_id: format!("stream:{index}"),
             args: vec!["bun run test:rust src-tauri/os/cairn-common/src/paths.rs".into()],
@@ -19853,6 +19872,7 @@ async fn a_check_item_teaches_the_memory_class_its_runner_declared() {
         };
         let item = |header: &str, class: &str, peak: u64| {
             ProcessBatchItemOutcome {
+                teardown: None,
             header: header.into(),
             body: format!(
                 "{}{{\"schemaVersion\":1,\"parser\":\"nextest\",\"selection\":\"filtered\",\"memoryClass\":\"{class}\"}}",
@@ -24008,6 +24028,7 @@ async fn oversized_launch_callers_refuse_without_disturbing_existing_state() {
             sandbox_mode: ProcessSandboxMode::Unconfined,
             timeout_bases: Vec::new(),
             items: vec![ProcessBatchItem {
+                stop_grace_ms: None,
                 stdin: Some("x".repeat(LINK_FRAME_BYTE_LIMIT)),
                 ..cache_batch_item(Vec::new())
             }],

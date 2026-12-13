@@ -766,8 +766,10 @@ impl Fleet {
         let Some((executor_id, generation, sender)) = target else {
             return false;
         };
+        // The executor names this as why it stopped any command it halts, so
+        // it is what an operator act stopped by a restart reads.
         let _ = sender.send(ExecutorMessage::Shutdown {
-            reason: "this runner is shutting down".into(),
+            reason: "Cairn's runner is stopping or restarting".into(),
         });
         self.disconnect_advertised_executor_with_origin(
             &executor_id,

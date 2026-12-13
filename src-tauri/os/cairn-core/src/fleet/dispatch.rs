@@ -5790,6 +5790,7 @@ pub(super) fn serialize_process_batch(
             }
         };
         items.push(ProcessBatchItem {
+            stop_grace_ms: None,
             stated_admission,
             header,
             stream_id: crate::mcp::handlers::run::run_item_stream_id(&batch.tool_use_id, index),

@@ -55,6 +55,37 @@ pub struct RebuildView {
     /// Set while the runner sees the acting build stuck where it normally
     /// takes seconds, such as behind a macOS permission prompt.
     pub stall: Option<RebuildStall>,
+    /// While the build waits to relaunch: the operator acts running on this
+    /// Mac that stopping the runner would stop, as the actor last journaled
+    /// them (`relaunchWaitingFor`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub relaunch_waiting_for: Vec<RelaunchWaitView>,
+}
+
+/// One operator act a rebuild's relaunch waits for.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RelaunchWaitView {
+    /// The request's `cairn://requests/N`.
+    pub request: String,
+    pub started_at_unix_ms: i64,
+    /// Its start plus its own timeout: the wait ends by then.
+    pub deadline_unix_ms: i64,
+}
+
+/// What the relaunch waits for, while its phase is the one open.
+fn relaunch_waiting_for(row: &RebuildRecord) -> Vec<RelaunchWaitView> {
+    let waiting = row
+        .phases
+        .last()
+        .is_some_and(|phase| phase.name == "relaunch-wait" && phase.ended.is_none());
+    if row.outcome.is_some() || !waiting {
+        return Vec::new();
+    }
+    row.facts
+        .get("relaunchWaitingFor")
+        .and_then(|held| serde_json::from_value(held.clone()).ok())
+        .unwrap_or_default()
 }
 
 fn view(row: RebuildRecord) -> RebuildView {
@@ -75,7 +106,9 @@ fn view(row: RebuildRecord) -> RebuildView {
         .find(|event| event["type"] == "outcome")
         .and_then(|event| event["at"].as_str())
         .map(str::to_string);
+    let relaunch_waiting_for = relaunch_waiting_for(&row);
     RebuildView {
+        relaunch_waiting_for,
         id: row.id,
         status: row.status,
         outcome: row.outcome,
