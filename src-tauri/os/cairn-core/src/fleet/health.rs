@@ -82,6 +82,12 @@ impl Fleet {
             if let Some(sample) = &machine {
                 entry.live_usage.adopt(&sample.live_usage);
             }
+            self.runner_events.record_resident_floor_episodes(
+                executor_id,
+                generation,
+                entry.health.machine.storage_guard.as_ref(),
+                health.machine.storage_guard.as_ref(),
+            );
             entry.health = Arc::new(entry.carry_sampled_readings(health));
             entry.last_update = last_update;
         })
@@ -526,6 +532,12 @@ impl Fleet {
         if snapshot_changed && advances_progress {
             entry.last_progress_unix_ms = unix_time_ms();
         }
+        self.runner_events.record_resident_floor_episodes(
+            executor_id,
+            generation,
+            entry.health.machine.storage_guard.as_ref(),
+            health.machine.storage_guard.as_ref(),
+        );
         let health = entry.carry_sampled_readings(health);
         let replaced = (
             std::mem::replace(&mut entry.snapshot, Arc::new(snapshot)),

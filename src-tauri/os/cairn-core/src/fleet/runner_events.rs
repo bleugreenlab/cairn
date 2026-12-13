@@ -132,10 +132,13 @@ pub enum RunnerEventKind {
     /// asked for it happened, when its row recorded, when the settlement
     /// ended, how much live work it found, and each phase's duration.
     IssueResolutionSettled,
+    /// An executor completed an ordinary byte-floor episode: how many bound
+    /// residents it exposed and how many it stopped without write evidence.
+    ResidentFloorEpisode,
 }
 
 impl RunnerEventKind {
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 32] = [
         Self::RunnerStarted,
         Self::RunnerHandoff,
         Self::RuntimeStall,
@@ -167,6 +170,7 @@ impl RunnerEventKind {
         Self::PreviewSeedRefreshed,
         Self::PreviewSeedFailed,
         Self::IssueResolutionSettled,
+        Self::ResidentFloorEpisode,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -202,6 +206,7 @@ impl RunnerEventKind {
             Self::PreviewSeedRefreshed => "preview_seed_refreshed",
             Self::PreviewSeedFailed => "preview_seed_failed",
             Self::IssueResolutionSettled => "issue_resolution_settled",
+            Self::ResidentFloorEpisode => "resident_floor_episode",
         }
     }
 }
@@ -539,6 +544,46 @@ impl RunnerEvents {
             .mode
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Queue only newly reported complete episodes on this link. Reconnection
+    /// and a runner restart replay retained ones, so readers deduplicate by
+    /// executor and episode id; the link generation does not identify one.
+    pub(super) fn record_resident_floor_episodes(
+        &self,
+        executor_id: &str,
+        generation: u64,
+        prior: Option<&cairn_common::executor_protocol::StorageGuardReport>,
+        report: Option<&cairn_common::executor_protocol::StorageGuardReport>,
+    ) {
+        let Some(report) = report else {
+            return;
+        };
+        for episode in &report.quiet_resident_episodes {
+            if prior.is_some_and(|prior| {
+                prior
+                    .quiet_resident_episodes
+                    .iter()
+                    .any(|seen| seen.episode_id == episode.episode_id)
+            }) {
+                continue;
+            }
+            if !episode.is_well_formed() {
+                tracing::warn!(
+                    executor_id,
+                    episode = ?episode,
+                    "resident floor episode dropped: inconsistent counts"
+                );
+                continue;
+            }
+            self.record(
+                RunnerEvent::new(RunnerEventKind::ResidentFloorEpisode)
+                    .executor(executor_id)
+                    .generation(generation)
+                    .at(episode.ended_at_unix_ms)
+                    .detail(json!(episode)),
+            );
+        }
     }
 
     /// Record one fact. Never blocks, never awaits.
@@ -2045,6 +2090,133 @@ mod tests {
         );
     }
 
+    /// The SQL registered as `execution.unattributed-resident-floor-stop-rate`.
+    /// Kept here so a change to the journaled shape fails this test instead
+    /// of silently turning the metric into `n = 0`.
+    const UNATTRIBUTED_RESIDENT_FLOOR_STOP_RATE_SQL: &str = r#"WITH reported AS (
+  SELECT executor_id,
+         json_extract(detail_json, '$.episodeId') AS episode_id,
+         json_extract(detail_json, '$.exposedResidents') AS exposed,
+         json_extract(detail_json, '$.unattributedStops') AS unattributed,
+         json_extract(detail_json, '$.unknownCoverageStops') AS unknown_coverage,
+         json_extract(detail_json, '$.aggregateBudgetStops') AS aggregate_budget
+  FROM runner_events
+  WHERE kind = 'resident_floor_episode'
+    AND occurred_at_ms >= (CAST(strftime('%s', 'now') AS INTEGER) - 86400) * 1000
+    AND occurred_at_ms <= CAST(strftime('%s', 'now') AS INTEGER) * 1000 + 999
+    AND executor_id IS NOT NULL
+), episodes AS (
+  SELECT executor_id, episode_id, MIN(exposed) AS exposed, MIN(unattributed) AS unattributed
+  FROM reported
+  WHERE typeof(episode_id) = 'text' AND episode_id <> ''
+    AND typeof(exposed) = 'integer' AND exposed > 0
+    AND typeof(unattributed) = 'integer' AND unattributed BETWEEN 0 AND exposed
+    AND typeof(unknown_coverage) = 'integer' AND unknown_coverage >= 0
+    AND typeof(aggregate_budget) = 'integer' AND aggregate_budget >= 0
+    AND unknown_coverage + aggregate_budget <= unattributed
+  GROUP BY executor_id, episode_id
+  HAVING MIN(exposed) = MAX(exposed) AND MIN(unattributed) = MAX(unattributed)
+     AND MIN(unknown_coverage) = MAX(unknown_coverage)
+     AND MIN(aggregate_budget) = MAX(aggregate_budget)
+)
+SELECT COALESCE(1.0 * SUM(unattributed) / NULLIF(SUM(exposed), 0), 0.0) AS value,
+       COALESCE(SUM(exposed), 0) AS n
+FROM episodes"#;
+
+    #[test]
+    fn resident_floor_episodes_journal_once_per_link_and_feed_the_deduplicated_rate() {
+        use cairn_common::executor_protocol::{QuietResidentEpisode, StorageGuardReport};
+
+        fn episode(id: &str, at: u64, counts: [u32; 4]) -> QuietResidentEpisode {
+            let [exposed, unattributed, unknown, aggregate] = counts;
+            QuietResidentEpisode {
+                episode_id: id.into(),
+                ended_at_unix_ms: at,
+                exposed_residents: exposed,
+                unattributed_stops: unattributed,
+                unknown_coverage_stops: unknown,
+                aggregate_budget_stops: aggregate,
+            }
+        }
+        let rate = |runtime: &tokio::runtime::Runtime, db: &LocalDb| {
+            runtime
+                .block_on(db.query_all(UNATTRIBUTED_RESIDENT_FLOOR_STOP_RATE_SQL, (), |row| {
+                    Ok((row.f64(0)?, row.i64(1)?))
+                }))
+                .unwrap()
+        };
+
+        let runtime = runtime();
+        let db = test_db(&runtime, "resident_floor_episodes.db");
+        assert_eq!(rate(&runtime, &db), [(0.0, 0)]);
+
+        let old: StorageGuardReport = serde_json::from_value(json!({
+            "observedAtUnixMs": 1000, "registrations": 1, "samplePeriodMs": 1000,
+            "freshnessMs": 5000, "volumes": []
+        }))
+        .unwrap();
+        let now = super::super::unix_time_ms();
+        let report = StorageGuardReport {
+            quiet_resident_episodes: vec![
+                episode("scope:1", now - 2 * 86_400_000, [5, 5, 0, 0]),
+                episode("scope:2", now - 1000, [4, 2, 1, 1]),
+                episode("scope:3", now - 500, [2, 0, 0, 0]),
+                episode("scope:4", now - 400, [3, 1, 1, 1]),
+                episode("scope:5", now - 300, [1, 2, 0, 0]),
+                episode("", now - 200, [1, 0, 0, 0]),
+                episode("scope:6", now + 600_000, [2, 2, 0, 0]),
+            ],
+            ..old.clone()
+        };
+        let report: StorageGuardReport =
+            serde_json::from_value(serde_json::to_value(report).unwrap()).unwrap();
+        let other = StorageGuardReport {
+            quiet_resident_episodes: vec![episode("scope:2", now - 100, [3, 1, 1, 0])],
+            ..old.clone()
+        };
+        let conflicting = StorageGuardReport {
+            quiet_resident_episodes: vec![episode("scope:3", now - 500, [2, 1, 0, 0])],
+            ..old.clone()
+        };
+
+        let events = RunnerEvents::default();
+        events.record_resident_floor_episodes("box", 3, None, Some(&old));
+        assert!(events.recent().is_empty());
+        events.record_resident_floor_episodes("box", 3, Some(&old), Some(&report));
+        events.record_resident_floor_episodes("box", 3, Some(&report), Some(&report));
+        let recent = events.recent();
+        assert_eq!(recent.len(), 4, "inconsistent and empty-id episodes drop");
+        assert_eq!(recent[1].kind.as_str(), "resident_floor_episode");
+        assert_eq!(recent[1].executor_id.as_deref(), Some("box"));
+        assert_eq!(recent[1].occurred_at_ms, now - 1000);
+        assert_eq!(
+            recent[1].detail,
+            json!({
+                "episodeId": "scope:2", "endedAtUnixMs": now - 1000,
+                "exposedResidents": 4, "unattributedStops": 2,
+                "unknownCoverageStops": 1, "aggregateBudgetStops": 1
+            })
+        );
+
+        events.attach_journal(db.clone(), "runner-1").unwrap();
+        // A new link has no prior report, so it journals every retained
+        // episode again; the rate must count each once per executor.
+        events.record_resident_floor_episodes("box", 4, None, Some(&report));
+        events.record_resident_floor_episodes("other", 1, None, Some(&other));
+        events.record_resident_floor_episodes("box", 5, None, Some(&conflicting));
+        assert!(events.flush(Duration::from_secs(10)));
+        let journaled = stored(&runtime, &db)
+            .into_iter()
+            .filter(|row| row.0 == "resident_floor_episode")
+            .count();
+        assert_eq!(journaled, 10);
+
+        // Counted: box scope:2 (4, 2) and other scope:2 (3, 1). scope:1 ended
+        // two days ago, scope:6 is dated past now, and box scope:3 was
+        // retransmitted with different counts, so neither half is trusted.
+        assert_eq!(rate(&runtime, &db), [(3.0 / 7.0, 7)]);
+    }
+
     #[test]
     fn an_overlong_cause_is_bounded_on_a_character_boundary() {
         let cause = "é".repeat(CAUSE_MAX_BYTES);
@@ -2202,7 +2374,6 @@ mod tests {
         assert_eq!(after, before);
         assert_eq!(after.len(), 2);
 
-        assert_eq!(RunnerEventKind::ALL.len(), 31);
         assert!(RunnerEventKind::ALL.contains(&RunnerEventKind::DatabaseWriteStalled));
         assert!(RunnerEventKind::ALL.contains(&RunnerEventKind::DatabaseWriteRecovered));
     }

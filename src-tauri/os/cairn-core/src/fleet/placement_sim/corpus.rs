@@ -327,6 +327,8 @@ pub enum IgnoredRunnerEvent {
     /// An issue resolution's settlement latency: issue lifecycle, not
     /// placement.
     IssueResolution,
+    /// Completed workload stop measurements, not a placement input.
+    ResidentFloor,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -371,6 +373,7 @@ pub(in crate::fleet) const fn runner_event_class(kind: RunnerEventKind) -> Runne
         }
         K::PreviewSeedRefreshed | K::PreviewSeedFailed => Ignored(I::PreviewSeed),
         K::IssueResolutionSettled => Ignored(I::IssueResolution),
+        K::ResidentFloorEpisode => Ignored(I::ResidentFloor),
     }
 }
 /// Which `runner_events` rows a split's coverage counts.

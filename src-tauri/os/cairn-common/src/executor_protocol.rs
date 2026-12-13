@@ -11549,6 +11549,15 @@ pub struct LearnedResourceEstimate {
 /// `wire_vocabulary.rs` with their serde attributes verbatim, so the run
 /// request's record can name them; their methods stay here.
 /// Older executors: gated by [`PeerFeature::OperatorActStop`].
+///
+/// cairn/9163 does not move the number. Storage-stop evidence adds an optional
+/// write window to the existing attribution. Older runners ignore the window;
+/// a current runner talking to an older executor still gets the storage
+/// condition and attribution, with an unknown write window rather than zero.
+/// Which running workloads an executor stops is its own decision, and neither
+/// peer infers exit or a write destination from this evidence. Storage guard
+/// reports can also carry completed resident floor-exposure episodes for journaling;
+/// older executors provide no evidence for this measure.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 201;
 
 /// The version `build.rs` derived from the paragraphs above
@@ -18223,6 +18232,14 @@ impl From<ResidentProcessOwnership> for StorageStopSurvivor {
     }
 }
 
+/// Write activity observed for the owned workload, without destination attribution.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageStopWriteWindow {
+    pub bytes: u64,
+    pub interval_ms: u64,
+}
+
 /// Measured facts retained independently of exit code and cleanup success.
 /// Optional measurements are unknown, never an inferred zero. The attempted
 /// path is absent unless actually observed; the sampled root is not that path.
@@ -18239,6 +18256,8 @@ pub struct StorageStopEvidence {
     pub attempted_path: Option<String>,
     pub owned_bytes: Option<u64>,
     pub attribution: StorageStopAttribution,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_window: Option<StorageStopWriteWindow>,
     pub survivors: Vec<StorageStopSurvivor>,
     pub unobservable_descendants: bool,
     pub sample_gap_ms: Option<u64>,
@@ -18247,6 +18266,58 @@ pub struct StorageStopEvidence {
 }
 
 impl StorageStopEvidence {
+    /// Explains the storage condition without claiming a write destination or exit.
+    pub fn owner_explanation(&self) -> String {
+        let volume = format!(
+            "the filesystem sampled at {:?} (volume {})",
+            self.sampled_root, self.volume_id
+        );
+        let condition = match self.kind {
+            StorageFailureKind::RuntimeFloor => match self.free_bytes {
+                Some(free) => format!(
+                    "Free space on {volume} fell below its storage floor: {free} bytes free, {} bytes required.",
+                    self.threshold_bytes
+                ),
+                None => format!(
+                    "Free space on {volume} fell below its {}-byte storage floor.",
+                    self.threshold_bytes
+                ),
+            },
+            StorageFailureKind::RuntimeInodes => {
+                format!("Available file entries on {volume} fell below the minimum.")
+            }
+            StorageFailureKind::NoSpace => format!("A storage operation ran out of space on {volume}."),
+            StorageFailureKind::QuotaExceeded => {
+                format!("A storage operation exceeded a quota on {volume}.")
+            }
+            StorageFailureKind::CleanupFailed => format!("Storage cleanup failed on {volume}."),
+            StorageFailureKind::AccountingUnavailable => {
+                format!("Cairn could not verify available storage on {volume}.")
+            }
+        };
+        let selection = match self.attribution {
+            StorageStopAttribution::WriteActivity => match self.write_window {
+                Some(window) => format!(
+                    " Cairn observed {} bytes of writes by the workload over {} ms; the write destination is unknown.",
+                    window.bytes, window.interval_ms
+                ),
+                None => " Cairn observed writes by the workload; the write destination is unknown.".into(),
+            },
+            StorageStopAttribution::ProtectiveUnknown
+                if self.kind == StorageFailureKind::RuntimeFloor =>
+            {
+                " Cairn could not verify that the workload was quiet; the source of the pressure is unknown.".into()
+            }
+            StorageStopAttribution::ProtectiveUnknown => {
+                " The source of the pressure is unknown.".into()
+            }
+            StorageStopAttribution::OwnedRootGrowth => {
+                " Cairn measured growth in a storage root owned by the workload.".into()
+            }
+        };
+        format!("{condition}{selection}")
+    }
+
     pub fn describe(&self) -> String {
         format!(
             "infrastructure storage stop ({:?}/{:?}) on volume {} at {}: free {:?} bytes, threshold {} bytes; attribution {:?}; {} surviving groups, unobservable descendants: {}",
@@ -21526,6 +21597,65 @@ pub struct StorageGuardReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inventory_error: Option<String>,
     pub volumes: Vec<GuardedVolume>,
+    /// Observed write activity of workloads that can reach a sampled device.
+    /// This does not say that any of those writes went to that device.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub write_coverage: Vec<StorageWriteCoverage>,
+    /// Recent completed ordinary byte-floor episodes, for runner journaling.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quiet_resident_episodes: Vec<QuietResidentEpisode>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum StorageWriteOrigin {
+    ActivityObserved,
+    NoMaterialWritesObserved,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageWriteCoverage {
+    pub volume_id: String,
+    pub watermark_bytes: u64,
+    pub threshold_bytes: u64,
+    /// Newest census in the oldest observation supporting this summary.
+    pub observed_at_unix_ms: u64,
+    pub origin: StorageWriteOrigin,
+}
+
+/// One immutable summary of an ordinary byte-floor episode. The opaque ID
+/// survives link replacement and is not reused by a new executor process.
+/// Every count is of distinct resident workload generations, and each later
+/// count is a subset of the one before it except the last two, which are
+/// disjoint parts of `unattributed_stops`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct QuietResidentEpisode {
+    pub episode_id: String,
+    pub ended_at_unix_ms: u64,
+    /// Bound running residents present during the episode, whatever their
+    /// write reading.
+    pub exposed_residents: u32,
+    /// Exposed residents ended by a byte-floor stop whose evidence shows no
+    /// above-budget per-tree write window.
+    pub unattributed_stops: u32,
+    /// Unattributed stops whose reading was unknown or overlapped another tree.
+    pub unknown_coverage_stops: u32,
+    /// Unattributed stops cut under the volume's aggregate budget.
+    pub aggregate_budget_stops: u32,
+}
+
+impl QuietResidentEpisode {
+    /// Whether the counts are internally consistent and carry evidence. An
+    /// inconsistent episode would manufacture either half of the rate.
+    pub fn is_well_formed(&self) -> bool {
+        !self.episode_id.is_empty()
+            && self.exposed_residents > 0
+            && self.unattributed_stops <= self.exposed_residents
+            && u64::from(self.unknown_coverage_stops) + u64::from(self.aggregate_budget_stops)
+                <= u64::from(self.unattributed_stops)
+    }
 }
 
 /// One filesystem as the guard sees it: every sampled root resolved onto it,
@@ -40509,6 +40639,7 @@ mod storage_stop_wire_tests {
             attempted_path: None,
             owned_bytes: None,
             attribution: StorageStopAttribution::ProtectiveUnknown,
+            write_window: None,
             survivors: vec![StorageStopSurvivor {
                 pid: 42,
                 process_group_id: None,
@@ -40523,6 +40654,7 @@ mod storage_stop_wire_tests {
         assert!(wire["freeBytes"].is_null());
         assert!(wire["attemptedPath"].is_null());
         assert_eq!(wire["attribution"], "protectiveUnknown");
+        assert!(!wire.as_object().unwrap().contains_key("writeWindow"));
         assert_eq!(wire["sampleGapMs"], 2500);
         assert_eq!(wire["schedulingDelayMs"], 1500);
         assert!(wire["survivors"][0]["processGroupId"].is_null());
@@ -40531,11 +40663,22 @@ mod storage_stop_wire_tests {
             serde_json::from_value::<StorageStopEvidence>(wire.clone()).unwrap(),
             evidence
         );
-        let event = ResidentProcessEventKind::StorageStopped {
-            evidence: evidence.clone(),
+        let observed = StorageStopEvidence {
+            kind: StorageFailureKind::RuntimeFloor,
+            attribution: StorageStopAttribution::WriteActivity,
+            write_window: Some(StorageStopWriteWindow {
+                bytes: 65537,
+                interval_ms: 5000,
+            }),
+            ..evidence.clone()
         };
+        let event = ResidentProcessEventKind::StorageStopped { evidence: observed };
         let wire = serde_json::to_value(&event).unwrap();
         assert_eq!(wire["event"], "storageStopped");
+        assert_eq!(
+            wire["evidence"]["writeWindow"],
+            serde_json::json!({"bytes": 65537, "intervalMs": 5000})
+        );
         assert_eq!(
             serde_json::from_value::<ResidentProcessEventKind>(wire).unwrap(),
             event

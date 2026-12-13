@@ -4,6 +4,16 @@
 use std::io;
 use std::path::Path;
 
+/// Cap the configured free-space watermark on small volumes.
+pub fn floor_bytes(total: u64, watermark: u64) -> u64 {
+    watermark.min(total / 10)
+}
+
+/// Extra free space required above the floor before readmitting work.
+pub fn recovery_margin_bytes(total: u64) -> u64 {
+    (1024 * 1024 * 1024).min(total / 100)
+}
+
 /// A volume's size and the bytes an unprivileged writer may still use on it,
 /// with its inode table where the filesystem has one.
 ///

@@ -413,10 +413,18 @@ fn observe(outcome: &CellOutcome) -> Observed {
             "the executor failed after the command started: {diagnostic}"
         )),
         CellOutcome::StorageFailure {
-            stage, diagnostic, ..
-        } => Observed::Unknown(format!(
-            "the cell's storage failed ({stage:?}): {diagnostic}"
-        )),
+            diagnostic,
+            evidence,
+            ..
+        } => {
+            let detail = evidence.as_ref().map_or_else(
+                || format!("The cell's storage failed: {diagnostic}."),
+                |evidence| evidence.owner_explanation(),
+            );
+            Observed::Unknown(format!(
+                "{detail} The storage report does not verify command exit or effects. Check for partial effects before retrying, and free space on the affected filesystem or reduce or redirect the command's writes."
+            ))
+        }
         CellOutcome::Cancelled { .. } => {
             Observed::Unknown("the cell was cancelled; the command may have started".into())
         }
@@ -2442,6 +2450,41 @@ mod tests {
         assert_eq!(partial.outcome, RequestAttemptOutcome::Inconclusive);
         assert_eq!(read(&partial).output, "iteration 4 finished\n");
         assert!(read(&partial).detail.unwrap().contains("ordered account"));
+    }
+
+    #[test]
+    fn fenced_storage_stop_explains_writes_but_leaves_command_effects_inconclusive() {
+        use cairn_common::executor_protocol::{StorageFailureKind, StorageFailureStage};
+
+        let evidence = serde_json::from_value(json!({
+            "stage": "runtimeGuard",
+            "kind": "runtimeFloor",
+            "volumeId": "home-device",
+            "sampledRoot": "/volume/sample",
+            "freeBytes": 80,
+            "thresholdBytes": 100,
+            "attribution": "writeActivity",
+            "writeWindow": {"bytes": 1000, "intervalMs": 5000},
+            "survivors": [],
+            "unobservableDescendants": true
+        }))
+        .unwrap();
+        let outcome = CellOutcome::StorageFailure {
+            request_id: "r".into(),
+            attempt_id: "a".into(),
+            stage: StorageFailureStage::RuntimeGuard,
+            kind: StorageFailureKind::RuntimeFloor,
+            diagnostic: "internal diagnostic".into(),
+            slot_retired: true,
+            evidence: Some(evidence),
+        };
+        let report = report_for(observe(&outcome), &accepted(), "mac", "att", None);
+        assert_eq!(report.outcome, RequestAttemptOutcome::Inconclusive);
+        let detail = read(&report).detail.unwrap();
+        assert!(detail.contains("1000 bytes of writes by the workload over 5000 ms"));
+        assert!(detail.contains("write destination is unknown"));
+        assert!(detail.contains("Check for partial effects before retrying"));
+        assert!(!detail.contains("internal diagnostic"));
     }
 
     /// A reason whose definition has the command started is never "nothing

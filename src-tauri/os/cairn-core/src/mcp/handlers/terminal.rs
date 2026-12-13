@@ -11,7 +11,7 @@ use cairn_common::executor_protocol::{
     CellOwnerRef, ExecutorSelector, ResidencyAcquireRequest, ResidencyFence, ResidencyHolder,
     ResidencyOperation, ResidencyResult, ResidentProcessEvent, ResidentProcessEventKind,
     ResidentProcessIoMode, ResidentProcessKind, ResidentProcessSpec, ResidentProcessStatus,
-    ResidentPtySize, ResidentStreamFraming, RESIDENT_PROCESS_DEFAULT_SHELL,
+    ResidentPtySize, ResidentStreamFraming, StorageStopEvidence, RESIDENT_PROCESS_DEFAULT_SHELL,
     RESIDENT_PROCESS_SHELL_COMMAND_FLAG,
 };
 use cairn_common::ids;
@@ -280,6 +280,18 @@ pub(crate) fn terminal_restarts_on_loss(policy: RestartPolicy) -> bool {
 /// and `waitFor` all state it.
 fn not_restarted_by_policy_reason(cause: &str) -> String {
     format!("not restarted by its own policy (restart: never): {cause}")
+}
+
+fn terminal_storage_reason(evidence: &StorageStopEvidence, exit_verified: bool) -> String {
+    let exit = if exit_verified {
+        "Terminal exit verified."
+    } else {
+        "Cairn attempted to stop this terminal but could not verify its exit."
+    };
+    format!(
+        "{} {exit} Before restarting, free space on that filesystem or reduce or redirect the command's writes",
+        evidence.owner_explanation()
+    )
 }
 
 /// How a terminal's PTY runs the command it was created with.
@@ -4231,7 +4243,8 @@ async fn install_terminal_event_handler(
         match event.event {
             ResidentProcessEventKind::StorageStopped { evidence } => {
                 // Failed settlement must not release ownership or claim exit.
-                let text = format!("\r\nCairn: {}.\r\n", evidence.describe());
+                let reason = terminal_storage_reason(&evidence, false);
+                let text = format!("\r\nCairn: {reason}.\r\n");
                 emit_terminal_data(
                     &*event_orch.services.emitter,
                     &event_sid,
@@ -4350,16 +4363,21 @@ async fn install_terminal_event_handler(
                 }
                 let policy_reason = evidence
                     .as_ref()
-                    .map(|evidence| evidence.describe())
+                    .map(|evidence| terminal_storage_reason(evidence, true))
                     .or_else(|| {
                         declined_by_policy
                             .then(|| not_restarted_by_policy_reason("its executor went away"))
                     });
                 if let Some(reason) = policy_reason.as_deref() {
+                    let intro = if evidence.is_some() {
+                        "Cairn:"
+                    } else {
+                        "Cairn ended this terminal:"
+                    };
                     emit_terminal_data(
                         &*event_orch.services.emitter,
                         &event_sid,
-                        &format!("\r\nCairn ended this terminal: {reason}.\r\n"),
+                        &format!("\r\n{intro} {reason}.\r\n"),
                         &event_buffer,
                         &event_log,
                     );
@@ -5128,7 +5146,35 @@ fn send_terminal_exit_context(
 
 #[cfg(test)]
 mod delivery_predicate_tests {
-    use super::delivery_completes_a_command;
+    use super::{delivery_completes_a_command, terminal_storage_reason, StorageStopEvidence};
+
+    #[test]
+    fn storage_attempt_does_not_claim_a_verified_exit() {
+        let evidence: StorageStopEvidence = serde_json::from_value(serde_json::json!({
+            "stage": "runtimeGuard",
+            "kind": "runtimeFloor",
+            "volumeId": "home-device",
+            "sampledRoot": "/volume/sample",
+            "freeBytes": 80,
+            "thresholdBytes": 100,
+            "attribution": "protectiveUnknown",
+            "survivors": [],
+            "unobservableDescendants": true
+        }))
+        .unwrap();
+
+        let attempted = terminal_storage_reason(&evidence, false);
+        let verified = terminal_storage_reason(&evidence, true);
+        assert!(attempted.contains("could not verify its exit"));
+        assert!(!attempted.contains("Terminal exit verified"));
+        assert!(verified.contains("Terminal exit verified"));
+        for reason in [attempted, verified] {
+            assert!(reason.contains("filesystem sampled at \"/volume/sample\""));
+            assert!(reason.contains("80 bytes free, 100 bytes required"));
+            assert!(reason.contains("could not verify that the workload was quiet"));
+            assert!(reason.contains("free space on that filesystem"));
+        }
+    }
 
     #[test]
     fn a_submitted_append_delivers_a_command_whatever_it_ends_with() {

@@ -9321,12 +9321,14 @@ mod storage_section_tests {
             render_executor(&executor).contains("- Storage guard: not reported by this executor\n")
         );
         executor.health.machine.storage_guard = Some(StorageGuardReport {
+            write_coverage: Vec::new(),
             observed_at_unix_ms: captured - 1_000,
             registrations: 2,
             sample_period_ms: 1_000,
             freshness_ms: 5_000,
             inventory_age_ms: Some(400),
             inventory_error: None,
+            quiet_resident_episodes: Vec::new(),
             volumes: vec![
                 GuardedVolume {
                     volume: Some("dev:64769".into()),

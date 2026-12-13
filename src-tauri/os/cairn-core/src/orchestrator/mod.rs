@@ -79,6 +79,7 @@ mod sign_in_notices;
 pub(crate) mod weight_peers;
 pub use sign_in_notices::time_left as sign_in_time_left;
 pub mod host_network;
+pub mod runner_storage;
 pub mod skills;
 pub mod speak;
 pub mod startup_readiness;
@@ -830,6 +831,7 @@ impl OrchestratorBuilder {
             agent_memory: Arc::default(),
             startup_readiness: self.startup_readiness,
             host_network: self.host_network,
+            runner_storage: Arc::default(),
             start_attempts: Arc::default(),
             restart_resume_boot_pass_over: Arc::default(),
             fleet,
@@ -1597,6 +1599,7 @@ pub struct Orchestrator {
     /// admission holds network-dependent launches on. See
     /// [`crate::services::host_network`].
     pub host_network: Arc<crate::services::host_network::HostNetwork>,
+    runner_storage: Arc<runner_storage::RunnerStorage>,
     /// How far each start through ordinary admission got: its handshake, and
     /// whether its input reached the provider. See
     /// [`crate::backends::start_attempt`].
@@ -2956,6 +2959,7 @@ impl Orchestrator {
         crate::operator_requests::republish::spawn(self.clone());
         crate::orchestrator::wakes::conditions::install_evaluator(self.clone());
         crate::orchestrator::host_network::spawn(self);
+        crate::orchestrator::runner_storage::spawn(self);
         crate::orchestrator::inference_control::spawn_deployment_control(self.clone());
         crate::fleet::models::spawn(self.clone());
         crate::judgment::token_forecast::worker::spawn(self.clone());
