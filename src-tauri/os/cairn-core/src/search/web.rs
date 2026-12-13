@@ -479,7 +479,7 @@ mod tests {
     use crate::storage::RowExt;
     use crate::web_providers::{store_credential, testing};
     use cairn_common::query::QueryParam;
-    use cairn_common::read::{NaturalUnit, ReadSegment, SegmentKind, SegmentMeta};
+    use cairn_common::read::{BodyFormat, NaturalUnit, ReadSegment, SegmentKind, SegmentMeta};
     use cairn_uri::CairnResource;
     use std::sync::{Arc, Mutex};
 
@@ -639,6 +639,7 @@ mod tests {
                             "https://example.test/5",
                             SegmentKind::Resource,
                             NaturalUnit::Line,
+                            BodyFormat::Markdown,
                         ),
                     }],
                 )
