@@ -64,8 +64,8 @@ pub struct ModelRuntime {
     pub agy: Arc<dyn SessionProvider>,
     /// Where session processes run.
     pub host: Arc<dyn SessionHost>,
-    /// The CLIs the local host launches (Codex and Claude Code), installed
-    /// and kept on their published pins by Cairn.
+    /// The CLIs the local host launches (Codex, Claude Code and agy),
+    /// installed on the operator's choice and kept on their published pins.
     pub managed: ManagedTools,
     /// Every outside client's request the served API relays.
     pub relay: Arc<dyn cairn_models::interface::relay::Relay>,
@@ -136,8 +136,10 @@ pub(crate) const MANAGED_CLI_SWAP_EXIT_REASON: &str = "managed_cli_swap";
 
 /// The managed `cli` on the session host for the run `run_id`.
 ///
-/// While its first install is still landing, the launch waits on it, and the
-/// run's transcript is told once where the install stands. A launch that is
+/// Never installs it. While an install the operator started is still
+/// landing, the launch waits on it, and the run's transcript is told once
+/// where the install stands; with nothing installed and no install running,
+/// the launch is refused as not installed. A launch that is
 /// stopped meanwhile (its run settled, or its admission claim lost) stops
 /// waiting at once, and one that waited is checked again before anything is
 /// spawned, so stopped work never reaches the provider. A refusal (the
@@ -211,17 +213,58 @@ pub(crate) fn resolve_managed_cli(
     Ok(resolved)
 }
 
+/// The managed CLI a provider runs on, by backend key: Claude Code for
+/// `claude`, Codex for `codex`, agy for `agy`. Every other provider has none.
+pub fn managed_cli_backend(backend: &str) -> Option<ManagedCli> {
+    match backend {
+        "claude" => Some(ManagedCli::Claude),
+        "codex" => Some(ManagedCli::Codex),
+        crate::backends::agy::AGY_BACKEND_KEY => Some(ManagedCli::Agy),
+        _ => None,
+    }
+}
+
+/// One of the CLIs Cairn installs and keeps on a pin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedCli {
+    Claude,
+    Codex,
+    Agy,
+}
+
+impl ManagedCli {
+    pub const ALL: [ManagedCli; 3] = [ManagedCli::Claude, ManagedCli::Codex, ManagedCli::Agy];
+
+    /// The provider that runs on it.
+    pub fn backend(self) -> &'static str {
+        match self {
+            ManagedCli::Claude => "claude",
+            ManagedCli::Codex => "codex",
+            ManagedCli::Agy => crate::backends::agy::AGY_BACKEND_KEY,
+        }
+    }
+
+    pub fn tool(self, managed: &ManagedTools) -> &Arc<cairn_models::managed::ManagedTool> {
+        match self {
+            ManagedCli::Claude => &managed.claude,
+            ManagedCli::Codex => &managed.codex,
+            ManagedCli::Agy => &managed.agy,
+        }
+    }
+}
+
 impl Orchestrator {
-    /// Keep every managed CLI on its published pin: each tool once now (an
-    /// install for any tool with no complete release begins here), then
-    /// every [`UPDATE_INTERVAL`]. Each tool follows on its own task, so one
-    /// tool's install waiting out a network fault never holds the other's.
-    /// Running sessions finish on the release they started with.
+    /// Keep every managed CLI with a release on disk on its published pin:
+    /// each tool once now, then every [`UPDATE_INTERVAL`]. A release on disk
+    /// is the operator's consent, so it is kept current whether or not its
+    /// provider is still enabled; a tool with none is never installed here,
+    /// only by [`Self::install_managed_cli`]. Each tool follows on its own
+    /// task, so one tool's update waiting out a network fault never holds
+    /// another's. Running sessions finish on the release they started with.
     ///
     /// When `shutdown` turns true (or its sender goes away), every tool is
     /// told to stop: an install retrying past a network fault ends at its
-    /// next wait, and launches waiting on it return, so an offline first
-    /// install never holds the process open.
+    /// next wait, and launches waiting on it return.
     pub fn spawn_managed_tools_follow(&self, mut shutdown: tokio::sync::watch::Receiver<bool>) {
         let managed = self.models_runtime().managed.clone();
         cairn_common::task::spawn(async move {
@@ -232,47 +275,92 @@ impl Orchestrator {
             }
             managed.shutdown();
         });
-        for cli in [Cli::Codex, Cli::Claude] {
+        for cli in ManagedCli::ALL {
             let orch = self.clone();
             cairn_common::task::spawn(async move {
                 let mut interval = tokio::time::interval(UPDATE_INTERVAL);
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     interval.tick().await;
-                    orch.follow_managed_tool(cli, false).await;
+                    orch.follow_installed(cli).await;
                 }
             });
         }
-        let agy = self.models_runtime().managed.agy.clone();
-        cairn_common::task::spawn(async move {
-            let mut interval = tokio::time::interval(UPDATE_INTERVAL);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                interval.tick().await;
-                follow_installed_agy(agy.clone()).await;
-            }
-        });
     }
 
-    /// Retry `cli`'s install, forgetting a refusal that stands for the
-    /// current pin, unless an install is already in progress. Onboarding's
-    /// "Check again" lands here.
-    pub fn kick_managed_install(&self, cli: Cli) {
+    /// Install `backend`'s managed CLI now, on the operator's explicit
+    /// choice, forgetting any refusal that stands for its pin. The install
+    /// runs in the background; its status reports progress, and
+    /// [`Self::cancel_managed_install`] stops it. Refused for a provider this
+    /// workspace has not added, for one with no managed CLI, and on a host
+    /// the publisher ships no package for.
+    pub fn install_managed_cli(&self, backend: &str) -> Result<(), String> {
+        let cli = managed_cli_backend(backend)
+            .ok_or_else(|| format!("{backend} has no CLI for Cairn to install"))?;
+        if !self.provider_enabled(backend) {
+            return Err(format!(
+                "Add {} to this workspace before installing its CLI.",
+                catalog::descriptor(backend)
+                    .map(|entry| entry.display_name.to_string())
+                    .unwrap_or_else(|| backend.to_string())
+            ));
+        }
+        let tool = cli.tool(&self.models_runtime().managed).clone();
+        tool.check_supported().map_err(|error| error.to_string())?;
+        tool.forget_refusal();
         let orch = self.clone();
-        cairn_common::task::spawn(async move { orch.follow_managed_tool(cli, true).await });
+        cairn_common::task::spawn(async move {
+            let name = tool.spec().name;
+            let outcome = tokio::task::spawn_blocking(move || tool.retry_if_idle()).await;
+            orch.settle_managed_outcome(cli, name, outcome);
+        });
+        Ok(())
     }
 
-    async fn follow_managed_tool(&self, cli: Cli, retry: bool) {
-        let tool = self.models_runtime().managed.get(cli).clone();
+    /// Whether `backend` can run on this host at all: a provider whose CLI
+    /// Cairn installs needs a package published for this platform, and its
+    /// backend's own platform check to pass (agy has no Windows build). Every
+    /// other provider can.
+    pub fn provider_available_on_host(&self, backend: &str) -> bool {
+        let Some(cli) = managed_cli_backend(backend) else {
+            return true;
+        };
+        cli.tool(&self.models_runtime().managed).supported()
+            && crate::backends::backend_for_name(Some(backend))
+                .is_available()
+                .is_ok()
+    }
+
+    /// Stop `backend`'s install in progress, if there is one. Nothing is left
+    /// installed and nothing restarts it.
+    pub fn cancel_managed_install(&self, backend: &str) -> Result<bool, String> {
+        let cli = managed_cli_backend(backend)
+            .ok_or_else(|| format!("{backend} has no CLI for Cairn to install"))?;
+        Ok(cli.tool(&self.models_runtime().managed).cancel())
+    }
+
+    /// Update `cli` to its pin if a release of it is on disk.
+    async fn follow_installed(&self, cli: ManagedCli) {
+        let tool = cli.tool(&self.models_runtime().managed).clone();
         let name = tool.spec().name;
         let outcome = tokio::task::spawn_blocking(move || {
-            if retry {
-                tool.retry_if_idle()
-            } else {
-                Some(tool.update())
-            }
+            tool.has_release_on_disk()
+                .then(|| tool.update_if_idle())
+                .flatten()
         })
         .await;
+        self.settle_managed_outcome(cli, name, outcome);
+    }
+
+    fn settle_managed_outcome(
+        &self,
+        cli: ManagedCli,
+        name: &str,
+        outcome: Result<
+            Option<Result<UpdateOutcome, cairn_models::managed::ToolInstallError>>,
+            tokio::task::JoinError,
+        >,
+    ) {
         match outcome {
             Ok(Some(Ok(UpdateOutcome::Installed { resolved, previous }))) => {
                 log::info!(
@@ -287,10 +375,21 @@ impl Orchestrator {
             Ok(Some(Err(_))) => {}
             Err(error) => log::warn!("managed {name}: the update task failed: {error}"),
         }
+        let _ = self.services.emitter.emit(
+            "config-changed",
+            serde_json::json!({"entity_type": "managed_cli", "backend": cli.backend()}),
+        );
     }
 
     /// What a newly active release changes, per tool.
-    fn on_managed_swap(&self, cli: Cli, version: &str) {
+    fn on_managed_swap(&self, cli: ManagedCli, version: &str) {
+        let cli = match cli {
+            ManagedCli::Claude => Cli::Claude,
+            ManagedCli::Codex => Cli::Codex,
+            // A running agy keeps the release it started on, which pruning
+            // keeps; the next launch resolves the new one.
+            ManagedCli::Agy => return,
+        };
         match cli {
             // Pooled app-servers on the old release retire; the catalog is
             // the new release's.
@@ -346,30 +445,6 @@ impl Orchestrator {
                 self.spawn_model_catalog_refresh();
             }
         }
-    }
-}
-
-/// Keep an installed agy on its published pin. Unlike Codex and Claude it is
-/// never installed here: only on the operator's machine does a session ask for
-/// it ([`SessionHost::resolve_agy`]), and that first session installs it. A
-/// process already running keeps the release it started on, which pruning
-/// keeps; the next launch resolves the new one.
-async fn follow_installed_agy(agy: Arc<cairn_models::managed::ManagedTool>) {
-    let outcome = tokio::task::spawn_blocking(move || {
-        agy.installed()
-            .is_some()
-            .then(|| agy.update_if_idle())
-            .flatten()
-    })
-    .await;
-    match outcome {
-        Ok(Some(Ok(UpdateOutcome::Installed { resolved, previous }))) => log::info!(
-            "managed agy: now on {} (was {})",
-            resolved.version,
-            previous.as_deref().unwrap_or("not installed")
-        ),
-        Ok(_) => {}
-        Err(error) => log::warn!("managed agy: the update task failed: {error}"),
     }
 }
 
@@ -1128,6 +1203,40 @@ pub(crate) mod tests {
         assert!(gone.descriptor.setup_requirement.contains("remove it"));
         assert!(gone.models.is_none());
     }
+    /// A workspace that has added no provider runs nothing: a launch's
+    /// selection refuses, naming why, rather than falling back to Claude, and
+    /// no CLI can be installed for a provider it has not added.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_workspace_with_no_providers_refuses_launches_and_installs() {
+        let orch = bare_orchestrator().await;
+        std::fs::write(
+            cairn_config::settings::get_settings_path(&orch.config_dir),
+            "enabledProviders: []\n",
+        )
+        .unwrap();
+        assert!(orch.enabled_providers().is_empty());
+
+        assert!(orch
+            .preview_selection(None, None, catalog::VerbKind::Session)
+            .record
+            .is_err());
+        assert!(orch
+            .select_for_agent(
+                "no-project",
+                None,
+                &[],
+                crate::execution::model_selection::SelectionSubject::default(),
+            )
+            .is_err());
+
+        for backend in ["claude", "codex", "agy"] {
+            let refused = orch.install_managed_cli(backend).unwrap_err();
+            assert!(refused.starts_with("Add "), "{backend}: {refused}");
+        }
+        assert!(orch.install_managed_cli("openrouter").is_err());
+        assert!(!orch.cancel_managed_install("claude").unwrap());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn no_live_process_means_no_sessions() {
         let orch = bare_orchestrator().await;

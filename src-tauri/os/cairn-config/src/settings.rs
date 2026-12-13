@@ -911,18 +911,27 @@ impl SettingsFile {
     /// demonstrably depends on, given the backends its stored accounts can
     /// serve.
     ///
-    /// Every form of dependence counts, because each one is a place the user
-    /// already told Cairn this provider matters: a tier that defaults to it, a
-    /// configured account or host (a subscription sign-in among them), call
-    /// routing pointed through it. Credentials are one signal among
-    /// these rather than the rule — this runs exactly once and its answer
-    /// becomes durable configuration, so a credential that later expires or is
-    /// deleted leaves the provider installed and visible.
+    /// Every explicit form of dependence counts, because each one is a place
+    /// the user already told Cairn this provider matters: a tier default or a
+    /// legacy global backend they set, a configured account or host (a
+    /// subscription sign-in among them), call routing pointed through it.
+    /// Credentials are one signal among these rather than the rule — this runs
+    /// exactly once and its answer becomes durable configuration, so a
+    /// credential that later expires or is deleted leaves the provider
+    /// installed and visible.
+    ///
+    /// A tier grid nobody configured defaults every tier to Claude, but that
+    /// default is not the user's choice, so it is not evidence: a fresh
+    /// workspace records no providers and chooses its own (tenet 347).
     fn depended_on_providers(&self, credentialed: &[String]) -> Vec<String> {
-        let mut evidence: Vec<String> = self
-            .resolved_tier_defaults(&self.resolved_tiers())
-            .into_values()
-            .collect();
+        let mut evidence: Vec<String> =
+            if self.tier_defaults.is_some() || self.active_backend.is_some() {
+                self.resolved_tier_defaults(&self.resolved_tiers())
+                    .into_values()
+                    .collect()
+            } else {
+                Vec::new()
+            };
         evidence.extend(credentialed.iter().cloned());
         let routes_calls = self.route_calls_via_openrouter.unwrap_or(false)
             || self
@@ -933,9 +942,6 @@ impl SettingsFile {
             evidence.push("openrouter".to_string());
         }
         evidence.retain(|backend| cairn_models_types::catalog::is_supported(backend));
-        if evidence.is_empty() {
-            evidence.push(cairn_models_types::catalog::CLAUDE_FAMILY_BACKEND.to_string());
-        }
         cairn_models_types::catalog::in_catalog_order(evidence)
     }
 
@@ -2233,7 +2239,9 @@ fn validate_enabled_providers(
     provider_names: &ProviderNames,
 ) -> Result<(), String> {
     use cairn_models_types::catalog;
-    if settings.enabled_providers.is_empty() {
+    // A workspace may start with none (a fresh one chooses its own), but a
+    // change never takes its last provider away.
+    if enablement_changed && settings.enabled_providers.is_empty() {
         return Err(
             "A workspace needs at least one provider. Add a provider before removing this one."
                 .to_string(),
@@ -4155,10 +4163,58 @@ routeCallsViaOpenRouter: true
     }
 
     #[test]
+    fn a_fresh_workspace_records_no_providers_and_still_saves_settings() {
+        // The tier grid nobody configured defaults to Claude, which is not a
+        // choice the user made.
+        for yaml in ["", "tiers: [sm, md, lg]\n"] {
+            let temp = TempDir::new().unwrap();
+            write_settings(temp.path(), yaml);
+            let enabled = migrate_enabled_providers(temp.path(), &[])
+                .unwrap()
+                .unwrap();
+            assert!(enabled.is_empty(), "{yaml:?}: {enabled:?}");
+            assert_eq!(recorded(temp.path()).unwrap(), Vec::<String>::new());
+
+            // Any other change to a workspace with none still saves.
+            let settings = update_settings(
+                temp.path(),
+                UpdateSettings {
+                    orphan_cleanup_days: Some(5),
+                    ..Default::default()
+                },
+                &Default::default(),
+            )
+            .unwrap();
+            assert!(settings.enabled_providers.is_empty());
+            assert_eq!(settings.orphan_cleanup_days, 5);
+        }
+    }
+
+    #[test]
+    fn implicit_tiers_with_a_claude_login_keep_claude() {
+        let temp = TempDir::new().unwrap();
+        write_settings(temp.path(), "tiers: [sm, md, lg]\n");
+        let enabled = migrate_enabled_providers(temp.path(), &["claude".to_string()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(enabled, vec!["claude"]);
+    }
+
+    #[test]
+    fn an_api_key_only_workspace_keeps_that_provider() {
+        let temp = TempDir::new().unwrap();
+        write_settings(temp.path(), "");
+        let enabled = migrate_enabled_providers(temp.path(), &["openrouter".to_string()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(enabled, vec!["openrouter"]);
+    }
+
+    #[test]
     fn enablement_is_recorded_once_and_never_re_derived_from_credentials() {
         let temp = TempDir::new().unwrap();
         write_settings(temp.path(), "tiers: [sm, md, lg]\n");
-        let first = migrate_enabled_providers(temp.path(), &[])
+        let first = migrate_enabled_providers(temp.path(), &["claude".to_string()])
             .unwrap()
             .unwrap();
         assert_eq!(first, vec!["claude"]);

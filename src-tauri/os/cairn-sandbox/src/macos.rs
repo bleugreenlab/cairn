@@ -489,6 +489,33 @@ pub(crate) fn detect_violation(
     stream.await_tagged(tag.as_str(), since, VIOLATION_ARRIVAL_WAIT)
 }
 
+/// Every distinct violation carrying `tag` made since `since`, waiting as
+/// [`detect_violation`] does for the first and then [`VIOLATION_SETTLE`] for
+/// the rest. Empty when no violation stream is running or none arrives in
+/// time.
+pub(crate) fn detect_violations(
+    tag: &crate::ViolationTag,
+    since: SystemTime,
+) -> Vec<SandboxViolation> {
+    watchers()
+        .current()
+        .map(|stream| {
+            stream.tagged_violations(
+                tag.as_str(),
+                since,
+                VIOLATION_ARRIVAL_WAIT,
+                VIOLATION_SETTLE,
+            )
+        })
+        .unwrap_or_default()
+}
+
+/// How long the rest of an attempt's violations are waited for once its first
+/// has arrived. The kernel logs each denial as its own entry, so a later one
+/// can land just after the first; the answer to the whole attempt depends on
+/// all of them.
+const VIOLATION_SETTLE: Duration = Duration::from_millis(250);
+
 /// How long a denial waits for its violation to arrive on the stream. The
 /// kernel's entry normally lands well inside this; waiting is paid only by a
 /// failed command whose output already reads as a permission denial.
@@ -1181,6 +1208,42 @@ impl ViolationStream {
                 return None;
             }
             seen = self.arrived.wait_timeout(seen, left).ok()?.0;
+        }
+    }
+
+    /// The distinct violations tagged `tag` since `since`, waiting up to `wait`
+    /// for the first to arrive and then `settle` for any that follow it.
+    fn tagged_violations(
+        &self,
+        tag: &str,
+        since: SystemTime,
+        wait: Duration,
+        settle: Duration,
+    ) -> Vec<SandboxViolation> {
+        let mut deadline = Instant::now() + wait;
+        let mut settling = false;
+        let Ok(mut seen) = self.seen.lock() else {
+            return Vec::new();
+        };
+        loop {
+            let mut found: Vec<SandboxViolation> = Vec::new();
+            for (at, seen_tag, violation) in &seen.violations {
+                if seen_tag == tag && *at >= since && !found.contains(violation) {
+                    found.push(violation.clone());
+                }
+            }
+            if !found.is_empty() && !settling {
+                settling = true;
+                deadline = Instant::now() + settle;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || !self.alive.load(Ordering::Acquire) {
+                return found;
+            }
+            match self.arrived.wait_timeout(seen, left) {
+                Ok((next, _)) => seen = next,
+                Err(_) => return found,
+            }
         }
     }
 

@@ -145,7 +145,7 @@ fn refused_paths_in_output(output: &str) -> Vec<PathBuf> {
     paths
 }
 
-fn is_stack_frame(line: &str) -> bool {
+pub(crate) fn is_stack_frame(line: &str) -> bool {
     static FRAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
             r#"^\s*(?:File "[^"]+", line \d+|(?:at\s+|-->\s+).*:\d+(?::\d+)?\)?\s*$)"#,
@@ -177,7 +177,7 @@ pub(crate) fn absolute_paths_in(line: &str) -> impl Iterator<Item = PathBuf> + '
     .map(PathBuf::from)
 }
 
-fn refused_by_the_fence(policy: &SandboxPolicy, path: &Path) -> bool {
+pub(crate) fn refused_by_the_fence(policy: &SandboxPolicy, path: &Path) -> bool {
     if PSEUDO_FILESYSTEMS.iter().any(|root| path.starts_with(root)) {
         return false;
     }
@@ -190,20 +190,27 @@ fn refused_by_the_fence(policy: &SandboxPolicy, path: &Path) -> bool {
     {
         return false;
     }
+    !inside_a_writable_scope(policy, path) && permissions_allow_write(path)
+}
+
+/// Whether `path` lies inside one of the policy's writable roots or matches one
+/// of its writable patterns, spelled as given or through its deepest existing
+/// ancestor canonicalized.
+pub(crate) fn inside_a_writable_scope(policy: &SandboxPolicy, path: &Path) -> bool {
     let resolved = resolve_through_existing_ancestor(path);
-    let inside_a_writable_scope = policy.writable_paths().iter().any(|root| {
+    let inside_a_writable_root = policy.writable_paths().iter().any(|root| {
         path.starts_with(root)
             || root
                 .canonicalize()
                 .is_ok_and(|root| resolved.starts_with(root))
     });
-    let matches_a_writable_pattern = policy.writable_regex.iter().any(|pattern| {
-        regex::Regex::new(pattern).is_ok_and(|pattern| {
-            pattern.is_match(&path.to_string_lossy())
-                || pattern.is_match(&resolved.to_string_lossy())
+    inside_a_writable_root
+        || policy.writable_regex.iter().any(|pattern| {
+            regex::Regex::new(pattern).is_ok_and(|pattern| {
+                pattern.is_match(&path.to_string_lossy())
+                    || pattern.is_match(&resolved.to_string_lossy())
+            })
         })
-    });
-    !inside_a_writable_scope && !matches_a_writable_pattern && permissions_allow_write(path)
 }
 
 /// The deepest ancestor of `path` (or `path` itself) that exists.

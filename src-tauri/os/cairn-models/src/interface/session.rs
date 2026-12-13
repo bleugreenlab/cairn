@@ -525,8 +525,8 @@ pub trait SessionHost: Send + Sync {
     /// `CODEX_HOME`.
     fn prepare_codex_home(&self, models: CodexModels<'_>) -> Result<String, SessionError>;
     /// The path of the Antigravity CLI on this host: the managed, pinned
-    /// release ([`crate::managed::agy::AGY`]), installed on first use. Never
-    /// an `agy` found on the `PATH`. agy is signed in only on the operator's
+    /// release ([`crate::managed::agy::AGY`]) the operator installed. Never
+    /// installed here, and never an `agy` found on the `PATH`. agy is signed in only on the operator's
     /// own machine, so a host that is not that machine keeps this refusal.
     fn resolve_agy(&self) -> Result<String, SessionError> {
         Err(SessionError::CliNotFound(format!(

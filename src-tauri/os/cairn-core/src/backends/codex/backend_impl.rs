@@ -81,8 +81,8 @@ fn resolve_codex_cli(
 }
 
 /// The Codex catalog, asked of the installed managed Codex. Never installs:
-/// a catalog refresh must not wait on a download, and the follow loop
-/// refreshes the catalog once an install lands.
+/// only the operator does, and the catalog is refreshed once an install
+/// lands.
 pub(crate) fn discover_catalog_blocking(
     orch: &Orchestrator,
 ) -> (Vec<DiscoveredModel>, Option<String>) {
@@ -91,10 +91,11 @@ pub(crate) fn discover_catalog_blocking(
         let Some(installed) = codex.installed() else {
             return Err(match codex.status() {
                 ManagedToolStatus::Failed(refusal) => refusal,
-                _ => {
-                    "Cairn is still installing Codex; its models appear once the install finishes."
+                ManagedToolStatus::Installing { .. } => {
+                    "Cairn is installing Codex; its models appear once the install finishes."
                         .to_string()
                 }
+                _ => "Codex is not installed. Install it in its provider section.".to_string(),
             });
         };
         let _guard = CODEX_START_LOCK

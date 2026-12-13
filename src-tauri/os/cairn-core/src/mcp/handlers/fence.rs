@@ -465,7 +465,19 @@ impl Crossing {
     /// git refusals: by the path a `run` or `write` crossing names, else by the
     /// reported line. Nothing there is a workspace, and an allow would open a
     /// sibling of the job's own scratch dir that nothing owns or reclaims.
+    ///
+    /// A write under the machine's shared `/tmp` or `/var/tmp` is refused next,
+    /// by the same
+    /// two sources. The machine that ran the item normally answers it in the
+    /// item's own result, naming its `$TMPDIR`, and never relays it; this
+    /// catches one relayed by an executor that predates that, the `write`
+    /// verb's absolute target, and a Linux denial line. The run's `$TMPDIR`
+    /// takes the same write without asking anyone, so an allow would only
+    /// restore the root the fence withholds.
     fn route_refusal(&self) -> Option<String> {
+        use crate::services::sandbox::host_temp_refusal::{
+            host_temp_refusal, is_host_temp_path, reported_host_temp_write,
+        };
         use crate::services::sandbox::scratch_refusal;
         let written_path = matches!(
             self.kind,
@@ -497,6 +509,13 @@ impl Crossing {
                     .as_deref()
                     .and_then(scratch_refusal::reported_scratch_root_write)
                     .map(|path| scratch_refusal::scratch_root_refusal(&path))
+            })
+            .or_else(|| {
+                written_path
+                    .filter(|path| is_host_temp_path(path))
+                    .map(Path::to_path_buf)
+                    .or_else(|| self.reported.as_deref().and_then(reported_host_temp_write))
+                    .map(|path| host_temp_refusal(&[path], &[], None))
             })
     }
 }
@@ -1144,6 +1163,70 @@ mod tests {
             ));
         }
         assert_eq!(permission_rows(&orch).await, 0);
+    }
+
+    /// A write under `/tmp` that reaches the runner (relayed by an older
+    /// executor, named by the `write` verb, or read off a Linux denial line) is
+    /// refused by name under `ask` and `deny`, ahead of any session grant, and
+    /// puts nothing on anyone's desk.
+    #[tokio::test]
+    async fn a_write_under_tmp_is_refused_by_name_on_every_surface() {
+        use crate::services::sandbox::host_temp_refusal::host_temp_refusal;
+        let answer = |path: &str| host_temp_refusal(&[PathBuf::from(path)], &[], None);
+        type Case = (&'static str, fn() -> Crossing, String);
+        let crossings: [Case; 3] = [
+            (
+                "recovered run path",
+                || Crossing::shell_path(Path::new("/private/tmp/mine.rs"), "cp x /tmp/mine.rs"),
+                answer("/private/tmp/mine.rs"),
+            ),
+            (
+                "write verb",
+                || Crossing::write_outside(Path::new("/tmp/notes.md")),
+                answer("/tmp/notes.md"),
+            ),
+            (
+                "reported Linux line",
+                || {
+                    Crossing::unattributed_denial(
+                        "sh -c",
+                        "cp x /tmp/mine.rs",
+                        Some("cp: cannot create regular file '/tmp/mine.rs': Permission denied"),
+                    )
+                },
+                answer("/tmp/mine.rs"),
+            ),
+        ];
+
+        let orch = super::super::permission::testing::test_orchestrator().await;
+        // A grant made before this change cannot open it either.
+        run_1_in_session_a(&orch).await;
+        orch.containment_grants
+            .grant_crossing("session-a", "/private/tmp/mine.rs");
+        orch.containment_grants
+            .grant_crossing("session-a", "/tmp/notes.md");
+        for (surface, crossing, expected) in &crossings {
+            for fence in [Fence::Ask, Fence::Deny] {
+                match raise_fence(&orch, "run-1", fence, &run_request(), crossing()).await {
+                    FenceDecision::Deny(refusal) => assert_eq!(&refusal, expected, "{surface}"),
+                    other => {
+                        panic!("{surface} {fence:?}: expected the /tmp refusal, got {other:?}")
+                    }
+                }
+            }
+        }
+        assert_eq!(permission_rows(&orch).await, 0);
+
+        // `/var/tmp` is a shared temp root too; `/var/folders` is not this
+        // answer's.
+        assert_eq!(
+            Crossing::shell_path(Path::new("/var/tmp/x"), "touch x").route_refusal(),
+            Some(answer("/var/tmp/x"))
+        );
+        assert_eq!(
+            Crossing::shell_path(Path::new("/var/folders/xx/yy/C/x"), "touch x").route_refusal(),
+            None
+        );
     }
 
     /// A remote executor's scratch root is refused by name too: an approval

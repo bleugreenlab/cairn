@@ -2273,7 +2273,7 @@ impl SessionHost for InstallingHost {
             return InertHost.resolve_cli(cli);
         }
         self.tool
-            .ensure_with(on_wait, still_wanted)
+            .resolve_waiting(on_wait, still_wanted)
             .map(|resolved| resolved.path.to_string_lossy().into_owned())
             .map_err(|error| {
                 if error.is_cancelled() {
@@ -2375,8 +2375,8 @@ async fn seed_claude_session(orch: &Orchestrator, session_id: &str) {
         .unwrap();
 }
 
-/// cairn/5106, section 1a. A Claude launch issued while the first install of
-/// the pinned CLI is still downloading waits on that install, tells its
+/// cairn/5106, section 1a. A Claude launch issued while the operator's
+/// install of the pinned CLI is still downloading waits on that install, tells its
 /// transcript so once, starts when the install lands, and completes its
 /// turn: no failed turn, no second download.
 #[cfg(unix)]
@@ -2396,7 +2396,7 @@ async fn claude_launch_during_first_install_completes_its_turn() {
     });
     seed_claude_session(&orch, "sess-install").await;
 
-    // The install the follow loop starts at boot, held mid-download.
+    // The install the operator started, held mid-download.
     let installer = std::thread::spawn({
         let tool = tool.clone();
         move || tool.ensure()
@@ -2513,12 +2513,13 @@ async fn codex_launch_during_first_install_waits_then_resolves() {
     );
 }
 
-/// A download that does not match the pin is refused typed, once per launch
-/// on the launch's own transcript with the manual route, and the next
-/// launch is refused at once without downloading again.
+/// A launch never installs: with nothing on disk it is refused as not
+/// installed and downloads nothing. After the operator's install is refused
+/// for a download that does not match the pin, every launch is refused at
+/// once with that typed refusal, without downloading again.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-async fn claude_launch_after_digest_mismatch_refuses_typed() {
+async fn claude_launch_never_installs_and_refuses_typed_after_a_digest_mismatch() {
     use cairn_models::managed::{claude::CLAUDE, testing};
     let recorder = Arc::new(Recorder::default());
     let (mut orch, _) = orchestrator(&recorder).await;
@@ -2530,27 +2531,46 @@ async fn claude_launch_after_digest_mismatch_refuses_typed() {
     let tool = managed_tool(&CLAUDE, dir.path(), &pinned, gate.clone());
     orch.models_runtime.host = Arc::new(InstallingHost {
         cli: Cli::Claude,
-        tool,
+        tool: tool.clone(),
     });
+    let launch = |run_id: &'static str, session_id: &'static str| {
+        let orch = orch.clone();
+        async move {
+            seed_claude_session(&orch, session_id).await;
+            seed_run(&orch, run_id, session_id).await;
+            let launch_config = config(run_id, session_id, "sonnet", false);
+            tokio::task::spawn_blocking(move || {
+                launch::start_session(
+                    &orch,
+                    "claude",
+                    backend_for_name(Some("claude")).as_ref(),
+                    launch_config,
+                )
+            })
+            .await
+            .unwrap()
+        }
+    };
 
-    for (run_id, session_id) in [("run-bad-1", "sess-bad-1"), ("run-bad-2", "sess-bad-2")] {
-        seed_claude_session(&orch, session_id).await;
-        seed_run(&orch, run_id, session_id).await;
-        let (launch_orch, launch_config) =
-            (orch.clone(), config(run_id, session_id, "sonnet", false));
-        tokio::task::spawn_blocking(move || {
-            launch::start_session(
-                &launch_orch,
-                "claude",
-                backend_for_name(Some("claude")).as_ref(),
-                launch_config,
-            )
-        })
+    let refused = launch("run-none", "sess-none")
         .await
-        .unwrap()
-        .expect_err("a refused install refuses the launch");
+        .expect_err("nothing installed refuses the launch");
+    assert!(
+        refused.contains("Claude Code is not installed"),
+        "{refused}"
+    );
+    assert_eq!(gate.begun(), 0, "a launch never downloads");
+    assert!(tool.installed().is_none());
+
+    tool.ensure().expect_err("the tampered download is refused");
+    assert_eq!(gate.begun(), 1);
+    for (run_id, session_id) in [("run-bad-1", "sess-bad-1"), ("run-bad-2", "sess-bad-2")] {
+        let refused = launch(run_id, session_id)
+            .await
+            .expect_err("a refused install refuses the launch");
+        assert!(refused.contains("checksum"), "{refused}");
     }
-    assert_eq!(gate.begun(), 1, "the second launch did not download again");
+    assert_eq!(gate.begun(), 1, "no launch downloaded again");
 }
 
 /// A launch stopped while it waits on the first install never reaches the

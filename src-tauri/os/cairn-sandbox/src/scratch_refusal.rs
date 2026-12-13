@@ -100,7 +100,7 @@ fn is_under_root(path: &Path, root: &Path) -> bool {
 
 /// `path` with `.` dropped and each `..` folded into its parent, without
 /// touching the file system.
-fn lexically_normal(path: &Path) -> PathBuf {
+pub(crate) fn lexically_normal(path: &Path) -> PathBuf {
     let mut normal = PathBuf::new();
     for component in path.components() {
         match component {

@@ -13,7 +13,7 @@ use std::sync::Condvar;
 
 const SPECS: [&ToolSpec; 3] = [&CODEX, &CLAUDE, &AGY];
 
-const RETRY_TEXT: &str = "It tries again when its pin changes, when you choose Check again in onboarding, and at every restart.";
+const RETRY_TEXT: &str = "Choose Retry in its provider section to try again.";
 
 /// With one worker, a plain spawn-and-join from a runtime task would park
 /// the only worker with its core, and no timer or other task would run
@@ -1011,7 +1011,9 @@ fn launch_during_staged_install_waits_then_starts() {
         let waiter = std::thread::spawn({
             let managed = managed.clone();
             let told = told.clone();
-            move || managed.ensure_with(|progress| told.lock().unwrap().push(progress), &|| true)
+            move || {
+                managed.resolve_waiting(|progress| told.lock().unwrap().push(progress), &|| true)
+            }
         });
         let deadline = Instant::now() + Duration::from_secs(10);
         while told.lock().unwrap().is_empty() {
@@ -1073,7 +1075,7 @@ fn transient_failures_keep_waiters_waiting() {
 
         let told = AtomicUsize::new(0);
         let resolved = managed
-            .ensure_with(
+            .resolve_waiting(
                 |progress| {
                     told.fetch_add(1, Ordering::SeqCst);
                     assert_eq!(
@@ -1116,7 +1118,7 @@ fn digest_mismatch_refuses_typed_once() {
         assert_eq!(fixture.served.count(), 1);
         let told = AtomicUsize::new(0);
         let again = managed
-            .ensure_with(
+            .resolve_waiting(
                 |_| {
                     told.fetch_add(1, Ordering::SeqCst);
                 },
@@ -1128,7 +1130,7 @@ fn digest_mismatch_refuses_typed_once() {
         assert_eq!(managed.update(), Err(first.clone()), "the follow loop too");
         assert_eq!(fixture.served.count(), 1, "never fetched again");
 
-        // Onboarding's Check again tries once more.
+        // The operator's Retry tries once more.
         assert_eq!(managed.retry_if_idle(), Some(Err(first.clone())));
         assert_eq!(fixture.served.count(), 2);
 
@@ -1237,6 +1239,52 @@ impl Fetch for Offline {
     }
 }
 
+/// The operator's install against an unreachable release host gives up after
+/// its bounded retries and stands as a refusal, so the status reads failed
+/// (the provider section's Retry) rather than a download that never moves;
+/// Retry forgets it and tries again.
+#[test]
+fn an_explicit_install_settles_to_a_refusal_when_the_host_stays_unreachable() {
+    for spec in SPECS {
+        let dir = tempfile::tempdir().unwrap();
+        let offline = Arc::new(Offline {
+            attempts: AtomicUsize::new(0),
+        });
+        let pin = pin_with_digest(spec, "9.1.0", &"a".repeat(64), 100);
+        let managed = ManagedTool::new(
+            spec,
+            dir.path().join("tools"),
+            dir.path().join("bin"),
+            Arc::new(RefusingSource),
+            offline.clone(),
+        )
+        .with_target(Some(target(spec)))
+        .with_embedded_pin(pin)
+        .with_backoff(vec![Duration::ZERO]);
+
+        let refused = managed.retry_if_idle().unwrap().unwrap_err();
+        assert!(refused.is_transient(), "{refused}");
+        assert_eq!(
+            offline.attempts.load(Ordering::SeqCst),
+            EXPLICIT_INSTALL_RETRIES + 1
+        );
+        match managed.status() {
+            ManagedToolStatus::Failed(reason) => {
+                assert!(reason.contains("connection refused"), "{reason}")
+            }
+            other => panic!("expected a failure, got {other:?}"),
+        }
+        assert!(managed.installed().is_none());
+
+        assert!(managed.retry_if_idle().unwrap().is_err());
+        assert_eq!(
+            offline.attempts.load(Ordering::SeqCst),
+            2 * (EXPLICIT_INSTALL_RETRIES + 1),
+            "Retry tries again"
+        );
+    }
+}
+
 /// An offline first install retries forever while the host lives, but a
 /// shutdown ends it, and every launch waiting on it, at once; nothing is
 /// recorded as a refusal, so the next process start tries again.
@@ -1318,7 +1366,7 @@ fn a_waiter_no_longer_wanted_detaches_and_the_install_lands() {
         let wanted = Arc::new(AtomicBool::new(true));
         let waiter = std::thread::spawn({
             let (managed, wanted) = (managed.clone(), wanted.clone());
-            move || managed.ensure_with(|_| {}, &|| wanted.load(Ordering::SeqCst))
+            move || managed.resolve_waiting(|_| {}, &|| wanted.load(Ordering::SeqCst))
         });
         std::thread::sleep(Duration::from_millis(100));
         assert!(!waiter.is_finished());
@@ -1378,7 +1426,7 @@ fn a_launch_during_the_pin_lookup_is_told_it_waits() {
         let waiter = std::thread::spawn({
             let (managed, told) = (managed.clone(), told.clone());
             move || {
-                managed.ensure_with(
+                managed.resolve_waiting(
                     |progress| {
                         assert_eq!(progress.version, "9.1.0");
                         told.fetch_add(1, Ordering::SeqCst);
@@ -1408,70 +1456,152 @@ fn a_launch_during_the_pin_lookup_is_told_it_waits() {
     }
 }
 
-/// The launch that found nothing installed does not own the install it
-/// started: stopped, it detaches at once, and the install goes on until the
-/// network returns or the host shuts down.
+/// A launch, sign-in or usage probe that finds nothing installed and no
+/// install running refuses at once as not installed, and downloads nothing:
+/// only an explicit install puts a CLI on disk.
 #[test]
-fn a_launch_that_started_the_install_can_still_detach() {
+fn a_launch_with_nothing_installed_refuses_and_downloads_nothing() {
     for spec in SPECS {
-        let dir = tempfile::tempdir().unwrap();
-        let offline = Arc::new(Offline {
-            attempts: AtomicUsize::new(0),
-        });
-        let pin = pin_with_digest(spec, "9.1.0", &"a".repeat(64), 100);
+        let fixture = Fixture::new(spec);
+        let archive = fixture.package("9.1.0", "9.1.0");
+        let pin = fixture.pin_for("9.1.0", &archive);
+        fixture.serve(&pin, archive);
+        let managed = fixture.managed(&pin);
+
+        let told = AtomicUsize::new(0);
+        let refused = managed
+            .resolve_waiting(
+                |_| {
+                    told.fetch_add(1, Ordering::SeqCst);
+                },
+                &|| true,
+            )
+            .unwrap_err();
+        assert_eq!(refused.failure, InstallFailure::NotInstalled);
+        assert!(!refused.is_cancelled() && !refused.is_transient());
+        assert!(
+            refused
+                .to_string()
+                .starts_with(&format!("{} is not installed.", spec.display_name)),
+            "{refused}"
+        );
+        assert_eq!(told.load(Ordering::SeqCst), 0, "nothing to wait on");
+        assert_eq!(
+            fixture.served.count(),
+            0,
+            "{}: nothing downloaded",
+            spec.name
+        );
+        assert!(!managed.has_release_on_disk());
+        assert_eq!(managed.status(), ManagedToolStatus::NotInstalled);
+        assert!(
+            managed.state_guard().refused.is_none(),
+            "not installed is not a refusal"
+        );
+
+        // The pinned package it would install is known without the network.
+        let pinned = managed.pinned_package().unwrap();
+        assert_eq!(pinned.version, "9.1.0");
+        assert_eq!(pinned.size, pin.package(target(spec)).unwrap().size);
+    }
+}
+
+/// A cancelled install stops mid-download, leaves no release, download or
+/// staging behind, records no refusal and starts nothing by itself; the
+/// next explicit install starts afresh and lands.
+#[cfg(unix)]
+#[test]
+fn a_cancelled_install_leaves_nothing_and_a_retry_lands() {
+    for spec in SPECS {
+        let fixture = Fixture::new(spec);
+        let archive = fixture.package("9.1.0", "9.1.0");
+        let pin = fixture.pin_for("9.1.0", &archive);
+        fixture.serve(&pin, archive);
+        fixture
+            .served
+            .fail_next([FetchError::transient("connection reset by peer")]);
         let managed = Arc::new(
             ManagedTool::new(
                 spec,
-                dir.path().join("tools"),
-                dir.path().join("bin"),
-                Arc::new(RefusingSource),
-                offline.clone(),
+                &fixture.root,
+                &fixture.bin,
+                fixture.published.clone(),
+                fixture.served.clone(),
             )
             .with_target(Some(target(spec)))
-            .with_embedded_pin(pin)
-            .with_backoff(vec![Duration::from_millis(10)]),
+            .with_embedded_pin(pin.clone())
+            // Long enough that only the cancel can end the wait in time.
+            .with_backoff(vec![Duration::from_secs(600)]),
         );
-        let wanted = Arc::new(AtomicBool::new(true));
-        let launch = std::thread::spawn({
-            let (managed, wanted) = (managed.clone(), wanted.clone());
-            move || managed.ensure_with(|_| {}, &|| wanted.load(Ordering::SeqCst))
+        assert!(!managed.cancel(), "nothing to cancel yet");
+        let installer = std::thread::spawn({
+            let managed = managed.clone();
+            move || managed.retry_if_idle()
         });
         let deadline = Instant::now() + Duration::from_secs(10);
-        while offline.attempts.load(Ordering::SeqCst) == 0 {
-            assert!(Instant::now() < deadline, "{}: no install began", spec.name);
+        while fixture.served.count() == 0 {
+            assert!(Instant::now() < deadline, "the install never began");
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(!launch.is_finished());
-
-        let stopped = Instant::now();
-        wanted.store(false, Ordering::SeqCst);
-        let detached = launch.join().unwrap().unwrap_err();
-        assert!(detached.is_cancelled(), "{detached}");
-        assert!(
-            stopped.elapsed() < Duration::from_secs(3),
-            "{:?}",
-            stopped.elapsed()
-        );
-
-        let before = offline.attempts.load(Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(
-            offline.attempts.load(Ordering::SeqCst) > before,
-            "the install goes on without the launch that started it"
-        );
+        // A launch waiting on the operator's install is released by the
+        // cancel with the not-installed refusal.
+        let waiter = std::thread::spawn({
+            let managed = managed.clone();
+            move || managed.resolve_waiting(|_| {}, &|| true)
+        });
+        std::thread::sleep(Duration::from_millis(50));
         assert!(matches!(
             managed.status(),
             ManagedToolStatus::Installing { .. }
         ));
 
-        managed.shutdown();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while managed.status() != ManagedToolStatus::NotInstalled {
-            assert!(
-                Instant::now() < deadline,
-                "the install never ended at shutdown"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let asked = Instant::now();
+        assert!(managed.cancel());
+        let cancelled = installer.join().unwrap().unwrap().unwrap_err();
+        assert!(asked.elapsed() < Duration::from_secs(5));
+        assert!(cancelled.is_cancelled(), "{cancelled}");
+        assert_eq!(
+            waiter.join().unwrap().unwrap_err().failure,
+            InstallFailure::NotInstalled
+        );
+        assert_eq!(managed.status(), ManagedToolStatus::NotInstalled);
+        assert!(managed.state_guard().refused.is_none());
+        assert!(managed.installed().is_none());
+        assert!(!managed.has_release_on_disk());
+        assert!(!fixture.release("9.1.0").exists());
+        assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
+        assert_eq!(fixture.served.count(), 1, "nothing restarts by itself");
+
+        let retried = managed.retry_if_idle().unwrap().unwrap();
+        assert!(matches!(retried, UpdateOutcome::Installed { .. }));
+        assert_eq!(managed.installed().unwrap().version, "9.1.0");
+        assert_eq!(fixture.served.count(), 2);
+    }
+}
+
+/// A cancel that arrives while the download is held completes the transfer
+/// but installs nothing: the verified package is removed rather than placed.
+#[cfg(unix)]
+#[test]
+fn a_cancel_during_the_transfer_installs_nothing() {
+    for spec in SPECS {
+        let fixture = Fixture::new(spec);
+        let archive = fixture.package("9.1.0", "9.1.0");
+        let pin = fixture.pin_for("9.1.0", &archive);
+        fixture.serve(&pin, archive);
+        let gate = fixture.served.gate();
+        let managed = Arc::new(fixture.managed(&pin));
+        let installer = std::thread::spawn({
+            let managed = managed.clone();
+            move || managed.ensure()
+        });
+        gate.wait_for_a_download();
+        assert!(managed.cancel());
+        gate.open();
+        assert!(installer.join().unwrap().unwrap_err().is_cancelled());
+        assert!(managed.installed().is_none());
+        assert!(!fixture.release("9.1.0").exists());
+        assert!(fixture.leftovers().is_empty(), "{:?}", fixture.leftovers());
+        assert_eq!(managed.status(), ManagedToolStatus::NotInstalled);
     }
 }

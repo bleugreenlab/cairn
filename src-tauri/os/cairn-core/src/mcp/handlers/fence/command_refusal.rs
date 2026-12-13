@@ -106,8 +106,8 @@ pub(crate) fn recovered_git_write_refusal(path: &std::path::Path) -> Option<Stri
 
 /// Whether `path` is a file git writes to change its staging records or refs:
 /// inside a git directory (a component ending in `.git`), a linked worktree's
-/// own index, `HEAD` and refs under `worktrees/<name>/`, or the repository's
-/// shared refs, reflogs and `packed-refs`.
+/// own index, `HEAD`, `FETCH_HEAD` and refs under `worktrees/<name>/`, or the
+/// repository's shared refs, reflogs, `FETCH_HEAD` and `packed-refs`.
 ///
 /// Matched by structure, not by substring, so a file merely named
 /// `index.lock`, or one under a directory that only mentions `.git`, is not
@@ -129,10 +129,12 @@ pub(crate) fn is_git_internal_write(path: &str) -> bool {
         part.ends_with(".git")
             && match &parts[at + 1..] {
                 ["worktrees", name, record @ ..] if is_name(name) => {
-                    matches!(record, ["index.lock" | "HEAD.lock" | "ORIG_HEAD.lock"])
-                        || is_ref_record(record)
+                    matches!(
+                        record,
+                        ["index.lock" | "HEAD.lock" | "ORIG_HEAD.lock" | "FETCH_HEAD"]
+                    ) || is_ref_record(record)
                 }
-                ["packed-refs.lock"] => true,
+                ["packed-refs.lock" | "FETCH_HEAD"] => true,
                 shared => is_ref_record(shared),
             }
     })
@@ -618,6 +620,9 @@ mod tests {
             "/home/dev/.cairn-exec/managed-objects/k/repository.git/packed-refs.lock",
             "/Users/dev/projects/app/.git/logs/refs/heads/main",
             "C:\\cairn\\repository.git\\worktrees\\slot-2\\index.lock",
+            // cairn/9294's specimen: a fetch from a build slot's worktree.
+            "/Users/mitch/projects/cairn/.git/worktrees/slot-669/FETCH_HEAD",
+            "/home/dev/repository.git/FETCH_HEAD",
         ] {
             assert!(is_git_internal_write(path), "{path}");
         }
@@ -635,6 +640,8 @@ mod tests {
             "/home/dev/repository.git/refs/../../etc/passwd",
             // Git names these files absolutely.
             "repository.git/worktrees/slot-6/index.lock",
+            // A file merely named `FETCH_HEAD`.
+            "/x/FETCH_HEAD",
         ] {
             assert!(!is_git_internal_write(path), "{path}");
         }

@@ -94,9 +94,8 @@ impl SessionHost for LocalSessionHost {
         home::write_codex_config(&self.codex_home).map_err(SessionError::Setup)
     }
 
-    /// The managed `agy`, installed from its pin on first use (the launch
-    /// waits on the install). Never an `agy` on the `PATH`, and never the
-    /// operator's own install.
+    /// The managed `agy` the operator installed. Never installed here, never
+    /// an `agy` on the `PATH`, and never the operator's own install.
     #[cfg(not(windows))]
     fn resolve_agy(&self) -> Result<String, SessionError> {
         resolve_managed(&self.managed.agy, &mut |_| {}, &|| true)
@@ -120,13 +119,15 @@ impl SessionHost for LocalSessionHost {
     }
 }
 
-/// `tool`'s active release, installed now if nothing is.
+/// `tool`'s active release, or the install the operator started, waited on.
+/// Every session, sign-in and usage probe resolves here, and none of them
+/// installs: a tool with nothing on disk refuses as not installed.
 fn resolve_managed(
     tool: &Arc<ManagedTool>,
     on_wait: &mut dyn FnMut(InstallProgress),
     still_wanted: &dyn Fn() -> bool,
 ) -> Result<String, SessionError> {
-    tool.ensure_with(on_wait, still_wanted)
+    tool.resolve_waiting(on_wait, still_wanted)
         .map(|resolved| resolved.path.to_string_lossy().into_owned())
         .map_err(|error| {
             // An abandoned wait is not a failed install: nothing for the

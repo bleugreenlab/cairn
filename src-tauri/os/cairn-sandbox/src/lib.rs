@@ -28,6 +28,7 @@ pub mod containment;
 mod here;
 #[cfg(all(test, target_os = "linux"))]
 mod host_socket_tests;
+pub mod host_temp_refusal;
 mod isolated;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -49,6 +50,7 @@ pub use here::{
     nested_sandbox_here, skip_without_nested_sandbox, CrossCheck, LaneNestedSandboxRecord,
     NestedSandboxHere, LANE_NESTED_SANDBOX_ENV, NESTED_SANDBOX_DISAGREEMENT,
 };
+pub use host_temp_refusal::{host_temp_denial, host_temp_refusal, HostTempDenial, HOST_TEMP_MARK};
 pub use isolated::{IsolatedChild, IsolatedLimits};
 pub use nested::lane_nested_sandbox_handoff;
 pub use operator_credential::{
@@ -1145,6 +1147,31 @@ pub fn detect_denial(
         // (docs/worktree-fence.md, "Permission decisions").
         let _ = (violations, since, command_scoped_fallback);
         Some(SandboxDenial::Command)
+    }
+}
+
+/// Every distinct path-scoped denial the kernel recorded for `tag` since
+/// `since`, waiting as [`detect_denial`] does for the first to arrive.
+///
+/// [`detect_denial`] returns only the first, which is all a crossing can be
+/// about. A caller deciding how to answer the whole attempt reads them all.
+/// Empty off macOS, where no denied path is recovered out of band, and when no
+/// violation stream is running.
+pub(crate) fn recovered_denials(tag: &ViolationTag, since: SystemTime) -> Vec<SandboxDenial> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::detect_violations(tag, since)
+            .into_iter()
+            .map(|violation| SandboxDenial::Path {
+                path: violation.path,
+                operation: Some(violation.operation),
+            })
+            .collect()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (tag, since);
+        Vec::new()
     }
 }
 

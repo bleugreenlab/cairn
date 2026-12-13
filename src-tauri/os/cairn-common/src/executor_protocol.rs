@@ -11558,6 +11558,15 @@ pub struct LearnedResourceEstimate {
 /// peer infers exit or a write destination from this evidence. Storage guard
 /// reports can also carry completed resident floor-exposure episodes for journaling;
 /// older executors provide no evidence for this measure.
+///
+/// cairn/9294 does not move the number. A fenced item refused a write under
+/// `/tmp` or `/var/tmp` is answered by the executor in the item's own result, naming the
+/// item's `$TMPDIR` (`cairn_sandbox::host_temp_refusal`), and no
+/// [`RunnerCallback::SandboxDenied`] is sent for it; the paths still reach
+/// the existing `sandbox_denials` evidence. No frame or field changes. An
+/// older executor still relays such a denial, and the runner refuses it by
+/// name rather than prompting, which replaces that item's body with the
+/// refusal; nothing else differs.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 201;
 
 /// The version `build.rs` derived from the paragraphs above

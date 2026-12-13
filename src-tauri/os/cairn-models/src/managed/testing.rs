@@ -117,12 +117,59 @@ pub fn tools_planted(dir: &Path, claude: &str, codex: &str) -> ManagedTools {
     }
 }
 
+/// Every managed CLI with a release of its embedded pin planted, once per
+/// process, under this process's temp directory: a host whose CLIs the
+/// operator installed. A test orchestrator runs with these unless it names
+/// its own, so selection counts Claude, Codex and agy as ready. Each CLI's
+/// script only reports its version.
+pub fn installed_tools() -> ManagedTools {
+    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    let scripts = [
+        (&CLAUDE, "echo '{version} (Claude Code)'"),
+        (&CODEX, "echo 'codex-cli {version}'"),
+        (&AGY, "echo '{version}'"),
+    ];
+    let dir = DIR.get_or_init(|| {
+        let dir =
+            std::env::temp_dir().join(format!("cairn-test-installed-clis-{}", std::process::id()));
+        for (spec, script) in scripts {
+            let script = script.replace("{version}", &spec.embedded().version);
+            plant_release(spec, &dir, &script);
+        }
+        dir
+    });
+    ManagedTools {
+        claude: Arc::new(resolving(&CLAUDE, dir)),
+        codex: Arc::new(resolving(&CODEX, dir)),
+        agy: Arc::new(resolving(&AGY, dir)),
+    }
+}
+
 /// Lay out an active release of `spec`'s embedded pin under
 /// `dir/tools/<name>`, as an install would leave it, whose entrypoint is the
 /// `/bin/sh` script `script`, and return the [`ManagedTool`] that resolves
 /// it. The tool refuses every pin fetch and download, so anything but
 /// resolving the planted release fails.
 pub fn installed_release(spec: &'static ToolSpec, dir: &Path, script: &str) -> ManagedTool {
+    plant_release(spec, dir, script);
+    resolving(spec, dir)
+}
+
+/// The tool for `spec` under `dir/tools/<name>`, refusing every pin fetch
+/// and download.
+fn resolving(spec: &'static ToolSpec, dir: &Path) -> ManagedTool {
+    let target = (spec.host_target)().unwrap_or(spec.supported_targets[0]);
+    ManagedTool::new(
+        spec,
+        dir.join("tools").join(spec.name),
+        dir.join("bin"),
+        Arc::new(RefusingSource),
+        Arc::new(RefusingSource),
+    )
+    .with_target(Some(target))
+}
+
+fn plant_release(spec: &'static ToolSpec, dir: &Path, script: &str) {
     let target = (spec.host_target)().unwrap_or(spec.supported_targets[0]);
     let version = spec.embedded().version;
     let root = dir.join("tools").join(spec.name);
@@ -163,12 +210,4 @@ pub fn installed_release(spec: &'static ToolSpec, dir: &Path, script: &str) -> M
         .to_string(),
     )
     .unwrap();
-    ManagedTool::new(
-        spec,
-        root,
-        dir.join("bin"),
-        Arc::new(RefusingSource),
-        Arc::new(RefusingSource),
-    )
-    .with_target(Some(target))
 }

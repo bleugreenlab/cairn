@@ -275,6 +275,17 @@ impl<'a> BenchmarkPlacer<'a> {
 /// Workspace launch requirements known before a candidate is ranked.
 pub trait LaunchRequirements {
     fn rules_out(&self, provider: &str, model: &str) -> Option<RuledOut>;
+
+    /// Why `provider` cannot carry a launch over `wire` on this host now,
+    /// when the CLI that wire runs is not installed. A candidate this names
+    /// is set aside, so another provider can still be selected.
+    fn unready(
+        &self,
+        _provider: &str,
+        _wire: cairn_models::types::catalog::Wire,
+    ) -> Option<String> {
+        None
+    }
 }
 
 pub struct RuledOut {
@@ -354,11 +365,14 @@ pub fn select(
                 "not on {fork}, where the session this launch forks lives"
             )),
             (None, _) => Some(format!("{key} is not installed")),
-            (Some((_, provider)), _) => provider.admit(model, verb).err().map(|refusal| {
-                refusal
-                    .detail
-                    .unwrap_or_else(|| format!("does not serve {}", verb.as_str()))
-            }),
+            (Some((_, provider)), _) => match provider.admit(model, verb) {
+                Ok(served) => ctx.requirements.unready(key, served.wire),
+                Err(refusal) => Some(
+                    refusal
+                        .detail
+                        .unwrap_or_else(|| format!("does not serve {}", verb.as_str())),
+                ),
+            },
         };
         match (why, installed) {
             (None, Some((order, provider))) => {

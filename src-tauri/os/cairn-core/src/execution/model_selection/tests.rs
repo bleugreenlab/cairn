@@ -2,7 +2,7 @@ pub use super::testing::*;
 use super::*;
 use cairn_config::allotment::{parse_allotment, parse_model_ref, ExpandedAllotment, ModelsConfig};
 use cairn_models::supply::SupplyInputs;
-use cairn_models::types::catalog::VerbKind;
+use cairn_models::types::catalog::{ServedVerb, VerbKind, Wire};
 use cairn_models::types::usage::{ProviderUsageScope, ProviderUsageWindow};
 /// A requirement that sets an effort on top of [`TopOfAllotment`]'s choice.
 struct TopAtEffort(f64);
@@ -509,4 +509,99 @@ fn every_candidate_ruled_out_refuses_naming_the_requirement_and_each_candidate()
         }
         assert!(message.ends_with("add an eligible model"));
     }
+}
+
+/// The workspace's own readiness rule, over these managed CLIs.
+struct CliOnDisk(cairn_models::managed::ManagedTools);
+
+impl LaunchRequirements for CliOnDisk {
+    fn rules_out(&self, _: &str, _: &str) -> Option<RuledOut> {
+        None
+    }
+    fn unready(&self, provider: &str, wire: cairn_models::types::catalog::Wire) -> Option<String> {
+        crate::orchestrator::model_selection::unready_cli(&self.0, provider, wire)
+    }
+}
+
+/// A provider whose CLI has no release on disk is set aside with why, and
+/// another provider is selected; a release behind the pin still launches
+/// until the follow loop swaps it. With nothing installed, the refusal names
+/// the missing CLI. Nothing here installs.
+#[test]
+fn an_uninstalled_cli_is_set_aside_and_an_older_release_still_selects() {
+    use cairn_models::managed::{agy::AGY, claude::CLAUDE, codex::CODEX, testing};
+    use cairn_models::managed::{ManagedTool, ManagedTools};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let nothing = |spec| Arc::new(ManagedTool::for_host(spec));
+    // Codex is on disk at its embedded pin while a newer pin is current.
+    let older_codex = testing::installed_release(&CODEX, dir.path(), "echo 'codex-cli 0.0.1'")
+        .with_embedded_pin(testing::pin_for(&CODEX, "999.0.0", b"newer"));
+    assert!(older_codex.installed().is_some());
+    let tools = ManagedTools {
+        claude: nothing(&CLAUDE),
+        codex: Arc::new(older_codex),
+        agy: nothing(&AGY),
+    };
+    // Claude and Codex serve sessions over their CLIs' wires, as they do.
+    let mut catalog = catalog();
+    for provider in &mut catalog.providers {
+        let wire = match provider.descriptor.key.as_ref() {
+            "claude" => Wire::ClaudeStreamJson,
+            "codex" => Wire::CodexAppServer,
+            _ => continue,
+        };
+        provider.serves = vec![ServedVerb {
+            verb: cairn_models::types::catalog::Verb::Session,
+            wire,
+        }];
+        for model in provider
+            .models
+            .iter_mut()
+            .flat_map(|catalog| catalog.models.iter_mut())
+        {
+            model.serves = None;
+        }
+    }
+    let select_on = |requirements: &dyn LaunchRequirements| {
+        select(
+            &SelectionContext {
+                models: &models(),
+                catalog: &catalog,
+                requirements,
+                supply: SupplyInputs {
+                    store: None,
+                    project_id: None,
+                    assignments: &[],
+                    provider_windows: &no_windows,
+                    now: NOW,
+                },
+            },
+            &parse_allotment(&["lg"]).unwrap(),
+            VerbKind::Session,
+            &ResolvedConstraints::default(),
+            &TopOfAllotment,
+        )
+    };
+    let record = select_on(&CliOnDisk(tools)).unwrap();
+    assert_eq!(chosen(&record), "codex/gpt-5.6-sol");
+    assert!(
+        record.candidates.iter().any(|c| c.model == "claude/opus"
+            && c.class.is_none()
+            && c.note == "Claude Code is not installed"),
+        "{:?}",
+        record.candidates
+    );
+
+    let none = ManagedTools {
+        claude: nothing(&CLAUDE),
+        codex: nothing(&CODEX),
+        agy: nothing(&AGY),
+    };
+    let refused = select_on(&CliOnDisk(none)).unwrap_err().to_string();
+    assert!(
+        refused.contains("Claude Code is not installed"),
+        "{refused}"
+    );
+    assert!(refused.contains("Codex is not installed"), "{refused}");
 }

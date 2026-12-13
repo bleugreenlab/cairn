@@ -68,7 +68,7 @@ impl Orchestrator {
     /// cannot see on its own. Idempotent: once the answer is on disk, this
     /// never revisits it.
     pub fn migrate_enabled_providers(&self) -> Result<Option<Vec<String>>, String> {
-        let credentialed: Vec<String> = self
+        let mut credentialed: Vec<String> = self
             .get_credential_store()
             .map(|store| {
                 store
@@ -78,6 +78,12 @@ impl Orchestrator {
                     .collect()
             })
             .unwrap_or_default();
+        // agy holds its own sign-in, which Cairn never reads (tenet 1472).
+        // Its private home exists only once agy has run in it, which is the
+        // workspace's evidence that it uses Antigravity.
+        if agy_home_in_use(&cairn_common::paths::agy_home()) {
+            credentialed.push(crate::backends::agy::AGY_BACKEND_KEY.to_string());
+        }
         let migrated = settings::migrate_enabled_providers(&self.config_dir, &credentialed)?;
         if let Some(enabled) = &migrated {
             log::info!("Recorded installed providers for this workspace: {enabled:?}");
@@ -434,5 +440,25 @@ mod tests {
         .unwrap();
 
         assert!(requested);
+    }
+}
+
+/// Whether agy has run in Cairn's private agy `home`: the directory exists
+/// and holds anything at all.
+fn agy_home_in_use(home: &std::path::Path) -> bool {
+    std::fs::read_dir(home).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+#[cfg(test)]
+mod agy_home_tests {
+    #[test]
+    fn only_a_home_agy_has_run_in_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("agy-home");
+        assert!(!super::agy_home_in_use(&home));
+        std::fs::create_dir_all(&home).unwrap();
+        assert!(!super::agy_home_in_use(&home));
+        std::fs::create_dir_all(home.join(".gemini")).unwrap();
+        assert!(super::agy_home_in_use(&home));
     }
 }

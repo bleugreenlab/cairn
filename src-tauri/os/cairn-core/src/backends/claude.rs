@@ -2319,14 +2319,17 @@ fn usable_claude_credential(orch: &Orchestrator) -> Result<(), String> {
     if profiles.is_empty() {
         return Err(NO_ACCOUNT.to_string());
     }
-    // Never installs: a catalog refresh must not wait on a download, and the
-    // follow loop refreshes the catalog once an install lands.
+    // Never installs: only the operator does, and the catalog is refreshed
+    // once an install lands.
     let claude = &orch.models_runtime().managed.claude;
     if claude.installed().is_none() {
         return Err(match claude.status() {
             cairn_models::managed::ManagedToolStatus::Failed(refusal) => refusal,
-            _ => "Cairn is still installing Claude Code; its models appear once the install finishes."
-                .to_string(),
+            cairn_models::managed::ManagedToolStatus::Installing { .. } => {
+                "Cairn is installing Claude Code; its models appear once the install finishes."
+                    .to_string()
+            }
+            _ => "Claude Code is not installed. Install it in its provider section.".to_string(),
         });
     }
     let signed_in = profiles.iter().any(|account| {

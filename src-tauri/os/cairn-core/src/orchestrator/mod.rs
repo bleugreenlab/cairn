@@ -604,13 +604,27 @@ impl OrchestratorBuilder {
     }
 
     /// The managed CLIs the default runtime's sessions launch. Defaults to
-    /// this host's ([`cairn_models::managed::ManagedTools::for_host`]); tests
-    /// install planted releases here.
+    /// this host's ([`cairn_models::managed::ManagedTools::for_host`]); in a
+    /// test build, to releases planted as if the operator had installed them
+    /// ([`cairn_models::managed::testing::installed_tools`]). A test that
+    /// needs another state names its own here.
     pub fn managed_tools(mut self, tools: cairn_models::managed::ManagedTools) -> Self {
         self.managed_tools = Some(tools);
         self
     }
+}
 
+#[cfg(not(any(test, feature = "test-utils")))]
+fn default_managed_tools() -> cairn_models::managed::ManagedTools {
+    cairn_models::managed::ManagedTools::for_host()
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+fn default_managed_tools() -> cairn_models::managed::ManagedTools {
+    cairn_models::managed::testing::installed_tools()
+}
+
+impl OrchestratorBuilder {
     pub fn mcp_binary_path(mut self, mcp_binary_path: impl Into<String>) -> Self {
         self.mcp_binary_path = mcp_binary_path.into();
         self
@@ -786,7 +800,7 @@ impl OrchestratorBuilder {
         let models_runtime = self.models_runtime.unwrap_or_else(|| {
             models::ModelRuntime::local(
                 self.services.process.clone(),
-                managed_tools.unwrap_or_else(cairn_models::managed::ManagedTools::for_host),
+                managed_tools.unwrap_or_else(default_managed_tools),
             )
         });
         let credential_store =

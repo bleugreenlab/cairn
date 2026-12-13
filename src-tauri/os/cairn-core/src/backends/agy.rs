@@ -1014,7 +1014,8 @@ impl Orchestrator {
     /// Antigravity has one to sign in with), for the operator to sign in.
     /// The terminal is the operator's: Cairn starts it and reads nothing of
     /// what passes through it. Only macOS opens one; any other host is told
-    /// the command to run instead. Blocks while a first install lands.
+    /// the command to run instead. Never installs agy: it waits on an install
+    /// the operator started, and otherwise refuses as not installed.
     pub fn open_cli_sign_in(&self, backend: &str) -> Result<(), String> {
         if backend != AGY_BACKEND_KEY {
             return Err(format!("{backend} has no CLI sign-in to open"));

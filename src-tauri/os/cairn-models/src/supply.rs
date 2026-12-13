@@ -123,6 +123,21 @@ pub fn supply_for(
     let key = provider.descriptor.key.as_ref();
     let name = provider.descriptor.display_name.as_ref();
     if let (Some(routed), Some(store)) = (RoutedProvider::for_backend(key), inputs.store) {
+        // Claude and Codex sessions run only on an account Cairn holds, never
+        // the CLI's own login, so with neither a subscription account nor an
+        // API key in scope the provider is added but cannot run.
+        if !store.routes_any(routed, inputs.project_id)
+            && store
+                .routed_api_key_fallback(routed, inputs.project_id)
+                .is_none()
+        {
+            return Err(Shortfall {
+                reason: format!("no {name} account is signed in"),
+                supply: false,
+                resets_at: None,
+                reset_account: None,
+            });
+        }
         if store.routes_any(routed, inputs.project_id) {
             let ranked = store.routed_account_costs(
                 routed,
@@ -376,6 +391,44 @@ mod tests {
             compare(&key(&headroom, 0, "b"), &key(&same, 0, "a")),
             Ordering::Greater
         );
+    }
+
+    /// An added Claude or Codex with no account Cairn holds is set aside with
+    /// the reason, not offered as an unmeasured metered supply: its session
+    /// would refuse to start.
+    #[test]
+    fn a_routed_provider_with_no_account_is_not_supply() {
+        use cairn_models_types::catalog::descriptor;
+
+        let store = cairn_credentials::CredentialStore {
+            user_id: "operator".into(),
+            accounts: Vec::new(),
+            git_identities: Vec::new(),
+            project_overrides: Default::default(),
+            retired_logins: Vec::new(),
+            config_dir: std::path::PathBuf::new(),
+        };
+        let no_windows = |_key: &str| None;
+        let inputs = SupplyInputs {
+            store: Some(&store),
+            project_id: None,
+            assignments: &[],
+            provider_windows: &no_windows,
+            now: 1_796_322_000,
+        };
+        for key in ["claude", "codex"] {
+            let provider = CatalogProvider {
+                descriptor: descriptor(key).expect("shipped").clone(),
+                installed: true,
+                models: None,
+                serves: Vec::new(),
+                unable: Vec::new(),
+                alias_resolutions: Default::default(),
+            };
+            let short = supply_for(&provider, "model", &inputs).unwrap_err();
+            assert!(!short.supply, "{key}: configuration, not capacity");
+            assert!(short.reason.contains("account is signed in"), "{}", short.reason);
+        }
     }
 
     #[test]

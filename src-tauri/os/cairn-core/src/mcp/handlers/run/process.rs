@@ -40,6 +40,10 @@ struct ExecOutput {
     /// inside any profile), and its note, appended after the output (see
     /// `sandbox::explained_profile_refusal`).
     profile_refusal: Option<(cairn_common::executor_protocol::ProfileRefusal, String)>,
+    /// The answer to a write under `/tmp`, naming this spawn's `$TMPDIR`,
+    /// appended after the output instead of adjudicating a crossing (see
+    /// `sandbox::host_temp_refusal`).
+    host_temp_note: Option<String>,
 }
 
 /// Default pager used for agent-launched commands.
@@ -1419,6 +1423,9 @@ fn format_exec_body(exec: &ExecOutput, timeout_ms: u32) -> String {
     {
         result.push_str("\n\n");
         result.push_str(note);
+    } else if let Some(note) = &exec.host_temp_note {
+        result.push_str("\n\n");
+        result.push_str(note);
     }
     result
 }
@@ -1652,6 +1659,9 @@ async fn execute_process(
 
     let mut spawn_config =
         build_agent_spawn_config(orch, cwd, run_context, program, args, confinement).await;
+    // The answer to a `/tmp` write names the directory this spawn was actually
+    // given, which only its own environment states.
+    let spawn_tmpdir = spawn_config.env.get("TMPDIR").map(std::path::PathBuf::from);
 
     // Capture stdin only when the spec carries a payload to feed (today only
     // `uv run -`, which has no inline-source flag, so its script arrives on
@@ -1789,8 +1799,8 @@ async fn execute_process(
         } else {
             None
         };
-        let (denial, credential_refused, withheld_login) =
-            split_host_denial(&applied_confinement, denial);
+        let (denial, credential_refused, withheld_login, host_temp_note) =
+            split_host_denial(&applied_confinement, denial, spawn_tmpdir.as_deref());
         if let Ok(mut child) = child.lock() {
             let _ = child.kill();
         }
@@ -1830,6 +1840,7 @@ async fn execute_process(
             credential_refused,
             withheld_login,
             profile_refusal,
+            host_temp_note,
         });
     }
 
@@ -1890,8 +1901,8 @@ async fn execute_process(
     } else {
         None
     };
-    let (denial, credential_refused, withheld_login) =
-        split_host_denial(&applied_confinement, denial);
+    let (denial, credential_refused, withheld_login, host_temp_note) =
+        split_host_denial(&applied_confinement, denial, spawn_tmpdir.as_deref());
     let profile_refusal = sandbox::explained_profile_refusal(
         &applied_confinement,
         exit_code,
@@ -1907,6 +1918,7 @@ async fn execute_process(
         credential_refused,
         withheld_login,
         profile_refusal,
+        host_temp_note,
     })
 }
 
@@ -1915,6 +1927,9 @@ async fn execute_process(
 enum HostDenial {
     OperatorCredential,
     WithheldLogin(&'static cairn_common::signed_in_tool::SignedInTool),
+    /// A write under `/tmp`, answered in the item's result (the executor's
+    /// rule, `sandbox::host_temp_denial`), never a crossing.
+    HostTemp(sandbox::HostTempDenial),
     Fence(sandbox::SandboxDenial),
 }
 
@@ -1956,20 +1971,27 @@ fn classify_host_denial(
     {
         return Some(HostDenial::WithheldLogin(tool));
     }
+    if let Some(answered) = sandbox::host_temp_denial(policy, detected.as_ref(), output, since) {
+        return Some(HostDenial::HostTemp(answered));
+    }
     detected.map(HostDenial::Fence)
 }
 
+#[allow(clippy::type_complexity)]
 fn split_host_denial(
     confinement: &sandbox::Confinement,
     denial: Option<HostDenial>,
+    tmpdir: Option<&std::path::Path>,
 ) -> (
     Option<(sandbox::SandboxDenial, CrossingRerun)>,
     bool,
     Option<&'static cairn_common::signed_in_tool::SignedInTool>,
+    Option<String>,
 ) {
     match denial {
-        Some(HostDenial::OperatorCredential) => (None, true, None),
-        Some(HostDenial::WithheldLogin(tool)) => (None, false, Some(tool)),
+        Some(HostDenial::OperatorCredential) => (None, true, None, None),
+        Some(HostDenial::WithheldLogin(tool)) => (None, false, Some(tool), None),
+        Some(HostDenial::HostTemp(answered)) => (None, false, None, Some(answered.refusal(tmpdir))),
         Some(HostDenial::Fence(denial)) => {
             let rerun = match &denial {
                 sandbox::SandboxDenial::Path { path, operation } => {
@@ -1979,9 +2001,9 @@ fn split_host_denial(
                     sandbox::bounded_rerun(confinement.policy(), None, None)
                 }
             };
-            (Some((denial, rerun)), false, None)
+            (Some((denial, rerun)), false, None, None)
         }
-        None => (None, false, None),
+        None => (None, false, None, None),
     }
 }
 
@@ -2458,6 +2480,7 @@ mod tests {
                 },
                 "Cairn: the floor refused `/bin/ps`.".into(),
             )),
+            host_temp_note: None,
         };
         assert_eq!(
             format_exec_body(&exec, 1_000),

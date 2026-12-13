@@ -557,10 +557,13 @@ impl Orchestrator {
             project_id: project_id.map(str::to_string),
         })?;
         let models = self.effective_models(project_id)?;
-        let requirements = crate::backends::retention::WorkspaceRetention {
-            orch: self,
-            policy: crate::backends::retention::RetentionPolicy::load(self),
-            project_id,
+        let requirements = WorkspaceLaunchRequirements {
+            retention: crate::backends::retention::WorkspaceRetention {
+                orch: self,
+                policy: crate::backends::retention::RetentionPolicy::load(self),
+                project_id,
+            },
+            managed: &self.models_runtime().managed,
         };
         let mut record = self.with_supply(project_id, |supply| {
             let ctx = SelectionContext {
@@ -758,4 +761,48 @@ impl Orchestrator {
             .map_err(|error| error.to_string())
         })
     }
+}
+
+/// What a launch in this workspace requires before a candidate is ranked:
+/// the retention policy, and a CLI on disk for a provider whose wire runs one.
+struct WorkspaceLaunchRequirements<'a> {
+    retention: crate::backends::retention::WorkspaceRetention<'a>,
+    managed: &'a cairn_models::managed::ManagedTools,
+}
+
+impl crate::execution::model_selection::LaunchRequirements for WorkspaceLaunchRequirements<'_> {
+    fn rules_out(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> Option<crate::execution::model_selection::RuledOut> {
+        self.retention.rules_out(provider, model)
+    }
+
+    /// A managed CLI counts as ready once any release of it can launch, an
+    /// older one behind the pin included: the follow loop swaps it later, and
+    /// until then sessions run on what is there. Nothing here installs.
+    fn unready(&self, provider: &str, wire: cairn_models::types::catalog::Wire) -> Option<String> {
+        unready_cli(self.managed, provider, wire)
+    }
+}
+
+/// Why `provider` cannot carry `wire` on this host: its managed CLI has no
+/// release that can launch. `None` for a wire no CLI carries.
+pub(crate) fn unready_cli(
+    managed: &cairn_models::managed::ManagedTools,
+    provider: &str,
+    wire: cairn_models::types::catalog::Wire,
+) -> Option<String> {
+    use cairn_models::types::catalog::Wire;
+    if !matches!(
+        wire,
+        Wire::ClaudeStreamJson | Wire::CodexAppServer | Wire::AgyAcp
+    ) {
+        return None;
+    }
+    let tool = super::models::managed_cli_backend(provider)?.tool(managed);
+    tool.installed()
+        .is_none()
+        .then(|| format!("{} is not installed", tool.spec().display_name))
 }
