@@ -578,7 +578,10 @@ mod tests {
         }
     }
 
-    /// Seed a project + issue + execution + a single blocked node job.
+    /// Seed a project, issue, execution and one top-level blocked job whose
+    /// single unconfirmed artifact waits on its approver: named when
+    /// `artifact_name` is given, otherwise a legacy chain with a NULL
+    /// `output_name`.
     async fn seed_blocked_node(db: &LocalDb, artifact_name: Option<&str>) {
         let artifact_name = artifact_name.map(str::to_string);
         db.write(move |conn| {
@@ -613,13 +616,23 @@ mod tests {
                     (),
                 )
                 .await?;
-                if let Some(name) = artifact_name {
-                    conn.execute(
-                        "INSERT INTO artifacts (id, job_id, artifact_type, data, version, output_name, created_at, updated_at)
-                         VALUES ('a-1', 'j-builder', 'pull_request', '{}', 1, ?1, 1, 1)",
-                        params![name.as_str()],
-                    )
-                    .await?;
+                match artifact_name {
+                    Some(name) => {
+                        conn.execute(
+                            "INSERT INTO artifacts (id, job_id, artifact_type, data, version, output_name, created_at, updated_at)
+                             VALUES ('a-1', 'j-builder', 'pull_request', '{}', 1, ?1, 1, 1)",
+                            params![name.as_str()],
+                        )
+                        .await?;
+                    }
+                    None => {
+                        conn.execute(
+                            "INSERT INTO artifacts (id, job_id, artifact_type, data, version, output_name, created_at, updated_at)
+                             VALUES ('a-1', 'j-builder', 'pull_request', '{}', 1, NULL, 1, 1)",
+                            (),
+                        )
+                        .await?;
+                    }
                 }
                 Ok::<_, DbError>(())
             })
