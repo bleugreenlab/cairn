@@ -266,7 +266,7 @@ async fn pull_requests(
 ) -> Result<Vec<OperatorNotification>, String> {
     let sql = format!(
         "SELECT mr.id, mr.job_id, mr.title, mr.status, mr.merge_method, mr.opened_at,
-                COALESCE(mr.merged_at, mr.closed_at), mr.checks_status, mr.github_mergeable,
+                COALESCE(mr.merged_at, mr.closed_at),
                 (SELECT a.output_name FROM artifacts a WHERE a.job_id = mr.job_id
                   ORDER BY a.created_at DESC, a.version DESC LIMIT 1),
                 ar.uri_segment, ae.seq, pi.number, pi.status, pi.updated_at,
@@ -280,8 +280,8 @@ async fn pull_requests(
           WHERE mr.project_id = ?1"
     );
     let rows = open_and_recent(db, &sql, PR_OPEN, PR_RECENT, &project.id, since, |row| {
-        let place = match row.opt_text(15)? {
-            Some(_) => Some(JobPlace::read(row, 15)?),
+        let place = match row.opt_text(13)? {
+            Some(_) => Some(JobPlace::read(row, 13)?),
             None => None,
         };
         Ok((
@@ -294,13 +294,13 @@ async fn pull_requests(
                 row.i64(5)?,
                 row.opt_i64(6)?,
             ),
-            (row.opt_text(7)?, row.opt_text(8)?, row.opt_text(9)?),
+            row.opt_text(7)?,
             (
-                row.opt_text(10)?,
-                row.opt_i64(11)?,
+                row.opt_text(8)?,
+                row.opt_i64(9)?,
+                row.opt_i64(10)?,
+                row.opt_text(11)?,
                 row.opt_i64(12)?,
-                row.opt_text(13)?,
-                row.opt_i64(14)?,
             ),
             place,
         ))
@@ -311,7 +311,7 @@ async fn pull_requests(
         .filter_map(
             |(
                 (id, owner, title, status, merge_method, opened_at, closed_at),
-                (checks_status, mergeable, output_name),
+                output_name,
                 (action_segment, action_seq, number, issue_status, issue_updated_at),
                 place,
             )| {
@@ -329,8 +329,6 @@ async fn pull_requests(
                         title,
                         merge_method,
                         opened_at,
-                        checks_status,
-                        mergeable,
                         output_name,
                         action_segment,
                         action_seq,

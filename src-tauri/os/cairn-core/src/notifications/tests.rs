@@ -171,9 +171,10 @@ async fn a_pr_entry_carries_the_newest_headline_about_its_issue() {
          INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at) VALUES
            ('nh-i7', 'p-nh', 7, 'Seven', 'active', 1, 1),
            ('nh-i8', 'p-nh', 8, 'Eight', 'active', 1, 1);
-         INSERT INTO merge_requests (id, job_id, project_id, issue_id, title, source_branch, target_branch, status, opened_at, updated_at) VALUES
-           ('nh-mr7', 'nh-gone-7', 'p-nh', 'nh-i7', 'Seven', 'agent/7', 'main', 'open', 10, 10),
-           ('nh-mr8', 'nh-gone-8', 'p-nh', 'nh-i8', 'Eight', 'agent/8', 'main', 'open', 20, 20);",
+         INSERT INTO merge_requests (id, job_id, project_id, issue_id, title, source_branch, target_branch, status, opened_at, updated_at, checks_status) VALUES
+           ('nh-mr7', 'nh-gone-7', 'p-nh', 'nh-i7', 'Seven', 'agent/7', 'main', 'open', 10, 10, 'pending'),
+           ('nh-mr8', 'nh-gone-8', 'p-nh', 'nh-i8', 'Eight', 'agent/8', 'main', 'open', 20, 20, NULL),
+           ('nh-unlinked', 'nh-gone-unlinked', 'p-nh', NULL, 'Unlinked', 'agent/unlinked', 'main', 'open', 30, 30, NULL);",
     )
     .await
     .unwrap();
@@ -217,6 +218,8 @@ async fn a_pr_entry_carries_the_newest_headline_about_its_issue() {
         .collect();
     let seven = by_key["pr:nh-mr7"];
     assert_eq!(seven.kind, NotificationKind::PrReady);
+    assert_eq!(seven.summary, "#7 Seven");
+    assert_eq!(by_key["pr:nh-unlinked"].summary, "Unlinked");
     assert_eq!(
         seven.headline,
         Some(crate::threads::headlines::HeadlineAbout {

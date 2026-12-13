@@ -406,32 +406,12 @@ pub(super) fn tenet_entry(
     )
 }
 
-pub(super) fn pr_condition(checks_status: Option<&str>, mergeable: Option<&str>) -> String {
-    let mut parts = Vec::new();
-    match checks_status.map(str::to_ascii_lowercase).as_deref() {
-        Some("success") => parts.push("checks passing"),
-        Some("failure" | "error") => parts.push("checks failing"),
-        Some("pending") => parts.push("checks running"),
-        _ => {}
-    }
-    if mergeable.is_some_and(|state| state.eq_ignore_ascii_case("conflicting")) {
-        parts.push("conflicts with base");
-    }
-    if parts.is_empty() {
-        String::new()
-    } else {
-        format!(" ({})", parts.join(", "))
-    }
-}
-
 pub(super) struct PrRow {
     pub(super) id: String,
     pub(super) owner: String,
     pub(super) title: String,
     pub(super) merge_method: String,
     pub(super) opened_at: i64,
-    pub(super) checks_status: Option<String>,
-    pub(super) mergeable: Option<String>,
     pub(super) output_name: Option<String>,
     pub(super) action_segment: Option<String>,
     pub(super) action_seq: Option<i64>,
@@ -461,11 +441,7 @@ pub(super) fn pr_entry(
         format!("pr:{}", row.id),
         NotificationKind::PrReady,
         row.opened_at,
-        format!(
-            "{on}PR ready to merge: {}{}",
-            row.title,
-            pr_condition(row.checks_status.as_deref(), row.mergeable.as_deref())
-        ),
+        format!("{on}{}", row.title),
         source_uri,
         resolved_at,
         Some(NotificationAction::Merge {
@@ -795,8 +771,6 @@ fn render(
                     merge_method: detail_text(&row.detail, "merge_method")
                         .unwrap_or_else(|| "squash".to_string()),
                     opened_at: row.at,
-                    checks_status: detail_text(&row.detail, "checks_status"),
-                    mergeable: detail_text(&row.detail, "mergeable"),
                     output_name: detail_text(&row.detail, "output_name"),
                     action_segment,
                     action_seq,

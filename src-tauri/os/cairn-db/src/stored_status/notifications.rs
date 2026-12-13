@@ -676,7 +676,7 @@ pub async fn tenet_closed(
 // Pull requests
 // ---------------------------------------------------------------------------
 
-/// What a PR entry's line says, as its row stores it.
+/// The merge-request snapshot stored in the notification projection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PrDetail {
     pub title: String,
@@ -815,7 +815,7 @@ pub async fn pr_row_opened(
 }
 
 /// The one call a writer of a merge request's title, checks verdict or
-/// mergeability makes: the entry's line follows the row it wrote.
+/// mergeability makes to refresh the stored PR notification detail.
 pub async fn pr_row_summarized(
     conn: &TrackedConnection,
     merge_request_id: &str,
