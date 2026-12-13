@@ -406,7 +406,16 @@ pub async fn consume(
     )
     .await;
     match minted {
-        Ok(_) => Consumed::Delivered { ingress_event_id },
+        Ok(fact_id) => {
+            if let Some(fact_id) = fact_id {
+                if let Err(error) = super::set_event_fact(db, ingress_event_id, fact_id).await {
+                    log::warn!(
+                        "ingress delivery {ingress_event_id}: fact {fact_id} not recorded: {error}"
+                    );
+                }
+            }
+            Consumed::Delivered { ingress_event_id }
+        }
         Err(error) => {
             let _ = super::mark_undeliverable(
                 db,

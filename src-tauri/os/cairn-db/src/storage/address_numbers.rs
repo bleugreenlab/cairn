@@ -80,6 +80,19 @@ impl Numbered {
         }
     }
 
+    /// The key step a number resolves through (`address_lookup`).
+    fn by_number(self) -> &'static super::address_lookup::KeyStep {
+        use super::address_lookup as steps;
+        match self {
+            Self::CheckRequest => &steps::CHECK_REQUEST_BY_NUMBER,
+            Self::CheckObservation => &steps::CHECK_OBSERVATION_BY_NUMBER,
+            Self::Message => &steps::MESSAGE_BY_NUMBER,
+            Self::OperatorMessage => &steps::OPERATOR_MESSAGE_BY_NUMBER,
+            Self::OperatorRequest => &steps::OPERATOR_REQUEST_BY_NUMBER,
+            Self::RunBatch => &steps::RUN_BATCH_BY_NUMBER,
+        }
+    }
+
     /// What the kind is called in a reply.
     pub fn noun(self) -> &'static str {
         match self {
@@ -133,20 +146,27 @@ pub async fn id_for_number(
     scope: Option<&str>,
     number: u64,
 ) -> Result<Option<String>, String> {
-    let sql = format!(
-        "SELECT {} FROM {} WHERE number = ?1{} ORDER BY rowid LIMIT {}",
-        kind.id_column(),
-        kind.table(),
-        scope_clause(kind),
-        AMBIGUOUS_SHOWN + 1
-    );
     let wide = i64::try_from(number).map_err(|error| error.to_string())?;
-    let map = |row: &turso::Row| row.text(0);
-    let result = match (kind.scope_column(), scope) {
-        (Some(_), Some(scope)) => db.query_all(sql, (wide, scope.to_string()), map).await,
+    let scope = match (kind.scope_column(), scope) {
         (Some(_), None) => return Ok(None),
-        (None, _) => db.query_all(sql, (wide,), map).await,
+        (Some(_), Some(scope)) => Some(scope.to_string()),
+        (None, _) => None,
     };
+    let step = kind.by_number();
+    let result = db
+        .read(move |conn| {
+            let scope = scope.clone();
+            Box::pin(async move {
+                let rows = match scope {
+                    Some(scope) => step.fetch_all(conn, (wide, scope)).await?,
+                    None => step.fetch_all(conn, (wide,)).await?,
+                };
+                rows.iter()
+                    .map(|row| row.text(0))
+                    .collect::<super::DbResult<Vec<_>>>()
+            })
+        })
+        .await;
     let mut ids = result.map_err(|error| format!("look up {} {number}: {error}", kind.noun()))?;
     if ids.len() <= 1 {
         return Ok(ids.pop());

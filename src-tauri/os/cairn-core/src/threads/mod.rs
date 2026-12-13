@@ -260,21 +260,14 @@ pub async fn session_job_id_by_home_conn(
     else {
         return Ok(None);
     };
-    let mut rows = conn
-        .query(
-            &format!(
-                "SELECT j.id FROM jobs j
-                 WHERE j.thread_id = ?1 AND {SESSION_JOB_SHAPE}
-                 ORDER BY j.created_at DESC, j.rowid DESC LIMIT 1"
-            ),
-            cairn_db::turso::params![thread_id],
-        )
-        .await?;
-    rows.next()
+    // The session job the thread recorded (`threads.session_job_id`), by the
+    // thread's primary key.
+    Ok(cairn_db::storage::address_lookup::THREAD_SESSION_JOB
+        .fetch_one(conn, (thread_id.as_str(),))
         .await?
-        .map(|row| row.get::<String>(0))
-        .transpose()
-        .map_err(Into::into)
+        .map(|row| row.get::<Option<String>>(0))
+        .transpose()?
+        .flatten())
 }
 
 /// The thread a `(project key, thread name)` coordinate names, or the error a

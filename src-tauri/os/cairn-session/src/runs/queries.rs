@@ -673,36 +673,31 @@ pub async fn active_stream_event_for_session(
         .map(active_stream_to_event))
 }
 
-/// One of a job's runs, numbered by its position among them.
+/// One of a job's runs, with the ordinal its chat addresses carry.
 struct JobRun {
     id: String,
     session_id: Option<String>,
     ordinal: i64,
 }
 
-/// Every run of the job, numbered 1.. in creation order — the numbering
-/// `transcript::get_nth_run_id` resolves `chat/{runSeq}/...` URIs by.
-const JOB_RUN_ORDINALS_SQL: &str = "SELECT id, session_id
+/// Every run of the job by its stored `run_seq`, the key
+/// `address_lookup::RUN_BY_SEQ` resolves `chat/{runSeq}/...` URIs through, so
+/// an emitted coordinate and its resolution read one number.
+const JOB_RUN_ORDINALS_SQL: &str = "SELECT id, session_id, run_seq
      FROM runs
-     WHERE job_id = ?1
-     ORDER BY created_at ASC, rowid ASC";
+     WHERE job_id = ?1 AND run_seq IS NOT NULL
+     ORDER BY run_seq ASC";
 
 async fn load_job_run_ordinals(db: &LocalDb, job_id: &str) -> Result<Vec<JobRun>, CairnError> {
-    let rows = db
-        .query_all(JOB_RUN_ORDINALS_SQL, params![job_id], |row| {
-            Ok((row.text(0)?, row.opt_text(1)?))
+    db.query_all(JOB_RUN_ORDINALS_SQL, params![job_id], |row| {
+        Ok(JobRun {
+            id: row.text(0)?,
+            session_id: row.opt_text(1)?,
+            ordinal: row.i64(2)?,
         })
-        .await
-        .map_err(CairnError::from)?;
-    Ok(rows
-        .into_iter()
-        .zip(1..)
-        .map(|((id, session_id), ordinal)| JobRun {
-            id,
-            session_id,
-            ordinal,
-        })
-        .collect())
+    })
+    .await
+    .map_err(CairnError::from)
 }
 
 /// The job's runs that belong to the transcript's rotation lineage, oldest
@@ -4714,6 +4709,50 @@ mod tests {
                 && !turn_plan.iter().any(|step| step.contains("SCAN")),
             "the turn snap must seek idx_events_turn_id, got {turn_plan:?}"
         );
+    }
+
+    /// A chat coordinate a run list emits resolves to the same run after a run
+    /// that sorts earlier is inserted and an earlier run is deleted.
+    #[tokio::test]
+    async fn emitted_run_ordinals_round_trip_across_an_early_insert_and_a_gap() {
+        let db = cairn_db::storage::migrated_test_db("run-seq-round-trip").await;
+        db.execute_script(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+               VALUES('p','w','P','proj','/nonexistent',1,1);
+             INSERT INTO jobs(id,project_id,status,created_at,updated_at) VALUES('j','p','complete',1,1);
+             INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at)
+               VALUES('r1','p','j','exited',10,10);
+             INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at)
+               VALUES('r2','p','j','exited',20,20);
+             INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at)
+               VALUES('r0','p','j','exited',5,5);
+             DELETE FROM runs WHERE id = 'r1';",
+        )
+        .await
+        .unwrap();
+        let emitted: Vec<(String, i64)> = load_job_run_ordinals(&db, "j")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|run| (run.id, run.ordinal))
+            .collect();
+        assert_eq!(emitted, vec![("r2".to_string(), 2), ("r0".to_string(), 3)]);
+        for (run, ordinal) in emitted {
+            let resolved = db
+                .read(move |conn| {
+                    Box::pin(async move {
+                        cairn_db::storage::address_lookup::RUN_BY_SEQ
+                            .fetch_one(conn, ("j", ordinal))
+                            .await?
+                            .map(|row| row.text(0))
+                            .transpose()
+                    })
+                })
+                .await
+                .unwrap();
+            assert_eq!(resolved.as_deref(), Some(run.as_str()), "chat/{ordinal}");
+        }
     }
 }
 

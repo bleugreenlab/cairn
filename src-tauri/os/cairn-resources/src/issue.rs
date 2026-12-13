@@ -432,7 +432,15 @@ async fn render_issue_parts(
     // Get project
     let project_ctx = lookup_project_by_key(conn, project_key).await?;
 
-    // Get issue (description is Nullable)
+    // The issue by its key, then its row (description is Nullable).
+    let issue_key = cairn_db::storage::address_lookup::issue_id(
+        conn,
+        &project_ctx.project_id,
+        i64::from(number),
+    )
+    .await
+    .map_err(|error| storage_error("Failed to load issue", error))?
+    .unwrap_or_default();
     let mut issue_rows = match conn
         .query(
             "
@@ -440,10 +448,9 @@ async fn render_issue_parts(
                    author_principal_json, appearance_snapshot_json,
                    done_at, done_artifact_uri, done_title
             FROM issues
-            WHERE project_id = ?1 AND number = ?2
-            LIMIT 1
+            WHERE id = ?1
             ",
-            params![project_ctx.project_id.as_str(), number as i64],
+            params![issue_key.as_str()],
         )
         .await
     {
@@ -1116,14 +1123,14 @@ pub(super) async fn read_issue_comment(
         Ok(issue_id) => issue_id,
         Err(message) => return Err(message),
     };
-    let comments = match cairn_core::issues::comments::list(db, &issue_id).await {
-        Ok(comments) => comments,
-        Err(error) => return Err(format!("Failed to load comments: {error}")),
-    };
-    match comments
-        .iter()
-        .find(|comment| comment.seq == comment_seq as i64)
-    {
+    let comment =
+        match cairn_core::issues::comments::by_issue_seq(db, &issue_id, i64::from(comment_seq))
+            .await
+        {
+            Ok(comment) => comment,
+            Err(error) => return Err(format!("Failed to load comment: {error}")),
+        };
+    match comment {
         Some(comment) => {
             let project_upper = cairn_uri::canonical_project(project_key);
             let uri = build_issue_comment_uri(&project_upper, number, comment.seq as i32);
@@ -1131,7 +1138,7 @@ pub(super) async fn read_issue_comment(
                 "# Comment {} on {}/{}\n\n",
                 comment.seq, project_upper, number
             );
-            out.push_str(&render_comment(comment, &uri));
+            out.push_str(&render_comment(&comment, &uri));
             Ok(out)
         }
         None => Err(format!(

@@ -60,8 +60,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 pub use allowlist::{allowlist, entry_for, parse_allowlist, AllowEntry, AllowKind};
 pub use candidates::{low_cardinality_seeks, Candidate, IndexCatalog, LOW_CARDINALITY_SEEK};
 pub use classify::{
-    classify, explain, Classified, Finding, Instr, Listing, Object, RangeSeek, Rule, SchemaView,
-    WideLayout,
+    classify, explain, point_lookup, Classified, Finding, Instr, KeyForm, Listing, Object,
+    PointLookup, RangeSeek, Rule, SchemaView, WideLayout,
 };
 pub use registry::{
     wide_row_table, AuditedTrigger, WideRowTable, AUDITED_TRIGGERS, WIDE_ROW_TABLES,

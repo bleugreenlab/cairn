@@ -110,30 +110,22 @@ pub async fn issue_uri_for_id_db(db: &LocalDb, issue_id: &str) -> DbResult<Strin
 }
 
 /// Resolve a `(project key, issue number)` pair to its issue id, if it exists.
-/// The project key is matched case-insensitively, mirroring issue-URI lookups.
+/// The project key is canonicalized, mirroring issue-URI lookups, and each
+/// step is the address's own key fetch (`storage::address_lookup`).
 pub async fn issue_id_for_project_number(
     db: &LocalDb,
     project_key: &str,
     number: i32,
 ) -> DbResult<Option<String>> {
-    let project_key = cairn_uri::canonical_project(project_key);
+    let project_key = project_key.to_string();
     db.read(|conn| {
         let project_key = project_key.clone();
         Box::pin(async move {
-            let mut rows = conn
-                .query(
-                    "SELECT i.id
-                     FROM issues i
-                     JOIN projects p ON p.id = i.project_id
-                     WHERE p.key = ?1 AND i.number = ?2
-                     LIMIT 1",
-                    params![project_key.as_str(), number],
-                )
-                .await?;
-            match rows.next().await? {
-                Some(row) => Ok(Some(row.text(0)?)),
-                None => Ok(None),
-            }
+            use crate::storage::address_lookup;
+            let Some(project) = address_lookup::project_id(conn, &project_key).await? else {
+                return Ok(None);
+            };
+            address_lookup::issue_id(conn, &project, i64::from(number)).await
         })
     })
     .await

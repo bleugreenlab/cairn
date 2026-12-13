@@ -155,13 +155,70 @@ pub async fn endpoint_named(
     project_id: &str,
     name: &str,
 ) -> Result<Option<EndpointRecord>, String> {
-    db.query_opt(
-        format!(
-            "SELECT {ENDPOINT_COLUMNS} FROM ingress_endpoints WHERE project_id = ?1 AND name = ?2 ORDER BY status = 'active' DESC, created_at DESC LIMIT 1"
-        ),
-        (project_id.to_string(), name.to_string()),
-        endpoint_from_row,
+    // The live endpoint of the name, through its unique key; a name no live
+    // endpoint holds falls back to the newest revoked one.
+    let (project, name) = (project_id.to_string(), name.to_string());
+    db.read(move |conn| {
+        let (project, name) = (project.clone(), name.clone());
+        Box::pin(async move {
+            let live = cairn_db::storage::address_lookup::INGRESS_ENDPOINT_BY_NAME
+                .fetch_one(conn, (project.as_str(), name.as_str()))
+                .await?
+                .map(|row| row.text(0))
+                .transpose()?;
+            let mut rows = match live {
+                Some(id) => {
+                    conn.query(
+                        format!("SELECT {ENDPOINT_COLUMNS} FROM ingress_endpoints WHERE id = ?1"),
+                        (id.as_str(),),
+                    )
+                    .await?
+                }
+                None => {
+                    conn.query(
+                        format!(
+                            "SELECT {ENDPOINT_COLUMNS} FROM ingress_endpoints \
+                             WHERE project_id = ?1 AND name = ?2 AND status = 'revoked' \
+                             ORDER BY created_at DESC LIMIT 1"
+                        ),
+                        (project.as_str(), name.as_str()),
+                    )
+                    .await?
+                }
+            };
+            rows.next()
+                .await?
+                .map(|row| endpoint_from_row(&row))
+                .transpose()
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// Record the fact a delivery minted, so its address reads it by primary key.
+pub async fn set_event_fact(db: &LocalDb, event_id: i64, fact_id: i64) -> Result<(), String> {
+    db.execute(
+        "UPDATE ingress_events SET fact_id = ?2 WHERE id = ?1 AND fact_id IS NULL",
+        (event_id, fact_id),
     )
+    .await
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+/// The fact a delivery minted, if it minted one.
+pub async fn event_fact_id(db: &LocalDb, event_id: i64) -> Result<Option<i64>, String> {
+    db.read(move |conn| {
+        Box::pin(async move {
+            Ok(cairn_db::storage::address_lookup::INGRESS_EVENT_BY_ID
+                .fetch_one(conn, (event_id,))
+                .await?
+                .map(|row| row.opt_i64(0))
+                .transpose()?
+                .flatten())
+        })
+    })
     .await
     .map_err(|error| error.to_string())
 }

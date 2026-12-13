@@ -179,6 +179,9 @@ pub struct SchemaView {
     /// Each unique index and its key column count, for an `OpenWrite` cursor,
     /// whose p4 does not describe its key the way an `OpenRead`'s does.
     unique: HashMap<String, Option<usize>>,
+    /// Each unique index's key columns by name, in key order: what an address
+    /// step's declared key is compared with ([`point_lookup`]).
+    unique_columns: HashMap<String, Vec<String>>,
     wide: HashMap<String, WideLayout>,
 }
 
@@ -224,12 +227,13 @@ impl SchemaView {
             else {
                 continue;
             };
-            let mut columns = 0;
-            while rows.next().await?.is_some() {
-                columns += 1;
+            let mut names = Vec::new();
+            while let Some(row) = rows.next().await? {
+                names.push(text(&row, 2)?);
             }
-            if columns > 0 {
-                view.unique.insert(index, Some(columns));
+            if !names.is_empty() {
+                view.unique.insert(index.clone(), Some(names.len()));
+                view.unique_columns.insert(index, names);
             }
         }
         for entry in registry {
@@ -276,6 +280,195 @@ impl SchemaView {
 fn is_unique_index_sql(sql: &str) -> bool {
     let mut words = sql.split_whitespace().map(str::to_ascii_uppercase);
     words.next().as_deref() == Some("CREATE") && words.next().as_deref() == Some("UNIQUE")
+}
+
+/// How an address step's statement reaches its row ([`point_lookup`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyForm {
+    /// An equality on every column of the declared key: one index entry, or
+    /// one rowid.
+    Point,
+    /// The highest entry under every column of the declared key but the last:
+    /// the head of a chain whose last key column counts versions. One reverse
+    /// seek that reads one entry and never steps.
+    ChainHead,
+}
+
+/// The verdict on one address step's statement: how its row is reached, and
+/// every shape that keeps it from being one fetch through the declared key.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PointLookup {
+    /// The unique index the statement seeks, or `rowid`.
+    pub via: Option<String>,
+    /// Each shape that disqualifies the statement, in bytecode order.
+    pub problems: Vec<String>,
+}
+
+impl PointLookup {
+    /// Whether the statement is one fetch through the declared key.
+    pub fn holds(&self) -> bool {
+        self.problems.is_empty() && self.via.is_some()
+    }
+}
+
+/// Whether `listing` (one address step's statement) reaches one row of `table`
+/// through `unique_key` and nothing else: every cursor is on `table`, an index
+/// cursor makes a point seek on a unique index whose columns are the key (or,
+/// for [`KeyForm::ChainHead`], one reverse seek on it), a table cursor is
+/// positioned by rowid, and nothing walks, range-seeks or sorts.
+///
+/// `rowid_alias` names the table's `INTEGER PRIMARY KEY` column, if it has
+/// one, so a key on that column is met by a rowid fetch.
+pub fn point_lookup(
+    listing: &Listing,
+    schema: &SchemaView,
+    table: &str,
+    unique_key: &[&str],
+    form: KeyForm,
+    rowid_alias: Option<&str>,
+) -> PointLookup {
+    let program = listing.main();
+    let mut out = PointLookup::default();
+    let mut cursors: HashMap<i64, Cursor> = HashMap::new();
+    let mut rowid_regs: HashSet<i64> = HashSet::new();
+    let key_is_rowid =
+        matches!(unique_key, [column] if *column == "rowid" || Some(*column) == rowid_alias);
+    let mut declared: Vec<&str> = unique_key.to_vec();
+    declared.sort_unstable();
+    for (at, instr) in program.iter().enumerate() {
+        match instr.opcode.as_str() {
+            "OpenRead" | "OpenWrite" => match resolve_open(instr, schema) {
+                Some(object) => {
+                    if object.table() != table {
+                        out.problems
+                            .push(format!("opens {} of another table", object.name()));
+                    }
+                    cursors.insert(
+                        instr.p1,
+                        Cursor {
+                            object,
+                            key_columns: key_columns(&instr.p4),
+                        },
+                    );
+                }
+                None => out
+                    .problems
+                    .push(format!("opens an unresolved object ({})", instr.render())),
+            },
+            "OpenDup" => {
+                if let Some(cursor) = cursors.get(&instr.p2).cloned() {
+                    cursors.insert(instr.p1, cursor);
+                }
+            }
+            "SorterOpen" | "OpenEphemeral" | "OpenAutoindex" => out.problems.push(format!(
+                "sorts or builds a temporary b-tree ({})",
+                instr.opcode
+            )),
+            "Rewind" | "Last" => {
+                let name = cursors
+                    .get(&instr.p1)
+                    .map_or("a cursor", |cursor| cursor.object.name());
+                out.problems
+                    .push(format!("walks {name} ({})", instr.opcode));
+            }
+            "SeekGE" | "SeekGT" | "SeekLE" | "SeekLT" => {
+                let Some(cursor) = cursors.get(&instr.p1) else {
+                    continue;
+                };
+                let Object::Index { name, .. } = &cursor.object else {
+                    out.problems
+                        .push(format!("seeks a rowid range on {table} ({})", instr.opcode));
+                    continue;
+                };
+                let Some(columns) = schema.unique_columns.get(name) else {
+                    out.problems
+                        .push(format!("seeks {name}, which is not unique"));
+                    continue;
+                };
+                let mut columns_sorted: Vec<&str> = columns.iter().map(String::as_str).collect();
+                columns_sorted.sort_unstable();
+                if columns_sorted != declared {
+                    out.problems.push(format!(
+                        "seeks {name} ({}), not the declared key ({})",
+                        columns.join(", "),
+                        unique_key.join(", ")
+                    ));
+                    continue;
+                }
+                let shaped = match form {
+                    KeyForm::Point => is_point_seek(cursor, program, at, schema),
+                    KeyForm::ChainHead => is_chain_head_seek(program, at, columns.len()),
+                };
+                if shaped {
+                    out.via = Some(name.clone());
+                } else {
+                    out.problems
+                        .push(format!("range-seeks {name} ({})", instr.opcode));
+                }
+            }
+            "IdxRowId" => {
+                rowid_regs.insert(instr.p2);
+            }
+            "SeekRowid" | "NotExists" => {
+                let reg = if instr.opcode == "SeekRowid" {
+                    instr.p2
+                } else {
+                    instr.p3
+                };
+                // A rowid an index cursor produced is that index's fetch; a
+                // rowid from a parameter is a key of its own.
+                if rowid_regs.contains(&reg) {
+                    continue;
+                }
+                if key_is_rowid {
+                    out.via = Some("rowid".to_string());
+                } else {
+                    out.problems
+                        .push(format!("fetches {table} by rowid, not the declared key"));
+                }
+            }
+            _ => {}
+        }
+    }
+    if out.via.is_none() && out.problems.is_empty() {
+        out.problems
+            .push("reaches no row through a key".to_string());
+    }
+    out
+}
+
+/// A chain head: a reverse seek (`SeekLE`/`SeekLT`) on every key column but
+/// the last, as `ORDER BY <last> DESC LIMIT 1` compiles, read exactly once.
+/// The program carries one limit, a `DecrJumpZero` whose register was set to
+/// 1, and that limit's exit lands past this cursor's step back, so the walk
+/// ends after the first entry it reads.
+fn is_chain_head_seek(program: &[Instr], at: usize, columns: usize) -> bool {
+    let seek = &program[at];
+    let prefix = matches!(seek_key_len(&seek.comment), Some(keys) if keys + 1 == columns);
+    if !matches!(seek.opcode.as_str(), "SeekLE" | "SeekLT") || !prefix {
+        return false;
+    }
+    let limits: Vec<&Instr> = program
+        .iter()
+        .filter(|instr| instr.opcode == "DecrJumpZero")
+        .collect();
+    let [limit] = limits.as_slice() else {
+        return false;
+    };
+    let set_to_one = program
+        .iter()
+        .any(|instr| instr.opcode == "Integer" && instr.p1 == 1 && instr.p2 == limit.p1);
+    let set_otherwise = program
+        .iter()
+        .any(|instr| instr.opcode == "Integer" && instr.p2 == limit.p1 && instr.p1 != 1);
+    let step_back = program[at + 1..]
+        .iter()
+        .find(|instr| instr.opcode == "Prev" && instr.p1 == seek.p1);
+    let bounds_this_walk = match step_back {
+        Some(step) => limit.addr < step.addr && limit.p2 > step.addr,
+        None => true,
+    };
+    set_to_one && !set_otherwise && bounds_this_walk
 }
 
 /// The rules, in the order a reader should care about them.

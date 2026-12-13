@@ -10,6 +10,7 @@ use crate::error::CairnError;
 use crate::models::{ExecutionSnapshot, Job, RecipeNode, RecipeSnapshot, Turn};
 use crate::storage::{DbError, LocalDb, RowExt};
 use cairn_db::sql::{placeholders, IN_LIST_CHUNK};
+use cairn_db::storage::address_lookup;
 use cairn_db::turso::{params, Value};
 use serde::Serialize;
 
@@ -222,51 +223,22 @@ pub async fn job_id_for_node_coordinate_conn(
         };
     }
 
-    let key = cairn_uri::canonical_project(project_key);
-    let node_root = address_root_predicate("j");
-    let task_root = address_root_predicate("parent");
-    let mut rows = match task_name {
-        None => {
-            conn.query(
-                &format!(
-                    "SELECT j.id
-                 FROM jobs j
-                 JOIN issues i ON j.issue_id = i.id
-                 JOIN projects p ON i.project_id = p.id
-                 JOIN executions e ON j.execution_id = e.id
-                 WHERE p.key = ?1 AND i.number = ?2 AND e.seq = ?3
-                   -- Top-level nodes have no parent; a workflow is a child job
-                   -- (for the delegation tree) yet is addressable as a node by
-                   -- its segment, so its own sub-resources resolve.
-                   AND {node_root}
-                   AND j.uri_segment = ?4
-                 LIMIT 1"
-                ),
-                params![key.as_str(), number, exec_seq, node_id],
-            )
-            .await?
-        }
-        Some(task) => {
-            conn.query(
-                &format!(
-                    "SELECT child.id
-                 FROM jobs parent
-                 JOIN jobs child ON child.parent_job_id = parent.id
-                 JOIN issues i ON parent.issue_id = i.id
-                 JOIN projects p ON i.project_id = p.id
-                 JOIN executions e ON parent.execution_id = e.id
-                 WHERE p.key = ?1 AND i.number = ?2 AND e.seq = ?3
-                   AND {task_root} AND parent.uri_segment = ?4
-                   AND child.uri_segment = ?5
-                 LIMIT 1"
-                ),
-                params![key.as_str(), number, exec_seq, node_id, task],
-            )
-            .await?
-        }
+    // Each step one keyed fetch (`cairn_db::storage::address_lookup`): the
+    // project, the issue, the execution, then the node among the jobs an
+    // address names as one (top-level jobs and workflows).
+    let node = address_lookup::issue_node_job_id(
+        conn,
+        project_key,
+        i64::from(number),
+        i64::from(exec_seq),
+        node_id,
+    )
+    .await?;
+    let first = match (node, task_name) {
+        (Some(node), Some(task)) => address_lookup::task_job_id(conn, &node, task).await?,
+        (node, None) => node,
+        (None, Some(_)) => None,
     };
-    let first = rows.next().await?.map(|row| row.text(0)).transpose()?;
-    drop(rows);
     descend_task_path(conn, first, &later).await
 }
 
@@ -282,13 +254,7 @@ async fn descend_task_path(
         let Some(parent) = job_id else {
             return Ok(None);
         };
-        let mut rows = conn
-            .query(
-                "SELECT id FROM jobs WHERE parent_job_id = ?1 AND uri_segment = ?2 LIMIT 1",
-                params![parent.as_str(), *segment],
-            )
-            .await?;
-        job_id = rows.next().await?.map(|row| row.text(0)).transpose()?;
+        job_id = address_lookup::task_job_id(conn, &parent, segment).await?;
     }
     Ok(job_id)
 }

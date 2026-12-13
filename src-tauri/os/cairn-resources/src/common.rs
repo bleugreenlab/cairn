@@ -3,6 +3,7 @@
 use cairn_core::internal::resource_support::affordance::{action_spec, filter_specs, link_specs};
 use cairn_core::internal::resource_support::node_owner::node_job_not_found_message;
 use cairn_core::internal::resource_support::query::find_query_value;
+use cairn_db::storage::address_lookup;
 use cairn_db::turso::params;
 
 use cairn_common::contract::{contract_for, ChangeMode, KeyType};
@@ -165,17 +166,10 @@ pub(super) async fn lookup_project_by_key(
     project_key: &str,
 ) -> Result<ProjectContext, String> {
     let key = cairn_uri::canonical_project(project_key);
-    let mut rows = conn
-        .query(
-            "SELECT id, key FROM projects WHERE key = ?1 LIMIT 1",
-            (key.as_str(),),
-        )
+    address_lookup::PROJECT_BY_KEY
+        .fetch_one(conn, (key.as_str(),))
         .await
-        .map_err(|error| storage_error("Failed to load project", error.into()))?;
-
-    rows.next()
-        .await
-        .map_err(|error| storage_error("Failed to load project", error.into()))?
+        .map_err(|error| storage_error("Failed to load project", error))?
         .map(|row| {
             Ok::<_, DbError>(ProjectContext {
                 project_id: row.text(0)?,
@@ -192,15 +186,10 @@ pub(super) async fn issue_id_for_number(
     project_id: &str,
     number: i32,
 ) -> Option<String> {
-    let mut rows = conn
-        .query(
-            "SELECT id FROM issues WHERE project_id = ?1 AND number = ?2 LIMIT 1",
-            params![project_id, number as i64],
-        )
+    address_lookup::issue_id(conn, project_id, i64::from(number))
         .await
-        .ok()?;
-
-    rows.next().await.ok().flatten()?.text(0).ok()
+        .ok()
+        .flatten()
 }
 
 pub(super) async fn resolve_issue_id(
@@ -490,7 +479,18 @@ pub(crate) async fn find_node_job(
     if let cairn_uri::NodeAddress::Node { .. } =
         cairn_uri::NodeAddress::new(number, exec_seq, node_name)
     {
-        resolve_issue_id(conn, project_key, number).await?;
+        // The issue's steps resolved once, then the execution and the node.
+        let (_, issue_id) = resolve_issue_id(conn, project_key, number).await?;
+        let job_id = match get_execution_id_for_seq(conn, &issue_id, exec_seq).await {
+            Some(execution) => address_lookup::node_job_id(conn, &execution, node_name)
+                .await
+                .map_err(|error| error.to_string())?,
+            None => None,
+        }
+        .ok_or_else(|| node_job_not_found_message(project_key, number, exec_seq, node_name))?;
+        return find_job_by_id(conn, &job_id)
+            .await
+            .ok_or_else(|| node_job_not_found_message(project_key, number, exec_seq, node_name));
     }
     let job_id = cairn_core::jobs::queries::job_id_for_node_coordinate_conn(
         conn,
@@ -687,30 +687,15 @@ async fn find_task_by_name(
     parent_job_id: &str,
     task_name: &str,
 ) -> Result<ResourceJob, String> {
-    let sql = format!(
-        "
-        SELECT {JOB_COLUMNS}
-        FROM jobs
-        WHERE parent_job_id = ?1
-          AND uri_segment = ?2
-        LIMIT 1
-        "
-    );
-    let mut rows = conn
-        .query(sql.as_str(), params![parent_job_id, task_name])
+    let task_id = address_lookup::task_job_id(conn, parent_job_id, task_name)
         .await
-        .map_err(|error| storage_error("Failed to load task", error.into()))?;
-    if let Some(row) = rows
-        .next()
-        .await
-        .map_err(|error| storage_error("Failed to load task", error.into()))?
-    {
-        return resource_job_from_row(&row)
-            .map_err(|error| storage_error("Failed to decode task", error));
+        .map_err(|error| storage_error("Failed to load task", error))?;
+    match task_id {
+        Some(task_id) => find_job_by_id(conn, &task_id)
+            .await
+            .ok_or_else(|| format!("Task '{}' not found", task_name)),
+        None => Err(format!("Task '{}' not found", task_name)),
     }
-
-    let _ = conn;
-    Err(format!("Task '{}' not found", task_name))
 }
 
 /// Get the execution_id for a given exec_seq (1-based index stored in seq column)
@@ -719,20 +704,10 @@ async fn get_execution_id_for_seq(
     issue_id: &str,
     exec_seq: i32,
 ) -> Option<String> {
-    let mut rows = conn
-        .query(
-            "
-            SELECT id
-            FROM executions
-            WHERE issue_id = ?1 AND seq = ?2
-            LIMIT 1
-            ",
-            params![issue_id, exec_seq as i64],
-        )
+    address_lookup::execution_id(conn, issue_id, i64::from(exec_seq))
         .await
-        .ok()?;
-
-    rows.next().await.ok().flatten()?.text(0).ok()
+        .ok()
+        .flatten()
 }
 
 pub(super) async fn find_job_by_node_name(
@@ -741,34 +716,15 @@ pub(super) async fn find_job_by_node_name(
     node_name: &str,
     exec_seq: i32,
 ) -> Option<ResourceJob> {
+    // A workflow is a child job (for the delegation tree) yet is addressable as
+    // a node by its segment, so its `cairn:~/calls` and child-call `?wait` URIs
+    // resolve; the node step's key covers both.
     let exec_id = get_execution_id_for_seq(conn, issue_id, exec_seq).await?;
-    let sql = format!(
-        "
-        SELECT {JOB_COLUMNS}
-        FROM jobs
-        WHERE issue_id = ?1
-          AND execution_id = ?2
-          -- Top-level nodes have no parent; a workflow is a child job (for the
-          -- delegation tree) yet is addressable as a node by its segment, so its
-          -- `cairn:~/calls` and child-call `?wait` URIs resolve.
-          AND (parent_job_id IS NULL OR agent_config_id = 'workflow')
-          AND uri_segment = ?3
-        LIMIT 1
-        "
-    );
-    if let Ok(mut rows) = conn
-        .query(sql.as_str(), params![issue_id, exec_id.as_str(), node_name])
+    let job_id = address_lookup::node_job_id(conn, &exec_id, node_name)
         .await
-    {
-        if let Ok(Some(row)) = rows.next().await {
-            if let Ok(job) = resource_job_from_row(&row) {
-                return Some(job);
-            }
-        }
-    }
-
-    let _ = issue_id;
-    None
+        .ok()
+        .flatten()?;
+    find_job_by_id(conn, &job_id).await
 }
 
 /// Resolve a top-level action_run by its stored `uri_segment` within an

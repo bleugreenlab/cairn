@@ -483,20 +483,17 @@ pub(crate) async fn build_current_event_uri(
             else {
                 return Ok(None);
             };
+            // The run's stored ordinal, the key its chat address resolves by.
             let mut run_seq_rows = conn
-                .query(
-                    "SELECT COUNT(*)
-                         FROM runs prior
-                         WHERE prior.job_id = (SELECT job_id FROM runs WHERE id = ?1)
-                           AND prior.created_at <= (SELECT created_at FROM runs WHERE id = ?1)",
-                    (run_id.as_str(),),
-                )
+                .query("SELECT run_seq FROM runs WHERE id = ?1", (run_id.as_str(),))
                 .await?;
-            let run_seq = run_seq_rows
+            let Some(run_seq) = run_seq_rows
                 .next()
                 .await?
-                .and_then(|row| row.i64(0).ok())
-                .unwrap_or(1);
+                .and_then(|row| row.opt_i64(0).ok().flatten())
+            else {
+                return Ok(None);
+            };
             Ok(i32::try_from(run_seq)
                 .ok()
                 .and_then(|run_seq| build_transcript_event_uri(&home_uri, run_seq, event_seq)))

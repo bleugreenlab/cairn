@@ -1799,6 +1799,25 @@ pub(crate) async fn insert_next_artifact_version(
     written_at_commit: Option<&str>,
     written_by_job_id: Option<&str>,
 ) -> Result<StoredArtifact, DbError> {
+    // Claim the chain before reading its head. Two transactions that insert
+    // different rows never conflict, so two concurrent writers of one chain
+    // each read the same head and took the same version. Both now bump this
+    // chain's one counter row: the second is a write-write conflict, and its
+    // transaction re-runs against the head the first committed.
+    let chain = format!("{job_id}\u{1f}{output_name}");
+    conn.execute(
+        "INSERT INTO address_counters (kind, scope, last)
+         SELECT 'artifact_chain', ?1, 0
+          WHERE NOT EXISTS (SELECT 1 FROM address_counters
+                             WHERE kind = 'artifact_chain' AND scope = ?1)",
+        params![chain.as_str()],
+    )
+    .await?;
+    conn.execute(
+        "UPDATE address_counters SET last = last + 1 WHERE kind = 'artifact_chain' AND scope = ?1",
+        params![chain.as_str()],
+    )
+    .await?;
     let mut rows = conn
         .query(
             "

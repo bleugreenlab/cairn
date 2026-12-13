@@ -40,6 +40,9 @@ ctor::declarative::ctor! {
 #[cfg(any(test, feature = "test-utils"))]
 mod test_support;
 
+#[cfg(test)]
+mod address_wiring_tests;
+
 /// What the core tests in `tests/main/from_core` reach inside this crate: its
 /// shared fixtures, and the internal readers and doors they observe the engine
 /// through.

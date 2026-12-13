@@ -428,6 +428,8 @@ mod tests {
         // Model pre-migration duplicates, including a sequence tie and NULL.
         db.execute_script(
             "DROP INDEX idx_executions_one_pending_per_issue;
+             DROP INDEX idx_executions_issue_seq;
+             CREATE INDEX idx_executions_issue_seq ON executions(issue_id, seq);
              UPDATE executions SET lifecycle = 'pending', seq = NULL WHERE id = 'e';
              INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq, lifecycle)
                VALUES('first', 'recipe', 'i', 'p', 'held', 1, 2, 'pending');

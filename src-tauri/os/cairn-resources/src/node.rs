@@ -23,8 +23,11 @@ use super::transcript::{
     gather_turn_rows, get_nth_run_id, grep_transcript_content, load_job_events_ordered,
     load_job_events_with_mode, parse_raw_transcript_format, render_single_event,
     transcript_from_rows, DigestCoordinate, DigestMeta, EventRow, RawTranscriptFormat,
-    FIRST_JOB_SESSION,
 };
+
+/// The job's primary session: its first run's (`runs.run_seq = 1`), the one
+/// `chat/turn/{n}` numbers within.
+const FIRST_JOB_SESSION: &str = "SELECT session_id FROM runs WHERE job_id = ?1 AND run_seq = 1";
 use cairn_core::internal::mcp::handlers::search::{GrepPayload, GrepWindow};
 use cairn_core::internal::resource_support::query::find_query_value;
 use cairn_models::continuation::DigestOptions;
@@ -1047,19 +1050,53 @@ pub(super) async fn read_job_write(
         ),
         None => cairn_uri::build_node_write_uri(project_key, number, exec_seq, node_name, write_id),
     };
-    let rows = db
-        .query_all(
-            "SELECT l.report, l.descriptor
-               FROM write_replay_ledger l JOIN runs r ON r.id = l.run_id
-              WHERE r.job_id = ?1 AND (l.callback_id = ?2 OR l.tool_use_id = ?2)
-              ORDER BY CASE WHEN l.callback_id = ?2 THEN 0 ELSE 1 END, l.created_at DESC
-              LIMIT 1",
-            (job_id, write_id.to_string()),
-            |row| Ok((row.text(0)?, row.opt_text(1)?)),
-        )
+    // The canonical id is the call's callback id, one keyed fetch whose run
+    // must be the job's own (an id is a key, not a capability). A call with no
+    // callback id is addressed by its tool-use id, which the ledger keys only
+    // with its run: one primary-key probe per run of the job.
+    let write_id = write_id.to_string();
+    let found = db
+        .read(move |conn| {
+            let (job_id, write_id) = (job_id.clone(), write_id.clone());
+            Box::pin(async move {
+                if let Some(row) = cairn_db::storage::address_lookup::WRITE_BY_CALLBACK
+                    .fetch_one(conn, (write_id.as_str(),))
+                    .await?
+                {
+                    let run_id = row.text(0)?;
+                    let owned = conn
+                        .query(
+                            "SELECT 1 FROM runs WHERE id = ?1 AND job_id = ?2",
+                            (run_id.as_str(), job_id.as_str()),
+                        )
+                        .await?
+                        .next()
+                        .await?
+                        .is_some();
+                    if owned {
+                        return Ok(Some((row.text(1)?, row.opt_text(2)?)));
+                    }
+                    return Ok(None);
+                }
+                let mut rows = conn
+                    .query(
+                        "SELECT l.report, l.descriptor
+                           FROM runs r JOIN write_replay_ledger l
+                             ON l.run_id = r.id AND l.tool_use_id = ?2
+                          WHERE r.job_id = ?1
+                          LIMIT 1",
+                        (job_id.as_str(), write_id.as_str()),
+                    )
+                    .await?;
+                rows.next()
+                    .await?
+                    .map(|row| Ok((row.text(0)?, row.opt_text(1)?)))
+                    .transpose()
+            })
+        })
         .await
         .map_err(|error| format!("Could not read this write's outcome: {error}"))?;
-    let Some((report, descriptor)) = rows.into_iter().next() else {
+    let Some((report, descriptor)) = found else {
         return Err(NO_WRITE_OUTCOME.to_string());
     };
     let mut out = format!("# {uri}\n\n");
@@ -2084,6 +2121,35 @@ async fn load_node_questions(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
 ) -> Vec<NodeQuestionRow> {
+    load_question_rows(conn, job_id, "r.job_id = ?1", job_id).await
+}
+
+/// The question a segment addresses on `job_id`: its id through the unique
+/// `(job_id, uri_segment)` key, then that one row.
+async fn load_node_question(
+    conn: &cairn_db::storage::TrackedConnection,
+    job_id: &str,
+    segment: &str,
+) -> Option<NodeQuestionRow> {
+    let id = cairn_db::storage::address_lookup::QUESTION_BY_SEGMENT
+        .fetch_one(conn, (job_id, segment))
+        .await
+        .ok()
+        .flatten()?
+        .text(0)
+        .ok()?;
+    load_question_rows(conn, job_id, "p.id = ?1", &id)
+        .await
+        .into_iter()
+        .next()
+}
+
+async fn load_question_rows(
+    conn: &cairn_db::storage::TrackedConnection,
+    job_id: &str,
+    filter: &str,
+    value: &str,
+) -> Vec<NodeQuestionRow> {
     let home = cairn_core::jobs::queries::home_uri_for_job_conn(conn, job_id)
         .await
         .ok()
@@ -2110,12 +2176,12 @@ async fn load_node_questions(
             JOIN runs r ON p.run_id = r.id
             JOIN jobs j ON j.id = COALESCE(p.job_id, r.job_id)
             LEFT JOIN turns pt ON pt.id = p.turn_id
-            WHERE r.job_id = ?1
+            WHERE {filter}
             ORDER BY p.created_at ASC, p.id ASC
             ",
         pending = cairn_db::pending_question_sql!()
     );
-    if let Ok(mut rows) = conn.query(&sql, (job_id,)).await {
+    if let Ok(mut rows) = conn.query(&sql, (value,)).await {
         let mut fallback_ordinal = 0;
         while let Ok(Some(row)) = rows.next().await {
             let (Ok(segment), Ok(questions_json), Ok(response), Ok(answered_at)) = (
@@ -2207,6 +2273,48 @@ async fn load_addressed_questions(
         )
         .await
         .map(|(_, _, questions)| questions),
+    }
+}
+
+/// The one question a segment addresses, through the node or task job.
+async fn load_addressed_question(
+    db: &LocalDb,
+    project_key: &str,
+    number: i32,
+    exec_seq: i32,
+    node_name: &str,
+    task_name: Option<&str>,
+    segment: &str,
+) -> Result<Option<NodeQuestionRow>, String> {
+    let wanted = segment.to_string();
+    match task_name {
+        None => read_node_rows(
+            db,
+            project_key,
+            number,
+            exec_seq,
+            node_name,
+            move |conn, job| {
+                let wanted = wanted.clone();
+                Box::pin(async move { load_node_question(conn, &job.id, &wanted).await })
+            },
+        )
+        .await
+        .map(|(_, question)| question),
+        Some(task_name) => read_task_rows(
+            db,
+            project_key,
+            number,
+            exec_seq,
+            node_name,
+            task_name,
+            move |conn, _parent_job, task_job| {
+                let wanted = wanted.clone();
+                Box::pin(async move { load_node_question(conn, &task_job.id, &wanted).await })
+            },
+        )
+        .await
+        .map(|(_, _, question)| question),
     }
 }
 
@@ -2461,15 +2569,22 @@ pub(super) async fn read_question(
     task_name: Option<&str>,
     segment: &str,
 ) -> Result<String, String> {
-    let questions =
-        match load_addressed_questions(db, project_key, number, exec_seq, node_name, task_name)
-            .await
-        {
-            Ok(questions) => questions,
-            Err(error) => return Err(error),
-        };
+    let question = match load_addressed_question(
+        db,
+        project_key,
+        number,
+        exec_seq,
+        node_name,
+        task_name,
+        segment,
+    )
+    .await
+    {
+        Ok(question) => question,
+        Err(error) => return Err(error),
+    };
     let asker = asker_label(node_name, task_name);
-    let Some(question) = questions.into_iter().find(|q| q.segment == segment) else {
+    let Some(question) = question else {
         return Err(format!(
             "Question '{}' not found for '{}' in issue {}/{}",
             segment, asker, project_key, number
@@ -2720,23 +2835,48 @@ async fn load_node_permissions(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
 ) -> Vec<NodePermissionRow> {
+    load_permission_rows(conn, "COALESCE(pr.job_id, r.job_id) = ?1", job_id).await
+}
+
+/// The permission a segment addresses on `job_id`: its id through the unique
+/// `(job_id, uri_segment)` key, then that one row.
+async fn load_node_permission(
+    conn: &cairn_db::storage::TrackedConnection,
+    job_id: &str,
+    segment: &str,
+) -> Option<NodePermissionRow> {
+    let id = cairn_db::storage::address_lookup::PERMISSION_BY_SEGMENT
+        .fetch_one(conn, (job_id, segment))
+        .await
+        .ok()
+        .flatten()?
+        .text(0)
+        .ok()?;
+    load_permission_rows(conn, "pr.id = ?1", &id)
+        .await
+        .into_iter()
+        .next()
+}
+
+async fn load_permission_rows(
+    conn: &cairn_db::storage::TrackedConnection,
+    filter: &str,
+    value: &str,
+) -> Vec<NodePermissionRow> {
     let mut requests = Vec::new();
-    if let Ok(mut rows) = conn
-        .query(
-            "
+    let sql = format!(
+        "
             SELECT pr.uri_segment, pr.tool_name, pr.tool_input, pr.status, pr.response,
                    pr.resolution_id, pr.resolution_surface, pr.resolution_provider,
                    pr.resolution_conversation, pr.resolution_actor,
                    pr.responded_at, pr.created_at, pr.resume_error
             FROM permission_requests pr
             JOIN runs r ON pr.run_id = r.id
-            WHERE COALESCE(pr.job_id, r.job_id) = ?1
+            WHERE {filter}
             ORDER BY pr.created_at ASC, pr.id ASC
-            ",
-            (job_id,),
-        )
-        .await
-    {
+            "
+    );
+    if let Ok(mut rows) = conn.query(&sql, (value,)).await {
         let mut fallback_ordinal = 0;
         while let Ok(Some(row)) = rows.next().await {
             let (Ok(segment), Ok(tool_name), Ok(tool_input), Ok(status), Ok(response)) = (
@@ -2850,14 +2990,23 @@ pub(super) async fn read_node_permission(
     node_name: &str,
     segment: &str,
 ) -> Result<String, String> {
-    let read = read_node_rows(db, project_key, number, exec_seq, node_name, |conn, job| {
-        Box::pin(async move { load_node_permissions(conn, &job.id).await })
-    });
-    let requests = match read.await {
-        Ok((_, requests)) => requests,
+    let wanted = segment.to_string();
+    let read = read_node_rows(
+        db,
+        project_key,
+        number,
+        exec_seq,
+        node_name,
+        move |conn, job| {
+            let wanted = wanted.clone();
+            Box::pin(async move { load_node_permission(conn, &job.id, &wanted).await })
+        },
+    );
+    let request = match read.await {
+        Ok((_, request)) => request,
         Err(error) => return Err(error),
     };
-    let Some(request) = requests.into_iter().find(|r| r.segment == segment) else {
+    let Some(request) = request else {
         return Err(format!(
             "Permission '{}' not found for node '{}' in issue {}/{}",
             segment, node_name, project_key, number
@@ -2980,6 +3129,7 @@ pub(super) async fn read_task_permission(
     task_name: &str,
     segment: &str,
 ) -> Result<String, String> {
+    let wanted = segment.to_string();
     let read = read_task_rows(
         db,
         project_key,
@@ -2987,15 +3137,16 @@ pub(super) async fn read_task_permission(
         exec_seq,
         node_name,
         task_name,
-        |conn, _parent_job, task_job| {
-            Box::pin(async move { load_node_permissions(conn, &task_job.id).await })
+        move |conn, _parent_job, task_job| {
+            let wanted = wanted.clone();
+            Box::pin(async move { load_node_permission(conn, &task_job.id, &wanted).await })
         },
     );
-    let requests = match read.await {
-        Ok((_, _, requests)) => requests,
+    let request = match read.await {
+        Ok((_, _, request)) => request,
         Err(error) => return Err(error),
     };
-    let Some(request) = requests.into_iter().find(|r| r.segment == segment) else {
+    let Some(request) = request else {
         return Err(format!(
             "Permission '{}' not found for task '{}' in node '{}' of issue {}/{}",
             segment, task_name, node_name, project_key, number
@@ -6012,8 +6163,8 @@ mod history_parity_tests {
                 );
                 assert_eq!(
                     db.read_statement_count() - statements,
-                    if task { 9 } else { 8 },
-                    "metadata + session + turn + edit journal + events"
+                    if task { 11 } else { 9 },
+                    "metadata (the node's four key steps, a task's key and row) + session + turn + edit journal + events"
                 );
                 let statements = db.read_statement_count();
                 let before = db.read_checkout_count();
@@ -6041,8 +6192,8 @@ mod history_parity_tests {
                 );
                 assert_eq!(
                     db.read_statement_count() - statements,
-                    if task { 7 } else { 6 },
-                    "metadata + run ordinal + event, unchanged main shape"
+                    if task { 9 } else { 7 },
+                    "metadata (the node's four key steps) + run ordinal + event"
                 );
             }
         }

@@ -5,6 +5,7 @@ use crate::models::{Comment, CommentSource, CreateComment};
 use crate::services::Clock;
 use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_common::ids;
+use cairn_db::storage::address_lookup;
 use cairn_db::turso::params;
 use std::sync::Arc;
 
@@ -50,16 +51,34 @@ pub async fn id_for_issue_seq(
     db.read(|conn| {
         let issue_id = issue_id.clone();
         Box::pin(async move {
-            let mut rows = conn
-                .query(
-                    "SELECT id FROM comments WHERE issue_id = ?1 AND seq = ?2 LIMIT 1",
-                    params![issue_id.as_str(), seq],
-                )
-                .await?;
-            match rows.next().await? {
-                Some(row) => Ok(Some(row.text(0)?)),
-                None => Ok(None),
-            }
+            address_lookup::COMMENT_BY_SEQ
+                .fetch_one(conn, (issue_id.as_str(), seq))
+                .await?
+                .map(|row| row.text(0))
+                .transpose()
+        })
+    })
+    .await
+    .map_err(CairnError::from)
+}
+
+/// The comment a per-issue `seq` addresses, fetched through its unique key.
+pub async fn by_issue_seq(
+    db: &LocalDb,
+    issue_id: &str,
+    seq: i64,
+) -> Result<Option<Comment>, CairnError> {
+    let issue_id = issue_id.to_string();
+    db.read(|conn| {
+        let issue_id = issue_id.clone();
+        Box::pin(async move {
+            let Some(row) = address_lookup::COMMENT_BY_SEQ
+                .fetch_one(conn, (issue_id.as_str(), seq))
+                .await?
+            else {
+                return Ok(None);
+            };
+            load_conn(conn, &row.text(0)?).await.map(Some)
         })
     })
     .await

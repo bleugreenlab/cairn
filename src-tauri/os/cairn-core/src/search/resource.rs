@@ -327,17 +327,23 @@ pub(super) fn parse_limit(
 }
 
 pub(super) async fn project_by_key(db: &LocalDb, key: &str) -> Result<(String, String), String> {
-    let rows = db
-        .query_all(
-            "SELECT id, key FROM projects WHERE LOWER(key) = LOWER(?1) LIMIT 1",
-            vec![Value::Text(key.to_string())],
-            |row| Ok((row.text(0)?, row.text(1)?)),
-        )
+    // The project step of every address (`address_lookup::PROJECT_BY_KEY`):
+    // a key is canonicalized once, then fetched through the unique key.
+    let canonical = cairn_uri::canonical_project(key);
+    let row = db
+        .read(move |conn| {
+            let canonical = canonical.clone();
+            Box::pin(async move {
+                let row = cairn_db::storage::address_lookup::PROJECT_BY_KEY
+                    .fetch_one(conn, (canonical.as_str(),))
+                    .await?;
+                row.map(|row| Ok::<_, crate::storage::DbError>((row.text(0)?, row.text(1)?)))
+                    .transpose()
+            })
+        })
         .await
         .map_err(|error| format!("Failed to resolve project '{key}': {error}"))?;
-    rows.into_iter()
-        .next()
-        .ok_or_else(|| format!("Project '{key}' not found"))
+    row.ok_or_else(|| format!("Project '{key}' not found"))
 }
 
 async fn thread_by_home(

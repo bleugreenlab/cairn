@@ -214,9 +214,6 @@ pub(super) async fn load_job_events_with_mode(
     )
 }
 
-pub(super) const NTH_JOB_RUN: &str =
-    "SELECT id FROM runs WHERE job_id = ?1 ORDER BY created_at ASC, rowid ASC LIMIT 1 OFFSET ?2";
-
 fn turn_rows_sql() -> String {
     format!(
         "SELECT {} FROM events WHERE turn_id = ?1 ORDER BY sequence ASC, rowid ASC",
@@ -335,12 +332,13 @@ pub(super) async fn get_nth_run_id(
         return None;
     }
 
-    let mut rows = conn
-        .query(NTH_JOB_RUN, params![job_id, (run_seq - 1) as i64])
+    cairn_db::storage::address_lookup::RUN_BY_SEQ
+        .fetch_one(conn, (job_id, i64::from(run_seq)))
         .await
-        .ok()?;
-
-    rows.next().await.ok().flatten()?.text(0).ok()
+        .ok()
+        .flatten()?
+        .text(0)
+        .ok()
 }
 
 /// Render the event at `event_seq` in a run, with full content, or the message
@@ -1932,11 +1930,8 @@ pub(super) enum ChatTurnTarget {
     Turn(String),
 }
 
-pub(super) const FIRST_JOB_SESSION: &str =
-    "SELECT session_id FROM runs WHERE job_id = ?1 ORDER BY created_at ASC, rowid ASC LIMIT 1";
 const TASK_RUN_SESSIONS: &str =
     "SELECT DISTINCT session_id FROM runs WHERE job_id = ?1 AND session_id IS NOT NULL LIMIT 2";
-const CHAT_TURN_ID: &str = "SELECT id FROM turns WHERE session_id = ?1 AND sequence = ?2 LIMIT 1";
 
 pub(super) async fn chat_turn_target(
     conn: &cairn_db::storage::TrackedConnection,
@@ -1947,30 +1942,40 @@ pub(super) async fn chat_turn_target(
     if turn_seq < 1 {
         return Ok(ChatTurnTarget::Missing);
     }
-    let sql = if task {
-        TASK_RUN_SESSIONS
+    // A node's turns number within its first run's session (run 1). A task's
+    // runs must share one session, which the distinct-session read refuses
+    // otherwise.
+    let session = if task {
+        let mut sessions = conn
+            .query(TASK_RUN_SESSIONS, (job_id,))
+            .await
+            .map_err(|e| e.to_string())?;
+        let first = match sessions.next().await.map_err(|e| e.to_string())? {
+            Some(row) => row.opt_text(0).map_err(|e| e.to_string())?,
+            None => None,
+        };
+        if first.is_some() && sessions.next().await.map_err(|e| e.to_string())?.is_some() {
+            return Ok(ChatTurnTarget::Ambiguous);
+        }
+        first
     } else {
-        FIRST_JOB_SESSION
-    };
-    let mut sessions = conn
-        .query(sql, (job_id,))
-        .await
-        .map_err(|e| e.to_string())?;
-    let session = match sessions.next().await.map_err(|e| e.to_string())? {
-        Some(row) => row.opt_text(0).map_err(|e| e.to_string())?,
-        None => None,
+        cairn_db::storage::address_lookup::RUN_BY_SEQ
+            .fetch_one(conn, (job_id, 1i64))
+            .await
+            .map_err(|e| e.to_string())?
+            .map(|row| row.opt_text(1))
+            .transpose()
+            .map_err(|e| e.to_string())?
+            .flatten()
     };
     let Some(session) = session else {
         return Ok(ChatTurnTarget::NoSession);
     };
-    if task && sessions.next().await.map_err(|e| e.to_string())?.is_some() {
-        return Ok(ChatTurnTarget::Ambiguous);
-    }
-    let mut turns = conn
-        .query(CHAT_TURN_ID, params![session.as_str(), turn_seq as i64])
+    let turn = cairn_db::storage::address_lookup::TURN_BY_SEQUENCE
+        .fetch_one(conn, (session.as_str(), i64::from(turn_seq)))
         .await
         .map_err(|e| e.to_string())?;
-    Ok(match turns.next().await.map_err(|e| e.to_string())? {
+    Ok(match turn {
         Some(row) => ChatTurnTarget::Turn(row.text(0).map_err(|e| e.to_string())?),
         None => ChatTurnTarget::Missing,
     })
@@ -2460,8 +2465,10 @@ mod tests {
     async fn core_transcript_runlist_plans_stay_job_indexed() {
         let db = cairn_core::internal::storage::migrated_test_db("core-runlist-plans").await;
         for (sql, binds) in [
-            (NTH_JOB_RUN, vec!["job".into(), 255i64.into()]),
-            (FIRST_JOB_SESSION, vec!["job".into()]),
+            (
+                cairn_db::storage::address_lookup::RUN_BY_SEQ.sql,
+                vec!["job".into(), 255i64.into()],
+            ),
             (TASK_RUN_SESSIONS, vec!["job".into()]),
         ] {
             let plan = cairn_core::internal::storage::query_plan(&db, sql, binds).await;
@@ -2527,7 +2534,7 @@ mod tests {
 
         let plan = cairn_core::internal::storage::query_plan(
             &db,
-            CHAT_TURN_ID,
+            cairn_db::storage::address_lookup::TURN_BY_SEQUENCE.sql,
             vec!["sess-1".into(), 1i64.into()],
         )
         .await;

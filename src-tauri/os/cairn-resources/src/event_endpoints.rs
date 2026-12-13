@@ -269,13 +269,7 @@ pub(crate) async fn delivery(
         Ok(_) => return Err(format!("Event delivery not found: {uri}")),
         Err(error) => return Err(error),
     };
-    let fact = orch
-        .db
-        .local
-        .query_opt_i64(
-            "SELECT id FROM fact_log WHERE source = 'ingress' AND record_id = ?1 LIMIT 1",
-            (id.to_string(),),
-        )
+    let fact = ingress::event_fact_id(&orch.db.local, id)
         .await
         .ok()
         .flatten();
