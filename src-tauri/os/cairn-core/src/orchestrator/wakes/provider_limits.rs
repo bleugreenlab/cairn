@@ -1310,6 +1310,35 @@ pub async fn cancel_provider_limit_holds_for_job(db: &LocalDb, job_id: &str) -> 
     .map_err(|error| error.to_string())
 }
 
+/// [`cancel_provider_limit_holds_for_job`] for every job in `job_ids_json` (a
+/// JSON array), inside the caller's transaction.
+pub(crate) async fn cancel_provider_limit_holds_for_jobs_conn(
+    conn: &crate::storage::TrackedConnection,
+    job_ids_json: &str,
+    now: i64,
+) -> DbResult<()> {
+    let mut rows = conn
+        .query(
+            "UPDATE provider_limit_holds SET state='cancelled', updated_at=?1
+              WHERE job_id IN (SELECT value FROM json_each(?2)) AND state='active'
+             RETURNING job_id",
+            params![now, job_ids_json],
+        )
+        .await?;
+    let mut held = Vec::new();
+    while let Some(row) = rows.next().await? {
+        let job: String = row.text(0)?;
+        if !held.contains(&job) {
+            held.push(job);
+        }
+    }
+    drop(rows);
+    for job in &held {
+        store_no_hold(conn, job).await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn cancel_stale_queue_yield(
     db: &LocalDb,
     hold_id: &str,

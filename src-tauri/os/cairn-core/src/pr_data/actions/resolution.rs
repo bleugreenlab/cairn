@@ -1378,6 +1378,7 @@ async fn resolve_issue_for_pr(
     issue_id: &str,
     resolution: Resolution,
     expected_generation: Option<i64>,
+    requested_at_ms: i64,
     guard: &crate::issues::crud::IssueResolutionGuard,
 ) -> Result<SettlementReport, String> {
     let status = db
@@ -1404,6 +1405,7 @@ async fn resolve_issue_for_pr(
         crate::issues::status::StopFailure::Escalates,
         response_run.as_deref(),
         expected_generation,
+        requested_at_ms,
         guard,
     )
     .await
@@ -2027,6 +2029,8 @@ async fn resolve_pr_node_in_context(
                 issue_id,
                 issue_resolution,
                 expected_generation,
+                // The merge or close itself, GitHub's time when it reported one.
+                landed.resolved_at.unwrap_or(now) * 1000,
                 issue_guard.as_ref().expect("issue resolution hold"),
             )
         })
@@ -3794,6 +3798,15 @@ mod tests {
                 .as_deref(),
                 Some("merged"),
             );
+            // The resolution was asked for by the merge, at its landed time.
+            let settled = crate::issues::resolution_tests::settled_event(
+                &orch,
+                "issue-pr-node",
+                std::time::Duration::ZERO,
+            )
+            .await
+            .expect("the settlement records its event");
+            assert_eq!(settled["requested_at_ms"], 42_000);
             assert_eq!(
                 scalar(
                     db,

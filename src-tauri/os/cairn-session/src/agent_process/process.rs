@@ -2277,7 +2277,16 @@ impl Default for AgentProcessState {
     }
 }
 
+/// How long [`graceful_stop`] waits for the kernel to reap a child after its
+/// SIGKILL. SIGKILL cannot be caught, so this is only the reap's latency.
+#[cfg(unix)]
+const KILL_REAP_BOUND: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Gracefully stop Claude process (SIGTERM, wait, fallback to SIGKILL on Unix; direct kill on Windows)
+///
+/// The SIGKILL fallback waits for the reap, so a caller that confirms the
+/// exit (a resolution's teardown) sees a child that ignored SIGTERM as gone,
+/// not as an exit still pending.
 #[cfg(unix)]
 pub fn graceful_stop(child: &mut dyn ChildProcess) {
     let pid = Pid::from_raw(child.id() as i32);
@@ -2292,8 +2301,7 @@ pub fn graceful_stop(child: &mut dyn ChildProcess) {
         }
     }
 
-    // Fallback to kill()
-    let _ = child.kill();
+    cairn_platform::services::process::kill_and_reap(child, KILL_REAP_BOUND);
 }
 
 /// Gracefully stop Claude process (Windows version)

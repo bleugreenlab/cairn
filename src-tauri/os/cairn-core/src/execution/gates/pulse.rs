@@ -768,6 +768,15 @@ mod tests {
         );
         assert_eq!(execution(&env, 2).await.1, "held", "1 is not done yet");
 
+        let confirmed_at = env
+            .db
+            .query_opt_i64(
+                "SELECT report_resolution_at FROM executions WHERE id = 'report-1'",
+                (),
+            )
+            .await
+            .unwrap()
+            .expect("the confirmation recorded its intent");
         drop(in_flight);
         tokio::time::timeout(Duration::from_secs(5), async {
             while env
@@ -783,6 +792,12 @@ mod tests {
         })
         .await
         .expect("the confirmed report resolves its issue done");
+        // Its latency counts from the confirmation, not from the drain.
+        let settled =
+            crate::issues::resolution_tests::settled_event(&env.orch, "i1", Duration::from_secs(5))
+                .await
+                .expect("the settlement records its event");
+        assert_eq!(settled["requested_at_ms"], confirmed_at * 1000);
         pass(&env.orch, Trigger::Nudge).await;
         assert_eq!(
             execution(&env, 2).await.1,

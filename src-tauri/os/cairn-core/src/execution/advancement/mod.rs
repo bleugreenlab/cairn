@@ -16,8 +16,7 @@ pub use actions::{
 };
 pub(crate) use actions::{settle_advance, settle_advance_chain};
 pub(crate) use cairn_workflow::advancement::{
-    cancel_job_conn, create_jobs_for_execution, create_jobs_for_execution_conn, issue_settled,
-    run_advancement_db,
+    create_jobs_for_execution, create_jobs_for_execution_conn, issue_settled, run_advancement_db,
 };
 pub use cairn_workflow::advancement::{
     create_jobs_for_new_nodes, find_ready_action_nodes, find_ready_condition_nodes,

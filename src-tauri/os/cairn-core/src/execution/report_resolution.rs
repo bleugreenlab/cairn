@@ -533,8 +533,9 @@ enum Disposition {
     Wait,
     /// The intent can no longer resolve anything; clear it.
     Clear,
-    /// Resolve this issue done.
-    Resolve(String),
+    /// Resolve this issue done, as asked for when the report was confirmed
+    /// (milliseconds).
+    Resolve(String, i64),
 }
 
 async fn disposition(db: &LocalDb, execution_id: &str) -> Result<Disposition, String> {
@@ -549,7 +550,8 @@ async fn disposition(db: &LocalDb, execution_id: &str) -> Result<Disposition, St
                                 CASE WHEN resolved_issue.id IS NULL THEN 0
                                      WHEN ",
                         cairn_db::resolved_issue_sql!(),
-                        " THEN 1 ELSE 0 END
+                        " THEN 1 ELSE 0 END,
+                                e.report_resolution_at
                            FROM executions e
                            LEFT JOIN issues resolved_issue ON resolved_issue.id = e.issue_id
                           WHERE e.id = ?1"
@@ -563,11 +565,12 @@ async fn disposition(db: &LocalDb, execution_id: &str) -> Result<Disposition, St
             if row.opt_text(0)?.is_none() {
                 return Ok(Disposition::Nothing);
             }
-            let (status, lifecycle, issue_id, resolved) = (
+            let (status, lifecycle, issue_id, resolved, confirmed_at) = (
                 row.text(1)?,
                 row.text(2)?,
                 row.opt_text(3)?,
                 row.i64(4)? != 0,
+                row.opt_i64(5)?,
             );
             let Some(issue_id) = issue_id else {
                 return Ok(Disposition::Clear);
@@ -576,7 +579,11 @@ async fn disposition(db: &LocalDb, execution_id: &str) -> Result<Disposition, St
                 return Ok(Disposition::Clear);
             }
             Ok(match status.as_str() {
-                "complete" => Disposition::Resolve(issue_id),
+                "complete" => Disposition::Resolve(
+                    issue_id,
+                    confirmed_at
+                        .map_or_else(|| chrono::Utc::now().timestamp_millis(), |at| at * 1000),
+                ),
                 "running" | "paused" | "pending" | "held" => Disposition::Wait,
                 _ => Disposition::Clear,
             })
@@ -607,15 +614,18 @@ pub async fn drain(orch: &Orchestrator, execution_id: &str) -> Result<(), String
             .map_err(|error| error.to_string())?;
             Ok(())
         }
-        Disposition::Resolve(issue_id) => crate::issues::status::update_status(
-            orch,
-            &issue_id,
-            "done",
-            crate::issues::status::ResolutionActor::System,
-        )
-        .await
-        .map(|_| ())
-        .map_err(|refusal| refusal.to_string()),
+        Disposition::Resolve(issue_id, confirmed_at_ms) => {
+            crate::issues::status::update_status_requested_at(
+                orch,
+                &issue_id,
+                "done",
+                crate::issues::status::ResolutionActor::System,
+                confirmed_at_ms,
+            )
+            .await
+            .map(|_| ())
+            .map_err(|refusal| refusal.to_string())
+        }
     }
 }
 

@@ -14,6 +14,30 @@ use cairn_models::continuation::{
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Whether work is in job `j`'s process or about to enter it: a pending or
+/// running turn, or a `run` call held open on its socket. The one answer to
+/// "could this process still write", shared by the lifetime sweep (which
+/// never retires such a process) and an issue's resolution census (which ends
+/// such a process before the resolution's row and leaves every other one for
+/// after it). See [`LifetimeFacts::work_in_process`] for why nothing else
+/// counts.
+pub(crate) const WORK_IN_PROCESS_SQL: &str =
+    "(EXISTS(SELECT 1 FROM turns t WHERE t.job_id = j.id AND t.state IN ('pending', 'running'))
+      OR EXISTS(SELECT 1 FROM agent_waits w WHERE w.job_id = j.id
+                AND w.state IN ('pending', 'resolving') AND w.hold = 'inline')
+      OR EXISTS(SELECT 1 FROM codex_watchdog_leases l JOIN runs lr ON lr.id = l.run_id
+                WHERE lr.job_id = j.id AND l.session_id = lr.session_id
+                  AND l.provider_turn_id = j.current_turn_id
+                  AND l.state = 'recovery_claimed'))";
+
+/// How long a returned task's idle process is kept before the sweep retires
+/// it. Over a week of stored turns, 17.5% of returned tool tasks took another
+/// turn within the hour and 11% within five minutes (median gap 180 s), while
+/// a cold resume costs about 2.5 s more than a warm one at the median; five
+/// minutes keeps most of those follow-ups warm without holding a process per
+/// task for the provider's whole cache horizon.
+pub(crate) const TASK_RETURN_GRACE_SECS: u64 = 300;
+
 #[derive(Debug)]
 struct LifetimeFacts {
     session_id: String,
@@ -38,6 +62,10 @@ struct LifetimeFacts {
     /// session inside its horizon keeps anyway and a closed session or
     /// cancelled job cannot use (tenets 1252, 920).
     work_in_process: bool,
+    /// The job is a delegated task (it has a parent job) that has finished:
+    /// it returned its result or failed. Its session stays open, so a
+    /// follow-up resumes it cold; nothing needs its process.
+    returned_task: bool,
     last_provider_request_at: Option<i64>,
 }
 
@@ -47,6 +75,9 @@ struct LifetimeFacts {
 pub enum RetireCause {
     SessionClosed,
     JobCancelled,
+    /// A delegated task returned, and its process sat idle past
+    /// [`TASK_RETURN_GRACE_SECS`].
+    TaskReturned,
     IdlePastHorizon,
     /// The managed CLI the process runs was replaced.
     CliReplaced,
@@ -64,6 +95,7 @@ impl RetireCause {
         match self {
             Self::SessionClosed => "session_closed",
             Self::JobCancelled => "job_cancelled",
+            Self::TaskReturned => "task_returned",
             Self::IdlePastHorizon => "cache_horizon_idle",
             Self::CliReplaced => crate::orchestrator::models::MANAGED_CLI_SWAP_EXIT_REASON,
             Self::PipePressure => "pipe_pressure_release",
@@ -157,6 +189,9 @@ fn lifetime_verdict(
     if facts.job_status == "cancelled" {
         return Some(RetireCause::JobCancelled);
     }
+    if facts.returned_task && process_idle_secs >= TASK_RETURN_GRACE_SECS {
+        return Some(RetireCause::TaskReturned);
+    }
     let backend = ResumeBackend::from_key(&facts.backend);
     match prefix_cache_state(backend, facts.last_provider_request_at, now) {
         PrefixCacheState::Cold => Some(RetireCause::IdlePastHorizon),
@@ -194,7 +229,8 @@ async fn load_lifetime_facts(dbs: &DbState, run_ids: &[String]) -> HashMap<Strin
         let ids = serde_json::to_string(&runs).expect("run ids serialize");
         let result = db
             .query_all(
-                "WITH candidates AS (
+                format!(
+                    "WITH candidates AS (
                 SELECT r.id, r.session_id, r.job_id FROM runs r
                 WHERE r.id IN (SELECT value FROM json_each(?1))
              ), last_requests AS (
@@ -206,20 +242,14 @@ async fn load_lifetime_facts(dbs: &DbState, run_ids: &[String]) -> HashMap<Strin
                 GROUP BY e.session_id
              )
              SELECT r.id, s.id, s.status, s.backend, j.id, j.status,
-                    EXISTS(SELECT 1 FROM turns t WHERE t.job_id = j.id
-                           AND t.state IN ('pending', 'running'))
-                    OR EXISTS(SELECT 1 FROM agent_waits w WHERE w.job_id = j.id
-                              AND w.state IN ('pending', 'resolving')
-                              AND w.hold = 'inline')
-                    OR EXISTS(SELECT 1 FROM codex_watchdog_leases l
-                              WHERE l.run_id = r.id AND l.session_id = r.session_id
-                                AND l.provider_turn_id = j.current_turn_id
-                                AND l.state = 'recovery_claimed'),
-                    p.requested_at
+                    {WORK_IN_PROCESS_SQL},
+                    p.requested_at,
+                    j.parent_job_id IS NOT NULL AND j.status IN ('complete', 'failed')
              FROM candidates r
              JOIN sessions s ON s.id = r.session_id
              JOIN jobs j ON j.id = r.job_id
-             LEFT JOIN last_requests p ON p.session_id = s.id",
+             LEFT JOIN last_requests p ON p.session_id = s.id"
+                ),
                 (ids,),
                 |row| {
                     Ok((
@@ -232,6 +262,7 @@ async fn load_lifetime_facts(dbs: &DbState, run_ids: &[String]) -> HashMap<Strin
                             job_status: row.text(5)?,
                             work_in_process: row.i64(6)? != 0,
                             last_provider_request_at: row.opt_i64(7)?,
+                            returned_task: row.i64(8)? != 0,
                         },
                     ))
                 },
@@ -265,6 +296,7 @@ pub fn sweep_process_lifetimes(orch: &Orchestrator) {
     let now = orch.services.clock.now();
     let mut session_closed = 0;
     let mut job_cancelled = 0;
+    let mut task_returned = 0;
     let mut cache_horizon_idle = 0;
     for process in warm {
         let Some(facts) = facts.get(&process.run_id) else {
@@ -277,6 +309,7 @@ pub fn sweep_process_lifetimes(orch: &Orchestrator) {
             Ok(retired) => match retired.cause {
                 RetireCause::SessionClosed => session_closed += 1,
                 RetireCause::JobCancelled => job_cancelled += 1,
+                RetireCause::TaskReturned => task_returned += 1,
                 RetireCause::IdlePastHorizon => cache_horizon_idle += 1,
                 RetireCause::CliReplaced
                 | RetireCause::PipePressure
@@ -293,7 +326,7 @@ pub fn sweep_process_lifetimes(orch: &Orchestrator) {
     }
     // An all-zero tick is the positive control that the sweep is alive.
     log::info!(
-        "Process lifetime sweep: inspected={inspected}, session_closed={session_closed}, job_cancelled={job_cancelled}, cache_horizon_idle={cache_horizon_idle}"
+        "Process lifetime sweep: inspected={inspected}, session_closed={session_closed}, job_cancelled={job_cancelled}, task_returned={task_returned}, cache_horizon_idle={cache_horizon_idle}"
     );
 }
 
@@ -390,11 +423,9 @@ pub fn retire_unowned_idle(
         }
     })
     .map_err(|_| NotRetired::FactsUnknown)?;
-    let resolution = match exit_reason.as_deref() {
-        Some("issue_merged") => Some(crate::transitions::Resolution::Merged),
-        Some("issue_closed") => Some(crate::transitions::Resolution::Closed),
-        _ => None,
-    };
+    let resolution = exit_reason
+        .as_deref()
+        .and_then(super::stop::resolution_for_exit_reason);
     if let Some(resolution) = resolution {
         // A resolution's retained handle is retry evidence, not an ordinary
         // idle process. Only its verified teardown may release that evidence,
@@ -482,4 +513,49 @@ pub fn launch_still_wanted(
         super::common::run_status(orch, run_id).as_deref(),
         Some(status) if status != "starting" && status != "live"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn facts(returned_task: bool, work_in_process: bool) -> LifetimeFacts {
+        LifetimeFacts {
+            session_id: "s".into(),
+            session_status: "open".into(),
+            backend: "claude".into(),
+            job_id: "j".into(),
+            job_status: "complete".into(),
+            work_in_process,
+            returned_task,
+            last_provider_request_at: None,
+        }
+    }
+
+    /// A returned task's process retires once it has idled through the
+    /// grace, its session still open; work in it, or a job that is not a
+    /// returned task, keeps it.
+    #[test]
+    fn a_returned_task_retires_after_its_grace_and_not_before() {
+        let now = 1_000_000;
+        let returned = facts(true, false);
+        assert_eq!(
+            lifetime_verdict(&returned, TASK_RETURN_GRACE_SECS, now),
+            Some(RetireCause::TaskReturned)
+        );
+        assert_eq!(returned.session_status, "open");
+        assert_eq!(RetireCause::TaskReturned.exit_reason(), "task_returned");
+        assert_eq!(
+            lifetime_verdict(&returned, TASK_RETURN_GRACE_SECS - 1, now),
+            None
+        );
+        assert_eq!(
+            lifetime_verdict(&facts(true, true), 3 * TASK_RETURN_GRACE_SECS, now),
+            None
+        );
+        assert_eq!(
+            lifetime_verdict(&facts(false, false), TASK_RETURN_GRACE_SECS, now),
+            None
+        );
+    }
 }

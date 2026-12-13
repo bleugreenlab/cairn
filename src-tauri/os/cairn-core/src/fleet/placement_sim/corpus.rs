@@ -324,6 +324,9 @@ pub enum IgnoredRunnerEvent {
     /// The installed runner's preview seed refreshes: host maintenance, not
     /// placement.
     PreviewSeed,
+    /// An issue resolution's settlement latency: issue lifecycle, not
+    /// placement.
+    IssueResolution,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -367,6 +370,7 @@ pub(in crate::fleet) const fn runner_event_class(kind: RunnerEventKind) -> Runne
             Ignored(I::OperatorAction)
         }
         K::PreviewSeedRefreshed | K::PreviewSeedFailed => Ignored(I::PreviewSeed),
+        K::IssueResolutionSettled => Ignored(I::IssueResolution),
     }
 }
 /// Which `runner_events` rows a split's coverage counts.

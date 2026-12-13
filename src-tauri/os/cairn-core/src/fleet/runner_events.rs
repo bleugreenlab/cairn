@@ -128,10 +128,14 @@ pub enum RunnerEventKind {
     /// detail names the cause (`budget` or `window`), the report, and how much
     /// of the previous seed's bytes the copy had made.
     PreviewSeedFailed,
+    /// An issue's terminal resolution finished settling: when the fact that
+    /// asked for it happened, when its row recorded, when the settlement
+    /// ended, how much live work it found, and each phase's duration.
+    IssueResolutionSettled,
 }
 
 impl RunnerEventKind {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::RunnerStarted,
         Self::RunnerHandoff,
         Self::RuntimeStall,
@@ -162,6 +166,7 @@ impl RunnerEventKind {
         Self::OperatorRequestAcceptRefused,
         Self::PreviewSeedRefreshed,
         Self::PreviewSeedFailed,
+        Self::IssueResolutionSettled,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -196,6 +201,7 @@ impl RunnerEventKind {
             Self::OperatorRequestAcceptRefused => "operator_request_accept_refused",
             Self::PreviewSeedRefreshed => "preview_seed_refreshed",
             Self::PreviewSeedFailed => "preview_seed_failed",
+            Self::IssueResolutionSettled => "issue_resolution_settled",
         }
     }
 }
@@ -2196,7 +2202,7 @@ mod tests {
         assert_eq!(after, before);
         assert_eq!(after.len(), 2);
 
-        assert_eq!(RunnerEventKind::ALL.len(), 30);
+        assert_eq!(RunnerEventKind::ALL.len(), 31);
         assert!(RunnerEventKind::ALL.contains(&RunnerEventKind::DatabaseWriteStalled));
         assert!(RunnerEventKind::ALL.contains(&RunnerEventKind::DatabaseWriteRecovered));
     }

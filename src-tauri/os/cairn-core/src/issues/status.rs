@@ -37,8 +37,8 @@ pub struct LiveJob {
     /// whose process is still held (`holds_process`).
     pub status: String,
     /// The job has a run starting or live, or a process the orchestrator still
-    /// holds. A finished task's session is kept warm between turns, so this is
-    /// true of finished work too; the stop must still close it.
+    /// holds. A returned task's process is kept warm for a short grace, so this
+    /// can be true of finished work too; the resolution still ends it.
     pub holds_process: bool,
     /// True when the job belongs to another issue but branches off this one — a
     /// reviewer or follow-up started from this issue's branch.
@@ -258,7 +258,22 @@ pub async fn update_status(
     status: &str,
     actor: ResolutionActor,
 ) -> Result<StatusUpdate, ResolutionRefusal> {
-    update_status_under(orch, id, status, actor, None, None).await
+    let requested_at_ms = chrono::Utc::now().timestamp_millis();
+    update_status_under(orch, id, status, actor, None, None, requested_at_ms).await
+}
+
+/// [`update_status`] for a caller acting on an earlier fact, at
+/// `requested_at_ms`: a report's confirmation, which the report drain turns
+/// into the resolution once the report's execution finishes. A resolution
+/// records it as when it was asked for.
+pub async fn update_status_requested_at(
+    orch: &Orchestrator,
+    id: &str,
+    status: &str,
+    actor: ResolutionActor,
+    requested_at_ms: i64,
+) -> Result<StatusUpdate, ResolutionRefusal> {
+    update_status_under(orch, id, status, actor, None, None, requested_at_ms).await
 }
 
 /// Close the issue as a duplicate of `owner_id`, an issue of its own project:
@@ -270,7 +285,17 @@ pub async fn close_as_duplicate(
     owner_id: &str,
     actor: ResolutionActor,
 ) -> Result<StatusUpdate, ResolutionRefusal> {
-    update_status_under(orch, id, "closed", actor, None, Some(owner_id)).await
+    let requested_at_ms = chrono::Utc::now().timestamp_millis();
+    update_status_under(
+        orch,
+        id,
+        "closed",
+        actor,
+        None,
+        Some(owner_id),
+        requested_at_ms,
+    )
+    .await
 }
 
 /// [`update_status`] resolving `id` to a terminal `status` under the issue's
@@ -286,7 +311,8 @@ pub(crate) async fn resolve_status_held(
     if !matches!(status, "merged" | "closed" | "done") {
         return Err(unsettable_status_refusal(status));
     }
-    update_status_under(orch, id, status, actor, Some(guard), None).await
+    let requested_at_ms = chrono::Utc::now().timestamp_millis();
+    update_status_under(orch, id, status, actor, Some(guard), None, requested_at_ms).await
 }
 
 async fn update_status_under(
@@ -296,6 +322,7 @@ async fn update_status_under(
     actor: ResolutionActor,
     held: Option<&crud::IssueResolutionGuard>,
     duplicate_of: Option<&str>,
+    requested_at_ms: i64,
 ) -> Result<StatusUpdate, ResolutionRefusal> {
     let is_terminal_state = matches!(status, "merged" | "closed" | "done");
 
@@ -345,6 +372,7 @@ async fn update_status_under(
                         StopFailure::Refuses,
                         response_run.as_deref(),
                         None,
+                        requested_at_ms,
                         guard,
                     )
                     .await?
@@ -363,12 +391,21 @@ async fn update_status_under(
                         StopFailure::Refuses,
                         response_run.as_deref(),
                         None,
+                        requested_at_ms,
                         &guard,
                     )
                     .await?
                 }
                 None => {
-                    resolve_terminal(orch, &owning_db, id, resolution, StopFailure::Refuses).await?
+                    resolve_terminal_requested_at(
+                        orch,
+                        &owning_db,
+                        id,
+                        resolution,
+                        StopFailure::Refuses,
+                        requested_at_ms,
+                    )
+                    .await?
                 }
             }
             .settled;
@@ -608,18 +645,24 @@ pub(crate) enum StopFailure {
 /// leaving an operator who tried to intervene with a session that refused to
 /// continue and runs that would not stop.
 ///
-/// The order is the substance:
+/// The order is the substance (`docs/state-machines.md`, "Terminal Resolution
+/// Settlement"):
 ///
-/// 1. Stop live jobs with the typed resolution cause, cascading to descendants
-///    and cancelling their executor work. Queued jobs are cancelled without
-///    starting them. Unlike an operator Stop, resolution is not resumable.
-/// 2. Resolve the issue row and close its sessions.
-/// 3. Drop the warm processes those sessions held, so their capacity frees.
-/// 4. Quit any in-flight turn-end review suite (CAIRN-2648).
-/// 5. Check the postcondition and settle anything that violates it.
-/// 6. Re-derive every job's projection, so each settles to the outcome it
-///    recorded (Complete or Failed) or to Cancelled — never Running, Pending,
-///    Idle, or Blocked on a resolved issue.
+/// 1. Census the live work, classifying each job by whether its work could
+///    still write.
+/// 2. Revoke every census job and its descendants in one write: turns,
+///    prompts, waits and sessions ended, the census archived `cancelled`, the
+///    runs' writes stopped. Unlike an operator Stop, this is not resumable.
+/// 3. End the processes of work that could still write. A failure here
+///    refuses a refusable resolution.
+/// 4. Record the resolution row, and tell readers.
+/// 5. End every other process: finished jobs' warm processes and the closed
+///    sessions'. Still under the guard; a failure is left to
+///    `resolution_cleanups`.
+/// 6. Quit in-flight turn-end review suites (CAIRN-2648), check the
+///    postcondition and settle anything that violates it, and re-derive every
+///    job's projection, so none rests Running, Pending, Idle, or Blocked on a
+///    resolved issue.
 ///
 /// Process and output settlement and the resolution announcement belong here.
 /// Branch retirement, archival, and dependent-execution release remain with
@@ -631,6 +674,28 @@ pub(crate) async fn resolve_terminal(
     resolution: Resolution,
     on_stop_failure: StopFailure,
 ) -> Result<SettlementReport, ResolutionRefusal> {
+    let requested_at_ms = chrono::Utc::now().timestamp_millis();
+    resolve_terminal_requested_at(
+        orch,
+        owning_db,
+        issue_id,
+        resolution,
+        on_stop_failure,
+        requested_at_ms,
+    )
+    .await
+}
+
+/// [`resolve_terminal`] asked for at `requested_at_ms`, the time of the fact
+/// that asked for it, which its `issue_resolution_settled` event records.
+pub(crate) async fn resolve_terminal_requested_at(
+    orch: &Orchestrator,
+    owning_db: &LocalDb,
+    issue_id: &str,
+    resolution: Resolution,
+    on_stop_failure: StopFailure,
+    requested_at_ms: i64,
+) -> Result<SettlementReport, ResolutionRefusal> {
     let response_run = crate::pr_data::actions::merge_response_run();
     resolve_terminal_preserving_run(
         orch,
@@ -639,6 +704,7 @@ pub(crate) async fn resolve_terminal(
         resolution,
         on_stop_failure,
         response_run.as_deref(),
+        requested_at_ms,
     )
     .await
 }
@@ -652,6 +718,7 @@ pub(crate) fn resolve_terminal_preserving_run<'a>(
     resolution: Resolution,
     on_stop_failure: StopFailure,
     response_run_id: Option<&'a str>,
+    requested_at_ms: i64,
 ) -> std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<SettlementReport, ResolutionRefusal>> + Send + 'a>,
 > {
@@ -666,6 +733,7 @@ pub(crate) fn resolve_terminal_preserving_run<'a>(
             on_stop_failure,
             response_run_id,
             None,
+            requested_at_ms,
             &guard,
         )
         .await
@@ -675,7 +743,9 @@ pub(crate) fn resolve_terminal_preserving_run<'a>(
 /// The caller may retain this guard through PR-specific cleanup as well. A
 /// generation check without the shared reopen hold cannot protect a census.
 /// `duplicate_of` names the owner a closure records
-/// ([`crud::resolve_recording`]).
+/// ([`crud::resolve_recording`]). `requested_at_ms` is when the fact that
+/// asked for the resolution happened, taken by the caller before it waited for
+/// the guard.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_terminal_locked<'a>(
     orch: &'a Orchestrator,
@@ -686,6 +756,7 @@ pub(crate) fn resolve_terminal_locked<'a>(
     on_stop_failure: StopFailure,
     response_run_id: Option<&'a str>,
     expected_generation: Option<i64>,
+    requested_at_ms: i64,
     guard: &'a crud::IssueResolutionGuard,
 ) -> std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<SettlementReport, ResolutionRefusal>> + Send + 'a>,
@@ -731,10 +802,15 @@ pub(crate) fn resolve_terminal_locked<'a>(
             .flatten()
             .unwrap_or_else(|| "cairn://".to_string());
         let mut report = SettlementReport::new(resolution);
-        let live_work = match settlement_step(issue_id, "live-work census", || {
-            live_work_for_issue(orch, issue_id)
-        })
-        .await
+        let mut steps = SettlementTimings::default();
+        let live_work = match steps
+            .time(
+                "census",
+                settlement_step(issue_id, "live-work census", || {
+                    live_work_for_issue(orch, issue_id)
+                }),
+            )
+            .await
         {
             Ok(live_work) => live_work,
             Err(error) => {
@@ -752,29 +828,38 @@ pub(crate) fn resolve_terminal_locked<'a>(
                 Vec::new()
             }
         };
-        report.resources.extend(
-            settlement_step(issue_id, "stop live jobs", || {
-                settle_live_jobs_with(orch, owning_db, &live_work, resolution, |orch, job_id| {
-                    crate::orchestrator::lifecycle::stop_job_for_resolution_preserving_run(
+        let before_row = steps
+            .time(
+                "end live work before the row",
+                settlement_step(issue_id, "end live work before the row", || {
+                    settle_live_work_before_row(
                         orch,
-                        job_id,
+                        owning_db,
+                        issue_id,
+                        &issue_uri,
+                        &live_work,
                         resolution,
                         response_run_id,
                     )
-                })
-            })
-            .await
-            .resources,
-        );
+                }),
+            )
+            .await;
+        report.resources.extend(before_row.pending);
         if report.has_pending() && on_stop_failure == StopFailure::Refuses {
             return Err(report.refusal());
         }
+        let in_flight_jobs = before_row.in_flight_jobs;
+        let live_jobs = live_work.len();
         report.settled = live_work;
 
-        if let Err(error) = settlement_step(issue_id, "release dev instances", || {
-            crate::execution::teardown::release_issue_dev_instances(orch, issue_id)
-        })
-        .await
+        if let Err(error) = steps
+            .time(
+                "release dev instances",
+                settlement_step(issue_id, "release dev instances", || {
+                    crate::execution::teardown::release_issue_dev_instances(orch, issue_id)
+                }),
+            )
+            .await
         {
             report.resources.extend(
                 SettlementReport::pending(
@@ -795,12 +880,14 @@ pub(crate) fn resolve_terminal_locked<'a>(
         // lock, and a write either finishes before this edge or is refused after
         // it. Only the row write sits inside the hold; stopping processes above and
         // teardown afterwards never do.
-        let revocation = match settlement_step(
-            issue_id,
-            "publication revocation store lock",
-            || revocation_store_lock(orch, owning_db, issue_id),
-        )
-        .await
+        let revocation = match steps
+            .time(
+                "publication revocation store lock",
+                settlement_step(issue_id, "publication revocation store lock", || {
+                    revocation_store_lock(orch, owning_db, issue_id)
+                }),
+            )
+            .await
         {
             Ok(revocation) => revocation,
             // Not recorded: an unordered resolution is the state this hold exists
@@ -820,17 +907,22 @@ pub(crate) fn resolve_terminal_locked<'a>(
             }
         };
         let device_id = orch.anon_device_manager.device_id();
-        let resolved = settlement_step(issue_id, "record resolution", || {
-            crud::resolve_recording(
-                owning_db,
-                &*orch.services.clock,
-                issue_id,
-                resolution,
-                duplicate_of,
-                &device_id,
+        let resolved = steps
+            .time(
+                "record resolution",
+                settlement_step(issue_id, "record resolution", || {
+                    crud::resolve_recording(
+                        owning_db,
+                        &*orch.services.clock,
+                        issue_id,
+                        resolution,
+                        duplicate_of,
+                        &device_id,
+                    )
+                }),
             )
-        })
-        .await;
+            .await;
+        let row_recorded_at_ms = chrono::Utc::now().timestamp_millis();
         drop(revocation);
         let crud::ResolveOutcome {
             closed_sessions,
@@ -855,6 +947,16 @@ pub(crate) fn resolve_terminal_locked<'a>(
             }
         };
 
+        // A reader of the issue sees the resolution as soon as its row reads
+        // it, not after the settlement below, which ends processes and
+        // settles projections.
+        if let Ok(Some(issue)) = crud::get(owning_db, issue_id).await {
+            let _ = orch.services.emitter.emit(
+                "db-change",
+                crate::notify::issue_db_change(&issue, "update"),
+            );
+        }
+        orch.invalidate_sidebar_active_issues();
         if !criteria_nudges.is_empty() {
             crate::orchestrator::wakes::metrics::nudge_all(orch, criteria_nudges);
         }
@@ -872,27 +974,45 @@ pub(crate) fn resolve_terminal_locked<'a>(
         {
             log::warn!("Could not settle pending measurements for {issue_uri}: {error}");
         }
+        // Everything left to end can no longer write: its job is cancelled,
+        // its session closed and its runs' writes stopped. Ending it still
+        // runs under the resolution guard, so a reopen waits for it; a failure
+        // is left to `resolution_cleanups`, enrolled in the row's write.
+        let mut teardown = before_row.teardown;
         for session in &closed_sessions {
-            let Some(run) = orch.process_state.find_process_by_session(session) else {
-                continue;
-            };
-            if response_run_id == Some(run.as_str())
-                || orch.resolution_responses.lock().unwrap().contains_key(&run)
-            {
-                continue;
+            if let Some(run) = orch.process_state.find_process_by_session(session) {
+                if response_run_id != Some(run.as_str())
+                    && !orch.resolution_responses.lock().unwrap().contains_key(&run)
+                    && !teardown.contains(&run)
+                {
+                    teardown.push(run);
+                }
             }
-            if let Err(error) =
-                crate::orchestrator::lifecycle::finish_resolution_run(orch, &run, resolution)
-            {
-                report.resources.extend(
-                    SettlementReport::pending(
-                        issue_uri.clone(),
-                        resolution,
-                        format!("Process cleanup pending for run {run}: {error}"),
-                    )
-                    .resources,
-                );
-            }
+        }
+        let failures = steps
+            .time(
+                "end finished work after the row",
+                settlement_step(issue_id, "end finished work after the row", || {
+                    end_runs_off_the_runtime(orch, teardown, resolution)
+                }),
+            )
+            .await;
+        for (run, error) in failures {
+            report.resources.extend(
+                SettlementReport::pending(
+                    issue_uri.clone(),
+                    resolution,
+                    format!("Process cleanup pending for run {run}: {error}"),
+                )
+                .resources,
+            );
+        }
+        for job in &before_row.archived {
+            report.resources.push(SettlementResource {
+                uri: settlement_uri_for_job(owning_db, job).await,
+                outcome: SettlementOutcome::Cancelled,
+                diagnostic: None,
+            });
         }
 
         // The issue is resolved — quit any in-flight turn-end review suite so it does
@@ -953,10 +1073,14 @@ pub(crate) fn resolve_terminal_locked<'a>(
             .await,
         );
 
-        settlement_step(issue_id, "job projection", || {
-            settle_job_projection_for_issue(orch, owning_db, issue_id)
-        })
-        .await;
+        steps
+            .time(
+                "job projection",
+                settlement_step(issue_id, "job projection", || {
+                    settle_job_projection_for_issue(orch, owning_db, issue_id)
+                }),
+            )
+            .await;
 
         // A profile generation on the issue ends with it, keeping its draft only
         // if verification already passed it.
@@ -971,12 +1095,16 @@ pub(crate) fn resolve_terminal_locked<'a>(
         }
 
         report.resources.extend(
-            settlement_step(issue_id, "issue resources", || {
-                crate::execution::teardown::settle_issue_resources(
-                    orch, owning_db, issue_id, resolution,
+            steps
+                .time(
+                    "issue resources",
+                    settlement_step(issue_id, "issue resources", || {
+                        crate::execution::teardown::settle_issue_resources(
+                            orch, owning_db, issue_id, resolution,
+                        )
+                    }),
                 )
-            })
-            .await,
+                .await,
         );
         if became_terminal {
             announce_resolution(orch, owning_db, issue_id, &report).await;
@@ -995,7 +1123,252 @@ pub(crate) fn resolve_terminal_locked<'a>(
         }
         orch.notify_tenet_evidence();
 
+        record_resolution_settled(
+            orch,
+            issue_id,
+            resolution,
+            ResolutionLatency {
+                requested_at_ms,
+                row_recorded_at_ms,
+                live_jobs,
+                in_flight_jobs,
+            },
+            steps,
+        );
         Ok(report)
+    })
+}
+
+/// Each timed phase of one resolution's settlement, for the
+/// `issue_resolution_settled` runner event.
+#[derive(Default)]
+struct SettlementTimings {
+    steps: Vec<(&'static str, u64)>,
+}
+
+impl SettlementTimings {
+    async fn time<T>(
+        &mut self,
+        step: &'static str,
+        work: impl std::future::Future<Output = T>,
+    ) -> T {
+        let started = std::time::Instant::now();
+        let output = work.await;
+        self.steps
+            .push((step, started.elapsed().as_millis() as u64));
+        output
+    }
+}
+
+/// When and over how much one resolution recorded its row.
+struct ResolutionLatency {
+    requested_at_ms: i64,
+    row_recorded_at_ms: i64,
+    live_jobs: usize,
+    in_flight_jobs: usize,
+}
+
+/// Record one `issue_resolution_settled` runner event, so the latency from
+/// the fact that asked for a resolution to its row, and from the row to the
+/// end of its settlement, is a query rather than a log search.
+fn record_resolution_settled(
+    orch: &Orchestrator,
+    issue_id: &str,
+    resolution: Resolution,
+    latency: ResolutionLatency,
+    timings: SettlementTimings,
+) {
+    use crate::fleet::runner_events::{RunnerEvent, RunnerEventKind};
+    let steps: Vec<serde_json::Value> = timings
+        .steps
+        .iter()
+        .map(|(step, ms)| serde_json::json!({"step": step, "ms": ms}))
+        .collect();
+    orch.fleet.runner_events().record(
+        RunnerEvent::new(RunnerEventKind::IssueResolutionSettled).detail(serde_json::json!({
+            "issue_id": issue_id,
+            "resolution": resolution.status(),
+            "requested_at_ms": latency.requested_at_ms,
+            "row_recorded_at_ms": latency.row_recorded_at_ms,
+            "settled_at_ms": chrono::Utc::now().timestamp_millis(),
+            "live_jobs": latency.live_jobs,
+            "in_flight_jobs": latency.in_flight_jobs,
+            "steps": steps,
+        })),
+    );
+}
+
+/// What ending an issue's live work before its row leaves for the rest of
+/// the settlement.
+#[derive(Default)]
+struct BeforeRow {
+    /// What could not be settled; any entry refuses a resolution that can
+    /// still be refused.
+    pending: Vec<SettlementResource>,
+    /// Runs of work that can no longer write, ended after the row.
+    teardown: Vec<String>,
+    /// Census jobs verified `cancelled`.
+    archived: Vec<String>,
+    /// Distinct jobs whose processes ended before the row: the work the row
+    /// actually waited on.
+    in_flight_jobs: usize,
+}
+
+/// Steps 4 and 5 of the cascade: revoke every census job in one write, then
+/// end only the processes whose work could still write. Everything else the
+/// revocation found is returned as `teardown`, for after the row.
+async fn settle_live_work_before_row(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    issue_id: &str,
+    issue_uri: &str,
+    live_work: &[LiveJob],
+    resolution: Resolution,
+    response_run_id: Option<&str>,
+) -> BeforeRow {
+    use crate::orchestrator::lifecycle::{
+        retain_resolution_responses, revoke_for_resolution, settle_revoked_calls, RevokeRoots,
+    };
+    let mut outcome = BeforeRow::default();
+    if live_work.is_empty() {
+        return outcome;
+    }
+    let roots: Vec<String> = live_work.iter().map(|job| job.id.clone()).collect();
+    let revocation = match settlement_step(issue_id, "revoke live work", || {
+        revoke_for_resolution(
+            orch,
+            db,
+            &roots,
+            RevokeRoots::Archive,
+            resolution,
+            response_run_id,
+        )
+    })
+    .await
+    {
+        Ok(revocation) => revocation,
+        Err(error) => {
+            outcome.pending.push(SettlementResource {
+                uri: issue_uri.to_string(),
+                outcome: SettlementOutcome::CleanupPending,
+                diagnostic: Some(format!("Live work could not be revoked: {error}")),
+            });
+            return outcome;
+        }
+    };
+    for job in live_work {
+        if revocation.not_cancelled.contains(&job.id) {
+            outcome.pending.push(SettlementResource {
+                uri: settlement_uri_for_job(db, &job.id).await,
+                outcome: SettlementOutcome::CleanupPending,
+                diagnostic: Some(format!("{} did not reach a cancelled state", job.name)),
+            });
+        } else {
+            outcome.archived.push(job.id.clone());
+        }
+    }
+
+    let mut ending = Vec::new();
+    let mut in_flight_jobs: Vec<String> = Vec::new();
+    let response_run = response_run_id.map(str::to_string);
+    let settled = {
+        let orch = orch.clone();
+        let revocation = revocation.clone();
+        tokio::task::spawn_blocking(move || {
+            let errors =
+                settle_revoked_calls(&orch, &revocation, resolution, response_run.as_deref());
+            let runs = retain_resolution_responses(
+                &orch,
+                &revocation,
+                resolution,
+                response_run.as_deref(),
+            );
+            (errors, runs)
+        })
+        .await
+    };
+    let (call_errors, runs) = match settled {
+        Ok(settled) => settled,
+        Err(error) => (
+            vec![format!("call settlement panicked: {error}")],
+            Vec::new(),
+        ),
+    };
+    for error in call_errors {
+        outcome.pending.push(SettlementResource {
+            uri: issue_uri.to_string(),
+            outcome: SettlementOutcome::CleanupPending,
+            diagnostic: Some(error),
+        });
+    }
+    // In flight by the facts the revocation read before it cancelled
+    // anything, or by a registered process still serving a turn. The census's
+    // own classification is older than the revocation, so it does not decide.
+    for revoked in runs {
+        let busy = orch
+            .process_state
+            .get_occupancy(&revoked.run)
+            .is_some_and(|occupancy| {
+                !matches!(occupancy, crate::agent_process::process::RunOccupancy::Idle)
+            });
+        if revoked.in_flight || busy {
+            if !in_flight_jobs.contains(&revoked.job) {
+                in_flight_jobs.push(revoked.job.clone());
+            }
+            ending.push(revoked.run);
+        } else {
+            outcome.teardown.push(revoked.run);
+        }
+    }
+    outcome.in_flight_jobs = in_flight_jobs.len();
+    let failures = settlement_step(issue_id, "end in-flight runs", || {
+        end_runs_off_the_runtime(orch, ending, resolution)
+    })
+    .await;
+    for (run, error) in failures {
+        let job = revocation
+            .runs
+            .iter()
+            .find(|revoked| revoked.run == run)
+            .map(|revoked| revoked.job.clone());
+        let uri = match &job {
+            Some(job) => settlement_uri_for_job(db, job).await,
+            None => issue_uri.to_string(),
+        };
+        let name = job
+            .and_then(|job| live_work.iter().find(|live| live.id == job))
+            .map_or("agent work", |live| live.name.as_str());
+        outcome.pending.push(SettlementResource {
+            uri,
+            outcome: SettlementOutcome::CleanupPending,
+            diagnostic: Some(format!("{name} could not be stopped: {error}")),
+        });
+    }
+    outcome
+}
+
+/// [`crate::orchestrator::lifecycle::end_resolution_runs`] on a blocking
+/// thread: each end waits on a child's exit and finalizes its run through
+/// synchronous database calls, which must not hold an async worker.
+async fn end_runs_off_the_runtime(
+    orch: &Orchestrator,
+    runs: Vec<String>,
+    resolution: Resolution,
+) -> Vec<(String, String)> {
+    if runs.is_empty() {
+        return Vec::new();
+    }
+    let orch = orch.clone();
+    let pending = runs.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::orchestrator::lifecycle::end_resolution_runs(&orch, &runs, resolution)
+    })
+    .await
+    .unwrap_or_else(|error| {
+        pending
+            .into_iter()
+            .map(|run| (run, format!("process end panicked: {error}")))
+            .collect()
     })
 }
 
@@ -1393,28 +1766,8 @@ async fn open_merge_request_for_issue(
         .map_err(|e| format!("Failed to check for an open merge request: {e}"))
 }
 
-/// Stop everything still live on an issue heading into a terminal state.
-///
-/// Started work goes through the canonical terminal resolution stop
-/// ([`crate::orchestrator::lifecycle::stop_job_for_resolution`]), which closes
-/// sessions, cancels turns and executor work, and cascades to descendants with
-/// the typed issue-resolution cause. Work that never started (a
-/// `pending`/`blocked` DAG entry) is cancelled without starting it, retaining
-/// its transcript.
-///
-/// This fails closed. Any job that cannot be stopped — a stop that errors, a
-/// cancel transaction that fails, or a queued row that did not actually reach
-/// `cancelled` — refuses the resolution, so a transient storage or interrupt
-/// failure can never leave live work running against a closed issue. Both steps
-/// are idempotent (stopping a stopped job and cancelling a cancelled one are
-/// no-ops), so the caller can simply send the same write again.
-///
-/// Archival is verified by re-reading every row. The cancelled state revokes
-/// resumption authority independently of process-exit reconciliation.
-///
-/// Every archived job's sessions close with `resolution`'s reason, the jobs of
-/// dependent issues included: the resolution is what ended their work, and the
-/// reason is what tells the operator that reopening the issue picks it back up.
+/// The part of the cascade that precedes the row, alone: revoke `live_work`
+/// and end what could still write. Refuses when any of it is left pending.
 #[cfg(test)]
 async fn stop_live_work(
     orch: &Orchestrator,
@@ -1422,90 +1775,19 @@ async fn stop_live_work(
     live_work: &[LiveJob],
     resolution: Resolution,
 ) -> Result<(), ResolutionRefusal> {
-    stop_live_work_with(orch, issue_id, live_work, resolution, |orch, job_id| {
-        crate::orchestrator::lifecycle::stop_job_for_resolution(orch, job_id, resolution)
-    })
-    .await
-}
-
-#[cfg(test)]
-async fn stop_live_work_with(
-    orch: &Orchestrator,
-    issue_id: &str,
-    live_work: &[LiveJob],
-    resolution: Resolution,
-    stop_started: impl Fn(&Orchestrator, &str) -> Result<(), String>,
-) -> Result<(), ResolutionRefusal> {
     let db = crud::owning_db_for_issue(&orch.db, issue_id)
         .await
         .map_err(|error| ResolutionRefusal::Rejected(error.to_string()))?;
-    let report = settle_live_jobs_with(orch, &db, live_work, resolution, stop_started).await;
+    let before =
+        settle_live_work_before_row(orch, &db, issue_id, "cairn://", live_work, resolution, None)
+            .await;
+    let mut report = SettlementReport::new(resolution);
+    report.resources = before.pending;
     if report.has_pending() {
         Err(report.refusal())
     } else {
         Ok(())
     }
-}
-
-async fn settle_live_jobs_with(
-    orch: &Orchestrator,
-    db: &LocalDb,
-    live_work: &[LiveJob],
-    resolution: Resolution,
-    stop_started: impl Fn(&Orchestrator, &str) -> Result<(), String>,
-) -> SettlementReport {
-    let mut report = SettlementReport::new(resolution);
-    for job in live_work {
-        let uri = settlement_uri_for_job(db, &job.id).await;
-        let stopped = if job.is_started() {
-            stop_started(orch, &job.id)
-        } else {
-            Ok(())
-        };
-        if let Err(error) = stopped {
-            report.resources.push(SettlementResource {
-                uri,
-                outcome: SettlementOutcome::CleanupPending,
-                diagnostic: Some(format!("{} could not be stopped: {error}", job.name)),
-            });
-            continue;
-        }
-        let now = chrono::Utc::now().timestamp();
-        let job_id = job.id.clone();
-        let cancelled = db
-            .write(|conn| {
-                let job_id = job_id.clone();
-                Box::pin(async move {
-                    crate::execution::advancement::cancel_job_conn(
-                        conn,
-                        &job_id,
-                        now,
-                        resolution.into(),
-                    )
-                    .await
-                })
-            })
-            .await;
-        let diagnostic = match cancelled {
-            Err(error) => Some(format!("{} could not be cancelled: {error}", job.name)),
-            Ok(()) if !job_is_cancelled(db, &job.id).await => {
-                Some(format!("{} did not reach a cancelled state", job.name))
-            }
-            Ok(()) => None,
-        };
-        report.resources.push(SettlementResource {
-            uri,
-            outcome: if diagnostic.is_some() {
-                SettlementOutcome::CleanupPending
-            } else {
-                // The lifecycle resolution stop must verify its process work;
-                // the cancelled row is only the non-resumption boundary.
-                SettlementOutcome::Cancelled
-            },
-            diagnostic,
-        });
-    }
-    report
 }
 
 pub(crate) async fn settlement_uri_for_job(db: &LocalDb, job_id: &str) -> String {
@@ -1549,29 +1831,6 @@ fn unsettable_status_refusal(status: &str) -> ResolutionRefusal {
     ))
 }
 
-/// Whether a job row now reads `cancelled`. A missing row answers `false`: the
-/// cancel had nothing to move, which is exactly the case the caller must catch.
-async fn job_is_cancelled(db: &LocalDb, job_id: &str) -> bool {
-    let job_id = job_id.to_string();
-    db.read(|conn| {
-        let job_id = job_id.clone();
-        Box::pin(async move {
-            let mut rows = conn
-                .query(
-                    "SELECT status FROM jobs WHERE id = ?1",
-                    params![job_id.as_str()],
-                )
-                .await?;
-            match rows.next().await? {
-                Some(row) => Ok(row.text(0)? == "cancelled"),
-                None => Ok(false),
-            }
-        })
-    })
-    .await
-    .unwrap_or(false)
-}
-
 /// The work still live on `issue_id`: its own non-terminal jobs plus jobs of
 /// other issues based on its branch (reviewers, follow-ups). An empty vec means
 /// resolving the issue strands nothing.
@@ -1597,13 +1856,39 @@ pub async fn live_work_for_issue(
     let issue_id = issue_id.to_string();
     let retained_runs =
         serde_json::to_string(&orch.process_state.run_ids()).map_err(|error| error.to_string())?;
+    let sql = live_work_census_sql();
     owning_db
         .read(|conn| {
             let issue_id = issue_id.clone();
             let retained_runs = retained_runs.clone();
+            let sql = sql.clone();
             Box::pin(async move {
                 let mut rows = conn
-                    .query(
+                    .query(&sql, params![issue_id.as_str(), retained_runs.as_str()])
+                    .await?;
+                let mut live_work = Vec::new();
+                while let Some(row) = rows.next().await? {
+                    live_work.push(LiveJob {
+                        id: row.text(0)?,
+                        name: row.text(1)?,
+                        status: row.text(2)?,
+                        holds_process: row.i64(3)? != 0,
+                        from_dependent_issue: row.i64(4)? == 1,
+                    });
+                }
+                Ok(live_work)
+            })
+        })
+        .await
+        .map_err(|e| format!("Failed to check live work for issue: {e}"))
+}
+
+/// [`live_work_for_issue`]'s census, binding the issue as `?1` and the runs
+/// this host retains as `?2`. Whether a job's work could still write is not
+/// decided here: the resolution's revocation reads it in the transaction that
+/// cancels the work, after anything that lands between the two.
+fn live_work_census_sql() -> String {
+    String::from(
                         "WITH RECURSIVE related(id) AS (
                             SELECT j.id FROM jobs j WHERE j.issue_id = ?1 OR (
                                 j.issue_id IS NOT NULL AND EXISTS (
@@ -1629,34 +1914,20 @@ pub async fn live_work_for_issue(
                          FROM census j
                          WHERE j.status NOT IN ('complete', 'failed', 'cancelled') OR has_process_work
                          ORDER BY from_dependent, j.created_at",
-                        params![issue_id.as_str(), retained_runs.as_str()],
-                    )
-                    .await?;
-                let mut live_work = Vec::new();
-                while let Some(row) = rows.next().await? {
-                    live_work.push(LiveJob {
-                        id: row.text(0)?,
-                        name: row.text(1)?,
-                        status: row.text(2)?,
-                        holds_process: row.i64(3)? != 0,
-                        from_dependent_issue: row.i64(4)? == 1,
-                    });
-                }
-                Ok(live_work)
-            })
-        })
-        .await
-        .map_err(|e| format!("Failed to check live work for issue: {e}"))
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::DbState;
+    use crate::issues::resolution_tests::{self as fixture, OnTerm};
+    use crate::orchestrator::lifecycle::resolution_kill_gate;
     use crate::orchestrator::OrchestratorBuilder;
     use crate::services::testing::TestServicesBuilder;
     use crate::storage::SearchIndex;
     use std::sync::Arc;
+    use std::time::Duration;
 
     /// An orchestrator over a migrated database with one project, one issue, and
     /// one queued job on it.
@@ -2194,41 +2465,308 @@ mod tests {
         assert!(!job("pending", false).is_started());
     }
 
-    #[tokio::test]
-    async fn a_started_job_is_not_archived_when_its_stop_fails() {
-        let orch = orch_with_queued_job().await;
+    fn resolve_in_background(
+        orch: &Orchestrator,
+        resolution: Resolution,
+    ) -> tokio::task::JoinHandle<Result<SettlementReport, String>> {
+        let resolver = orch.clone();
+        cairn_common::task::spawn(async move {
+            let db = resolver.db.local.clone();
+            resolve_terminal(&resolver, &db, "issue-1", resolution, StopFailure::Refuses)
+                .await
+                .map_err(|refusal| refusal.to_string())
+        })
+    }
+
+    async fn issue_status(orch: &Orchestrator) -> Option<String> {
+        orch.db
+            .local
+            .query_opt_text("SELECT status FROM issues WHERE id = 'issue-1'", ())
+            .await
+            .unwrap()
+    }
+
+    /// One job, `job`, with a running turn `t-{job}` in a busy process on run
+    /// `r-{job}`. Each test names its own job: the kill gate is keyed by run.
+    async fn running_job(job: &str) -> fixture::FanOut {
+        let sql = format!(
+            "{}\n{}\n
+             INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason, created_at, started_at, updated_at)
+              VALUES('t-{job}', 's-{job}', 'r-{job}', '{job}', 1, 'running', 'initial', 1, 1, 1);
+             UPDATE jobs SET current_turn_id = 't-{job}', current_session_id = 's-{job}' WHERE id = '{job}';",
+            fixture::BASE_SQL,
+            fixture::job_sql(job, None, "running", 1),
+        );
+        let orch = fixture::orchestrator_over(&format!("{job}.db"), &sql).await;
+        let run = format!("r-{job}");
+        let pid = fixture::register(
+            &orch,
+            &run,
+            &format!("s-{job}"),
+            job,
+            Some(&format!("t-{job}")),
+            OnTerm::Exit,
+        );
+        fixture::FanOut::new(orch, vec![run], vec![pid])
+    }
+
+    /// The row does not wait for finished work: with every process's end
+    /// held, the issue still reads resolved, and the processes end after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_resolution_of_150_finished_jobs_records_its_row_before_any_teardown() {
+        let fan_out = fixture::finished_fan_out("row-first", 150, OnTerm::Exit).await;
+        let orch = fan_out.orch.clone();
+        let gate = resolution_kill_gate::hold(fan_out.runs.clone());
+        let resolving = resolve_in_background(&orch, Resolution::Done);
+        assert!(
+            fixture::wait_for_issue_status(&orch, "done", Duration::from_secs(5)).await,
+            "the row records within 5 s while every process's end is held"
+        );
+        assert_eq!(fan_out.registered(), 151, "no process ended before the row");
+        gate.release();
+        let report = resolving.await.unwrap().unwrap();
+        assert!(!report.has_pending(), "{report}");
+        assert_eq!(fan_out.registered(), 0, "every process ended after the row");
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt(
+                    "SELECT COUNT(*) FROM sessions WHERE status = 'open'",
+                    (),
+                    |row| row.i64(0)
+                )
+                .await
+                .unwrap(),
+            Some(0)
+        );
+    }
+
+    /// Work that could still write ends before the row: while its process's
+    /// end is held, nothing is recorded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_running_job_is_stopped_before_the_row() {
+        let fan_out = running_job("running-before-row").await;
+        let orch = fan_out.orch.clone();
+        let gate = resolution_kill_gate::hold(fan_out.runs.clone());
+        let resolving = resolve_in_background(&orch, Resolution::Closed);
+        assert!(gate.wait_reached(1, Duration::from_secs(30)));
+        assert_eq!(
+            issue_status(&orch).await.as_deref(),
+            Some("active"),
+            "nothing records while a running job's process is still ending"
+        );
+        gate.release();
+        resolving.await.unwrap().unwrap();
+        assert_eq!(fan_out.registered(), 0);
+        assert_eq!(issue_status(&orch).await.as_deref(), Some("closed"));
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt_text(
+                    "SELECT state FROM turns WHERE id = 't-running-before-row'",
+                    (),
+                )
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("cancelled")
+        );
+    }
+
+    /// A running job whose process cannot be ended refuses the resolution.
+    /// The revocation before it has committed: the job reads `cancelled` and
+    /// its session closed, so nothing can start or write while the issue stays
+    /// open, and sending the same resolution again ends the process and
+    /// records it. (The failure is injected where `finish_resolution_run`
+    /// answers; a child that cannot be ended no longer exists on Unix now that
+    /// its SIGKILL is reaped.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_in_flight_stop_failure_leaves_the_issue_unresolved_and_a_retry_resolves_it() {
+        let fan_out = running_job("running-stop-fails").await;
+        let orch = fan_out.orch.clone();
+        let gate = resolution_kill_gate::hold(fan_out.runs.clone());
+        gate.fail("process exit not confirmed");
+        resolve_in_background(&orch, Resolution::Closed)
+            .await
+            .unwrap()
+            .expect_err("a process that may still write refuses the resolution");
+        assert_eq!(issue_status(&orch).await.as_deref(), Some("active"));
+        let db = &orch.db.local;
+        assert_eq!(
+            db.query_opt_text(
+                "SELECT status FROM jobs WHERE id = 'running-stop-fails'",
+                ()
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some("cancelled")
+        );
+        assert_eq!(
+            db.query_opt_text(
+                "SELECT status FROM sessions WHERE id = 's-running-stop-fails'",
+                ()
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some("closed")
+        );
+        assert_eq!(fan_out.registered(), 1, "the process is still registered");
+
+        let retry = resolution_kill_gate::hold(fan_out.runs.clone());
+        retry.release();
+        resolve_in_background(&orch, Resolution::Closed)
+            .await
+            .unwrap()
+            .expect("the retry ends the process and records the resolution");
+        assert_eq!(issue_status(&orch).await.as_deref(), Some("closed"));
+        assert_eq!(fan_out.registered(), 0);
+    }
+
+    /// Work that arrives between the census and the revocation is classified
+    /// by the revocation's own facts: a delivery into a warm idle process (a
+    /// pending turn) and a launch not yet registered (a `starting` run) both
+    /// end before the row, not after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn work_admitted_after_the_census_is_ended_before_the_row() {
+        let sql = format!(
+            "{}\n{}\n{}\n
+             UPDATE runs SET status = 'starting' WHERE id = 'r-late-launch';",
+            fixture::BASE_SQL,
+            fixture::job_sql("late-delivery", None, "complete", 1),
+            fixture::job_sql("late-launch", None, "pending", 2),
+        );
+        let orch = fixture::orchestrator_over("late-work.db", &sql).await;
+        let pid = fixture::register(
+            &orch,
+            "r-late-delivery",
+            "s-late-delivery",
+            "late-delivery",
+            None,
+            OnTerm::Exit,
+        );
+        let runs = vec!["r-late-delivery".to_string(), "r-late-launch".to_string()];
+        let _fan_out = fixture::FanOut::new(orch.clone(), runs.clone(), vec![pid]);
+        // The census runs first, while neither job has work in flight.
         orch.db
             .local
             .execute(
-                "INSERT INTO jobs(id, project_id, issue_id, node_name, status, created_at, updated_at)
-                 VALUES('job-running', 'p-1', 'issue-1', 'builder', 'running', 2, 2)",
+                "UPDATE runs SET status = 'live' WHERE id = 'r-late-launch'",
                 (),
             )
             .await
             .unwrap();
-        let running = LiveJob {
-            id: "job-running".into(),
-            name: "builder".into(),
-            status: "running".into(),
-            holds_process: true,
-            from_dependent_issue: false,
-        };
+        let census = live_work_for_issue(&orch, "issue-1").await.unwrap();
+        assert_eq!(census.len(), 2, "{census:?}");
+        // Then a delivery and a launch land.
+        orch.db
+            .local
+            .execute_script(
+                "INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason, created_at, updated_at)
+                  VALUES('t-late', 's-late-delivery', 'r-late-delivery', 'late-delivery', 2, 'pending', 'follow_up', 3, 3);
+                 UPDATE runs SET status = 'starting' WHERE id = 'r-late-launch';",
+            )
+            .await
+            .unwrap();
+        let gate = resolution_kill_gate::hold(runs);
+        gate.fail("held for the test");
+        let before = settle_live_work_before_row(
+            &orch,
+            &orch.db.local,
+            "issue-1",
+            "cairn://p/proj/1",
+            &census,
+            Resolution::Done,
+            None,
+        )
+        .await;
+        assert!(before.teardown.is_empty(), "{:?}", before.teardown);
+        assert_eq!(before.pending.len(), 2, "{:?}", before.pending);
+        assert_eq!(
+            before.in_flight_jobs, 2,
+            "the event counts what the row waited on"
+        );
+    }
 
-        stop_live_work_with(&orch, "issue-1", &[running], Resolution::Closed, |_, _| {
-            Err("interrupt unavailable".into())
+    /// A direct status patch's latency counts from the call, including the
+    /// time it waited for the resolution guard.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_direct_resolution_times_its_latency_from_the_call() {
+        let orch = orch_with_queued_job().await;
+        let db = orch.db.local.clone();
+        let held = crud::lock_resolution(&db, "issue-1").await;
+        let called_at = chrono::Utc::now().timestamp_millis();
+        let resolver = orch.clone();
+        let resolving = cairn_common::task::spawn(async move {
+            update_status(&resolver, "issue-1", "closed", ResolutionActor::User).await
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(held);
+        resolving.await.unwrap().unwrap();
+        let settled = fixture::settled_event(&orch, "issue-1", Duration::from_secs(5))
+            .await
+            .expect("the settlement records its event");
+        let requested = settled["requested_at_ms"].as_i64().unwrap();
+        let row = settled["row_recorded_at_ms"].as_i64().unwrap();
+        assert!(
+            requested >= called_at && requested < called_at + 300,
+            "{settled}"
+        );
+        assert!(row - requested >= 300, "the guard wait counts: {settled}");
+    }
+
+    /// The ending of finished work after the row still holds the resolution
+    /// guard, so a reopen cannot interleave with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_reopen_waits_for_the_post_row_teardown() {
+        let fan_out = fixture::finished_fan_out("reopen-waits", 1, OnTerm::Exit).await;
+        let orch = fan_out.orch.clone();
+        let gate = resolution_kill_gate::hold(fan_out.runs.clone());
+        let resolving = resolve_in_background(&orch, Resolution::Done);
+        assert!(fixture::wait_for_issue_status(&orch, "done", Duration::from_secs(30)).await);
+        assert!(gate.wait_reached(1, Duration::from_secs(30)));
+        let db = orch.db.local.clone();
+        let reopen = crud::unresolve(&db, &*orch.services.clock, "issue-1");
+        tokio::pin!(reopen);
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(reopen.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
         })
-        .await
-        .expect_err("failed process interruption refuses terminal resolution");
+        .await;
+        gate.release();
+        resolving.await.unwrap().unwrap();
+        assert_eq!(fan_out.registered(), 0);
+        reopen.await.unwrap();
+        assert_ne!(issue_status(&orch).await.as_deref(), Some("done"));
+    }
 
+    /// A finished job's process that cannot be ended after the row leaves the
+    /// issue resolved, reports the cleanup pending, and keeps the issue's
+    /// `resolution_cleanups` enrolment for the retry.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_teardown_after_the_row_is_left_to_resolution_cleanups() {
+        let fan_out = fixture::finished_fan_out("cleanup-left", 1, OnTerm::Exit).await;
+        let orch = fan_out.orch.clone();
+        let gate = resolution_kill_gate::hold(fan_out.runs.clone());
+        gate.fail("process exit not confirmed");
+        let report = resolve_in_background(&orch, Resolution::Done)
+            .await
+            .unwrap()
+            .expect("a finished job's failed teardown does not refuse");
+        assert!(report.has_pending(), "{report}");
+        assert_eq!(issue_status(&orch).await.as_deref(), Some("done"));
         assert_eq!(
             orch.db
                 .local
-                .query_opt_text("SELECT status FROM jobs WHERE id = 'job-running'", ())
+                .query_opt(
+                    "SELECT COUNT(*) FROM resolution_cleanups WHERE kind = 'issue' AND subject_id = 'issue-1'",
+                    (),
+                    |row| row.i64(0)
+                )
                 .await
-                .unwrap()
-                .as_deref(),
-            Some("running"),
-            "a process that may still be running keeps a live job row"
+                .unwrap(),
+            Some(1)
         );
     }
 
@@ -2290,6 +2828,7 @@ mod tests {
             StopFailure::Escalates,
             None,
             Some(0),
+            0,
             &hold,
         )
         .await
@@ -2320,6 +2859,7 @@ mod tests {
             StopFailure::Escalates,
             None,
             Some(0),
+            0,
             &hold,
         )
         .await

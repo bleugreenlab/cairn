@@ -89,12 +89,18 @@ pub(crate) use stop::finish_resolution_response;
 pub(crate) use stop::park_owned_turn;
 #[cfg(test)]
 pub(crate) use stop::park_queue_boundary;
+#[cfg(test)]
+pub(crate) use stop::resolution_kill_gate;
 pub(crate) use stop::suspend_owned_run_after_handoff_then;
 pub(crate) use stop::{
     end_processes_of_cancelled_jobs, finalize_job_terminals, find_descendant_job_ids,
     kill_session_with_reason_launch_locked, settle_live_turn,
     stop_session_with_confirmed_call_settlement, TurnSettlement, OPERATOR_COMPACT_EXIT_REASON,
     PROVIDER_SILENCE_RECOVERY_EXIT_REASON, WATCHDOG_ARM_FAILED_EXIT_REASON,
+};
+pub(crate) use stop::{
+    end_resolution_runs, retain_resolution_responses, revoke_for_resolution, settle_revoked_calls,
+    RevokeRoots,
 };
 pub use stop::{
     finish_resolution_run, interrupt_turn_for_message, kill_session, kill_session_with_reason,

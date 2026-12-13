@@ -1346,123 +1346,371 @@ pub fn stop_job_for_resolution(
     stop_job_for_resolution_preserving_run(orch, job_id, resolution, None)
 }
 
+/// The resolution an exit reason written by [`resolution_exit_reason`] names.
+pub(crate) fn resolution_for_exit_reason(
+    exit_reason: &str,
+) -> Option<crate::transitions::Resolution> {
+    match exit_reason {
+        "issue_merged" => Some(crate::transitions::Resolution::Merged),
+        "issue_closed" => Some(crate::transitions::Resolution::Closed),
+        "issue_done" => Some(crate::transitions::Resolution::Done),
+        _ => None,
+    }
+}
+
 /// Settle resolution without cutting off the run delivering its own merge result.
 /// The caller must invoke `finish_resolution_run` after its response handoff.
 /// Cancellation authority is revoked immediately even for that preserved run.
+///
+/// The single-job composition of [`revoke_for_resolution`], the settlement of
+/// the revoked turns' calls, and [`end_resolution_runs`]; an issue's terminal
+/// resolution runs the same three over its whole census instead.
 pub fn stop_job_for_resolution_preserving_run(
     orch: &Orchestrator,
     job_id: &str,
     resolution: crate::transitions::Resolution,
     response_run_id: Option<&str>,
 ) -> Result<(), String> {
-    let reason = resolution_exit_reason(resolution);
-    let (jobs, turns, runs) = run_db_blocking({
+    let revocation = run_db_blocking({
         let orch = orch.clone();
         let job_id = job_id.to_string();
+        let response_run_id = response_run_id.map(str::to_string);
         move || async move {
             let db = crate::execution::routing::owning_db_for_job(&orch.db, &job_id)
                 .await
                 .map_err(|error| error.to_string())?;
-            let process_state = orch.process_state.clone();
-            let (jobs, turns, runs, forwards) = db.write(|conn| {
-                let job_id = job_id.clone();
-                let process_state = process_state.clone();
-                Box::pin(async move {
-                    let mut jobs = find_descendant_job_ids(conn, &job_id).await?;
-                    jobs.push(job_id);
-                    let mut turns = Vec::new();
-                    let mut runs = Vec::new();
-                    let mut forwards = crate::mcp::handlers::planning::MootedForwards::default();
-                    let now = chrono::Utc::now().timestamp();
-                    for job in &jobs {
-                        let mut rows = conn.query(
-                            "SELECT id, run_id FROM turns WHERE job_id = ?1 AND (state = 'running' OR (state = 'cancelled' AND end_reason = ?2))",
-                            (job.as_str(), reason),
-                        ).await?;
-                        while let Some(row) = rows.next().await? {
-                            if let Some(run) = row.opt_text(1)? {
-                                turns.push((row.text(0)?, run));
-                            }
-                        }
-                        drop(rows);
-                        let mut rows = conn.query(
-                            "SELECT id FROM runs WHERE job_id = ?1 AND status IN ('starting', 'live')",
-                            (job.as_str(),),
-                        ).await?;
-                        while let Some(row) = rows.next().await? { runs.push(row.text(0)?); }
-                        drop(rows);
-                        let (_, mooted) = crate::mcp::handlers::planning::withdraw_job_prompts_conn(
-                            conn, job,
-                            match resolution {
-                                crate::transitions::Resolution::Merged => crate::mcp::handlers::permission::WithdrawalCause::IssueMerged,
-                                crate::transitions::Resolution::Closed => crate::mcp::handlers::permission::WithdrawalCause::IssueClosed,
-                                crate::transitions::Resolution::Done => crate::mcp::handlers::permission::WithdrawalCause::IssueDone,
-                            }, now, &process_state,
-                        ).await?;
-                        forwards.extend(mooted);
-                        let mut rows = conn.query(
-                            "UPDATE turns SET state = 'cancelled', end_reason = ?2, ended_at = ?3, updated_at = ?3
-                             WHERE job_id = ?1 AND state IN ('pending', 'running', 'yielded')
-                             RETURNING id",
-                            (job.as_str(), reason, now),
-                        ).await?;
-                        let mut cancelled = Vec::new();
-                        while let Some(row) = rows.next().await? {
-                            cancelled.push(row.text(0)?);
-                        }
-                        drop(rows);
-                        cancelled_turns_written(conn, &cancelled).await?;
-                        let mut rows = conn.query(
-                            "SELECT DISTINCT run_id FROM agent_waits WHERE job_id = ?1
-                             AND state IN ('pending', 'resolving')",
-                            (job.as_str(),),
-                        ).await?;
-                        let mut waiting_runs = Vec::new();
-                        while let Some(row) = rows.next().await? {
-                            waiting_runs.push(row.text(0)?);
-                        }
-                        drop(rows);
-                        for run in waiting_runs {
-                            crate::mcp::handlers::durable_suspend::cancel_run_waits_conn(
-                                conn, &run, reason, chrono::Utc::now().timestamp_millis(),
-                            ).await?;
-                        }
-                        conn.execute(
-                            "UPDATE sessions SET status = 'closed', terminal_reason = ?2, closed_at = ?3, updated_at = ?3
-                             WHERE job_id = ?1 AND status != 'closed'",
-                            (job.as_str(), cairn_workflow::advancement::SessionCloseReason::from(resolution).as_str(), now),
-                        ).await?;
-                        let ended = conn.execute(
-                            "UPDATE jobs SET status = 'cancelled', completed_at = ?2, updated_at = ?2
-                             WHERE id = ?1 AND status NOT IN ('complete', 'completed', 'failed', 'cancelled', 'skipped')",
-                            (job.as_str(), now),
-                        ).await?;
-                        if ended > 0 {
-                            let _ = cairn_db::stored_status::notifications::job_status_written(
-                                conn, job, "cancelled",
-                            ).await?;
-                        }
-                        conn.execute(
-                            "UPDATE runs SET exit_reason = ?2 WHERE job_id = ?1 AND status IN ('starting', 'live')",
-                            (job.as_str(), reason),
-                        ).await?;
-                        // Every pending, running and yielded turn ended above.
-                        let _ = cairn_db::stored_status::jobs::set_no_turn_running(conn, job, now)
-                            .await?;
-                    }
-                    conn.on_commit(cairn_db::admission_hint::evidence_changed);
-                    Ok((jobs, turns, runs, forwards))
-                })
-            }).await.map_err(|error| error.to_string())?;
-            forwards.deliver(&orch, &db).await;
-            Ok((jobs, turns, runs))
+            revoke_for_resolution(
+                &orch,
+                &db,
+                std::slice::from_ref(&job_id),
+                RevokeRoots::Descend,
+                resolution,
+                response_run_id.as_deref(),
+            )
+            .await
         }
     })?;
-    let mut errors = Vec::new();
-    for job in &jobs {
-        if let Err(error) = cancel_provider_holds(orch, job) {
-            errors.push(error);
+    let mut errors = settle_revoked_calls(orch, &revocation, resolution, response_run_id);
+    let runs: Vec<String> =
+        retain_resolution_responses(orch, &revocation, resolution, response_run_id)
+            .into_iter()
+            .map(|revoked| revoked.run)
+            .collect();
+    errors.extend(
+        end_resolution_runs(orch, &runs, resolution)
+            .into_iter()
+            .map(|(_, error)| error),
+    );
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+/// What [`revoke_for_resolution`] does to the jobs it was given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RevokeRoots {
+    /// The given jobs are an issue's live-work census: each is archived
+    /// `cancelled` whatever it recorded, as the census's `cancel_job_conn`
+    /// always did, and reopening lifts them back onto their own facts.
+    Archive,
+    /// The given jobs end like their descendants: only a job that has not
+    /// finished moves to `cancelled`.
+    Descend,
+}
+
+/// What one resolution revocation took away, for the process work that
+/// follows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Revocation {
+    /// The given jobs and every delegated descendant.
+    pub jobs: Vec<String>,
+    /// Each turn whose run's unanswered calls still owe an answer:
+    /// `(turn, run)`.
+    pub turns: Vec<(String, String)>,
+    /// Each run with a process to end: starting or live in the database, or
+    /// registered with this host whatever its row says.
+    pub runs: Vec<RevokedRun>,
+    /// Archived roots that did not read `cancelled` afterwards.
+    pub not_cancelled: Vec<String>,
+}
+
+/// A run a revocation found, with what its work was doing just before.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RevokedRun {
+    pub run: String,
+    pub job: String,
+    /// Read in the revocation's transaction, before it cancelled anything: the
+    /// run was starting, or its job had work in its process
+    /// (`process_lifetime::WORK_IN_PROCESS_SQL`). Work that could still write.
+    pub in_flight: bool,
+}
+
+/// Revoke every authority `roots` and their delegated descendants hold over
+/// their work, in one write transaction of set-based statements: live turns
+/// cancelled, open prompts withdrawn, waits cancelled, sessions closed,
+/// unfinished jobs cancelled, live runs' exit reasons written, provider holds
+/// cancelled. Then, in memory, every run's writes are stopped and the fleet's
+/// batches for every job are cancelled.
+///
+/// After this nothing of theirs can start a turn or commit a write; only their
+/// processes remain, which [`end_resolution_runs`] ends. Statements that have
+/// to run per row (notifications, the forwards a withdrawn prompt moots) run
+/// only for rows the revocation actually changed, so a finished job with a
+/// warm process costs nothing per job beyond the set statements.
+pub(crate) async fn revoke_for_resolution(
+    orch: &Orchestrator,
+    db: &crate::storage::LocalDb,
+    roots: &[String],
+    mode: RevokeRoots,
+    resolution: crate::transitions::Resolution,
+    response_run_id: Option<&str>,
+) -> Result<Revocation, String> {
+    let reason = resolution_exit_reason(resolution);
+    let roots_json = serde_json::to_string(roots).map_err(|error| error.to_string())?;
+    let registered =
+        serde_json::to_string(&orch.process_state.run_ids()).map_err(|error| error.to_string())?;
+    let process_state = orch.process_state.clone();
+    let (mut revocation, forwards) = db
+        .write(|conn| {
+            let roots_json = roots_json.clone();
+            let registered = registered.clone();
+            let process_state = process_state.clone();
+            Box::pin(async move {
+                let now = chrono::Utc::now().timestamp();
+                let mut revocation = Revocation::default();
+                let mut rows = conn
+                    .query(
+                        "WITH RECURSIVE tree(id) AS (
+                            SELECT value FROM json_each(?1)
+                            UNION SELECT j.id FROM jobs j JOIN tree t ON j.parent_job_id = t.id
+                         ) SELECT id FROM tree",
+                        (roots_json.as_str(),),
+                    )
+                    .await?;
+                while let Some(row) = rows.next().await? {
+                    revocation.jobs.push(row.text(0)?);
+                }
+                drop(rows);
+                let jobs = serde_json::to_string(&revocation.jobs).expect("job ids serialize");
+                let jobs = jobs.as_str();
+
+                let mut rows = conn
+                    .query(
+                        "SELECT id, run_id FROM turns
+                          WHERE job_id IN (SELECT value FROM json_each(?1)) AND run_id IS NOT NULL
+                            AND (state = 'running' OR (state = 'cancelled' AND end_reason = ?2))",
+                        (jobs, reason),
+                    )
+                    .await?;
+                while let Some(row) = rows.next().await? {
+                    revocation.turns.push((row.text(0)?, row.text(1)?));
+                }
+                drop(rows);
+                // Classified here, in the transaction that cancels the work and
+                // before it does: a launch or a delivery that landed after the
+                // census is seen, and nothing can start a turn once this
+                // commits.
+                let mut rows = conn
+                    .query(
+                        format!(
+                            "SELECT r.id, r.job_id, r.status = 'starting' OR {work}
+                               FROM runs r JOIN jobs j ON j.id = r.job_id
+                              WHERE r.job_id IN (SELECT value FROM json_each(?1))
+                                AND (r.status IN ('starting', 'live')
+                                     OR r.id IN (SELECT value FROM json_each(?2)))",
+                            work = super::process_lifetime::WORK_IN_PROCESS_SQL,
+                        ),
+                        (jobs, registered.as_str()),
+                    )
+                    .await?;
+                while let Some(row) = rows.next().await? {
+                    revocation.runs.push(RevokedRun {
+                        run: row.text(0)?,
+                        job: row.text(1)?,
+                        in_flight: row.i64(2)? != 0,
+                    });
+                }
+                drop(rows);
+
+                let mut forwards = crate::mcp::handlers::planning::MootedForwards::default();
+                let mut rows = conn
+                    .query(
+                        "SELECT DISTINCT t.job_id FROM prompts p JOIN turns t ON t.id = p.turn_id
+                          WHERE t.job_id IN (SELECT value FROM json_each(?1))
+                            AND p.response IS NULL AND p.withdrawn_at IS NULL AND p.background = 0",
+                        (jobs,),
+                    )
+                    .await?;
+                let mut prompting = Vec::new();
+                while let Some(row) = rows.next().await? {
+                    prompting.push(row.text(0)?);
+                }
+                drop(rows);
+                let cause = match resolution {
+                    crate::transitions::Resolution::Merged => {
+                        crate::mcp::handlers::permission::WithdrawalCause::IssueMerged
+                    }
+                    crate::transitions::Resolution::Closed => {
+                        crate::mcp::handlers::permission::WithdrawalCause::IssueClosed
+                    }
+                    crate::transitions::Resolution::Done => {
+                        crate::mcp::handlers::permission::WithdrawalCause::IssueDone
+                    }
+                };
+                for job in &prompting {
+                    let (_, mooted) = crate::mcp::handlers::planning::withdraw_job_prompts_conn(
+                        conn,
+                        job,
+                        cause,
+                        now,
+                        &process_state,
+                    )
+                    .await?;
+                    forwards.extend(mooted);
+                }
+
+                let mut rows = conn
+                    .query(
+                        "UPDATE turns SET state = 'cancelled', end_reason = ?2, ended_at = ?3, updated_at = ?3
+                          WHERE job_id IN (SELECT value FROM json_each(?1))
+                            AND state IN ('pending', 'running', 'yielded')
+                         RETURNING id",
+                        (jobs, reason, now),
+                    )
+                    .await?;
+                let mut cancelled = Vec::new();
+                while let Some(row) = rows.next().await? {
+                    cancelled.push(row.text(0)?);
+                }
+                drop(rows);
+                cancelled_turns_written(conn, &cancelled).await?;
+
+                let mut rows = conn
+                    .query(
+                        "SELECT DISTINCT run_id FROM agent_waits
+                          WHERE job_id IN (SELECT value FROM json_each(?1))
+                            AND state IN ('pending', 'resolving')",
+                        (jobs,),
+                    )
+                    .await?;
+                let mut waiting_runs = Vec::new();
+                while let Some(row) = rows.next().await? {
+                    waiting_runs.push(row.text(0)?);
+                }
+                drop(rows);
+                for run in waiting_runs {
+                    crate::mcp::handlers::durable_suspend::cancel_run_waits_conn(
+                        conn,
+                        &run,
+                        reason,
+                        chrono::Utc::now().timestamp_millis(),
+                    )
+                    .await?;
+                }
+
+                conn.execute(
+                    "UPDATE sessions SET status = 'closed', terminal_reason = ?2, closed_at = ?3, updated_at = ?3
+                      WHERE job_id IN (SELECT value FROM json_each(?1)) AND status != 'closed'",
+                    (
+                        jobs,
+                        cairn_workflow::advancement::SessionCloseReason::from(resolution).as_str(),
+                        now,
+                    ),
+                )
+                .await?;
+                // An unfinished job ends here, and owes what a job's end owes:
+                // its notifications go dead, its owed failures are handed back.
+                let mut rows = conn
+                    .query(
+                        "UPDATE jobs SET status = 'cancelled', completed_at = ?2, updated_at = ?2
+                          WHERE id IN (SELECT value FROM json_each(?1))
+                            AND status NOT IN ('complete', 'completed', 'failed', 'cancelled', 'skipped')
+                         RETURNING id",
+                        (jobs, now),
+                    )
+                    .await?;
+                let mut ended = Vec::new();
+                while let Some(row) = rows.next().await? {
+                    ended.push(row.text(0)?);
+                }
+                drop(rows);
+                for job in &ended {
+                    let _ = cairn_db::stored_status::notifications::job_status_written(
+                        conn,
+                        job,
+                        "cancelled",
+                    )
+                    .await?;
+                }
+                // An archived census job that had already finished ended then,
+                // and owes nothing again: one statement for all of them.
+                if mode == RevokeRoots::Archive {
+                    conn.execute(
+                        "UPDATE jobs SET status = 'cancelled', completed_at = ?2, updated_at = ?2
+                          WHERE id IN (SELECT value FROM json_each(?1))
+                            AND status IN ('complete', 'completed', 'failed', 'skipped')",
+                        (roots_json.as_str(), now),
+                    )
+                    .await?;
+                }
+                conn.execute(
+                    "UPDATE runs SET exit_reason = ?2
+                      WHERE job_id IN (SELECT value FROM json_each(?1)) AND status IN ('starting', 'live')",
+                    (jobs, reason),
+                )
+                .await?;
+                // Every pending, running and yielded turn ended above.
+                let mut rows = conn
+                    .query(
+                        "SELECT id FROM jobs
+                          WHERE id IN (SELECT value FROM json_each(?1)) AND head_turn = 'running'",
+                        (jobs,),
+                    )
+                    .await?;
+                let mut heading = Vec::new();
+                while let Some(row) = rows.next().await? {
+                    heading.push(row.text(0)?);
+                }
+                drop(rows);
+                for job in &heading {
+                    let _ = cairn_db::stored_status::jobs::set_no_turn_running(conn, job, now)
+                        .await?;
+                }
+                crate::orchestrator::wakes::cancel_provider_limit_holds_for_jobs_conn(
+                    conn, jobs, now,
+                )
+                .await?;
+                conn.on_commit(cairn_db::admission_hint::evidence_changed);
+                Ok((revocation, forwards))
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    forwards.deliver(orch, db).await;
+    if mode == RevokeRoots::Archive {
+        let cancelled = db
+            .query_all(
+                "SELECT id FROM jobs
+                  WHERE id IN (SELECT value FROM json_each(?1)) AND status = 'cancelled'",
+                (roots_json,),
+                |row| row.text(0),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        revocation.not_cancelled = roots
+            .iter()
+            .filter(|job| !cancelled.contains(job))
+            .cloned()
+            .collect();
+    }
+    for revoked in &revocation.runs {
+        if !is_resolution_response(orch, &revoked.run, response_run_id) {
+            orch.write_stops.raise(&revoked.run);
         }
+    }
+    for job in &revocation.jobs {
         orch.fleet.cancel_job_requests(
             job,
             match resolution {
@@ -1472,17 +1720,34 @@ pub fn stop_job_for_resolution_preserving_run(
             },
         );
     }
-    for (turn, run) in turns {
-        if response_run_id == Some(run.as_str())
-            || orch.resolution_responses.lock().unwrap().contains_key(&run)
-        {
+    Ok(revocation)
+}
+
+/// Whether `run` delivers the response of the write that is resolving: the
+/// merge's own caller, or a run already retained for that.
+fn is_resolution_response(orch: &Orchestrator, run: &str, response_run_id: Option<&str>) -> bool {
+    response_run_id == Some(run) || orch.resolution_responses.lock().unwrap().contains_key(run)
+}
+
+/// Answer the unanswered calls of every turn the revocation cancelled, except
+/// on the run delivering the resolution's own response. Returns each failure.
+pub(crate) fn settle_revoked_calls(
+    orch: &Orchestrator,
+    revocation: &Revocation,
+    resolution: crate::transitions::Resolution,
+    response_run_id: Option<&str>,
+) -> Vec<String> {
+    let reason = resolution_exit_reason(resolution);
+    let mut errors = Vec::new();
+    for (turn, run) in &revocation.turns {
+        if is_resolution_response(orch, run, response_run_id) {
             continue;
         }
-        orch.write_stops.raise(&run);
+        orch.write_stops.raise(run);
         if let Err(error) = settle_unanswered_calls(
             orch,
-            &run,
-            &turn,
+            run,
+            turn,
             InterruptCause::Resolution {
                 exit_reason: reason.to_string(),
             },
@@ -1490,35 +1755,158 @@ pub fn stop_job_for_resolution_preserving_run(
             errors.push(error);
         }
     }
-    // Include retained warm processes even when their run projection is terminal.
-    let mut runs = runs;
-    for run in orch.process_state.run_ids() {
-        if job_id_for_run(orch, &run).is_some_and(|job| jobs.contains(&job)) && !runs.contains(&run)
-        {
-            runs.push(run);
-        }
-    }
-    for run in runs {
-        if response_run_id == Some(run.as_str())
-            || orch.resolution_responses.lock().unwrap().contains_key(&run)
-        {
+    errors
+}
+
+/// Retain the run delivering the resolution's response until its provider
+/// acknowledges it at the terminal-tool boundary, and return every other
+/// revoked run, for [`end_resolution_runs`].
+pub(crate) fn retain_resolution_responses(
+    orch: &Orchestrator,
+    revocation: &Revocation,
+    resolution: crate::transitions::Resolution,
+    response_run_id: Option<&str>,
+) -> Vec<RevokedRun> {
+    let mut runs: Vec<RevokedRun> = Vec::new();
+    for revoked in &revocation.runs {
+        if is_resolution_response(orch, &revoked.run, response_run_id) {
             orch.resolution_responses
                 .lock()
                 .unwrap()
-                .insert(run.clone(), Some(resolution));
-            // The provider acknowledges tool results at its terminal-tool boundary.
+                .insert(revoked.run.clone(), Some(resolution));
             // Until then the cancelled run retains only its response transport.
-            orch.process_state.arm_terminal_tool(&run);
+            orch.process_state.arm_terminal_tool(&revoked.run);
             continue;
         }
-        if let Err(error) = finish_resolution_run(orch, &run, resolution) {
-            errors.push(error);
+        if !runs.iter().any(|run| run.run == revoked.run) {
+            runs.push(revoked.clone());
         }
     }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors.join("; "))
+    runs
+}
+
+/// How many processes a resolution ends at once. Each end waits on its
+/// child's exit (up to [`crate::agent_process::process::graceful_stop`]'s
+/// bound) and finalizes its run, so ending them one after another made the
+/// cost of a resolution grow with every process it held.
+pub(crate) const RESOLUTION_KILL_CONCURRENCY: usize = 16;
+
+/// End the processes of `runs` with [`finish_resolution_run`], at most
+/// [`RESOLUTION_KILL_CONCURRENCY`] at a time, and return each failure as
+/// `(run, error)`. Blocks until every one has ended or failed.
+pub(crate) fn end_resolution_runs(
+    orch: &Orchestrator,
+    runs: &[String],
+    resolution: crate::transitions::Resolution,
+) -> Vec<(String, String)> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if runs.is_empty() {
+        return Vec::new();
+    }
+    let next = AtomicUsize::new(0);
+    let failures = Mutex::new(Vec::new());
+    let workers = runs.len().min(RESOLUTION_KILL_CONCURRENCY);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(run) = runs.get(index) else {
+                    break;
+                };
+                #[cfg(test)]
+                if let Some(error) = resolution_kill_gate::pass(run) {
+                    failures.lock().unwrap().push((run.clone(), error));
+                    continue;
+                }
+                if let Err(error) = finish_resolution_run(orch, run, resolution) {
+                    failures.lock().unwrap().push((run.clone(), error));
+                }
+            });
+        }
+    });
+    failures.into_inner().unwrap()
+}
+
+/// A test seam that holds, or fails, the resolution kill of chosen runs until
+/// the test releases it. Keyed by run, so tests running at once never hold
+/// each other's kills.
+#[cfg(test)]
+pub(crate) mod resolution_kill_gate {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct State {
+        open: bool,
+        failure: Option<String>,
+        reached: usize,
+    }
+
+    /// One gate shared by the runs [`hold`] was given.
+    #[derive(Default)]
+    pub(crate) struct Gate {
+        state: Mutex<State>,
+        changed: Condvar,
+    }
+
+    impl Gate {
+        /// Let every held kill, and every later one, go ahead.
+        pub(crate) fn release(&self) {
+            self.state.lock().unwrap().open = true;
+            self.changed.notify_all();
+        }
+
+        /// Fail every held kill, and every later one, with `error`, without
+        /// touching its process.
+        pub(crate) fn fail(&self, error: &str) {
+            let mut state = self.state.lock().unwrap();
+            state.failure = Some(error.to_string());
+            state.open = true;
+            drop(state);
+            self.changed.notify_all();
+        }
+
+        /// Wait until `count` kills have reached the gate, or `timeout`.
+        pub(crate) fn wait_reached(&self, count: usize, timeout: Duration) -> bool {
+            let state = self.state.lock().unwrap();
+            let (state, _) = self
+                .changed
+                .wait_timeout_while(state, timeout, |state| state.reached < count)
+                .unwrap();
+            state.reached >= count
+        }
+
+        fn pass(&self) -> Option<String> {
+            let mut state = self.state.lock().unwrap();
+            state.reached += 1;
+            self.changed.notify_all();
+            while !state.open {
+                state = self.changed.wait(state).unwrap();
+            }
+            state.failure.clone()
+        }
+    }
+
+    fn gates() -> &'static Mutex<HashMap<String, Arc<Gate>>> {
+        static GATES: OnceLock<Mutex<HashMap<String, Arc<Gate>>>> = OnceLock::new();
+        GATES.get_or_init(Default::default)
+    }
+
+    /// Hold the resolution kill of each of `runs` at one gate.
+    pub(crate) fn hold(runs: impl IntoIterator<Item = String>) -> Arc<Gate> {
+        let gate = Arc::new(Gate::default());
+        let mut gates = gates().lock().unwrap();
+        for run in runs {
+            gates.insert(run, gate.clone());
+        }
+        gate
+    }
+
+    /// `Some(error)` when the test failed this run's kill.
+    pub(super) fn pass(run: &str) -> Option<String> {
+        let gate = gates().lock().unwrap().get(run).cloned()?;
+        gate.pass()
     }
 }
 
@@ -1572,7 +1960,6 @@ pub fn finish_resolution_run(
     orch.resolution_responses.lock().unwrap().remove(run_id);
     orch.write_stops.raise(run_id);
     cleanup_inline_commands(orch, run_id);
-    set_exit_reason(orch, run_id, resolution_exit_reason(resolution))?;
     kill_session_with_reason(
         orch,
         run_id,
@@ -2365,7 +2752,7 @@ pub(super) fn teardown_process(
                 &run_id[..run_id.len().min(8)]
             );
         }
-        let resolution = matches!(exit_reason, "issue_merged" | "issue_closed");
+        let resolution = resolution_for_exit_reason(exit_reason).is_some();
         let pending = match handle.child.lock() {
             Ok(mut child_guard) => {
                 if let Some(mut child) = child_guard.take() {

@@ -8,6 +8,8 @@ pub mod duplicates;
 pub mod endorsement;
 pub mod filing_receipt;
 pub mod relations;
+#[cfg(test)]
+pub(crate) mod resolution_tests;
 pub mod status;
 
 /// The refusal for a payload that still names `depends_on`.
