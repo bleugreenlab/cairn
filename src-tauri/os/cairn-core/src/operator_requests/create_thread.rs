@@ -873,6 +873,7 @@ impl RequestConsumer for CreateThreadConsumer {
             policy_project_id: None,
             drain: None,
             fenced_command: None,
+            upstream_contribution: None,
         })
     }
 
@@ -1508,6 +1509,7 @@ mod tests {
             &callback("thread-run"),
             FileOperatorRequest {
                 kind: RequestKind::CreateThread,
+                act: None,
                 target: None,
                 rationale: "a thread please".into(),
                 waiting: vec![],

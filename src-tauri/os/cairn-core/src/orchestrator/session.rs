@@ -1354,6 +1354,182 @@ fn build_output_artifact_section(
 /// it needs to be told that ending a turn is the normal move, not a failure to
 /// deliver. Emitted only when [`resolve_is_long_running`] holds, which by
 /// construction excludes every node that has an output contract.
+/// The stewardship block for a node of an execution that stewards an existing
+/// upstream PR: the PR, the tip its branch starts at (once the operator has
+/// adopted it), the base it merges, that it never opens a PR, and, for the
+/// node that ends the round, that the round ends by filing the `update` act
+/// after the review that follows it has passed, and, for that review, where to
+/// send its verdict.
+fn build_contribution_section(
+    target: &crate::models::ContributionTarget,
+    adopted_tip: Option<&str>,
+    role: &ContributionRole,
+) -> String {
+    let pr = target.display();
+    let tip = match adopted_tip {
+        Some(tip) => format!("the fork tip `{tip}`, as the operator's adopt acceptance fixed it"),
+        None => "the fork tip the operator's adopt acceptance fixes".to_string(),
+    };
+    let mut section = format!(
+        "## Upstream pull request\n\nThis execution stewards an existing upstream pull request, \
+         {pr} (https://github.com/{upstream}/pull/{number}). Its head is `{head_repo}:{head_ref}` \
+         on origin and its base is `{upstream}:{base}`. Your branch starts at {tip}; bring in \
+         upstream's `{base}` by merging `{base}@upstream`, resolving any conflicts in the merge, \
+         never by rebasing. Never open a PR and never write `cairn:~/create-pr`: the PR already \
+         exists, and only the operator publishes to its head branch.",
+        upstream = target.upstream_full_name,
+        number = target.pr_number,
+        head_repo = target.head_repository,
+        head_ref = target.head_ref,
+        base = target.base_ref,
+    );
+    let ends_round = match role {
+        ContributionRole::EndsRound { reviewed } => {
+            if *reviewed {
+                section.push_str(
+                    " Each round is reviewed before it is published: when the round's work is \
+                     done, end your turn so the review that follows you reads your branch, and \
+                     address what it reports. The reviewer messages you either way; after fixing \
+                     findings, reply to its message so it reviews again. File `update` only \
+                     after the review passes.",
+                );
+            }
+            true
+        }
+        ContributionRole::Reviews { builder_uri } => {
+            let builder = builder_uri
+                .as_deref()
+                .map(|uri| format!("`{uri}`"))
+                .unwrap_or_else(|| "the builder's node URI".to_string());
+            section.push_str(&format!(
+                " You review this round before the operator is asked to publish it. There is no \
+                 Cairn PR or merge request for it, so nothing else tells the builder your result: \
+                 send your verdict as a direct message to the builder's node, {builder}, whether \
+                 it is findings or a pass, and never only to the issue. The builder files the \
+                 `update` request only after your pass."
+            ));
+            false
+        }
+        ContributionRole::Other => false,
+    };
+    if ends_round {
+        section.push_str(&format!(
+            " End each round by filing `upstream_contribution` act `update`, which asks the \
+             operator to fast-forward `{head_ref}` on origin to your branch's head: \
+             write({{changes:[{{target:\"cairn://requests\",mode:\"append\",payload:{{kind:\"upstream_contribution\",act:\"update\",rationale:\"<what this round changed and why>\"}}}}]}}). \
+             Then end your turn. The issue stays open between rounds while upstream reviews {pr}.",
+            head_ref = target.head_ref,
+        ));
+    }
+    section
+}
+
+/// What a node of a stewarding execution does in a round.
+enum ContributionRole {
+    /// The node that files `update` ([`branch_target::ends_contribution_round`]),
+    /// and whether a review follows it.
+    ///
+    /// [`branch_target::ends_contribution_round`]: crate::execution::branch_target::ends_contribution_round
+    EndsRound {
+        reviewed: bool,
+    },
+    /// A node the round-ender's control output fires (the review), and the
+    /// round-ender's node URI when it resolves.
+    Reviews {
+        builder_uri: Option<String>,
+    },
+    Other,
+}
+
+/// [`build_contribution_section`] for `node_id` of `execution_id`, when that
+/// execution stewards an upstream PR. Any read failure yields no block.
+fn resolve_contribution_section(
+    orch: &Orchestrator,
+    execution_id: &str,
+    node_id: &str,
+) -> Option<String> {
+    let dbs = orch.db.clone();
+    let execution_id = execution_id.to_string();
+    let node_id = node_id.to_string();
+    run_db_blocking(move || async move {
+        let db = crate::execution::routing::owning_db_for_execution(&dbs, &execution_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let Some(text) = db
+            .query_opt_text(
+                "SELECT snapshot FROM executions WHERE id = ?1",
+                (execution_id.clone(),),
+            )
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        let snapshot: crate::models::ExecutionSnapshot =
+            serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let Some(target) = snapshot.contribution.as_ref() else {
+            return Ok(None);
+        };
+        let control = |edge: &&crate::models::RecipeEdge| {
+            edge.edge_type == crate::models::RecipeEdgeType::Control
+        };
+        let role = if crate::execution::branch_target::ends_contribution_round(&snapshot, &node_id)
+        {
+            ContributionRole::EndsRound {
+                reviewed: snapshot
+                    .recipe
+                    .edges
+                    .iter()
+                    .filter(control)
+                    .any(|edge| edge.source_node_id == node_id),
+            }
+        } else if let Some(ender) = snapshot
+            .recipe
+            .edges
+            .iter()
+            .filter(control)
+            .filter(|edge| edge.target_node_id == node_id)
+            .map(|edge| edge.source_node_id.as_str())
+            .find(|source| {
+                crate::execution::branch_target::ends_contribution_round(&snapshot, source)
+            })
+        {
+            let builder_job = db
+                .query_opt_text(
+                    "SELECT id FROM jobs
+                     WHERE execution_id = ?1 AND recipe_node_id = ?2
+                       AND parent_job_id IS NULL AND status <> 'cancelled'
+                     ORDER BY created_at DESC LIMIT 1",
+                    (execution_id.clone(), ender.to_string()),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let builder_uri = match builder_job {
+                Some(job_id) => crate::jobs::queries::home_uri_for_job(&db, &job_id)
+                    .await
+                    .ok()
+                    .flatten(),
+                None => None,
+            };
+            ContributionRole::Reviews { builder_uri }
+        } else {
+            ContributionRole::Other
+        };
+        let adopted =
+            cairn_db::storage::upstream_contributions::adopted_for_execution(&db, &execution_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .and_then(|act| act.new_head);
+        Ok::<_, String>(Some(build_contribution_section(
+            target,
+            adopted.as_deref(),
+            &role,
+        )))
+    })
+    .ok()
+    .flatten()
+}
+
 fn build_standing_node_section() -> String {
     "## Standing node\n\nThis node has no output artifact and never writes one — your recipe gives you no terminal contract, so there is nothing whose delivery would end the run. When a turn has nothing left to add, end it: the node settles idle and wakes again when something it is watching changes. The mission ends when the user closes the issue, not when you decide the work is done.".to_string()
 }
@@ -3265,6 +3441,19 @@ pub fn start_agent_session(
                 }
             }
 
+            // A node of an execution stewarding an upstream PR learns the PR,
+            // its starting tip and base, and how a round ends.
+            if let (Some(node_id), Some(execution_id)) =
+                (db_context.recipe_node_id.as_deref(), _execution_id)
+            {
+                if let Some(section) = resolve_contribution_section(orch, execution_id, node_id) {
+                    if !content.is_empty() {
+                        content.push_str("\n\n");
+                    }
+                    content.push_str(&section);
+                }
+            }
+
             // Inject the living-doc (context-self) affordance: any ArtifactNode
             // this node's `context-self` port targets. Generic and recipe-driven
             // — a node with no ctx-self targets (most nodes, and every sub-agent
@@ -3686,6 +3875,63 @@ mod tests {
         let section = build_project_checks_section(&checks).unwrap();
         assert!(section.contains("**frontend**: `vitest run`"));
         assert!(section.contains("**rust**: `cargo test {targets}`"));
+    }
+
+    #[test]
+    fn a_stewarding_node_is_told_the_pr_its_tip_and_how_a_round_ends() {
+        let target = crate::models::ContributionTarget {
+            contribution_id: "c".into(),
+            upstream_full_name: "jundot/omlx".into(),
+            pr_number: 5780,
+            head_repository: "bleugreen/omlx".into(),
+            head_ref: "perf/x".into(),
+            base_ref: "main".into(),
+        };
+        let builder = build_contribution_section(
+            &target,
+            Some("abc123"),
+            &ContributionRole::EndsRound { reviewed: true },
+        );
+        for expected in [
+            "jundot/omlx#5780",
+            "`bleugreen/omlx:perf/x`",
+            "fork tip `abc123`",
+            "`main@upstream`",
+            "Never open a PR",
+            "act `update`",
+            "only after the review passes",
+        ] {
+            assert!(builder.contains(expected), "{expected}: {builder}");
+        }
+        let unreviewed = build_contribution_section(
+            &target,
+            None,
+            &ContributionRole::EndsRound { reviewed: false },
+        );
+        assert!(unreviewed.contains("act `update`"), "{unreviewed}");
+        assert!(!unreviewed.contains("review passes"), "{unreviewed}");
+        let planner = build_contribution_section(&target, None, &ContributionRole::Other);
+        assert!(planner.contains("Never open a PR"), "{planner}");
+        assert!(!planner.contains("act `update`"), "{planner}");
+
+        // The review of a round has no PR to wake the builder, so it is told to
+        // send its verdict, a pass included, to the builder's node itself.
+        let review = build_contribution_section(
+            &target,
+            None,
+            &ContributionRole::Reviews {
+                builder_uri: Some("cairn://p/cairn/7/1/builder".into()),
+            },
+        );
+        for expected in [
+            "no Cairn PR or merge request",
+            "`cairn://p/cairn/7/1/builder`",
+            "or a pass",
+            "never only to the issue",
+        ] {
+            assert!(review.contains(expected), "{expected}: {review}");
+        }
+        assert!(!review.contains("act `update`"), "{review}");
     }
 
     #[test]

@@ -330,6 +330,7 @@ async fn file(orch: &Orchestrator) -> OperatorRequest {
         FileOperatorRequest {
             kind: RequestKind::Rebuild,
             target: None,
+            act: None,
             rationale: "verify the landed fix".into(),
             waiting: vec![],
             requirements: Default::default(),
@@ -398,6 +399,7 @@ async fn a_held_consumer_refuses_filing_acceptance_and_launch() {
         FileOperatorRequest {
             kind: RequestKind::Rebuild,
             target: None,
+            act: None,
             rationale: "verify the landed fix".into(),
             waiting: vec![],
             requirements: Default::default(),

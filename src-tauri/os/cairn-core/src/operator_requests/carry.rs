@@ -278,6 +278,7 @@ pub(crate) async fn evaluate(
             accepted.kind,
             accepted.target.as_deref(),
             current.fenced_command.as_ref(),
+            accepted.upstream_contribution.as_ref(),
         )),
         shown_facts_version: Some(accepted.facts_version),
         rebound: changes,

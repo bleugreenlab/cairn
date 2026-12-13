@@ -2944,6 +2944,9 @@ impl Orchestrator {
         if let Err(error) = crate::operator_requests::secret_slot::install(self) {
             tracing::error!(%error, "secret_slot component registration failed");
         }
+        if let Err(error) = crate::operator_requests::upstream_contribution::install(self) {
+            tracing::error!(%error, "upstream_contribution consumer registration failed");
+        }
         crate::operator_requests::create_thread::spawn_recovery(self.clone());
         #[cfg(target_os = "macos")]
         if let Err(error) = crate::rebuilds::consumer::install(self) {

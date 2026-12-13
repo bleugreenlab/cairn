@@ -138,6 +138,10 @@ pub(super) async fn dispatch(
                     orch, request,
                 )
                 .await;
+                // The `adopt` request is filed for the run filing the issue.
+                if let Some(contribution) = spec.contribution.as_mut() {
+                    contribution.filer = request.clone();
+                }
             }
             let section = prose_section(success.as_ref(), project, &mut adjustments);
             let description = payload_str(payload, "description", &[]);
@@ -159,9 +163,34 @@ pub(super) async fn dispatch(
                         )
                         .await
                         .map_err(|error| build_failure(index, item, error))?;
+                        // A preview may read the PR on GitHub, and writes
+                        // nothing: no row, no execution, no request.
+                        let adopts = match &spec.contribution {
+                            Some(contribution) => {
+                                let checked = cairn_core::upstream_contributions::filing::check(
+                                    orch,
+                                    project,
+                                    None,
+                                    &contribution.named,
+                                    spec.branch_target,
+                                    spec.continuity.as_ref(),
+                                )
+                                .await
+                                .map_err(|error| build_failure(index, item, error))?;
+                                cairn_core::upstream_contributions::filing::check_recipe(
+                                    orch,
+                                    &checked.project_id,
+                                    &resolution.recipe,
+                                )
+                                .await
+                                .map_err(|error| build_failure(index, item, error))?;
+                                format!("\n{}", checked.would_adopt())
+                            }
+                            None => String::new(),
+                        };
                         format!(
                             "Would create issue in project {project}: {title} and start an \
-                             execution\n{}",
+                             execution\n{}{adopts}",
                             resolution.line()
                         )
                     }
@@ -987,6 +1016,25 @@ fn parse_create_execution_spec(
             })
             .transpose()?,
         creator: Default::default(),
+        contribution: match obj.get("contribution") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => Some(
+                cairn_core::upstream_contributions::filing::ContributionFiling {
+                    named: cairn_core::upstream_contributions::filing::ContributionRef::parse(
+                        value,
+                    )
+                    .map_err(|error| {
+                        build_failure(
+                            index,
+                            item,
+                            format!("payload.execution.contribution {error}"),
+                        )
+                    })?,
+                    // The dispatch names the filing run once the spec is parsed.
+                    filer: Default::default(),
+                },
+            ),
+        },
         overrides_filed: obj.get("overrides").cloned(),
         overrides: super::executions::parse_launch_overrides(index, item, Some(value)).map_err(
             |mut failure| {
@@ -1067,7 +1115,12 @@ mod tests {
         );
         for spec in &declared {
             let mut execution = serde_json::Map::new();
-            execution.insert(spec.key.to_string(), serde_json::json!(7));
+            // `contribution` reads a bare PR number, so 7 is a value it takes.
+            let wrong = match spec.key {
+                "contribution" => serde_json::json!(true),
+                _ => serde_json::json!(7),
+            };
+            execution.insert(spec.key.to_string(), wrong);
             let error = parse(serde_json::Value::Object(execution)).unwrap_err();
             assert!(
                 error.contains(&format!("payload.execution.{}", spec.key)),

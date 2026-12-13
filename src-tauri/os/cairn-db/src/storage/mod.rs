@@ -64,6 +64,7 @@ pub mod served_api;
 pub mod skill_prompts;
 pub mod skyline_watermarks;
 pub mod snapshot;
+pub mod upstream_contributions;
 pub mod usage_readings;
 
 pub use blocking::{install_bridge_runtime, panic_message, run_db_blocking};

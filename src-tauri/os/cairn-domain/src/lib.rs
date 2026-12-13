@@ -155,10 +155,10 @@ pub use workflow::{SaveWorkflowConfig, WorkflowConfig, WorkflowConfigDetail};
 
 // Execution snapshot types
 pub use snapshot::{
-    merge_agent_patch, AgentSnapshot, DelegatedOutputContract, DelegatedOwnershipScope,
-    DelegatedSessionMode, DelegatedSessionStrategy, DelegatedStatus, DelegatedWorkPacket,
-    DelegationOrigin, ExecutionSnapshot, RecipeSnapshot, SkillPrompt, SkillSnapshot,
-    SnapshotOverrides, TriggerContext, SKILL_PROMPT_KEY, SKILL_PROMPT_SHA256_KEY,
+    merge_agent_patch, AgentSnapshot, ContributionTarget, DelegatedOutputContract,
+    DelegatedOwnershipScope, DelegatedSessionMode, DelegatedSessionStrategy, DelegatedStatus,
+    DelegatedWorkPacket, DelegationOrigin, ExecutionSnapshot, RecipeSnapshot, SkillPrompt,
+    SkillSnapshot, SnapshotOverrides, TriggerContext, SKILL_PROMPT_KEY, SKILL_PROMPT_SHA256_KEY,
 };
 
 // Launch-time snapshot deltas (the agent-side grammar for SnapshotOverrides)

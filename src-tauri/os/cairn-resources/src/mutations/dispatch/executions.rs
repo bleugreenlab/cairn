@@ -42,6 +42,7 @@ struct FilingKeys<'a> {
     recipe: Option<&'a str>,
     branch_target: Option<cairn_core::models::BranchTarget>,
     continuity: Option<cairn_core::models::Continuity>,
+    contribution: Option<cairn_core::upstream_contributions::filing::ContributionRef>,
     overrides: Option<cairn_core::models::LaunchDeltas>,
     after: Vec<cairn_core::routes::TriggerClause>,
     intent: cairn_core::internal::execution::recipe::LaunchIntent,
@@ -93,6 +94,14 @@ fn parse_filing_keys<'a>(
         }
         None => None,
     };
+    let contribution = match payload.and_then(|p| p.get("contribution")) {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(
+            cairn_core::upstream_contributions::filing::ContributionRef::parse(value).map_err(
+                |error| build_failure(index, item, format!("payload.contribution {error}")),
+            )?,
+        ),
+    };
     let overrides = parse_launch_overrides(index, item, payload)?;
     let after = parse_after_clauses(
         index,
@@ -133,6 +142,7 @@ fn parse_filing_keys<'a>(
         recipe,
         branch_target,
         continuity,
+        contribution,
         overrides,
         after,
         intent,
@@ -154,10 +164,12 @@ pub(super) async fn dispatch(
                 recipe,
                 branch_target,
                 continuity,
+                contribution,
                 overrides,
                 mut after,
                 intent,
             } = parse_filing_keys(index, item, &mut adjustments)?;
+            use cairn_core::upstream_contributions::filing as contribution_filing;
             adjustments.extend(
                 cairn_core::internal::execution::gates::authoring::adjust_report_resolutions(
                     orch,
@@ -170,6 +182,20 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(|error| build_failure(index, item, error))?
             {
+                // A stewarded issue resolves only on upstream's merge or close,
+                // so there is no later round to file on a successor.
+                if contribution.is_some() {
+                    return Err(build_failure(
+                        index,
+                        item,
+                        format!(
+                            "{project}/{number} is {}; `contribution` is filed on an open issue \
+                             (a stewarded PR's later rounds go on the issue that stewards it). \
+                             File a new issue with `execution.contribution`. Nothing was filed.",
+                            original.resolution
+                        ),
+                    ));
+                }
                 let creator = cairn_core::internal::execution::recipe_resolution::ResolutionCreator::of_request(
                     orch, request,
                 )
@@ -201,6 +227,7 @@ pub(super) async fn dispatch(
                     overrides.as_ref(),
                     branch_target,
                     Some(original.continuity.clone()),
+                    None,
                 )
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
@@ -238,6 +265,7 @@ pub(super) async fn dispatch(
                             after,
                             branch_target,
                             continuity: Some(original.continuity),
+                            contribution: None,
                         },
                     ),
                     original.parent,
@@ -298,10 +326,34 @@ pub(super) async fn dispatch(
                 cairn_core::internal::execution::gates::cancellation::filing_actor(orch, request)
                     .await
                     .map_err(|error| build_failure(index, item, error))?;
-            // An adoption outlives the launch, so a filing that would adopt is
-            // refused here, before the edge is written, by every check the
-            // launch would make of its configuration.
-            if adopter.is_some() {
+            // A later round names nothing: the issue remembers the PR its
+            // earlier execution stewarded.
+            let contribution = match contribution {
+                Some(named) => Some(named),
+                None => contribution_filing::remembered(orch, project, *number)
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?,
+            };
+            let checked = match &contribution {
+                Some(named) => Some(
+                    contribution_filing::check(
+                        orch,
+                        project,
+                        Some(*number),
+                        named,
+                        branch_target,
+                        continuity.as_ref(),
+                    )
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?,
+                ),
+                None => None,
+            };
+            // An adoption outlives the launch, and a contribution files a row
+            // and a request before it, so either is refused here, before
+            // anything is written, by every check the launch would make of its
+            // configuration.
+            if adopter.is_some() || checked.is_some() {
                 executions::check_filing(
                     orch,
                     project,
@@ -310,6 +362,7 @@ pub(super) async fn dispatch(
                     overrides.as_ref(),
                     branch_target,
                     continuity.clone(),
+                    checked.as_ref().map(|checked| &checked.target),
                 )
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
@@ -322,9 +375,13 @@ pub(super) async fn dispatch(
                     ),
                     None => String::new(),
                 };
+                let stewards = match &checked {
+                    Some(checked) => format!("\n{}", checked.would_adopt()),
+                    None => String::new(),
+                };
                 format!(
-                    "Would {} an execution for {project}/{number}{adopts}\n{}",
-                    if after.is_empty() {
+                    "Would {} an execution for {project}/{number}{adopts}{stewards}\n{}",
+                    if after.is_empty() && checked.is_none() {
                         "start"
                     } else {
                         "file a held"
@@ -363,18 +420,28 @@ pub(super) async fn dispatch(
                         }
                     }
                 }
-                let started = executions::start_execution_from_collection(
-                    orch,
-                    project,
-                    *number,
-                    filing,
-                    branch_target,
-                    continuity,
-                    overrides,
-                    intent,
-                    after,
-                )
-                .await;
+                let started = match checked {
+                    Some(checked) => contribution_filing::file(
+                        orch, request, project, *number, checked, filing, continuity, overrides,
+                        intent, after,
+                    )
+                    .await
+                    .map(|started| started.account),
+                    None => {
+                        executions::start_execution_from_collection(
+                            orch,
+                            project,
+                            *number,
+                            filing,
+                            branch_target,
+                            continuity,
+                            overrides,
+                            intent,
+                            after,
+                        )
+                        .await
+                    }
+                };
                 match started {
                     Ok(summary) => format!("{summary}{adoption_note}"),
                     // The adoption records the thread's demonstrated ownership
@@ -596,7 +663,12 @@ mod filing_keys_tests {
         assert!(!keys.is_empty());
         for key in keys {
             let mut payload = serde_json::Map::new();
-            payload.insert(key.key.to_string(), serde_json::json!(7));
+            // `contribution` reads a bare PR number, so 7 is a value it takes.
+            let wrong = match key.key {
+                "contribution" => serde_json::json!(true),
+                _ => serde_json::json!(7),
+            };
+            payload.insert(key.key.to_string(), wrong);
             let item = ChangeItem {
                 target: "cairn://p/proj/1/executions".into(),
                 mode: ChangeMode::Append,

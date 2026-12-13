@@ -2422,9 +2422,10 @@ mod project_issues_query_tests {
                 "{}",
                 page.body
             );
-            let issue = crate::issue::read_issue(&db, &db, &[], "lbl", number)
-                .await
-                .unwrap();
+            let issue =
+                crate::issue::read_issue_with_sections(&db, &db, &[], "lbl", number, String::new())
+                    .await
+                    .unwrap();
             assert!(issue.contains(&format!("Status: {status} |")), "{issue}");
             assert_eq!(
                 status

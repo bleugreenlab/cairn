@@ -44,6 +44,7 @@ impl TestConsumer {
         Arc::new(Self {
             kind,
             facts: Mutex::new(ActorFacts {
+                upstream_contribution: None,
                 document: json!({"source":"test-only physical evidence"}),
                 running_version: Some("1.2.3".into()),
                 main_commit: Some(commit('b')),
@@ -256,6 +257,7 @@ fn input(kind: RequestKind, target: Option<&str>, rationale: &str) -> FileOperat
     FileOperatorRequest {
         kind,
         target: target.map(|target| serde_json::Value::String(target.into())),
+        act: None,
         rationale: rationale.into(),
         waiting: vec!["cairn://p/project/1".into()],
         requirements: Default::default(),
@@ -3268,6 +3270,7 @@ mod fenced_command_acceptance {
         // Exactly the shape `fenced_command::facts` produces: no commit, drain
         // or policy fields, which storage refuses on this kind's acceptance.
         *consumer.facts.lock().unwrap() = ActorFacts {
+            upstream_contribution: None,
             document: json!({"source":"test-only physical evidence"}),
             running_version: None,
             main_commit: None,
@@ -4030,6 +4033,7 @@ mod restart_carry {
     /// build, the floor re-measured, and `scratch` as the node's head.
     pub(super) fn remeasured(consumer: &TestConsumer, scratch: Option<&str>) {
         *consumer.facts.lock().unwrap() = ActorFacts {
+            upstream_contribution: None,
             document: json!({"source":"test-only physical evidence"}),
             running_version: None,
             main_commit: None,
@@ -8100,6 +8104,7 @@ mod security_key_acceptance {
                 acceptance.kind,
                 acceptance.target.as_deref(),
                 Some(fenced),
+                None,
             )));
             assert_eq!(fenced.scratch_head.as_deref(), Some("h2"));
             for field in [FactField::ConnectionGeneration, FactField::ScratchHead] {
@@ -8309,6 +8314,9 @@ mod security_key_acceptance {
                 (file_machine_lift(orch).await, consumer)
             }
             RequestKind::SecretSlot => unreachable!("a slot is supplied, never accepted"),
+            RequestKind::UpstreamContribution => {
+                unreachable!("not a phone-signed card; its consumer's tests cover its acceptance")
+            }
             RequestKind::CreateThread => {
                 unreachable!("a requested thread is filed by its collection append")
             }
@@ -8589,3 +8597,6 @@ mod keyed_secret_store_acts {
         }
     }
 }
+
+#[cfg(unix)]
+mod upstream_contribution_stewardship;

@@ -552,6 +552,12 @@ fn credential_stores_are_reached_only_through_the_broker() {
 /// `gh` Cairn runs for a project is therefore built by `OriginRepo` in
 /// `github/cli.rs`, which carries origin's repository as `GH_REPO`.
 ///
+/// `github/cli.rs` also holds `UpstreamRepo`, the deliberate read-only
+/// exception: a fork project's upstream PR is read by number with
+/// `gh api repos/<upstream>/pulls/<n>`, the repository written into the path,
+/// on the host's gh login (the GitHub App has no installation upstream). It
+/// builds no other command, so nothing can write toward upstream through it.
+///
 /// The one other constructor, `projects/subprocess.rs`, serves the add-project
 /// flow before a project exists: it runs in the temporary directory, never a
 /// checkout, and every request names its repository in its arguments.

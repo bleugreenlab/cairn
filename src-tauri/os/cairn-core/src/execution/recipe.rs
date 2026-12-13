@@ -191,6 +191,7 @@ pub(crate) async fn start_recipe_execution_and_advance(
         after,
         None,
         FilingCapture::NoReply,
+        None,
     )
     .await
 }
@@ -219,10 +220,17 @@ pub(crate) async fn start_recipe_execution_and_advance_attributed(
     after: &[crate::routes::TriggerClause],
     principal: Option<crate::execution::gates::cancellation::Actor>,
     filing_capture: FilingCapture,
+    // An execution stewarding an upstream PR, under the id its `adopt`
+    // request already names.
+    contribution: Option<crate::upstream_contributions::filing::ContributionLaunch>,
 ) -> Result<Launched, String> {
+    let (minted_id, contribution) = match contribution {
+        Some(launch) => (Some(launch.execution_id), Some(launch.target)),
+        None => (None, None),
+    };
     start_and_advance(
         orch,
-        None,
+        minted_id,
         issue_id,
         recipe_id,
         project_id,
@@ -235,6 +243,7 @@ pub(crate) async fn start_recipe_execution_and_advance_attributed(
         after,
         principal,
         filing_capture,
+        contribution,
     )
     .await
 }
@@ -270,6 +279,7 @@ pub(crate) async fn start_recipe_execution_and_advance_as(
         &[],
         None,
         FilingCapture::NoReply,
+        None,
     )
     .await
 }
@@ -290,6 +300,7 @@ async fn start_and_advance(
     after: &[crate::routes::TriggerClause],
     principal: Option<crate::execution::gates::cancellation::Actor>,
     filing_capture: FilingCapture,
+    contribution: Option<crate::models::ContributionTarget>,
 ) -> Result<Launched, String> {
     let gates = crate::execution::gates::authoring::canonical_predicates(after, "after")?;
     let launched = launch_recipe_execution(
@@ -308,6 +319,7 @@ async fn start_and_advance(
         intent,
         &gates,
         principal,
+        contribution,
     )
     .await?;
     let execution = &launched.execution;
@@ -408,6 +420,7 @@ pub async fn start_recipe_execution_impl(
             kind: "operator".into(),
             id: None,
         }),
+        None,
     )
     .await
     .map(|launched| launched.execution)
@@ -438,12 +451,18 @@ async fn launch_recipe_execution(
     intent: LaunchIntent,
     gates: &[String],
     principal: Option<crate::execution::gates::cancellation::Actor>,
+    contribution: Option<crate::models::ContributionTarget>,
 ) -> Result<Launched, String> {
     let now = chrono::Utc::now().timestamp() as i32;
     let this_device = orch.anon_device_manager.device_id();
     let owner_device = runner_device_id.unwrap_or_else(|| this_device.clone());
 
     let db = resolve_owning_db_for_project(orch, project_id).await?;
+    // A round of an upstream PR starts only while its filing holds the PR's
+    // reservation for this execution.
+    let reservation = contribution
+        .as_ref()
+        .map(|target| target.contribution_id.clone());
 
     let (recipe, mut snapshot) = compose_launch_snapshot(
         orch,
@@ -455,6 +474,7 @@ async fn launch_recipe_execution(
         branch_target,
         continuity,
         trigger_type.clone(),
+        contribution,
     )
     .await?;
     crate::storage::skill_prompts::share_skill_prompts(&db, &mut snapshot)
@@ -520,6 +540,7 @@ async fn launch_recipe_execution(
             filed_at: orch.services.clock.now(),
             principal,
         },
+        reservation,
     )
     .await?;
 
@@ -594,6 +615,7 @@ async fn compose_launch_snapshot(
     branch_target: Option<BranchTarget>,
     continuity: Option<Continuity>,
     trigger_type: TriggerType,
+    contribution: Option<crate::models::ContributionTarget>,
 ) -> Result<(crate::models::Recipe, ExecutionSnapshot), String> {
     // Definitions come from the project's selected config source.
     let source = project_source_for_recipe(orch, project_id).await?;
@@ -691,6 +713,13 @@ async fn compose_launch_snapshot(
     // what every launch that does not think about it should get.
     snapshot.continuity = continuity.unwrap_or_default();
 
+    // An execution stewarding an upstream PR publishes only through the
+    // operator-accepted `update` act, which replaces the recipe's PR step.
+    if let Some(target) = contribution {
+        crate::execution::branch_target::prune_for_contribution(&mut snapshot)?;
+        snapshot.contribution = Some(target);
+    }
+
     // A constraint reads an upstream node's stored selection at launch, so the
     // graph the execution will actually run is checked now, before any row
     // exists, rather than refusing mid-run.
@@ -711,6 +740,7 @@ pub(crate) async fn check_issue_launch(
     customization: Option<LaunchCustomization>,
     branch_target: Option<BranchTarget>,
     continuity: Option<Continuity>,
+    contribution: Option<crate::models::ContributionTarget>,
 ) -> Result<(), String> {
     compose_launch_snapshot(
         orch,
@@ -722,6 +752,7 @@ pub(crate) async fn check_issue_launch(
         branch_target,
         continuity,
         TriggerType::Manual,
+        contribution,
     )
     .await?
     .1
@@ -910,6 +941,7 @@ pub(crate) async fn start_event_triggered_execution(
                 LaunchIntent::AutomaticTrigger,
                 canonical::SupersessionActor::system(),
                 LaunchGates::default(),
+                None,
             )
             .await?;
             stop_superseded_agents(orch, &launch.supersessions);
@@ -1417,6 +1449,7 @@ pub(crate) async fn file_held_with_observed_satisfaction(
             filed_at: orch.services.clock.now(),
             principal: None,
         },
+        None,
     )
     .await?;
     Ok(exec_id)
@@ -1465,6 +1498,11 @@ struct IssueLaunch {
 /// Every NewAttempt replaces pending siblings here. A held filing leaves the
 /// canonical run alone and takes its slot only at release; otherwise a rerun
 /// waiting for current work could stop the very work it needs to follow.
+///
+/// `reservation` names the upstream contribution whose reservation this
+/// execution must hold. The reservation settles in this transaction, and a
+/// reservation that is no longer the execution's refuses the whole launch.
+#[allow(clippy::too_many_arguments)]
 async fn insert_issue_execution_atomic(
     db: Arc<LocalDb>,
     dbs: Arc<crate::db::DbState>,
@@ -1473,6 +1511,7 @@ async fn insert_issue_execution_atomic(
     intent: LaunchIntent,
     actor: crate::execution::canonical::SupersessionActor,
     gates: LaunchGates,
+    reservation: Option<String>,
 ) -> Result<IssueLaunch, String> {
     let LaunchGates {
         predicates: gates,
@@ -1496,6 +1535,7 @@ async fn insert_issue_execution_atomic(
         let satisfied = satisfied.clone();
         let dbs = dbs.clone();
         let own_db = own_db.clone();
+        let reservation = reservation.clone();
         let mut execution = NewExecution {
             id: execution.id.clone(),
             recipe_id: execution.recipe_id.clone(),
@@ -1562,6 +1602,14 @@ async fn insert_issue_execution_atomic(
 
             execution.seq = Some(seq);
             execution.lifecycle = lifecycle;
+            if let Some(contribution_id) = reservation.as_deref() {
+                cairn_db::storage::upstream_contributions::settle_claim_conn(
+                    conn,
+                    contribution_id,
+                    execution.id.as_str(),
+                )
+                .await?;
+            }
             insert_execution_conn(conn, &execution).await?;
             if let Some(principal) = principal {
                 conn.execute(
@@ -1985,6 +2033,7 @@ mod tests {
                 filed_at: 10,
                 ..Default::default()
             },
+            None,
         )
         .await
     }

@@ -322,6 +322,7 @@ impl RequestConsumer for LiftDrainConsumer {
             })?;
         let revision = config.drains.machine_revision(&machine.executor_id);
         Ok(ActorFacts {
+            upstream_contribution: None,
             document: json!({
                 "executor": {
                     "uri": machine.uri,

@@ -274,7 +274,7 @@ impl BranchAdvanceSnapshot {
         let expected = &self.coordinate;
         normal_target(current, &expected.branch).is_ok_and(|id| id.hex() == expected.head)
             && match self.base_ref {
-                BaseRef::Bookmark => normal_target(current, &expected.base_branch)
+                BaseRef::Bookmark => base_target(current, &expected.base_branch)
                     .is_ok_and(|id| id.hex() == expected.base),
                 BaseRef::Symbol => crate::resolve_symbol_at(current, &expected.base_branch)
                     .is_ok_and(|id| id.hex() == expected.base),
@@ -372,7 +372,7 @@ pub fn capture_branch_onto(
     if destination != snapshot.coordinate.base {
         return Err(unresolved(destination));
     }
-    let live = normal_target(&snapshot.repo, base_branch).map_err(|_| unresolved(base_branch))?;
+    let live = base_target(&snapshot.repo, base_branch).map_err(|_| unresolved(base_branch))?;
     let on_base = snapshot
         .repo
         .index()
@@ -440,7 +440,7 @@ fn capture_replay_typed(
             .hex(),
         base_branch: base_branch.to_string(),
         base: if local_base {
-            normal_target(&repo, base_branch).map_err(|_| unresolved(base_branch))?
+            base_target(&repo, base_branch).map_err(|_| unresolved(base_branch))?
         } else {
             crate::resolve_symbol_at(&repo, base_branch).map_err(|_| unresolved(base_branch))?
         }
@@ -4443,6 +4443,23 @@ fn normal_target(repo: &ReadonlyRepo, branch: &str) -> Result<CommitId, String> 
         .as_normal()
         .cloned()
         .ok_or_else(|| format!("advance bookmark `{branch}` is missing or conflicted"))
+}
+
+/// Where a branch's base stands: the local bookmark, or for a read-only
+/// upstream base (`<branch>@upstream`) the store's existing untracked remote
+/// bookmark, read as it is. Only the branch ever moves; the base is read.
+fn base_target(repo: &ReadonlyRepo, base_branch: &str) -> Result<CommitId, String> {
+    let Some(upstream) = cairn_common::upstream_base::UpstreamBase::parse(base_branch) else {
+        return normal_target(repo, base_branch);
+    };
+    repo.view()
+        .get_remote_bookmark(RefName::new(upstream.branch()).to_remote_symbol(
+            jj_lib::ref_name::RemoteName::new(cairn_common::upstream_base::UPSTREAM_REMOTE),
+        ))
+        .target
+        .as_normal()
+        .cloned()
+        .ok_or_else(|| format!("upstream base `{base_branch}` is missing or conflicted"))
 }
 
 fn block_on<T>(future: impl std::future::Future<Output = Result<T, String>>) -> Result<T, String> {

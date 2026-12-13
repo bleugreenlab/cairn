@@ -14,6 +14,7 @@ use crate::mcp::handlers::branch::CommitRefusal;
 use crate::orchestrator::Orchestrator;
 use cairn_common::requests::{
     FencedCommandAcceptance, RequestAcceptance, RequestAttemptOutcome, RequestKind,
+    UpstreamContributionAct,
 };
 
 pub const REGISTERED_KINDS: &[&str] = &[
@@ -21,6 +22,7 @@ pub const REGISTERED_KINDS: &[&str] = &[
     "lift_drain",
     "fenced_command",
     "secret_slot",
+    "upstream_contribution",
     "create_thread",
 ];
 
@@ -59,6 +61,12 @@ pub const DEFINITIONS: &[KindDefinition] = &[
         actor: super::secret_slot::ACTOR,
         dependency: "the secret_slot component, which publishes the card and answers it by supply",
         acceptance_policy: RequestKind::SecretSlot.acceptance_policy(),
+    },
+    KindDefinition {
+        name: "upstream_contribution",
+        actor: super::upstream_contribution::ACTOR,
+        dependency: "the upstream_contribution consumer, which adopts a fork PR's tip and fast-forwards its head branch on origin",
+        acceptance_policy: RequestKind::UpstreamContribution.acceptance_policy(),
     },
     KindDefinition {
         name: "create_thread",
@@ -237,14 +245,46 @@ impl RequestRegistry {
 
 /// The digest an acceptance's binding names. A `fenced_command` act binds each
 /// field of its frozen act and executor witness through the canonical encoder,
-/// so the binding names the machine, the measurement and the exact bytes.
+/// so the binding names the machine, the measurement and the exact bytes. An
+/// `upstream_contribution` act binds, the same way, the act, the PR, origin,
+/// the ref, the tip it moves from, the head and tree it pushes, the refspec,
+/// and the prior branch head an adoption continues.
 pub(crate) fn act_digest(
     kind: RequestKind,
     target: Option<&str>,
     fenced: Option<&FencedCommandAcceptance>,
+    contribution: Option<&UpstreamContributionAct>,
 ) -> cairn_common::authorization::ActDigest {
     cairn_common::authorization::ActDigest::of(kind.as_str(), |encoder| {
         encoder.field("target", target.unwrap_or(""));
+        // Absent for every other kind, whose digest is unchanged.
+        if let Some(act) = contribution {
+            let UpstreamContributionAct {
+                act,
+                upstream_full_name,
+                pr_number,
+                origin_repository,
+                head_ref,
+                expected_old,
+                new_head,
+                new_tree,
+                refspec,
+                prior_branch_head,
+            } = act;
+            encoder.field("contribution_act", act.as_str());
+            encoder.field("upstream_full_name", upstream_full_name);
+            encoder.field("pr_number", &pr_number.to_string());
+            encoder.field("origin_repository", origin_repository);
+            encoder.field("head_ref", head_ref);
+            encoder.field("expected_old", expected_old);
+            encoder.field("new_head", new_head.as_deref().unwrap_or(""));
+            encoder.field("new_tree", new_tree.as_deref().unwrap_or(""));
+            encoder.field("refspec", refspec.as_deref().unwrap_or(""));
+            encoder.field(
+                "prior_branch_head",
+                prior_branch_head.as_deref().unwrap_or(""),
+            );
+        }
         if let Some(fenced) = fenced {
             let (act, witness) = (&fenced.act, &fenced.witness);
             encoder.field("executor_id", &act.executor_id);
@@ -284,6 +324,59 @@ pub(crate) fn act_digest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn contribution() -> UpstreamContributionAct {
+        UpstreamContributionAct {
+            act: cairn_common::requests::ContributionAct::Update,
+            upstream_full_name: "jundot/omlx".into(),
+            pr_number: 5780,
+            origin_repository: "bleugreen/omlx".into(),
+            head_ref: "refs/heads/perf/x".into(),
+            expected_old: "a".repeat(40),
+            new_head: Some("b".repeat(40)),
+            new_tree: Some("c".repeat(40)),
+            refspec: Some(format!("{}:refs/heads/perf/x", "b".repeat(40))),
+            prior_branch_head: Some("d".repeat(40)),
+        }
+    }
+
+    /// Changing any one field of an `upstream_contribution` act changes the
+    /// digest, so an acceptance names exactly one push or adoption.
+    #[test]
+    fn the_contribution_digest_binds_every_field() {
+        let kind = RequestKind::UpstreamContribution;
+        let base = contribution();
+        let digest = |act: &UpstreamContributionAct| act_digest(kind, Some("t"), None, Some(act));
+        let mutations: Vec<fn(&mut UpstreamContributionAct)> = vec![
+            |a| a.act = cairn_common::requests::ContributionAct::Adopt,
+            |a| a.upstream_full_name = "other/omlx".into(),
+            |a| a.pr_number = 5781,
+            |a| a.origin_repository = "other/fork".into(),
+            |a| a.head_ref = "refs/heads/perf/y".into(),
+            |a| a.expected_old = "e".repeat(40),
+            |a| a.new_head = Some("e".repeat(40)),
+            |a| a.new_tree = Some("e".repeat(40)),
+            |a| a.refspec = Some("+x:refs/heads/perf/x".into()),
+            |a| a.prior_branch_head = None,
+        ];
+        // One mutation per field: a new field fails this count until bound.
+        let UpstreamContributionAct { .. } = base.clone();
+        assert_eq!(mutations.len(), 10);
+        for mutate in mutations {
+            let mut changed = base.clone();
+            mutate(&mut changed);
+            assert_ne!(digest(&changed), digest(&base), "{changed:?}");
+        }
+        assert_ne!(
+            digest(&base),
+            act_digest(kind, Some("t"), None, None),
+            "an acceptance without its act binds nothing it could push"
+        );
+        assert_eq!(
+            act_digest(RequestKind::Rebuild, None, None, None),
+            act_digest(RequestKind::Rebuild, None, None, None)
+        );
+    }
 
     #[test]
     fn unknown_kind_names_the_closed_registry() {

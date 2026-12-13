@@ -1038,6 +1038,38 @@ mod tests {
         );
     }
 
+    /// An issue stewarding an upstream PR reads `complete` between rounds: its
+    /// round finished and it has no `merge_requests` row, because the PR is
+    /// upstream's, not one Cairn opened. `complete` is not terminal and carries
+    /// no attention, so no fact (and no notice that could read as finished)
+    /// reaches its filer or parent until upstream merges or closes the PR.
+    #[tokio::test]
+    async fn a_complete_issue_with_no_pr_of_its_own_announces_nothing() {
+        let db = crate::storage::migrated_test_db("attention-complete-steward.db").await;
+        db.execute_script(
+            "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1);
+             INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES ('p','w','P','cairn','/tmp/p',1,1);
+             INSERT INTO issues (id, project_id, number, title, status, progress, attention, created_at, updated_at)
+               VALUES ('issue','p',7,'Steward','complete','complete','none',1,1);
+             INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq)
+               VALUES ('exec','r','issue','p','complete',1,1);",
+        )
+        .await
+        .unwrap();
+        assert!(!IssueStatus::Complete.is_terminal());
+        let ctx = IssueAttentionContext {
+            project_key: "cairn".to_string(),
+            number: 7,
+            attention: IssueAttention::None,
+            status: IssueStatus::Complete,
+            updated_at: 1,
+        };
+        assert!(idle_fact_for_issue(&db, "issue", &ctx, None)
+            .await
+            .is_none());
+    }
+
     #[test]
     fn fact_keys_distinguish_distinct_facts() {
         let q = AttentionFact::Question {

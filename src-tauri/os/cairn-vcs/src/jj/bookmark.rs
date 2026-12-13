@@ -671,7 +671,7 @@ fn judge_and_take_origin_copy(
             checkout,
             store,
             &git_writes,
-            std::slice::from_ref(&record),
+            super::leased_push::StoreRecord::Origin(std::slice::from_ref(&record)),
             &format!("take origin's fast-forward of {branch}"),
         )
     })
@@ -703,6 +703,106 @@ fn judge_and_take_origin_copy(
             to: observed.to_string(),
         },
     })
+}
+
+/// Mint the store-owned `bookmark` at an adopted upstream contribution's fork
+/// tip, which the store has never seen: the `adopt` act fetched it into
+/// [`contribution_observation_ref`], a namespace no jj import reads, so jj
+/// cannot resolve it until a ref it does read names it.
+///
+/// `commit` is the tip the operator's accepted act recorded. The observation
+/// ref must hold exactly it before anything is written; a later adopt that
+/// overwrote the ref is refused, never minted from. Then, as one record
+/// through [`super::leased_push::record_with_rollback`],
+/// `refs/heads/<bookmark>` is created at `commit` by compare-and-swap from
+/// absent and that one ref is imported
+/// ([`crate::import_local_bookmark_ref`]). A failure before the import
+/// commits deletes the git ref again, so no `refs/heads/agent/...` outlives a
+/// failed mint. The PR's own branch name never becomes a bookmark, a git ref
+/// or a remote record, and no remote (`upstream` included) is imported.
+///
+/// The observation ref is deleted on every exit, whatever the answer.
+///
+/// The caller MUST hold the per-store lock.
+pub fn import_agent_ref_at(
+    jj: &JjEnv,
+    store: &Path,
+    bookmark: &str,
+    commit: &str,
+    contribution_id: &str,
+) -> Result<(), String> {
+    let checkout = super::export::resolve_backing_checkout(store).ok_or_else(|| {
+        format!(
+            "mint `{bookmark}` at the adopted tip: no backing checkout resolved for {}",
+            store.display()
+        )
+    })?;
+    let answer = import_adopted_tip(jj, store, &checkout, bookmark, commit, contribution_id);
+    let removed = delete_contribution_observation(store, contribution_id);
+    match (answer, removed) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(error)) => {
+            log::warn!(
+                "`{bookmark}` minted at {commit}, but its observation ref was not deleted: {error}"
+            );
+            Ok(())
+        }
+        (Err(error), _) => Err(error),
+    }
+}
+
+fn import_adopted_tip(
+    jj: &JjEnv,
+    store: &Path,
+    checkout: &Path,
+    bookmark: &str,
+    commit: &str,
+    contribution_id: &str,
+) -> Result<(), String> {
+    let observation = contribution_observation_ref(contribution_id);
+    let observed = super::leased_push::git_ref(jj, checkout, &observation)?;
+    if observed.as_deref() != Some(commit) {
+        return Err(format!(
+            "the adopted tip {commit} is not what `{observation}` holds ({}); nothing was \
+             written. Re-adopt so the operator accepts the current tip",
+            observed.as_deref().unwrap_or("<absent>")
+        ));
+    }
+    let local = crate::local_bookmark_targets(store, bookmark)?;
+    if !local.is_empty() {
+        return Err(format!(
+            "`{bookmark}` already exists in the store at {}; nothing was written",
+            local.join(" and ")
+        ));
+    }
+    let head = format!("refs/heads/{bookmark}");
+    if let Some(existing) = super::leased_push::git_ref(jj, checkout, &head)? {
+        return Err(format!(
+            "`{head}` already exists in the backing repository at {existing}; nothing was written"
+        ));
+    }
+    let outcome = super::leased_push::record_with_rollback(
+        jj,
+        checkout,
+        store,
+        &[super::leased_push::GitRefWrite {
+            name: head,
+            prior: None,
+            written: Some(commit.to_string()),
+            by_transaction: false,
+        }],
+        super::leased_push::StoreRecord::LocalImport {
+            branch: bookmark,
+            target: commit,
+        },
+        &format!("mint {bookmark} at the adopted contribution tip"),
+    )
+    .map_err(|error| format!("mint `{bookmark}` at the adopted tip {commit}: {error}"))?;
+    if let super::leased_push::RecordOutcome::CommittedUnverified { note } = outcome {
+        log::warn!("`{bookmark}` minted at the adopted tip {commit}, but unverified: {note}");
+    }
+    log::info!("store bookmark `{bookmark}` minted at the adopted contribution tip {commit}");
+    Ok(())
 }
 
 /// Read back a committed fast-forward take: the bookmark, the tracked origin

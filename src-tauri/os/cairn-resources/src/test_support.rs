@@ -51,6 +51,7 @@ pub fn shipping_execution_snapshot_json(issue_id: &str, project_id: &str) -> Str
     let pr = node("pr", "PR", RecipeNodeType::Pr, None);
     serde_json::to_string(&ExecutionSnapshot {
         continuity: Default::default(),
+        contribution: None,
         branch_target: Default::default(),
         recipe: RecipeSnapshot {
             id: "recipe".to_string(),

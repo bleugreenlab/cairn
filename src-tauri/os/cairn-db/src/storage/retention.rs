@@ -772,6 +772,19 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // the slots an operator fills by hand, and kept so a slot reference stays
     // stable.
     keep("secret_slots", IDENTITY),
+    // One row per upstream pull request a fork project contributes: the
+    // operator imports or opens each by hand, so a project holds a handful.
+    // Deleted with its project.
+    owned("upstream_contributions", "projects"),
+    // One row per operator-accepted act on a contribution (adopt, update),
+    // each one Touch ID. The record of what was pushed to a PR upstream's
+    // reviewers see, deleted with its contribution.
+    owned("upstream_contribution_acts", "upstream_contributions"),
+    // At most one row per round of a contribution whose PR upstream settled:
+    // Cairn's resolution of that round's steward and whether its filer was
+    // told. Rounds are filed by hand, so a contribution holds a handful.
+    // Deleted with its contribution.
+    owned("upstream_contribution_settlements", "upstream_contributions"),
     // A handful of rows per year: one per escrow or restore act the operator
     // performs by hand on the desktop. The record of who could reach every
     // stored secret, so kept.

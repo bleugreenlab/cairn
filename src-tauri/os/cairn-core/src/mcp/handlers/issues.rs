@@ -38,6 +38,9 @@ pub struct CreateExecutionSpec {
     /// once every gate is satisfied. "Create the issue and a held execution on
     /// it" in one call.
     pub after: Vec<crate::routes::TriggerClause>,
+    /// `contribution`: the upstream PR the execution stewards. Checked on
+    /// GitHub before the issue exists, so a refusal files nothing.
+    pub contribution: Option<crate::upstream_contributions::filing::ContributionFiling>,
 }
 
 /// Persist a new issue and emit the standard side effects (embed, sync,
@@ -193,6 +196,32 @@ pub async fn create_issue_in_project(
         ),
         None => None,
     };
+    // A stewarded PR is checked, on GitHub and against the recipe, before the
+    // issue exists: every refusal says nothing was filed, and must be true.
+    let contribution = match (&execution, &resolution) {
+        (Some(spec), Some(resolution)) => match &spec.contribution {
+            Some(named) => {
+                let checked = crate::upstream_contributions::filing::check(
+                    orch,
+                    &ctx.project_key,
+                    None,
+                    &named.named,
+                    spec.branch_target,
+                    spec.continuity.as_ref(),
+                )
+                .await?;
+                crate::upstream_contributions::filing::check_recipe(
+                    orch,
+                    &ctx.project_id,
+                    &resolution.recipe,
+                )
+                .await?;
+                Some((named.filer.clone(), checked))
+            }
+            None => None,
+        },
+        _ => None,
+    };
     let issue = insert_issue_with_context(
         orch,
         &owning_db,
@@ -231,34 +260,58 @@ pub async fn create_issue_in_project(
         // and the watcher wake are identical. If the start fails (a recipe
         // that does not load), surface an error that names the created issue
         // so the caller can retry the start instead of silently dropping it.
-        Some((spec, resolution)) => match super::executions::start_execution(
-            orch,
-            &ctx.project_key,
-            issue.number,
-            super::executions::ExecutionFiling {
+        Some((spec, resolution)) => {
+            let filing = super::executions::ExecutionFiling {
                 principal: spec.principal,
                 resolution,
                 creator: spec.creator,
                 overrides_filed: spec.overrides_filed,
-            },
-            spec.branch_target,
-            spec.continuity,
-            spec.overrides,
+            };
             // The issue was created by this same call, so nothing owns its
             // attempt yet.
-            crate::execution::recipe::LaunchIntent::NewAttempt,
-            spec.after,
-        )
-        .await
-        {
-            Ok(started) => (started.filing, Some(started.record)),
-            Err(error) => {
-                return Err(format!(
-                    "Filed {label}, but starting its execution failed: {error} \
+            let intent = crate::execution::recipe::LaunchIntent::NewAttempt;
+            let started = match contribution {
+                Some((filer, checked)) => {
+                    crate::upstream_contributions::filing::file(
+                        orch,
+                        &filer,
+                        &ctx.project_key,
+                        issue.number,
+                        checked,
+                        filing,
+                        spec.continuity,
+                        spec.overrides,
+                        intent,
+                        spec.after,
+                    )
+                    .await
+                }
+                None => {
+                    super::executions::start_execution(
+                        orch,
+                        &ctx.project_key,
+                        issue.number,
+                        filing,
+                        spec.branch_target,
+                        spec.continuity,
+                        spec.overrides,
+                        intent,
+                        spec.after,
+                        None,
+                    )
+                    .await
+                }
+            };
+            match started {
+                Ok(started) => (started.filing, Some(started.record)),
+                Err(error) => {
+                    return Err(format!(
+                        "Filed {label}, but starting its execution failed: {error} \
                      Append {{recipe}} to {executions_uri} to start it."
-                ))
+                    ))
+                }
             }
-        },
+        }
     };
 
     Ok(CreatedIssueOutcome {

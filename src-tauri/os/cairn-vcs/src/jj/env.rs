@@ -48,7 +48,7 @@ pub(crate) const JJ_DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 /// The remote a fork's upstream is reached through. Read-only: no general
 /// import brings its refs into the store (see `import_holding_tracking_refs`),
 /// and only [`crate::jj::import_remote_bookmark`] imports one of its branches.
-pub const READ_ONLY_REMOTE: &str = "upstream";
+pub const READ_ONLY_REMOTE: &str = cairn_common::upstream_base::UPSTREAM_REMOTE;
 
 /// Passed to the two `jj` commands that import every ref the checkout holds
 /// (`jj git init` of a store and the general `jj git import`), outranking any
@@ -1429,6 +1429,135 @@ pub fn fetch_origin_observation(store_dir: &Path, branch: &str) -> Result<Option
         ));
     }
     Ok(Some(commit))
+}
+
+/// Where an upstream contribution's fork tip waits between the `adopt` act's
+/// fetch and the import of the round's own agent bookmark. Keyed by the
+/// `upstream_contributions` row, never by the PR's head branch: the foreign
+/// branch name never becomes a ref of the store's, not even under
+/// `refs/cairn/`. Under `refs/cairn/`, which compaction treats as a pin, so
+/// the fetched objects survive until the import takes them.
+pub fn contribution_observation_ref(contribution_id: &str) -> String {
+    format!("refs/cairn/contribution-observed/{contribution_id}")
+}
+
+/// Fetch origin's `head_branch` (the PR's head branch on the fork) into
+/// [`contribution_observation_ref`] and answer the commit it names, or
+/// `Ok(None)` when origin has no such branch.
+///
+/// The same shape as [`fetch_origin_observation`], for a branch the store does
+/// NOT own: no `refs/remotes/origin/<branch>`, no `<branch>@origin`, no jj
+/// operation, no tags. Network I/O, so callers run it outside the store lock
+/// and inside the repository's fetch lock.
+pub fn fetch_contribution_observation(
+    store_dir: &Path,
+    contribution_id: &str,
+    head_branch: &str,
+) -> Result<Option<String>, String> {
+    let checkout = super::export::resolve_backing_checkout(store_dir).ok_or_else(|| {
+        format!(
+            "git fetch origin branch `{head_branch}`: no backing checkout resolved for {}",
+            store_dir.display()
+        )
+    })?;
+    let observation = contribution_observation_ref(contribution_id);
+    let refspec = contribution_fetch_refspec(contribution_id, head_branch)?;
+    let output = bounded_command_output(
+        cairn_platform::env::git()
+            .args(["fetch", "--no-tags", "--refmap=", "origin", &refspec])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .current_dir(&checkout),
+        JJ_NETWORK_TIMEOUT,
+        "git fetch origin",
+    )?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("couldn't find remote ref") {
+            delete_observation_ref(&checkout, &observation);
+            return Ok(None);
+        }
+        return Err(format!(
+            "git fetch origin branch `{head_branch}`: {}",
+            stderr.trim()
+        ));
+    }
+    let resolved = cairn_platform::env::git()
+        .args(["rev-parse", "--verify", "--quiet", &observation])
+        .current_dir(&checkout)
+        .output()
+        .map_err(|error| format!("read {observation}: {error}"))?;
+    let commit = String::from_utf8_lossy(&resolved.stdout).trim().to_string();
+    if !resolved.status.success() || commit.is_empty() {
+        return Err(format!(
+            "git fetch origin branch `{head_branch}` succeeded but {observation} does not resolve"
+        ));
+    }
+    Ok(Some(commit))
+}
+
+/// The one refspec [`fetch_contribution_observation`] fetches. The `+` forces
+/// only the private observation ref, which each adoption overwrites; nothing
+/// pushed ever carries it. A branch name that could address anything but one
+/// branch is refused.
+pub fn contribution_fetch_refspec(
+    contribution_id: &str,
+    head_branch: &str,
+) -> Result<String, String> {
+    let plain = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('-')
+            && !part.starts_with("refs/")
+            && !part.contains([':', ' ', '*', '^', '~', '?', '[', '\\', '+'])
+            && !part.contains("..")
+    };
+    if !plain(head_branch) {
+        return Err(format!("`{head_branch}` is not a plain branch name"));
+    }
+    if !plain(contribution_id) || contribution_id.contains('/') {
+        return Err(format!("`{contribution_id}` is not a contribution id"));
+    }
+    Ok(format!(
+        "+refs/heads/{head_branch}:{}",
+        contribution_observation_ref(contribution_id)
+    ))
+}
+
+/// Delete [`contribution_observation_ref`]; deleting an absent ref is success.
+pub fn delete_contribution_observation(
+    store_dir: &Path,
+    contribution_id: &str,
+) -> Result<(), String> {
+    let checkout = super::export::resolve_backing_checkout(store_dir).ok_or_else(|| {
+        format!(
+            "delete the contribution observation: no backing checkout resolved for {}",
+            store_dir.display()
+        )
+    })?;
+    let observation = contribution_observation_ref(contribution_id);
+    let output = cairn_platform::env::git()
+        .args(["update-ref", "-d", &observation])
+        .current_dir(&checkout)
+        .output()
+        .map_err(|error| format!("delete {observation}: {error}"))?;
+    let still = cairn_platform::env::git()
+        .args(["rev-parse", "--verify", "--quiet", &observation])
+        .current_dir(&checkout)
+        .output()
+        .map_err(|error| format!("read {observation}: {error}"))?;
+    if still.status.success() {
+        return Err(format!(
+            "delete {observation}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+fn delete_observation_ref(checkout: &Path, observation: &str) {
+    let _ = cairn_platform::env::git()
+        .args(["update-ref", "-d", observation])
+        .current_dir(checkout)
+        .output();
 }
 
 /// How long a fetch that outlived its deadline may take to prove its process

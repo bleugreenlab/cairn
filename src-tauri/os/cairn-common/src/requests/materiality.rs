@@ -30,6 +30,7 @@ use thiserror::Error;
 use super::{
     ActorFacts, DrainAcceptance, ExecutorFloorWitness, FencedCommandAcceptance, FencedCommandAct,
     FencedCommandCommitFacts, FencedCommandExecutorFacts, FencedCommandFacts, RequestKind,
+    UpstreamContributionAct,
 };
 use crate::approvals::put_text;
 use crate::identity::{IdentityValidationError, SignedCoverage, SignedDigest};
@@ -121,13 +122,21 @@ pub enum FactField {
     SlotMcp,
     SlotNextGeneration,
     SlotSuggestedImport,
+    // upstream_contribution
+    ContributionTarget,
+    ContributionTip,
+    ContributionHead,
+    ContributionPr,
+    ContributionCommits,
+    ContributionUpstream,
+    ContributionNotice,
     // create_thread
     ThreadAct,
 }
 
 impl FactField {
     /// Every field, in declaration order.
-    pub const ALL: [FactField; 43] = [
+    pub const ALL: [FactField; 50] = [
         FactField::Availability,
         FactField::UnknownField,
         FactField::Requesters,
@@ -170,6 +179,13 @@ impl FactField {
         FactField::SlotMcp,
         FactField::SlotNextGeneration,
         FactField::SlotSuggestedImport,
+        FactField::ContributionTarget,
+        FactField::ContributionTip,
+        FactField::ContributionHead,
+        FactField::ContributionPr,
+        FactField::ContributionCommits,
+        FactField::ContributionUpstream,
+        FactField::ContributionNotice,
         FactField::ThreadAct,
     ];
 
@@ -184,6 +200,15 @@ impl FactField {
             // A requested thread is its frozen act: name, parent, charter and
             // options, all from the requester.
             FrozenAct | DrainTarget | SlotSuggestedImport | ThreadAct => Class::Frozen,
+            // Which act on which PR and which ref on origin: fixed by the
+            // filing job, never by facts.
+            ContributionTarget => Class::Frozen,
+            // Origin's tip moving (a hand push), the head to be pushed moving,
+            // or the PR's state, base or head repository changing: the
+            // operator must read the card again.
+            ContributionTip | ContributionHead | ContributionPr => Class::Material,
+            // Derived from the material heads, or shown and not bound.
+            ContributionCommits | ContributionUpstream | ContributionNotice => Class::Printed,
             // The act is frozen to the device, so a second press cannot help.
             ExecutorDevice => Class::Unacceptable,
             Availability | UnknownField | CredentialFloor | Interpreter | SandboxMode => {
@@ -258,6 +283,13 @@ impl FactField {
             SlotMcp => "MCP server configuration",
             SlotNextGeneration => "next generation",
             SlotSuggestedImport => "suggested import",
+            ContributionTarget => "the pull request and ref",
+            ContributionTip => "origin's tip of the PR branch",
+            ContributionHead => "the commit to push",
+            ContributionPr => "the pull request on GitHub",
+            ContributionCommits => "commits and diffs",
+            ContributionUpstream => "upstream's default branch",
+            ContributionNotice => "notes",
             ThreadAct => "the requested thread",
         }
     }
@@ -413,6 +445,7 @@ fn actor_facts<W: Walk>(w: &mut W, kind: RequestKind, shown: &ActorFacts, curren
         policy_project_id,
         drain,
         fenced_command,
+        upstream_contribution,
     } = shown;
     w.typed(
         FactField::RunningBuild,
@@ -452,12 +485,131 @@ fn actor_facts<W: Walk>(w: &mut W, kind: RequestKind, shown: &ActorFacts, curren
         (Some(from), Some(to)) => fenced_acceptance(w, from, to),
         (from, to) => w.typed(FactField::FrozenAct, "fenced_command", from, to),
     }
+    // Absent on both sides, the field adds nothing to the walk, so every other
+    // kind projects to the bytes it did before this field existed and the
+    // signatures already given over those projections still verify.
+    match (upstream_contribution, &current.upstream_contribution) {
+        (None, None) => {}
+        (Some(from), Some(to)) => contribution_acceptance(w, from, to),
+        (from, to) => w.typed(
+            FactField::ContributionTarget,
+            "upstream_contribution",
+            from,
+            to,
+        ),
+    }
     match kind {
         RequestKind::FencedCommand => fenced_document(w, document, &current.document),
         RequestKind::LiftDrain => drain_document(w, document, &current.document),
         RequestKind::Rebuild => rebuild_document(w, document, &current.document),
         RequestKind::SecretSlot => slot_document(w, document, &current.document),
+        RequestKind::UpstreamContribution => contribution_document(w, document, &current.document),
         RequestKind::CreateThread => thread_document(w, document, &current.document),
+    }
+}
+
+fn contribution_acceptance<W: Walk>(
+    w: &mut W,
+    shown: &UpstreamContributionAct,
+    current: &UpstreamContributionAct,
+) {
+    let UpstreamContributionAct {
+        act,
+        upstream_full_name,
+        pr_number,
+        origin_repository,
+        head_ref,
+        expected_old,
+        new_head,
+        new_tree,
+        refspec,
+        prior_branch_head,
+    } = shown;
+    let key = |name: &str| format!("upstream_contribution.{name}");
+    w.typed(
+        FactField::ContributionTarget,
+        &key("act"),
+        act,
+        &current.act,
+    );
+    w.typed(
+        FactField::ContributionTarget,
+        &key("upstreamFullName"),
+        upstream_full_name,
+        &current.upstream_full_name,
+    );
+    w.typed(
+        FactField::ContributionTarget,
+        &key("prNumber"),
+        pr_number,
+        &current.pr_number,
+    );
+    w.typed(
+        FactField::ContributionTarget,
+        &key("originRepository"),
+        origin_repository,
+        &current.origin_repository,
+    );
+    w.typed(
+        FactField::ContributionTarget,
+        &key("headRef"),
+        head_ref,
+        &current.head_ref,
+    );
+    w.typed(
+        FactField::ContributionTip,
+        &key("expectedOld"),
+        expected_old,
+        &current.expected_old,
+    );
+    w.typed(
+        FactField::ContributionHead,
+        &key("newHead"),
+        new_head,
+        &current.new_head,
+    );
+    w.typed(
+        FactField::ContributionHead,
+        &key("newTree"),
+        new_tree,
+        &current.new_tree,
+    );
+    w.typed(
+        FactField::ContributionHead,
+        &key("refspec"),
+        refspec,
+        &current.refspec,
+    );
+    w.typed(
+        FactField::ContributionHead,
+        &key("priorBranchHead"),
+        prior_branch_head,
+        &current.prior_branch_head,
+    );
+}
+
+/// An `upstream_contribution` card's document. What the act binds is typed on
+/// [`ActorFacts::upstream_contribution`]; the document carries what the card
+/// shows about it.
+fn contribution_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
+    let (from, to) = (object(shown), object(current));
+    for key in keys(&from, &to) {
+        let (a, b) = (from.get(key).copied(), to.get(key).copied());
+        let field = match key {
+            "observedAt" => FactField::ObservedAt,
+            "act" => FactField::ContributionTarget,
+            "pr" => FactField::ContributionPr,
+            "movedOutsideCairn" => FactField::ContributionTip,
+            "commits" | "commitCount" | "netDiff" | "roundDiff" => FactField::ContributionCommits,
+            "upstream" => FactField::ContributionUpstream,
+            "notes" | "credential" | "grandfathered" => FactField::ContributionNotice,
+            "checks" => {
+                checks(w, a, b);
+                continue;
+            }
+            _ => FactField::UnknownField,
+        };
+        w.json(field, &format!("document.{key}"), a, b);
     }
 }
 
@@ -1523,6 +1675,13 @@ mod tests {
             | SlotMcp
             | SlotNextGeneration
             | SlotSuggestedImport
+            | ContributionTarget
+            | ContributionTip
+            | ContributionHead
+            | ContributionPr
+            | ContributionCommits
+            | ContributionUpstream
+            | ContributionNotice
             | ThreadAct => ordinal(field) < FactField::ALL.len(),
         }
     }
@@ -1557,6 +1716,7 @@ mod tests {
     fn fenced(generation: u64, floor: &str, name: &str, scratch: Option<&str>) -> ActorFacts {
         let act = act();
         ActorFacts {
+            upstream_contribution: None,
             document: json!({
                 "executor": {"name": name, "os": "macos", "executorId": act.executor_id, "deviceId": act.device_id, "credentialFloor": floor},
                 "commit": {"id": act.commit, "branch": act.branch, "diffUri": "x/diff"},
@@ -1601,6 +1761,7 @@ mod tests {
 
     fn slot(import: Option<&str>) -> ActorFacts {
         ActorFacts {
+            upstream_contribution: None,
             document: json!({
                 "current": null, "mcp": null, "nextGeneration": 1, "replace": false,
                 "spec": {"consumer": {"kind": "mcp_server", "server": "linear"},
@@ -1699,6 +1860,7 @@ mod tests {
 
     fn drain(generation: u64, revision: u64, owners: Value) -> ActorFacts {
         ActorFacts {
+            upstream_contribution: None,
             document: json!({"executor": {"uri": "cairn://executors/a", "id": "id", "drainKey": "k"}, "machineRevision": revision, "owners": owners}),
             running_version: None,
             main_commit: None,
@@ -1737,6 +1899,7 @@ mod tests {
 
     fn rebuild(candidate: &str, checks: Value, observed: i64) -> ActorFacts {
         ActorFacts {
+            upstream_contribution: None,
             document: json!({"observedAt": observed, "candidate": {"branch": "main", "commit": candidate}, "checks": checks}),
             running_version: Some("0.1.0".into()),
             main_commit: Some(candidate.into()),

@@ -390,6 +390,7 @@ mod tests {
             .expect("bundled recipe parses")
             .into_recipe(Some("default".to_string()), None);
         ExecutionSnapshot {
+            contribution: None,
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {

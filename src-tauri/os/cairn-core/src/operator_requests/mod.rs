@@ -16,6 +16,7 @@ pub mod secret_slot;
 pub mod security_key;
 #[cfg(test)]
 mod tests;
+pub mod upstream_contribution;
 pub mod wait;
 
 use std::sync::Arc;
@@ -517,9 +518,38 @@ pub(crate) async fn file_for(
     input: FileOperatorRequest,
     answered_by_call: bool,
 ) -> Result<FiledOperatorRequest, String> {
+    file_inner(orch, request, input, None, answered_by_call).await
+}
+
+/// Files a request whose frozen target Cairn built itself, never the filer:
+/// an `upstream_contribution` `adopt`, filed on behalf of the run naming the
+/// PR in an execution.
+pub(crate) async fn file_frozen(
+    orch: &Orchestrator,
+    request: &CallbackRequest,
+    input: FileOperatorRequest,
+    frozen: String,
+) -> Result<FiledOperatorRequest, String> {
+    file_inner(orch, request, input, Some(frozen), false).await
+}
+
+async fn file_inner(
+    orch: &Orchestrator,
+    request: &CallbackRequest,
+    input: FileOperatorRequest,
+    frozen: Option<String>,
+    answered_by_call: bool,
+) -> Result<FiledOperatorRequest, String> {
     if input.kind == RequestKind::CreateThread {
         return Err("A thread is requested by appending {name, jurisdiction} to the threads collection it would live in (cairn://p/PROJECT/threads, or a parent thread's cairn:~/threads), which checks who may ask and files the request; it is not filed here.".into());
     }
+    if input.act.is_some() && input.kind != RequestKind::UpstreamContribution {
+        return Err(format!(
+            "`act` belongs to upstream_contribution; {} takes none",
+            input.kind.as_str()
+        ));
+    }
+    let filed_target = input.target.is_some();
     let adapter = consumer(orch, input.kind).await?;
     let Origin {
         uri: origin_uri,
@@ -540,7 +570,9 @@ pub(crate) async fn file_for(
     if waiting.is_empty()
         && matches!(
             input.kind,
-            RequestKind::FencedCommand | RequestKind::SecretSlot
+            RequestKind::FencedCommand
+                | RequestKind::SecretSlot
+                | RequestKind::UpstreamContribution
         )
     {
         waiting.push(origin_uri.clone());
@@ -570,6 +602,12 @@ pub(crate) async fn file_for(
             &fenced_command::freeze(orch, request, input.target.as_ref()).await?,
         )?),
         RequestKind::SecretSlot => slot.as_ref().map(|slot| slot.slot.name.clone()),
+        RequestKind::UpstreamContribution => Some(match frozen {
+            Some(frozen) => frozen,
+            None => {
+                upstream_contribution::freeze_update(orch, request, filed_target, input.act).await?
+            }
+        }),
         kind => text_target(kind, input.target)?,
     };
     let facts = adapter.facts(orch, None, target_text.as_deref()).await?;
@@ -694,7 +732,23 @@ pub(crate) async fn file_for(
                 json!({"slot":slot}),
             )
         }
-        RequestKind::CreateThread => unreachable!("refused at the top of file_for"),
+        RequestKind::UpstreamContribution => {
+            if !requirements.commits.is_empty() {
+                return Err("requirements.commits is supported only for rebuild".into());
+            }
+            let encoded = target_text
+                .clone()
+                .ok_or("upstream_contribution requires its frozen filing")?;
+            let filing = upstream_contribution::decode(Some(&encoded))?;
+            (
+                Some(encoded),
+                filing.contribution.contribution_id.clone(),
+                upstream_contribution::coalescing_key(&filing),
+                None,
+                json!({"act": filing.act.as_str(), "executionId": filing.execution_id}),
+            )
+        }
+        RequestKind::CreateThread => unreachable!("refused at the top of file_inner"),
     };
     // Filing identity describes what was asked, not the moving source state
     // that resolved its fixed minimum. A redelivery must preserve that minimum.
@@ -1208,6 +1262,7 @@ pub(crate) async fn accept_with(
         ids.dedup();
         let current_version = now_facts.latest.version;
         let envelope = RequestAcceptance {
+            upstream_contribution: facts.upstream_contribution.clone(),
             schema_version: 1,
             install_id: orch.anon_device_manager.device_id(),
             workspace_id: request.workspace_id.clone(),
@@ -1224,6 +1279,7 @@ pub(crate) async fn accept_with(
                 request.kind,
                 request.target.as_deref(),
                 facts.fenced_command.as_ref(),
+                facts.upstream_contribution.as_ref(),
             )),
             facts_version: current_version,
             shown_facts_version: (current_version != facts_version || !changes.is_empty())
@@ -1361,6 +1417,15 @@ async fn check_snapshot(
         }
         RequestKind::SecretSlot => {
             return Err("A secret_slot card is answered only by its supply".into());
+        }
+        RequestKind::UpstreamContribution => {
+            let accepted = acceptance
+                .upstream_contribution
+                .as_ref()
+                .ok_or("upstream_contribution requires the act it binds")?;
+            if facts.upstream_contribution.as_ref() != Some(accepted) {
+                return Err("The displayed act differs from the act the facts describe".into());
+            }
         }
         RequestKind::CreateThread => {
             if acceptance.target != request.target
@@ -1553,6 +1618,7 @@ impl AcceptedRequestContext {
             self.acceptance.kind,
             self.acceptance.target.as_deref(),
             self.acceptance.fenced_command.as_ref(),
+            self.acceptance.upstream_contribution.as_ref(),
         )) {
             return Err("Request acceptance act binding does not match".into());
         }
@@ -1625,6 +1691,7 @@ pub(crate) async fn dispatch_accepted(orch: &Orchestrator, event_id: &str) -> Re
             expected.kind,
             expected.target.as_deref(),
             expected.fenced_command.as_ref(),
+            expected.upstream_contribution.as_ref(),
         ))
         || meets_policy(expected.kind, &expected.appearance, None).is_err()
     {
@@ -1758,6 +1825,7 @@ pub(crate) async fn recover_claimed_request(
             intended.kind,
             intended.target.as_deref(),
             intended.fenced_command.as_ref(),
+            intended.upstream_contribution.as_ref(),
         ))
     {
         return Err(

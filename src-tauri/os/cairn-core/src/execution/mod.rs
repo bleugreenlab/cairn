@@ -37,6 +37,7 @@ pub mod checks_status;
 pub mod checks_turn_end;
 pub mod conditions;
 pub mod continuity;
+pub mod contribution_branch;
 pub mod creation;
 pub mod dag;
 pub mod delegation;

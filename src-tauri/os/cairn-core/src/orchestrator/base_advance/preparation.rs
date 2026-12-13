@@ -2926,6 +2926,21 @@ impl Context<'_> {
         // Before every repair and export recovery this phase may make.
         self.refuse_fenced(&guard, &[branch]).await?;
         let relationship = self.relationship().await?;
+        // A contribution branch catches up only by merge; with no mode in
+        // force it is refused here, the one place a replay is computed, and
+        // never falls back to replay.
+        if !merge_mode {
+            crate::execution::contribution_branch::refuse_replay(
+                self.db,
+                &relationship.owner_job_id,
+                branch,
+            )
+            .await
+            .map_err(|reason| PreparationRefusal::Unresolved {
+                coordinate: branch.to_string(),
+                reason,
+            })?;
+        }
         // Under the snapshot guard, before any path can answer: the install
         // re-checks under its own guard, since compute runs without one.
         self.refuse_held_branch(&relationship).await?;
@@ -6724,6 +6739,18 @@ pub(crate) async fn load_relationship(
         .clone()
         .or_else(|| declared.clone())
         .unwrap_or_else(|| project_default.clone());
+    // Ancestry and catch-up accept a read-only upstream base only for the job
+    // it was admitted for.
+    crate::execution::contribution_branch::admit_upstream_base(
+        db,
+        Some(owner_job_id.as_str()),
+        &base_branch,
+    )
+    .await
+    .map_err(|reason| PreparationRefusal::Unresolved {
+        coordinate: base_branch.clone(),
+        reason,
+    })?;
     if base_branch == branch {
         return Err(PreparationRefusal::Unresolved {
             coordinate: branch.to_string(),

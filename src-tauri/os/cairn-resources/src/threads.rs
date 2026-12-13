@@ -449,9 +449,16 @@ mod tests {
                 (12, "Child issue", "unblocks storage"),
                 (13, "Other issue", "shared foundation"),
             ] {
-                let issue = crate::issue::read_issue(&db, &db, &dbs, "thr", number)
-                    .await
-                    .unwrap();
+                let issue = crate::issue::read_issue_with_sections(
+                    &db,
+                    &db,
+                    &dbs,
+                    "thr",
+                    number,
+                    String::new(),
+                )
+                .await
+                .unwrap();
                 if active == 1 && number == 13 {
                     assert!(!issue.contains("## endorsed by"), "{issue}");
                     continue;
@@ -480,9 +487,10 @@ mod tests {
                 }
             }
             assert_eq!(endorses.matches(&format!(" · {share} · ")).count(), active);
-            let third = crate::issue::read_issue(&db, &db, &dbs, "thr", 14)
-                .await
-                .unwrap();
+            let third =
+                crate::issue::read_issue_with_sections(&db, &db, &dbs, "thr", 14, String::new())
+                    .await
+                    .unwrap();
             assert_eq!(third.contains("## endorsed by"), active == 3, "{third}");
             let stored = db
                 .query_one(
@@ -504,9 +512,10 @@ mod tests {
         }
         endorse(&orch, "i-child", false, "").await;
         endorse(&orch, "i-other", false, "").await;
-        let issue = crate::issue::read_issue(&db, &db, &dbs, "thr", 12)
-            .await
-            .unwrap();
+        let issue =
+            crate::issue::read_issue_with_sections(&db, &db, &dbs, "thr", 12, String::new())
+                .await
+                .unwrap();
         let thread = read_thread(
             &db,
             &dbs,

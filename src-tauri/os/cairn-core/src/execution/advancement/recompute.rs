@@ -178,6 +178,7 @@ mod artifact_present_tests {
             context_config: None,
         };
         serde_json::to_string(&ExecutionSnapshot {
+            contribution: None,
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {
@@ -231,6 +232,7 @@ mod artifact_present_tests {
             context_config: None,
         };
         serde_json::to_string(&ExecutionSnapshot {
+            contribution: None,
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {
@@ -264,6 +266,7 @@ mod artifact_present_tests {
             .expect("bundled recipe parses")
             .into_recipe(Some("default".to_string()), None);
         ExecutionSnapshot {
+            contribution: None,
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {
@@ -811,6 +814,7 @@ mod port_gate_tests {
     /// ctx-self `notes` doc the planner owns.
     fn snapshot_json() -> String {
         let snap = ExecutionSnapshot {
+            contribution: None,
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {
@@ -974,6 +978,7 @@ mod port_gate_tests {
             crate::execution::delegation::resolve_delegated_output_contract(None).unwrap();
         let artifact_name = contract.artifact_name();
         let snap = ExecutionSnapshot {
+            contribution: None,
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {
@@ -1153,6 +1158,7 @@ mod warm_provider_run_tests {
             builder_node: agent_node("build"),
             pr_node,
             snapshot: ExecutionSnapshot {
+                contribution: None,
                 continuity: Default::default(),
                 branch_target: Default::default(),
                 recipe: RecipeSnapshot {

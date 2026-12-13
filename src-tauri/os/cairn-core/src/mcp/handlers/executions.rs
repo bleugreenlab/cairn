@@ -1,6 +1,6 @@
 //! Programmatic execution start via an issue's executions collection.
 //!
-//! Appending `{recipe?, branch?, continuity?, lifecycle?, overrides?, after?}`
+//! Appending `{recipe?, branch?, continuity?, contribution?, lifecycle?, overrides?, after?}`
 //! to `cairn://p/PROJECT/NUMBER/executions` starts a new execution,
 //! on the named recipe or, with none named, on the one Cairn resolves
 //! (`execution::recipe_resolution`). This is the external-driver entry point:
@@ -20,7 +20,7 @@ use crate::orchestrator::Orchestrator;
 use crate::storage::{DbError, LocalDb, RowExt};
 
 /// Resolve `(project_id, issue_id, title)` for a project key + issue number.
-async fn resolve_project_and_issue(
+pub(crate) async fn resolve_project_and_issue(
     db: &LocalDb,
     project_key: &str,
     number: i32,
@@ -188,6 +188,7 @@ pub async fn resolve_filing(
 /// Whether filing `filing` on issue `number` would get past the launch's
 /// configuration checks (the recipe loads and is enabled, the overrides
 /// compile, the branch target is one it declares), without filing anything.
+#[allow(clippy::too_many_arguments)]
 pub async fn check_filing(
     orch: &Orchestrator,
     project_key: &str,
@@ -196,6 +197,7 @@ pub async fn check_filing(
     overrides: Option<&crate::models::LaunchDeltas>,
     branch_target: Option<crate::models::BranchTarget>,
     continuity: Option<crate::models::Continuity>,
+    contribution: Option<&crate::models::ContributionTarget>,
 ) -> Result<(), String> {
     let owning_db = orch.db.for_project(project_key).await;
     let (project_id, issue_id, _) =
@@ -210,6 +212,7 @@ pub async fn check_filing(
             .map(crate::models::LaunchCustomization::Deltas),
         branch_target,
         continuity,
+        contribution.cloned(),
     )
     .await
 }
@@ -378,6 +381,7 @@ pub async fn start_execution_from_collection(
         overrides,
         intent,
         after,
+        None,
     )
     .await
     .map(|started| started.account)
@@ -396,6 +400,7 @@ pub async fn start_execution(
     overrides: Option<crate::models::LaunchDeltas>,
     intent: crate::execution::recipe::LaunchIntent,
     after: Vec<crate::routes::TriggerClause>,
+    contribution: Option<crate::upstream_contributions::filing::ContributionLaunch>,
 ) -> Result<StartedExecution, String> {
     // Route the issue lookup to the database that OWNS the project: a team
     // project's issue rows live wholly in its synced replica (CAIRN-2181), so
@@ -433,6 +438,7 @@ pub async fn start_execution(
         &after,
         filing.principal.clone(),
         crate::execution::recipe::FilingCapture::Caller,
+        contribution,
     )
     .await?;
     let execution = launched.execution;

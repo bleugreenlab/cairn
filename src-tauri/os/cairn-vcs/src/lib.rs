@@ -7,6 +7,7 @@
 
 mod ancestry;
 pub mod checkout;
+pub mod foreign_push;
 pub mod git;
 pub mod history;
 pub mod jj;
@@ -950,6 +951,75 @@ pub fn record_origin_bookmarks(
             #[cfg(test)]
             if let Some(error) = INJECTED_ORIGIN_EXPORT_FAILURE.lock().unwrap().take() {
                 return Err(error);
+            }
+            Ok::<_, String>(tx)
+        };
+        let tx = staged.await.map_err(OriginRecordError::BeforeCommit)?;
+        commit_origin_record(tx, description).await
+    })
+}
+
+/// Bring ONE new local bookmark into the store from the `refs/heads/<branch>`
+/// git ref the caller wrote at `target`, in one jj transaction that imports
+/// only that ref.
+///
+/// This is the narrow form of `jj git import` for a branch the store is about
+/// to own whose commit jj has never seen (one fetched under `refs/cairn/`,
+/// which no import reads). jj imports the commit, records the git ref, and
+/// creates the bookmark at it; no other ref is imported, no remote is touched,
+/// and nothing is exported. A bookmark of that name already in the store
+/// refuses the whole transaction, as does an import that lands anywhere but
+/// `target`. The caller holds the store lock.
+pub fn import_local_bookmark_ref(
+    repository_path: &Path,
+    branch: &str,
+    target: &str,
+    description: &str,
+) -> Result<(), OriginRecordError> {
+    futures::executor::block_on(async {
+        let staged = async {
+            let repo = load_repo_at_head(repository_path)
+                .await
+                .map_err(|error| error.to_string())?;
+            let existing = repo.view().get_local_bookmark(RefName::new(branch));
+            if existing.is_present() {
+                return Err(format!(
+                    "`{branch}` already exists in the store ({}); nothing imported",
+                    existing
+                        .added_ids()
+                        .map(|id| id.hex())
+                        .collect::<Vec<_>>()
+                        .join(" and ")
+                ));
+            }
+            let mut tx = repo.start_transaction();
+            let options = jj_lib::git::GitImportOptions {
+                abandon_unreachable_commits: false,
+                record_synthetic_predecessors: false,
+                remote_auto_track_bookmarks: HashMap::new(),
+            };
+            jj_lib::git::import_some_refs(tx.repo_mut(), &options, |kind, symbol| {
+                kind == jj_lib::git::GitRefKind::Bookmark
+                    && symbol.remote == jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO
+                    && symbol.name == RefName::new(branch)
+            })
+            .await
+            .map_err(|error| format!("import refs/heads/{branch}: {error}"))?;
+            let imported = tx.repo().view().get_local_bookmark(RefName::new(branch));
+            if imported.as_normal().map(|id| id.hex()).as_deref() != Some(target) {
+                return Err(format!(
+                    "importing refs/heads/{branch} gave the bookmark {}, not {target}; nothing \
+                     imported",
+                    if imported.is_present() {
+                        imported
+                            .added_ids()
+                            .map(|id| id.hex())
+                            .collect::<Vec<_>>()
+                            .join(" and ")
+                    } else {
+                        "<absent>".to_string()
+                    }
+                ));
             }
             Ok::<_, String>(tx)
         };

@@ -1451,6 +1451,35 @@ where
     })?
     .clone();
 
+    // A round of an upstream contribution starts where the operator's adopt
+    // act put it, or not at all; prior branches are not consulted.
+    let contribution = run_db({
+        let db = owning_db.clone();
+        let execution_id = execution_id.to_string();
+        async move {
+            crate::execution::contribution_branch::execution_contribution(&db, &execution_id).await
+        }
+    })?;
+    if let Some(contribution) = contribution {
+        let adopted = run_db({
+            let db = owning_db.clone();
+            let execution_id = execution_id.to_string();
+            async move {
+                crate::execution::contribution_branch::adopted_tip(
+                    &db,
+                    &execution_id,
+                    &contribution,
+                )
+                .await
+                .map(|adopted| (adopted, contribution.display()))
+            }
+        })?;
+        return Ok(match adopted {
+            (Some(adopted), _) => Continuation::Contribution { adopted },
+            (None, pr) => Continuation::AwaitingAdoption { pr },
+        });
+    }
+
     // The mode is read BEFORE anything is short-circuited. A caller that named a
     // coordinate asked a question, and the only honest answers are the head it
     // asked for or a refusal that says why not — minting ordinary work at the
@@ -1507,6 +1536,10 @@ where
                 format!("refusing: {} unrelated heads", candidates.len()),
             Continuation::Unresolved { coordinate, .. } =>
                 format!("refusing: `{coordinate}` names nothing adoptable"),
+            Continuation::Contribution { adopted } =>
+                format!("adopting {}'s fork tip {}", adopted.pr, adopted.tip),
+            Continuation::AwaitingAdoption { pr } =>
+                format!("refusing: {pr} is awaiting the operator's adopt acceptance"),
             Continuation::NotApplicable => "not applicable".to_string(),
         }
     );
@@ -1643,8 +1676,30 @@ where
         admit_new(&name)?;
         Ok(name)
     };
+    let mut mint_name = Some(mint_name);
 
     let base_ref = job.base_branch.as_deref().unwrap_or("HEAD");
+    // A read-only upstream base is accepted only for a contribution's job, and
+    // only once the upstream poll has imported it: it never falls back.
+    let upstream_base =
+        run_db_borrowed(crate::execution::contribution_branch::admit_upstream_base(
+            &journal,
+            Some(job.id.as_str()),
+            base_ref,
+        ))?;
+    if let Some(upstream) = &upstream_base {
+        if crate::jj::remote_bookmark_target(store, crate::jj::READ_ONLY_REMOTE, upstream.branch())?
+            .is_none()
+        {
+            return Err(format!(
+                "`{base_ref}` is not in the store yet: upstream tracking has not imported \
+                 upstream's `{}`. Nothing was minted; the job starts once the upstream poll \
+                 has fetched it.",
+                upstream.branch()
+            )
+            .into());
+        }
+    }
     refuse_fenced_coordinate(orch, store, base_ref)?;
 
     // Only a job about to MINT a branch has a continuity question: an inheriting
@@ -1662,12 +1717,27 @@ where
         refuse_fenced_coordinate(orch, store, &adopted.branch)?;
     }
 
+    // A contribution round's bookmark is minted here, at the adopted tip,
+    // and the coordinate below then finds it in place.
+    let contribution_branch = match &continuation {
+        crate::execution::continuity::Continuation::Contribution { adopted } => {
+            let mint = mint_name
+                .take()
+                .ok_or_else(|| "the branch name was already minted".to_string())?;
+            let branch = mint()?;
+            refuse_fenced_coordinate(orch, store, &branch)?;
+            mint_contribution_branch(jj, store, &branch, adopted)?;
+            Some(branch)
+        }
+        _ => None,
+    };
+
     let (branch, base_commit) = select_job_coordinate(
         behavior,
         CoordinateRequest {
             job_id: &job.id,
             parent_job_id: job.parent_job_id.as_deref(),
-            existing_branch: job.branch.as_deref(),
+            existing_branch: contribution_branch.as_deref().or(job.branch.as_deref()),
             recorded_base: job.base_commit.as_deref(),
             base_ref,
             adopt_head: continuation.adopt_head(),
@@ -1682,7 +1752,10 @@ where
             Ok(parent)
         },
         || {
-            let branch = mint_name()?;
+            let mint = mint_name
+                .take()
+                .ok_or_else(|| "the branch name was already minted".to_string())?;
+            let branch = mint()?;
             refuse_fenced_coordinate(orch, store, &branch)?;
             Ok(branch)
         },
@@ -1691,11 +1764,64 @@ where
     if let Some(branch) = branch.as_deref() {
         refuse_fenced_coordinate(orch, store, branch)?;
     }
+    // Tenet 1436: the adopt acceptance is the operator's act that sets this
+    // new bookmark to merge catch-up mode, recorded in its audit trail.
+    if let (
+        crate::execution::continuity::Continuation::Contribution { adopted },
+        Some(branch),
+        Some(upstream),
+    ) = (
+        &continuation,
+        contribution_branch.as_deref(),
+        &upstream_base,
+    ) {
+        let reviewed_through = crate::jj::remote_bookmark_target(
+            store,
+            crate::jj::READ_ONLY_REMOTE,
+            upstream.branch(),
+        )?
+        .ok_or_else(|| format!("`{base_ref}` left the store during preparation"))?;
+        run_db_borrowed(crate::execution::contribution_branch::set_merge_mode(
+            &journal,
+            &job.project_id,
+            store,
+            branch,
+            &job.id,
+            adopted,
+            &reviewed_through,
+        ))?;
+    }
     Ok(StoreCoordinate {
         branch,
         base_commit,
         continuation,
     })
+}
+
+/// Mint a contribution round's bookmark at the adopted fork tip. A tip the
+/// store already holds (a round continuing the head Cairn last pushed) is an
+/// ordinary bookmark create; one it has never seen is imported from the adopt
+/// act's observation ref, which is deleted either way. The caller holds the
+/// store lock.
+fn mint_contribution_branch(
+    jj: &crate::jj::JjEnv,
+    store: &Path,
+    branch: &str,
+    adopted: &crate::execution::contribution_branch::AdoptedTip,
+) -> Result<(), String> {
+    if crate::jj::revset_commit(jj, store, &adopted.tip).is_some() {
+        let created = crate::jj::create_bookmark_at(jj, store, branch, &adopted.tip);
+        if let Err(error) =
+            crate::jj::delete_contribution_observation(store, &adopted.contribution_id)
+        {
+            log::warn!(
+                "contribution observation for {} not deleted: {error}",
+                adopted.pr
+            );
+        }
+        return created;
+    }
+    crate::jj::import_agent_ref_at(jj, store, branch, &adopted.tip, &adopted.contribution_id)
 }
 
 /// Sync the shared store with the project's git under the per-store lock, for a

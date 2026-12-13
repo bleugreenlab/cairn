@@ -475,6 +475,7 @@ pub(crate) async fn prepare_thread_host(
     agents.insert(agent_id.to_string(), agent);
     let now = chrono::Utc::now().timestamp();
     let mut snapshot = ExecutionSnapshot {
+        contribution: None,
         continuity: Default::default(),
         recipe: crate::models::RecipeSnapshot {
             // Named for its job at install, once the birth has minted it.
@@ -583,6 +584,7 @@ async fn create_host_execution(
     }
     let now = chrono::Utc::now().timestamp();
     let mut snapshot = ExecutionSnapshot {
+        contribution: None,
         continuity: Default::default(),
         recipe: crate::models::RecipeSnapshot {
             id: format!("host-{}", job.id),

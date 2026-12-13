@@ -108,6 +108,29 @@ pub(super) async fn dispatch(
 mod tests {
     use super::*;
     use serde_json::json;
+    /// An `update` is filed by naming the act alone: no ref, head or PR key
+    /// exists to name them, so the record refuses each.
+    #[test]
+    fn a_contribution_update_names_only_its_act() {
+        let filed = file_input(
+            &json!({"kind":"upstream_contribution","act":"update","rationale":"round 2"}),
+        )
+        .unwrap();
+        assert_eq!(
+            filed.input.act,
+            Some(cairn_common::requests::ContributionAct::Update)
+        );
+        for key in ["ref", "head", "newHead", "pr", "headRef", "sha"] {
+            let mut input = json!({"kind":"upstream_contribution","act":"update","rationale":"r"});
+            input[key] = json!("x");
+            assert!(file_input(&input).is_err(), "{key} must be refused");
+        }
+        assert!(
+            file_input(&json!({"kind":"upstream_contribution","act":"push","rationale":"r"}))
+                .is_err()
+        );
+    }
+
     #[test]
     fn filing_cannot_supply_requester_or_operator_identity() {
         for key in [

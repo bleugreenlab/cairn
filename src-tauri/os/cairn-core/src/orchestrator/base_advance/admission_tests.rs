@@ -601,6 +601,13 @@ const ADMITTED_ELSEWHERE: &[(&str, &str, &str)] = &[
          creates the bookmark",
     ),
     (
+        "execution/jobs/lifecycle.rs",
+        "create_bookmark_at(",
+        "mint_contribution_branch runs inside prepare_store_coordinate, after the same \
+         branch_create_permit, when a contribution round mints at an adopted tip the store \
+         already holds",
+    ),
+    (
         "execution/teardown.rs",
         "retire_bookmark_expecting(",
         "the retirement admits the branch by permit under its guard and reservation before \

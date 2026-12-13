@@ -154,6 +154,7 @@ const COPY: &[&str] = &[
     "tool_invocations",
     "trigger_accumulator_state",
     "turns",
+    "upstream_contributions",
     "vibe_axes",
     "workspaces",
 ];
@@ -202,6 +203,7 @@ const CREDENTIAL: &[&str] = &[
     "served_api_clients",
     "subscription_periods",
     "thread_db_grants",
+    "upstream_contribution_acts",
 ];
 
 const OPERATIONAL: &[&str] = &[

@@ -13,6 +13,58 @@
 use std::path::Path;
 use std::process::Command;
 
+/// A fork project's upstream repository, for reads only. Its one command reads
+/// one pull request by number through the REST API, with the repository
+/// written into the path, so `gh`'s own repository resolution never decides.
+/// It runs on the host's `gh` login: the GitHub App has no installation on a
+/// third party's repository. Nothing here can create, edit or comment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UpstreamRepo {
+    full_name: String,
+}
+
+impl UpstreamRepo {
+    pub(crate) fn new(full_name: &str) -> Result<Self, String> {
+        // GitHub's own alphabets: an owner is letters, digits and hyphens; a
+        // repository name may also hold `_` and `.`. Anything else (`{`, `:`,
+        // a space) is something `gh api` would expand or misread.
+        let owner_ok = |part: &str| {
+            !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        };
+        let name_ok = |part: &str| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        };
+        match full_name.split_once('/') {
+            Some((owner, name)) if owner_ok(owner) && name_ok(name) => Ok(Self {
+                full_name: full_name.to_string(),
+            }),
+            _ => Err(format!(
+                "`{full_name}` is not an `owner/name` GitHub repository, so `gh` was not run"
+            )),
+        }
+    }
+
+    /// `gh api repos/<owner>/<name>/pulls/<number>`, a GET, unable to prompt.
+    pub(crate) fn pr_read(&self, number: i64) -> Command {
+        #[cfg(test)]
+        let mut command = testing::pr_read_double(&self.full_name)
+            .map(Command::new)
+            .unwrap_or_else(crate::env::gh);
+        #[cfg(not(test))]
+        let mut command = crate::env::gh();
+        command
+            .args(["api", &format!("repos/{}/pulls/{number}", self.full_name)])
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_NO_UPDATE_NOTIFIER", "1");
+        command
+    }
+}
+
 /// A project's origin repository on GitHub.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OriginRepo {
@@ -145,6 +197,33 @@ impl OriginRepo {
     }
 }
 
+/// Doubles for `gh`'s pull-request reads, so no test reaches GitHub. `gh`
+/// resolves through the process's cached user PATH, which no test can point
+/// elsewhere; a program registered for an upstream repository is run in its
+/// place, with `gh`'s arguments.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::{LazyLock, Mutex};
+
+    static PR_READ_DOUBLES: LazyLock<Mutex<HashMap<String, PathBuf>>> =
+        LazyLock::new(Default::default);
+
+    /// Serve every pull-request read of `upstream` (`owner/name`) by running
+    /// `program`.
+    pub(crate) fn serve_pr_reads(upstream: &str, program: PathBuf) {
+        PR_READ_DOUBLES
+            .lock()
+            .unwrap()
+            .insert(upstream.to_string(), program);
+    }
+
+    pub(super) fn pr_read_double(upstream: &str) -> Option<PathBuf> {
+        PR_READ_DOUBLES.lock().unwrap().get(upstream).cloned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::OriginRepo;
@@ -257,6 +336,20 @@ mod tests {
                 "bleugreen:agent/x"
             ]
         );
+    }
+
+    /// The upstream read is a GET of one pull request whose path names the
+    /// repository; it carries no method, field or subcommand that writes.
+    #[test]
+    fn the_upstream_read_names_its_repository_and_only_reads() {
+        let upstream = super::UpstreamRepo::new("jundot/omlx").unwrap();
+        assert_eq!(
+            argv(&upstream.pr_read(5780)),
+            ["api", "repos/jundot/omlx/pulls/5780"]
+        );
+        assert!(super::UpstreamRepo::new("{owner}/{repo}").is_err());
+        assert!(super::UpstreamRepo::new("jundot").is_err());
+        assert!(super::UpstreamRepo::new("a/b/c").is_err());
     }
 
     #[test]

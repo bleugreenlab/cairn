@@ -1382,7 +1382,7 @@ pub fn record_leased_push(jj: &JjEnv, store: &Path, heads: &AcceptedHeads) -> Re
         &repo,
         store,
         &git_writes,
-        &records,
+        StoreRecord::Origin(&records),
         "record origin's accepted heads",
     )
     .and_then(committed_or_unverified)
@@ -1398,6 +1398,17 @@ pub(crate) struct GitRefWrite {
     pub(crate) by_transaction: bool,
 }
 
+/// What one [`record_with_rollback`] commits to the store.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum StoreRecord<'a> {
+    /// Origin's copy of branches, through [`crate::record_origin_bookmarks`].
+    Origin(&'a [crate::OriginRecord]),
+    /// A NEW local bookmark at `target`, imported from the `refs/heads/<branch>`
+    /// git ref the record wrote, through [`crate::import_local_bookmark_ref`].
+    /// No remote record is written: origin holds no such branch.
+    LocalImport { branch: &'a str, target: &'a str },
+}
+
 /// The one way a record crosses git and the jj store; see [`RecordOutcome`].
 /// A failure before the commit restores git; an ambiguous commit is settled
 /// by re-reading the store; anything after the commit is committed.
@@ -1405,7 +1416,8 @@ pub(crate) struct GitRefWrite {
 /// The two cannot be written atomically together, so the order and the
 /// failure contract are fixed here. First every pre-written git ref moves by
 /// compare-and-swap. Then the one refs-only jj transaction
-/// ([`crate::record_origin_bookmarks`]) commits, and the result is verified.
+/// ([`crate::record_origin_bookmarks`] or [`crate::import_local_bookmark_ref`])
+/// commits, and the result is verified.
 /// If any step before the commit fails, every git ref already moved (including
 /// one the transaction's own export moved) is put back by compare-and-swap.
 /// A ref found at its prior value counts as restored. So a failed record
@@ -1419,7 +1431,7 @@ pub(crate) fn record_with_rollback(
     repo: &Path,
     store: &Path,
     git_writes: &[GitRefWrite],
-    records: &[crate::OriginRecord],
+    record: StoreRecord<'_>,
     description: &str,
 ) -> Result<RecordOutcome, String> {
     let pre_writes: Vec<&GitRefWrite> = git_writes.iter().filter(|w| !w.by_transaction).collect();
@@ -1431,7 +1443,14 @@ pub(crate) fn record_with_rollback(
     let moved: Vec<&GitRefWrite> = git_writes.iter().collect();
     let committed = match take_injected_record_failure() {
         Some(error) => Err(crate::OriginRecordError::BeforeCommit(error)),
-        None => crate::record_origin_bookmarks(store, records, description),
+        None => match record {
+            StoreRecord::Origin(records) => {
+                crate::record_origin_bookmarks(store, records, description)
+            }
+            StoreRecord::LocalImport { branch, target } => {
+                crate::import_local_bookmark_ref(store, branch, target, description)
+            }
+        },
     };
     let mut note = None;
     match committed {
@@ -1442,7 +1461,7 @@ pub(crate) fn record_with_rollback(
         // The commit may have landed: only the settled store says which, and
         // restoring git under a committed view would recreate the very
         // disagreement an import folds into the local bookmarks.
-        Err(crate::OriginRecordError::AtCommit(error)) => match settled_records(store, records) {
+        Err(crate::OriginRecordError::AtCommit(error)) => match settled_record(store, record) {
             Ok(Settled::Targets) => {
                 note = Some(format!(
                     "the commit reported an error but the store shows it committed: {error}"
@@ -1470,6 +1489,34 @@ pub(crate) fn record_with_rollback(
     if let Some(error) = take_injected_verify_failure() {
         return Ok(RecordOutcome::CommittedUnverified { note: error });
     }
+    let records = match record {
+        StoreRecord::Origin(records) => records,
+        StoreRecord::LocalImport { branch, target } => {
+            let note = match (
+                crate::local_bookmark_targets(store, branch),
+                crate::recorded_origin_bookmark(store, branch),
+            ) {
+                (Ok(local), Ok((None, _))) if local.as_slice() == [target] => None,
+                (Ok(local), Ok((recorded, _))) => Some(format!(
+                    "`{branch}` was imported at {target}, but the store holds the bookmark at \
+                     {} and `{branch}@origin` at {}",
+                    if local.is_empty() {
+                        "<absent>".to_string()
+                    } else {
+                        local.join(" and ")
+                    },
+                    render(&recorded)
+                )),
+                (Err(read), _) | (_, Err(read)) => Some(format!(
+                    "the committed import could not be read back: {read}"
+                )),
+            };
+            if let Some(note) = note {
+                return Ok(RecordOutcome::CommittedUnverified { note });
+            }
+            &[]
+        }
+    };
     for record in records {
         match crate::recorded_origin_bookmark(store, &record.branch) {
             Ok((recorded, tracked))
@@ -1528,6 +1575,24 @@ enum Settled {
     Targets,
     Priors,
     Mixed(String),
+}
+
+/// Where the store settled after an ambiguous commit; see [`settled_records`].
+/// An imported bookmark's prior is absence.
+fn settled_record(store: &Path, record: StoreRecord<'_>) -> Result<Settled, String> {
+    match record {
+        StoreRecord::Origin(records) => settled_records(store, records),
+        StoreRecord::LocalImport { branch, target } => {
+            let local = crate::local_bookmark_targets(store, branch)?;
+            Ok(if local.as_slice() == [target] {
+                Settled::Targets
+            } else if local.is_empty() {
+                Settled::Priors
+            } else {
+                Settled::Mixed(format!("`{branch}` at {}", local.join(" and ")))
+            })
+        }
+    }
 }
 
 /// Where the store settled after an ambiguous commit: every record (and its
@@ -1688,12 +1753,12 @@ pub fn record_origin_observation(
             written: Some(observed.to_string()),
             by_transaction: false,
         }],
-        &[crate::OriginRecord {
+        StoreRecord::Origin(&[crate::OriginRecord {
             branch: branch.to_string(),
             expected: recorded,
             target: Some(observed.to_string()),
             advance_local_from: None,
-        }],
+        }]),
         "record origin's observed head",
     )
     .and_then(committed_or_unverified)
@@ -1796,7 +1861,7 @@ fn judge_retire_record(
     Ok(RecordStep::Write { tracking, recorded })
 }
 
-fn git_ref(jj: &JjEnv, repo: &Path, name: &str) -> Result<Option<String>, String> {
+pub(crate) fn git_ref(jj: &JjEnv, repo: &Path, name: &str) -> Result<Option<String>, String> {
     let output = jj.command_output(
         cairn_platform::env::git()
             .args([

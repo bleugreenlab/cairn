@@ -16,6 +16,11 @@ pub enum RequestKind {
     /// own supply path, never the generic accept: the generic path persists
     /// its payload immutably, and a value must reach no persisted record.
     SecretSlot,
+    /// An act on a pull request a fork project contributes to its upstream
+    /// repository: `adopt` starts a stewarding branch at the PR's fork tip,
+    /// and `update` fast-forwards the PR's head branch on origin. Each act is
+    /// the operator's, accepted with the exact refs and commits it binds.
+    UpstreamContribution,
     /// An agent asks for a thread, top-level or child (tenet 1527). Filed
     /// only by appending to a thread collection, never through the generic
     /// filing; the thread exists only once the operator accepts.
@@ -23,11 +28,12 @@ pub enum RequestKind {
 }
 impl RequestKind {
     /// Every kind, in the order the affordance lists them.
-    pub const ALL: [RequestKind; 5] = [
+    pub const ALL: [RequestKind; 6] = [
         Self::Rebuild,
         Self::LiftDrain,
         Self::FencedCommand,
         Self::SecretSlot,
+        Self::UpstreamContribution,
         Self::CreateThread,
     ];
 
@@ -37,6 +43,7 @@ impl RequestKind {
             Self::LiftDrain => "lift_drain",
             Self::FencedCommand => "fenced_command",
             Self::SecretSlot => "secret_slot",
+            Self::UpstreamContribution => "upstream_contribution",
             Self::CreateThread => "create_thread",
         }
     }
@@ -49,7 +56,9 @@ impl RequestKind {
             Self::Rebuild | Self::LiftDrain | Self::CreateThread => {
                 AcceptancePolicy::OperatorCredential
             }
-            Self::FencedCommand | Self::SecretSlot => AcceptancePolicy::LocalUserVerification,
+            Self::FencedCommand | Self::SecretSlot | Self::UpstreamContribution => {
+                AcceptancePolicy::LocalUserVerification
+            }
         }
     }
 }
@@ -122,6 +131,11 @@ pub struct FileOperatorRequest {
     /// ([`FencedCommandTarget`]). The kind parses it; nothing else reads it.
     #[serde(default)]
     pub target: Option<serde_json::Value>,
+    /// `upstream_contribution` only: which act is asked. An agent files
+    /// `update` and nothing else; `adopt` is filed by Cairn when an execution
+    /// names a PR. Every other kind refuses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub act: Option<ContributionAct>,
     pub rationale: String,
     #[serde(default)]
     pub waiting: Vec<String>,
@@ -525,6 +539,74 @@ pub struct ActorFacts {
     /// The act and executor witness a `fenced_command` card would accept.
     #[serde(default)]
     pub fenced_command: Option<FencedCommandAcceptance>,
+    /// The refs and commits an `upstream_contribution` card would accept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_contribution: Option<UpstreamContributionAct>,
+}
+
+/// Which act an `upstream_contribution` request asks the operator for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContributionAct {
+    /// Start this round's stewarding branch at the PR's fork tip, with merge
+    /// catch-up in force. Acts only inside Cairn.
+    Adopt,
+    /// Fast-forward the PR's head branch on origin to the job's head.
+    Update,
+}
+
+impl ContributionAct {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Adopt => "adopt",
+            Self::Update => "update",
+        }
+    }
+}
+
+impl std::str::FromStr for ContributionAct {
+    type Err = String;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "adopt" => Ok(Self::Adopt),
+            "update" => Ok(Self::Update),
+            other => Err(format!(
+                "upstream_contribution has no act `{other}`; the acts are adopt and update"
+            )),
+        }
+    }
+}
+
+/// Everything an `upstream_contribution` acceptance binds: the act, the pull
+/// request, the ref on origin and the commits. The digest names each field,
+/// so an acceptance authorises exactly this push or adoption and no other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpstreamContributionAct {
+    pub act: ContributionAct,
+    /// `owner/name` of the upstream repository the PR is open on.
+    pub upstream_full_name: String,
+    pub pr_number: i64,
+    /// `owner/name` of origin, the only repository an act ever writes to.
+    pub origin_repository: String,
+    /// The PR's head branch on origin, as a full ref (`refs/heads/<branch>`).
+    pub head_ref: String,
+    /// Origin's tip of `head_ref` as observed: for `update` the commit the
+    /// push fast-forwards from, for `adopt` the commit the branch starts at.
+    pub expected_old: String,
+    /// `update` only: the commit pushed, and its tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_tree: Option<String>,
+    /// `update` only: the exact refspec pushed (no `+`), applied only as a
+    /// fast-forward from the accepted tip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refspec: Option<String>,
+    /// `adopt` only: the head of the prior round's agent branch this round
+    /// continues, when the fork tip is still the head Cairn last pushed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_branch_head: Option<String>,
 }
 
 impl ActorFacts {
@@ -734,6 +816,11 @@ pub struct RequestAcceptance {
     /// other kind's frozen acceptance encodes byte-for-byte as it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_slot: Option<SecretSlotAcceptance>,
+    /// Present exactly for `upstream_contribution`: the act it authorises.
+    /// Omitted when absent so every other kind's frozen acceptance encodes
+    /// byte-for-byte as it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_contribution: Option<UpstreamContributionAct>,
     pub operator: PrincipalRef,
     pub appearance: AppearanceSnapshot,
     pub accepted_at: i64,

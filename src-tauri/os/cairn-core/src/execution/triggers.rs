@@ -519,6 +519,7 @@ mod tests {
         use std::collections::HashMap;
 
         let make_snapshot = |tt: TriggerType| ExecutionSnapshot {
+            contribution: None,
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {

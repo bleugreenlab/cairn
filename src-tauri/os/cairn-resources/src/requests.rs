@@ -401,6 +401,20 @@ fn render_summary(request: &OperatorRequest, now: i64, stall: Option<&str>) -> S
             })
             .unwrap_or_default(),
         RequestKind::LiftDrain => String::new(),
+        RequestKind::UpstreamContribution => request
+            .facts
+            .as_ref()
+            .and_then(|facts| {
+                let document = &facts.document;
+                let act = document.get("act")?.as_str()?;
+                let repository = document.pointer("/pr/repository")?.as_str()?;
+                let number = document.pointer("/pr/number")?.as_i64()?;
+                Some(format!(
+                    "; {act} on {}#{number}",
+                    single_line(repository, usize::MAX)
+                ))
+            })
+            .unwrap_or_default(),
         RequestKind::CreateThread => {
             operator_requests::create_thread::decode_act(request.target.as_deref())
                 .map(|act| {
@@ -664,6 +678,7 @@ mod tests {
             "lift_drain",
             "fenced_command",
             "secret_slot",
+            "upstream_contribution",
             "done",
             "cairn://p/p/1/1/builder",
             "age: 60s",

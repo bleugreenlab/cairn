@@ -504,12 +504,13 @@ async fn creating_an_issue_with_an_unknown_label_creates_the_label() {
         vec!["execution-fabric"]
     );
 
-    let rendered = crate::issue::read_issue(
+    let rendered = crate::issue::read_issue_with_sections(
         &orch.db.local,
         &orch.db.local,
         &orch.db.all_dbs().await,
         "cairn",
         2,
+        String::new(),
     )
     .await
     .unwrap();
@@ -583,12 +584,13 @@ async fn patching_labels_whose_names_share_a_long_slug_prefix_attaches_each() {
     vocabulary_names.sort();
     assert_eq!(vocabulary_names, names.to_vec());
 
-    let rendered = crate::issue::read_issue(
+    let rendered = crate::issue::read_issue_with_sections(
         &orch.db.local,
         &orch.db.local,
         &orch.db.all_dbs().await,
         "cairn",
         number,
+        String::new(),
     )
     .await
     .unwrap();
@@ -5179,12 +5181,13 @@ async fn success_criteria_ride_the_issue_write_and_freeze_at_merge() {
             .unwrap(),
         Some(1)
     );
-    let rendered = crate::issue::read_issue(
+    let rendered = crate::issue::read_issue_with_sections(
         &orch.db.local,
         &orch.db.local,
         &orch.db.all_dbs().await,
         "cairn",
         2,
+        String::new(),
     )
     .await
     .unwrap();
@@ -5230,12 +5233,13 @@ async fn success_criteria_ride_the_issue_write_and_freeze_at_merge() {
     .await
     .unwrap_err();
     assert!(format!("{late:?}").contains("froze at merge"), "{late:?}");
-    let rendered = crate::issue::read_issue(
+    let rendered = crate::issue::read_issue_with_sections(
         &orch.db.local,
         &orch.db.local,
         &orch.db.all_dbs().await,
         "cairn",
         2,
+        String::new(),
     )
     .await
     .unwrap();

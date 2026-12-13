@@ -825,7 +825,9 @@ pub fn resolve_ctx_self_schemas_with_snapshot(
 ///       a context-out edge);
 ///   (b) it has no outgoing control edge (it is a control-terminal); and
 ///   (c) the recipe contains no terminal action node — no `pr` node and no
-///       `action` node anywhere.
+///       `action` node anywhere — and the execution stewards no upstream PR
+///       (`snapshot.contribution`), whose operator-accepted `update` push is
+///       the terminal action that replaced the pruned PR step.
 ///
 /// Intuitively: a standing recipe is one whose shape has no terminal action, so
 /// its final contract-less control-terminal agent keeps taking wakes instead of
@@ -851,7 +853,7 @@ pub fn is_long_running_node(
     let has_outgoing_control = snapshot.recipe.edges.iter().any(|edge| {
         edge.edge_type == crate::models::RecipeEdgeType::Control && edge.source_node_id == node_id
     });
-    if has_outgoing_control {
+    if has_outgoing_control || snapshot.contribution.is_some() {
         return false;
     }
     // (c) A recipe with any terminal action node (`pr` or `action`) is a shipping
@@ -1166,6 +1168,7 @@ mod port_model_tests {
         ExecutionSnapshot {
             continuity: Default::default(),
             branch_target: Default::default(),
+            contribution: None,
             recipe: RecipeSnapshot {
                 id: "recipe-1".to_string(),
                 name: "Recipe".to_string(),

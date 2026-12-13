@@ -173,6 +173,9 @@ pub fn filed_reply(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -> 
                     "waiting for the operator to fill slot `{}`; only the slot's presence comes back, never a value",
                     slot()
                 ),
+                RequestKind::UpstreamContribution => {
+                    "waiting for the operator to accept the act on the upstream pull request".into()
+                }
                 RequestKind::CreateThread => {
                     "the thread does not exist yet, and waits for the operator to accept it".into()
                 }
@@ -892,6 +895,7 @@ pub mod testing {
         )
         .unwrap();
         cairn_common::requests::RequestAcceptance {
+            upstream_contribution: None,
             schema_version: 1,
             install_id: "install".into(),
             workspace_id: "default".into(),
@@ -903,7 +907,7 @@ pub mod testing {
             target: None,
             target_identity: "machine".into(),
             binding: cairn_common::authorization::ActBinding::fresh(
-                &super::super::registry::act_digest(RequestKind::FencedCommand, None, None),
+                &super::super::registry::act_digest(RequestKind::FencedCommand, None, None, None),
             ),
             facts_version: 1,
             shown_facts_version: None,

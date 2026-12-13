@@ -119,6 +119,7 @@ pub mod skills;
 pub mod system_prompt;
 pub(crate) mod text_template;
 pub mod transcripts;
+pub mod upstream_contributions;
 
 // ── Internal implementation modules ────────────────────
 mod agent_process;

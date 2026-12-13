@@ -166,12 +166,16 @@ async fn render_possibly_related_block(
 /// `db` owns this issue's rows — the private database, or the team replica for
 /// a shared project. `local` is always the private one: the alias registries a
 /// principal resolves against live there and nowhere else.
-pub(super) async fn read_issue(
+///
+/// `upstream` is the issue's "Upstream PR" section, placed after its family;
+/// empty when the issue stewards no upstream PR.
+pub(super) async fn read_issue_with_sections(
     db: &LocalDb,
     local: &LocalDb,
     dbs: &[std::sync::Arc<LocalDb>],
     project_key: &str,
     number: i32,
+    upstream: String,
 ) -> Result<String, String> {
     let key = project_key.to_owned();
     let (head, authorship, before_endorsements, tail, issue_id) =
@@ -212,8 +216,200 @@ pub(super) async fn read_issue(
         endorsements.push('\n');
     }
     Ok(format!(
-        "{head}Created by: {created_by}\n{before_endorsements}{endorsements}{tail}"
+        "{head}Created by: {created_by}\n{before_endorsements}{upstream}{endorsements}{tail}"
     ))
+}
+
+/// The "Upstream PR" section of an issue that stewards an upstream pull
+/// request, empty for every other issue. Reading it starts a refresh of the
+/// PR's state off the read path, at most once a minute; the section renders
+/// the last observed state with its observation time and never waits on
+/// GitHub.
+pub(super) async fn upstream_pr_section(
+    orch: &cairn_core::internal::orchestrator::Orchestrator,
+    db: &LocalDb,
+    project_key: &str,
+    number: i32,
+) -> String {
+    use cairn_db::storage::upstream_contributions as store;
+    let issue = db
+        .query_opt(
+            "SELECT i.id, i.status FROM issues i JOIN projects p ON p.id = i.project_id
+              WHERE p.key = ?1 COLLATE NOCASE AND i.number = ?2",
+            (cairn_uri::canonical_project(project_key), i64::from(number)),
+            |row| Ok((row.text(0)?, row.text(1)?)),
+        )
+        .await;
+    let Ok(Some((issue_id, status))) = issue else {
+        return String::new();
+    };
+    let Ok(Some(row)) = store::for_issue(db, &issue_id).await else {
+        return String::new();
+    };
+    cairn_core::upstream_contributions::refresh::spawn_refresh(orch, &row);
+    let last_act = store::acts(db, &row.id)
+        .await
+        .ok()
+        .and_then(|acts| acts.into_iter().last());
+    render_upstream_pr(&row, last_act.as_ref(), &status)
+}
+
+fn render_upstream_pr(
+    row: &cairn_db::storage::upstream_contributions::ContributionRow,
+    last_act: Option<&cairn_db::storage::upstream_contributions::ContributionActRow>,
+    issue_status: &str,
+) -> String {
+    use cairn_db::storage::upstream_contributions::ContributionState;
+    let stamp = |ms: i64| {
+        cairn_core::internal::clock::stamp(ms / 1_000).unwrap_or_else(|| "unknown".to_string())
+    };
+    let short = |sha: &str| sha[..sha.len().min(12)].to_string();
+    let number = row.pr_number.unwrap_or_default();
+    let pr = format!("{}#{number}", row.upstream_full_name);
+    let observed = stamp(row.state_observed_at_ms);
+    let mut out = String::from("## Upstream PR\n\n");
+    out.push_str(&format!(
+        "- {pr} (https://github.com/{}/pull/{number}): state {}, observed {observed}\n",
+        row.upstream_full_name,
+        row.state.as_str()
+    ));
+    let head = row
+        .last_known_head_sha
+        .as_deref()
+        .or(row.imported_head_sha.as_deref());
+    out.push_str(&format!(
+        "- Head: `{}:{}`{}\n",
+        row.head_repository,
+        row.head_ref,
+        head.map(|sha| format!(" at `{}`", short(sha)))
+            .unwrap_or_default()
+    ));
+    match last_act {
+        Some(act) => out.push_str(&format!(
+            "- Last act: {} ({}), {} (cairn://requests/{})\n",
+            act.act,
+            act.outcome.as_deref().unwrap_or("open"),
+            stamp(act.at_ms),
+            act.request_id
+        )),
+        None => out.push_str("- Last act: none yet\n"),
+    }
+    if let Some(pushed) = last_act
+        .filter(|act| act.outcome.as_deref() == Some("unconfirmed"))
+        .and_then(|act| act.new_head.as_deref())
+    {
+        out.push_str(&format!(
+            "- Unconfirmed: origin's `{}` holds `{}`, but GitHub has not yet shown it as the \
+             PR's head. It is not pushed again; the first read of the PR that shows it records \
+             the update done.\n",
+            row.head_ref,
+            short(pushed)
+        ));
+    }
+    match row.state {
+        ContributionState::Merged | ContributionState::Closed => out.push_str(&format!(
+            "- {pr} is {} upstream (observed {observed}); upstream's merge resolves this issue \
+             done and its close resolves it closed, except that a failed issue is left failed.\n",
+            row.state.as_str()
+        )),
+        // Between rounds the issue reads `complete`: the round was pushed or
+        // is waiting on the operator, and the PR waits on upstream.
+        _ if issue_status == "complete" => out.push_str(&format!(
+            "- waiting on upstream review of {pr} (state {}, observed {observed})\n",
+            row.state.as_str()
+        )),
+        _ => {}
+    }
+    out.push('\n');
+    out
+}
+
+#[cfg(test)]
+mod upstream_pr_tests {
+    use cairn_db::storage::upstream_contributions::{
+        ContributionActRow, ContributionRow, ContributionState,
+    };
+
+    fn row(state: ContributionState) -> ContributionRow {
+        ContributionRow {
+            id: "c".into(),
+            project_id: "p".into(),
+            upstream_full_name: "jundot/omlx".into(),
+            pr_number: Some(5780),
+            head_repository: "bleugreen/omlx".into(),
+            head_ref: "perf/x".into(),
+            base_ref: "main".into(),
+            base_sha_at_open: None,
+            provenance: "imported".into(),
+            opened_by_request_id: None,
+            opened_acceptance_id: None,
+            imported_head_sha: Some("a".repeat(40)),
+            imported_verified_at_ms: Some(1_000),
+            filing_issue_id: Some("i".into()),
+            state,
+            state_observed_at_ms: 1_765_500_000_000,
+            merged_sha: None,
+            last_known_head_sha: Some("b".repeat(40)),
+            last_update_request_id: None,
+            created_at_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn a_complete_stewarding_issue_reads_as_waiting_on_upstream() {
+        let act = ContributionActRow {
+            id: "a".into(),
+            contribution_id: "c".into(),
+            request_id: "r1".into(),
+            acceptance_id: None,
+            execution_id: None,
+            act: "update".into(),
+            old_head: None,
+            new_head: None,
+            outcome: Some("done".into()),
+            credential: None,
+            observed_github_actor: None,
+            at_ms: 1_765_500_000_000,
+        };
+        let section =
+            super::render_upstream_pr(&row(ContributionState::Open), Some(&act), "complete");
+        assert!(section.starts_with("## Upstream PR"), "{section}");
+        assert!(
+            section.contains("https://github.com/jundot/omlx/pull/5780"),
+            "{section}"
+        );
+        assert!(
+            section.contains("`bleugreen/omlx:perf/x` at `bbbbbbbbbbbb`"),
+            "{section}"
+        );
+        assert!(section.contains("Last act: update (done)"), "{section}");
+        assert!(section.contains("cairn://requests/r1"), "{section}");
+        assert!(
+            section
+                .contains("waiting on upstream review of jundot/omlx#5780 (state open, observed "),
+            "{section}"
+        );
+        let running = super::render_upstream_pr(&row(ContributionState::Open), None, "active");
+        assert!(!running.contains("waiting on upstream review"), "{running}");
+        assert!(running.contains("Last act: none yet"), "{running}");
+        let merged = super::render_upstream_pr(&row(ContributionState::Merged), None, "done");
+        assert!(merged.contains("is merged upstream"), "{merged}");
+        assert!(!section.contains("Unconfirmed"), "{section}");
+        let unconfirmed = ContributionActRow {
+            new_head: Some("c".repeat(40)),
+            outcome: Some("unconfirmed".into()),
+            ..act
+        };
+        let section = super::render_upstream_pr(
+            &row(ContributionState::Open),
+            Some(&unconfirmed),
+            "complete",
+        );
+        assert!(
+            section.contains("Unconfirmed: origin's `perf/x` holds `cccccccccccc`"),
+            "{section}"
+        );
+    }
 }
 
 /// The issue page around its "Created by" line: everything before it, the

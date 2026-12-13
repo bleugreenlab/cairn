@@ -240,6 +240,32 @@ pub async fn update_status(
     status: &str,
     actor: ResolutionActor,
 ) -> Result<StatusUpdate, ResolutionRefusal> {
+    update_status_under(orch, id, status, actor, None).await
+}
+
+/// [`update_status`] resolving `id` to a terminal `status` under the issue's
+/// resolution hold, which the caller already holds: nothing else resolves the
+/// issue between the caller's own reads and writes and this resolution.
+pub(crate) async fn resolve_status_held(
+    orch: &Orchestrator,
+    id: &str,
+    status: &str,
+    actor: ResolutionActor,
+    guard: &crud::IssueResolutionGuard,
+) -> Result<StatusUpdate, ResolutionRefusal> {
+    if !matches!(status, "merged" | "closed" | "done") {
+        return Err(unsettable_status_refusal(status));
+    }
+    update_status_under(orch, id, status, actor, Some(guard)).await
+}
+
+async fn update_status_under(
+    orch: &Orchestrator,
+    id: &str,
+    status: &str,
+    actor: ResolutionActor,
+    held: Option<&crud::IssueResolutionGuard>,
+) -> Result<StatusUpdate, ResolutionRefusal> {
     let is_terminal_state = matches!(status, "merged" | "closed" | "done");
 
     // Every refusal before anything is written comes from here.
@@ -259,33 +285,39 @@ pub async fn update_status(
         // rows move — and only proceeds if that succeeded, so a failed stop
         // leaves the issue open rather than closing it over work that is still
         // running.
-        "merged" => {
-            update.settled = resolve_terminal(
-                orch,
-                &owning_db,
-                id,
-                Resolution::Merged,
-                StopFailure::Refuses,
-            )
-            .await?
-            .settled;
-        }
-        "closed" => {
-            update.settled = resolve_terminal(
-                orch,
-                &owning_db,
-                id,
-                Resolution::Closed,
-                StopFailure::Refuses,
-            )
-            .await?
-            .settled;
-        }
-        "done" => {
-            update.settled =
-                resolve_terminal(orch, &owning_db, id, Resolution::Done, StopFailure::Refuses)
+        "merged" | "closed" | "done" => {
+            let resolution = match status {
+                "merged" => Resolution::Merged,
+                "closed" => Resolution::Closed,
+                _ => Resolution::Done,
+            };
+            update.settled = match held {
+                Some(guard) => {
+                    if !guard.covers(&owning_db, id) {
+                        return Err(format!(
+                            "the resolution hold held for {id} is not the hold of its owning \
+                             database; nothing was resolved"
+                        )
+                        .into());
+                    }
+                    let response_run = crate::pr_data::actions::merge_response_run();
+                    resolve_terminal_locked(
+                        orch,
+                        &owning_db,
+                        id,
+                        resolution,
+                        StopFailure::Refuses,
+                        response_run.as_deref(),
+                        None,
+                        guard,
+                    )
                     .await?
-                    .settled;
+                }
+                None => {
+                    resolve_terminal(orch, &owning_db, id, resolution, StopFailure::Refuses).await?
+                }
+            }
+            .settled;
         }
         "backlog" => {
             crud::unresolve(&owning_db, &*orch.services.clock, id)

@@ -74,6 +74,7 @@ pub mod test_seal;
 pub mod token_meter;
 pub mod toolchain_path;
 pub mod toolchain_requirements;
+pub mod upstream_base;
 pub mod uri_refusal;
 pub mod volume;
 pub mod wire_vocabulary;

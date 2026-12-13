@@ -1182,6 +1182,7 @@ mod tests {
             .expect("the shipped recipe parses")
             .into_recipe(Some("default".to_string()), None);
         ExecutionSnapshot {
+            contribution: None,
             branch_target: Default::default(),
             continuity: Default::default(),
             recipe: crate::models::RecipeSnapshot {

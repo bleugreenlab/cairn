@@ -139,6 +139,15 @@ pub enum Continuation {
         coordinate: String,
         candidates: Vec<PriorWork>,
     },
+    /// The execution stewards an upstream pull request: start the minted
+    /// branch at the fork tip the operator's accepted `adopt` act fixed. Prior
+    /// executions' branches are not candidates; the act already chose.
+    Contribution {
+        adopted: crate::execution::contribution_branch::AdoptedTip,
+    },
+    /// The execution stewards an upstream pull request whose `adopt` act the
+    /// operator has not accepted: nothing may be minted yet.
+    AwaitingAdoption { pr: String },
 }
 
 impl Continuation {
@@ -146,6 +155,7 @@ impl Continuation {
     pub fn adopt_head(&self) -> Option<&str> {
         match self {
             Continuation::Adopt { adopted, .. } => Some(adopted.head.as_str()),
+            Continuation::Contribution { adopted } => Some(adopted.tip.as_str()),
             _ => None,
         }
     }
@@ -208,6 +218,9 @@ impl Continuation {
                 }
                 Some(out)
             }
+            Continuation::AwaitingAdoption { pr } => {
+                Some(crate::execution::contribution_branch::awaiting_adoption(pr))
+            }
             _ => None,
         }
     }
@@ -257,8 +270,21 @@ impl Continuation {
                     .to_string(),
                 prior,
             ),
+            Continuation::Contribution { adopted } => {
+                return Some(format!(
+                    "## Prior work and continuity sources\n\n**Your branch starts at {}'s fork \
+                     tip {}**, which the operator adopted for this round. Its history is the pull \
+                     request's as upstream's reviewers see it; build on it. Commits before this \
+                     round were not produced by a Cairn job, and nothing here says who wrote \
+                     them.\n",
+                    adopted.pr,
+                    short(&adopted.tip)
+                ))
+            }
             // A refusal never reaches a prompt — preparation stops first.
-            Continuation::Undecided { .. } | Continuation::Unresolved { .. } => return None,
+            Continuation::Undecided { .. }
+            | Continuation::Unresolved { .. }
+            | Continuation::AwaitingAdoption { .. } => return None,
         };
 
         let mut out = String::from("## Prior work and continuity sources\n\n");

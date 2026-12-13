@@ -343,8 +343,41 @@ pub struct ExecutionSnapshot {
     /// `Auto`.
     #[serde(default)]
     pub continuity: Continuity,
+    /// The upstream pull request this execution stewards, when it was filed
+    /// with `execution.contribution`. Its branch starts at the PR's fork tip,
+    /// it merges upstream's default branch, and it publishes only through an
+    /// operator-accepted `update` act: the recipe's PR node is pruned. Absent
+    /// for every other execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contribution: Option<ContributionTarget>,
     /// When the snapshot was created
     pub created_at: i64,
+}
+
+/// An upstream pull request as an execution names it: the
+/// `upstream_contributions` row and the identity read from GitHub at filing.
+/// The head repository is always the project's origin; filing refuses any
+/// other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContributionTarget {
+    pub contribution_id: String,
+    /// `owner/name` of the upstream repository the PR is open on.
+    pub upstream_full_name: String,
+    pub pr_number: i64,
+    /// `owner/name` of the PR's head repository: the project's origin.
+    pub head_repository: String,
+    /// The PR's head branch on origin. Never a store bookmark.
+    pub head_ref: String,
+    /// The PR's base branch on upstream: upstream's followed default branch.
+    pub base_ref: String,
+}
+
+impl ContributionTarget {
+    /// `owner/name#N`, how cards and replies name the PR.
+    pub fn display(&self) -> String {
+        format!("{}#{}", self.upstream_full_name, self.pr_number)
+    }
 }
 
 /// Overrides to apply when creating an execution snapshot
@@ -430,6 +463,7 @@ impl ExecutionSnapshot {
             inline_delegated_packets: Vec::new(),
             branch_target: BranchTarget::default(),
             continuity: Continuity::default(),
+            contribution: None,
             created_at: chrono::Utc::now().timestamp(),
         }
     }
@@ -448,6 +482,7 @@ mod tests {
         let snapshot = ExecutionSnapshot {
             branch_target: Default::default(),
             continuity: Default::default(),
+            contribution: None,
             recipe: RecipeSnapshot {
                 id: "recipe-1".to_string(),
                 name: "Test Recipe".to_string(),

@@ -488,6 +488,7 @@ async fn accept_child(
     ids.dedup();
     let definition = registry::definition(kind.as_str()).map_err(Stop::Refuse)?;
     let envelope = RequestAcceptance {
+        upstream_contribution: None,
         schema_version: 1,
         install_id: orch.anon_device_manager.device_id(),
         workspace_id: request.workspace_id.clone(),
@@ -498,7 +499,12 @@ async fn accept_child(
         kind,
         target: request.target.clone(),
         target_identity: request.target_identity.clone(),
-        binding: ActBinding::fresh(&registry::act_digest(kind, request.target.as_deref(), None)),
+        binding: ActBinding::fresh(&registry::act_digest(
+            kind,
+            request.target.as_deref(),
+            None,
+            None,
+        )),
         facts_version: shown.version,
         shown_facts_version: None,
         rebound: vec![],

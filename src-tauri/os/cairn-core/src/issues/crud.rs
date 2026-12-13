@@ -1225,6 +1225,17 @@ pub async fn resolve(
                     cairn_db::stored_status::notifications::issue_resolution(conn, &id, Some(now))
                         .await?;
             }
+            // Cairn resolving an upstream PR's steward records that resolution
+            // in the write that crosses the edge, and only then.
+            if resolved > 0 && became_terminal {
+                crate::upstream_contributions::refresh::apply_cairn_resolution_conn(
+                    conn,
+                    &id,
+                    resolution,
+                    now * 1_000,
+                )
+                .await?;
+            }
             // The issue's predictions are fixed by the write that resolves it.
             let criteria_nudges = if resolved > 0 {
                 super::criteria::freeze_for_resolution_conn(conn, &id, resolution, now * 1_000)

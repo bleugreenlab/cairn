@@ -1022,7 +1022,48 @@ fn validate_acceptance(a: &RequestAcceptance) -> DbResult<()> {
             "a fenced_command acceptance, and only one, carries its frozen act",
         ));
     }
+    if (a.kind == RequestKind::UpstreamContribution) != a.upstream_contribution.is_some() {
+        return Err(error(
+            "an upstream_contribution acceptance, and only one, carries the act it binds",
+        ));
+    }
     match a.kind {
+        RequestKind::UpstreamContribution => {
+            let c = a
+                .upstream_contribution
+                .as_ref()
+                .ok_or_else(|| error("missing upstream contribution act"))?;
+            let update = c.act == cairn_common::requests::ContributionAct::Update;
+            let pushes = [&c.new_head, &c.new_tree, &c.refspec]
+                .iter()
+                .all(|field| field.as_deref().is_some_and(nonblank));
+            let pushes_nothing =
+                c.new_head.is_none() && c.new_tree.is_none() && c.refspec.is_none();
+            if a.target.as_ref().is_none_or(|s| !nonblank(s))
+                || !nonblank(&a.target_identity)
+                || [
+                    &c.upstream_full_name,
+                    &c.origin_repository,
+                    &c.head_ref,
+                    &c.expected_old,
+                ]
+                .iter()
+                .any(|s| !nonblank(s))
+                || c.pr_number <= 0
+                || !c.head_ref.starts_with("refs/heads/")
+                || c.origin_repository == c.upstream_full_name
+                || (update && !pushes)
+                || (!update && (!pushes_nothing))
+                || (update && c.prior_branch_head.is_some())
+                || a.drain.is_some()
+                || a.candidate_commit.is_some()
+                || a.fenced_command.is_some()
+            {
+                return Err(error(
+                    "upstream_contribution acceptance requires its PR, origin ref, observed tip and, for update, the exact head, tree and refspec it pushes",
+                ));
+            }
+        }
         RequestKind::FencedCommand => {
             let f = a
                 .fenced_command
@@ -3504,6 +3545,7 @@ mod tests {
         .unwrap();
         let (operator, appearance) = proof();
         RequestAcceptance {
+            upstream_contribution: None,
             schema_version: 1,
             install_id: "test-install".into(),
             workspace_id: r.workspace_id,
@@ -5039,7 +5081,7 @@ mod tests {
             .unwrap();
         let prior = TURSO_MIGRATIONS
             .iter()
-            .filter(|m| m.name() != "create_thread_requests")
+            .filter(|m| m.version() < migration.version())
             .copied()
             .collect::<Vec<_>>();
         MigrationRunner::new(prior).run(&db).await.unwrap();
@@ -5132,6 +5174,20 @@ mod tests {
         thread.target_identity = "create_thread:p:-:latency".into();
         thread.coalescing_key = Some("create_thread:p:-:latency".into());
         let filed = file_thread_request(&db, &thread, 6).await.unwrap();
+        let later = TURSO_MIGRATIONS
+            .iter()
+            .filter(|m| m.version() > migration.version())
+            .copied()
+            .collect::<Vec<_>>();
+        MigrationRunner::new(later).run(&db).await.unwrap();
+        assert_eq!(
+            get_request(&db, &filed.request.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .kind,
+            RequestKind::CreateThread
+        );
         let mut other = thread.clone();
         other.contribution.origin_uri = "cairn://p/cairn/harness".into();
         let refused = file_thread_request(&db, &other, 7)

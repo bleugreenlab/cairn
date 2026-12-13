@@ -324,7 +324,17 @@ async fn insert_job_for_node_conn(
             .await?
     };
 
-    let base_branch = base_branch_for_issue_job(conn, defaults, project_id, issue_id).await?;
+    // A contribution's branch is measured against, and catches up by merge
+    // from, upstream's followed default branch: the fork's own default equals
+    // it only while automatic sync is on.
+    let base_branch = match &snapshot.contribution {
+        Some(contribution) => Some(
+            cairn_common::upstream_base::UpstreamBase::for_branch(&contribution.base_ref)
+                .map_err(db_internal)?
+                .declared(),
+        ),
+        None => base_branch_for_issue_job(conn, defaults, project_id, issue_id).await?,
+    };
 
     // Which job this one is spawned beneath. A delegated node names its
     // delegating parent in its packet, and that is the only place it is known

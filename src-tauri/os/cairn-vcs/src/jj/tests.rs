@@ -2925,6 +2925,134 @@ fn origin_take_restores_both_git_refs_after_an_export_failure() {
     assert_origin_take_at(&fx, &tip);
 }
 
+// ---------------------------------------------------------------------------
+// Adopting an upstream contribution's fork tip (cairn/9036). The PR's head
+// branch lives on origin under a name the store must never hold; the adopt act
+// fetches its tip into a private ref no jj import reads, and the round's own
+// agent bookmark is minted there.
+// ---------------------------------------------------------------------------
+
+const ADOPTED: &str = "agent/adopted-round";
+const FOREIGN_HEAD: &str = "perf/x";
+const CONTRIBUTION: &str = "contrib-1";
+
+/// Origin carries `perf/x` at a commit the store has never seen, the backing
+/// repository holds an operator fetch of `upstream` the store has not taken,
+/// and the adopt act's fetch has parked the tip. Answers the tip.
+fn adopt_fixture() -> (TrackedOrigin, String) {
+    let fx = setup_tracked_origin(&jj_bin().expect("real jj required"));
+    let tip = git_commit_on(&fx, &fx.base, "fork.txt", "fork work\n", "fork work");
+    git(fx.proj.path(), &["checkout", "-q", "main"]);
+    git(
+        fx._origin.path(),
+        &[
+            "fetch",
+            "-q",
+            &fx.proj.path().to_string_lossy(),
+            &format!("{tip}:refs/heads/{FOREIGN_HEAD}"),
+        ],
+    );
+    git(
+        fx.proj.path(),
+        &["update-ref", "refs/remotes/upstream/main", &fx.base],
+    );
+    let observed = fetch_contribution_observation(&fx.store, CONTRIBUTION, FOREIGN_HEAD)
+        .unwrap()
+        .unwrap();
+    assert_eq!(observed, tip);
+    assert!(
+        revset_commit(&fx.jj, &fx.store, &tip).is_none(),
+        "jj resolves nothing that exists only under refs/cairn"
+    );
+    (fx, tip)
+}
+
+/// Neither the backing repository nor the store names the PR's head branch, and
+/// the operator's `upstream` refs are untouched and not in the store.
+fn assert_no_foreign_name(fx: &TrackedOrigin) {
+    let refs = git_stdout(fx.proj.path(), &["for-each-ref", "--format=%(refname)"]);
+    assert!(!refs.contains(FOREIGN_HEAD), "backing refs: {refs}");
+    assert!(
+        !refs.contains("contribution-observed"),
+        "backing refs: {refs}"
+    );
+    assert_eq!(
+        git_stdout(fx.proj.path(), &["rev-parse", "refs/remotes/upstream/main"]),
+        fx.base
+    );
+    let bookmarks = fx
+        .jj
+        .run(
+            &fx.store,
+            &["bookmark", "list", "--all-remotes", "--ignore-working-copy"],
+            "list every bookmark",
+        )
+        .unwrap();
+    assert!(
+        !bookmarks.contains(FOREIGN_HEAD),
+        "store bookmarks: {bookmarks}"
+    );
+    assert!(
+        !bookmarks.contains("@upstream"),
+        "store bookmarks: {bookmarks}"
+    );
+    assert_eq!(
+        crate::recorded_origin_bookmark(&fx.store, ADOPTED).unwrap(),
+        (None, false),
+        "origin holds no agent branch, so the store records none"
+    );
+}
+
+#[test]
+#[serial_test::serial(jj)]
+fn an_adopted_tip_is_minted_as_the_agent_bookmark_and_nothing_else() {
+    let (fx, tip) = adopt_fixture();
+    import_agent_ref_at(&fx.jj, &fx.store, ADOPTED, &tip, CONTRIBUTION).unwrap();
+    assert_eq!(
+        bookmark_commit_checked(&fx.jj, &fx.store, ADOPTED)
+            .unwrap()
+            .as_deref(),
+        Some(tip.as_str())
+    );
+    assert_eq!(proj_ref(&fx, ADOPTED), tip);
+    assert_no_foreign_name(&fx);
+}
+
+#[test]
+#[serial_test::serial(jj)]
+fn a_failed_adopt_import_leaves_no_agent_ref_behind() {
+    let (fx, tip) = adopt_fixture();
+    let operation = operation_id(&fx.jj, &fx.store).unwrap();
+    // After refs/heads/<bookmark> is written, before the import commits.
+    super::leased_push::fail_next_record_transaction("injected import failure");
+    let error = import_agent_ref_at(&fx.jj, &fx.store, ADOPTED, &tip, CONTRIBUTION).unwrap_err();
+    assert!(error.contains("injected import failure"), "{error}");
+    assert!(error.contains("restored"), "{error}");
+    assert_eq!(operation_id(&fx.jj, &fx.store).unwrap(), operation);
+    assert!(bookmark_commit_checked(&fx.jj, &fx.store, ADOPTED)
+        .unwrap()
+        .is_none());
+    let refs = git_stdout(fx.proj.path(), &["for-each-ref", "--format=%(refname)"]);
+    assert!(!refs.contains(ADOPTED), "backing refs: {refs}");
+    assert_no_foreign_name(&fx);
+}
+
+#[test]
+#[serial_test::serial(jj)]
+fn an_adopt_whose_observation_moved_writes_nothing() {
+    let (fx, tip) = adopt_fixture();
+    let other = git_commit_on(&fx, &fx.base, "other.txt", "other\n", "another tip");
+    git(fx.proj.path(), &["checkout", "-q", "main"]);
+    let operation = operation_id(&fx.jj, &fx.store).unwrap();
+    let error = import_agent_ref_at(&fx.jj, &fx.store, ADOPTED, &other, CONTRIBUTION).unwrap_err();
+    assert!(error.contains("nothing was written"), "{error}");
+    assert!(error.contains(&tip), "{error}");
+    assert_eq!(operation_id(&fx.jj, &fx.store).unwrap(), operation);
+    let refs = git_stdout(fx.proj.path(), &["for-each-ref", "--format=%(refname)"]);
+    assert!(!refs.contains(ADOPTED), "backing refs: {refs}");
+    assert_no_foreign_name(&fx);
+}
+
 fn tracking_ref(fx: &TrackedOrigin, branch: &str) -> String {
     git_stdout(
         fx.proj.path(),

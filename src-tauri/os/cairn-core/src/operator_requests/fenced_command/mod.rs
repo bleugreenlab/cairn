@@ -778,6 +778,7 @@ pub(crate) async fn facts(orch: &Orchestrator, target: Option<&str>) -> Result<A
         .and_then(|scratch| scratch.head_commit);
     let document = card(&act, &floor);
     Ok(ActorFacts {
+        upstream_contribution: None,
         document: serde_json::to_value(document)
             .map_err(|error| format!("fenced_command facts are unencodable: {error}"))?,
         running_version: None,
@@ -1075,6 +1076,7 @@ mod tests {
                 cairn_common::requests::RequestKind::FencedCommand,
                 Some("target"),
                 Some(fenced),
+                None,
             )
         };
         assert_ne!(digest(&accepted), digest(&other));

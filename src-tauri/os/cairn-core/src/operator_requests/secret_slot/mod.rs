@@ -912,6 +912,7 @@ pub async fn supply(
         grant_id: grant.id.clone(),
     };
     let acceptance = RequestAcceptance {
+        upstream_contribution: None,
         schema_version: 1,
         install_id: orch.anon_device_manager.device_id(),
         workspace_id: request.workspace_id.clone(),
@@ -1091,6 +1092,7 @@ impl super::registry::RequestConsumer for SecretSlotConsumer {
             }
         };
         Ok(ActorFacts {
+            upstream_contribution: None,
             document,
             running_version: None,
             main_commit: None,

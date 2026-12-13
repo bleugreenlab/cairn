@@ -249,10 +249,22 @@ pub fn revset_resolves(jj: &JjEnv, store: &Path, rev: &str) -> bool {
 /// `git_rev_parse` returns the trimmed SHA for a ref the project git resolves,
 /// or `None`. Kept as a closure so the orchestration layer owns the git service
 /// and this stays unit-testable with the jj test harness.
+///
+/// A read-only upstream base (`<branch>@upstream`) takes none of the ladder: it
+/// is the store's existing remote bookmark or, when that is absent, the literal
+/// name, which then fails to resolve wherever it is used. It never falls back
+/// to another branch. Whether the job may declare it at all is the caller's
+/// admission ([`cairn_common::upstream_base::UpstreamBase::admit`]).
 pub fn resolve_base_rev<F>(jj: &JjEnv, store: &Path, base_ref: &str, git_rev_parse: F) -> String
 where
     F: Fn(&str) -> Option<String>,
 {
+    if let Some(upstream) = cairn_common::upstream_base::UpstreamBase::parse(base_ref) {
+        return super::export::remote_bookmark_target(store, READ_ONLY_REMOTE, upstream.branch())
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| base_ref.to_string());
+    }
     if let Some(sha) = git_rev_parse(base_ref).filter(|s| !s.trim().is_empty()) {
         return sha.trim().to_string();
     }

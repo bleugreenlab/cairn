@@ -9,8 +9,7 @@ use super::diff::read_node_diff;
 use super::eras::{read_node_era, read_node_eras_collection};
 use super::files::{read_issue_changed, read_issue_changed_projection};
 use super::issue::{
-    read_issue, read_issue_comment, read_issue_comments, read_issue_execution,
-    read_issue_executions,
+    read_issue_comment, read_issue_comments, read_issue_execution, read_issue_executions,
 };
 use super::labels::{read_label, read_labels};
 use super::messages::{
@@ -3520,8 +3519,19 @@ async fn render_resource_body(
                 Err(error)
             } else {
                 let dbs = orch.db.all_dbs().await;
-                let mut overview =
-                    off_frame(|| read_issue(db, &orch.db.local, &dbs, &project, number)).await?;
+                let upstream =
+                    crate::issue::upstream_pr_section(orch, db, &project, number).await;
+                let mut overview = off_frame(|| {
+                    crate::issue::read_issue_with_sections(
+                        db,
+                        &orch.db.local,
+                        &dbs,
+                        &project,
+                        number,
+                        upstream,
+                    )
+                })
+                .await?;
                 overview.push_str(
                     &super::vcs::branch_summaries(
                         orch,
