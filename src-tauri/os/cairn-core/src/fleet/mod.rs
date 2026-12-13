@@ -11,6 +11,7 @@ mod check_adoptions;
 mod operator_adoptions;
 pub(crate) use check_adoptions::{CheckConsumerGuard, RETAINED_RESULT_RETRY};
 pub(crate) use operator_adoptions::OperatorActRecovery;
+pub use operator_adoptions::OperatorActStanding;
 mod coalescing;
 pub mod counters;
 mod dispatcher;
@@ -161,7 +162,8 @@ use dispatch::{
     LeaderPreparation, RunnerStop,
 };
 pub(crate) use dispatch::{
-    BatchPace, ExecutedRequest, GrantBindingError, GrantWithoutResult, PlacementStop, RequestReport,
+    BatchPace, CellStanding, ExecutedRequest, GrantBindingError, GrantWithoutResult, PlacementStop,
+    RequestReport,
 };
 pub use health::{evidence_context, SnapshotReceipt};
 #[cfg(test)]

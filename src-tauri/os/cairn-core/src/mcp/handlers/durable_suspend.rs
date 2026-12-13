@@ -3792,6 +3792,81 @@ pub(crate) async fn drive_resolution<'a>(
     drive_claimed(orch, db, record, result, replay, &guard).await;
 }
 
+/// In one write: hand operator-request wait `record`'s outcome back to a wake
+/// at `home`, and move the wait from `pending` to `resolving` with `result`
+/// stored as its answer. No state exists with one and not the other, so a
+/// host that dies after the write leaves a `resolving` row that startup
+/// answers with `result` ([`redrive_resolving`]), never a pending wait that
+/// would also carry the outcome the wake carries. `false` when the wait was
+/// no longer pending, and then nothing is written.
+pub(crate) async fn resolve_with_hand_back(
+    db: &LocalDb,
+    record: &Record,
+    home: &str,
+    result: &str,
+) -> Result<bool, String> {
+    let Condition::OperatorRequest {
+        request_id,
+        settled_attempts,
+    } = &record.condition
+    else {
+        return Err("only an operator-request wait hands an outcome back".into());
+    };
+    let (id, request_id, settled, home, result) = (
+        record.id.clone(),
+        request_id.clone(),
+        settled_attempts.clone(),
+        home.to_string(),
+        result.to_string(),
+    );
+    db.exclusive(move |c| {
+        let (id, request_id, settled, home, result) = (
+            id.clone(),
+            request_id.clone(),
+            settled.clone(),
+            home.clone(),
+            result.clone(),
+        );
+        Box::pin(async move {
+            let before = wait_now(c, &id).await?;
+            if before.as_ref().map(|(_, state, _)| state.as_str()) != Some("pending") {
+                return Ok(false);
+            }
+            let now = chrono::Utc::now().timestamp_millis();
+            cairn_db::storage::requests::hand_back_to_wake_conn(
+                c,
+                &request_id,
+                &home,
+                &settled,
+                now / 1000,
+            )
+            .await?;
+            let changed = c
+                .execute(
+                    "UPDATE agent_waits SET state='resolving',resolution_json=?2,resolving_at=?3,resolution_is_error=0 WHERE id=?1 AND state='pending'",
+                    params![id.as_str(), result, now],
+                )
+                .await?;
+            moved_if_changed(c, &before, changed, "resolving").await?;
+            Ok(changed > 0)
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// Drive a wait already moved to `resolving` with its answer stored
+/// ([`resolve_with_hand_back`]), under a guard its caller claimed first.
+pub(crate) async fn drive_resolution_held(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    record: &Record,
+    result: &str,
+    guard: &ResolverGuard,
+) {
+    drive_claimed(orch, db, record, Answer::from(result), true, guard).await;
+}
+
 /// The retry loop behind [`drive_resolution`], for a caller already holding the
 /// suspension's guard.
 ///
@@ -4070,11 +4145,24 @@ pub(crate) async fn reconcile(orch: &Orchestrator) {
                     redrive_resolving(&owned_orch, &owned_db, &record, stored_result, None).await;
                     return;
                 }
+                // An operator-request wait may hold for hours, and while it
+                // does another resolver (a not-started notice) may answer it:
+                // like its ordinary resolver, it takes the guard only once it
+                // has an outcome to deliver.
+                let early = match &record.condition {
+                    Condition::OperatorRequest { .. } => {
+                        Some(resolution_after_restart(&owned_orch, &owned_db, &record).await)
+                    }
+                    _ => None,
+                };
                 let Some(guard) = claim_resolver(&owned_orch, &record.id) else {
                     return;
                 };
                 reclaim_interrupted_delivery(&owned_db, &SuspendedCall::of(&record), None).await;
-                let result = resolution_after_restart(&owned_orch, &owned_db, &record).await;
+                let result = match early {
+                    Some(result) => result,
+                    None => resolution_after_restart(&owned_orch, &owned_db, &record).await,
+                };
                 drive_claimed(
                     &owned_orch,
                     &owned_db,
@@ -4109,6 +4197,21 @@ pub async fn pending_run_batch_wait(
         format!(
             "{PENDING_RUN_BATCH_WAITS} AND json_extract(condition_json,'$.request_id')=?1 LIMIT 1"
         ),
+        params![request_id.to_string()],
+        record_from_row,
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// The pending waits of calls that filed or joined operator request
+/// `request_id` and hold for its outcome.
+pub(crate) async fn pending_operator_request_waits(
+    db: &LocalDb,
+    request_id: &str,
+) -> Result<Vec<Record>, String> {
+    db.query_all(
+        "SELECT id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,deadline_ms,created_at FROM agent_waits WHERE state = 'pending' AND kind = 'operator_request' AND json_extract(condition_json,'$.request_id')=?1",
         params![request_id.to_string()],
         record_from_row,
     )
@@ -8997,6 +9100,72 @@ mod tests {
             .unwrap();
         assert!(answer.contains("not on a Friday"), "{answer}");
     }
+
+    /// A host that died right after a not-started notice's combined write
+    /// (`resolve_with_hand_back`) left the wait `resolving` with the notice
+    /// stored. Startup delivers that notice to the original call, once, even
+    /// with the request's outcome already landed before it ran, and a later
+    /// resolver holding that outcome answers nothing more.
+    #[tokio::test]
+    async fn a_restart_after_a_not_started_hand_back_delivers_the_notice_once() {
+        let (orch, mut record, _) = durable_env().await;
+        record.condition = Condition::OperatorRequest {
+            request_id: "request-wait".into(),
+            settled_attempts: vec![],
+        };
+        record.deadline = None;
+        orch.db
+            .local
+            .execute_script(
+                "INSERT INTO request_cohorts(id,workspace_id,kind,state,created_at,updated_at)
+                 VALUES('cohort-wait','default','rebuild','open',1,1);
+                 INSERT INTO requests(id,workspace_id,kind,target_identity,cohort_id,state,created_at,updated_at)
+                 VALUES('request-wait','default','rebuild','install','cohort-wait','open',1,1);",
+            )
+            .await
+            .unwrap();
+        insert(&orch.db.local, &record).await.unwrap();
+        register_warm(&orch);
+        let notice =
+            "[Run request not started] cairn://requests/9 on local: no machine has taken it";
+        assert!(resolve_with_hand_back(
+            &orch.db.local,
+            &record,
+            "cairn://p/prj/1/1/builder",
+            notice
+        )
+        .await
+        .unwrap());
+        // The outcome lands while the host is down, before startup runs.
+        orch.db
+            .local
+            .execute(
+                "UPDATE requests SET state='declined',report_json='{\"decision\":\"declined\",\"reason\":\"not on a Friday\"}' WHERE id='request-wait'",
+                (),
+            )
+            .await
+            .unwrap();
+
+        reconcile(&orch).await;
+        await_wait_state(&orch, "wait-1", "resolved").await;
+        let delivered = tool_results(&orch).await;
+        assert_eq!(delivered.len(), 1, "{delivered:?}");
+        assert!(
+            delivered[0].1.contains("[Run request not started]"),
+            "the original call gets the notice: {}",
+            delivered[0].1
+        );
+        assert!(!delivered[0].1.contains("not on a Friday"));
+
+        crate::operator_requests::wait::resolve_parked(
+            orch.clone(),
+            orch.db.local.clone(),
+            record.clone(),
+        )
+        .await;
+        assert_eq!(tool_result_count(&orch).await, 1, "one answer for the call");
+    }
+
     /// Insert a foreign (non-wait_resolved) successor of the predecessor in the
     /// given state, as if a racing continuation had claimed the predecessor's
     /// single successor mid-wait.

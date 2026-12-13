@@ -731,7 +731,8 @@ fn frozen_act<W: Walk>(w: &mut W, shown: &FencedCommandAct, current: &FencedComm
 
 /// The document keys [`FencedCommandFacts`] reads, by level. Serde drops any
 /// other key silently, so [`unruled_keys`] names it instead.
-const FENCED_DOCUMENT_KEYS: [&str; 10] = [
+const FENCED_DOCUMENT_KEYS: [&str; 11] = [
+    "alone",
     "executor",
     "commit",
     "cwd",
@@ -785,6 +786,7 @@ fn fenced_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
         node,
         consequence,
         declaration,
+        alone,
     } = &shown_card;
     let now = &current_card;
     let FencedCommandExecutorFacts {
@@ -879,6 +881,9 @@ fn fenced_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
         consequence,
         &now.consequence,
     );
+    // Derived from the frozen command, the machine's name and the timeout,
+    // so it can only move with them: printed, like the consequence.
+    w.typed(FactField::Consequence, "document.alone", alone, &now.alone);
     w.typed(
         FactField::FrozenAct,
         "document.declaration",

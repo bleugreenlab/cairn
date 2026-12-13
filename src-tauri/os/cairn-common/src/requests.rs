@@ -644,6 +644,27 @@ pub struct FencedCommandFacts {
     /// The declared command this card is, when it is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declaration: Option<DeclaredAct>,
+    /// The command will run alone on its machine, and why, in the words the
+    /// card and the filing reply print. Absent when it shares the machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alone: Option<FencedCommandAlone>,
+}
+
+/// Why a run request's command will hold its machine alone while it runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FencedCommandAlone {
+    pub reason: FencedCommandAloneReason,
+    /// `Runs alone on local: ...`, naming the machine, what waits behind it
+    /// and for how long at most.
+    pub sentence: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FencedCommandAloneReason {
+    /// Its text sets cargo's build jobs, which nothing can hold to a price.
+    CommandSetsJobs,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -727,6 +748,12 @@ pub struct FencedCommandReport {
     /// above are then that second attempt's: the one that counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_refusal: Option<FencedCommandRefusedAttempt>,
+    /// When the attempt's command first spawned, by its executor's clock: the
+    /// end of everything it waited on after the acceptance (the queue, its
+    /// machine's preparation, any wait to run alone). For a rerun with no
+    /// sandbox, the first run's spawn. Absent when no command started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
 }
 
 /// A run request's first attempt, which a sandbox profile refused and Cairn

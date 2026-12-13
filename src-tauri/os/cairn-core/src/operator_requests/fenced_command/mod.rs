@@ -20,8 +20,8 @@ use cairn_common::executor_protocol::{
 use cairn_common::protocol::CallbackRequest;
 use cairn_common::requests::{
     DeclaredCommandTarget, ExecutorFloorWitness, FencedCommandAcceptance, FencedCommandAct,
-    FencedCommandCommitFacts, FencedCommandExecutorFacts, FencedCommandFacts, FencedCommandSandbox,
-    FencedCommandTarget,
+    FencedCommandAlone, FencedCommandAloneReason, FencedCommandCommitFacts,
+    FencedCommandExecutorFacts, FencedCommandFacts, FencedCommandSandbox, FencedCommandTarget,
 };
 use cairn_common::run_contract::RUN_BATCH_CEILING_MS;
 use serde_json::Value;
@@ -828,6 +828,75 @@ fn card(act: &FencedCommandAct, floor: &ExecutorFloor) -> FencedCommandFacts {
             .as_ref()
             .map(|declared| declared::card_consequence(act, declared, &floor.name)),
         declaration: act.declaration.clone(),
+        alone: alone(act, &floor.name),
+    }
+}
+
+/// Whether `act`'s command will hold `machine` alone, in the executor's own
+/// verdict (`build_jobs::runs_alone`) and the hold's own wording
+/// (`AloneReason::consequence`). The machine's compile slot width is not
+/// known here, so none is passed.
+pub(crate) fn alone(act: &FencedCommandAct, machine: &str) -> Option<FencedCommandAlone> {
+    use cairn_common::executor_protocol::{build_jobs::runs_alone, AloneReason};
+    let hold = runs_alone(&act.command, None)?;
+    let (reason, cause) = match hold {
+        AloneReason::CommandSetsJobs => (
+            FencedCommandAloneReason::CommandSetsJobs,
+            "it sets cargo's build jobs itself",
+        ),
+        // A filed command states no admission, so no caller hold applies.
+        AloneReason::CallerStated => return None,
+    };
+    Some(FencedCommandAlone {
+        reason,
+        sentence: format!(
+            "Runs alone on {machine}: {cause}, so {} there.",
+            hold.consequence()
+        ),
+    })
+}
+
+/// What a filer can do about a command that will run alone.
+pub(crate) const ALONE_WAY_OUT: &str = "To share the machine, drop the jobs setting (the executor sets cargo's jobs to the slot's width), or withdraw it and build elsewhere.";
+
+#[cfg(test)]
+mod alone_tests {
+    use super::*;
+
+    fn act(command: &str) -> FencedCommandAct {
+        FencedCommandAct {
+            executor_id: "exec".into(),
+            device_id: "device".into(),
+            project_id: "project".into(),
+            branch: "agent/x".into(),
+            commit: "a".repeat(40),
+            cwd: String::new(),
+            command: command.into(),
+            timeout_ms: 3 * 60 * 60 * 1000,
+            node: "cairn://p/p/1/1/builder".into(),
+            sandbox: None,
+            declaration: None,
+        }
+    }
+
+    #[test]
+    fn a_command_that_sets_cargos_jobs_is_named_as_running_alone() {
+        let alone = alone(
+            &act("CARGO_BUILD_JOBS=6 nice -n 10 cargo build --release"),
+            "local",
+        )
+        .unwrap();
+        assert_eq!(alone.reason, FencedCommandAloneReason::CommandSetsJobs);
+        assert_eq!(
+            alone.sentence,
+            "Runs alone on local: it sets cargo's build jobs itself, so compile-class and unclassified work wait until it ends there."
+        );
+        assert_eq!(alone_for("cargo build --release"), None);
+        assert_eq!(alone_for("date; ls; tail -n 20 log"), None);
+    }
+
+    fn alone_for(command: &str) -> Option<FencedCommandAlone> {
+        alone(&act(command), "local")
     }
 }
 

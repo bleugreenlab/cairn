@@ -929,16 +929,15 @@ pub fn live_state(orch: &Orchestrator, batch: &DetachedBatch) -> LiveState {
                 .unwrap_or_else(|| "waiting to be placed".to_string()),
         };
     }
-    if let Some((on, _)) = orch.fleet.observed_preparation(request_id) {
-        return LiveState::Preparing { on };
-    }
-    if let Some(executor_id) = orch.fleet.claimed_executor_of(request_id) {
-        return LiveState::Placed {
-            on: orch.fleet.executor_name_for_text(&executor_id),
-        };
-    }
-    if let Some(wait) = orch.fleet.unplaced_wait(request_id) {
-        return LiveState::Unplaced { wait };
+    match orch.fleet.cell_standing(request_id) {
+        Some(crate::fleet::CellStanding::Preparing { on, .. }) => {
+            return LiveState::Preparing { on }
+        }
+        Some(crate::fleet::CellStanding::Placed { on, .. }) => return LiveState::Placed { on },
+        Some(crate::fleet::CellStanding::Unplaced { wait, .. }) => {
+            return LiveState::Unplaced { wait }
+        }
+        None => {}
     }
     if batch_is_live(orch, request_id) {
         return LiveState::InRunner;

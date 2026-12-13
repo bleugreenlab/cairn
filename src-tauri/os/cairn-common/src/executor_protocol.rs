@@ -11504,6 +11504,14 @@ pub struct LearnedResourceEstimate {
 /// Database maintenance uses existing CPU telemetry and a runner-local native
 /// fallback. It changes no executor telemetry, admission behavior or message,
 /// so older peers get nothing wrong.
+///
+/// cairn/9214 does not move the number. The shell-text test for whether a
+/// command runs alone moves from the executor into
+/// `executor_protocol::build_jobs` unchanged, so the runner can name the
+/// verdict when a run request is filed, and `AloneHold::describe` now says
+/// that unclassified work waits behind a `CommandSetsJobs` hold, as admission
+/// already did. No frame or field changes; an older executor holds the same
+/// commands alone, and the runner only words what it already received.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 200;
 
 /// The version `build.rs` derived from the paragraphs above
@@ -17705,19 +17713,41 @@ pub enum AloneReason {
     CallerStated,
 }
 
-impl AloneHold {
-    /// `request r1 runs alone: it sets its own build jobs, which nothing priced; compile-class work waits until it ends`
-    pub fn describe(&self) -> String {
-        match self.reason {
-            AloneReason::CommandSetsJobs => format!(
-                "request {} runs alone: it sets its own build jobs, which nothing priced; compile-class work waits until it ends",
-                self.request_id
-            ),
-            AloneReason::CallerStated => format!(
-                "request {} runs alone: its caller stated exclusive admission for work the executor cannot see; compile-class and unclassified work wait until it ends",
-                self.request_id
-            ),
+pub mod build_jobs;
+
+impl AloneReason {
+    /// Why the lane runs alone, as a clause: `it sets its own build jobs, which nothing priced`.
+    pub fn cause(&self) -> &'static str {
+        match self {
+            Self::CommandSetsJobs => "it sets its own build jobs, which nothing priced",
+            Self::CallerStated => {
+                "its caller stated exclusive admission for work the executor cannot see"
+            }
         }
+    }
+
+    /// What the hold does to other work on the machine. Both reasons hold the
+    /// same work: compile-class and unclassified (which is not known to
+    /// compile nothing) wait, and interactive work that compiles nothing runs
+    /// beside it.
+    pub fn consequence(&self) -> &'static str {
+        match self {
+            Self::CommandSetsJobs | Self::CallerStated => {
+                "compile-class and unclassified work wait until it ends"
+            }
+        }
+    }
+}
+
+impl AloneHold {
+    /// `request r1 runs alone: it sets its own build jobs, which nothing priced; compile-class and unclassified work wait until it ends`
+    pub fn describe(&self) -> String {
+        format!(
+            "request {} runs alone: {}; {}",
+            self.request_id,
+            self.reason.cause(),
+            self.reason.consequence()
+        )
     }
 }
 

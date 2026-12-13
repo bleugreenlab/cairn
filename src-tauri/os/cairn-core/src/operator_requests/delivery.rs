@@ -330,6 +330,31 @@ async fn filer(orch: &Orchestrator, run_id: &str) -> Result<Filer, String> {
     Ok(Filer::Live { db, job_id, run_id })
 }
 
+/// A notice to the live node of run `run_id`, queued for its next turn and
+/// delivered at most once per `key`. Nothing is sent to a filer that is gone.
+pub(crate) async fn notify_filer(
+    orch: &Orchestrator,
+    run_id: &str,
+    key: &str,
+    content: &str,
+) -> Result<(), String> {
+    match filer(orch, run_id).await? {
+        Filer::Live { db, job_id, run_id } => {
+            push_to_job(
+                orch,
+                &db,
+                &job_id,
+                &run_id,
+                key,
+                content,
+                DeliveryUrgency::Queue,
+            )
+            .await
+        }
+        Filer::Gone(_) => Ok(()),
+    }
+}
+
 /// One idempotent system direct to a job, keyed by the intent that carries
 /// it. Every urgency but passive also nudges, and the nudge is retried even
 /// when the receipt already exists: a previous process may have stopped

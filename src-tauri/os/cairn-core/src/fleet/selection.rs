@@ -1233,6 +1233,12 @@ impl Fleet {
     /// view read ([`Self::queued_request_account`]). `None` once a machine
     /// has claimed it, and when the queue does not hold it.
     pub(crate) fn unplaced_wait(&self, request_id: &str) -> Option<String> {
+        self.unplaced_account(request_id).map(|(_, phrase)| phrase)
+    }
+
+    /// [`Self::unplaced_wait`] with when the wait began, for a surface that
+    /// also states the start on its own.
+    pub(crate) fn unplaced_account(&self, request_id: &str) -> Option<(u64, String)> {
         let CheckDispatchPhase::Placing {
             since_unix_ms,
             declines,
@@ -1255,7 +1261,7 @@ impl Fleet {
             Some(held) => phrase.push_str(&format!("; {held}")),
             None => phrase.push_str(", and no machine has refused it yet"),
         }
-        Some(phrase)
+        Some((since_unix_ms, phrase))
     }
 }
 

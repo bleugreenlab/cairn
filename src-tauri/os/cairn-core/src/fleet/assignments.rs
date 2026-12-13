@@ -3469,7 +3469,7 @@ mod room_short_tests {
         assert_eq!(
             words,
             "its alone hold to clear (request ab9af0a3 runs alone: it sets its own build jobs, \
-             which nothing priced; compile-class work waits until it ends)"
+             which nothing priced; compile-class and unclassified work wait until it ends)"
         );
         assert!(!words.contains("of memory"));
     }

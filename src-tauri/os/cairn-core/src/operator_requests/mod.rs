@@ -10,6 +10,7 @@ pub(crate) mod chain;
 pub mod create_thread;
 pub(crate) mod delivery;
 pub mod fenced_command;
+pub(crate) mod not_started;
 pub mod registry;
 pub(crate) mod republish;
 pub mod secret_slot;

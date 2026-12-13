@@ -159,14 +159,95 @@ fn fenced_output(output: &str) -> String {
     format!("{fence}text\n{output}{separator}{fence}\n")
 }
 
-/// The stored output of a run request's latest report, alone, so the read's
-/// own line window pages it.
-fn render_run_output(request: &OperatorRequest) -> String {
+/// A run request's accepted attempt that has not settled, if it has one:
+/// the attempt whose command the page reports on, claimed or not yet.
+fn active_run_attempt(
+    request: &OperatorRequest,
+) -> Option<&cairn_common::requests::RequestAttempt> {
+    use cairn_common::requests::RequestState;
+    if request.kind != RequestKind::FencedCommand {
+        return None;
+    }
+    request.attempts.iter().rev().find(|attempt| {
+        attempt.outcome.is_none()
+            && matches!(attempt.state, RequestState::Accepted | RequestState::Acting)
+    })
+}
+
+/// What this process can say now about a run request's unsettled attempt:
+/// where its command stands (`None` before its consumer has claimed it) and
+/// what it has printed so far (`Fleet::operator_act_output`).
+struct ActLive {
+    execution: Option<serde_json::Value>,
+    output: Option<String>,
+}
+
+impl ActLive {
+    fn read(orch: &Orchestrator, request: &OperatorRequest) -> Option<Self> {
+        let attempt = active_run_attempt(request)?;
+        Some(Self {
+            execution: orch.fleet.operator_act_state(&attempt.id),
+            output: orch.fleet.operator_act_output(&attempt.id),
+        })
+    }
+
+    fn state(&self) -> Option<&str> {
+        self.execution
+            .as_ref()?
+            .get("state")
+            .and_then(serde_json::Value::as_str)
+    }
+}
+
+const OUTPUT_SO_FAR: &str =
+    "Output so far (the command is still running; the full output is stored when it ends):";
+
+/// How many of the latest output lines the request page shows while the
+/// command runs; `section=output` has the rest.
+const PAGE_OUTPUT_LINES: usize = 20;
+
+/// The output of a run request, alone, so the read's own line window pages
+/// it: what its unsettled attempt has printed so far, or else its latest
+/// report's stored output. A newer attempt in flight is never answered with
+/// an older one's report.
+fn render_run_output(request: &OperatorRequest, live: Option<&ActLive>) -> String {
+    if let Some(live) = live {
+        // The standing decides the sentence; relayed output is shown beside
+        // it as evidence, and called running output only while it runs.
+        let lead = match live.state() {
+            None | Some("waiting" | "preparing") => {
+                return "The command has not started, so it has printed nothing yet.".into()
+            }
+            Some("running") => {
+                return match live.output.as_deref() {
+                    Some("") => "The command is running and has printed nothing yet.".into(),
+                    Some(output) => format!("{OUTPUT_SO_FAR}\n{output}"),
+                    None => "The command is running; its output is stored when it ends.".into(),
+                }
+            }
+            Some("claimed") => {
+                "Its machine has taken it and has not yet reported the command running."
+            }
+            Some("awaiting_executor_account") => {
+                "Cairn is awaiting the executor's account; the command may still be running, and its output is stored when its result arrives."
+            }
+            Some(_) => {
+                "The command's run has ended and its report is being saved; the stored output replaces this."
+            }
+        };
+        return match live.output.as_deref().filter(|output| !output.is_empty()) {
+            Some(output) => {
+                format!("{lead}\nRelayed before this (partial, not the stored report):\n{output}")
+            }
+            None => lead.into(),
+        };
+    }
     let latest = request.attempts.iter().rev().find_map(|attempt| {
         let evidence = attempt.report.as_ref()?.get("evidence")?.clone();
         serde_json::from_value::<FencedCommandReport>(evidence).ok()
     });
     match latest {
+        Some(report) if !report.ran => "The command did not run.".into(),
         Some(report) if !report.output.is_empty() => report.output,
         Some(_) => "The command printed no output.".into(),
         None => format!("{} has no reported output.", request.uri),
@@ -319,7 +400,21 @@ async fn rebuild_stall(orch: &Orchestrator, request: &OperatorRequest) -> Option
         .map(|stall| stall.reason)
 }
 
-fn render_summary(request: &OperatorRequest, now: i64, stall: Option<&str>) -> String {
+/// The list row's account of a run request's unsettled command.
+fn act_summary(orch: &Orchestrator, request: &OperatorRequest) -> Option<String> {
+    orch.fleet
+        .operator_act_state(&active_run_attempt(request)?.id)?
+        .get("summary")?
+        .as_str()
+        .map(str::to_string)
+}
+
+fn render_summary(
+    request: &OperatorRequest,
+    now: i64,
+    stall: Option<&str>,
+    execution: Option<&str>,
+) -> String {
     use cairn_common::requests::RequestState;
     let origins = request
         .requesters
@@ -335,9 +430,10 @@ fn render_summary(request: &OperatorRequest, now: i64, stall: Option<&str>) -> S
             .clone()
             .unwrap_or_else(|| "consumer unavailable".into()),
         RequestState::Open => "waiting on operator".into(),
-        RequestState::Accepted | RequestState::Acting => match stall {
-            Some(stall) => format!("stalled: {stall}"),
-            None => "waiting on consumer".into(),
+        RequestState::Accepted | RequestState::Acting => match (stall, execution) {
+            (Some(stall), _) => format!("stalled: {stall}"),
+            (None, Some(execution)) => execution.to_string(),
+            (None, None) => "waiting on consumer".into(),
         },
         _ => request
             .attempts
@@ -469,9 +565,10 @@ pub(super) async fn list_page(
     let now = chrono::Utc::now().timestamp();
     for request in requests {
         let stall = rebuild_stall(orch, &request).await;
+        let execution = act_summary(orch, &request);
         body.push_str(&format!(
             "{}\n",
-            render_summary(&request, now, stall.as_deref())
+            render_summary(&request, now, stall.as_deref(), execution.as_deref())
         ));
         unit_ends.push(cairn_core::internal::resource_support::paging::record_end(
             &body,
@@ -544,16 +641,8 @@ pub(super) async fn read_request(
         .await
         .map_err(|error| unreadable(error.to_string()))?
         .ok_or_else(missing)?;
-    let execution = request
-        .attempts
-        .iter()
-        .rev()
-        .find(|attempt| {
-            attempt.claim_id.is_some()
-                && attempt.outcome.is_none()
-                && request.kind == RequestKind::FencedCommand
-        })
-        .and_then(|attempt| orch.fleet.operator_act_state(&attempt.id));
+    let live = ActLive::read(orch, &request);
+    let execution = live.as_ref().and_then(|live| live.execution.clone());
     if json {
         if let Some(execution) = execution {
             let mut record = serde_json::to_value(&request).expect("request records serialize");
@@ -564,13 +653,14 @@ pub(super) async fn read_request(
         return Ok(render_raw_request(&request));
     }
     if output_only {
-        return Ok(render_run_output(&request));
+        return Ok(render_run_output(&request, live.as_ref()));
     }
     let received = cairn_uri::CairnResource::Request { id: id.to_string() }.to_uri();
+    let output = live.as_ref().and_then(|live| live.output.as_deref());
     let mut body = match execution {
         Some(execution) => format!(
             "{}\n{}",
-            render_execution(&execution),
+            render_execution(&execution, output),
             render_request(&request)
         ),
         None => render_request(&request),
@@ -581,28 +671,37 @@ pub(super) async fn read_request(
     Ok(with_legacy_line(&resolved, &received, &request.uri, body))
 }
 
-fn render_execution(execution: &serde_json::Value) -> String {
+/// The request page's account of its unsettled command: where it stands, in
+/// the fleet's own words (`Fleet::operator_act_standing`), and the latest
+/// lines it has printed while it runs.
+fn render_execution(execution: &serde_json::Value, output: Option<&str>) -> String {
     let value = |key| {
         execution
             .get(key)
             .and_then(serde_json::Value::as_str)
             .unwrap_or("unknown")
     };
-    let state = match value("state") {
-        "running" => "Running; following the existing command. Do not resubmit it.",
-        "awaiting_executor_account" => {
-            "Awaiting the executor's account; the command may still be running. Do not resubmit it."
-        }
-        "completed" => "The executor returned a result; saving the request report.",
-        "gone" => "The executor reported the cell gone; saving the inconclusive report.",
-        _ => "Following the existing command.",
-    };
-    format!(
-        "Execution: {state}\nExecutor: {}\nCell: {} / {}\n",
-        value("executor_id"),
+    let mut out = format!(
+        "Execution: {}\nExecutor: {}\nCell: {} / {}\n",
+        value("sentence"),
+        execution
+            .get("executor")
+            .and_then(serde_json::Value::as_str)
+            .map(|name| format!("{name} ({})", value("executor_id")))
+            .unwrap_or_else(|| value("executor_id").to_string()),
         value("cell_request_id"),
         value("cell_attempt_id"),
-    )
+    );
+    let running = execution.get("state").and_then(serde_json::Value::as_str) == Some("running");
+    if let Some(output) = output.filter(|output| running && !output.is_empty()) {
+        let lines: Vec<&str> = output.lines().collect();
+        let shown = lines.len().min(PAGE_OUTPUT_LINES);
+        out.push_str(&format!(
+            "\nOutput so far, its last {shown} line(s) (`?section=output` has all that was relayed):\n"
+        ));
+        out.push_str(&fenced_output(&lines[lines.len() - shown..].join("\n")));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -663,7 +762,7 @@ mod tests {
         }
         let body = requests
             .iter()
-            .map(|request| format!("{}\n", render_summary(request, 61, None)))
+            .map(|request| format!("{}\n", render_summary(request, 61, None, None)))
             .collect::<String>();
         assert_eq!(body.lines().count(), RequestKind::ALL.len());
         assert!(
@@ -703,15 +802,34 @@ mod tests {
             operator_requests::fenced_command::decode_act(request.target.as_deref()).unwrap();
         act.command = format!("{}\nignored", "é".repeat(120));
         request.target = Some(operator_requests::fenced_command::encode_act(&act).unwrap());
-        let summary = render_summary(&request, 61, None);
+        let summary = render_summary(&request, 61, None, None);
         assert!(summary.ends_with(&"é".repeat(120)));
         assert_eq!(summary.lines().count(), 1);
         request.state = cairn_common::requests::RequestState::Acting;
-        let stalled = render_summary(&request, 61, Some("the rebuild has been in free-space"));
+        let stalled = render_summary(
+            &request,
+            61,
+            Some("the rebuild has been in free-space"),
+            None,
+        );
         assert!(
             stalled.contains("| stalled: the rebuild has been in free-space |"),
             "{stalled}"
         );
+        // An acting run request's row says where its command stands, not
+        // whose turn it is.
+        let waiting = render_summary(
+            &request,
+            61,
+            None,
+            Some("waiting for a machine since 23:57Z (1h 5m)"),
+        );
+        assert!(
+            waiting.contains("| waiting for a machine since 23:57Z (1h 5m) |"),
+            "{waiting}"
+        );
+        assert!(!waiting.contains("waiting on consumer"), "{waiting}");
+        assert!(render_summary(&request, 61, None, None).contains("waiting on consumer"));
     }
 
     #[tokio::test]
@@ -904,7 +1022,7 @@ mod tests {
         }
         assert_eq!(rendered.matches(output).count(), 1, "{rendered}");
         assert_eq!(rendered.matches("profile-canary").count(), 1);
-        assert_eq!(render_run_output(&request), output);
+        assert_eq!(render_run_output(&request, None), output);
         let raw: OperatorRequest = serde_json::from_str(&render_raw_request(&request)).unwrap();
         assert_eq!(raw, original);
         assert_eq!(
@@ -953,18 +1071,23 @@ mod tests {
             report,
         );
         let execution = serde_json::json!({
-            "state": "running", "executor_id": "colocated",
+            "state": "running", "executor_id": "colocated", "executor": "local",
             "cell_request_id": "fenced_command:att", "cell_attempt_id": "att",
+            "sentence": "running on `local` since 00:12Z (4m 0s). Do not resubmit it.",
         });
-        let running = render_execution(&execution);
+        let running = render_execution(&execution, None);
         assert!(
-            running.contains("Running")
-                && running.contains("colocated")
-                && running.contains("fenced_command:att")
+            running.starts_with("Execution: running on `local` since 00:12Z")
+                && running.contains("Executor: local (colocated)")
+                && running.contains("fenced_command:att"),
+            "{running}"
         );
-        let mut awaiting = execution;
-        awaiting["state"] = serde_json::json!("awaiting_executor_account");
-        assert!(render_execution(&awaiting).contains("may still be running"));
+        assert!(!running.contains("Output so far"));
+        let printed: String = (1..=30).map(|line| format!("line {line}\n")).collect();
+        let with_output = render_execution(&execution, Some(&printed));
+        assert!(with_output.contains("its last 20 line(s)"), "{with_output}");
+        assert!(with_output.contains("line 11\nline 12") && with_output.contains("line 30"));
+        assert!(!with_output.contains("line 10\n"), "{with_output}");
 
         let text = render_request(&request);
         let command = text.find("gh auth status").unwrap();
@@ -975,8 +1098,90 @@ mod tests {
             text.contains("Ran in: bash, login shell /opt/homebrew/bin/fish; passed GH_HOST, PATH")
         );
         assert_eq!(
-            render_run_output(&request),
+            render_run_output(&request, None),
             "Logged in to github.com as op\n"
+        );
+    }
+
+    /// While an attempt is unsettled its output section answers from what
+    /// the machine has relayed, never from an earlier attempt's report, and
+    /// says plainly when nothing has started or printed.
+    #[test]
+    fn an_unsettled_attempt_reads_its_live_output_and_never_an_older_report() {
+        let request = profile_request();
+        let live = |state: &str, output: Option<&str>| ActLive {
+            execution: Some(serde_json::json!({ "state": state })),
+            output: output.map(str::to_string),
+        };
+        assert_eq!(
+            render_run_output(&request, Some(&live("running", Some("compiling x\n")))),
+            format!("{OUTPUT_SO_FAR}\ncompiling x\n")
+        );
+        assert_eq!(
+            render_run_output(&request, Some(&live("running", Some("")))),
+            "The command is running and has printed nothing yet."
+        );
+        assert_eq!(
+            render_run_output(&request, Some(&live("running", None))),
+            "The command is running; its output is stored when it ends."
+        );
+        for state in ["waiting", "preparing"] {
+            assert_eq!(
+                render_run_output(&request, Some(&live(state, Some("")))),
+                "The command has not started, so it has printed nothing yet."
+            );
+        }
+        // Past running, a relayed tail is evidence, never "still running".
+        for state in ["completed", "gone", "awaiting_executor_account"] {
+            let text = render_run_output(&request, Some(&live(state, Some("tail\n"))));
+            assert!(!text.starts_with(OUTPUT_SO_FAR), "{state}: {text}");
+            assert!(!text.contains("is running"), "{state}: {text}");
+            assert!(
+                text.contains("partial, not the stored report"),
+                "{state}: {text}"
+            );
+        }
+        let claimed = render_run_output(&request, Some(&live("claimed", Some(""))));
+        assert!(
+            claimed.contains("not yet reported the command running"),
+            "{claimed}"
+        );
+
+        // Accepted but not yet claimed: the selector finds it, so an older
+        // attempt's report never answers.
+        let mut pending = request.attempts[0].clone();
+        pending.id = "accepted-unclaimed".into();
+        pending.claim_id = None;
+        pending.outcome = None;
+        pending.report = None;
+        pending.state = cairn_common::requests::RequestState::Accepted;
+        let mut accepted = request.clone();
+        accepted.attempts.push(pending);
+        assert_eq!(
+            active_run_attempt(&accepted).map(|attempt| attempt.id.as_str()),
+            Some("accepted-unclaimed")
+        );
+        assert_eq!(active_run_attempt(&request).map(|a| a.id.as_str()), None);
+        let unclaimed = ActLive {
+            execution: None,
+            output: None,
+        };
+        assert_eq!(
+            render_run_output(&accepted, Some(&unclaimed)),
+            "The command has not started, so it has printed nothing yet."
+        );
+
+        // Reopened by a not-run attempt: that attempt answers, not the
+        // earlier one's output.
+        let reopened = operator_requests::wait::testing::with_attempt(
+            request,
+            "second",
+            cairn_common::requests::RequestAttemptOutcome::Failed,
+            serde_json::json!({"evidence":{"ran":false,"output":"","detail":"not online","cellRequestId":"cell","cellAttemptId":"second"}}),
+        );
+        assert_eq!(
+            render_run_output(&reopened, None),
+            "The command did not run."
         );
     }
 
@@ -1016,7 +1221,10 @@ mod tests {
         let second = text.find("Filtering the log data").unwrap();
         assert!(twice < second, "{text}");
         assert!(text.contains("with no sandbox"), "{text}");
-        assert_eq!(render_run_output(&request), "Filtering the log data\n");
+        assert_eq!(
+            render_run_output(&request, None),
+            "Filtering the log data\n"
+        );
 
         let none = cairn_common::requests::FencedCommandAct {
             sandbox: Some(cairn_common::requests::FencedCommandSandbox::Unsandboxed),

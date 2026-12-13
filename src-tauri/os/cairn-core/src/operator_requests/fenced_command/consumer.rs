@@ -326,6 +326,8 @@ pub(crate) enum Observed {
         /// The sandbox refusal the executor recognised in the output, when
         /// the spawn carried a profile.
         profile_refusal: Option<ProfileRefusal>,
+        /// When the command spawned, by its executor's clock.
+        started_at_ms: Option<u64>,
     },
     /// Positive knowledge that no process started.
     NotRun(String),
@@ -341,6 +343,7 @@ struct ActItem {
     output: String,
     environment: Option<OperatorEnvironment>,
     profile_refusal: Option<ProfileRefusal>,
+    started_at_ms: Option<u64>,
 }
 
 /// The act's one item as the batch reported it: a batch's `Completed` output
@@ -357,6 +360,7 @@ fn act_item(exit_code: Option<i32>, timed_out: bool, output: &str) -> ActItem {
                 output: item.body,
                 environment: item.operator_environment,
                 profile_refusal: item.profile_refusal,
+                started_at_ms: (item.started_at_unix_ms > 0).then_some(item.started_at_unix_ms),
             }
         }
         _ => ActItem {
@@ -365,6 +369,7 @@ fn act_item(exit_code: Option<i32>, timed_out: bool, output: &str) -> ActItem {
             output: output.to_string(),
             environment: None,
             profile_refusal: None,
+            started_at_ms: None,
         },
     }
 }
@@ -388,6 +393,7 @@ fn observe(outcome: &CellOutcome) -> Observed {
                 connection_generation: metadata.executor_connection_generation,
                 environment: item.environment,
                 profile_refusal: item.profile_refusal,
+                started_at_ms: item.started_at_ms,
             }
         }
         CellOutcome::Unavailable { reason, diagnostic } => unavailable(reason, diagnostic),
@@ -521,6 +527,7 @@ fn empty_report(attempt_id: &str) -> FencedCommandReport {
         sealed_commit: None,
         base: None,
         sandbox_refusal: None,
+        started_at_ms: None,
     }
 }
 
@@ -545,7 +552,9 @@ fn apply_observed(
             connection_generation,
             environment,
             profile_refusal: _,
+            started_at_ms,
         } => {
+            report.started_at_ms = started_at_ms;
             // A pinned request cannot land on another machine id, but a
             // re-enrolled machine keeps its id; a different device is not the
             // machine the operator accepted, so success is not claimed.
@@ -1283,6 +1292,12 @@ fn raw_report(
         notes: sequence_notes,
     } = outcome;
     let refused = refused_attempt(&first, attempt_id);
+    // The attempt's wait ended when its first command spawned, whichever
+    // run's fields the report carries.
+    let first_started = match &first.observed {
+        Observed::Ran { started_at_ms, .. } => *started_at_ms,
+        _ => None,
+    };
     let result = match rerun {
         None => {
             let result = apply_observed(
@@ -1349,11 +1364,40 @@ fn raw_report(
         },
     };
     notes.extend(sequence_notes);
+    if first_started.is_some() {
+        report.started_at_ms = first_started;
+    }
     ConsumerReport {
         outcome: result,
         document: document(&report, notes),
         settled: true,
         built_commit: None,
+    }
+}
+
+/// Run an accepted act's whole attempt, every run of it, beside the watch
+/// that tells its filers once if its command has not started by the bound
+/// counted from the acceptance (`operator_requests::not_started`).
+async fn with_not_started_watch<F: std::future::Future>(
+    orch: &Orchestrator,
+    acceptance: &cairn_common::requests::RequestAcceptance,
+    attempt: F,
+) -> F::Output {
+    tokio::pin!(attempt);
+    let Some(request_id) = acceptance.request_ids.first() else {
+        return attempt.await;
+    };
+    let watch = crate::operator_requests::not_started::watch(
+        orch,
+        request_id,
+        &acceptance.attempt_id,
+        acceptance.accepted_at,
+    );
+    tokio::pin!(watch);
+    tokio::select! {
+        biased;
+        done = &mut attempt => done,
+        () = &mut watch => attempt.await,
     }
 }
 
@@ -1898,7 +1942,12 @@ impl RequestConsumer for FencedCommandConsumer {
                     context: context.clone(),
                     runs: AtomicU32::new(0),
                 };
-                let outcome = perform_lands(&orch, &attempt_id, &accepted.act, &runner).await;
+                let outcome = with_not_started_watch(
+                    &orch,
+                    &acceptance,
+                    perform_lands(&orch, &attempt_id, &accepted.act, &runner),
+                )
+                .await;
                 match lands_report(&outcome, &accepted, &name, &attempt_id) {
                     // As for a raw act: a runner stopping is not evidence
                     // about the act. The next runner recovers or carries it.
@@ -1931,7 +1980,12 @@ impl RequestConsumer for FencedCommandConsumer {
                 context,
                 scratch: tokio::sync::Mutex::new(scratch),
             };
-            perform_raw(&accepted, &name, &attempt_id, &runner).await;
+            with_not_started_watch(
+                &orch,
+                &acceptance,
+                perform_raw(&accepted, &name, &attempt_id, &runner),
+            )
+            .await;
             running.lock().unwrap().remove(&attempt_id);
         });
         Ok(())
@@ -1980,6 +2034,7 @@ mod tests {
             connection_generation: generation,
             environment: None,
             profile_refusal: None,
+            started_at_ms: Some(5_000),
         }
     }
 
@@ -2005,6 +2060,7 @@ mod tests {
                 line: LOG_REFUSAL.into(),
                 tool: None,
             }),
+            started_at_ms: Some(1_000),
         }
     }
 
@@ -2521,6 +2577,7 @@ mod tests {
                 output: "plain".into(),
                 environment: None,
                 profile_refusal: None,
+                started_at_ms: None,
             }
         );
         let refusing = json!([{

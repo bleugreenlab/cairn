@@ -48,7 +48,213 @@ struct OperatorClaim {
     first: Option<CellOutcome>,
     second: Option<CellOutcome>,
     gone: Option<String>,
-    partial_output: String,
+    partial_output: PartialOutput,
+    /// Whether `partial_output` is this process's relay of the active cell
+    /// from its start. A claim reloaded after a restart has heard none of what
+    /// ran before it, so its empty buffer is not "printed nothing".
+    relayed_from_start: bool,
+}
+
+/// How much of an act's live output the orchestrator keeps while it runs.
+const PARTIAL_OUTPUT_HEAD_BYTES: usize = 64 * 1024;
+const PARTIAL_OUTPUT_TAIL_BYTES: usize = 192 * 1024;
+
+/// The output an act's machine has relayed so far: its first
+/// [`PARTIAL_OUTPUT_HEAD_BYTES`] and its latest [`PARTIAL_OUTPUT_TAIL_BYTES`],
+/// so a reader of a long run sees both how it began and where it is now.
+#[derive(Default)]
+struct PartialOutput {
+    head: String,
+    tail: String,
+    omitted_bytes: u64,
+}
+
+fn floor_char_boundary(text: &str, mut at: usize) -> usize {
+    at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+impl PartialOutput {
+    fn is_empty(&self) -> bool {
+        self.head.is_empty()
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn push(&mut self, mut payload: &str) {
+        if self.tail.is_empty() && self.omitted_bytes == 0 {
+            let room = PARTIAL_OUTPUT_HEAD_BYTES.saturating_sub(self.head.len());
+            let end = floor_char_boundary(payload, room);
+            self.head.push_str(&payload[..end]);
+            payload = &payload[end..];
+        }
+        self.tail.push_str(payload);
+        if self.tail.len() > PARTIAL_OUTPUT_TAIL_BYTES {
+            let mut cut = self.tail.len() - PARTIAL_OUTPUT_TAIL_BYTES;
+            while !self.tail.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.omitted_bytes += cut as u64;
+            self.tail.drain(..cut);
+        }
+    }
+
+    fn text(&self) -> String {
+        if self.omitted_bytes == 0 {
+            return format!("{}{}", self.head, self.tail);
+        }
+        let head = if self.head.ends_with('\n') { "" } else { "\n" };
+        format!(
+            "{}{head}[... {} bytes omitted ...]\n{}",
+            self.head, self.omitted_bytes, self.tail
+        )
+    }
+}
+
+/// Where an operator act's active cell stands while its request is open, as
+/// the request page, its list row and the not-started notice word it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OperatorActStanding {
+    /// No machine has taken it. `wait` is placement's account of the wait
+    /// (the batch page's sentence); `None` while it is still being prepared
+    /// for placement.
+    Waiting {
+        since_ms: Option<u64>,
+        wait: Option<String>,
+    },
+    /// `on` claimed it and is preparing it; no command has started. A command
+    /// held back to run alone waits here.
+    Preparing {
+        on: String,
+        phase: cairn_common::executor_protocol::PreparationPhase,
+        detail: Option<String>,
+        since_ms: u64,
+    },
+    /// `on` claimed it and has not yet reported preparing or running it.
+    Claimed {
+        on: String,
+    },
+    /// `on` reports its command executing, since it started.
+    Running {
+        on: String,
+        since_ms: u64,
+    },
+    AwaitingAccount,
+    Gone,
+    Completed,
+}
+
+/// `23:57Z (1h 5m)`: a moment and how long ago it was.
+fn moment(ms: u64, now_ms: u64) -> String {
+    let clock = chrono::DateTime::from_timestamp_millis(ms as i64)
+        .map(|at| at.format("%H:%MZ").to_string())
+        .unwrap_or_else(|| "an unknown time".into());
+    format!(
+        "{clock} ({})",
+        crate::execution::checks_status::human_duration(now_ms.saturating_sub(ms))
+    )
+}
+
+impl OperatorActStanding {
+    pub fn state(&self) -> &'static str {
+        match self {
+            Self::Waiting { .. } => "waiting",
+            Self::Preparing { .. } => "preparing",
+            Self::Claimed { .. } => "claimed",
+            Self::Running { .. } => "running",
+            Self::AwaitingAccount => "awaiting_executor_account",
+            Self::Gone => "gone",
+            Self::Completed => "completed",
+        }
+    }
+
+    /// Whether its command has certainly not started: no machine has it, or
+    /// the one that has it is still preparing it (or holding it to run alone).
+    pub fn not_started(&self) -> bool {
+        matches!(self, Self::Waiting { .. } | Self::Preparing { .. })
+    }
+
+    /// Why its command has not started, as a clause, when it has not:
+    /// placement's account of the wait, or what its machine is doing first.
+    pub fn not_started_account(&self, now_ms: u64) -> Option<String> {
+        match self {
+            Self::Waiting {
+                wait: Some(wait), ..
+            } => Some(format!("no machine has taken it: it is {wait}")),
+            Self::Waiting { wait: None, .. } => Some("it is being prepared for placement".into()),
+            Self::Preparing {
+                on,
+                phase,
+                detail,
+                since_ms,
+            } => Some(format!(
+                "`{on}` is preparing it ({}{}, since {}); the command has not started",
+                phase.describe(),
+                detail
+                    .as_deref()
+                    .map(|d| format!(": {d}"))
+                    .unwrap_or_default(),
+                moment(*since_ms, now_ms),
+            )),
+            _ => None,
+        }
+    }
+
+    /// The page's `Execution:` sentence.
+    pub fn sentence(&self, now_ms: u64) -> String {
+        const KEEP: &str = "Do not resubmit it.";
+        if let Some(account) = self.not_started_account(now_ms) {
+            return format!("not started; {account}. {KEEP}");
+        }
+        match self {
+            Self::Waiting { .. } | Self::Preparing { .. } => unreachable!("answered above"),
+            Self::Claimed { on } => format!(
+                "`{on}` has taken it and has not yet reported preparing or running it. {KEEP}"
+            ),
+            Self::Running { on, since_ms } => {
+                format!("running on `{on}` since {}. {KEEP}", moment(*since_ms, now_ms))
+            }
+            Self::AwaitingAccount => "awaiting the executor's account; the command may still be running. Do not resubmit it.".into(),
+            Self::Completed => "the executor returned a result; saving the request report.".into(),
+            Self::Gone => "the executor reported the cell gone; saving the inconclusive report.".into(),
+        }
+    }
+
+    /// The list row's short form.
+    pub fn summary(&self, now_ms: u64) -> String {
+        match self {
+            Self::Waiting {
+                since_ms: Some(since),
+                ..
+            } => {
+                format!("waiting for a machine since {}", moment(*since, now_ms))
+            }
+            Self::Waiting { since_ms: None, .. } => "waiting for a machine".into(),
+            Self::Preparing { on, phase, .. } => {
+                format!("preparing on {on} ({})", phase.describe())
+            }
+            Self::Claimed { on } => format!("taken by {on}, not yet reported running"),
+            Self::Running { on, since_ms } => {
+                format!("running on {on} since {}", moment(*since_ms, now_ms))
+            }
+            Self::AwaitingAccount => "awaiting the executor's account".into(),
+            Self::Completed => "saving the result".into(),
+            Self::Gone => "cell gone; saving the inconclusive report".into(),
+        }
+    }
+
+    fn since_ms(&self) -> Option<u64> {
+        match self {
+            Self::Waiting { since_ms, .. } => *since_ms,
+            Self::Preparing { since_ms, .. } | Self::Running { since_ms, .. } => Some(*since_ms),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -105,7 +311,8 @@ impl OperatorAdoptions {
                 first: None,
                 second: None,
                 gone,
-                partial_output: String::new(),
+                partial_output: PartialOutput::default(),
+                relayed_from_start: !reloaded,
             })
     }
 }
@@ -257,6 +464,7 @@ impl Fleet {
             claim.rerun = true;
             claim.generation = None;
             claim.partial_output.clear();
+            claim.relayed_from_start = true;
             superseded
         };
         if let Some((executor_id, key)) = superseded {
@@ -322,12 +530,19 @@ impl Fleet {
         let Some(claim) = state.acts.get_mut(attempt) else {
             return;
         };
-        let remaining = (256 * 1024usize).saturating_sub(claim.partial_output.len());
-        let mut end = remaining.min(payload.len());
-        while !payload.is_char_boundary(end) {
-            end -= 1;
-        }
-        claim.partial_output.push_str(&payload[..end]);
+        claim.partial_output.push(payload);
+    }
+
+    /// What the act's active cell has printed so far, as relayed to this
+    /// process: its head and latest tail past the buffer's bound. `None` when
+    /// this process holds no claim for it, and when its claim was reloaded
+    /// after a restart and has relayed nothing since, whose empty buffer says
+    /// nothing about what the command printed.
+    pub fn operator_act_output(&self, attempt_id: &str) -> Option<String> {
+        let state = self.operator_adoptions.lock().unwrap();
+        let claim = state.acts.get(attempt_id)?;
+        (claim.relayed_from_start || !claim.partial_output.is_empty())
+            .then(|| claim.partial_output.text())
     }
 
     /// Never submits. Absence of a current link leaves the claim pending.
@@ -353,7 +568,7 @@ impl Fleet {
             return OperatorActRecovery::Gone {
                 detail: detail.clone(),
                 output: if !claim.partial_output.is_empty() {
-                    claim.partial_output.clone()
+                    claim.partial_output.text()
                 } else {
                     claim.first.as_ref().and_then(|outcome| match outcome {
                         CellOutcome::Completed { output, .. } => Some(if claim.rerun {
@@ -478,19 +693,94 @@ impl Fleet {
             .collect()
     }
 
+    /// Where the act's active cell stands, with its machine's id and the
+    /// cell's identity. While it is unsettled the queue and the claiming
+    /// machine's snapshot answer ([`Fleet::cell_standing`]), the same account
+    /// a detached batch's page reads. A claim the queue no longer holds (one
+    /// reloaded after a restart) is read from its machine's snapshot at the
+    /// claim's own generation, by its exact cell; a grant alone is never read
+    /// as a start.
+    pub fn operator_act_standing(
+        &self,
+        attempt_id: &str,
+    ) -> Option<(OperatorActStanding, String, RequestIdentity)> {
+        let (executor_id, cell, settled, generation) = {
+            let state = self.operator_adoptions.lock().unwrap();
+            let claim = state.acts.get(attempt_id)?;
+            let cell = claim.cells(attempt_id)[usize::from(claim.rerun)].clone();
+            let settled = if claim.awaiting_account {
+                Some(OperatorActStanding::AwaitingAccount)
+            } else if claim.gone.is_some() {
+                Some(OperatorActStanding::Gone)
+            } else if claim.first.is_some() && (!claim.rerun || claim.second.is_some()) {
+                Some(OperatorActStanding::Completed)
+            } else {
+                None
+            };
+            (claim.executor_id.clone(), cell, settled, claim.generation)
+        };
+        let standing = settled.unwrap_or_else(|| {
+            match self.cell_standing(&cell.0).or_else(|| {
+                generation
+                    .and_then(|generation| self.snapshot_standing(&executor_id, generation, &cell))
+            }) {
+                Some(CellStanding::Unplaced { since_ms, wait }) => OperatorActStanding::Waiting {
+                    since_ms: Some(since_ms),
+                    wait: Some(wait),
+                },
+                Some(CellStanding::Preparing { on, preparation }) => {
+                    OperatorActStanding::Preparing {
+                        on,
+                        phase: preparation.phase,
+                        detail: preparation.detail,
+                        since_ms: preparation.preparing_since_unix_ms,
+                    }
+                }
+                Some(CellStanding::Placed {
+                    on,
+                    started_at_ms: Some(since),
+                }) => OperatorActStanding::Running {
+                    on,
+                    since_ms: since,
+                },
+                Some(CellStanding::Placed {
+                    on,
+                    started_at_ms: None,
+                }) => OperatorActStanding::Claimed { on },
+                // A grant crossed and its machine's snapshot says neither
+                // preparing nor executing: it holds the cell, nothing more is known.
+                None if generation.is_some() => OperatorActStanding::Claimed {
+                    on: self.executor_name_for_text(&executor_id),
+                },
+                None => OperatorActStanding::Waiting {
+                    since_ms: None,
+                    wait: None,
+                },
+            }
+        });
+        Some((standing, executor_id, cell))
+    }
+
     /// Public request-resource projection, without exposing transport outcomes.
     pub fn operator_act_state(&self, attempt_id: &str) -> Option<serde_json::Value> {
-        let state = self.operator_adoptions.lock().unwrap();
-        let claim = state.acts.get(attempt_id)?;
-        let cell = &claim.cells(attempt_id)[usize::from(claim.rerun)];
+        let (standing, executor_id, cell) = self.operator_act_standing(attempt_id)?;
+        let now = unix_time_ms();
+        let (wait, phase) = match &standing {
+            OperatorActStanding::Waiting { wait, .. } => (wait.clone(), None),
+            OperatorActStanding::Preparing { phase, .. } => (None, Some(phase.describe())),
+            _ => (None, None),
+        };
         Some(serde_json::json!({
-            "state": if claim.awaiting_account { "awaiting_executor_account" }
-                else if claim.gone.is_some() { "gone" }
-                else if claim.first.is_some() && (!claim.rerun || claim.second.is_some()) { "completed" }
-                else { "running" },
-            "executor_id": claim.executor_id,
+            "state": standing.state(),
+            "executor_id": executor_id,
+            "executor": self.executor_name_for_text(&executor_id),
             "cell_request_id": cell.0,
             "cell_attempt_id": cell.1,
+            "since_ms": standing.since_ms(),
+            "wait": wait,
+            "phase": phase,
+            "sentence": standing.sentence(now),
+            "summary": standing.summary(now),
         }))
     }
 
@@ -524,7 +814,7 @@ impl Fleet {
                 if let Some(output) =
                     completion.and_then(|completion| completion.failure_output_tail.as_ref())
                 {
-                    claim.partial_output = output.clone();
+                    claim.partial_output.push(output);
                 }
             }
             let received = if claim.rerun {
@@ -926,6 +1216,77 @@ mod tests {
         assert_eq!(adopted.await, outcome);
         fleet.finish_operator_act("attempt");
         assert!(!fleet.owns_operator_act(&run3));
+    }
+
+    /// Past its bound the live buffer keeps how the output began and where it
+    /// is now, with what it dropped between them marked.
+    #[test]
+    fn the_live_output_keeps_its_head_and_its_latest_tail() {
+        let mut output = PartialOutput::default();
+        output.push("start\n");
+        assert_eq!(output.text(), "start\n");
+        let filler = "x".repeat(PARTIAL_OUTPUT_HEAD_BYTES + PARTIAL_OUTPUT_TAIL_BYTES);
+        output.push(&filler);
+        output.push("latest line\n");
+        let text = output.text();
+        assert!(text.starts_with("start\nxxx"));
+        assert!(text.ends_with("xxx\nlatest line\n") || text.ends_with("latest line\n"));
+        assert!(text.contains("bytes omitted ...]\n"), "marker");
+        assert!(text.len() <= PARTIAL_OUTPUT_HEAD_BYTES + PARTIAL_OUTPUT_TAIL_BYTES + 64);
+        // Multi-byte text is never cut inside a character.
+        let mut wide = PartialOutput::default();
+        wide.push(&"é".repeat(PARTIAL_OUTPUT_HEAD_BYTES + PARTIAL_OUTPUT_TAIL_BYTES));
+        assert!(wide.text().contains("omitted"));
+    }
+
+    /// A claim the queue holds nothing for and no snapshot describes is not
+    /// started before its grant and only `claimed` after it, never running;
+    /// settled claims keep their own states. A reloaded claim has no relayed
+    /// output to report.
+    #[test]
+    fn a_grant_alone_is_never_read_as_a_start() {
+        let fleet = fleet(false);
+        let key = identities("attempt")[0].clone();
+        let (standing, _, cell) = fleet.operator_act_standing("attempt").unwrap();
+        assert_eq!(
+            standing,
+            OperatorActStanding::Waiting {
+                since_ms: None,
+                wait: None
+            }
+        );
+        assert!(standing.not_started());
+        assert_eq!(cell, key);
+        assert_eq!(fleet.operator_act_output("attempt").as_deref(), Some(""));
+        fleet.operator_act_granted(&key, 1);
+        let state = fleet.operator_act_state("attempt").unwrap();
+        assert_eq!(state["state"], "claimed");
+        assert!(state["sentence"]
+            .as_str()
+            .unwrap()
+            .starts_with("`executor` has taken it and has not yet reported"));
+        fleet.note_operator_output("fenced_command:attempt:item-0", "hello\n");
+        assert_eq!(
+            fleet.operator_act_output("attempt").as_deref(),
+            Some("hello\n")
+        );
+        fleet.hold_operator_act_result(&key, "executor", &result(&key));
+        assert_eq!(
+            fleet.operator_act_state("attempt").unwrap()["state"],
+            "completed"
+        );
+
+        let reloaded = super::super::Fleet::default();
+        reloaded
+            .operator_adoptions
+            .lock()
+            .unwrap()
+            .register("attempt", "executor", true);
+        assert_eq!(reloaded.operator_act_output("attempt"), None);
+        assert_eq!(
+            reloaded.operator_act_state("attempt").unwrap()["state"],
+            "awaiting_executor_account"
+        );
     }
 
     #[test]

@@ -162,7 +162,30 @@ pub fn filed_reply(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -> 
                         .and_then(|facts| facts.document.pointer("/executor/name"))
                         .and_then(Value::as_str)
                         .unwrap_or("its executor");
-                    format!("waiting for the operator to accept it on {machine}")
+                    let alone = request
+                        .facts
+                        .as_ref()
+                        .and_then(|facts| facts.document.pointer("/alone/sentence"))
+                        .and_then(Value::as_str)
+                        .map(|sentence| {
+                            let limit = super::fenced_command::decode_act(request.target.as_deref())
+                                .map(|act| {
+                                    format!(
+                                        " It can hold it for up to its {} timeout.",
+                                        crate::execution::checks_status::human_duration(
+                                            act.timeout_ms
+                                        )
+                                    )
+                                })
+                                .unwrap_or_default();
+                            format!(
+                                ". {sentence}{limit} {}",
+                                super::fenced_command::ALONE_WAY_OUT
+                                    .trim_end_matches('.')
+                            )
+                        })
+                        .unwrap_or_default();
+                    format!("waiting for the operator to accept it on {machine}{alone}")
                 }
                 RequestKind::Rebuild => "waiting for the operator to accept the rebuild".into(),
                 RequestKind::LiftDrain => format!(
@@ -973,6 +996,7 @@ mod tests {
             sealed_commit: None,
             base: None,
             sandbox_refusal: None,
+            started_at_ms: None,
         }, "builtCommit": null})
     }
 

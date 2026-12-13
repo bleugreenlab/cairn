@@ -3681,6 +3681,23 @@ mod raw_act_recovery {
                 attempt_id: attempt.into(),
             });
         }
+        post_snapshot(orch, snapshot);
+    }
+
+    /// The machine's snapshot holding `attempt` granted and, beside it, the
+    /// preparation or execution `entry` (JSON under `key`).
+    fn account_with(orch: &Orchestrator, attempt: &str, key: &str, entry: serde_json::Value) {
+        let mut snapshot = serde_json::to_value(FleetSnapshot::default()).unwrap();
+        snapshot[key] = serde_json::json!([entry]);
+        let mut snapshot: FleetSnapshot = serde_json::from_value(snapshot).unwrap();
+        snapshot.granted_attempts.push(GrantedAttempt {
+            request_id: format!("fenced_command:{attempt}"),
+            attempt_id: attempt.into(),
+        });
+        post_snapshot(orch, snapshot);
+    }
+
+    fn post_snapshot(orch: &Orchestrator, snapshot: FleetSnapshot) {
         orch.fleet.handle_executor_message(
             "exec-1",
             orch.fleet.link_generation("exec-1").unwrap(),
@@ -3751,9 +3768,43 @@ mod raw_act_recovery {
             account(&orch, Some(attempt));
             consumer.recover(&orch).await.unwrap();
             let execution = orch.fleet.operator_act_state(attempt).unwrap();
-            assert_eq!(execution["state"], "running");
+            // A reloaded grant alone is not a start.
+            assert_eq!(execution["state"], "claimed");
             assert_eq!(execution["executor_id"], "exec-1");
             assert_eq!(execution["cell_attempt_id"], attempt);
+            if !first_evicted {
+                let request_id = format!("fenced_command:{attempt}");
+                // The machine holds it back to run alone: still not started.
+                account_with(
+                    &orch,
+                    attempt,
+                    "preparingRequests",
+                    serde_json::json!({
+                        "requestId": request_id, "attemptId": attempt, "phase": "waiting",
+                        "detail": "for other compiles here to end: the command sets its own build jobs, so it runs alone",
+                        "preparingSinceUnixMs": 1, "phaseSinceUnixMs": 1,
+                    }),
+                );
+                let execution = orch.fleet.operator_act_state(attempt).unwrap();
+                assert_eq!(execution["state"], "preparing", "{execution}");
+                assert!(execution["sentence"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("not started;"));
+                // Its command spawned: running since the machine's own start.
+                account_with(
+                    &orch,
+                    attempt,
+                    "executingRequests",
+                    serde_json::json!({
+                        "requestId": request_id, "attemptId": attempt,
+                        "startedAtUnixMs": 1_000, "processIds": [1],
+                    }),
+                );
+                let execution = orch.fleet.operator_act_state(attempt).unwrap();
+                assert_eq!(execution["state"], "running", "{execution}");
+                assert_eq!(execution["since_ms"], 1_000);
+            }
             complete(&orch, attempt);
         }
         while let Ok(frame) = executor.try_recv() {
@@ -7609,6 +7660,234 @@ mod outcome_delivery {
             let line = sent.iter().find(|n| n.0 == "thread-job").unwrap();
             assert_eq!(line.1, "passive", "{cause:?}");
         }
+    }
+
+    /// A run request whose command has not started by the bound answers a
+    /// call parked on it with the notice, after handing its outcome back to a
+    /// wake, and sends any other filer the notice once.
+    #[tokio::test]
+    async fn a_not_started_command_tells_a_parked_call_and_another_filer_once() {
+        use crate::fleet::OperatorActStanding;
+        let orch = fixture().await;
+        let _consumer = register(&orch, RequestKind::Rebuild);
+        home(&orch, "run").await;
+        let filed = file_for(&orch, &callback("run"), ask("ship it"), true)
+            .await
+            .unwrap();
+        park(&orch, &filed.request.id, "pending").await;
+        let joined = file(&orch, &callback("thread-run"), ask("ship it"))
+            .await
+            .unwrap();
+        assert_eq!(joined.request.id, filed.request.id);
+        let standing = OperatorActStanding::Waiting {
+            since_ms: Some(0),
+            wait: Some("waiting to be placed since 1970-01-01T00:00:00Z (1200s)".into()),
+        };
+        let tell = || {
+            super::not_started::tell(
+                &orch,
+                &filed.request.id,
+                "not-started-attempt",
+                "local",
+                &standing,
+                0,
+            )
+        };
+        // Resuming the parked turn is the resolver's own business; the
+        // notice is in the row once it is claimed.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), tell()).await;
+        let (state, resolution) = orch
+            .db
+            .local
+            .query_all(
+                "SELECT state, resolution_json FROM agent_waits WHERE id='request-wait'"
+                    .to_string(),
+                (),
+                |row| Ok((row.text(0)?, row.opt_text(1)?)),
+            )
+            .await
+            .unwrap()
+            .remove(0);
+        assert_ne!(state, "pending");
+        assert!(
+            resolution
+                .as_deref()
+                .is_some_and(|text| text.contains("[Run request not started]")),
+            "{resolution:?}"
+        );
+        let card = get(&orch, &filed.request.id).await.unwrap().unwrap();
+        let parked = card
+            .requesters
+            .iter()
+            .find(|requester| requester.run_id == "run")
+            .unwrap();
+        assert!(!parked.answered_by_call, "its outcome now wakes its node");
+
+        let told_once = |sent: Vec<(String, String, String)>| {
+            sent.into_iter()
+                .filter(|notice| notice.2.contains("[Run request not started]"))
+                .map(|notice| notice.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(told_once(notices(&orch).await), ["thread-job".to_string()]);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), tell()).await;
+        assert_eq!(told_once(notices(&orch).await), ["thread-job".to_string()]);
+    }
+
+    /// Delivery outlives whoever decided it, and an outcome that lands after
+    /// it reaches the filer once, through the wake its hand-back wrote, while
+    /// the call keeps the notice. A wait whose resolver is already at work is
+    /// left to it untouched.
+    #[tokio::test]
+    async fn not_started_delivery_is_owned_and_never_doubles_an_outcome() {
+        use crate::fleet::OperatorActStanding;
+        let standing = || OperatorActStanding::Waiting {
+            since_ms: Some(0),
+            wait: None,
+        };
+        let row = |orch: Orchestrator| async move {
+            orch.db
+                .local
+                .query_all(
+                    "SELECT state, resolution_json FROM agent_waits WHERE id='request-wait'"
+                        .to_string(),
+                    (),
+                    |row| Ok((row.text(0)?, row.opt_text(1)?)),
+                )
+                .await
+                .unwrap()
+                .remove(0)
+        };
+
+        // A resolver already at work keeps the wait: no hand-back, no notice.
+        let orch = fixture().await;
+        let _consumer = register(&orch, RequestKind::Rebuild);
+        home(&orch, "run").await;
+        let filed = file_for(&orch, &callback("run"), ask("ship it"), true)
+            .await
+            .unwrap();
+        park(&orch, &filed.request.id, "pending").await;
+        let held = durable_suspend::claim_resolver(&orch, "request-wait").unwrap();
+        super::not_started::tell(
+            &orch,
+            &filed.request.id,
+            "held-attempt",
+            "local",
+            &standing(),
+            0,
+        )
+        .await;
+        assert_eq!(row(orch.clone()).await.0, "pending");
+        let card = get(&orch, &filed.request.id).await.unwrap().unwrap();
+        assert!(card.requesters[0].answered_by_call, "nothing handed back");
+        drop(held);
+
+        // The decider's future is gone at once; delivery finishes anyway.
+        let orch = fixture().await;
+        let consumer = register(&orch, RequestKind::Rebuild);
+        let builder = home(&orch, "run").await;
+        let filed = file_for(&orch, &callback("run"), ask("ship it"), true)
+            .await
+            .unwrap();
+        park(&orch, &filed.request.id, "pending").await;
+        drop(super::not_started::spawn_tell(
+            orch.clone(),
+            filed.request.id.clone(),
+            "owned-attempt".into(),
+            "local".into(),
+            standing(),
+            0,
+        ));
+        let started = std::time::Instant::now();
+        while row(orch.clone()).await.0 == "pending" {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "never delivered"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let (_, resolution) = row(orch.clone()).await;
+        assert!(resolution.unwrap().contains("[Run request not started]"));
+
+        // The outcome lands after: one wake to the filer, and the call keeps
+        // the notice it was answered with.
+        accept_then_report(&orch, &consumer, &filed.request.id, async {}).await;
+        let wakes = told(&orch)
+            .await
+            .into_iter()
+            .filter(|told| told == &("wake".to_string(), builder.clone()))
+            .count();
+        assert_eq!(wakes, 1);
+        let (_, resolution) = row(orch.clone()).await;
+        assert!(resolution.unwrap().contains("[Run request not started]"));
+    }
+
+    /// The not-started hand-back and the wait's answer are one write: after
+    /// it the wait is `resolving` with the notice stored and its filer's
+    /// outcome handed back, a second write changes nothing, and the outcome
+    /// is enqueued to the filer exactly once. (Startup's delivery of that
+    /// stored answer is tested beside the resolver, in `durable_suspend`.)
+    #[tokio::test]
+    async fn a_not_started_hand_back_and_its_answer_are_one_write() {
+        let orch = fixture().await;
+        let consumer = register(&orch, RequestKind::Rebuild);
+        let builder = home(&orch, "run").await;
+        let filed = file_for(&orch, &callback("run"), ask("ship it"), true)
+            .await
+            .unwrap();
+        park(&orch, &filed.request.id, "pending").await;
+        let record =
+            durable_suspend::pending_operator_request_waits(&orch.db.local, &filed.request.id)
+                .await
+                .unwrap()
+                .remove(0);
+        let notice = "[Run request not started] notice text";
+        assert!(
+            durable_suspend::resolve_with_hand_back(&orch.db.local, &record, &builder, notice)
+                .await
+                .unwrap()
+        );
+        // A second write finds it no longer pending and changes nothing.
+        assert!(!durable_suspend::resolve_with_hand_back(
+            &orch.db.local,
+            &record,
+            &builder,
+            "other"
+        )
+        .await
+        .unwrap());
+        let row = || async {
+            orch.db
+                .local
+                .query_all(
+                    "SELECT state, resolution_json FROM agent_waits WHERE id='request-wait'"
+                        .to_string(),
+                    (),
+                    |row| Ok((row.text(0)?, row.opt_text(1)?)),
+                )
+                .await
+                .unwrap()
+                .remove(0)
+        };
+        assert_eq!(row().await.0, "resolving");
+        let card = get(&orch, &filed.request.id).await.unwrap().unwrap();
+        assert!(
+            !card.requesters[0].answered_by_call,
+            "handed back in the same write"
+        );
+
+        accept_then_report(&orch, &consumer, &filed.request.id, async {}).await;
+        assert_eq!(
+            row().await.1.as_deref(),
+            Some(notice),
+            "the settled outcome does not replace the stored answer"
+        );
+        let wakes = told(&orch)
+            .await
+            .into_iter()
+            .filter(|told| told == &("wake".to_string(), builder.clone()))
+            .count();
+        assert_eq!(wakes, 1);
     }
 
     #[tokio::test]

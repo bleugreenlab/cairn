@@ -357,6 +357,28 @@ impl Drop for QueuedCheckWithdrawal<'_> {
     }
 }
 
+/// Where a queued request's current attempt stands ([`Fleet::cell_standing`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CellStanding {
+    /// A machine claimed it and is preparing it; no command has started. A
+    /// command held back to run alone reports [`PreparationPhase::Waiting`].
+    ///
+    /// [`PreparationPhase::Waiting`]: cairn_common::executor_protocol::PreparationPhase::Waiting
+    Preparing {
+        on: String,
+        preparation: cairn_common::executor_protocol::PreparingCellRequest,
+    },
+    /// A machine claimed it; `started_at_ms` once that machine reports a
+    /// command of it executing.
+    Placed {
+        on: String,
+        started_at_ms: Option<u64>,
+    },
+    /// No machine has taken it: placement's account of the wait
+    /// ([`Fleet::unplaced_wait`]).
+    Unplaced { since_ms: u64, wait: String },
+}
+
 /// What a retraction did, in terms a surface can state without guessing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase", tag = "outcome")]
@@ -4972,6 +4994,85 @@ impl Fleet {
                 .clone()
         };
         Some((self.executor_name_for_text(&executor_id), preparation))
+    }
+
+    /// When the machine holding the request's current attempt reports its
+    /// command started, from the snapshot of the link the claim was made on.
+    /// `None` while no command of the attempt is executing there.
+    fn observed_start(&self, request_id: &str) -> Option<u64> {
+        let (attempt_id, _, _) = self.queue.attempt_binding_of(request_id)?;
+        let (executor_id, generation) = self
+            .queue
+            .claimed_binding_of(&(request_id.to_string(), attempt_id.clone()))?;
+        let connections = self.lock_connections();
+        connections
+            .get(&executor_id)
+            .filter(|entry| entry.generation == generation)?
+            .snapshot
+            .executing_requests
+            .iter()
+            .find(|executing| {
+                executing.request_id == request_id && executing.attempt_id == attempt_id
+            })
+            .map(|executing| executing.started_at_unix_ms)
+    }
+
+    /// What `executor_id`'s snapshot at `generation` says of cell `key`:
+    /// preparing it, or executing it since its command started. For a cell the
+    /// queue does not hold, such as an operator act reloaded after a restart.
+    pub(crate) fn snapshot_standing(
+        &self,
+        executor_id: &str,
+        generation: u64,
+        key: &RequestIdentity,
+    ) -> Option<CellStanding> {
+        let found = {
+            let connections = self.lock_connections();
+            let snapshot = &connections
+                .get(executor_id)
+                .filter(|entry| entry.generation == generation)?
+                .snapshot;
+            let this = |request: &str, attempt: &str| request == key.0 && attempt == key.1;
+            if let Some(executing) = snapshot
+                .executing_requests
+                .iter()
+                .find(|executing| this(&executing.request_id, &executing.attempt_id))
+            {
+                Ok(executing.started_at_unix_ms)
+            } else {
+                Err(snapshot
+                    .preparing_requests
+                    .iter()
+                    .find(|preparing| this(&preparing.request_id, &preparing.attempt_id))?
+                    .clone())
+            }
+        };
+        let on = self.executor_name_for_text(executor_id);
+        Some(match found {
+            Ok(started) => CellStanding::Placed {
+                on,
+                started_at_ms: Some(started),
+            },
+            Err(preparation) => CellStanding::Preparing { on, preparation },
+        })
+    }
+
+    /// Where a queued request's current attempt stands: the one account of it
+    /// that detached batches and run requests both read, so the sentence a
+    /// reader sees for a waiting cell is the same on either page. `None` once
+    /// the queue holds nothing for it.
+    pub(crate) fn cell_standing(&self, request_id: &str) -> Option<CellStanding> {
+        if let Some((on, preparation)) = self.observed_preparation(request_id) {
+            return Some(CellStanding::Preparing { on, preparation });
+        }
+        if let Some(executor_id) = self.claimed_executor_of(request_id) {
+            return Some(CellStanding::Placed {
+                on: self.executor_name_for_text(&executor_id),
+                started_at_ms: self.observed_start(request_id),
+            });
+        }
+        self.unplaced_account(request_id)
+            .map(|(since_ms, wait)| CellStanding::Unplaced { since_ms, wait })
     }
 
     /// A stopped batch can answer before its shared home finishes moving.
