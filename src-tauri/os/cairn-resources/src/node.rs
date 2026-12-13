@@ -6417,12 +6417,13 @@ mod stopped_work_tests {
             cairn_core::internal::execution::gates::sweep::testing::env("node-cut-turn.db").await;
         let page = || super::read_node(&env.orch, "prj", 9, 1, "coordinator", false);
         let tree = || {
-            super::super::issue::read_issue(
+            super::super::issue::read_issue_with_sections(
                 &env.db,
                 &env.db,
                 std::slice::from_ref(&env.db),
                 "prj",
                 9,
+                String::new(),
             )
         };
         env.db
