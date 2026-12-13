@@ -507,7 +507,7 @@ async fn a_withheld_login_denied_inside_a_batch_is_refused_without_a_card_or_wai
             },
         )
         .await;
-    match result {
+    match &result {
         RunnerCallbackResult::Rejected { diagnostic } => {
             assert!(diagnostic.starts_with(&refusal), "{diagnostic}");
             assert_eq!(
@@ -519,6 +519,60 @@ async fn a_withheld_login_denied_inside_a_batch_is_refused_without_a_card_or_wai
         }
         other => panic!("expected the withheld-login refusal, got {other:?}"),
     }
+    // A current executor sends the item fact, not a callback, and the real
+    // completion renderer does not infer it from output or touch siblings.
+    use cairn_common::executor_protocol::ProcessBatchItemOutcome;
+    let fixture = |body: &str, exit: i32, provider: Option<&str>| {
+        serde_json::from_value::<ProcessBatchItemOutcome>(serde_json::json!({
+            "header": "display header (not the command)", "body": body,
+            "succeeded": exit == 0, "exitCode": exit, "suspended": false,
+            "startedAtUnixMs": 1, "finishedAtUnixMs": 2, "durationMs": 1,
+            "withheldLoginProvider": provider,
+        }))
+        .unwrap()
+    };
+    let legacy = match result {
+        RunnerCallbackResult::Rejected { diagnostic } => diagnostic,
+        _ => unreachable!(),
+    };
+    let raw = "failed to read configuration: open /Users/tester/.config/gh/config.yml: operation not permitted\ngh_exit=1\nfenced_command";
+    let command = "gh pr view 2>&1; echo gh_exit=$?";
+    let legacy_note = format!("signed out\nExit code: 1\n\n{refusal}");
+    let mut items = [
+        fixture("first output", 0, None),
+        fixture(raw, 0, Some("github")),
+        fixture("sibling failure", 17, None),
+        fixture(&legacy, 1, None),
+        fixture(&legacy_note, 1, None),
+    ];
+    let typed = [
+        None,
+        Some(command.into()),
+        None,
+        Some("gh pr view".into()),
+        Some("gh pr view".into()),
+    ];
+    crate::mcp::handlers::run::append_executor_withheld_logins(
+        &orch,
+        "executor-1",
+        &typed,
+        &mut items,
+    );
+    assert_eq!(items[0].body, "first output");
+    assert_eq!(items[2].body, "sibling failure");
+    assert_eq!(items[2].exit_code, Some(17));
+    assert_eq!(items[3].body, legacy);
+    let legacy_offer =
+        crate::mcp::handlers::fence::withheld_login_offer(&orch, "executor-1", "gh pr view");
+    assert_eq!(items[4].body, format!("{legacy_note}\n\n{legacy_offer}"));
+    let item = &items[1];
+    assert!(item.succeeded);
+    assert_eq!(item.exit_code, Some(0));
+    assert!(item.body.starts_with(raw));
+    let offer = crate::mcp::handlers::fence::withheld_login_offer(&orch, "executor-1", command);
+    assert_eq!(item.body, format!("{raw}\n\n{refusal}\n\n{offer}"));
+    assert!(item.body.contains("read your node's PR artifact"));
+    assert!(offer.contains("not available here:"));
     assert_eq!(permission_rows(&orch).await, 0);
     assert!(orch.batch_permission_waiters.is_empty());
     assert!(!orch.park_slots.armed(RUN));

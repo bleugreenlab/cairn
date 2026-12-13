@@ -243,6 +243,7 @@ mod tests {
             stop: None,
             unrecorded_cache_checkpoint: None,
             profile_refusal: None,
+            withheld_login_provider: None,
             build_job_processes: None,
             operator_environment: None,
         }

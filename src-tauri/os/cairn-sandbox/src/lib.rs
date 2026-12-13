@@ -57,10 +57,7 @@ pub use operator_credential::{
 };
 pub use preview::{preview_toolchain_reads, PreviewScope};
 pub use profile_refusal::{explained_profile_refusal, profile_refusal, profile_refusal_note};
-pub use withheld_login::{
-    carries_withheld_login_refusal, withheld_login_denial, withheld_login_note,
-    withheld_login_refusal,
-};
+pub use withheld_login::{withheld_login_denial, withheld_login_refusal};
 pub use write_refusal::{out_of_bounds_write_note, sandbox_denial_note};
 
 use cairn_common::signed_in_tool::SignedInTool;

@@ -392,7 +392,7 @@ mod tests {
                     .grant_crossing(&path, access)
                     .expect_err("a withheld login is never granted");
                 assert!(
-                    crate::carries_withheld_login_refusal(&reason),
+                    reason.contains(crate::withheld_login::WITHHELD_LOGIN_MARK),
                     "{}: {reason}",
                     path.display()
                 );
@@ -402,7 +402,7 @@ mod tests {
             .grant_crossing(&home, CrossingAccess::Read)
             .expect_err("the home is not one bounded grant");
         assert!(
-            !crate::carries_withheld_login_refusal(&containing),
+            !containing.contains(crate::withheld_login::WITHHELD_LOGIN_MARK),
             "{containing}"
         );
 
@@ -414,7 +414,10 @@ mod tests {
         match lifted.grant_crossing(&hosts, CrossingAccess::Read) {
             Ok(()) => assert!(cairn_state_reached_by(&hosts).is_none()),
             Err(reason) => {
-                assert!(!crate::carries_withheld_login_refusal(&reason), "{reason}");
+                assert!(
+                    !reason.contains(crate::withheld_login::WITHHELD_LOGIN_MARK),
+                    "{reason}"
+                );
                 assert!(cairn_state_reached_by(&hosts).is_some(), "{reason}");
             }
         }

@@ -19226,6 +19226,7 @@ fn passed_check_batch(request: &CellRequest, generation: u64) -> CellOutcome {
             build_jobs: None,
             unrecorded_cache_checkpoint: None,
             profile_refusal: None,
+            withheld_login_provider: None,
             build_job_processes: None,
             operator_environment: None,
         }])
@@ -19649,6 +19650,7 @@ async fn an_identity_free_batch_teaches_each_items_suite_and_counts_its_kills() 
                 build_jobs: None,
                 unrecorded_cache_checkpoint: None,
                 profile_refusal: None,
+                withheld_login_provider: None,
                 build_job_processes: None,
                 operator_environment: None,
             }
@@ -19883,6 +19885,7 @@ async fn a_check_item_teaches_the_memory_class_its_runner_declared() {
             build_jobs: None,
             unrecorded_cache_checkpoint: None,
             profile_refusal: None,
+            withheld_login_provider: None,
             build_job_processes: None,
             operator_environment: None,
         }

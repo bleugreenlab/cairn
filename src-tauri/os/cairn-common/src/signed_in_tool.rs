@@ -70,6 +70,15 @@ impl SignedInTool {
     /// Whether `output` carries the tool's own report that it found no login.
     pub fn reports_not_signed_in(&self, output: &str) -> bool {
         self.not_signed_in.iter().any(|line| output.contains(line))
+            || output.lines().any(|line| {
+                line.trim_start()
+                    .strip_prefix("fatal: could not read Username for '")
+                    .and_then(|rest| rest.split_once("': "))
+                    .and_then(|(url, _)| url::Url::parse(url).ok())
+                    .is_some_and(|url| {
+                        url.scheme() == "https" && url.host_str() == Some(self.credential_host)
+                    })
+            })
     }
 }
 

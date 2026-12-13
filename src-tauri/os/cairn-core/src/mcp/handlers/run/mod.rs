@@ -15039,6 +15039,45 @@ fn no_environment_detail(diagnostic: &str) -> String {
     }
 }
 
+/// Explain the structured finding beside the original output. Older peers'
+/// pre-rendered replies carry no provider and are left intact.
+pub(crate) fn append_executor_withheld_logins(
+    orch: &Orchestrator,
+    executor: &str,
+    typed: &[Option<String>],
+    items: &mut [cairn_common::executor_protocol::ProcessBatchItemOutcome],
+) {
+    for (index, item) in items.iter_mut().enumerate() {
+        let tools = cairn_common::signed_in_tool::WITHHELD_FROM_FENCED_RUNS;
+        let offer = || {
+            typed.get(index).and_then(Option::as_deref).map(|command| {
+                crate::mcp::handlers::fence::withheld_login_offer(orch, executor, command)
+            })
+        };
+        if let Some(provider) = item.withheld_login_provider.as_deref() {
+            if let Some(tool) = tools.iter().copied().find(|tool| tool.provider == provider) {
+                process::append_withheld_login(&mut item.body, tool, offer());
+            }
+            continue;
+        }
+
+        // Older executors can append the canonical paragraph without an offer.
+        // A routed denial already includes its offer after that paragraph.
+        let legacy_note_without_offer = tools.iter().any(|tool| {
+            let refusal = cairn_sandbox::withheld_login_refusal(tool);
+            item.body
+                .rsplit_once(refusal.as_str())
+                .is_some_and(|(_, tail)| !tail.contains("fenced_command"))
+        });
+        if legacy_note_without_offer {
+            if let Some(offer) = offer() {
+                item.body.push_str("\n\n");
+                item.body.push_str(&offer);
+            }
+        }
+    }
+}
+
 /// Convert a routed cell outcome into item outcomes and settle it. Every routed
 /// batch — fast or suspended — lands here, so there is exactly one publication
 /// path and no second one to drift from it.
@@ -15110,7 +15149,7 @@ async fn settle_routed_run_batch(
         Vec<cairn_common::executor_protocol::ProcessBatchItemOutcome>,
     >(&output)
     {
-        Ok(items) => {
+        Ok(mut items) => {
             if let Some(run_context) = settlement.run_context.as_ref() {
                 process::record_missed_cache_checkpoints(orch, &run_context.job_id, &items).await;
             }
@@ -15125,7 +15164,7 @@ async fn settle_routed_run_batch(
                     })
                     .unwrap_or_default();
             let refused = process::profile_refused_commands(&items, &typed);
-            let withheld = process::withheld_login_commands(&items, &typed);
+            append_executor_withheld_logins(orch, &metadata.executor_id, &typed, &mut items);
             let (mut outcomes, took) = pace::time_batch(
                 items,
                 notes.pace.as_ref(),
@@ -15140,20 +15179,6 @@ async fn settle_routed_run_batch(
                     outcome
                         .body
                         .push_str(&crate::mcp::handlers::fence::profile_refusal_offer(
-                            orch,
-                            &metadata.executor_id,
-                            &command,
-                        ));
-                }
-            }
-            // A withheld login: the operator can run the command as
-            // themselves, on the machine that ran it.
-            for (index, command) in withheld {
-                if let Some(outcome) = outcomes.get_mut(index) {
-                    outcome.body.push_str("\n\n");
-                    outcome
-                        .body
-                        .push_str(&crate::mcp::handlers::fence::withheld_login_offer(
                             orch,
                             &metadata.executor_id,
                             &command,

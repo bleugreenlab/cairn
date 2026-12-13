@@ -11520,6 +11520,12 @@ pub struct LearnedResourceEstimate {
 /// placement refusal carries. An executor never builds or reads a refusal
 /// row, and an absent flag reads as a candidate, as before; so a runner gets
 /// nothing wrong talking to an older executor.
+///
+/// cairn/9200 does not move the number. A completed run item may report
+/// `withheldLoginProvider` so the runner can explain the result with the
+/// original command. For older executors that omit the field, the runner
+/// preserves the pre-rendered refusal and adds an offer only if it is missing.
+/// The field is not an authorization fact.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 200;
 
 /// The version `build.rs` derived from the paragraphs above
@@ -11803,6 +11809,13 @@ mod peer_protocol_tests {
         assert_eq!(outcome.profile_refusal, None);
         let encoded = serde_json::to_value(&outcome).unwrap();
         assert!(encoded.get("profileRefusal").is_none(), "{encoded}");
+        assert!(encoded.get("withheldLoginProvider").is_none(), "{encoded}");
+        let mut outcome = outcome;
+        outcome.withheld_login_provider = Some("github".into());
+        let encoded = serde_json::to_value(&outcome).unwrap();
+        assert_eq!(encoded["withheldLoginProvider"], "github");
+        let decoded: ProcessBatchItemOutcome = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.withheld_login_provider.as_deref(), Some("github"));
     }
 
     #[test]
@@ -31398,6 +31411,9 @@ pub struct ProcessBatchItemOutcome {
     /// attached no profile, and from an executor older than version 191.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_refusal: Option<ProfileRefusal>,
+    /// Provider whose operator login the applied fence withheld from this item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld_login_provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracked_modifications: Option<TrackedModificationEvidence>,
     #[serde(default, skip_serializing_if = "String::is_empty")]

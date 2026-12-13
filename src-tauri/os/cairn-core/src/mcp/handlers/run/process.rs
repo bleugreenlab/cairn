@@ -35,6 +35,7 @@ struct ExecOutput {
     /// Whether the operator credential boundary refused the command, which is
     /// answered with its own refusal and never adjudicated.
     credential_refused: bool,
+    withheld_login: Option<&'static cairn_common::signed_in_tool::SignedInTool>,
     /// The refusal the spawn's macOS profile made (a tool that will not run
     /// inside any profile), and its note, appended after the output (see
     /// `sandbox::explained_profile_refusal`).
@@ -612,6 +613,10 @@ pub(crate) async fn run_one(
         }
     }
 
+    if exec.credential_refused {
+        return ItemOutcome::failed(header, sandbox::OPERATOR_CREDENTIAL_REFUSAL);
+    }
+
     // The stripped `| tail -N` re-applied (see resolve above): the command ran
     // bare so its full stdout streamed to the live preview; trim the captured
     // stdout back to the last N lines and mask the exit code to tail's success
@@ -638,10 +643,21 @@ pub(crate) async fn run_one(
     }
 
     let mut body = format_exec_body(&exec, timeout_ms);
-    // A tool that refuses every sandbox profile: the one way to run it is the
-    // operator's, so the ready request follows the note. A host spawn runs on
-    // the operator's desktop machine.
-    if let (Some(_), Some(command)) = (&exec.profile_refusal, shell_command.as_deref()) {
+    if let Some(tool) = exec.withheld_login {
+        append_withheld_login(
+            &mut body,
+            tool,
+            shell_command.as_deref().map(|command| {
+                crate::mcp::handlers::fence::withheld_login_offer(
+                    orch,
+                    crate::fleet::desktop_executor(),
+                    command,
+                )
+            }),
+        );
+    } else if let (Some(_), Some(command)) = (&exec.profile_refusal, shell_command.as_deref()) {
+        // A tool that refuses every sandbox profile can only run in the
+        // operator's shell. A host spawn runs on the operator's desktop.
         body.push_str("\n\n");
         body.push_str(&crate::mcp::handlers::fence::profile_refusal_offer(
             orch,
@@ -1396,7 +1412,11 @@ fn format_exec_body(exec: &ExecOutput, timeout_ms: u32) -> String {
     if let Some(code) = exec.exit_code {
         append_exit_code(&mut result, code);
     }
-    if let Some((_, note)) = &exec.profile_refusal {
+    if let Some((_, note)) = exec
+        .profile_refusal
+        .as_ref()
+        .filter(|_| exec.withheld_login.is_none())
+    {
         result.push_str("\n\n");
         result.push_str(note);
     }
@@ -1769,7 +1789,8 @@ async fn execute_process(
         } else {
             None
         };
-        let (denial, credential_refused) = split_host_denial(&applied_confinement, denial);
+        let (denial, credential_refused, withheld_login) =
+            split_host_denial(&applied_confinement, denial);
         if let Ok(mut child) = child.lock() {
             let _ = child.kill();
         }
@@ -1807,6 +1828,7 @@ async fn execute_process(
             timed_out: true,
             denial,
             credential_refused,
+            withheld_login,
             profile_refusal,
         });
     }
@@ -1868,7 +1890,8 @@ async fn execute_process(
     } else {
         None
     };
-    let (denial, credential_refused) = split_host_denial(&applied_confinement, denial);
+    let (denial, credential_refused, withheld_login) =
+        split_host_denial(&applied_confinement, denial);
     let profile_refusal = sandbox::explained_profile_refusal(
         &applied_confinement,
         exit_code,
@@ -1882,6 +1905,7 @@ async fn execute_process(
         timed_out: false,
         denial,
         credential_refused,
+        withheld_login,
         profile_refusal,
     })
 }
@@ -1890,6 +1914,7 @@ async fn execute_process(
 /// ordinary fence denial.
 enum HostDenial {
     OperatorCredential,
+    WithheldLogin(&'static cairn_common::signed_in_tool::SignedInTool),
     Fence(sandbox::SandboxDenial),
 }
 
@@ -1918,19 +1943,33 @@ fn classify_host_denial(
         Some(&policy.violation_tag),
         since,
         command_scoped_fallback,
-    )?;
-    if sandbox::credential_denial(output, cwd, Some(&detected)).is_some() {
+    );
+    if detected
+        .as_ref()
+        .and_then(|denial| sandbox::credential_denial(output, cwd, Some(denial)))
+        .is_some()
+    {
         return Some(HostDenial::OperatorCredential);
     }
-    Some(HostDenial::Fence(detected))
+    if let Some(tool) =
+        sandbox::withheld_login_denial(confinement, exit_code, output, cwd, detected.as_ref())
+    {
+        return Some(HostDenial::WithheldLogin(tool));
+    }
+    detected.map(HostDenial::Fence)
 }
 
 fn split_host_denial(
     confinement: &sandbox::Confinement,
     denial: Option<HostDenial>,
-) -> (Option<(sandbox::SandboxDenial, CrossingRerun)>, bool) {
+) -> (
+    Option<(sandbox::SandboxDenial, CrossingRerun)>,
+    bool,
+    Option<&'static cairn_common::signed_in_tool::SignedInTool>,
+) {
     match denial {
-        Some(HostDenial::OperatorCredential) => (None, true),
+        Some(HostDenial::OperatorCredential) => (None, true, None),
+        Some(HostDenial::WithheldLogin(tool)) => (None, false, Some(tool)),
         Some(HostDenial::Fence(denial)) => {
             let rerun = match &denial {
                 sandbox::SandboxDenial::Path { path, operation } => {
@@ -1940,9 +1979,9 @@ fn split_host_denial(
                     sandbox::bounded_rerun(confinement.policy(), None, None)
                 }
             };
-            (Some((denial, rerun)), false)
+            (Some((denial, rerun)), false, None)
         }
-        None => (None, false),
+        None => (None, false, None),
     }
 }
 
@@ -2077,24 +2116,17 @@ pub(super) fn profile_refused_commands(
         .collect()
 }
 
-/// The typed command of every item whose result names a withheld login and
-/// carries no offer yet: the executor's note for a fenced command that only
-/// reported finding no login. A routed denial's refusal already ends in one,
-/// whether the request it offers is ready to file or unavailable on that
-/// executor, and every form of the offer names `fenced_command`.
-pub(super) fn withheld_login_commands(
-    items: &[cairn_common::executor_protocol::ProcessBatchItemOutcome],
-    typed: &[Option<String>],
-) -> Vec<(usize, String)> {
-    items
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| {
-            sandbox::carries_withheld_login_refusal(&item.body)
-                && !item.body.contains("fenced_command")
-        })
-        .filter_map(|(index, _)| Some((index, typed.get(index)?.clone()?)))
-        .collect()
+pub(super) fn append_withheld_login(
+    body: &mut String,
+    tool: &cairn_common::signed_in_tool::SignedInTool,
+    offer: Option<String>,
+) {
+    body.push_str("\n\n");
+    body.push_str(&sandbox::withheld_login_refusal(tool));
+    body.push_str("\n\n");
+    body.push_str(offer.as_deref().unwrap_or(
+        "A signed-in fenced_command run request is unavailable for this item: it has no original shell command.",
+    ));
 }
 
 /// Record, from a routed batch's result, every cache checkpoint whose callback
@@ -2271,45 +2303,58 @@ mod tests {
         );
     }
 
-    /// A withheld login gets one offer per item: the executor's bare note is
-    /// offered the request, and a routed denial's refusal, which arrives with
-    /// its offer already attached, is not offered a second, whether that offer
-    /// is ready to file or says the request is unavailable there.
     #[test]
-    fn a_withheld_login_item_is_offered_a_request_only_when_its_refusal_has_none() {
-        use crate::operator_requests::fenced_command::offer_for;
-        let refusal =
-            cairn_sandbox::withheld_login_refusal(&cairn_common::signed_in_tool::GITHUB_CLI);
-        let item = |body: String| {
-            serde_json::from_value::<cairn_common::executor_protocol::ProcessBatchItemOutcome>(
-                serde_json::json!({
-                    "header": "gh pr view", "body": body, "succeeded": false,
-                    "suspended": false, "exitCode": 1, "startedAtUnixMs": 0,
-                    "finishedAtUnixMs": 1, "durationMs": 1,
-                }),
-            )
-            .unwrap()
-        };
-        let ready = offer_for("gh pr view", Some("mac"), true, Ok(()), false, false);
-        let unavailable = offer_for(
-            "gh pr view",
-            Some("mac"),
+    fn withheld_login_host_completion_never_produces_a_crossing() {
+        let cwd = std::env::temp_dir();
+        let confinement =
+            sandbox::Confinement::Fenced(sandbox::SandboxPolicy::for_run(&cwd, &[], Vec::new()));
+        let home = cairn_common::paths::os_home_dir().expect("OS home");
+        let named = format!(
+            "failed to read configuration:  open {}/.config/gh/config.yml: operation not permitted\ngh_exit=1",
+            home.display(),
+        );
+        for (exit, output, fallback) in [
+            (0, named.as_str(), false),
+            (0, named.as_str(), true),
+            (1, "You are not logged into any GitHub hosts", false),
+            (128, "fatal: could not read Username for 'https://github.com': terminal prompts disabled", false),
+        ] {
+            let classified = classify_host_denial(
+                &confinement, Some(exit), output, std::time::SystemTime::now(),
+                fallback, cwd.to_str().unwrap(),
+            );
+            let (crossing, credential, login) = split_host_denial(&confinement, classified);
+            assert!(crossing.is_none());
+            assert!(!credential);
+            assert_eq!(login.map(|tool| tool.provider), Some("github"), "{output}");
+        }
+    }
+
+    #[test]
+    fn withheld_login_ready_offer_names_the_exact_command_and_executor() {
+        let tool = &cairn_common::signed_in_tool::GITHUB_CLI;
+        let command = "gh auth status --hostname github.com 2>&1; echo gh_exit=$?";
+        let offer = crate::operator_requests::fenced_command::offer_for(
+            command,
+            Some("test-mac"),
             false,
-            Err("the executor is not connected".into()),
+            Ok(()),
             false,
             false,
         );
-        let items = [
-            item(format!("gh: not logged in\n\n{refusal}")),
-            item(format!("{refusal}\n\n{ready}")),
-            item(format!("{refusal}\n\n{unavailable}")),
-            item("ordinary failure".into()),
-        ];
-        let typed = vec![Some("gh pr view".to_string()); items.len()];
-
+        let request: serde_json::Value =
+            serde_json::from_str(offer.lines().find(|line| line.starts_with('{')).unwrap())
+                .unwrap();
+        assert_eq!(request["changes"][0]["payload"]["command"], command);
+        assert_eq!(request["changes"][0]["payload"]["executor"], "test-mac");
+        let mut body = "raw output mentioning fenced_command".to_string();
+        append_withheld_login(&mut body, tool, Some(offer.clone()));
         assert_eq!(
-            withheld_login_commands(&items, &typed),
-            [(0, "gh pr view".to_string())]
+            body,
+            format!(
+                "raw output mentioning fenced_command\n\n{}\n\n{offer}",
+                sandbox::withheld_login_refusal(tool),
+            )
         );
     }
 
@@ -2404,6 +2449,7 @@ mod tests {
             timed_out: false,
             denial: None,
             credential_refused: false,
+            withheld_login: None,
             profile_refusal: Some((
                 cairn_common::executor_protocol::ProfileRefusal {
                     signature: cairn_common::executor_protocol::ProfileRefusalSignature::SetuidExec,

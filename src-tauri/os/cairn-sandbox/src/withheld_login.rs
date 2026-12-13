@@ -23,8 +23,7 @@ use crate::operator_credential::path_tokens;
 use crate::write_refusal::resolve_through_existing_ancestor;
 use crate::{SandboxDenial, SandboxPolicy};
 
-/// The clause every withheld-login refusal carries, which is how a reader of
-/// a finished item's text knows the refusal is there.
+/// Stable language for identifying the refusal in recorded replies.
 pub const WITHHELD_LOGIN_MARK: &str =
     "is not available to fenced runs, and no fence answer opens it.";
 
@@ -45,38 +44,26 @@ pub fn withheld_login_refusal(tool: &SignedInTool) -> String {
     )
 }
 
-/// Whether `text` carries a withheld-login refusal.
-pub fn carries_withheld_login_refusal(text: &str) -> bool {
-    text.contains(WITHHELD_LOGIN_MARK)
-}
-
 /// The withheld login a fenced command was refused, if it was refused one.
 ///
 /// `logged` is the denial the platform recovered, if any; `exit_code` is the
 /// command's. The tool's own not-signed-in report counts only from a command
 /// that failed, so a command that merely prints those words is not refused.
 pub fn withheld_login_denial(
-    policy: &SandboxPolicy,
+    confinement: &crate::Confinement,
     exit_code: Option<i32>,
     output: &str,
     cwd: Option<&Path>,
     logged: Option<&SandboxDenial>,
 ) -> Option<&'static SignedInTool> {
-    classify(policy, &os_home()?, exit_code, output, cwd, logged)
-}
-
-/// The note a fenced command's output gets when it failed for want of a
-/// withheld login but the fence recovered no denial to route: the tool's own
-/// report that it found no login, which is all a Linux executor shows. `None`
-/// for a spawn no fence confined, which holds every login it has.
-pub fn withheld_login_note(
-    confinement: &crate::Confinement,
-    exit_code: Option<i32>,
-    output: &str,
-    cwd: Option<&Path>,
-) -> Option<String> {
-    let policy = confinement.policy()?;
-    withheld_login_denial(policy, exit_code, output, cwd, None).map(withheld_login_refusal)
+    classify(
+        confinement.policy()?,
+        &os_home()?,
+        exit_code,
+        output,
+        cwd,
+        logged,
+    )
 }
 
 fn classify(
@@ -101,7 +88,7 @@ fn classify(
             _ => PathBuf::from(token),
         })
         .find_map(|path| inside(policy, home, &path));
-    if named.is_some() || exit_code == Some(0) {
+    if named.is_some() || exit_code.is_none_or(|code| code == 0) {
         return named;
     }
     policy
@@ -310,6 +297,36 @@ mod tests {
         let mut lifted = policy();
         lifted.lift_login(&GITHUB_CLI);
         assert_eq!(classify(&lifted, home, Some(1), report, None, None), None);
+        assert_eq!(
+            withheld_login_denial(&crate::Confinement::Unconfined, Some(1), report, None, None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_wrapper_preserves_a_named_denial_but_not_a_signed_out_report() {
+        let home = Path::new("/Users/tester");
+        let output = "failed to read configuration:  open /Users/tester/.config/gh/config.yml: operation not permitted\ngh_exit=1";
+        assert_eq!(
+            classify(&policy(), home, Some(0), output, None, None),
+            Some(&GITHUB_CLI)
+        );
+
+        for (url, expected) in [
+            ("https://github.com", Some(&GITHUB_CLI)),
+            ("https://github.com.evil.example", None),
+            ("https://github.com@other.example", None),
+            ("https://other.example/github.com", None),
+            ("ssh://github.com", None),
+        ] {
+            let output =
+                format!("fatal: could not read Username for '{url}': terminal prompts disabled");
+            assert_eq!(
+                classify(&policy(), home, Some(128), &output, None, None),
+                expected
+            );
+            assert_eq!(classify(&policy(), home, None, &output, None, None), None);
+        }
     }
 
     #[test]
@@ -435,6 +452,6 @@ mod tests {
         let refusal = withheld_login_refusal(&GITHUB_CLI);
         assert!(refusal.starts_with("The operator's GitHub login (`gh`"));
         assert!(refusal.contains("`~/.config/gh` and `~/.git-credentials`"));
-        assert!(carries_withheld_login_refusal(&refusal));
+        assert!(refusal.contains(WITHHELD_LOGIN_MARK));
     }
 }
