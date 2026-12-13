@@ -10,8 +10,8 @@ use cairn_core::internal::execution::model_selection::testing::{
     catalog, models, run, rung, windows,
 };
 use cairn_core::internal::execution::model_selection::ResolvedConstraints;
-use cairn_core::internal::execution::model_selection::SelectionContext;
 use cairn_core::internal::execution::model_selection::TopOfAllotment;
+use cairn_core::internal::execution::model_selection::{NoLaunchRequirements, SelectionContext};
 use cairn_core::internal::orchestrator::model_selection::*;
 use cairn_models::supply::SupplyInputs;
 use cairn_models::types::catalog::VerbKind;
@@ -91,6 +91,7 @@ fn alias_provenance_survives_without_a_benchmark_and_never_changes_stored_levels
             let ctx = SelectionContext {
                 models: &unplaced,
                 catalog: &catalog,
+                requirements: &NoLaunchRequirements,
                 supply: SupplyInputs {
                     store: None,
                     project_id: None,
@@ -137,6 +138,7 @@ fn alias_provenance_survives_without_a_benchmark_and_never_changes_stored_levels
         let ctx = SelectionContext {
             models: &models,
             catalog: &catalog,
+            requirements: &NoLaunchRequirements,
             supply: SupplyInputs {
                 store: None,
                 project_id: None,

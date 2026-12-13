@@ -1,8 +1,8 @@
 //! Zero data retention at the provider boundary.
 //!
-//! [`admit`] is the one place a call's zero-data-retention requirement is
-//! decided: once per call, after the offer is chosen and before anything is
-//! sent. The launch gate (`launch.rs`) runs it for every completion and
+//! [`RetentionPolicy`] is shared by selection and launch. Selection filters
+//! on the workspace floor; [`admit`] makes the final decision for each call
+//! before anything is sent. The launch gate runs it for every completion and
 //! session, and the decide and embed doors run it before they build a route,
 //! so no request reaches a provider without it. What it admitted rides in the
 //! sealed [`super::Admitted`] proof, which a backend needs to send anything at
@@ -20,6 +20,7 @@ use cairn_models::interface::{ModelScope, Models};
 use cairn_models::types::catalog::VerbKind;
 
 use super::{backend_for_name, AgentBackend};
+use crate::execution::model_selection::{LaunchRequirements, RuledOut};
 use crate::orchestrator::Orchestrator;
 
 /// How many offers a refusal names as the ones that can serve with zero
@@ -81,6 +82,81 @@ fn required_by_text(required_by: RequiredBy) -> &'static str {
     }
 }
 
+pub(crate) struct RetentionPolicy {
+    floor: bool,
+    declared: Vec<String>,
+}
+
+pub(crate) enum Retention {
+    NotRequired,
+    Met {
+        required_by: RequiredBy,
+        met: ZdrMet,
+    },
+    Unmet {
+        required_by: RequiredBy,
+        why: String,
+    },
+}
+
+impl RetentionPolicy {
+    pub(crate) fn load(orch: &Orchestrator) -> Self {
+        Self {
+            floor: orch.get_settings().openrouter_routing.zero_data_retention,
+            declared: declared(orch),
+        }
+    }
+
+    pub(crate) fn decide(
+        &self,
+        orch: &Orchestrator,
+        provider: &str,
+        backend: &dyn AgentBackend,
+        model: &str,
+        requirements: &Requirements,
+        project_id: Option<&str>,
+    ) -> Retention {
+        let Some(required_by) = zdr_required_by(requirements, provider, self.floor) else {
+            return Retention::NotRequired;
+        };
+        match meets(orch, &self.declared, backend, provider, model, project_id) {
+            Ok(met) => Retention::Met { required_by, met },
+            Err(why) => Retention::Unmet { required_by, why },
+        }
+    }
+}
+
+pub(crate) fn requirement_text(required_by: RequiredBy) -> String {
+    format!("zero data retention ({})", required_by_text(required_by))
+}
+
+pub(crate) struct WorkspaceRetention<'a> {
+    pub orch: &'a Orchestrator,
+    pub policy: RetentionPolicy,
+    pub project_id: Option<&'a str>,
+}
+
+impl LaunchRequirements for WorkspaceRetention<'_> {
+    fn rules_out(&self, provider: &str, model: &str) -> Option<RuledOut> {
+        let backend = backend_for_name(Some(provider));
+        match self.policy.decide(
+            self.orch,
+            provider,
+            backend.as_ref(),
+            model,
+            &Requirements::default(),
+            self.project_id,
+        ) {
+            Retention::Unmet { required_by, why } => Some(RuledOut {
+                requirement: requirement_text(required_by),
+                why,
+                remedy: "add a zero-retention-capable model to the allotment, turn off the workspace's OpenRouter zero-retention setting, or, if your provider agreement covers zero retention, list the provider in `zeroDataRetentionProviders`",
+            }),
+            Retention::NotRequired | Retention::Met { .. } => None,
+        }
+    }
+}
+
 /// Decide `requirements` for a call of `model` on `provider` (served by
 /// `backend`) for `verb`: `Ok(None)` when nothing requires zero retention of
 /// it, the admission when the provider can keep it, and otherwise the
@@ -94,13 +170,10 @@ pub(crate) fn admit(
     project_id: Option<&str>,
     verb: VerbKind,
 ) -> Result<Option<ZdrAdmission>, String> {
-    let floor = orch.get_settings().openrouter_routing.zero_data_retention;
-    let Some(required_by) = zdr_required_by(requirements, provider, floor) else {
-        return Ok(None);
-    };
-    let declared = declared(orch);
-    match meets(orch, &declared, backend, provider, model, project_id) {
-        Ok(met) => Ok(Some(ZdrAdmission {
+    let policy = RetentionPolicy::load(orch);
+    match policy.decide(orch, provider, backend, model, requirements, project_id) {
+        Retention::NotRequired => Ok(None),
+        Retention::Met { required_by, met } => Ok(Some(ZdrAdmission {
             report: ZeroDataRetention {
                 required_by,
                 satisfied_by: met.basis,
@@ -108,8 +181,8 @@ pub(crate) fn admit(
             },
             exclude: met.exclude,
         })),
-        Err(why) => {
-            let able = alternatives(orch, &declared, project_id, verb, provider, model);
+        Retention::Unmet { required_by, why } => {
+            let able = alternatives(orch, &policy.declared, project_id, verb, provider, model);
             let alternatives = if able.is_empty() {
                 "No offer in scope can serve it with zero retention.".to_string()
             } else {

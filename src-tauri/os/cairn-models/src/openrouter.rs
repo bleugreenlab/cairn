@@ -91,6 +91,26 @@ pub struct HttpZdrSource;
 
 impl ZdrSource for HttpZdrSource {
     fn fetch(&self) -> Result<Vec<ZdrEndpoint>, String> {
+        // Model selection can run inside an async resource handler. Keep the
+        // blocking client's private runtime off that worker.
+        use tokio::runtime::{Handle, RuntimeFlavor};
+        let on_thread = || {
+            std::thread::spawn(Self::fetch_blocking)
+                .join()
+                .map_err(|_| "the OpenRouter zero-retention fetch thread panicked".to_string())?
+        };
+        match Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+                cairn_platform::runtime_regions::hand_off_and_block(on_thread)
+            }
+            Ok(_) => on_thread(),
+            Err(_) => Self::fetch_blocking(),
+        }
+    }
+}
+
+impl HttpZdrSource {
+    fn fetch_blocking() -> Result<Vec<ZdrEndpoint>, String> {
         #[derive(serde::Deserialize)]
         struct Listing {
             data: Vec<ZdrEndpoint>,
@@ -117,12 +137,20 @@ impl ZdrSource for HttpZdrSource {
     }
 }
 
-/// OpenRouter's ZDR list, fetched when a call needs it and kept for
-/// [`ZDR_LIST_TTL`]. A failed fetch is never cached, and never read as an
-/// empty list: the call it was for is refused naming the failure.
+/// A failed fetch is held briefly so a selection does not retry the same
+/// unavailable endpoint for each candidate.
+const ZDR_ERROR_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+struct ZdrRead {
+    at: std::time::Instant,
+    result: Result<std::sync::Arc<ZdrList>, String>,
+}
+
+/// OpenRouter's ZDR list, fetched when needed. A failed fetch stays an
+/// error, not an empty list or permission to use an older list.
 pub struct ZdrDirectory {
     source: std::sync::Arc<dyn ZdrSource>,
-    cached: std::sync::Mutex<Option<(std::time::Instant, std::sync::Arc<ZdrList>)>>,
+    cached: std::sync::Mutex<Option<ZdrRead>>,
 }
 
 impl ZdrDirectory {
@@ -138,21 +166,31 @@ impl ZdrDirectory {
         Self::new(std::sync::Arc::new(HttpZdrSource))
     }
 
-    /// The list, fetched afresh when the one held is older than
-    /// [`ZDR_LIST_TTL`]. Blocking: it may make one HTTP request.
+    /// The list or the latest fetch error. Blocking: a stale read makes one
+    /// HTTP request, shared by callers waiting for the same directory.
     pub fn list(&self) -> Result<std::sync::Arc<ZdrList>, String> {
         let mut cached = self.cached.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, list)) = cached.as_ref() {
-            if at.elapsed() < ZDR_LIST_TTL {
-                return Ok(list.clone());
+        if let Some(read) = cached.as_ref() {
+            let ttl = if read.result.is_ok() {
+                ZDR_LIST_TTL
+            } else {
+                ZDR_ERROR_TTL
+            };
+            if read.at.elapsed() < ttl {
+                return read.result.clone();
             }
         }
-        let list = std::sync::Arc::new(ZdrList {
-            endpoints: self.source.fetch()?,
-            fetched_at: chrono::Utc::now().timestamp(),
+        let result = self.source.fetch().map(|endpoints| {
+            std::sync::Arc::new(ZdrList {
+                endpoints,
+                fetched_at: chrono::Utc::now().timestamp(),
+            })
         });
-        *cached = Some((std::time::Instant::now(), list.clone()));
-        Ok(list)
+        *cached = Some(ZdrRead {
+            at: std::time::Instant::now(),
+            result: result.clone(),
+        });
+        result
     }
 }
 
@@ -560,11 +598,15 @@ mod zdr_tests {
     }
 
     #[test]
-    fn a_failed_fetch_is_an_error_and_is_not_cached() {
+    fn a_failed_fetch_is_shared_until_the_error_expires() {
         let source = Arc::new(Counted(AtomicUsize::new(0), Err("offline".into())));
         let directory = ZdrDirectory::new(source.clone());
         assert_eq!(directory.list().unwrap_err(), "offline");
-        assert!(directory.list().is_err());
+        assert_eq!(directory.list().unwrap_err(), "offline");
+        assert_eq!(source.0.load(Ordering::SeqCst), 1);
+
+        directory.cached.lock().unwrap().as_mut().unwrap().at -= ZDR_ERROR_TTL;
+        assert_eq!(directory.list().unwrap_err(), "offline");
         assert_eq!(source.0.load(Ordering::SeqCst), 2);
     }
 }

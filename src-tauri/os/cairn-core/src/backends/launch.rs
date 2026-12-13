@@ -306,6 +306,16 @@ mod tests {
             self.0.fetch_add(1, Ordering::SeqCst);
             Err(CompletionError::BackendUnavailable.into())
         }
+        fn zero_data_retention(
+            &self,
+            orch: &Orchestrator,
+            project_id: Option<&str>,
+            provider: &str,
+            model: &str,
+        ) -> Result<crate::backends::retention::ZdrMet, String> {
+            super::super::backend_for_name(Some(provider))
+                .zero_data_retention(orch, project_id, provider, model)
+        }
         fn supports_resume(&self) -> bool {
             false
         }
@@ -429,6 +439,103 @@ mod tests {
                 ),
                 Ok(None)
             );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn selection_passes_over_openrouter_models_the_workspace_retention_floor_rules_out() {
+        use super::super::openrouter::models::decode_models;
+        use crate::backends::retention::fixtures::{
+            install_openrouter, require_zdr_of_openrouter, zdr_list,
+        };
+        use crate::execution::model_selection::{testing::rung, SelectionSubject};
+        use crate::models::UpdateSettings;
+        use cairn_config::allotment::{model_ref, parse_allotment};
+
+        const PROJECT: &str = "project-coverage";
+        const FREE: &str = "openrouter/stealth/ox-alpha";
+        const ELIGIBLE: &str = "openrouter/openai/gpt-5";
+
+        let mut orch = bare_orchestrator().await;
+        orch.db.local.execute_script(
+            "INSERT INTO workspaces(id, name, created_at, updated_at)
+               VALUES ('ws-retention', 'Workspace', 1, 1);
+             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES ('project-coverage', 'ws-retention', 'Project', 'COVERAGE', '/tmp/cairn-retention-fixture', 1, 1);",
+        )
+        .await
+        .unwrap();
+        tokio::task::spawn_blocking(move || {
+            install_openrouter(&orch);
+            let mut models = orch.effective_models(None).unwrap();
+            // Keep the offers in the same band so their actual prices decide.
+            let band = models.bands()[0].id.clone();
+            models
+                .ladder
+                .retain(|r| ![FREE, ELIGIBLE].contains(&model_ref(&r.model).as_str()));
+            models
+                .ladder
+                .extend([rung(FREE, &band), rung(ELIGIBLE, &band)]);
+            orch.update_settings(UpdateSettings {
+                models: Some(models),
+                ..Default::default()
+            })
+            .unwrap();
+            orch.seed_model_catalog_for_test(ProviderModelCatalog {
+                backend: "openrouter".into(),
+                models: decode_models(
+                    r#"{"data":[
+                    {"id":"stealth/ox-alpha","pricing":{"prompt":"0","completion":"0"}},
+                    {"id":"openai/gpt-5","pricing":{"prompt":"0.00000125","completion":"0.00001"}}
+                ]}"#,
+                )
+                .unwrap(),
+                options: Vec::new(),
+                refreshed_at: Some(1),
+                error: None,
+            });
+
+            let allotment = parse_allotment(&[FREE, ELIGIBLE]).unwrap();
+            let pick = |orch: &Orchestrator| {
+                orch.select_for_agent(PROJECT, None, &allotment, SelectionSubject::default())
+            };
+            let listed = &[("openai/gpt-5", "OpenAI", "openai", false)];
+            zdr_list(&mut orch, listed);
+            assert_eq!(model_ref(&pick(&orch).unwrap().chosen), FREE);
+
+            require_zdr_of_openrouter(&orch);
+            let selected = pick(&orch).unwrap();
+            assert_eq!(model_ref(&selected.chosen), ELIGIBLE);
+            assert!(selected.candidates.iter().any(|c| c.model == FREE
+                && c.class.is_none()
+                && c.note.starts_with("ruled out: zero data retention")
+                && c.note.contains("has no endpoint for it")));
+
+            zdr_list(&mut orch, &[]);
+            let refusal = pick(&orch).unwrap_err();
+            for expected in ["the workspace's OpenRouter setting", FREE, ELIGIBLE] {
+                assert!(refusal.contains(expected), "{refusal}");
+            }
+
+            // Restore the list the selected model was admitted against. Only
+            // the send is faked; the recording backend uses real retention.
+            zdr_list(&mut orch, listed);
+            let launched = Arc::new(AtomicUsize::new(0));
+            start_session(
+                &orch,
+                "openrouter",
+                &Recording(launched.clone()),
+                config(
+                    "run-or",
+                    "session-or",
+                    selected.chosen.model.as_str(),
+                    false,
+                ),
+            )
+            .unwrap();
+            assert_eq!(launched.load(Ordering::SeqCst), 1);
         })
         .await
         .unwrap();

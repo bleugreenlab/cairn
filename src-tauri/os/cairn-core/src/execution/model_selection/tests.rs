@@ -25,6 +25,7 @@ fn effort_comes_from_the_requirement_else_the_providers_default() {
         let ctx = SelectionContext {
             models: &models,
             catalog: &catalog,
+            requirements: &NoLaunchRequirements,
             supply: SupplyInputs {
                 store: None,
                 project_id: None,
@@ -94,6 +95,7 @@ fn equal_cost_in_one_band_orders_by_provider_then_model_id() {
     let ctx = SelectionContext {
         models: &models,
         catalog: &catalog,
+        requirements: &NoLaunchRequirements,
         supply: SupplyInputs {
             store: None,
             project_id: None,
@@ -169,6 +171,7 @@ fn a_named_model_in_no_band_takes_its_suggested_band() {
         let ctx = SelectionContext {
             models,
             catalog: &catalog,
+            requirements: &NoLaunchRequirements,
             supply: SupplyInputs {
                 store: None,
                 project_id: None,
@@ -398,4 +401,112 @@ fn a_record_stored_with_levels_still_reads() {
     assert_eq!(record.candidates[1].band_source, None);
     assert_eq!(record.requirement.source, RequirementSource::AllotmentTop);
     assert_eq!(chosen(&record), "codex/gpt-5.6-sol");
+}
+
+struct RuledOutModels(&'static [&'static str]);
+
+impl LaunchRequirements for RuledOutModels {
+    fn rules_out(&self, provider: &str, model: &str) -> Option<RuledOut> {
+        self.0
+            .contains(&format!("{provider}/{model}").as_str())
+            .then(|| RuledOut {
+                requirement: "zero data retention (workspace setting)".into(),
+                why: "no zero-retention endpoint".into(),
+                remedy: "add an eligible model",
+            })
+    }
+}
+
+fn select_with_launch_requirements(
+    allotment: &[&str],
+    requirements: &dyn LaunchRequirements,
+) -> Result<SelectionRecord, SelectionRefusal> {
+    select(
+        &SelectionContext {
+            models: &models(),
+            catalog: &catalog(),
+            requirements,
+            supply: SupplyInputs {
+                store: None,
+                project_id: None,
+                assignments: &[],
+                provider_windows: &no_windows,
+                now: NOW,
+            },
+        },
+        &parse_allotment(allotment).unwrap(),
+        VerbKind::Session,
+        &ResolvedConstraints::default(),
+        &TopOfAllotment,
+    )
+}
+
+#[test]
+fn a_candidate_a_workspace_requirement_rules_out_is_passed_over() {
+    let baseline = select_with_launch_requirements(&["lg"], &NoLaunchRequirements).unwrap();
+    assert_eq!(chosen(&baseline), "claude/opus");
+
+    let record =
+        select_with_launch_requirements(&["lg"], &RuledOutModels(&["claude/opus"])).unwrap();
+    assert_eq!(chosen(&record), "codex/gpt-5.6-sol");
+    assert_eq!(record.band, baseline.band);
+    assert!(record.relaxations.is_empty());
+    assert!(record.candidates.iter().any(|c| c.model == "claude/opus"
+        && c.class.is_none()
+        && c.note
+            == "ruled out: zero data retention (workspace setting): no zero-retention endpoint"));
+    assert!(record
+        .provenance
+        .contains("passed over claude/opus: zero data retention (workspace setting)"));
+}
+
+#[test]
+fn a_ruled_out_lower_band_candidate_is_not_named_in_provenance() {
+    let record =
+        select_with_launch_requirements(&["md", "lg"], &RuledOutModels(&["claude/sonnet"]))
+            .unwrap();
+    assert_eq!(record.band.as_deref(), Some("lg"));
+    assert!(!record.provenance.contains("passed over"));
+    assert!(record
+        .candidates
+        .iter()
+        .any(|c| c.model == "claude/sonnet" && c.note.starts_with("ruled out:")));
+}
+
+#[test]
+fn ruling_out_the_whole_top_band_falls_to_the_next_band() {
+    let record = select_with_launch_requirements(
+        &["md", "lg"],
+        &RuledOutModels(&["claude/opus", "codex/gpt-5.6-sol"]),
+    )
+    .unwrap();
+    assert_eq!(record.band.as_deref(), Some("md"));
+    assert_eq!(chosen(&record), "claude/sonnet");
+}
+
+#[test]
+fn every_candidate_ruled_out_refuses_naming_the_requirement_and_each_candidate() {
+    let requirements = RuledOutModels(&["claude/opus", "codex/gpt-5.6-sol"]);
+    for (allotment, excluded) in [
+        ("lg", requirements.0),
+        ("claude/opus", &requirements.0[..1]),
+    ] {
+        let err = select_with_launch_requirements(&[allotment], &requirements).unwrap_err();
+        let SelectionRefusal::Misconfigured { message } = err else {
+            panic!("expected a misconfiguration, got {err:?}");
+        };
+        assert_eq!(
+            message
+                .matches("zero data retention (workspace setting) rules out")
+                .count(),
+            1
+        );
+        for model in excluded {
+            assert!(
+                message.contains(&format!("{model} (no zero-retention endpoint)")),
+                "{message}"
+            );
+        }
+        assert!(message.ends_with("add an eligible model"));
+    }
 }

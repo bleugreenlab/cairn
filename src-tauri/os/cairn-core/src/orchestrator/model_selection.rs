@@ -557,10 +557,16 @@ impl Orchestrator {
             project_id: project_id.map(str::to_string),
         })?;
         let models = self.effective_models(project_id)?;
+        let requirements = crate::backends::retention::WorkspaceRetention {
+            orch: self,
+            policy: crate::backends::retention::RetentionPolicy::load(self),
+            project_id,
+        };
         let mut record = self.with_supply(project_id, |supply| {
             let ctx = SelectionContext {
                 models: &models,
                 catalog: &catalog,
+                requirements: &requirements,
                 supply,
             };
             select(&ctx, allotment, verb, constraints, &TopOfAllotment)

@@ -3,8 +3,8 @@
 //!
 //! [`select`] is the one entry point. It expands the allotment against the
 //! workspace's pools and ladder, keeps the candidates the catalog serves for
-//! the verb (a filter on `serves`; the launch doors still `admit`), asks the
-//! [`RequirementResolver`] for a requirement, takes the allotment's top band,
+//! the verb and workspace launch requirements allow, asks the
+//! [`RequirementResolver`] for a requirement, takes the eligible top band,
 //! applies node constraints, ranks the band by supply, and sets effort. The
 //! members of a band are equally capable by the operator's word, so nothing
 //! but supply, provider order and the model id orders them. The result is
@@ -21,6 +21,7 @@ pub mod constraints;
 pub mod requirement;
 
 use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use cairn_config::allotment::{
@@ -271,11 +272,31 @@ impl<'a> BenchmarkPlacer<'a> {
     }
 }
 
+/// Workspace launch requirements known before a candidate is ranked.
+pub trait LaunchRequirements {
+    fn rules_out(&self, provider: &str, model: &str) -> Option<RuledOut>;
+}
+
+pub struct RuledOut {
+    pub requirement: String,
+    pub why: String,
+    pub remedy: &'static str,
+}
+
+pub struct NoLaunchRequirements;
+
+impl LaunchRequirements for NoLaunchRequirements {
+    fn rules_out(&self, _: &str, _: &str) -> Option<RuledOut> {
+        None
+    }
+}
+
 /// What selection reads.
 pub struct SelectionContext<'a> {
     pub models: &'a ModelsConfig,
     /// Installed providers first, in the workspace's order.
     pub catalog: &'a Catalog,
+    pub requirements: &'a dyn LaunchRequirements,
     pub supply: SupplyInputs<'a>,
 }
 
@@ -320,13 +341,15 @@ pub fn select(
         )));
     }
 
-    // 1. Keep what the catalog serves for the verb.
+    // 1. Keep candidates that serve the verb and meet launch requirements.
     let mut set_aside: Vec<RankedCandidate> = Vec::new();
+    let mut ruled_out = Vec::new();
     let mut live: Vec<Live<'_>> = Vec::new();
     for candidate in &expanded.candidates {
         let key = candidate.model.backend.as_str();
         let model = candidate.model.model.as_str();
-        let why = match (ctx.provider(key), &constraints.fork_provider) {
+        let installed = ctx.provider(key);
+        let why = match (installed, &constraints.fork_provider) {
             (_, Some(fork)) if fork != key => Some(format!(
                 "not on {fork}, where the session this launch forks lives"
             )),
@@ -337,34 +360,64 @@ pub fn select(
                     .unwrap_or_else(|| format!("does not serve {}", verb.as_str()))
             }),
         };
-        match (why, ctx.provider(key)) {
-            (None, Some((order, provider))) => live.push(Live {
-                candidate,
-                provider,
-                order,
-                maker: provider.maker(model),
-            }),
+        match (why, installed) {
+            (None, Some((order, provider))) => {
+                if let Some(exclusion) = ctx.requirements.rules_out(key, model) {
+                    ruled_out.push((candidate, exclusion));
+                } else {
+                    live.push(Live {
+                        candidate,
+                        provider,
+                        order,
+                        maker: provider.maker(model),
+                    });
+                }
+            }
             (why, _) => set_aside.push(aside(candidate, None, why.unwrap_or_default())),
         }
     }
     if live.is_empty() {
-        let reasons: Vec<String> = set_aside
-            .iter()
-            .map(|c| format!("{}: {}", c.model, c.note))
-            .collect();
+        let mut by_requirement = BTreeMap::<&str, Vec<String>>::new();
+        let mut remedies = BTreeSet::new();
+        for (candidate, exclusion) in &ruled_out {
+            by_requirement
+                .entry(&exclusion.requirement)
+                .or_default()
+                .push(format!(
+                    "{} ({})",
+                    model_ref(&candidate.model),
+                    exclusion.why
+                ));
+            remedies.insert(exclusion.remedy);
+        }
+        let reasons = by_requirement
+            .into_iter()
+            .map(|(requirement, models)| format!("{requirement} rules out {}", models.join(", ")))
+            .chain(set_aside.iter().map(|c| format!("{}: {}", c.model, c.note)))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let remedy = remedies
+            .into_iter()
+            .map(|text| format!("; {text}"))
+            .collect::<String>();
         if let Some(fork) = &constraints.fork_provider {
             return Err(refuse(format!(
-                "this launch forks a {fork} session, and [{names}] has no {fork} model that can run {} ({}); add a {fork} model to its models, or start it with a fresh session",
-                verb.as_str(),
-                reasons.join("; ")
+                "this launch forks a {fork} session, and [{names}] has no {fork} model that can run {} ({reasons}); add a {fork} model to its models, or start it with a fresh session{remedy}",
+                verb.as_str()
             )));
         }
         return Err(refuse(format!(
-            "nothing in [{names}] can run {}: {}",
-            verb.as_str(),
-            reasons.join("; ")
+            "nothing in [{names}] can run {}: {reasons}{remedy}",
+            verb.as_str()
         )));
     }
+    set_aside.extend(ruled_out.iter().map(|(candidate, exclusion)| {
+        aside(
+            candidate,
+            None,
+            format!("ruled out: {}: {}", exclusion.requirement, exclusion.why),
+        )
+    }));
     let served = ExpandedAllotment {
         entries: expanded.entries.clone(),
         candidates: live.iter().map(|l| l.candidate.clone()).collect(),
@@ -592,6 +645,22 @@ pub fn select(
 
     let clause = supply::describe(&first.provider.descriptor.display_name, first_supply);
     let mut notes = relaxations.clone();
+    let band_rank = |id: &str| expanded.bands.iter().position(|band| band.id == id);
+    let chosen_rank = band.as_deref().and_then(band_rank).unwrap_or(usize::MAX);
+    let passed_over = ruled_out
+        .iter()
+        .filter(|(candidate, _)| match candidate.band.as_deref() {
+            // Unbanded candidates would have competed at the top.
+            None => true,
+            Some(id) => band_rank(id).is_some_and(|rank| rank <= chosen_rank),
+        })
+        .map(|(candidate, exclusion)| {
+            format!("{}: {}", model_ref(&candidate.model), exclusion.requirement)
+        })
+        .collect::<Vec<_>>();
+    if !passed_over.is_empty() {
+        notes.push(format!("passed over {}", passed_over.join(", ")));
+    }
     let ours = first.maker.as_deref();
     match maker {
         MakerOutcome::Unconstrained => {}
@@ -936,6 +1005,7 @@ pub mod testing {
         let ctx = SelectionContext {
             models: &models,
             catalog: &catalog,
+            requirements: &NoLaunchRequirements,
             supply: SupplyInputs {
                 store: None,
                 project_id: None,
