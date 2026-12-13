@@ -7,10 +7,74 @@
 //! waiting on the host. A backend registers a [`HostCallWitness`] for its run;
 //! the gateway opens a [`HostCallGuard`] for every call it serves, and the guard
 //! reports the answer when it drops, which includes a call dropped unanswered.
+//!
+//! The same supervision has to hear when Cairn itself settles one of the run's
+//! turns. A provider can keep its own turn open after Cairn is done with it (a
+//! terminal artifact interrupts it at a tool boundary), so the provider's
+//! stream cannot be the only thing that disarms a lease. A backend registers a
+//! [`TurnSettleWitness`] and the host tells it the moment it settles a turn.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, Weak};
+
+/// One witness per run at a time, held weakly so a backend that goes away
+/// simply stops being told.
+pub struct RunWitnesses<W: ?Sized> {
+    witnesses: Mutex<HashMap<String, Weak<W>>>,
+}
+
+impl<W: ?Sized> Default for RunWitnesses<W> {
+    fn default() -> Self {
+        Self {
+            witnesses: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl<W: ?Sized> RunWitnesses<W> {
+    /// Make `witness` the one told about `run_id`, replacing any other.
+    pub fn register(&self, run_id: &str, witness: Weak<W>) {
+        if let Ok(mut witnesses) = self.witnesses.lock() {
+            witnesses.insert(run_id.to_string(), witness);
+        }
+    }
+
+    /// Withdraw `witness` from `run_id`, leaving a witness that replaced it.
+    pub fn unregister(&self, run_id: &str, witness: &Weak<W>) {
+        if let Ok(mut witnesses) = self.witnesses.lock() {
+            if witnesses
+                .get(run_id)
+                .is_some_and(|current| Weak::ptr_eq(current, witness))
+            {
+                witnesses.remove(run_id);
+            }
+        }
+    }
+
+    fn get(&self, run_id: &str) -> Option<Weak<W>> {
+        self.witnesses.lock().ok()?.get(run_id).cloned()
+    }
+}
+
+/// Told when Cairn settles one of its run's turns while the process lives on.
+pub trait TurnSettleWitness: Send + Sync {
+    /// Cairn settled `cairn_turn_id` on this run (complete, yielded, failed or
+    /// interrupted). A lease armed for that turn is disarmed with `reason`; one
+    /// armed for any other turn is left alone.
+    fn turn_settled(&self, cairn_turn_id: &str, reason: &str);
+}
+
+pub type TurnSettleWitnesses = RunWitnesses<dyn TurnSettleWitness>;
+
+impl RunWitnesses<dyn TurnSettleWitness> {
+    /// Tell `run_id`'s witness that Cairn settled `cairn_turn_id`.
+    pub fn settle(&self, run_id: &str, cairn_turn_id: &str, reason: &str) {
+        if let Some(witness) = self.get(run_id).and_then(|weak| weak.upgrade()) {
+            witness.turn_settled(cairn_turn_id, reason);
+        }
+    }
+}
 
 /// Told when the host starts and finishes serving a tool call for its run.
 pub trait HostCallWitness: Send + Sync {
@@ -27,28 +91,19 @@ pub trait HostCallWitness: Send + Sync {
 /// The witnesses registered per run, one per run at a time.
 #[derive(Default)]
 pub struct HostCallWitnesses {
-    witnesses: Mutex<HashMap<String, Weak<dyn HostCallWitness>>>,
+    witnesses: RunWitnesses<dyn HostCallWitness>,
     sequence: AtomicU64,
 }
 
 impl HostCallWitnesses {
     /// Make `witness` the one told about `run_id`'s calls, replacing any other.
     pub fn register(&self, run_id: &str, witness: Weak<dyn HostCallWitness>) {
-        if let Ok(mut witnesses) = self.witnesses.lock() {
-            witnesses.insert(run_id.to_string(), witness);
-        }
+        self.witnesses.register(run_id, witness);
     }
 
     /// Withdraw `witness` from `run_id`, leaving a witness that replaced it.
     pub fn unregister(&self, run_id: &str, witness: &Weak<dyn HostCallWitness>) {
-        if let Ok(mut witnesses) = self.witnesses.lock() {
-            if witnesses
-                .get(run_id)
-                .is_some_and(|current| Weak::ptr_eq(current, witness))
-            {
-                witnesses.remove(run_id);
-            }
-        }
+        self.witnesses.unregister(run_id, witness);
     }
 
     /// Begin serving a call for `run_id`. The returned guard reports the answer
@@ -57,7 +112,7 @@ impl HostCallWitnesses {
     /// The call id is the provider's tool use id with a host sequence number,
     /// so two calls one exec cell makes concurrently stay distinct.
     pub fn serve(&self, run_id: &str, tool_use_id: Option<&str>) -> Option<HostCallGuard> {
-        let witness = self.witnesses.lock().ok()?.get(run_id)?.clone();
+        let witness = self.witnesses.get(run_id)?;
         let live = witness.upgrade()?;
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
         let call_id = format!("{}#host-{sequence}", tool_use_id.unwrap_or("call"));
@@ -217,5 +272,34 @@ mod tests {
         drop(guard);
         assert!(old.events.lock().unwrap().is_empty());
         assert_eq!(new.events.lock().unwrap().len(), 2);
+    }
+
+    impl TurnSettleWitness for Recording {
+        fn turn_settled(&self, cairn_turn_id: &str, reason: &str) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("settled {cairn_turn_id} {reason}"));
+        }
+    }
+
+    #[test]
+    fn a_settlement_reaches_only_the_run_s_live_witness() {
+        let registry = TurnSettleWitnesses::default();
+        registry.settle("run-1", "turn-1", "turn_settled");
+
+        let recording = witness(None);
+        let weak: Weak<dyn TurnSettleWitness> = Arc::downgrade(&recording) as _;
+        registry.register("run-1", weak.clone());
+        registry.settle("run-2", "turn-9", "turn_settled");
+        registry.settle("run-1", "turn-1", "turn_settled");
+        assert_eq!(
+            *recording.events.lock().unwrap(),
+            ["settled turn-1 turn_settled"]
+        );
+
+        registry.unregister("run-1", &weak);
+        registry.settle("run-1", "turn-2", "turn_settled");
+        assert_eq!(recording.events.lock().unwrap().len(), 1);
     }
 }

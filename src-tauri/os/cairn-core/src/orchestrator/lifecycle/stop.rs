@@ -2115,6 +2115,11 @@ fn stop_session_with_pause_intent(
             }),
         };
     drop(guard);
+    if warmed && settle_turn {
+        if let Some(owner) = owner.as_ref() {
+            super::finalize::tell_turn_settled(orch, run_id, owner.turn_id());
+        }
+    }
     if let Some(change) = turn_change {
         let _ = orch.services.emitter.emit("db-change", change);
     }

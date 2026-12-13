@@ -216,6 +216,63 @@ pub(crate) fn settle_claude_watchdog_turn(
     drop(clock);
 }
 
+/// A reader's clock and lease slot, as the run's witness of the turns Cairn
+/// settles. A Claude lease names the Cairn turn itself, so the host's
+/// settlement goes through the same settle the reader uses at a provider
+/// boundary; whichever comes first disarms, and the other finds nothing.
+pub(crate) struct ClaudeLeaseSettler {
+    db: Arc<LocalDb>,
+    clock: Arc<Mutex<ClaudeTurnProgressWatchdog>>,
+    slot: Arc<Mutex<Option<crate::runs::watchdog_ledger::WatchdogIdentity>>>,
+}
+
+impl crate::agent_process::host_calls::TurnSettleWitness for ClaudeLeaseSettler {
+    fn turn_settled(&self, cairn_turn_id: &str, reason: &str) {
+        settle_claude_watchdog_turn(
+            self.db.clone(),
+            &self.clock,
+            &self.slot,
+            cairn_turn_id,
+            reason,
+        );
+    }
+}
+
+/// Holds a reader's settler registered for its run until the reader ends.
+struct ClaudeSettleRegistration {
+    process_state: Arc<AgentProcessState>,
+    run_id: String,
+    settler: Arc<ClaudeLeaseSettler>,
+}
+
+impl ClaudeSettleRegistration {
+    fn register(
+        process_state: Arc<AgentProcessState>,
+        run_id: &str,
+        settler: ClaudeLeaseSettler,
+    ) -> Self {
+        let settler = Arc::new(settler);
+        process_state
+            .turn_settles
+            .register(run_id, Arc::downgrade(&settler) as _);
+        Self {
+            process_state,
+            run_id: run_id.to_string(),
+            settler,
+        }
+    }
+}
+
+impl Drop for ClaudeSettleRegistration {
+    fn drop(&mut self) {
+        let witness: std::sync::Weak<dyn crate::agent_process::host_calls::TurnSettleWitness> =
+            Arc::downgrade(&self.settler) as _;
+        self.process_state
+            .turn_settles
+            .unregister(&self.run_id, &witness);
+    }
+}
+
 /// The process a Claude watchdog arms its leases for.
 pub(crate) struct ClaudeWatchdogProcess<'a> {
     pub run_id: &'a str,
@@ -1372,6 +1429,15 @@ impl ClaudeRuntime {
             CLAUDE_TURN_NO_PROGRESS_TIMEOUT,
         )));
         let durable_watchdog = Arc::new(Mutex::new(None));
+        let _settle_registration = ClaudeSettleRegistration::register(
+            host.process_state.clone(),
+            run_id,
+            ClaudeLeaseSettler {
+                db: run_db.clone(),
+                clock: progress_watchdog.clone(),
+                slot: durable_watchdog.clone(),
+            },
+        );
         let mut lease_progress = crate::runs::watchdog_ledger::WatchdogProgressWriter::default();
         // The phase the lease should hold: full events' tool bookkeeping moves
         // it to a tool phase, and a streamed delta moves a post-tool phase back

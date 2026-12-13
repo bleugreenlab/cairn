@@ -1068,6 +1068,8 @@ pub struct AgentProcessState {
     pending_admission_claims: Mutex<HashMap<String, ProcessAdmissionClaim>>,
     /// Who to tell, per run, that the gateway is serving one of its tool calls.
     pub host_calls: super::host_calls::HostCallWitnesses,
+    /// Who to tell, per run, that Cairn settled one of its turns.
+    pub turn_settles: super::host_calls::TurnSettleWitnesses,
 }
 
 impl AgentProcessState {
@@ -2230,6 +2232,7 @@ impl Default for AgentProcessState {
             workflow_leases: Mutex::new(std::collections::HashMap::new()),
             pending_admission_claims: Mutex::new(HashMap::new()),
             host_calls: Default::default(),
+            turn_settles: Default::default(),
         }
     }
 }

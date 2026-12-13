@@ -371,6 +371,102 @@ async fn failed_goal_read_after_acknowledged_interrupt_preserves_the_session() {
     );
 }
 
+/// The run's watchdog hears that Cairn settled a turn as soon as the turn is
+/// settled, before the warm tail. That tail can stall on provider control (the
+/// Codex goal reconcile waits up to 60 s) past a 45 s post-tool deadline, and a
+/// disarm that waited for it let the watchdog expire handoffs already done.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_watchdog_hears_a_settled_handoff_before_the_warm_tail_runs() {
+    use super::watchdog_recovery::test_hooks::{self, Seam};
+    use cairn_session::agent_process::host_calls::TurnSettleWitness;
+
+    /// Disarms the fixture's durable lease when told, as a backend's settler
+    /// does, and records what it was told.
+    struct Told {
+        db: Arc<crate::storage::LocalDb>,
+        lease: WatchdogIdentity,
+        told: Mutex<Vec<(String, String)>>,
+    }
+    impl TurnSettleWitness for Told {
+        fn turn_settled(&self, cairn_turn_id: &str, reason: &str) {
+            self.told
+                .lock()
+                .unwrap()
+                .push((cairn_turn_id.into(), reason.into()));
+            let (db, lease, reason) = (self.db.clone(), self.lease.clone(), reason.to_string());
+            crate::storage::run_db_blocking(move || async move {
+                crate::runs::watchdog_ledger::disarm_watchdog(&db, &lease, &reason, 200)
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap();
+        }
+    }
+
+    let (orch, lease) = active_watchdog_fixture("watchdog-settle-before-warm-tail").await;
+    let told = Arc::new(Told {
+        db: orch.db.local.clone(),
+        lease: lease.clone(),
+        told: Mutex::default(),
+    });
+    orch.process_state
+        .turn_settles
+        .register("run", Arc::downgrade(&told) as _);
+    type AtTail = Option<(Vec<(String, String)>, Option<WatchdogLeaseState>)>;
+    let at_tail: Arc<Mutex<AtTail>> = Arc::default();
+    let _gate = test_hooks::set(
+        &orch.db.local,
+        Seam::BeforeWarmTurnEnd,
+        Arc::new({
+            let told = told.clone();
+            let at_tail = at_tail.clone();
+            let (db, lease) = (orch.db.local.clone(), lease.clone());
+            move || {
+                let (db, lease) = (db.clone(), lease.clone());
+                let state = crate::storage::run_db_blocking(move || async move {
+                    get_watchdog_lease(
+                        &db,
+                        &lease.run_id,
+                        &lease.session_id,
+                        &lease.provider_turn_id,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())
+                })
+                .unwrap()
+                .map(|lease| lease.state);
+                *at_tail.lock().unwrap() = Some((told.told.lock().unwrap().clone(), state));
+            }
+        }),
+    );
+    let identity = orch.process_state.capture_process_identity("run").unwrap();
+    let owner = orch
+        .process_state
+        .capture_turn_owner_for_identity(&identity);
+    assert!(owner.is_some());
+
+    assert!(
+        crate::orchestrator::lifecycle::transition_owned_completion_to_warm(
+            &orch,
+            &identity,
+            owner.as_ref(),
+            Some((
+                crate::models::TurnState::Complete,
+                Some(crate::models::TurnEndReason::ArtifactHandoff),
+            )),
+        )
+    );
+    assert_eq!(
+        at_tail.lock().unwrap().clone(),
+        Some((
+            vec![("turn".to_string(), "turn_settled".to_string())],
+            Some(WatchdogLeaseState::Disarmed),
+        )),
+        "the lease is durably disarmed before the warm tail begins"
+    );
+    assert_eq!(told.told.lock().unwrap().len(), 1);
+}
+
 async fn active_watchdog_fixture(name: &str) -> (Orchestrator, WatchdogIdentity) {
     watchdog_fixture(name, "codex", WatchdogPhase::ProviderProgress).await
 }
@@ -2509,6 +2605,17 @@ async fn a_claim_left_by_a_restart_holds_the_node_until_the_reconciler_releases_
     // The ledger calls this exit a success, so recovery says nothing; the node
     // page's cut-turn line is what tells a reader the node ended on this turn.
     assert_eq!(give_up_notices(&orch).await, Vec::new());
+    // The stand-down is in the lifecycle history, not only on the lease row.
+    let lifecycle = list_watchdog_lifecycle(&orch.db.local, &identity)
+        .await
+        .unwrap();
+    assert!(
+        lifecycle.iter().any(|event| {
+            event.kind == WatchdogLifecycleKind::TerminalizationSucceeded
+                && event.reason.as_deref() == Some("watchdog_target_no_longer_current")
+        }),
+        "{lifecycle:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

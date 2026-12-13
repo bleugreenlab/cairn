@@ -98,6 +98,7 @@ pub fn release_owned_completion(
     {
         return false;
     }
+    let mut settled_turn = false;
     let change = if let (Some(owner), Some((state, reason))) = (owner, outcome) {
         // A durable park, operator stop or terminal tool may already have settled
         // this exact turn. Preserve that disposition; a failed lookup or write is
@@ -113,6 +114,7 @@ pub fn release_owned_completion(
             );
             return false;
         };
+        settled_turn = current.is_terminal() || state.is_terminal();
         if current.is_terminal() {
             None
         } else {
@@ -140,10 +142,31 @@ pub fn release_owned_completion(
     if !warmed {
         return false;
     }
+    // Before anything that follows the release: the warm tail can stall on
+    // provider control long enough for a watchdog to expire a lease on a turn
+    // that is already over.
+    if let Some(owner) = owner {
+        let settled = settled_turn
+            || turn_state(orch, owner.turn_id())
+                .and_then(|state| state.parse::<TurnState>().ok())
+                .is_some_and(|state| state.is_terminal());
+        if settled {
+            tell_turn_settled(orch, run_id, owner.turn_id());
+        }
+    }
     if let Some(change) = change {
         let _ = orch.services.emitter.emit("db-change", change);
     }
     true
+}
+
+/// Tell the run's provider watchdog that Cairn has settled `turn_id` while its
+/// process lives on, so a lease armed for that turn is disarmed now rather than
+/// when (or if) the provider's own stream ends it.
+pub(super) fn tell_turn_settled(orch: &Orchestrator, run_id: &str, turn_id: &str) {
+    orch.process_state
+        .turn_settles
+        .settle(run_id, turn_id, "turn_settled");
 }
 
 fn finish_warm_transition(orch: &Orchestrator, run_id: &str, turn_id: Option<&str>) -> bool {

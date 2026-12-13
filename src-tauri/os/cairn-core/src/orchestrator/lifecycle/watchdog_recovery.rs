@@ -687,6 +687,14 @@ fn recover_claimed_watchdog_turn(
     };
     let Some(target) = target else {
         let reason = "watchdog_target_no_longer_current";
+        record_lifecycle(
+            db.clone(),
+            identity,
+            WatchdogLifecycleKind::TerminalizationSucceeded,
+            Some(reason),
+            Some(serde_json::json!({ "outcome": "target_absent_noop", "at": "claim" })),
+            now,
+        );
         finish_recovery(db, identity, claimed_at, reason, None, now)?;
         return Ok(ProviderWatchdogRecovery::Recovered {
             reason: reason.to_string(),
@@ -873,6 +881,14 @@ fn recover_claimed_watchdog_turn(
         Ok(None) => {
             drop(check_guard);
             let reason = "watchdog_target_no_longer_current";
+            record_lifecycle(
+                db.clone(),
+                identity,
+                WatchdogLifecycleKind::TerminalizationSucceeded,
+                Some(reason),
+                Some(serde_json::json!({ "outcome": "target_absent_noop", "at": "revalidation" })),
+                now,
+            );
             finish_recovery(db, identity, claimed_at, reason, None, now)?;
             return Ok(ProviderWatchdogRecovery::Recovered {
                 reason: reason.to_string(),

@@ -252,10 +252,132 @@ pub(crate) fn watchdog_lifecycle(
     })
 }
 
+/// Disarm `identity`'s lease if it is still live, and record why. A lease that
+/// is no longer live (recovery claimed it, or another disarm won) is left to
+/// whoever took it, but a disarm that loses is worth a trace.
+fn disarm_codex_lease(
+    db: &Arc<LocalDb>,
+    identity: crate::runs::watchdog_ledger::WatchdogIdentity,
+    reason: &str,
+) {
+    let now = chrono::Utc::now().timestamp();
+    let id = identity.clone();
+    let ledger = db.clone();
+    let durable_reason = reason.to_string();
+    match watchdog_db(ledger.clone(), async move {
+        crate::runs::watchdog_ledger::disarm_watchdog(&ledger, &id, &durable_reason, now).await
+    }) {
+        Ok(true) => {
+            if let Err(error) = watchdog_lifecycle(
+                db.clone(),
+                identity.clone(),
+                crate::runs::watchdog_ledger::WatchdogLifecycleKind::Disarmed,
+                None,
+                Some(reason.to_string()),
+                None,
+            ) {
+                log::error!(
+                    "Failed to persist Codex watchdog disarm lifecycle for {:?}: {}",
+                    identity,
+                    error
+                );
+            }
+        }
+        Ok(false) => log::warn!(
+            "Codex watchdog disarm ({reason}) found no live lease for {:?}; recovery or another disarm already holds it",
+            identity
+        ),
+        Err(error) => log::error!(
+            "Failed to durably disarm Codex watchdog for {:?}: {}",
+            identity,
+            error
+        ),
+    }
+}
+
+/// An owned watchdog's clock and lease slot, as the run's witness of the turns
+/// Cairn settles. The clock remembers which Cairn turn its provider turn was
+/// bound to when the lease was armed, and arming swaps the lease under the
+/// clock lock, so a settlement decided under that lock names exactly one
+/// lease: the one armed for the turn Cairn settled.
+pub(crate) struct CodexLeaseSettler {
+    state: Arc<Mutex<CodexTurnProgressWatchdog>>,
+    identity: Arc<Mutex<Option<crate::runs::watchdog_ledger::WatchdogIdentity>>>,
+    db: Arc<LocalDb>,
+}
+
+impl CodexLeaseSettler {
+    /// Start watching the provider turn a durably armed `identity` names, bound
+    /// to `cairn_turn_id`. The lease and the turn it guards change together
+    /// under the clock lock, which is where a settlement decides what it
+    /// disarms. The reader captures the owner before it arms, so Cairn may
+    /// already have settled that turn (an operator stop on another thread):
+    /// such a lease is disarmed here instead of watched.
+    fn install(
+        &self,
+        identity: crate::runs::watchdog_ledger::WatchdogIdentity,
+        cairn_turn_id: Option<&str>,
+    ) {
+        let clock = self.state.lock();
+        let provider_turn_id = identity.provider_turn_id.clone();
+        let run_id = identity.run_id.clone();
+        let Ok(mut guard) = clock else {
+            log::error!("Codex watchdog state poisoned after durably arming run {run_id}");
+            if let Ok(mut slot) = self.identity.lock() {
+                *slot = Some(identity);
+            }
+            return;
+        };
+        if cairn_turn_id.is_some_and(|turn| guard.settled_cairn_turns.contains(turn)) {
+            disarm_codex_lease(&self.db, identity, "turn_settled");
+            return;
+        }
+        if let Ok(mut slot) = self.identity.lock() {
+            *slot = Some(identity);
+        }
+        guard.start_turn(&provider_turn_id, Instant::now());
+        guard.cairn_turn_id = cairn_turn_id.map(str::to_string);
+    }
+}
+
+fn settle_witness(
+    settler: &Arc<CodexLeaseSettler>,
+) -> std::sync::Weak<dyn crate::agent_process::host_calls::TurnSettleWitness> {
+    Arc::downgrade(settler) as _
+}
+
+impl crate::agent_process::host_calls::TurnSettleWitness for CodexLeaseSettler {
+    fn turn_settled(&self, cairn_turn_id: &str, reason: &str) {
+        let Ok(mut clock) = self.state.lock() else {
+            return;
+        };
+        // Remembered for a lease the reader has yet to install for this turn.
+        clock.settled_cairn_turns.insert(cairn_turn_id.to_string());
+        if clock.cairn_turn_id.as_deref() != Some(cairn_turn_id) {
+            return;
+        }
+        let settled = self.identity.lock().ok().and_then(|mut slot| {
+            slot.as_ref()
+                .is_some_and(|identity| {
+                    clock.active_turn_id.as_deref() == Some(identity.provider_turn_id.as_str())
+                })
+                .then(|| slot.take())
+                .flatten()
+        });
+        clock.clear_turn();
+        if let Some(identity) = settled {
+            disarm_codex_lease(&self.db, identity, reason);
+        }
+        drop(clock);
+    }
+}
+
 pub(crate) struct OwnedCodexWatchdog {
     state: Arc<Mutex<CodexTurnProgressWatchdog>>,
     /// `state`, as the run's witness of calls the gateway serves for it.
     host_call_witness: std::sync::Weak<dyn crate::agent_process::host_calls::HostCallWitness>,
+    /// Kept alive here; the run's turn-settle registry holds it weakly.
+    settler: Arc<CodexLeaseSettler>,
     process_state: Arc<crate::agent_process::process::AgentProcessState>,
     identity: Arc<Mutex<Option<crate::runs::watchdog_ledger::WatchdogIdentity>>>,
     cancel: mpsc::Sender<()>,
@@ -323,6 +445,17 @@ impl OwnedCodexWatchdog {
         let identity = Arc::new(Mutex::new(
             None::<crate::runs::watchdog_ledger::WatchdogIdentity>,
         ));
+        // Cairn can settle a turn the provider keeps open (a terminal artifact
+        // ends the Cairn turn at a tool boundary), so the host tells this
+        // watchdog itself rather than waiting for the reader to notice.
+        let settler = Arc::new(CodexLeaseSettler {
+            state: state.clone(),
+            identity: identity.clone(),
+            db: db.clone(),
+        });
+        host.process_state
+            .turn_settles
+            .register(run_id, settle_witness(&settler));
         let (cancel, cancelled) = mpsc::channel();
         let worker_state = state.clone();
         let worker_identity = identity.clone();
@@ -361,6 +494,7 @@ impl OwnedCodexWatchdog {
         Self {
             state,
             host_call_witness,
+            settler,
             process_state: host.process_state.clone(),
             identity,
             cancel,
@@ -372,7 +506,10 @@ impl OwnedCodexWatchdog {
         }
     }
 
-    pub fn arm(&self, turn_id: &str) -> Result<(), WatchdogArmError> {
+    /// Arm a lease for provider turn `turn_id`, bound to Cairn turn
+    /// `cairn_turn_id` when the provider turn has one, so Cairn settling that
+    /// turn disarms it.
+    pub fn arm(&self, turn_id: &str, cairn_turn_id: Option<&str>) -> Result<(), WatchdogArmError> {
         let session_id = required_watchdog_session(self.session_id.clone())?;
         self.disarm("provider_turn_replaced");
         let identity = crate::runs::watchdog_ledger::WatchdogIdentity {
@@ -394,16 +531,7 @@ impl OwnedCodexWatchdog {
             crate::runs::watchdog_ledger::arm_watchdog(&arm_db, lease, Uuid::new_v4().to_string())
                 .await
         }))?;
-        if let Ok(mut guard) = self.identity.lock() {
-            *guard = Some(identity);
-        }
-        match self.state.lock() {
-            Ok(mut guard) => guard.start_turn(turn_id, Instant::now()),
-            Err(_) => log::error!(
-                "Codex watchdog state poisoned after durably arming run {}",
-                self.run_id
-            ),
-        }
+        self.settler.install(identity, cairn_turn_id);
         Ok(())
     }
 
@@ -415,36 +543,7 @@ impl OwnedCodexWatchdog {
             return;
         }
         if let Some(identity) = identity {
-            let now = chrono::Utc::now().timestamp();
-            let id = identity.clone();
-            let db = self.db.clone();
-            let durable_reason = reason.to_string();
-            match watchdog_db(db.clone(), async move {
-                crate::runs::watchdog_ledger::disarm_watchdog(&db, &id, &durable_reason, now).await
-            }) {
-                Ok(true) => {
-                    if let Err(error) = watchdog_lifecycle(
-                        self.db.clone(),
-                        identity,
-                        crate::runs::watchdog_ledger::WatchdogLifecycleKind::Disarmed,
-                        None,
-                        Some(reason.to_string()),
-                        None,
-                    ) {
-                        log::error!(
-                            "Failed to persist Codex watchdog disarm lifecycle for run {}: {}",
-                            self.run_id,
-                            error
-                        );
-                    }
-                }
-                Ok(false) => {}
-                Err(error) => log::error!(
-                    "Failed to durably disarm Codex watchdog for run {}: {}",
-                    self.run_id,
-                    error
-                ),
-            }
+            disarm_codex_lease(&self.db, identity, reason);
         }
         if let Ok(mut guard) = self.state.lock() {
             guard.clear_turn();
@@ -651,6 +750,9 @@ impl Drop for OwnedCodexWatchdog {
         self.process_state
             .host_calls
             .unregister(&self.run_id, &self.host_call_witness);
+        self.process_state
+            .turn_settles
+            .unregister(&self.run_id, &settle_witness(&self.settler));
         self.disarm("reader_shutdown");
         let _ = self.cancel.send(());
         if let Some(join) = self.join.take() {
@@ -889,6 +991,12 @@ pub(crate) fn notification_label(notification: &Notification<'_>) -> &'static st
 #[derive(Debug)]
 pub(crate) struct CodexTurnProgressWatchdog {
     active_turn_id: Option<String>,
+    /// The Cairn turn the active provider turn was bound to when its lease
+    /// was armed.
+    cairn_turn_id: Option<String>,
+    /// Cairn turns the host has settled on this run; no lease is installed
+    /// for one of them afterwards.
+    settled_cairn_turns: HashSet<String>,
     last_forward_progress_at: Instant,
     general_timeout: Duration,
     post_tool_timeout: Duration,
@@ -906,6 +1014,8 @@ impl CodexTurnProgressWatchdog {
     pub fn new(general_timeout: Duration, post_tool_timeout: Duration) -> Self {
         Self {
             active_turn_id: None,
+            cairn_turn_id: None,
+            settled_cairn_turns: HashSet::new(),
             last_forward_progress_at: Instant::now(),
             general_timeout,
             post_tool_timeout,
@@ -920,6 +1030,7 @@ impl CodexTurnProgressWatchdog {
 
     pub fn start_turn(&mut self, turn_id: &str, now: Instant) {
         self.active_turn_id = Some(turn_id.to_string());
+        self.cairn_turn_id = None;
         self.last_forward_progress_at = now;
         self.phase = CodexTurnWatchdogPhase::ProviderProgress;
         self.outstanding_tool_ids.clear();
@@ -948,6 +1059,7 @@ impl CodexTurnProgressWatchdog {
 
     pub fn clear_turn(&mut self) {
         self.active_turn_id = None;
+        self.cairn_turn_id = None;
         self.phase = CodexTurnWatchdogPhase::ProviderProgress;
         self.outstanding_tool_ids.clear();
         self.fired = false;
@@ -1569,7 +1681,11 @@ impl CodexRuntime {
                         }
                         accounting_provider_id = Some(turn_id.to_string());
                         terminal_tool_suspended = false;
-                        if let Err(error) = owned_watchdog.arm(turn_id) {
+                        let cairn_turn = owners
+                            .peek(Some(turn_id))
+                            .flatten()
+                            .map(|owner| owner.turn_id().to_string());
+                        if let Err(error) = owned_watchdog.arm(turn_id, cairn_turn.as_deref()) {
                             let evidence = format!(
                                 "Codex provider turn {turn_id} was interrupted because durable watchdog ownership could not be acquired: {error}"
                             );
@@ -3057,6 +3173,156 @@ mod tests {
             CodexTurnWatchdogPhase::PostToolContinuation
         );
     }
+    /// Cairn settling a turn disarms the lease armed for exactly that turn,
+    /// before the provider says anything, so the worker has nothing left to
+    /// expire; a settlement for any other turn, or one that arrives after
+    /// recovery claimed the lease, changes nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cairn_settlement_disarms_only_the_lease_armed_for_its_turn() {
+        use crate::agent_process::host_calls::TurnSettleWitness;
+        use crate::runs::watchdog_ledger::{
+            arm_watchdog, claim_watchdog_recovery, expire_watchdog, get_watchdog_lease,
+            list_watchdog_lifecycle, NewWatchdogLease, WatchdogIdentity, WatchdogLeaseState,
+            WatchdogLifecycleKind, WatchdogPhase,
+        };
+        let dir = tempfile::tempdir().unwrap().keep();
+        let db = Arc::new(
+            LocalDb::open_migrated_for_test(dir.join("settle.db"))
+                .await
+                .unwrap(),
+        );
+        db.execute_batch(
+            "INSERT INTO sessions (id, chat_id, backend, status, sequence, created_at, updated_at)
+               VALUES ('session', 'chat', 'codex', 'open', 1, 1, 1);
+             INSERT INTO runs (id, status, session_id, created_at, updated_at, start_mode)
+               VALUES ('run', 'live', 'session', 1, 1, 'new');",
+        )
+        .await
+        .unwrap();
+        let lease_for = |provider_turn_id: &str| WatchdogIdentity {
+            run_id: "run".into(),
+            session_id: "session".into(),
+            provider_turn_id: provider_turn_id.into(),
+            generation: format!("generation-{provider_turn_id}"),
+        };
+        let arm = |identity: WatchdogIdentity| {
+            let db = db.clone();
+            async move {
+                assert!(arm_watchdog(
+                    &db,
+                    NewWatchdogLease {
+                        identity,
+                        runner_boot_id: "boot".into(),
+                        phase: WatchdogPhase::PostToolContinuation,
+                        phase_deadline_at: 400,
+                        now: 100,
+                    },
+                    Uuid::new_v4().to_string(),
+                )
+                .await
+                .unwrap());
+            }
+        };
+        let lease_state = |provider_turn_id: &'static str| {
+            let db = db.clone();
+            async move {
+                get_watchdog_lease(&db, "run", "session", provider_turn_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        let settler = CodexLeaseSettler {
+            state: Arc::new(Mutex::new(CodexTurnProgressWatchdog::new(
+                Duration::from_millis(1),
+                Duration::from_millis(1),
+            ))),
+            identity: Arc::new(Mutex::new(None)),
+            db: db.clone(),
+        };
+
+        let first = lease_for("provider-1");
+        arm(first.clone()).await;
+        settler.install(first.clone(), Some("cairn-1"));
+        settler.turn_settled("cairn-other", "turn_settled");
+        assert_eq!(
+            lease_state("provider-1").await.state,
+            WatchdogLeaseState::Active
+        );
+        assert_eq!(
+            settler.state.lock().unwrap().active_turn_id.as_deref(),
+            Some("provider-1")
+        );
+
+        settler.turn_settled("cairn-1", "turn_settled");
+        let lease = lease_state("provider-1").await;
+        assert_eq!(lease.state, WatchdogLeaseState::Disarmed);
+        assert_eq!(lease.terminal_reason.as_deref(), Some("turn_settled"));
+        assert!(list_watchdog_lifecycle(&db, &first)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event.kind == WatchdogLifecycleKind::Disarmed
+                && event.reason.as_deref() == Some("turn_settled")));
+        assert!(settler.identity.lock().unwrap().is_none());
+
+        // Past both deadlines, the worker finds nothing to expire.
+        std::thread::sleep(Duration::from_millis(10));
+        let mut recovered = Vec::new();
+        WatchdogWorker::default().tick(&settler.state, &settler.identity, &db, |id, _| {
+            recovered.push(id.clone())
+        });
+        assert!(recovered.is_empty(), "{recovered:?}");
+        assert_eq!(
+            lease_state("provider-1").await.state,
+            WatchdogLeaseState::Disarmed
+        );
+
+        // A late settlement of the earlier turn leaves the next one armed, and
+        // a settlement after recovery claimed the lease leaves it recovery's.
+        let second = lease_for("provider-2");
+        arm(second.clone()).await;
+        settler.install(second.clone(), Some("cairn-2"));
+        settler.turn_settled("cairn-1", "turn_settled");
+        assert_eq!(
+            lease_state("provider-2").await.state,
+            WatchdogLeaseState::Active
+        );
+        assert!(expire_watchdog(&db, &second, 500).await.unwrap());
+        assert!(claim_watchdog_recovery(&db, &second, 501).await.unwrap());
+        settler.turn_settled("cairn-2", "turn_settled");
+        assert_eq!(
+            lease_state("provider-2").await.state,
+            WatchdogLeaseState::RecoveryClaimed
+        );
+
+        // Cairn settles a turn after the reader captured its owner but before
+        // the lease the reader arms for it is installed: the lease is
+        // disarmed on install, never watched.
+        settler.turn_settled("cairn-3", "turn_settled");
+        let third = lease_for("provider-3");
+        arm(third.clone()).await;
+        settler.install(third.clone(), Some("cairn-3"));
+        let lease = lease_state("provider-3").await;
+        assert_eq!(lease.state, WatchdogLeaseState::Disarmed);
+        assert_eq!(lease.terminal_reason.as_deref(), Some("turn_settled"));
+        assert!(settler.identity.lock().unwrap().is_none());
+        assert!(settler.state.lock().unwrap().active_turn_id.is_none());
+
+        // A lease with no Cairn turn is still watched.
+        let fourth = lease_for("provider-4");
+        arm(fourth.clone()).await;
+        settler.install(fourth.clone(), None);
+        assert_eq!(
+            lease_state("provider-4").await.state,
+            WatchdogLeaseState::Active
+        );
+        assert_eq!(
+            settler.state.lock().unwrap().active_turn_id.as_deref(),
+            Some("provider-4")
+        );
+    }
+
     #[test]
     fn late_completion_does_not_clear_newer_provider_turn() {
         let current = Arc::new(Mutex::new(Some("turn-2".to_string())));

@@ -1012,6 +1012,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_codex_lease_backfill_closes_only_live_leases_on_runs_with_no_turn_in_flight() {
+        let db = migrated_db().await;
+        seed_identity(&db).await;
+        db.execute_batch(&format!(
+            "{}
+             INSERT INTO jobs (id, project_id, status, created_at, updated_at)
+               VALUES ('job', 'project', 'running', 1, 1);
+             UPDATE runs SET job_id = 'job' WHERE id = 'run';
+             INSERT INTO runs (id, job_id, status, session_id, created_at, updated_at, start_mode)
+               VALUES ('run-busy', 'job', 'live', 'session', 1, 1, 'new');
+             INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, start_reason, created_at, updated_at)
+               VALUES ('turn-done', 'job', 'session', 'run', 1, 'complete', 'initial', 1, 1),
+                      ('turn-busy', 'job', 'session', 'run-busy', 2, 'running', 'initial', 1, 1);",
+            cairn_db::storage::TEST_PROJECT_SQL
+        ))
+        .await
+        .unwrap();
+        // Codex leases name provider turns no `turns` row carries; the one
+        // named for `turn-done` is a Cairn-turn lease and 0655's to judge.
+        for (run, turn) in [
+            ("run", "p-active"),
+            ("run", "p-expired"),
+            ("run", "p-claimed"),
+            ("run", "turn-done"),
+            ("run-busy", "p-busy"),
+        ] {
+            let armed = arm_watchdog(
+                &db,
+                NewWatchdogLease {
+                    identity: WatchdogIdentity {
+                        run_id: run.into(),
+                        session_id: "session".into(),
+                        provider_turn_id: turn.into(),
+                        generation: "generation".into(),
+                    },
+                    runner_boot_id: "boot".into(),
+                    phase: WatchdogPhase::PostToolContinuation,
+                    phase_deadline_at: 400,
+                    now: 100,
+                },
+                format!("armed-{run}-{turn}"),
+            )
+            .await
+            .unwrap();
+            assert!(armed, "{run}/{turn}");
+        }
+        db.execute_batch(
+            "UPDATE codex_watchdog_leases SET state = 'expired' WHERE provider_turn_id = 'p-expired';
+             UPDATE codex_watchdog_leases SET state = 'recovery_claimed' WHERE provider_turn_id = 'p-claimed';",
+        )
+        .await
+        .unwrap();
+
+        let backfill = cairn_db::storage::TURSO_MIGRATIONS
+            .iter()
+            .find(|migration| migration.name() == "close_settled_codex_watchdog_leases")
+            .expect("the backfill migration is registered");
+        db.execute_batch(backfill.sql()).await.unwrap();
+
+        let leases = db
+            .query_all(
+                "SELECT run_id || '/' || provider_turn_id, state, COALESCE(terminal_reason, '')
+                   FROM codex_watchdog_leases ORDER BY run_id, provider_turn_id",
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+            )
+            .await
+            .unwrap();
+        let leases: Vec<(&str, &str, &str)> = leases
+            .iter()
+            .map(|(lease, state, reason)| (lease.as_str(), state.as_str(), reason.as_str()))
+            .collect();
+        assert_eq!(
+            leases,
+            [
+                ("run/p-active", "disarmed", "turn_settled"),
+                ("run/p-claimed", "recovery_claimed", ""),
+                ("run/p-expired", "disarmed", "turn_settled"),
+                ("run/turn-done", "active", ""),
+                ("run-busy/p-busy", "active", ""),
+            ]
+        );
+        let closes = db
+            .query_all(
+                "SELECT provider_turn_id FROM codex_watchdog_lifecycle
+                  WHERE kind = 'disarmed' AND reason = 'turn_settled'
+                    AND details_json LIKE '%cairn/9179%'
+                  ORDER BY provider_turn_id",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(closes, ["p-active", "p-expired"]);
+    }
+
+    #[tokio::test]
     async fn every_typed_lifecycle_kind_and_phase_is_accepted_by_the_schema() {
         let db = migrated_db().await;
         let identity = seed_identity(&db).await;
