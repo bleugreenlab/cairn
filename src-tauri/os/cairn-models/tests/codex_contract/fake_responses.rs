@@ -104,6 +104,7 @@ struct State {
     counter: usize,
     reject_auth: bool,
     websocket_overload: bool,
+    split_overload_body: bool,
 }
 
 pub struct FakeResponses {
@@ -166,6 +167,10 @@ impl FakeResponses {
         self.state.lock().unwrap().websocket_overload = true;
     }
 
+    pub fn split_websocket_overload_body(&self) {
+        self.state.lock().unwrap().split_overload_body = true;
+    }
+
     pub fn served(&self) -> Vec<Served> {
         self.state.lock().unwrap().served.clone()
     }
@@ -214,11 +219,13 @@ fn tool_names(tools: &Value, namespace: Option<&str>, into: &mut Vec<String>) {
 }
 
 fn respond(stream: &mut TcpStream, status: u16, reason: &str, body: &str) -> std::io::Result<()> {
-    write!(
-        stream,
+    // Tungstenite only sees the body bytes buffered with the refused upgrade's
+    // headers. Writing in fragments can hide the error code from Codex.
+    let response = format!(
         "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
-    )?;
+    );
+    stream.write_all(response.as_bytes())?;
     stream.flush()
 }
 
@@ -279,11 +286,21 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
         && state.lock().unwrap().websocket_overload
     {
         let body = r#"{"error":{"code":"server_is_overloaded","message":"contract overload"}}"#;
-        write!(
-            stream,
-            "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 350\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        let headers = format!(
+            "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 350\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
             body.len(),
-        )?;
+        );
+        let split_body = state.lock().unwrap().split_overload_body;
+        if split_body {
+            stream.write_all(headers.as_bytes())?;
+            stream.flush()?;
+            std::thread::sleep(Duration::from_secs(2));
+            stream.write_all(body.as_bytes())?;
+        } else {
+            // Keep the error code with the headers, as in respond().
+            let response = headers + body;
+            stream.write_all(response.as_bytes())?;
+        }
         return stream.flush();
     }
     if method != "POST" || !target.trim_end_matches('/').ends_with("/responses") {

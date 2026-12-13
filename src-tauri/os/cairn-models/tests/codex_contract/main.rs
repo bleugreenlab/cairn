@@ -114,6 +114,20 @@ fn first_websocket_overload_retry() {
     ));
 }
 
+/// Remove this negative and the matching backend documentation when a
+/// Codex pin reads a delayed overload body and announces the retry.
+#[test]
+fn negative_first_websocket_overload_split_body() {
+    let result = cases::first_websocket_overload_retry(&env().websocket_overload_split_body());
+    if let Err(failure) = &result {
+        assert_eq!(
+            failure.detail, "never observed an overload notice before the 350-second wait",
+            "the split body failed for an unrelated reason: {failure}"
+        );
+    }
+    red("first_websocket_overload_retry", result);
+}
+
 #[test]
 fn error_notification_will_retry() {
     pass(cases::error_notification_will_retry(&env().retries(1)));

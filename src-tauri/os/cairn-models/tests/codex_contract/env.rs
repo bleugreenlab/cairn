@@ -744,6 +744,12 @@ impl ContractEnv {
         self
     }
 
+    pub fn websocket_overload_split_body(self) -> Self {
+        let env = self.websocket_overload();
+        env.fake.split_websocket_overload_body();
+        env
+    }
+
     pub fn dir(&self) -> &Path {
         self.dir.path()
     }
