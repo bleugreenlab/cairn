@@ -416,6 +416,36 @@ async fn a_task_cut_off_by_its_provider_is_still_asked_for_its_return() {
         "the re-prompt answers the turn that was cut off"
     );
 }
+/// Retry expiry can be an interruption for the transcript, but it is not a
+/// truncated work turn that Cairn should ask to finish.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_reprompt_for_a_terminal_retry_cut() {
+    let (orch, child, _requests) = spawn_and_park("return-followup-retry-cut.db").await;
+    open_child_turn(&orch, &child, "run-child", "child-turn-1").await;
+    orch.db
+        .local
+        .execute_script(
+            "UPDATE turns SET state = 'interrupted', end_reason = 'provider_interrupt'
+             WHERE id = 'child-turn-1';
+             UPDATE runs SET exit_reason = 'codex_retry_expired' WHERE id = 'run-child';",
+        )
+        .await
+        .unwrap();
+    // Exercise the guard even before the terminal job projection wins.
+    orch.db
+        .local
+        .execute(
+            "UPDATE jobs SET status = 'blocked' WHERE id = ?1",
+            (child.clone(),),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        settle_directly(&orch, &child, "run-child").await,
+        MissingReturn::NotOwed
+    );
+    assert_eq!(reprompts(&orch, &child).await, 0);
+}
 /// The operator stopped the task: that is their call, not a missing return.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_reprompt_after_an_operator_stop() {

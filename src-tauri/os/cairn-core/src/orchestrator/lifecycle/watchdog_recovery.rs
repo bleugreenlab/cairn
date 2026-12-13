@@ -5,12 +5,14 @@ use std::sync::Arc;
 use crate::execution::jobs::{
     continue_job_launch_locked_for_recovery, RecoveryContinuation, ResumeContext,
 };
+use crate::models::CodexRetryTerminal;
 use crate::orchestrator::Orchestrator;
 use crate::runs::watchdog_ledger::{
-    append_watchdog_lifecycle, claim_watchdog_recovery, finish_watchdog_recovery,
-    finish_watchdog_recovery_conn, owns_watchdog_recovery_claim, record_pending_recovery_successor,
-    reserve_watchdog_successor, NewWatchdogLifecycle, WatchdogIdentity, WatchdogLifecycleKind,
-    WatchdogPhase,
+    append_watchdog_lifecycle, claim_watchdog_recovery_at_deadline, finish_watchdog_recovery,
+    finish_watchdog_recovery_conn, get_watchdog_lease, owns_watchdog_recovery_claim,
+    record_pending_recovery_successor, reserve_watchdog_successor, NewWatchdogLifecycle,
+    WatchdogIdentity, WatchdogLeaseState, WatchdogLifecycleKind, WatchdogPhase,
+    WatchdogRetryExpiry,
 };
 use crate::storage::{run_db_blocking, LocalDb, RowExt};
 
@@ -30,33 +32,6 @@ pub enum ProviderWatchdogRecovery {
         reason: String,
         successor: (String, String),
     },
-}
-
-fn recovery_phase(db: Arc<LocalDb>, identity: &WatchdogIdentity) -> Result<WatchdogPhase, String> {
-    let identity = identity.clone();
-    run_db_blocking(move || async move {
-        db.query_opt(
-            "SELECT phase FROM codex_watchdog_leases
-             WHERE run_id = ?1 AND session_id = ?2 AND provider_turn_id = ?3
-               AND generation = ?4 AND state = 'recovery_claimed'",
-            (
-                identity.run_id,
-                identity.session_id,
-                identity.provider_turn_id,
-                identity.generation,
-            ),
-            |row| row.text(0),
-        )
-        .await
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "watchdog recovery phase was unavailable".to_string())
-        .and_then(|phase| match phase.as_str() {
-            "provider_progress" => Ok(WatchdogPhase::ProviderProgress),
-            "tool_outstanding" => Ok(WatchdogPhase::ToolOutstanding),
-            "post_tool_continuation" => Ok(WatchdogPhase::PostToolContinuation),
-            _ => Err(format!("unknown watchdog recovery phase {phase:?}")),
-        })
-    })
 }
 
 /// Seams for tests that must order a recovery against the session reader's
@@ -596,7 +571,16 @@ pub fn recover_provider_watchdog(
     identity: &WatchdogIdentity,
     now: i64,
 ) -> Result<ProviderWatchdogRecovery, String> {
-    let recovery = recover_claimed_watchdog_turn(orch, identity, now);
+    recover_provider_watchdog_at_deadline(orch, identity, now, None)
+}
+
+pub(crate) fn recover_provider_watchdog_at_deadline(
+    orch: &Orchestrator,
+    identity: &WatchdogIdentity,
+    now: i64,
+    observed_deadline: Option<i64>,
+) -> Result<ProviderWatchdogRecovery, String> {
+    let recovery = recover_claimed_watchdog_turn(orch, identity, now, observed_deadline);
     #[cfg(test)]
     if let Ok(db) = owning_db_for_identity(orch, identity) {
         test_hooks::reach(&db, test_hooks::Seam::OutcomeRecorded);
@@ -631,6 +615,7 @@ fn recover_claimed_watchdog_turn(
     orch: &Orchestrator,
     identity: &WatchdogIdentity,
     now: i64,
+    observed_deadline: Option<i64>,
 ) -> Result<ProviderWatchdogRecovery, String> {
     let db = owning_db_for_identity(orch, identity)?;
     let outage = run_db_blocking({
@@ -653,7 +638,7 @@ fn recover_claimed_watchdog_turn(
         let db = db.clone();
         let identity = identity.clone();
         move || async move {
-            claim_watchdog_recovery(&db, &identity, claimed_at)
+            claim_watchdog_recovery_at_deadline(&db, &identity, claimed_at, observed_deadline)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -673,7 +658,37 @@ fn recover_claimed_watchdog_turn(
         now,
     );
 
-    let phase = recovery_phase(db.clone(), identity)?;
+    let claimed_lease = run_db_blocking({
+        let db = db.clone();
+        let identity = identity.clone();
+        move || async move {
+            get_watchdog_lease(
+                &db,
+                &identity.run_id,
+                &identity.session_id,
+                &identity.provider_turn_id,
+            )
+            .await
+            .map(|lease| {
+                lease.filter(|lease| {
+                    lease.identity == identity
+                        && lease.state == WatchdogLeaseState::RecoveryClaimed
+                        && lease.updated_at == claimed_at
+                })
+            })
+            .map_err(|error| error.to_string())
+        }
+    })?;
+    let Some(claimed_lease) = claimed_lease else {
+        return Ok(ProviderWatchdogRecovery::LostClaim);
+    };
+    let phase = claimed_lease.phase;
+    let retry_category = claimed_lease.retry_category();
+    let retry_terminal = claimed_lease.retry_expiry().map(|expiry| match expiry {
+        WatchdogRetryExpiry::Overload => CodexRetryTerminal::OverloadExpired,
+        WatchdogRetryExpiry::Unclassified => CodexRetryTerminal::RetryExpired,
+        WatchdogRetryExpiry::HourCap => CodexRetryTerminal::HourCap,
+    });
     let target = match current_recovery_target(db.clone(), identity, claimed_at) {
         Ok(target) => target,
         Err(error) => {
@@ -710,7 +725,8 @@ fn recover_claimed_watchdog_turn(
     }
     let settled_without_successor =
         target.turn_state == "complete" && target.job_status == "complete";
-    if outage.is_none()
+    if retry_terminal.is_none()
+        && outage.is_none()
         && phase == WatchdogPhase::PostToolContinuation
         && !settled_without_successor
     {
@@ -924,6 +940,115 @@ fn recover_claimed_watchdog_turn(
             &target,
             now,
         );
+    }
+    if let Some(cause) = retry_terminal {
+        let reason = cause.exit_reason();
+        if !matches!(target.turn_state.as_str(), "pending" | "running") {
+            drop(check_guard);
+            return stand_down_stale_target(
+                db,
+                identity,
+                claimed_at,
+                "retry_turn_settled",
+                &claimed_target,
+                &target,
+                now,
+            );
+        }
+        let completion = orch.claim_terminal_completion(&identity.run_id, &target.cairn_turn_id);
+        let recorded = match completion.as_ref() {
+            Some(_) => super::finalize::record_codex_retry_terminal(
+                orch,
+                &identity.run_id,
+                &target.cairn_turn_id,
+                cause,
+            ),
+            None => Ok(false),
+        };
+        drop(check_guard);
+        if matches!(recorded, Ok(false)) {
+            drop(completion);
+            return stand_down_stale_target(
+                db,
+                identity,
+                claimed_at,
+                "retry_settlement_not_owned",
+                &claimed_target,
+                &target,
+                now,
+            );
+        }
+        let terminalized = recorded.and_then(|recorded| {
+            if !recorded {
+                return Ok(false);
+            }
+            let terminals = if super::finalize::run_fails_terminally(orch, &identity.run_id) {
+                TerminalPolicy::Finalize
+            } else {
+                TerminalPolicy::Keep
+            };
+            super::stop::teardown_process(orch, &identity.run_id, terminals, reason)?;
+            // No provider abort is guaranteed. Keep cut evidence on the exact
+            // turn even if the process disappeared without sending a frame.
+            crate::backends::codex::store_usage_result_event(
+                orch,
+                &db,
+                &orch.services.emitter,
+                &identity.run_id,
+                Some(&identity.session_id),
+                Some(&target.cairn_turn_id),
+                "result:interrupted",
+                false,
+                Default::default(),
+                true,
+                Some(serde_json::json!({
+                    "exitReason": PROVIDER_SILENCE_RECOVERY_EXIT_REASON,
+                    "retryTerminalReason": reason,
+                    "retryCategory": retry_category,
+                    "providerTurnId": identity.provider_turn_id,
+                })),
+            );
+            Ok(true)
+        });
+        drop(completion);
+        let terminalized = terminalized.and_then(|recorded| {
+            if recorded {
+                super::finalize::finalize_codex_retry_cut(orch, &identity.run_id)?;
+            }
+            Ok(())
+        });
+        record_lifecycle(
+            db.clone(),
+            identity,
+            if terminalized.is_ok() {
+                WatchdogLifecycleKind::TerminalizationSucceeded
+            } else {
+                WatchdogLifecycleKind::TerminalizationFailed
+            },
+            Some(reason),
+            Some(serde_json::json!({
+                "exitReason": PROVIDER_SILENCE_RECOVERY_EXIT_REASON,
+                "error": terminalized.as_ref().err(),
+            })),
+            now,
+        );
+        if let Err(error) = terminalized {
+            give_up_recovery(
+                db,
+                identity,
+                claimed_at,
+                reason,
+                Some(&target),
+                Some(&error),
+                now,
+            )?;
+            return Err(error);
+        }
+        finish_recovery(db, identity, claimed_at, reason, None, now)?;
+        return Ok(ProviderWatchdogRecovery::Recovered {
+            reason: reason.to_string(),
+            successor: None,
+        });
     }
     // Reached with a settled turn only when this host holds no process for the
     // run: the kill then has nothing to stop and finalizes the orphaned row.
@@ -1620,6 +1745,7 @@ pub(super) fn current_recovery_target(
                     AND r.status IN ('starting', 'live')
                     AND s.status = 'open'
                     AND t.run_id = r.id AND t.session_id = s.id
+                    AND (w.retry_cairn_turn_id IS NULL OR w.retry_cairn_turn_id = t.id)
                   LIMIT 1",
                         (
                             identity.run_id.as_str(),

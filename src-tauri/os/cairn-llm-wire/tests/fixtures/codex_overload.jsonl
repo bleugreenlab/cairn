@@ -1,0 +1,3 @@
+{"method":"error","params":{"threadId":"thread-overload","turnId":"turn-overload","willRetry":true,"error":{"message":"Reconnecting... 1/5","codexErrorInfo":"serverOverloaded","additionalDetails":null}}}
+{"method":"error","params":{"threadId":"thread-overload","turnId":"turn-overload","willRetry":false,"error":{"message":"Selected model is at capacity. Please try a different model.","codexErrorInfo":"serverOverloaded","additionalDetails":null}}}
+{"method":"turn/completed","params":{"threadId":"thread-overload","turn":{"id":"turn-overload","items":[],"status":"failed","error":{"message":"Selected model is at capacity. Please try a different model.","codexErrorInfo":"serverOverloaded","additionalDetails":null}}}}

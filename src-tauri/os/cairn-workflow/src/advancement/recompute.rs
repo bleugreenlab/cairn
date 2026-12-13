@@ -778,6 +778,10 @@ async fn node_job_facts(
     } else {
         false
     };
+    let long_running = crate::inputs::is_long_running_node(snapshot, node_id, requires_output);
+    let terminal_retry_without_output = !long_running
+        && artifact.is_none()
+        && turn.work_end_reason == Some(crate::models::TurnEndReason::ProviderRetryTerminal);
     let facts = JobFacts {
         dag_ready,
         upstream_failed,
@@ -785,7 +789,9 @@ async fn node_job_facts(
         // Interrupt/cancel is a user-initiated pause, NOT a failure: the job
         // rests resumable (derives Pending) and never cascades to downstream.
         // Only a genuine agent/process failure terminalizes.
-        turn_failed: matches!(turn.work_state, Some(TurnState::Failed)) || run_failed_without_turn,
+        turn_failed: matches!(turn.work_state, Some(TurnState::Failed))
+            || run_failed_without_turn
+            || terminal_retry_without_output,
         turn_complete: matches!(turn.work_state, Some(TurnState::Complete)),
         turn_truncated: turn.work_truncated(),
         checkpoint: gate_for(node, confirm_policy),
@@ -797,7 +803,7 @@ async fn node_job_facts(
         requires_output,
         artifact_present: artifact.is_some(),
         output_abandoned,
-        long_running: crate::inputs::is_long_running_node(snapshot, node_id, requires_output),
+        long_running,
     };
     Ok(NodeJobFacts {
         facts,

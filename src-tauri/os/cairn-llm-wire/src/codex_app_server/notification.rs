@@ -76,6 +76,22 @@ impl<'a> ProviderTurnStatus<'a> {
     }
 }
 
+/// A typed Codex error category understood by Cairn. Unrecognized or absent
+/// categories have no typed classification; error prose is not evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexErrorInfo {
+    ServerOverloaded,
+}
+
+impl CodexErrorInfo {
+    fn from_wire(tag: Option<&str>) -> Option<Self> {
+        match tag {
+            Some("serverOverloaded") => Some(Self::ServerOverloaded),
+            _ => None,
+        }
+    }
+}
+
 /// One message from the app-server, classified by its `method`.
 ///
 /// The variant is decided by the method alone; its fields are whatever the
@@ -110,6 +126,7 @@ pub enum Notification<'a> {
     TurnCompleted {
         turn_id: Option<&'a str>,
         status: ProviderTurnStatus<'a>,
+        error_info: Option<CodexErrorInfo>,
     },
     /// `turn/aborted`. The reason is `params.reason`, then `params.message`,
     /// then `unknown`; [`ProviderTurnStatus::from_abort_reason`] reads it.
@@ -121,7 +138,9 @@ pub enum Notification<'a> {
     /// turn goes on.
     Error {
         turn_id: Option<&'a str>,
+        thread_id: Option<&'a str>,
         message: Option<&'a str>,
+        error_info: Option<CodexErrorInfo>,
         will_retry: bool,
     },
     /// `thread/tokenUsage/updated`; read `params` with
@@ -171,12 +190,20 @@ impl<'a> Notification<'a> {
                 turn_id: notification_turn_id(msg),
                 item: msg.pointer("/params/item").unwrap_or(ABSENT),
             },
-            "turn/completed" => Self::TurnCompleted {
-                turn_id: notification_turn_id(msg),
-                status: ProviderTurnStatus::from_wire(
+            "turn/completed" => {
+                let status = ProviderTurnStatus::from_wire(
                     str_at("/params/turn/status").unwrap_or("completed"),
-                ),
-            },
+                );
+                Self::TurnCompleted {
+                    turn_id: notification_turn_id(msg),
+                    status,
+                    error_info: if status.is_failed() {
+                        CodexErrorInfo::from_wire(str_at("/params/turn/error/codexErrorInfo"))
+                    } else {
+                        None
+                    },
+                }
+            }
             "turn/aborted" => Self::TurnAborted {
                 turn_id: notification_turn_id(msg),
                 reason: str_at("/params/reason")
@@ -184,8 +211,10 @@ impl<'a> Notification<'a> {
                     .unwrap_or("unknown"),
             },
             "error" => Self::Error {
-                turn_id: notification_turn_id(msg),
+                turn_id: str_at("/params/turnId"),
+                thread_id: str_at("/params/threadId"),
                 message: str_at("/params/error/message"),
+                error_info: CodexErrorInfo::from_wire(str_at("/params/error/codexErrorInfo")),
                 will_retry: msg
                     .pointer("/params/willRetry")
                     .and_then(Value::as_bool)

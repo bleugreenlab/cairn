@@ -1036,6 +1036,13 @@ pub mod testing {
             Some("s".into()),
             Some("j".into()),
         );
+        handle.facts = Some(cairn_models::interface::session::SessionFacts {
+            provider: "codex".into(),
+            backend_session_id: Some("native-thread".into()),
+            account_id: None,
+            host: cairn_models::interface::LOCAL_HOST.into(),
+            model: None,
+        });
         handle.begin_turn("t");
         orch.process_state
             .processes
@@ -1950,6 +1957,73 @@ mod tests {
     fn aborted(reason: &str) -> Value {
         json!({"method": "turn/aborted", "params": {"turnId": "p1", "reason": reason}})
     }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn codex_terminal_overload_fails_a_delegated_turn_once() {
+        let (db, orch) = persistent_codex_turn(
+            "codex-terminal-typed-overload",
+            "UPDATE jobs SET parent_job_id='pj' WHERE id='j';",
+        )
+        .await;
+        let terminal = json!({
+            "method": "turn/completed",
+            "params": {"turn": {
+                "id": "p1",
+                "status": "failed",
+                "error": {"message": "opaque", "codexErrorInfo": "serverOverloaded"}
+            }}
+        });
+        read_notifications(&orch, &db, vec![terminal.clone(), terminal]);
+        assert_eq!(
+            turn_row(&db).await.as_deref(),
+            Some("failed/provider_retry_terminal")
+        );
+        assert_eq!(
+            text(
+                &db,
+                "SELECT status || '/' || exit_reason FROM runs WHERE id='r'"
+            )
+            .await
+            .as_deref(),
+            Some("crashed/codex_server_overloaded"),
+        );
+        assert_eq!(
+            db.query_opt_i64(
+                "SELECT COUNT(*) FROM events WHERE turn_id='t' AND event_type='system:error'",
+                ()
+            )
+            .await
+            .unwrap(),
+            Some(1),
+        );
+        assert!(text(&db, "SELECT error_message FROM runs WHERE id='r'")
+            .await
+            .is_some_and(|message| message.contains("OpenAI remained overloaded")));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_codex_completion_under_a_terminal_claim_keeps_its_accounting() {
+        let (db, orch) = persistent_codex_turn("codex-claimed-accounting", "").await;
+        let _claim = orch.claim_terminal_completion("r", "t").unwrap();
+        read_notifications(
+            &orch,
+            &db,
+            vec![json!({
+                "method": "turn/completed",
+                "params": {"turn": {"id": "p1", "status": "completed"}}
+            })],
+        );
+        assert_eq!(turn_row(&db).await.as_deref(), Some("running/"));
+        assert_eq!(
+            db.query_opt_i64(
+                "SELECT COUNT(*) FROM events WHERE turn_id='t' AND event_type='result:success'",
+                (),
+            )
+            .await
+            .unwrap(),
+            Some(1),
+        );
+    }
+
     async fn turn_row(db: &LocalDb) -> Option<String> {
         text(
             db,
@@ -2947,6 +3021,102 @@ mod tests {
         assert_eq!(client.take_interrupt_cause("p1"), None);
         assert_eq!(interrupted_record(&db).await, None);
     }
+    // Keep: covers the real reader, persisted lease and transcript attribution together.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn codex_retry_notice_reaches_exact_lease_and_transcript() {
+        use crate::runs::watchdog_ledger::{claim_watchdog_recovery, get_watchdog_lease};
+
+        let (db, orch) = persistent_codex_turn("codex-retry-lease-transcript", "").await;
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let reader_orch = orch.clone();
+        let reader_db = db.clone();
+        let reader = std::thread::spawn(move || {
+            CodexBackend::reader_thread_app_server(
+                &reader_orch,
+                &reader_orch.services.emitter,
+                "r",
+                Some("s".into()),
+                rx,
+                Arc::new(AppServerClient::for_test_scripted(
+                    vec![],
+                    Arc::new(Mutex::new(Vec::new())),
+                )),
+                Arc::new(Mutex::new(Some("p1".into()))),
+                None,
+                "codex".into(),
+                reader_db,
+                None,
+            );
+        });
+        tx.send(json!({"method":"turn/started","params":{"turn":{"id":"p1"}}}))
+            .unwrap();
+        for (thread, turn) in [
+            ("native-thread", None),
+            ("native-thread", Some("retired")),
+            ("other-thread", Some("p1")),
+            ("native-thread", Some("p1")),
+        ] {
+            tx.send(json!({
+                "method": "error",
+                "params": {"threadId": thread, "turnId": turn, "willRetry": true,
+                    "error":{"codexErrorInfo":"serverOverloaded", "message":"retry after 350 seconds"}}
+            }))
+            .unwrap();
+        }
+        let lines_sql = "SELECT COUNT(*) FROM events
+            WHERE event_type='system:message' AND json_extract(data,'$.raw.kind')='codex_provider_retry'";
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while db.query_opt_i64(lines_sql, ()).await.unwrap() == Some(0) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let lease = get_watchdog_lease(&db, "r", "s", "p1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.retry_category(), Some("server_overloaded"));
+        assert_eq!(
+            lease.phase_deadline_at - lease.last_provider_progress_at,
+            600
+        );
+        assert!(
+            !claim_watchdog_recovery(&db, &lease.identity, lease.last_provider_progress_at + 351)
+                .await
+                .unwrap(),
+            "the old silence cut cannot claim the renewed lease"
+        );
+        assert_eq!(db.query_opt_i64(lines_sql, ()).await.unwrap(), Some(1));
+        assert_eq!(
+            text(
+                &db,
+                "SELECT turn_id || '/' || json_extract(data,'$.content')
+                FROM events WHERE json_extract(data,'$.raw.kind')='codex_provider_retry'"
+            )
+            .await
+            .as_deref(),
+            Some("t/OpenAI is overloaded; Codex is retrying")
+        );
+
+        tx.send(json!({"method":"item/agentMessage/delta","params":{
+            "threadId":"native-thread", "turnId":"p1", "itemId":"msg", "delta":"The response arrived."
+        }}))
+        .unwrap();
+        tx.send(
+            json!({"method":"turn/completed","params":{"turn":{"id":"p1","status":"completed"}}}),
+        )
+        .unwrap();
+        drop(tx);
+        reader.join().unwrap();
+        assert_eq!(turn_row(&db).await.as_deref(), Some("complete/"));
+        let lease = get_watchdog_lease(&db, "r", "s", "p1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.retry_category(), None);
+    }
+
     const CAPACITY: &str = "Selected model is at capacity. Please try a different model.";
     /// A run reused warm serves a newer provider turn (`p1`) when the terminal
     /// callbacks of an earlier one (`p0`), which Cairn already settled, arrive

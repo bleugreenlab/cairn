@@ -45,7 +45,27 @@ pub(crate) fn emit_job_event(
     let content = match event {
         JobEvent::Started => format!("{} started working", label),
         JobEvent::Completed => format!("{} finished successfully", label),
-        JobEvent::Failed => format!("{} failed", label),
+        JobEvent::Failed => {
+            let job_id = job_id.to_string();
+            let run_id = run_id.map(str::to_owned);
+            let db = db.clone();
+            let cause = run_db_blocking(move || async move {
+                Ok(
+                    crate::execution::delegation::runtime::recorded_terminal_retry_notice(
+                        &db,
+                        &job_id,
+                        run_id.as_deref(),
+                    )
+                    .await,
+                )
+            })
+            .ok()
+            .flatten();
+            match cause {
+                Some(cause) => format!("{label} failed. {cause}"),
+                None => format!("{label} failed"),
+            }
+        }
         JobEvent::Blocked { reason } => match reason {
             Some(reason) => format!("{label} is blocked: {reason}"),
             None => format!("{label} is blocked waiting for approval"),

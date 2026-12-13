@@ -103,6 +103,7 @@ struct State {
     egress: Vec<String>,
     counter: usize,
     reject_auth: bool,
+    websocket_overload: bool,
 }
 
 pub struct FakeResponses {
@@ -159,6 +160,10 @@ impl FakeResponses {
     /// ChatGPT backend's 401 for an expired token.
     pub fn reject_auth(&self) {
         self.state.lock().unwrap().reject_auth = true;
+    }
+
+    pub fn overload_websocket_upgrades(&self) {
+        self.state.lock().unwrap().websocket_overload = true;
     }
 
     pub fn served(&self) -> Vec<Served> {
@@ -225,6 +230,7 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
     let method = parts.next().unwrap_or_default().to_string();
     let target = parts.next().unwrap_or_default().to_string();
     let mut content_length = 0usize;
+    let mut websocket_upgrade = false;
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header)? == 0 || header == "\r\n" || header == "\n" {
@@ -233,6 +239,8 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
         if let Some((name, value)) = header.split_once(':') {
             if name.trim().eq_ignore_ascii_case("content-length") {
                 content_length = value.trim().parse().unwrap_or(0);
+            } else if name.trim().eq_ignore_ascii_case("upgrade") {
+                websocket_upgrade = value.trim().eq_ignore_ascii_case("websocket");
             }
         }
     }
@@ -262,6 +270,21 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
             "Unauthorized",
             r#"{"error":{"message":"Your authentication token has expired. Please try signing in again.","type":"invalid_request_error","code":"token_expired"}}"#,
         );
+    }
+    // Reject the upgrade with the same HTTP advice Codex handles on its
+    // WebSocket path. No successful handshake or WebSocket framing is needed.
+    if method == "GET"
+        && target.trim_end_matches('/').ends_with("/responses")
+        && websocket_upgrade
+        && state.lock().unwrap().websocket_overload
+    {
+        let body = r#"{"error":{"code":"server_is_overloaded","message":"contract overload"}}"#;
+        write!(
+            stream,
+            "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 350\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len(),
+        )?;
+        return stream.flush();
     }
     if method != "POST" || !target.trim_end_matches('/').ends_with("/responses") {
         return respond(

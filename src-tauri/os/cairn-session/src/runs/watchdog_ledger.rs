@@ -216,6 +216,31 @@ pub struct WatchdogIdentity {
     pub generation: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchdogRetryCategory {
+    ServerOverloaded,
+    Unknown,
+}
+
+impl WatchdogRetryCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ServerOverloaded => "server_overloaded",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchdogRetryExpiry {
+    Overload,
+    Unclassified,
+    HourCap,
+}
+
+pub const CODEX_RETRY_WAIT_SECS: u64 = 600;
+pub const CODEX_RETRY_CAP_SECS: u64 = 3600;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchdogLease {
     pub identity: WatchdogIdentity,
@@ -228,6 +253,8 @@ pub struct WatchdogLease {
     pub updated_at: i64,
     pub state: WatchdogLeaseState,
     pub terminal_reason: Option<String>,
+    retry_category: Option<String>,
+    retry_cap_at: Option<i64>,
     pub successor_run_id: Option<String>,
     pub successor_turn_id: Option<String>,
 }
@@ -267,9 +294,27 @@ pub struct WatchdogLifecycle {
     pub created_at: i64,
 }
 
+impl WatchdogLease {
+    pub fn retry_category(&self) -> Option<&str> {
+        self.retry_category.as_deref()
+    }
+
+    pub fn retry_expiry(&self) -> Option<WatchdogRetryExpiry> {
+        let category = self.retry_category.as_deref()?;
+        if self.retry_cap_at == Some(self.phase_deadline_at) {
+            Some(WatchdogRetryExpiry::HourCap)
+        } else if category == WatchdogRetryCategory::ServerOverloaded.as_str() {
+            Some(WatchdogRetryExpiry::Overload)
+        } else {
+            Some(WatchdogRetryExpiry::Unclassified)
+        }
+    }
+}
+
 const LEASE_COLUMNS: &str = "run_id, session_id, provider_turn_id, generation, runner_boot_id,
 phase, phase_deadline_at, last_provider_progress_at, last_worker_heartbeat_at,
-armed_at, updated_at, state, terminal_reason, successor_run_id, successor_turn_id";
+armed_at, updated_at, state, terminal_reason, successor_run_id, successor_turn_id,
+retry_category, retry_cap_at";
 
 fn lease_from_row(row: &Row) -> DbResult<WatchdogLease> {
     Ok(WatchdogLease {
@@ -290,6 +335,8 @@ fn lease_from_row(row: &Row) -> DbResult<WatchdogLease> {
         terminal_reason: row.opt_text(12)?,
         successor_run_id: row.opt_text(13)?,
         successor_turn_id: row.opt_text(14)?,
+        retry_category: row.opt_text(15)?,
+        retry_cap_at: row.opt_i64(16)?,
     })
 }
 
@@ -360,6 +407,10 @@ pub async fn arm_watchdog(
                    updated_at = excluded.updated_at,
                    state = 'active',
                    terminal_reason = NULL,
+                   retry_category = NULL,
+                   retry_cap_at = NULL,
+                   retry_cairn_turn_id = NULL,
+                   retry_ingress_sequence = 0,
                    successor_run_id = NULL,
                    successor_turn_id = NULL
                  WHERE codex_watchdog_leases.state IN
@@ -417,6 +468,71 @@ pub async fn heartbeat_watchdog(
     .await
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WatchdogRetryRenewal {
+    pub category: WatchdogRetryCategory,
+    pub ingress_sequence: i64,
+    pub received_at: i64,
+    pub deadline_at: i64,
+    pub cap_at: i64,
+    pub phase: WatchdogPhase,
+}
+
+pub(crate) async fn renew_watchdog_retry(
+    db: &LocalDb,
+    identity: &WatchdogIdentity,
+    cairn_turn_id: &str,
+    retry: WatchdogRetryRenewal,
+) -> DbResult<bool> {
+    db.execute(
+        "UPDATE codex_watchdog_leases SET phase = ?1, phase_deadline_at = ?2,
+           last_provider_progress_at = ?3, updated_at = ?3, retry_category = ?4,
+           retry_cap_at = ?5, retry_ingress_sequence = ?6, retry_cairn_turn_id = ?11
+         WHERE run_id = ?7 AND session_id = ?8 AND provider_turn_id = ?9
+           AND generation = ?10 AND state = 'active' AND retry_ingress_sequence < ?6
+           AND (retry_cairn_turn_id IS NULL OR retry_cairn_turn_id = ?11)",
+        params![
+            retry.phase.as_str(),
+            retry.deadline_at,
+            retry.received_at,
+            retry.category.as_str(),
+            retry.cap_at,
+            retry.ingress_sequence,
+            identity.run_id.as_str(),
+            identity.session_id.as_str(),
+            identity.provider_turn_id.as_str(),
+            identity.generation.as_str(),
+            cairn_turn_id,
+        ],
+    )
+    .await
+    .map(|changed| changed == 1)
+}
+
+pub(crate) async fn update_watchdog_retry_phase(
+    db: &LocalDb,
+    identity: &WatchdogIdentity,
+    phase: WatchdogPhase,
+    deadline_at: i64,
+) -> DbResult<bool> {
+    db.execute(
+        "UPDATE codex_watchdog_leases SET phase = ?1
+         WHERE run_id = ?2 AND session_id = ?3 AND provider_turn_id = ?4
+           AND generation = ?5 AND phase_deadline_at = ?6 AND state = 'active'
+           AND retry_category IS NOT NULL",
+        params![
+            phase.as_str(),
+            identity.run_id.as_str(),
+            identity.session_id.as_str(),
+            identity.provider_turn_id.as_str(),
+            identity.generation.as_str(),
+            deadline_at
+        ],
+    )
+    .await
+    .map(|changed| changed == 1)
+}
+
 pub async fn refresh_watchdog_progress(
     db: &LocalDb,
     identity: &WatchdogIdentity,
@@ -425,12 +541,45 @@ pub async fn refresh_watchdog_progress(
     provider_progress_at: i64,
     updated_at: i64,
 ) -> DbResult<bool> {
+    write_watchdog_progress(
+        db,
+        identity,
+        phase,
+        deadline_at,
+        provider_progress_at,
+        updated_at,
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn end_watchdog_retry(
+    db: &LocalDb,
+    identity: &WatchdogIdentity,
+    phase: WatchdogPhase,
+    deadline_at: i64,
+    now: i64,
+) -> DbResult<bool> {
+    write_watchdog_progress(db, identity, phase, deadline_at, now, now, true).await
+}
+
+async fn write_watchdog_progress(
+    db: &LocalDb,
+    identity: &WatchdogIdentity,
+    phase: WatchdogPhase,
+    deadline_at: i64,
+    provider_progress_at: i64,
+    updated_at: i64,
+    end_retry: bool,
+) -> DbResult<bool> {
     let identity = identity.clone();
     db.execute(
         "UPDATE codex_watchdog_leases
-         SET phase = ?1, phase_deadline_at = ?2, last_provider_progress_at = ?3, updated_at = ?4
+         SET phase = ?1, phase_deadline_at = ?2, last_provider_progress_at = ?3, updated_at = ?4,
+             retry_category = NULL, retry_cap_at = NULL, retry_cairn_turn_id = NULL
          WHERE run_id = ?5 AND session_id = ?6 AND provider_turn_id = ?7
-           AND generation = ?8 AND state = 'active'",
+           AND generation = ?8 AND state = 'active'
+           AND (?9 OR retry_category IS NULL)",
         params![
             phase.as_str(),
             deadline_at,
@@ -439,7 +588,8 @@ pub async fn refresh_watchdog_progress(
             identity.run_id,
             identity.session_id,
             identity.provider_turn_id,
-            identity.generation
+            identity.generation,
+            end_retry
         ],
     )
     .await
@@ -550,16 +700,31 @@ pub async fn expire_watchdog(
     identity: &WatchdogIdentity,
     now: i64,
 ) -> DbResult<bool> {
-    cas_update(
-        db,
-        identity,
+    expire_watchdog_at_deadline(db, identity, now, None).await
+}
+
+pub(crate) async fn expire_watchdog_at_deadline(
+    db: &LocalDb,
+    identity: &WatchdogIdentity,
+    now: i64,
+    observed_deadline: Option<i64>,
+) -> DbResult<bool> {
+    db.execute(
         "UPDATE codex_watchdog_leases SET state = 'expired', updated_at = ?1
          WHERE run_id = ?2 AND session_id = ?3 AND provider_turn_id = ?4
-           AND generation = ?5 AND state = 'active' AND phase_deadline_at <= ?1",
-        now,
-        None,
+           AND generation = ?5 AND state = 'active' AND phase_deadline_at <= ?1
+           AND (?6 IS NULL OR phase_deadline_at = ?6)",
+        params![
+            now,
+            identity.run_id.as_str(),
+            identity.session_id.as_str(),
+            identity.provider_turn_id.as_str(),
+            identity.generation.as_str(),
+            observed_deadline
+        ],
     )
     .await
+    .map(|changed| changed == 1)
 }
 
 pub async fn claim_watchdog_recovery(
@@ -567,18 +732,33 @@ pub async fn claim_watchdog_recovery(
     identity: &WatchdogIdentity,
     now: i64,
 ) -> DbResult<bool> {
-    cas_update(
-        db,
-        identity,
+    claim_watchdog_recovery_at_deadline(db, identity, now, None).await
+}
+
+pub async fn claim_watchdog_recovery_at_deadline(
+    db: &LocalDb,
+    identity: &WatchdogIdentity,
+    now: i64,
+    observed_deadline: Option<i64>,
+) -> DbResult<bool> {
+    db.execute(
         "UPDATE codex_watchdog_leases SET state = 'recovery_claimed', updated_at = ?1
          WHERE run_id = ?2 AND session_id = ?3 AND provider_turn_id = ?4
            AND generation = ?5 AND phase_deadline_at <= ?1
+           AND (?6 IS NULL OR phase_deadline_at = ?6)
            AND (state IN ('active', 'expired')
                 OR (state = 'recovery_claimed' AND updated_at <= ?1 - 300))",
-        now,
-        None,
+        params![
+            now,
+            identity.run_id.as_str(),
+            identity.session_id.as_str(),
+            identity.provider_turn_id.as_str(),
+            identity.generation.as_str(),
+            observed_deadline
+        ],
     )
     .await
+    .map(|changed| changed == 1)
 }
 
 pub async fn disarm_watchdog(
@@ -591,7 +771,8 @@ pub async fn disarm_watchdog(
         db,
         identity,
         "UPDATE codex_watchdog_leases
-         SET state = 'disarmed', terminal_reason = ?6, updated_at = ?1
+         SET state = 'disarmed', terminal_reason = ?6, updated_at = ?1,
+             retry_category = NULL, retry_cap_at = NULL, retry_cairn_turn_id = NULL
          WHERE run_id = ?2 AND session_id = ?3 AND provider_turn_id = ?4
            AND generation = ?5 AND state IN ('active', 'expired')",
         now,
@@ -654,7 +835,7 @@ pub async fn finish_watchdog_recovery_conn(
         .execute(
             "UPDATE codex_watchdog_leases
          SET state = ?7, terminal_reason = ?6, successor_run_id = ?8,
-             successor_turn_id = ?9, updated_at = ?1
+             successor_turn_id = ?9, updated_at = ?1, retry_category = NULL, retry_cap_at = NULL, retry_cairn_turn_id = NULL
          WHERE run_id = ?2 AND session_id = ?3 AND provider_turn_id = ?4
            AND generation = ?5 AND state = 'recovery_claimed' AND updated_at = ?10",
             params![
@@ -1379,6 +1560,107 @@ mod tests {
         assert!(claim_watchdog_recovery(&db, &identity, 201).await.unwrap());
 
         assert_eq!(list_open_watchdog_leases(&db).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn codex_retry_renewal_fences_stale_expiry_and_replay() {
+        let db = migrated_db().await;
+        let identity = seed_identity(&db).await;
+        assert!(arm_watchdog(
+            &db,
+            NewWatchdogLease {
+                identity: identity.clone(),
+                runner_boot_id: "boot".into(),
+                phase: WatchdogPhase::ProviderProgress,
+                phase_deadline_at: 400,
+                now: 100,
+            },
+            "armed".into(),
+        )
+        .await
+        .unwrap());
+
+        let retry = WatchdogRetryRenewal {
+            category: WatchdogRetryCategory::ServerOverloaded,
+            ingress_sequence: 12,
+            received_at: 101,
+            deadline_at: 701,
+            cap_at: 3701,
+            phase: WatchdogPhase::ProviderProgress,
+        };
+        let mut stale = identity.clone();
+        stale.generation = "old".into();
+        assert!(!renew_watchdog_retry(&db, &stale, "cairn-turn", retry)
+            .await
+            .unwrap());
+        assert!(renew_watchdog_retry(&db, &identity, "cairn-turn", retry)
+            .await
+            .unwrap());
+        assert!(!renew_watchdog_retry(&db, &identity, "cairn-turn", retry)
+            .await
+            .unwrap());
+        assert!(!expire_watchdog_at_deadline(&db, &identity, 701, Some(400))
+            .await
+            .unwrap());
+        assert!(
+            !claim_watchdog_recovery_at_deadline(&db, &identity, 701, Some(400))
+                .await
+                .unwrap()
+        );
+        assert!(!expire_watchdog_at_deadline(&db, &identity, 700, Some(701))
+            .await
+            .unwrap());
+
+        let lease = get_watchdog_lease(&db, "run", "session", "provider-turn")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!renew_watchdog_retry(
+            &db,
+            &identity,
+            "different-turn",
+            WatchdogRetryRenewal {
+                ingress_sequence: 13,
+                ..retry
+            },
+        )
+        .await
+        .unwrap());
+        assert_eq!(lease.phase_deadline_at, 701);
+        assert_eq!(lease.retry_expiry(), Some(WatchdogRetryExpiry::Overload));
+        assert!(!refresh_watchdog_progress(
+            &db,
+            &identity,
+            WatchdogPhase::ProviderProgress,
+            750,
+            450,
+            450
+        )
+        .await
+        .unwrap());
+        assert!(end_watchdog_retry(
+            &db,
+            &identity,
+            WatchdogPhase::ProviderProgress,
+            750,
+            450
+        )
+        .await
+        .unwrap());
+        assert!(!renew_watchdog_retry(&db, &identity, "cairn-turn", retry)
+            .await
+            .unwrap());
+        let lease = get_watchdog_lease(&db, "run", "session", "provider-turn")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.retry_expiry(), None);
+        assert_eq!(lease.phase_deadline_at, 750);
+        assert!(
+            claim_watchdog_recovery_at_deadline(&db, &identity, 750, Some(750))
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]

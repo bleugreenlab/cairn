@@ -3470,6 +3470,29 @@ fn continue_job_launch_locked(
                 .map_err(|e| e.to_string())
         }
     })?;
+    if cause == WakeCause::System {
+        let retry_terminal = run_db_borrowed(async {
+            owning_db_for_intent
+                .query_opt(
+                    "SELECT t.end_reason, r.exit_reason
+                     FROM jobs j JOIN turns t ON t.id = j.current_turn_id
+                     LEFT JOIN runs r ON r.id = t.run_id WHERE j.id = ?1",
+                    (job_id.to_owned(),),
+                    |row| Ok((row.opt_text(0)?, row.opt_text(1)?)),
+                )
+                .await
+                .map_err(|error| error.to_string())
+        })?
+        .is_some_and(|(turn_reason, run_reason)| {
+            turn_reason.as_deref() == Some("provider_retry_terminal")
+                || run_reason
+                    .as_deref()
+                    .is_some_and(crate::orchestrator::lifecycle::is_codex_retry_terminal_reason)
+        });
+        if retry_terminal {
+            return Err("Codex retries ended; this job requires an explicit continuation.".into());
+        }
+    }
     let unsafe_reseed = matches!(continuation_intent, ContinuationIntent::Normal)
         && super::replacement::provider_continuation_unsafe(&owning_db_for_intent, job_id)?;
     let continuation_intent = if unsafe_reseed {

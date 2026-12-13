@@ -103,7 +103,9 @@ pub use run::{
 pub use session::{Session, SessionStatus};
 
 // Turn types
-pub use turn::{Turn, TurnEndReason, TurnStartReason, TurnState, TurnYieldReason, WakeCause};
+pub use turn::{
+    CodexRetryTerminal, Turn, TurnEndReason, TurnStartReason, TurnState, TurnYieldReason, WakeCause,
+};
 
 // Recipe types
 pub use recipe::{

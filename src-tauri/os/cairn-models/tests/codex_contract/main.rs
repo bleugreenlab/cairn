@@ -105,6 +105,13 @@ probe!(pool_shim_lifetime);
 probe!(pool_agent_cannot_spawn_under_the_server);
 
 #[test]
+fn first_websocket_overload_retry() {
+    pass(cases::first_websocket_overload_retry(
+        &env().websocket_overload(),
+    ));
+}
+
+#[test]
 fn error_notification_will_retry() {
     pass(cases::error_notification_will_retry(&env().retries(1)));
 }

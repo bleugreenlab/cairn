@@ -3,7 +3,7 @@
 
 use crate::agent_process::process::{JobPauseState, ProcessIdentity, ProcessTurnOwner};
 use crate::execution::jobs::GoalReconciliation;
-use crate::models::{RunStatus, TurnEndReason, TurnState};
+use crate::models::{CodexRetryTerminal, RunStatus, TurnEndReason, TurnState};
 use crate::orchestrator::Orchestrator;
 use crate::storage::{run_db_blocking, RowExt};
 
@@ -721,6 +721,59 @@ pub fn record_run_failure_if_active(
     })
 }
 
+/// Record the disposition and its explanation together under job launch authority.
+pub(super) fn record_codex_retry_terminal(
+    orch: &Orchestrator,
+    run_id: &str,
+    turn_id: &str,
+    cause: CodexRetryTerminal,
+) -> Result<bool, String> {
+    let event = super::super::session::turn_error_event(
+        run_id,
+        None,
+        Some(turn_id.to_string()),
+        cause.explanation(),
+    );
+    run_db_blocking(|| async {
+        let db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        db.write(|conn| {
+            let event = event.clone();
+            Box::pin(async move {
+                let changed = conn
+                    .execute(
+                        "UPDATE runs SET exit_reason = ?2, error_message = ?3, updated_at = ?4
+                     WHERE id = ?1 AND status IN ('starting', 'live') AND exit_reason IS NULL",
+                        (
+                            event.run_id.as_str(),
+                            cause.exit_reason(),
+                            cause.explanation(),
+                            event.created_at,
+                        ),
+                    )
+                    .await?;
+                if changed == 1 {
+                    crate::transcripts::stream_store::insert_event_conn(conn, &event).await?;
+                    return Ok(true);
+                }
+                // A host may have died after recording the cut and before
+                // closing transport. Reclaim it without appending another line.
+                let mut existing = conn
+                    .query(
+                        "SELECT 1 FROM runs WHERE id = ?1 AND exit_reason = ?2
+                       AND status IN ('starting', 'live')",
+                        (event.run_id.as_str(), cause.exit_reason()),
+                    )
+                    .await?;
+                Ok(existing.next().await?.is_some())
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())
+    })
+}
+
 /// Keep `cause` as the reason a still-active run is failing, before anything
 /// settles on its failure. The cause is made safe first
 /// ([`crate::security::sanitize::failure_cause`]): it reaches another agent's
@@ -793,6 +846,18 @@ pub(crate) fn finalize_killed_run(
     ) {
         log::error!("Failed to finalize run {run_id}: {error}");
     }
+}
+
+pub(super) fn finalize_codex_retry_cut(orch: &Orchestrator, run_id: &str) -> Result<(), String> {
+    finalize_run_inner(
+        orch,
+        run_id,
+        RunStatus::Crashed,
+        FinalizeEffects::Ordinary,
+        Some(TurnEndReason::ProviderRetryTerminal),
+        None,
+        None,
+    )
 }
 
 /// Which of finalization's side effects a terminal run gets.
@@ -904,6 +969,7 @@ pub fn finalize_owned_completion(
     {
         return false;
     }
+    let retry_terminal = reason.and_then(CodexRetryTerminal::from_exit_reason);
     let result = (|| -> Result<_, String> {
         let mut changes = Vec::new();
         let mut process_loss_reason = None;
@@ -930,19 +996,30 @@ pub fn finalize_owned_completion(
                 )?);
             }
         }
-        if let Some(reason) = reason {
-            set_exit_reason(orch, run_id, reason)?;
-        }
-        // Ownership is still fenced and the run still active. Keep the cause
-        // before terminal persistence and any notification can resume its parent.
-        if status == RunStatus::Crashed {
-            if let Some(cause) = cause {
-                record_run_cause_if_active(orch, run_id, cause);
+        if let Some(retry_terminal) = retry_terminal {
+            let turn_id = owner
+                .ok_or_else(|| "Terminal retry has no turn owner".to_string())?
+                .turn_id();
+            if !record_codex_retry_terminal(orch, run_id, turn_id, retry_terminal)? {
+                return Err(format!(
+                    "Run {run_id} no longer accepts terminal retry settlement"
+                ));
+            }
+        } else {
+            if let Some(reason) = reason {
+                set_exit_reason(orch, run_id, reason)?;
+            }
+            // Keep the cause before terminal persistence can resume the parent.
+            if status == RunStatus::Crashed {
+                if let Some(cause) = cause {
+                    record_run_cause_if_active(orch, run_id, cause);
+                }
             }
         }
-        let change = settle_finalized_run(orch, run_id, status.clone())?;
-        changes.push(change);
-        // The run is durably terminal; release only its accepted occupancy, not
+        if retry_terminal.is_none() || terminal_claim.is_none() {
+            changes.push(settle_finalized_run(orch, run_id, status.clone())?);
+        }
+        // Release only its accepted occupancy, not
         // the success effects of a warm turn end. A one-shot startup may already
         // be idle, in which case the untracked compare-release is a no-op.
         if let Some(owner) = owner {
@@ -994,14 +1071,18 @@ pub fn finalize_owned_completion(
                         orch,
                         owner.turn_id(),
                         TurnState::Failed,
-                        None,
+                        retry_terminal.map(|_| TurnEndReason::ProviderRetryTerminal),
                         FailureOwner::Operator,
                     )?
                 } else {
                     settle_turn_interruption(
                         orch,
                         owner.turn_id(),
-                        Some(TurnEndReason::ProviderFailure),
+                        Some(if retry_terminal.is_some() {
+                            TurnEndReason::ProviderRetryTerminal
+                        } else {
+                            TurnEndReason::ProviderFailure
+                        }),
                         FailureOwner::Operator,
                     )?
                 };
@@ -1013,8 +1094,27 @@ pub fn finalize_owned_completion(
         // already-terminal run. Retry against the same fixed turn, never a head.
         if let Err(error) = settle().or_else(|_| settle()) {
             log::error!("Cannot settle claimed terminal turn for {run_id}: {error}");
+            if retry_terminal.is_some() {
+                return false;
+            }
+        }
+        if retry_terminal.is_some() {
+            // If the host stops during settlement, keep the run eligible for
+            // the boot sweep until its turn disposition is durable.
+            match settle_finalized_run(orch, run_id, status.clone()) {
+                Ok(change) => changes.push(change),
+                Err(error) => {
+                    log::error!("Cannot close terminal retry run {run_id}: {error}");
+                    return false;
+                }
+            }
         }
         drop(terminal_claim.take());
+    }
+    if retry_terminal.is_some() {
+        // End native continuation without discarding the stored session or its
+        // provider thread ID, so an explicit continuation can resume it.
+        release_and_stop_process(orch, run_id);
     }
     let claim = TerminalCompletionClaim {
         turn_id: owner.map(|owner| owner.turn_id().to_string()),
@@ -1146,6 +1246,14 @@ fn finalize_run_inner(
     if !claimed && orch.has_terminal_completion_claim(run_id) {
         return Ok(());
     }
+    let retry_terminal = run_exit_reason(orch, run_id)
+        .as_deref()
+        .and_then(CodexRetryTerminal::from_exit_reason);
+    let status = if retry_terminal.is_some() {
+        RunStatus::Crashed
+    } else {
+        status
+    };
     let mut generic_claim = None;
     let mut generic_changes = Vec::new();
 
@@ -1255,6 +1363,25 @@ fn finalize_run_inner(
             ) || effects == FinalizeEffects::OperatorCompact
             {
                 Ok(None)
+            } else if retry_terminal.is_some() {
+                if run_fails_terminally(orch, run_id) || turn_state == "pending" {
+                    settle_turn_outcome(
+                        orch,
+                        turn_id,
+                        TurnState::Failed,
+                        Some(TurnEndReason::ProviderRetryTerminal),
+                        FailureOwner::Operator,
+                    )
+                    .map(Some)
+                } else {
+                    settle_turn_interruption(
+                        orch,
+                        turn_id,
+                        Some(TurnEndReason::ProviderRetryTerminal),
+                        FailureOwner::Operator,
+                    )
+                    .map(Some)
+                }
             } else if let (Some(reason), "running") = (cut_off.as_ref(), turn_state.as_str()) {
                 settle_turn_interruption(
                     orch,
@@ -1338,8 +1465,12 @@ fn finalize_run_inner(
         try_resume_delegated_parent(orch, run_id);
         // Likewise flush any direct still queued against the run, so a parent
         // isn't left unaware of a stuck child (CAIRN-1297).
-        if let Err(error) = crate::messages::delivery::flush_pending_directs_on_idle(orch, run_id) {
-            log::warn!("already-finalized queued delivery flush failed: {error}");
+        if retry_terminal.is_none() {
+            if let Err(error) =
+                crate::messages::delivery::flush_pending_directs_on_idle(orch, run_id)
+            {
+                log::warn!("already-finalized queued delivery flush failed: {error}");
+            }
         }
         return first_error.map_or(Ok(()), Err);
     }
@@ -1357,6 +1488,9 @@ fn finalize_run_inner(
     drop(guard.take());
     for change in generic_changes {
         let _ = orch.services.emitter.emit("db-change", change);
+    }
+    if !claimed && retry_terminal.is_some() {
+        super::super::session::publish_turn_error_event(orch, run_id, None);
     }
     // A prepared replacement run that ended without starting can no longer
     // adopt the Claude process held for it.
@@ -1450,10 +1584,12 @@ fn finalize_run_inner(
             // Run-terminal idle: flush any directs/side-channel notices still
             // pending for this run so a queued child-attention update is not
             // stranded when the run never takes another turn (CAIRN-1297).
-            if let Err(error) =
-                crate::messages::delivery::flush_pending_directs_on_idle(orch, run_id)
-            {
-                log::warn!("run-terminal queued delivery flush failed: {error}");
+            if retry_terminal.is_none() {
+                if let Err(error) =
+                    crate::messages::delivery::flush_pending_directs_on_idle(orch, run_id)
+                {
+                    log::warn!("run-terminal queued delivery flush failed: {error}");
+                }
             }
         }
     } else if let Some(ref job_id) = job_id {
@@ -1491,7 +1627,7 @@ fn finalize_run_inner(
 
     // Crash observability, and the decision to self-heal a native resume the
     // backend reported unresolvable.
-    let reseed_fallback = if status == RunStatus::Crashed {
+    let reseed_fallback = if status == RunStatus::Crashed && retry_terminal.is_none() {
         handle_session_crash(orch, run_id)
     } else {
         None

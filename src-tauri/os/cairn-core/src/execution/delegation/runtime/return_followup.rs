@@ -88,6 +88,8 @@ pub struct WorkTurn {
     pub(crate) state: String,
     /// The turn, or the run it ran on, was stopped by the operator.
     pub(crate) user_stopped: bool,
+    /// The provider retry was settled without an automatic successor.
+    retry_terminal: bool,
     pub(crate) created_at: i64,
     pub(crate) sequence: i64,
     /// Cut off mid-work by the watchdog or the provider rather than ended by
@@ -101,7 +103,7 @@ impl WorkTurn {
     /// not, and owes nothing yet.
     pub(crate) fn ended_owing_output(&self) -> bool {
         let ended = self.state == "complete" || (self.state == "interrupted" && self.truncated);
-        ended && !self.user_stopped
+        ended && !self.user_stopped && !self.retry_terminal
     }
 }
 
@@ -114,7 +116,7 @@ pub async fn latest_work_turn(
             "SELECT t.id, t.state,
                     COALESCE(t.end_reason, '') = 'user_stop'
                       OR COALESCE(r.exit_reason, '') = 'user_stop',
-                    t.created_at, t.sequence, t.end_reason
+                    t.created_at, t.sequence, t.end_reason, r.exit_reason
              FROM turns t LEFT JOIN runs r ON r.id = t.run_id
              WHERE t.job_id = ?1
              ORDER BY t.created_at DESC, t.sequence DESC
@@ -125,16 +127,19 @@ pub async fn latest_work_turn(
     let Some(row) = rows.next().await? else {
         return Ok(None);
     };
+    let end_reason = row.opt_text(5)?.and_then(|reason| reason.parse().ok());
     Ok(Some(WorkTurn {
         id: row.text(0)?,
         state: row.text(1)?,
         user_stopped: row.i64(2)? != 0,
+        retry_terminal: end_reason == Some(crate::models::TurnEndReason::ProviderRetryTerminal)
+            || row
+                .opt_text(6)?
+                .as_deref()
+                .is_some_and(crate::orchestrator::lifecycle::is_codex_retry_terminal_reason),
         created_at: row.i64(3)?,
         sequence: row.i64(4)?,
-        truncated: row
-            .opt_text(5)?
-            .and_then(|reason| reason.parse::<crate::models::TurnEndReason>().ok())
-            .is_some_and(|reason| reason.truncates_work()),
+        truncated: end_reason.is_some_and(|reason| reason.truncates_work()),
     }))
 }
 
@@ -340,6 +345,7 @@ mod tests {
             created_at: 100,
             sequence: 9,
             truncated: false,
+            retry_terminal: false,
         };
         let key = reprompt_idempotency_key("task");
         let seen = || system_direct_seen_by(&conn, "task", &key, &latest);

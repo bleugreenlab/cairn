@@ -643,6 +643,7 @@ pub struct ContractEnv {
     broken: Option<Surface>,
     retries: u32,
     chatgpt_provider: bool,
+    websocket_overload: bool,
     servers: Mutex<Vec<Server>>,
 }
 
@@ -709,6 +710,7 @@ impl ContractEnv {
             broken: None,
             retries: 0,
             chatgpt_provider: false,
+            websocket_overload: false,
             servers: Mutex::new(Vec::new()),
         })
     }
@@ -733,6 +735,12 @@ impl ContractEnv {
     pub fn chatgpt_provider(mut self) -> Self {
         self.chatgpt_provider = true;
         self.fake.reject_auth();
+        self
+    }
+
+    pub fn websocket_overload(mut self) -> Self {
+        self.websocket_overload = true;
+        self.fake.overload_websocket_upgrades();
         self
     }
 
@@ -806,10 +814,15 @@ impl ContractEnv {
                 } else {
                     format!("env_key = \"{PROVIDER_KEY_ENV}\"\n")
                 };
+                let (websocket, stream_retries) = if self.websocket_overload {
+                    ("supports_websockets = true\n", 5)
+                } else {
+                    ("", retries)
+                };
                 (
                     "model_provider = \"contract\"\n".to_string(),
                     format!(
-                        "\n[model_providers.contract]\nname = \"contract\"\nbase_url = \"{base}\"\nwire_api = \"responses\"\n{auth}request_max_retries = {retries}\nstream_max_retries = {retries}\nstream_idle_timeout_ms = 60000\n"
+                        "\n[model_providers.contract]\nname = \"contract\"\nbase_url = \"{base}\"\nwire_api = \"responses\"\n{auth}{websocket}request_max_retries = {retries}\nstream_max_retries = {stream_retries}\nstream_idle_timeout_ms = 60000\n"
                     ),
                 )
             }),

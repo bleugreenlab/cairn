@@ -193,6 +193,8 @@ pub enum TurnEndReason {
     /// `review_ended`) with no interrupt Cairn had asked for. The turn was cut
     /// off; nothing continues it automatically. Not a failure.
     ProviderInterrupt,
+    /// A terminal provider retry failure. Standing jobs rest until explicitly continued.
+    ProviderRetryTerminal,
 }
 
 impl TurnEndReason {
@@ -202,7 +204,10 @@ impl TurnEndReason {
     pub fn truncates_work(&self) -> bool {
         matches!(
             self,
-            Self::WatchdogRecovery | Self::RunnerOutageRecovery | Self::ProviderInterrupt
+            Self::WatchdogRecovery
+                | Self::RunnerOutageRecovery
+                | Self::ProviderInterrupt
+                | Self::ProviderRetryTerminal
         )
     }
 
@@ -242,6 +247,7 @@ impl std::fmt::Display for TurnEndReason {
             TurnEndReason::WatchdogRecovery => write!(f, "watchdog_recovery"),
             TurnEndReason::RunnerOutageRecovery => write!(f, "runner_outage_recovery"),
             TurnEndReason::ProviderInterrupt => write!(f, "provider_interrupt"),
+            TurnEndReason::ProviderRetryTerminal => write!(f, "provider_retry_terminal"),
         }
     }
 }
@@ -269,7 +275,47 @@ impl std::str::FromStr for TurnEndReason {
             "watchdog_recovery" => Ok(TurnEndReason::WatchdogRecovery),
             "runner_outage_recovery" => Ok(TurnEndReason::RunnerOutageRecovery),
             "provider_interrupt" => Ok(TurnEndReason::ProviderInterrupt),
+            "provider_retry_terminal" => Ok(TurnEndReason::ProviderRetryTerminal),
             _ => Err(format!("Unknown turn end reason: {}", s)),
+        }
+    }
+}
+
+/// Durable Codex retry settlements, stored in the run's exit reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodexRetryTerminal {
+    ServerOverloaded,
+    OverloadExpired,
+    RetryExpired,
+    HourCap,
+}
+
+impl CodexRetryTerminal {
+    pub fn from_exit_reason(reason: &str) -> Option<Self> {
+        match reason {
+            "codex_server_overloaded" => Some(Self::ServerOverloaded),
+            "codex_overload_retry_expired" => Some(Self::OverloadExpired),
+            "codex_retry_expired" => Some(Self::RetryExpired),
+            "codex_retry_cap_reached" => Some(Self::HourCap),
+            _ => None,
+        }
+    }
+
+    pub fn exit_reason(self) -> &'static str {
+        match self {
+            Self::ServerOverloaded => "codex_server_overloaded",
+            Self::OverloadExpired => "codex_overload_retry_expired",
+            Self::RetryExpired => "codex_retry_expired",
+            Self::HourCap => "codex_retry_cap_reached",
+        }
+    }
+
+    pub fn explanation(self) -> &'static str {
+        match self {
+            Self::ServerOverloaded => "OpenAI remained overloaded after Codex's retries. Cairn did not restart automatically; try again when the provider recovers.",
+            Self::OverloadExpired => "Codex did not respond after announcing an overload retry. Cairn did not restart automatically; try again when the provider recovers.",
+            Self::RetryExpired => "Codex did not respond after announcing a retry. Cairn did not restart automatically; try again when the provider responds.",
+            Self::HourCap => "Cairn stopped waiting for Codex retries after the allowed hour. It did not restart automatically; try again when the provider responds.",
         }
     }
 }

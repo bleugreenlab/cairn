@@ -10,6 +10,8 @@ use cairn_models::turn::{SuspendKind, TurnExit};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionTurnOutcome {
     Completed,
+    /// Positive terminal evidence of server overload, not a retry notice.
+    ServerOverloaded,
     /// The provider stopped the turn before it finished.
     Interrupted(ProviderInterruption),
     /// Preserve the provider status for the host's diagnostic event.

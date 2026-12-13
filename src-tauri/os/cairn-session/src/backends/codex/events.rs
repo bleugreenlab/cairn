@@ -370,6 +370,57 @@ pub fn terminal_tool_called_for_run(host: &CodexRuntime, run_id: &str) -> bool {
         .unwrap_or(false)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn store_codex_retry_event(
+    host: &CodexRuntime,
+    owner: &crate::agent_process::process::ProcessTurnOwner,
+    session_id: Option<&str>,
+    event_id: &str,
+    provider_turn_id: &str,
+    category: crate::runs::watchdog_ledger::WatchdogRetryCategory,
+    deadline_at: i64,
+) {
+    use crate::runs::watchdog_ledger::WatchdogRetryCategory;
+    if owner.accounting_only() || !host.process_state.is_turn_owner_current(owner) {
+        return;
+    }
+    let content = match category {
+        WatchdogRetryCategory::ServerOverloaded => "OpenAI is overloaded; Codex is retrying",
+        WatchdogRetryCategory::Unknown => "Codex is retrying",
+    };
+    let event = TranscriptEvent {
+        event_type: "system:message".into(),
+        session_id: session_id.map(str::to_owned),
+        parent_tool_use_id: None,
+        content: Some(content.into()),
+        thinking: None,
+        tool_name: None,
+        tool_input: None,
+        tool_uses: None,
+        tool_use_id: None,
+        tool_result: None,
+        is_error: false,
+        thinking_ms: None,
+        queued_message_id: None,
+        raw: Some(json!({
+            "kind": "codex_provider_retry",
+            "sender_name": "system",
+            "category": category.as_str(),
+            "providerTurnId": provider_turn_id,
+            "deadlineAt": deadline_at,
+        })),
+    };
+    store_event_with_id_for_turn(
+        host,
+        owner.run_id(),
+        session_id,
+        event_id,
+        &event,
+        TokenCounts::default(),
+        Some(Some(owner.turn_id())),
+    );
+}
+
 pub fn build_codex_compaction_event(raw: Value) -> TranscriptEvent {
     TranscriptEvent {
         event_type: "system:compact_boundary".to_string(),

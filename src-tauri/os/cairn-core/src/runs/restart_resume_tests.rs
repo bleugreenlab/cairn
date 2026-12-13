@@ -1981,6 +1981,7 @@ async fn truncated_heads_are_not_selected_for_a_boot_resume() {
     let heads = [
         ("j-provider", "t-provider", "provider_interrupt"),
         ("j-watchdog", "t-watchdog", "watchdog_recovery"),
+        ("j-retry", "t-retry", "provider_retry_terminal"),
         ("j-restart", "t-restart", "host_restart"),
     ];
     for (number, (job, turn, end_reason)) in (1..).zip(heads) {
@@ -2030,6 +2031,47 @@ async fn truncated_heads_are_not_selected_for_a_boot_resume() {
         "only the restart casualty is resumed at boot"
     );
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn boot_finishes_a_retry_cut_recorded_before_the_process_exited() {
+    let (orch, db, _prompts, _backend) = host("restart-resume-retry-cut").await;
+    seed_node_job(&db, "j-retry", 1, "active").await;
+    seed_turn(
+        &db,
+        "t-retry",
+        "j-retry",
+        Some("r-j-retry"),
+        1,
+        "running",
+        "initial",
+        None,
+    )
+    .await;
+    db.execute(
+        "UPDATE runs SET exit_reason = 'codex_overload_retry_expired',
+             error_message = 'retry cut' WHERE id = 'r-j-retry'",
+        (),
+    )
+    .await
+    .unwrap();
+
+    reconcile(&orch).await;
+    assert_eq!(
+        settlement(&db, "t-retry").await,
+        "interrupted/provider_retry_terminal"
+    );
+    assert_eq!(
+        text(
+            &db,
+            "SELECT status || '/' || exit_reason || '/' || error_message FROM runs WHERE id = ?1",
+            "r-j-retry",
+        )
+        .await
+        .as_deref(),
+        Some("crashed/codex_overload_retry_expired/retry cut"),
+    );
+    assert_eq!(resume(&orch).await.selected, 0);
+}
+
 /// A resume that fails (here: the job's agent cannot be resolved, so the launch
 /// is refused after its turn was minted) settles the job wants-to-run, and is
 /// tried again only once its retry interval has run, each attempt on the

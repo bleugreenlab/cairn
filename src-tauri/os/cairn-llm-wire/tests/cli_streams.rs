@@ -4,7 +4,7 @@
 
 use cairn_llm_wire::claude_stream::{self, ClaudeEvent, StreamEventInner, StreamEvidence, Usage};
 use cairn_llm_wire::codex_app_server::{
-    context_usage, CodexTurnUsageAccumulator, Notification, ProviderTurnStatus,
+    context_usage, CodexErrorInfo, CodexTurnUsageAccumulator, Notification, ProviderTurnStatus,
 };
 use serde_json::Value;
 
@@ -153,6 +153,7 @@ fn a_recorded_codex_turn_classifies_in_order_and_ends_exactly_once() {
         Some(&Notification::TurnCompleted {
             turn_id: Some("turn-1"),
             status: ProviderTurnStatus::Completed,
+            error_info: None,
         })
     );
 
@@ -182,4 +183,37 @@ fn a_recorded_codex_turn_classifies_in_order_and_ends_exactly_once() {
     let context = latest_context.expect("context usage");
     assert_eq!(context.used_tokens, 70);
     assert_eq!(context.context_window, Some(258_400));
+}
+
+#[test]
+fn codex_overload_is_typed_on_retry_and_terminal_notifications() {
+    let messages: Vec<Value> = include_str!("fixtures/codex_overload.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("fixture line is JSON"))
+        .collect();
+    let [retry, error, completed] = messages.as_slice() else {
+        panic!("expected retry, terminal error and failed turn");
+    };
+    for (msg, retrying) in [(retry, true), (error, false)] {
+        let parsed = Notification::parse(msg);
+        assert!(matches!(
+            parsed,
+            Notification::Error {
+                thread_id: Some("thread-overload"),
+                turn_id: Some("turn-overload"),
+                error_info: Some(CodexErrorInfo::ServerOverloaded),
+                will_retry,
+                ..
+            } if will_retry == retrying
+        ));
+        assert_eq!(parsed.ends_turn(), !retrying);
+    }
+    assert!(matches!(
+        Notification::parse(completed),
+        Notification::TurnCompleted {
+            turn_id: Some("turn-overload"),
+            status,
+            error_info: Some(CodexErrorInfo::ServerOverloaded),
+        } if status.is_failed()
+    ));
 }

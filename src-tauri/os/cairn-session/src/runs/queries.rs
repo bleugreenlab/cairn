@@ -15,7 +15,7 @@ use cairn_db::storage::message_replacements::{
 };
 use cairn_db::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_db::turso::{params, Row, Value};
-use cairn_domain::{Event, Prompt, Run, RunStatus};
+use cairn_domain::{CodexRetryTerminal, Event, Prompt, Run, RunStatus, TurnEndReason};
 use cairn_models::continuation::tool_call_summary;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -2995,6 +2995,11 @@ pub async fn settle_stale_run(
     settlement: StaleRunSettlement,
     now: i64,
 ) -> DbResult<Option<Vec<SettledTurn>>> {
+    let recorded_reason = codex_retry_terminal_for_run(conn, run_id).await?;
+    let exit_reason = match recorded_reason {
+        Some(reason) => reason.exit_reason(),
+        None => exit_reason,
+    };
     let updated = conn
         .execute(
             "UPDATE runs
@@ -3033,6 +3038,22 @@ pub async fn settle_stale_run(
     ))
 }
 
+async fn codex_retry_terminal_for_run(
+    conn: &TrackedConnection,
+    run_id: &str,
+) -> DbResult<Option<CodexRetryTerminal>> {
+    let mut rows = conn
+        .query("SELECT exit_reason FROM runs WHERE id = ?1", (run_id,))
+        .await?;
+    let reason = match rows.next().await? {
+        Some(row) => row.opt_text(0)?,
+        None => None,
+    };
+    Ok(reason
+        .as_deref()
+        .and_then(CodexRetryTerminal::from_exit_reason))
+}
+
 /// Settle work cut off by a host loss, before signalling a provider on orderly
 /// shutdown or while reconciling its stale run on boot. Held calls retain their
 /// wait owner; terminal turns, including an operator Stop, are never rewritten.
@@ -3042,22 +3063,30 @@ pub async fn settle_stranded_turns(
     settlement: StaleRunSettlement,
     now: i64,
 ) -> DbResult<Vec<SettledTurn>> {
+    let retry_terminal = codex_retry_terminal_for_run(conn, run_id).await?.is_some();
     let mut turn_rows = conn
         .query(
-            "SELECT id, state, job_id
-             FROM turns
-             WHERE run_id = ?1
+            "SELECT t.id, t.state, t.job_id,
+                    COALESCE(j.parent_job_id IS NOT NULL OR j.agent_config_id = 'workflow', 0)
+             FROM turns t LEFT JOIN jobs j ON j.id = t.job_id
+             WHERE t.run_id = ?1
                AND state IN ('running', 'pending')",
             params![run_id],
         )
         .await?;
     let mut stranded = Vec::new();
     while let Some(row) = turn_rows.next().await? {
-        stranded.push((row.text(0)?, row.text(1)?, row.opt_text(2)?));
+        stranded.push((
+            row.text(0)?,
+            row.text(1)?,
+            row.opt_text(2)?,
+            row.i64(3)? != 0,
+        ));
     }
 
     let mut settled = Vec::new();
-    for (turn_id, turn_state, job_id) in stranded {
+    let retry_end_reason = TurnEndReason::ProviderRetryTerminal.to_string();
+    for (turn_id, turn_state, job_id, terminal_child) in stranded {
         let settled_as = |turn_id: String, outcome| SettledTurn {
             job_id: job_id.clone(),
             run_id: Some(run_id.to_string()),
@@ -3069,7 +3098,8 @@ pub async fn settle_stranded_turns(
         // resumes it exactly as it resumes a park. Settle it as the park it
         // becomes (yielded for the wait), never as interrupted, or the boot
         // resume would select it too and the turn would resume twice.
-        if settlement == StaleRunSettlement::HostRestart
+        if !retry_terminal
+            && settlement == StaleRunSettlement::HostRestart
             && turn_state == "running"
             && owns_held_call(conn, &turn_id).await?
         {
@@ -3094,12 +3124,10 @@ pub async fn settle_stranded_turns(
             settled.push(settled_as(turn_id, SettledTurnOutcome::YieldedForHeldCall));
             continue;
         }
-        if settlement == StaleRunSettlement::Reaped && turn_state == "running" {
-            // The turn's process is gone and the host is not restarting, so a
-            // `run` call the turn held open has nobody left to answer. Cancel
-            // its row, as a stop would. Nothing else settles it: the call's
-            // drop guard cannot yield a turn that is no longer running, and
-            // the next boot would resume this crashed turn from the row.
+        if (retry_terminal || settlement == StaleRunSettlement::Reaped) && turn_state == "running" {
+            // Reaping and terminal retry settlement do not resume held calls.
+            // Cancel inline rows here: their former socket cannot answer and
+            // a later boot must not use the row to continue this turn.
             let mut cancelled = conn
                 .query(
                     "UPDATE agent_waits
@@ -3126,6 +3154,21 @@ pub async fn settle_stranded_turns(
             }
         }
         let (target_state, end_reason, outcome) = match (settlement, turn_state.as_str()) {
+            (_, state) if retry_terminal => {
+                if terminal_child || state == "pending" {
+                    (
+                        "failed",
+                        Some(retry_end_reason.as_str()),
+                        SettledTurnOutcome::Failed,
+                    )
+                } else {
+                    (
+                        "interrupted",
+                        Some(retry_end_reason.as_str()),
+                        SettledTurnOutcome::Interrupted,
+                    )
+                }
+            }
             (StaleRunSettlement::HostRestart, "running") => (
                 "interrupted",
                 Some("host_restart"),

@@ -305,7 +305,8 @@ fn turn_completed_status_defaults_to_completed_and_keeps_unknown_names() {
         Notification::parse(&bare),
         Notification::TurnCompleted {
             turn_id: Some("t"),
-            status: ProviderTurnStatus::Completed
+            status: ProviderTurnStatus::Completed,
+            error_info: None,
         }
     );
     for (wire, status) in [
@@ -366,8 +367,10 @@ fn errors_carry_their_message_and_retry_flag() {
         Notification::parse(&msg),
         Notification::Error {
             turn_id: Some("t"),
+            thread_id: None,
             message: Some("boom"),
-            will_retry: true
+            error_info: None,
+            will_retry: true,
         }
     );
 }

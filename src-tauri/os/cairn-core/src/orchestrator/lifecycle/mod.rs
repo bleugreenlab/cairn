@@ -20,6 +20,7 @@
 //! - [`finalize`] — warm transition, run finalization
 
 mod backend_turn;
+pub(crate) use backend_turn::is_codex_retry_terminal_reason;
 mod child_attention;
 mod child_stall;
 mod child_unhanded;
@@ -125,7 +126,8 @@ pub(crate) use watchdog_recovery::{
     record_late_callback, sweep_missing_callbacks, sweep_stranded_watchdog_jobs,
 };
 pub(crate) use watchdog_recovery::{
-    recover_provider_watchdog, ProviderWatchdogRecovery, ALREADY_TERMINAL_RECONCILED_REASON,
+    recover_provider_watchdog, recover_provider_watchdog_at_deadline, ProviderWatchdogRecovery,
+    ALREADY_TERMINAL_RECONCILED_REASON,
 };
 
 #[cfg(any(test, feature = "test-utils"))]

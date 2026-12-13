@@ -140,6 +140,7 @@ pub(super) struct FailureCause {
     /// The child never reached its work: Cairn could not prepare or start it,
     /// so the failure is the infrastructure's, not the task's.
     pub(super) launch: bool,
+    pub(super) retry_terminal: bool,
 }
 
 /// Exit reasons of a run that failed before its agent ever worked: the job's
@@ -171,15 +172,40 @@ async fn recorded_failure_cause(
     let launch = exit_reason
         .as_deref()
         .is_some_and(|reason| LAUNCH_FAILURE_EXIT_REASONS.contains(&reason));
+    let retry_terminal = exit_reason
+        .as_deref()
+        .is_some_and(crate::orchestrator::lifecycle::is_codex_retry_terminal_reason);
     let message = message?;
-    let text = if workflow && !launch {
+    let text = if workflow && !launch && !retry_terminal {
         // The workflow backend already bounded the diagnostic; keep its stack
         // trace rather than flattening it and dropping everything after 2 KiB.
         crate::backends::workflow::sanitize_workflow_diagnostic(&message)
     } else {
         crate::security::sanitize::failure_cause(&message)?
     };
-    Some(FailureCause { text, launch })
+    Some(FailureCause {
+        text,
+        launch,
+        retry_terminal,
+    })
+}
+
+/// The issue-channel failure notice also covers children with no task packet.
+pub(crate) async fn recorded_terminal_retry_notice(
+    db: &LocalDb,
+    job_id: &str,
+    run_id: Option<&str>,
+) -> Option<String> {
+    let latest_run;
+    let run_id = match run_id {
+        Some(id) => id,
+        None => {
+            latest_run = latest_run_for_job(db, job_id).await.ok().flatten()?;
+            &latest_run
+        }
+    };
+    let cause = recorded_failure_cause(db, Some(run_id), false).await?;
+    cause.retry_terminal.then_some(cause.text)
 }
 
 /// Read a delegated child's result. `artifact_name` is the artifact its
@@ -231,21 +257,24 @@ pub(super) async fn task_result(
             last_message: last_message().await?,
             asked: false,
         },
-        (TaskOutcome::Failed, None) if abandoned => TaskResult::EndedWithoutReturn {
-            last_message: last_message().await?,
-            asked: true,
-        },
-        (TaskOutcome::Failed, partial) => TaskResult::Failed {
-            partial,
-            cause: recorded_failure_cause(
+        (TaskOutcome::Failed, partial) => {
+            let cause = recorded_failure_cause(
                 db,
                 run_id.as_deref(),
                 crate::execution::jobs::is_workflow_job(db, job_id)
                     .await
                     .unwrap_or(false),
             )
-            .await,
-        },
+            .await;
+            if abandoned && partial.is_none() && !cause.as_ref().is_some_and(|c| c.retry_terminal) {
+                TaskResult::EndedWithoutReturn {
+                    last_message: last_message().await?,
+                    asked: true,
+                }
+            } else {
+                TaskResult::Failed { partial, cause }
+            }
+        }
         (TaskOutcome::Cancelled, partial) => {
             match super::spawner_stop::task_stop_record(db, job_id).await {
                 Some(stop) => TaskResult::Stopped {
@@ -302,9 +331,23 @@ pub(super) fn render_task_result(
                 None => "The agent encountered an error.".to_string(),
                 Some(FailureCause {
                     text,
+                    retry_terminal: true,
+                    ..
+                }) => {
+                    if partial.is_none() {
+                        format!("The task returned no result. {text}")
+                    } else {
+                        text.clone()
+                    }
+                }
+                Some(FailureCause {
+                    text,
                     launch: false,
+                    ..
                 }) => format!("It stopped on this error: {text}"),
-                Some(FailureCause { text, launch: true }) => format!(
+                Some(FailureCause {
+                    text, launch: true, ..
+                }) => format!(
                     "It never reached its work: Cairn could not launch it. This is an \
                      infrastructure failure, not a failure of the task's own work. The \
                      recorded reason: {text}"
@@ -655,16 +698,46 @@ mod callback_response_tests {
     #[tokio::test]
     async fn a_failed_child_still_names_what_it_wrote() {
         let db = warm_completed_child().await;
-        db.execute("UPDATE jobs SET status = 'failed' WHERE id = 'j-task'", ())
-            .await
-            .unwrap();
+        let cause = "Codex did not respond after announcing an overload retry.";
+        db.execute_script(
+            "UPDATE jobs SET status = 'failed', return_abandoned_at = 9 WHERE id = 'j-task';
+             UPDATE runs SET status = 'crashed', exit_reason = 'codex_overload_retry_expired',
+                 error_message = 'Codex did not respond after announcing an overload retry.'
+             WHERE job_id = 'j-task';",
+        )
+        .await
+        .unwrap();
+
         let response = respond(&db).await;
+        assert!(response.result.contains(cause), "{}", response.result);
         assert!(
             response.result.contains("the explored answer"),
             "{}",
             response.result
         );
+        assert!(
+            !response.result.contains("returned no result"),
+            "{}",
+            response.result
+        );
         assert!(response.artifact_uri.is_some());
+
+        db.execute("DELETE FROM artifacts WHERE job_id = 'j-task'", ())
+            .await
+            .unwrap();
+        let response = respond(&db).await;
+        assert!(
+            response
+                .result
+                .contains(&format!("The task returned no result. {cause}")),
+            "{}",
+            response.result
+        );
+        assert!(
+            !response.result.contains("last message"),
+            "{}",
+            response.result
+        );
     }
 
     /// A child cancelled before it ever had a run still renders, from its job.

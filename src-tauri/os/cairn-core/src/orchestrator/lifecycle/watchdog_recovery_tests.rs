@@ -519,6 +519,108 @@ async fn watchdog_fixture(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn codex_retry_expiry_keeps_the_standing_turn_stopped_on_replay() {
+    for (category, deadline, reason, explanation) in [
+        (
+            "server_overloaded",
+            700,
+            "codex_overload_retry_expired",
+            "did not respond after announcing an overload retry",
+        ),
+        (
+            "unknown",
+            700,
+            "codex_retry_expired",
+            "did not respond after announcing a retry",
+        ),
+        (
+            "server_overloaded",
+            3700,
+            "codex_retry_cap_reached",
+            "stopped waiting for Codex retries after the allowed hour",
+        ),
+    ] {
+        assert_codex_retry_expiry(category, deadline, reason, explanation).await;
+    }
+}
+
+async fn assert_codex_retry_expiry(category: &str, deadline: i64, reason: &str, explanation: &str) {
+    let (orch, identity) = active_watchdog_fixture(reason).await;
+    let db = &orch.db.local;
+    db.execute(
+        "UPDATE codex_watchdog_leases SET retry_category = ?1,
+             retry_cap_at = 3700, phase_deadline_at = ?2, retry_cairn_turn_id = 'turn'
+             WHERE run_id = 'run'",
+        (category, deadline),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        recover_provider_watchdog(&orch, &identity, deadline).unwrap(),
+        ProviderWatchdogRecovery::Recovered {
+            reason: reason.to_string(),
+            successor: None,
+        },
+    );
+    assert_eq!(
+        recover_provider_watchdog(&orch, &identity, deadline + 1).unwrap(),
+        ProviderWatchdogRecovery::LostClaim,
+    );
+    let row = db
+        .query_opt(
+            "SELECT t.state, t.end_reason, r.status, r.exit_reason, r.error_message
+         FROM turns t JOIN runs r ON r.id = t.run_id WHERE t.id = 'turn'",
+            (),
+            |row| {
+                Ok((
+                    row.text(0)?,
+                    row.text(1)?,
+                    row.text(2)?,
+                    row.text(3)?,
+                    row.text(4)?,
+                ))
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.0, "interrupted");
+    assert_eq!(row.1, "provider_retry_terminal");
+    assert_eq!(row.2, "crashed");
+    assert_eq!(row.3, reason);
+    assert!(row.4.contains(explanation), "{}", row.4);
+    assert_eq!(session_status(&orch).await, "open");
+    let lifecycle = list_watchdog_lifecycle(db, &identity).await.unwrap();
+    assert!(!lifecycle
+        .iter()
+        .any(|entry| matches!(entry.kind, WatchdogLifecycleKind::SuccessorStarted)));
+    let counts = db
+        .query_opt(
+            "SELECT SUM(event_type = 'system:error'),
+                    SUM(event_type = 'result:interrupted'
+                        AND json_extract(data, '$.raw.retryCategory') = ?1
+                        AND json_extract(data, '$.raw.exitReason') = 'provider_silence_recovery')
+             FROM events WHERE turn_id = 'turn'",
+            (category.to_owned(),),
+            |row| Ok((row.i64(0)?, row.i64(1)?)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(counts, Some((1, 1)));
+    let automatic = crate::execution::jobs::continue_job_impl(
+        crate::execution::jobs::WakeCause::System,
+        &orch,
+        "job",
+        None,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(automatic.contains("requires an explicit continuation"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn completed_job_reconciles_without_reserving_even_when_budget_is_exhausted() {
     let (orch, identity) = active_watchdog_fixture("watchdog-complete-no-reservation").await;
     orch.db

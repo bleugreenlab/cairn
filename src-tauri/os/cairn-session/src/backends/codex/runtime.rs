@@ -123,6 +123,10 @@ use crate::agent_process::completion::{
 };
 use crate::agent_process::stream::TokenCounts;
 use crate::agent_process::stream::{ToolUseInfo, TranscriptEvent};
+use crate::runs::watchdog_ledger::{
+    renew_watchdog_retry, WatchdogRetryCategory, WatchdogRetryRenewal, CODEX_RETRY_CAP_SECS,
+    CODEX_RETRY_WAIT_SECS,
+};
 use cairn_db::storage::LocalDb;
 use cairn_domain::ContextTokenState;
 use cairn_models::codex::app_server::AppServerClient;
@@ -133,8 +137,8 @@ use cairn_models::wire::claude_stream::Usage;
 use cairn_models::wire::codex_app_server::{
     context_usage, extract_command_execution, is_selected_model_capacity_error,
     normalize_capacity_error, notification_turn_id, summarize_command_result,
-    summarize_file_change_result, summarize_mcp_tool_call, CodexTurnUsageAccumulator, Notification,
-    ProviderTurnStatus,
+    summarize_file_change_result, summarize_mcp_tool_call, CodexErrorInfo,
+    CodexTurnUsageAccumulator, Notification, ProviderTurnStatus,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -535,6 +539,58 @@ impl OwnedCodexWatchdog {
         Ok(())
     }
 
+    fn announce_retry(
+        &self,
+        provider_turn_id: &str,
+        owner: &ProcessTurnOwner,
+        ingress_sequence: i64,
+        category: WatchdogRetryCategory,
+        received: (Instant, i64),
+    ) -> Result<Option<(String, i64)>, String> {
+        let mut state = self.state.lock().map_err(|e| e.to_string())?;
+        if state.active_turn_id.as_deref() != Some(provider_turn_id)
+            || owner.run_id() != self.run_id
+            || owner.accounting_only()
+            || !self.process_state.is_turn_owner_current(owner)
+        {
+            return Ok(None);
+        }
+        let Some(identity) = self
+            .identity
+            .lock()
+            .map_err(|e| e.to_string())?
+            .clone()
+            .filter(|id| id.provider_turn_id == provider_turn_id)
+        else {
+            return Ok(None);
+        };
+        let (now, wall_now) = received;
+        let episode = state.next_retry(now, wall_now);
+        let phase = if state.outstanding_tool_ids.is_empty() {
+            CodexTurnWatchdogPhase::ProviderProgress
+        } else {
+            CodexTurnWatchdogPhase::ToolOutstanding
+        };
+        let retry = WatchdogRetryRenewal {
+            category,
+            ingress_sequence,
+            received_at: wall_now,
+            deadline_at: episode.wall_deadline,
+            cap_at: episode.wall_cap,
+            phase: phase.into(),
+        };
+        let db = self.db.clone();
+        let event_id = format!("codex-retry:{}:{ingress_sequence}", identity.generation);
+        let cairn_turn_id = owner.turn_id().to_owned();
+        if !watchdog_db(db.clone(), async move {
+            renew_watchdog_retry(&db, &identity, &cairn_turn_id, retry).await
+        })? {
+            return Ok(None);
+        }
+        state.apply_retry(episode, phase, now);
+        Ok(Some((event_id, retry.deadline_at)))
+    }
+
     pub fn disarm_turn(&self, provider_turn_id: Option<&str>, reason: &str) {
         let identity = self.identity.lock().ok().and_then(|guard| guard.clone());
         if provider_turn_id.is_some_and(|turn_id| {
@@ -608,84 +664,130 @@ impl WatchdogWorker {
         db: &Arc<LocalDb>,
         recover: impl FnOnce(&crate::runs::watchdog_ledger::WatchdogIdentity, i64),
     ) -> WorkerTick {
-        let (phase, deadline, expiry, progress) = match state.lock() {
-            Ok(mut guard) => {
-                let now = Instant::now();
-                let expiry = guard.expired(now);
-                let phase = guard.active_turn_id.as_ref().map(|_| guard.phase);
-                let deadline = guard.deadline_at(now, chrono::Utc::now().timestamp());
-                (phase, deadline, expiry, guard.progress_sequence)
-            }
-            Err(poisoned) => {
-                drop(poisoned.into_inner());
-                return WorkerTick::StatePoisoned;
-            }
+        // Keep the snapshot and its durable write ordered with reader renewals.
+        // Recovery itself runs outside this lock: it may wait on the reader.
+        let clock = state;
+        let Ok(mut state) = clock.lock() else {
+            return WorkerTick::StatePoisoned;
         };
+        let now = Instant::now();
+        let wall_now = chrono::Utc::now().timestamp();
+        let phase = state.active_turn_id.as_ref().map(|_| state.phase);
+        let deadline = state.deadline_at(now, wall_now);
+        let progress = state.progress_sequence;
         let Some(current_identity) = identity.lock().ok().and_then(|guard| guard.clone()) else {
             return WorkerTick::Continue;
         };
         if self.expired_generation.as_deref() == Some(current_identity.generation.as_str()) {
             return WorkerTick::Continue;
         }
-        let wall_now = chrono::Utc::now().timestamp();
+        if state.active_turn_id.as_deref() != Some(current_identity.provider_turn_id.as_str()) {
+            return WorkerTick::Continue;
+        }
+        let refresh_ordinary = state.retry.is_none() && !state.retry_ended;
         if let (Some(phase), Some(deadline)) = (phase, deadline) {
-            if self.last_phase != Some(phase) || self.last_persisted_progress != progress {
-                let id = current_identity.clone();
-                let phase_db = db.clone();
-                let refreshed = self.progress_writer.refresh(
-                    &current_identity,
-                    phase.into(),
-                    deadline,
-                    wall_now,
-                    || {
-                        watchdog_db(phase_db.clone(), async move {
-                            crate::runs::watchdog_ledger::refresh_watchdog_progress(
-                                &phase_db,
-                                &id,
-                                phase.into(),
-                                deadline,
-                                wall_now,
-                                wall_now,
-                            )
-                            .await
-                        })
-                    },
-                );
-                match refreshed {
-                    None => {}
-                    Some(Ok(true)) => {
-                        let phase_changed =
-                            self.last_phase.is_some() && self.last_phase != Some(phase);
+            if state.retry.is_some() {
+                if self.last_phase != Some(phase) || self.last_persisted_progress != progress {
+                    let phase_db = db.clone();
+                    let id = current_identity.clone();
+                    if let Ok(true) = watchdog_db(phase_db.clone(), async move {
+                        crate::runs::watchdog_ledger::update_watchdog_retry_phase(
+                            &phase_db,
+                            &id,
+                            phase.into(),
+                            deadline,
+                        )
+                        .await
+                    }) {
+                        self.last_phase = Some(phase);
                         self.last_persisted_progress = progress;
-                        if phase_changed {
-                            if let Err(error) = watchdog_lifecycle(
-                                db.clone(),
-                                current_identity.clone(),
-                                crate::runs::watchdog_ledger::WatchdogLifecycleKind::PhaseTransition,
-                                Some(phase),
-                                None,
-                                None,
-                            ) {
-                                log::error!(
-                                    "Failed to persist Codex watchdog phase lifecycle for {:?}: {}",
-                                    current_identity,
-                                    error
-                                );
-                            }
+                    }
+                }
+            } else if state.retry_ended {
+                let phase_db = db.clone();
+                let id = current_identity.clone();
+                match watchdog_db(phase_db.clone(), async move {
+                    crate::runs::watchdog_ledger::end_watchdog_retry(
+                        &phase_db,
+                        &id,
+                        phase.into(),
+                        deadline,
+                        wall_now,
+                    )
+                    .await
+                }) {
+                    Ok(true) => {
+                        state.retry_ended = false;
+                        self.last_persisted_progress = progress;
+                        self.last_phase = Some(phase);
+                    }
+                    Ok(false) => return WorkerTick::Continue,
+                    Err(error) => {
+                        log::error!("Failed to persist end of Codex retry wait: {error}");
+                        return WorkerTick::Continue;
+                    }
+                }
+            }
+        }
+        drop(state);
+        // A retry can renew while the coalesced refresh is in flight. Its
+        // durable retry marker fences the ordinary write.
+        if let Some((phase, deadline)) = phase.zip(deadline).filter(|(phase, _)| {
+            refresh_ordinary
+                && (self.last_phase != Some(*phase) || self.last_persisted_progress != progress)
+        }) {
+            let id = current_identity.clone();
+            let phase_db = db.clone();
+            let refreshed = self.progress_writer.refresh(
+                &current_identity,
+                phase.into(),
+                deadline,
+                wall_now,
+                || {
+                    watchdog_db(phase_db.clone(), async move {
+                        crate::runs::watchdog_ledger::refresh_watchdog_progress(
+                            &phase_db,
+                            &id,
+                            phase.into(),
+                            deadline,
+                            wall_now,
+                            wall_now,
+                        )
+                        .await
+                    })
+                },
+            );
+            match refreshed {
+                None => {}
+                Some(Ok(true)) => {
+                    let phase_changed =
+                        self.last_phase.is_some() && self.last_phase != Some(phase);
+                    self.last_persisted_progress = progress;
+                    if phase_changed {
+                        if let Err(error) = watchdog_lifecycle(
+                            db.clone(),
+                            current_identity.clone(),
+                            crate::runs::watchdog_ledger::WatchdogLifecycleKind::PhaseTransition,
+                            Some(phase),
+                            None,
+                            None,
+                        ) {
+                            log::error!(
+                                "Failed to persist Codex watchdog phase lifecycle for {:?}: {}",
+                                current_identity,
+                                error
+                            );
                         }
                     }
-                    Some(Ok(false)) if self.last_phase.is_some() => {
-                        log::error!("Codex watchdog phase CAS lost for {:?}", current_identity)
-                    }
-                    Some(Ok(false)) => {}
-                    Some(Err(error)) => log::error!(
-                        "Failed to persist Codex watchdog phase for {:?}: {}",
-                        current_identity,
-                        error
-                    ),
                 }
-                self.last_phase = Some(phase);
+                Some(Ok(false)) => {}
+                Some(Err(error)) => log::error!(
+                    "Failed to persist Codex watchdog phase for {:?}: {}",
+                    current_identity,
+                    error
+                ),
             }
+            self.last_phase = Some(phase);
         }
         if self.last_heartbeat.elapsed() >= CODEX_TURN_WATCHDOG_HEARTBEAT {
             let id = current_identity.clone();
@@ -706,20 +808,46 @@ impl WatchdogWorker {
             }
             self.last_heartbeat = Instant::now();
         }
-        if let Some(expiry) = expiry {
-            self.expired_generation = Some(current_identity.generation.clone());
+        let Ok(mut state) = clock.lock() else {
+            return WorkerTick::StatePoisoned;
+        };
+        if state.progress_sequence != progress
+            || state.active_turn_id.as_deref() != Some(current_identity.provider_turn_id.as_str())
+            || !identity
+                .lock()
+                .ok()
+                .is_some_and(|id| id.as_ref() == Some(&current_identity))
+        {
+            return WorkerTick::Continue;
+        }
+        let now = Instant::now();
+        let wall_now = chrono::Utc::now().timestamp();
+        if let Some(expiry) = state.expired(now) {
+            let retry_deadline = state.retry.map(|retry| retry.wall_deadline);
             let id = current_identity.clone();
             let expiry_db = db.clone();
             match watchdog_db(expiry_db.clone(), async move {
-                crate::runs::watchdog_ledger::expire_watchdog(&expiry_db, &id, wall_now).await
+                crate::runs::watchdog_ledger::expire_watchdog_at_deadline(
+                    &expiry_db,
+                    &id,
+                    wall_now,
+                    retry_deadline,
+                )
+                .await
             }) {
                 Ok(true) => {
+                    self.expired_generation = Some(current_identity.generation.clone());
+                    drop(state);
                     if let Err(error) = watchdog_lifecycle(
                         db.clone(),
                         current_identity.clone(),
                         crate::runs::watchdog_ledger::WatchdogLifecycleKind::Expired,
                         Some(expiry.phase),
-                        Some(format!("no provider progress for {:?}", expiry.elapsed)),
+                        Some(if retry_deadline.is_some() {
+                            "announced provider retry deadline elapsed".into()
+                        } else {
+                            format!("no provider progress for {:?}", expiry.elapsed)
+                        }),
                         Some(expiry.details()),
                     ) {
                         log::error!(
@@ -730,15 +858,21 @@ impl WatchdogWorker {
                     }
                     recover(&current_identity, wall_now);
                 }
-                Ok(false) => log::error!(
-                    "Codex watchdog expiry lost active lease for {:?}",
-                    current_identity
-                ),
-                Err(error) => log::error!(
-                    "Failed to persist Codex watchdog expiry for {:?}: {}",
-                    current_identity,
-                    error
-                ),
+                Ok(false) => {
+                    self.expired_generation = Some(current_identity.generation.clone());
+                    log::debug!(
+                        "Codex watchdog expiry lost active lease for {:?}",
+                        current_identity
+                    );
+                }
+                Err(error) => {
+                    state.fired = false;
+                    log::error!(
+                        "Failed to persist Codex watchdog expiry for {:?}: {}",
+                        current_identity,
+                        error
+                    );
+                }
             }
         }
         WorkerTick::Continue
@@ -988,8 +1122,18 @@ pub(crate) fn notification_label(notification: &Notification<'_>) -> &'static st
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CodexRetryEpisode {
+    cap: Instant,
+    deadline: Instant,
+    wall_cap: i64,
+    wall_deadline: i64,
+}
+
 #[derive(Debug)]
 pub(crate) struct CodexTurnProgressWatchdog {
+    retry: Option<CodexRetryEpisode>,
+    retry_ended: bool,
     active_turn_id: Option<String>,
     /// The Cairn turn the active provider turn was bound to when its lease
     /// was armed.
@@ -1013,6 +1157,8 @@ pub(crate) struct CodexTurnProgressWatchdog {
 impl CodexTurnProgressWatchdog {
     pub fn new(general_timeout: Duration, post_tool_timeout: Duration) -> Self {
         Self {
+            retry: None,
+            retry_ended: false,
             active_turn_id: None,
             cairn_turn_id: None,
             settled_cairn_turns: HashSet::new(),
@@ -1029,6 +1175,8 @@ impl CodexTurnProgressWatchdog {
     }
 
     pub fn start_turn(&mut self, turn_id: &str, now: Instant) {
+        self.retry = None;
+        self.retry_ended = false;
         self.active_turn_id = Some(turn_id.to_string());
         self.cairn_turn_id = None;
         self.last_forward_progress_at = now;
@@ -1058,6 +1206,8 @@ impl CodexTurnProgressWatchdog {
     }
 
     pub fn clear_turn(&mut self) {
+        self.retry = None;
+        self.retry_ended = false;
         self.active_turn_id = None;
         self.cairn_turn_id = None;
         self.phase = CodexTurnWatchdogPhase::ProviderProgress;
@@ -1065,8 +1215,40 @@ impl CodexTurnProgressWatchdog {
         self.fired = false;
     }
 
+    fn next_retry(&self, now: Instant, wall_now: i64) -> CodexRetryEpisode {
+        let (cap, wall_cap) = self.retry.map_or_else(
+            || {
+                (
+                    now + Duration::from_secs(CODEX_RETRY_CAP_SECS),
+                    wall_now + CODEX_RETRY_CAP_SECS as i64,
+                )
+            },
+            |retry| (retry.cap, retry.wall_cap),
+        );
+        CodexRetryEpisode {
+            cap,
+            deadline: cap.min(now + Duration::from_secs(CODEX_RETRY_WAIT_SECS)),
+            wall_cap,
+            wall_deadline: wall_cap.min(wall_now + CODEX_RETRY_WAIT_SECS as i64),
+        }
+    }
+
+    fn apply_retry(
+        &mut self,
+        episode: CodexRetryEpisode,
+        phase: CodexTurnWatchdogPhase,
+        now: Instant,
+    ) {
+        self.retry = Some(episode);
+        self.retry_ended = false;
+        self.phase = phase;
+        self.last_forward_progress_at = now;
+        self.progress_sequence = self.progress_sequence.wrapping_add(1);
+    }
+
     pub fn record_forward_progress(&mut self, now: Instant) {
         if self.active_turn_id.is_some() {
+            self.retry_ended |= self.retry.take().is_some();
             self.last_forward_progress_at = now;
             self.progress_sequence = self.progress_sequence.wrapping_add(1);
             if self.outstanding_tool_ids.is_empty() {
@@ -1087,7 +1269,11 @@ impl CodexTurnProgressWatchdog {
     pub fn complete_tool(&mut self, tool_id: Option<&str>, now: Instant) -> bool {
         let matched = tool_id.is_some_and(|id| self.outstanding_tool_ids.remove(id));
         if self.outstanding_tool_ids.is_empty() {
-            self.phase = CodexTurnWatchdogPhase::PostToolContinuation;
+            self.phase = if self.retry.is_some() {
+                CodexTurnWatchdogPhase::ProviderProgress
+            } else {
+                CodexTurnWatchdogPhase::PostToolContinuation
+            };
             self.last_forward_progress_at = now;
             self.progress_sequence = self.progress_sequence.wrapping_add(1);
             self.reasoning_items_since_tool = 0;
@@ -1119,6 +1305,9 @@ impl CodexTurnProgressWatchdog {
 
     pub fn deadline_at(&self, now: Instant, wall_now: i64) -> Option<i64> {
         self.active_turn_id.as_ref()?;
+        if let Some(retry) = self.retry {
+            return Some(retry.wall_deadline);
+        }
         let timeout = match self.phase {
             CodexTurnWatchdogPhase::ProviderProgress => self.general_timeout,
             CodexTurnWatchdogPhase::PostToolContinuation => self.post_tool_timeout,
@@ -1139,7 +1328,10 @@ impl CodexTurnProgressWatchdog {
             CodexTurnWatchdogPhase::PostToolContinuation => self.post_tool_timeout,
             CodexTurnWatchdogPhase::ToolOutstanding => return None,
         };
-        if elapsed < timeout {
+        if self
+            .retry
+            .map_or(elapsed < timeout, |retry| now < retry.deadline)
+        {
             return None;
         }
         self.fired = true;
@@ -1360,7 +1552,9 @@ fn account_retired_notification(
             }
             return false;
         }
-        Notification::TurnCompleted { turn_id, status } => (
+        Notification::TurnCompleted {
+            turn_id, status, ..
+        } => (
             turn_id_or_cached(turn_id, current_turn_id),
             status,
             status.as_str().to_string(),
@@ -1421,6 +1615,27 @@ fn account_retired_notification(
         },
     );
     true
+}
+
+fn retry_thread_matches(
+    state: &AgentProcessState,
+    run_id: &str,
+    session_id: Option<&str>,
+    thread_id: Option<&str>,
+) -> bool {
+    let (Some(session_id), Some(thread_id)) = (session_id, thread_id) else {
+        return false;
+    };
+    state.processes.lock().ok().is_some_and(|processes| {
+        processes.get(run_id).is_some_and(|process| {
+            process.session_id() == Some(session_id)
+                && process
+                    .facts
+                    .as_ref()
+                    .and_then(|facts| facts.backend_session_id.as_deref())
+                    == Some(thread_id)
+        })
+    })
 }
 
 impl CodexRuntime {
@@ -1494,7 +1709,8 @@ impl CodexRuntime {
         };
         store_event(host, run_id, session_id.as_deref(), &init_event);
 
-        for msg in notifications.iter() {
+        for (ingress_index, msg) in notifications.iter().enumerate() {
+            let received = (Instant::now(), chrono::Utc::now().timestamp());
             if !host
                 .process_state
                 .is_process_identity_current(&registration)
@@ -1752,9 +1968,13 @@ impl CodexRuntime {
                                 );
                                 let tool_use_id = json_string(item.pointer("/id"))
                                     .unwrap_or_else(|| Uuid::new_v4().to_string());
-                                pending_tool_ids.insert(tool_use_id.clone());
+                                let new_tool = pending_tool_ids.insert(tool_use_id.clone());
                                 if let Ok(mut watchdog) = progress_watchdog.lock() {
-                                    watchdog.start_tool(tool_use_id.clone(), Instant::now());
+                                    let now = Instant::now();
+                                    if new_tool && watchdog.retry.is_some() {
+                                        watchdog.record_forward_progress(now);
+                                    }
+                                    watchdog.start_tool(tool_use_id.clone(), now);
                                 }
                                 let (command_display, command_vec) = extract_command_execution(
                                     item.pointer("/command").unwrap_or(&Value::Null),
@@ -1798,9 +2018,13 @@ impl CodexRuntime {
                                 );
                                 let tool_use_id = json_string(item.pointer("/id"))
                                     .unwrap_or_else(|| Uuid::new_v4().to_string());
-                                pending_tool_ids.insert(tool_use_id.clone());
+                                let new_tool = pending_tool_ids.insert(tool_use_id.clone());
                                 if let Ok(mut watchdog) = progress_watchdog.lock() {
-                                    watchdog.start_tool(tool_use_id.clone(), Instant::now());
+                                    let now = Instant::now();
+                                    if new_tool && watchdog.retry.is_some() {
+                                        watchdog.record_forward_progress(now);
+                                    }
+                                    watchdog.start_tool(tool_use_id.clone(), now);
                                 }
                                 let mut tool_input = serde_json::json!({});
                                 if let Value::Object(ref mut map) = tool_input {
@@ -1843,9 +2067,13 @@ impl CodexRuntime {
                                 );
                                 let tool_use_id = json_string(item.pointer("/id"))
                                     .unwrap_or_else(|| Uuid::new_v4().to_string());
-                                pending_tool_ids.insert(tool_use_id.clone());
+                                let new_tool = pending_tool_ids.insert(tool_use_id.clone());
                                 if let Ok(mut watchdog) = progress_watchdog.lock() {
-                                    watchdog.start_tool(tool_use_id.clone(), Instant::now());
+                                    let now = Instant::now();
+                                    if new_tool && watchdog.retry.is_some() {
+                                        watchdog.record_forward_progress(now);
+                                    }
+                                    watchdog.start_tool(tool_use_id.clone(), now);
                                 }
                                 let server = item
                                     .pointer("/server")
@@ -2001,7 +2229,14 @@ impl CodexRuntime {
                         }
                     }
                 }
-                Notification::TurnCompleted { turn_id, status } => {
+                Notification::TurnCompleted {
+                    turn_id,
+                    status,
+                    error_info,
+                } => {
+                    let typed_overload = turn_id.is_some()
+                        && status.is_failed()
+                        && error_info == Some(CodexErrorInfo::ServerOverloaded);
                     let completed_provider_turn_id = turn_id_or_cached(turn_id, &current_turn_id);
                     clear_provider_turn_if_current(
                         completed_provider_turn_id.as_deref(),
@@ -2116,6 +2351,7 @@ impl CodexRuntime {
                             .or_default();
                         if owner_is_current
                             && status.is_failed()
+                            && !typed_overload
                             && !state.terminalized
                             && state.capacity_message.is_some()
                         {
@@ -2146,17 +2382,21 @@ impl CodexRuntime {
                         &mut streaming_state,
                         session_id.as_deref(),
                     );
+                    let mut completion = codex_turn_completion(
+                        status,
+                        usage_accumulator.take_turn_usage(),
+                        ephemeral,
+                        ProviderInterruption {
+                            provider_turn_id: completed_provider_turn_id.clone(),
+                            provider_reason: Some(status.as_str().to_string()),
+                            cause: interrupt_cause,
+                        },
+                    );
+                    if typed_overload && owner.is_some() {
+                        completion.outcome = SessionTurnOutcome::ServerOverloaded;
+                    }
                     host.host.complete(
-                        codex_turn_completion(
-                            status,
-                            usage_accumulator.take_turn_usage(),
-                            ephemeral,
-                            ProviderInterruption {
-                                provider_turn_id: completed_provider_turn_id.clone(),
-                                provider_reason: Some(status.as_str().to_string()),
-                                cause: interrupt_cause,
-                            },
-                        ),
+                        completion,
                         CodexTurnContext {
                             accounting_only: false,
                             owner,
@@ -2301,7 +2541,79 @@ impl CodexRuntime {
                     turn_id,
                     message,
                     will_retry,
+                    error_info,
+                    thread_id,
                 } => {
+                    if will_retry {
+                        let Some(id) = turn_id else { continue };
+                        if is_deferred_goal_turn(&deferred_goal_turns, Some(id))
+                            || !owners.accepts_content(
+                                &host.process_state,
+                                Some(id),
+                                &current_turn_id,
+                            )
+                            || !retry_thread_matches(
+                                &host.process_state,
+                                run_id,
+                                session_id.as_deref(),
+                                thread_id,
+                            )
+                        {
+                            continue;
+                        }
+                        let Some(owner) = owners.peek(Some(id)).flatten() else {
+                            continue;
+                        };
+                        let category = if error_info == Some(CodexErrorInfo::ServerOverloaded) {
+                            WatchdogRetryCategory::ServerOverloaded
+                        } else {
+                            WatchdogRetryCategory::Unknown
+                        };
+                        match owned_watchdog.announce_retry(
+                            id,
+                            &owner,
+                            ingress_index as i64 + 1,
+                            category,
+                            received,
+                        ) {
+                            Ok(Some((event_id, deadline))) => {
+                                if category == WatchdogRetryCategory::Unknown
+                                    && message.is_some_and(is_selected_model_capacity_error)
+                                {
+                                    provider_turn_failures
+                                        .entry(id.to_owned())
+                                        .or_default()
+                                        .capacity_message = message.map(normalize_capacity_error);
+                                }
+                                super::events::store_codex_retry_event(
+                                    host,
+                                    &owner,
+                                    session_id.as_deref(),
+                                    &event_id,
+                                    id,
+                                    category,
+                                    deadline,
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(error) => log::error!(
+                                "Failed to renew Codex retry lease for {run_id}: {error}"
+                            ),
+                        }
+                        continue;
+                    }
+                    let typed_overload = error_info == Some(CodexErrorInfo::ServerOverloaded);
+                    if typed_overload
+                        && (turn_id.is_none()
+                            || !retry_thread_matches(
+                                &host.process_state,
+                                run_id,
+                                session_id.as_deref(),
+                                thread_id,
+                            ))
+                    {
+                        continue;
+                    }
                     let error_provider_turn_id = turn_id_or_cached(turn_id, &current_turn_id);
                     let message = message.unwrap_or("Unknown Codex error");
                     if is_deferred_goal_turn(
@@ -2315,22 +2627,7 @@ impl CodexRuntime {
                         );
                         continue;
                     }
-                    if will_retry {
-                        log::warn!(
-                            "Codex retryable error: run={} provider_turn_id={:?}: {}",
-                            run_id,
-                            error_provider_turn_id,
-                            message
-                        );
-                        if is_selected_model_capacity_error(message) {
-                            if let Some(turn_id) = error_provider_turn_id {
-                                provider_turn_failures
-                                    .entry(turn_id)
-                                    .or_default()
-                                    .capacity_message = Some(normalize_capacity_error(message));
-                            }
-                        }
-                    } else {
+                    {
                         let Some(owner) = owners.accept(error_provider_turn_id.as_deref()) else {
                             continue;
                         };
@@ -2384,6 +2681,36 @@ impl CodexRuntime {
                             .and_then(|turn_id| provider_turn_failures.get(turn_id))
                             .is_some_and(|state| state.terminalized);
                         if already_terminalized {
+                            continue;
+                        }
+                        if typed_overload && owner.is_some() {
+                            finalize_streaming(
+                                host,
+                                &run_db,
+                                emitter,
+                                &mut streaming_state,
+                                session_id.as_deref(),
+                            );
+                            let mut completion = codex_turn_completion(
+                                ProviderTurnStatus::Other("error"),
+                                usage_accumulator.take_turn_usage(),
+                                ephemeral,
+                                ProviderInterruption::default(),
+                            );
+                            completion.outcome = SessionTurnOutcome::ServerOverloaded;
+                            host.host.complete(
+                                completion,
+                                CodexTurnContext {
+                                    accounting_only: false,
+                                    owner,
+                                    process_identity: registration.clone(),
+                                    failure_disposition: TurnFailureDisposition::Unhandled,
+                                    fatal_cause: None,
+                                },
+                            );
+                            if ephemeral {
+                                break;
+                            }
                             continue;
                         }
                         if is_selected_model_capacity_error(message) {
@@ -2524,7 +2851,9 @@ impl CodexRuntime {
                     };
                     emit_codex_command_output_delta(emitter, run_id, item_id, delta, output_chars);
                     if let Ok(mut watchdog) = progress_watchdog.lock() {
-                        watchdog.record_forward_progress(Instant::now());
+                        if watchdog.retry.is_none() {
+                            watchdog.record_forward_progress(Instant::now());
+                        }
                     }
                 }
                 Notification::Ignored { .. } => {}
@@ -2906,6 +3235,53 @@ mod tests {
             completed.pointer("/params/item").unwrap().clone()
         );
     }
+    #[test]
+    fn announced_codex_retry_uses_receipt_deadlines_and_one_episode_cap() {
+        let start = Instant::now();
+        let mut watchdog = CodexTurnProgressWatchdog::new(
+            CODEX_TURN_NO_PROGRESS_TIMEOUT,
+            CODEX_POST_TOOL_SILENCE_TIMEOUT,
+        );
+        let elapsed = |seconds| start + Duration::from_secs(seconds);
+        let renew = |watchdog: &mut CodexTurnProgressWatchdog, seconds| {
+            let now = elapsed(seconds);
+            let retry = watchdog.next_retry(now, 100 + seconds as i64);
+            let phase = if watchdog.outstanding_tool_ids.is_empty() {
+                CodexTurnWatchdogPhase::ProviderProgress
+            } else {
+                CodexTurnWatchdogPhase::ToolOutstanding
+            };
+            watchdog.apply_retry(retry, phase, now);
+        };
+
+        watchdog.start_turn("turn", start);
+        watchdog.start_tool("tool".into(), elapsed(1));
+        renew(&mut watchdog, 2);
+        assert!(watchdog.outstanding_tool_ids.contains("tool"));
+        assert!(watchdog.complete_tool(Some("tool"), elapsed(3)));
+        assert!(watchdog.expired(elapsed(302)).is_none());
+        watchdog.observe_notification("warning", elapsed(349));
+        assert!(watchdog.expired(elapsed(351)).is_none());
+        assert!(watchdog.expired(elapsed(601)).is_none());
+        assert!(watchdog.expired(elapsed(602)).is_some());
+
+        watchdog.start_turn("successor", start);
+        renew(&mut watchdog, 2);
+        for seconds in [500, 1000, 1500, 2000, 2500, 3000, 3500] {
+            renew(&mut watchdog, seconds);
+        }
+        assert_eq!(watchdog.deadline_at(elapsed(3500), 3600), Some(3702));
+        assert!(watchdog.expired(elapsed(3601)).is_none());
+        assert!(watchdog.expired(elapsed(3602)).is_some());
+
+        watchdog.start_turn("next", start);
+        renew(&mut watchdog, 1);
+        watchdog.record_forward_progress(elapsed(351));
+        assert!(watchdog.retry.is_none());
+        assert!(watchdog.expired(elapsed(650)).is_none());
+        assert!(watchdog.expired(elapsed(651)).is_some());
+    }
+
     #[test]
     fn turn_progress_watchdog_uses_phase_deadlines_and_fires_once_after_jump() {
         let start = Instant::now();

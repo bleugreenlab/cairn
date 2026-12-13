@@ -20,9 +20,16 @@ pub enum ReconcileScope<'a> {
 #[async_trait]
 impl WatchdogRecovery for crate::orchestrator::Orchestrator {
     async fn recover(&self, lease: &WatchdogLease) -> Result<RecoveryOutcome, String> {
-        use crate::orchestrator::lifecycle::{recover_provider_watchdog, ProviderWatchdogRecovery};
+        use crate::orchestrator::lifecycle::{
+            recover_provider_watchdog_at_deadline, ProviderWatchdogRecovery,
+        };
 
-        match recover_provider_watchdog(self, &lease.identity, chrono::Utc::now().timestamp())? {
+        match recover_provider_watchdog_at_deadline(
+            self,
+            &lease.identity,
+            chrono::Utc::now().timestamp(),
+            Some(lease.phase_deadline_at),
+        )? {
             ProviderWatchdogRecovery::LostClaim => Ok(RecoveryOutcome::LostClaim),
             ProviderWatchdogRecovery::PreservedUncertain { reason } => {
                 Ok(RecoveryOutcome::PreservedUncertain { reason })

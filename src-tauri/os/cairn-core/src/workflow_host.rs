@@ -784,6 +784,39 @@ mod failed_resolution_integration_tests {
         ).await.unwrap(), 0);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recipe_child_retry_failure_announces_its_cause_without_a_task_packet() {
+        let orch = orchestrator().await;
+        orch.db
+            .local
+            .execute_script(
+                "UPDATE turns SET state = 'failed' WHERE id = 'builder-turn';
+                 INSERT INTO runs(id, job_id, project_id, status, exit_reason, error_message, created_at, updated_at)
+                 VALUES('builder-run', 'builder', 'p', 'crashed', 'codex_server_overloaded',
+                     'OpenAI remained overloaded after Codex retried. Cairn did not restart it automatically.',
+                     2, 2);",
+            )
+            .await
+            .unwrap();
+
+        for _ in 0..2 {
+            let outcome = project_failure(&orch).await;
+            publish_projection(&orch, "exec", &outcome);
+        }
+        let count = orch
+            .db
+            .local
+            .query_one(
+                "SELECT COUNT(*) FROM messages WHERE channel_type = 'issue'
+                 AND content LIKE '%/planner/task/builder)%failed. OpenAI remained overloaded%'",
+                (),
+                |row| row.i64(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
     #[tokio::test]
     async fn failure_transaction_to_parent_resolved_replays_once_across_delivery() {
         for startup_first in [false, true] {

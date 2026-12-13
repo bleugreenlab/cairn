@@ -7,8 +7,7 @@ use crate::agent_process::completion::{
 use crate::backends::codex::{
     emit_codex_run_turn_completed, store_usage_result_event, terminal_tool_called_for_run,
 };
-use crate::models::RunStatus;
-use crate::models::TurnEndReason;
+use crate::models::{CodexRetryTerminal, RunStatus, TurnEndReason};
 use crate::orchestrator::session::insert_error_event;
 use crate::orchestrator::Orchestrator;
 use crate::services::EventEmitter;
@@ -20,6 +19,10 @@ pub(crate) use cairn_session::agent_process::completion::TurnFailureDisposition;
 
 /// Decisions already made by host recovery. These are not provider outcomes.
 pub use cairn_session::agent_process::completion::CodexTurnContext;
+
+pub(crate) fn is_codex_retry_terminal_reason(reason: &str) -> bool {
+    CodexRetryTerminal::from_exit_reason(reason).is_some()
+}
 
 /// Apply a report after the backend has flushed its final transcript chunks.
 /// Usage is attributed to the reader's accepted turn, never a moving current pointer.
@@ -101,7 +104,33 @@ pub fn apply_codex_turn_completion(
         }
         return;
     }
+    if orch.has_terminal_completion_claim(run_id)
+        && !matches!(completion.outcome, SessionTurnOutcome::Interrupted(_))
+    {
+        store_accounting_only_completion(
+            orch,
+            run_db,
+            emitter,
+            run_id,
+            session_id,
+            &completion,
+            &context,
+        );
+        return;
+    }
+    let retry_terminal = (completion.outcome == SessionTurnOutcome::ServerOverloaded)
+        .then_some(CodexRetryTerminal::ServerOverloaded);
+    if retry_terminal.is_some()
+        && (context.owner.is_none()
+            || context.failure_disposition == TurnFailureDisposition::AlreadyHandled)
+    {
+        return;
+    }
     let terminal_status = match &completion.outcome {
+        SessionTurnOutcome::ServerOverloaded => Some((
+            RunStatus::Crashed,
+            retry_terminal.map(CodexRetryTerminal::exit_reason),
+        )),
         SessionTurnOutcome::Completed
             if completion.session_lifetime == SessionLifetime::OneShot =>
         {
@@ -123,9 +152,15 @@ pub fn apply_codex_turn_completion(
             context.owner.as_ref(),
             run_status,
             reason,
-            context.fatal_cause.as_deref(),
+            match retry_terminal {
+                Some(cause) => Some(cause.explanation()),
+                None => context.fatal_cause.as_deref(),
+            },
             || {
-                let failed = matches!(&completion.outcome, SessionTurnOutcome::Failed { .. });
+                let failed = matches!(
+                    &completion.outcome,
+                    SessionTurnOutcome::Failed { .. } | SessionTurnOutcome::ServerOverloaded
+                );
                 store_usage_result_event(
                     orch,
                     run_db,
@@ -143,7 +178,9 @@ pub fn apply_codex_turn_completion(
                     !failed,
                     None,
                 );
-                if context.failure_disposition == TurnFailureDisposition::Unhandled {
+                if retry_terminal.is_some() {
+                    super::super::session::publish_turn_error_event(orch, run_id, session_id);
+                } else if context.failure_disposition == TurnFailureDisposition::Unhandled {
                     if let SessionTurnOutcome::Failed { status } = &completion.outcome {
                         insert_error_event(
                             orch,
@@ -172,6 +209,7 @@ pub fn apply_codex_turn_completion(
         return;
     }
     match completion.outcome {
+        SessionTurnOutcome::ServerOverloaded => unreachable!("settled through the terminal path"),
         SessionTurnOutcome::Completed => {
             store_usage_result_event(
                 orch,
@@ -213,7 +251,12 @@ pub fn apply_codex_turn_completion(
                 false,
                 completion.usage,
                 true,
-                Some(interruption_record(&interruption)),
+                Some(interruption_record(
+                    run_db,
+                    run_id,
+                    session_id,
+                    &interruption,
+                )),
             );
             handle_codex_interrupted_turn(
                 orch,
@@ -306,9 +349,16 @@ fn store_accounting_only_completion(
         SessionTurnOutcome::Interrupted(interruption) => (
             "result:interrupted",
             false,
-            Some(interruption_record(interruption)),
+            Some(interruption_record(
+                run_db,
+                run_id,
+                session_id,
+                interruption,
+            )),
         ),
-        SessionTurnOutcome::Failed { .. } => ("result:error", true, None),
+        SessionTurnOutcome::Failed { .. } | SessionTurnOutcome::ServerOverloaded => {
+            ("result:error", true, None)
+        }
     };
     store_usage_result_event(
         orch,
@@ -327,16 +377,58 @@ fn store_accounting_only_completion(
 
 /// The `result:interrupted` event's record of who stopped the turn, so the
 /// ledger answers it without the watchdog's lease table.
-fn interruption_record(interruption: &ProviderInterruption) -> serde_json::Value {
-    serde_json::json!({
+fn interruption_record(
+    db: &LocalDb,
+    run_id: &str,
+    session_id: Option<&str>,
+    interruption: &ProviderInterruption,
+) -> serde_json::Value {
+    let retry_cut = match &interruption.cause {
+        Some(InterruptCause::Teardown { exit_reason })
+            if is_codex_retry_terminal_reason(exit_reason) =>
+        {
+            Some(exit_reason)
+        }
+        _ => None,
+    };
+    let retry_category = match (
+        retry_cut,
+        session_id,
+        interruption.provider_turn_id.as_deref(),
+    ) {
+        (Some(_), Some(session_id), Some(provider_turn_id)) => {
+            crate::storage::run_db_blocking(move || async move {
+                crate::runs::watchdog_ledger::get_watchdog_lease(
+                    db,
+                    run_id,
+                    session_id,
+                    provider_turn_id,
+                )
+                .await
+                .map(|lease| lease.and_then(|lease| lease.retry_category().map(str::to_string)))
+                .map_err(|error| error.to_string())
+            })
+            .ok()
+            .flatten()
+        }
+        _ => None,
+    };
+    let mut record = serde_json::json!({
         "providerTurnId": interruption.provider_turn_id,
         "providerReason": interruption.provider_reason,
         "interruptCause": interruption.cause.as_ref().map(InterruptCause::as_str),
         "exitReason": match &interruption.cause {
+            Some(InterruptCause::Teardown { .. }) if retry_cut.is_some() =>
+                Some(super::PROVIDER_SILENCE_RECOVERY_EXIT_REASON),
             Some(InterruptCause::Teardown { exit_reason }) => Some(exit_reason.as_str()),
             _ => None,
         },
-    })
+    });
+    if let Some(reason) = retry_cut {
+        record["retryCategory"] = serde_json::json!(retry_category);
+        record["retryTerminalReason"] = serde_json::json!(reason);
+    }
+    record
 }
 
 /// What an interrupted Codex turn's Cairn turn becomes, by who asked for it.

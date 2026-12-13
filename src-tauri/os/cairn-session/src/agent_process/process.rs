@@ -529,6 +529,10 @@ impl RunHandle {
         self.terminal_tool_called.store(false, Ordering::Release);
     }
 
+    pub(crate) fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
     /// Get the current turn ID (if serving or awaiting).
     fn current_turn_id(&self) -> Option<&str> {
         match &self.occupancy {

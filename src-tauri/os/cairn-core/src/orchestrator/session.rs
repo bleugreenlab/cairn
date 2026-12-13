@@ -2514,18 +2514,52 @@ pub fn insert_error_event(
     session_id: Option<&str>,
     error_message: &str,
 ) {
-    let now = chrono::Utc::now().timestamp() as i32;
     let turn_id = crate::orchestrator::lifecycle::live_turn_id_for_run(orch, run_id);
-    let event_id = ids::mint_child(run_id);
-    let run_id_owned = run_id.to_string();
-    let session_id_owned = session_id.map(|s| s.to_string());
-    let error_message = error_message.to_string();
+    let event = turn_error_event(run_id, session_id, turn_id, error_message);
+    let insert_result = run_db_blocking(|| async {
+        let db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        db.write(|conn| {
+            let event = event.clone();
+            Box::pin(async move {
+                crate::transcripts::stream_store::insert_event_conn(conn, &event).await
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())
+    });
+    if let Err(error) = insert_result {
+        log::error!("Failed to store system:error event for run {run_id}: {error}");
+        return;
+    }
+    publish_turn_error_event(orch, run_id, session_id);
+}
 
+pub(super) fn publish_turn_error_event(
+    orch: &Orchestrator,
+    run_id: &str,
+    session_id: Option<&str>,
+) {
+    let _ = orch.services.emitter.emit(
+        "db-change",
+        crate::notify::event_db_change_for_run(orch.db.local.clone(), run_id, session_id, "insert"),
+    );
+}
+
+pub(super) fn turn_error_event(
+    run_id: &str,
+    session_id: Option<&str>,
+    turn_id: Option<String>,
+    error_message: &str,
+) -> crate::transcripts::stream_store::EventInsert {
+    let now = chrono::Utc::now().timestamp() as i32;
+    let session_id = session_id.map(str::to_string);
     let transcript_event = TranscriptEvent {
         event_type: "system:error".to_string(),
-        session_id: session_id_owned.clone(),
+        session_id: session_id.clone(),
         parent_tool_use_id: None,
-        content: Some(error_message.clone()),
+        content: Some(error_message.to_string()),
         thinking: None,
         tool_name: None,
         tool_input: None,
@@ -2537,68 +2571,24 @@ pub fn insert_error_event(
         queued_message_id: None,
         raw: Some(serde_json::json!({"error": error_message})),
     };
-
-    let data = transcript_event.observed().to_event_json();
-    let insert_result = run_db_blocking({
-        let dbs = orch.db.clone();
-        let event_id = event_id.clone();
-        let run_id = run_id_owned.clone();
-        let session_id = session_id_owned.clone();
-        let data = data.clone();
-        move || async move {
-            let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
-                .await
-                .map_err(|e| e.to_string())?;
-            db.write(|conn| {
-                let event_id = event_id.clone();
-                let run_id = run_id.clone();
-                let session_id = session_id.clone();
-                let data = data.clone();
-                let turn_id = turn_id.clone();
-                Box::pin(async move {
-                    crate::transcripts::stream_store::insert_event_conn(
-                        conn,
-                        &crate::transcripts::stream_store::EventInsert {
-                            selected_model: None,
-                            id: event_id.clone(),
-                            run_id: run_id.clone(),
-                            session_id: session_id.clone(),
-                            timestamp: now,
-                            event_type: "system:error".to_string(),
-                            data: data.clone(),
-                            parent_tool_use_id: None,
-                            created_at: now,
-                            input_tokens: None,
-                            cache_read_tokens: None,
-                            cache_create_tokens: None,
-                            output_tokens: None,
-                            thinking_tokens: None,
-                            turn_id,
-                            cost_usd: None,
-                        },
-                    )
-                    .await?;
-                    Ok(())
-                })
-            })
-            .await
-            .map_err(|e| e.to_string())
-        }
-    });
-
-    if let Err(error) = insert_result {
-        log::error!(
-            "Failed to store system:error event for run {}: {}",
-            &run_id[..run_id.len().min(8)],
-            error
-        );
-        return;
+    crate::transcripts::stream_store::EventInsert {
+        selected_model: None,
+        id: ids::mint_child(run_id),
+        run_id: run_id.to_string(),
+        session_id,
+        timestamp: now,
+        event_type: "system:error".to_string(),
+        data: transcript_event.observed().to_event_json(),
+        parent_tool_use_id: None,
+        created_at: now,
+        input_tokens: None,
+        cache_read_tokens: None,
+        cache_create_tokens: None,
+        output_tokens: None,
+        thinking_tokens: None,
+        turn_id,
+        cost_usd: None,
     }
-
-    let _ = orch.services.emitter.emit(
-        "db-change",
-        crate::notify::event_db_change_for_run(orch.db.local.clone(), run_id, session_id, "insert"),
-    );
 }
 
 /// Extract session ID from a ClaudeEvent.

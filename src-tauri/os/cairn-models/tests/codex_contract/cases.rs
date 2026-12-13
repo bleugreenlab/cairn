@@ -22,7 +22,7 @@ use cairn_models::wire::codex_app_server::errors::{
 };
 use cairn_models::wire::codex_app_server::goal::{GoalStatus, GoalUpdatedNotification};
 use cairn_models::wire::codex_app_server::{
-    extract_mcp_result, notification_turn_id, Notification, ProviderTurnStatus,
+    extract_mcp_result, notification_turn_id, CodexErrorInfo, Notification, ProviderTurnStatus,
     SUPPORTED_SERVER_REQUESTS,
 };
 use cairn_models::wire::MessageContent;
@@ -577,6 +577,8 @@ pub fn error_notification_capacity(env: &ContractEnv) -> CaseResult {
     let message = match Notification::parse(error) {
         Notification::Error {
             message: Some(message),
+            error_info: Some(CodexErrorInfo::ServerOverloaded),
+            will_retry: false,
             ..
         } => message.to_string(),
         other => return Err(c.fail(format!("the overload error read as {other:?}"))),
@@ -585,12 +587,58 @@ pub fn error_notification_capacity(env: &ContractEnv) -> CaseResult {
         format!("Codex's capacity text is {message:?}, which is_selected_model_capacity_error does not match")
     })?;
     c.that(
-        completed_status(&done).is_some_and(ProviderTurnStatus::is_failed),
-        || {
-            format!(
-                "the capacity turn ended {done}, not with the failed status Cairn terminalizes on"
-            )
-        },
+        matches!(
+            Notification::parse(&done),
+            Notification::TurnCompleted {
+                status,
+                error_info: Some(CodexErrorInfo::ServerOverloaded),
+                ..
+            } if status.is_failed()
+        ),
+        || format!("the capacity turn ended without a typed overload failure: {done}"),
+    )?;
+    env.no_egress(c)
+}
+
+pub fn first_websocket_overload_retry(env: &ContractEnv) -> CaseResult {
+    let c = Check("first_websocket_overload_retry");
+    let client = c.setup(env.launch(None, None), "starting the app-server")?;
+    let mut session = c.ok(env.open(&client, Open::new()), "opening a tool-free thread")?;
+    let mut stream = env.stream(&client);
+    let turn = c.ok(session.turn("wait for capacity"), "starting the turn")?;
+    let notice = c.some(
+        stream.until(Duration::from_secs(20), |message| {
+            method_of(message) == Some("error") || turn_completed(&turn)(message)
+        }),
+        "an overload notice before the 350-second wait",
+    )?;
+    let parsed = Notification::parse(&notice);
+    c.that(
+        matches!(
+            parsed,
+            Notification::Error {
+                turn_id: Some(provider_turn),
+                thread_id: Some(provider_thread),
+                error_info: Some(CodexErrorInfo::ServerOverloaded),
+                will_retry: true,
+                ..
+            } if provider_turn == turn && provider_thread == session.thread_id
+        ) && !parsed.ends_turn(),
+        || format!("the first WebSocket overload did not announce an exact-turn retry: {notice}"),
+    )?;
+    c.ok(
+        session
+            .control()
+            .interrupt(cairn_models::interface::session::InterruptCause::OperatorStop),
+        "interrupting the announced retry wait",
+    )?;
+    let done = c.some(
+        stream.until(Duration::from_secs(20), turn_completed(&turn)),
+        "turn/completed after interrupting the retry wait",
+    )?;
+    c.that(
+        completed_status(&done) == Some(ProviderTurnStatus::Interrupted),
+        || format!("the interrupted retry wait ended {done}"),
     )?;
     env.no_egress(c)
 }
