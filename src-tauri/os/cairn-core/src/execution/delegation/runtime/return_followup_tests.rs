@@ -625,7 +625,7 @@ async fn a_task_the_watchdog_cut_twice_fails_saying_the_cut_did_it() {
     // The re-prompt reached the next turn, which the watchdog cut as well.
     orch.db
         .local
-        .execute_script(&format!(
+        .execute_script(format!(
             "UPDATE attention_pushes SET delivered_event_id = 'archived-delivery'
               WHERE recipient = '{child}';
              INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason,

@@ -203,7 +203,7 @@ pub async fn cut_turns_at_head_conn(
     let mut turns = Vec::new();
     let mut head_run = None;
     if start == recent.len() {
-        recent.truncate(0);
+        recent.clear();
         recent.push((
             head.id.clone(),
             head.state.clone(),

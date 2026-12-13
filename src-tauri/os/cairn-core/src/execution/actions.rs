@@ -1052,10 +1052,9 @@ async fn open_or_update_github_pr(
             "PR already exists for branch {}, updating instead",
             branch_name
         );
-        update_existing_github_pr(&origin, &vcs.gh_cwd, &branch_name, &title, body_str)?
-            .ok_or_else(|| {
-                format!("gh reported a pull request for `{branch_name}` that it cannot find")
-            })
+        update_existing_github_pr(&origin, &vcs.gh_cwd, &branch_name, &title, body_str)?.ok_or_else(
+            || format!("gh reported a pull request for `{branch_name}` that it cannot find"),
+        )
     })
     .await
     .map_err(|error| format!("PR subprocess task failed: {error}"))??;

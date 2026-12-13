@@ -356,7 +356,7 @@ mod tests {
                 Box::pin(async move {
                     let mut rows = conn.query(sql, ()).await?;
                     let row = rows.next().await?.expect("one row");
-                    Ok::<i64, DbError>(row.i64(0)?)
+                    row.i64(0)
                 })
             })
             .await
