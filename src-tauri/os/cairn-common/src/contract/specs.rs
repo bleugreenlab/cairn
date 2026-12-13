@@ -83,27 +83,27 @@ pub(crate) const PROGRESS_TEXT: KeySpec = KeySpec::new(
 );
 pub(crate) const EXECUTOR_MACHINE_SERVICES: KeySpec = KeySpec::with_aliases(
     "machineServices", &["machine_services"], KeyType::Object,
-    "{\"<pack>/<service>\": {} | {override:{command:\"/abs/path\"}} | null}: select a pack-declared machine service on this machine (running the pack's pinned artifact, or an absolute binary of the operator's choosing outside any agent-writable directory) or unselect it. Selecting runs a standing process outside every fence, so an agent's selection raises an operator card for exactly that machine, service, action and command, and is written only once approved; unselecting and clearing an override never ask. Send it on its own patch. The service's state and who set it are read from cairn://executors/<name>",
+    "{\"<pack>/<service>\": {} | {override:{command:\"/abs/path\"}} | null}: select the pack's artifact, an absolute override outside agent-writable directories, or unselect; send it on its own patch",
 );
 pub(crate) const EXECUTOR_REPAIRED: KeySpec = KeySpec::new(
     "repaired",
     KeyType::Bool,
-    "declare this machine repaired, re-arming every check infrastructure-suppressed on its environment and re-admitting it for projects it failed to prepare (a setup command not found); for a repair the executor's own attach probes cannot see. Does not lift a MISSING build-prerequisite verdict, which the executor's own re-check refreshes (at each attach and every 30 minutes)",
+    "true re-arms checks suppressed on this machine and clears its preparation refusals; not a MISSING build-prerequisite verdict",
 );
 pub(crate) const REBASE_RESOLUTION: KeySpec = KeySpec::new(
     "resolution",
     KeyType::Str,
-    "take-committed-tip — explicitly use the branch's committed tip content for the session's conflicting paths",
+    "take-committed-tip: the branch's committed tip for the session's conflicting paths",
 );
 pub(crate) const REBASE_FAST_FORWARD_BRANCH: KeySpec = KeySpec::new(
     "branch",
     KeyType::Str,
-    "fast-forward-from-origin only: `base` takes origin's copy of the branch this node is cut from instead of the node's own",
+    "fast-forward-from-origin only: `base` takes origin's copy of this node's base instead",
 );
 pub(crate) const REBASE_DROP_INCOMING_REASON: KeySpec = KeySpec::new(
     "drop_incoming_reason",
     KeyType::Str,
-    "why discarding the incoming hunks a take-committed-tip would drop is correct; only needed when the replay is refused for dropping them; for a file your branch deletes that the base edited, states where the base's change went (or why it is moot) and is recorded as that deletion's resolution; for a file both sides added after the fork, states that yours was made from the base's and is recorded as its resolution",
+    "why dropping the incoming hunks a take-committed-tip discards is correct; only when the replay is refused for dropping them",
 );
 pub(crate) const OLD_STRING: KeySpec = KeySpec::new(
     "old_string",
@@ -410,45 +410,48 @@ pub(crate) const REMOVAL_INCLUDE_SHARED: KeySpec = KeySpec::new(
 );
 
 pub(crate) const REBASE_SOURCE_COMMIT: KeySpec = KeySpec::new(
-    "source_commit", KeyType::Str,
-    "rebuild only: full immutable ID of the branch's last clean source commit; its conflicted rewrite and all later deltas must be provable",
+    "source_commit",
+    KeyType::Str,
+    "rebuild only: full ID of the branch's last clean source commit",
 );
 pub(crate) const REBASE_SOURCE_BASE: KeySpec = KeySpec::new(
     "source_base", KeyType::Str,
-    "rebuild only: owner-attested full immutable original branch cut; source_base..source_commit is deliberately declared to be this branch's own delta, excluding inherited parent changes (never inferred from today's merge base)",
+    "rebuild only: full ID of the original branch cut, attesting source_base..source_commit as this branch's own delta",
 );
 pub(crate) const REBASE_SOURCE_BASE_REASON: KeySpec = KeySpec::new(
-    "source_base_reason", KeyType::Str,
-    "rebuild only: required provenance explaining why source_base is the original own-delta boundary rather than inherited parent work; recorded with the recovery",
+    "source_base_reason",
+    KeyType::Str,
+    "rebuild only: why source_base is that boundary; recorded",
 );
 pub(crate) const REBASE_EXPECTED_TIP: KeySpec = KeySpec::new(
-    "expected_tip", KeyType::Str,
-    "rebuild only: full immutable flagged tip ID observed by the owner; a moved or ambiguous bookmark is refused",
+    "expected_tip",
+    KeyType::Str,
+    "rebuild only: full ID of the flagged tip you read",
 );
 pub(crate) const REBASE_ACTION: KeySpec = KeySpec::new(
     "action",
     KeyType::Str,
-    "replay — replay onto the base (a branch in merge catch-up mode merges the base in instead); fast-forward-from-origin — take origin's copy of the branch (or of its base, with branch:\"base\") now, only when it is a pure fast-forward of every version the store holds (a conflicted name whose versions origin's copy all contains is settled onto it); merge-origin — the owning node's remedy when the store's copy and origin's each hold commits the other lacks: one two-parent merge of both, pushed to origin as a fast-forward and then taken into the store, so nothing is rebased, dropped or force-pushed (refused with its paths when the two conflict); rebuild — rebuild a flagged branch onto its current base using explicit source_commit, owner-attested source_base, source_base_reason and expected_tip, pinning the flagged tip in a recovery ref and refusing unprovable later edits; refused while a run batch can still publish to the branch or while its parent's conflict session is open; repair — retry now the targeted repair of a recovery fence on this branch (only the recorded bookmarks and Git heads move); catch-up-mode — set (mode:\"merge\") or end (mode:\"replay\") this branch's merge catch-up mode, on the operator's approval; mark-reviewed — record that the owner reviewed the base's incoming changes through `through`; dismiss-acceptance — the owning node's repair for an `unknown` acceptance this page lists (needs acceptance_id, expected_head and reason, and nothing else): retires the row as dismissed and moves, exports and publishes nothing",
+    "replay | fast-forward-from-origin | merge-origin | repair | regenerate | rebuild (needs source_commit, source_base, source_base_reason, expected_tip) | catch-up-mode (needs mode) | mark-reviewed (needs through) | dismiss-acceptance (needs acceptance_id, expected_head, reason, and nothing else)",
 );
 pub(crate) const REBASE_ACCEPTANCE_ID: KeySpec = KeySpec::new(
     "acceptance_id",
     KeyType::Str,
-    "dismiss-acceptance only: the id of an `unknown` acceptance of this node's branch, as this page lists it; a pending row (it settles at the next write), an accepted row, or another branch's row is refused",
+    "dismiss-acceptance only: the id of an `unknown` acceptance this page lists",
 );
 pub(crate) const REBASE_EXPECTED_HEAD: KeySpec = KeySpec::new(
     "expected_head",
     KeyType::Str,
-    "dismiss-acceptance only: the branch's full current commit id as this page shows it; refused unless it is exactly the head read under the branch's reservation and the store lock (a prefix or a name is refused)",
+    "dismiss-acceptance only: the branch's full current commit id as this page shows it",
 );
 pub(crate) const REBASE_DISMISS_REASON: KeySpec = KeySpec::new(
     "reason",
     KeyType::Str,
-    "dismiss-acceptance only: why retiring the row is correct, recorded with it. The row's drop claims were never proven and are discarded, not accepted; a later publication must still account for every commit only origin holds, and may still refuse",
+    "dismiss-acceptance only: why retiring the row is correct; recorded",
 );
 pub(crate) const REBASE_CANCEL_HOLDING_BATCH: KeySpec = KeySpec::new(
     "cancel_holding_batch",
     KeyType::Bool,
-    "replay only: first cancel the run batch holding this branch at the mutation boundary (it is validating a tip the replay supersedes), then request the replay; a batch already publishing is left to finish and its commit stands",
+    "replay only: first cancel the run batch holding this branch",
 );
 pub(crate) const BATCH_ACTION: KeySpec = KeySpec::new(
     "action",
@@ -473,12 +476,12 @@ pub(crate) const BATCH_CANCEL_REASON: KeySpec = KeySpec::new(
 pub(crate) const REBASE_CATCH_UP_MODE: KeySpec = KeySpec::new(
     "mode",
     KeyType::Str,
-    "catch-up-mode only: merge — catch up with the base by one merge commit, never a replay; replay — end the mode",
+    "catch-up-mode only: merge (catch up by one merge commit) | replay (end the mode)",
 );
 pub(crate) const REBASE_REVIEW_PATHS: KeySpec = KeySpec::new(
     "review_paths",
     KeyType::Array(&KeyType::Str),
-    "catch-up-mode merge only: path globs (`*` within a directory, `**` across, a trailing `/` for a whole directory) whose base-side changes the owner must review before the branch lands",
+    "catch-up-mode merge only: globs (`*`, `**`, trailing `/`) whose base-side changes the owner reviews before landing",
 );
 pub(crate) const REBASE_REVIEWED_THROUGH: KeySpec = KeySpec::new(
     "reviewed_through",
@@ -488,12 +491,12 @@ pub(crate) const REBASE_REVIEWED_THROUGH: KeySpec = KeySpec::new(
 pub(crate) const REBASE_THROUGH: KeySpec = KeySpec::new(
     "through",
     KeyType::Str,
-    "mark-reviewed only: the base commit reviewed through; it must be in the branch and the default branch, at or after the current mark",
+    "mark-reviewed only: a commit of the branch's base, at or after the current mark",
 );
 pub(crate) const REBASE_FINGERPRINT: KeySpec = KeySpec::new(
     "fingerprint",
     KeyType::Str,
-    "the session fingerprint you read; a request naming a stale one is refused with a fresh diagnostic",
+    "the session fingerprint you read; a stale one is refused",
 );
 pub(crate) const UPDATES: KeySpec = KeySpec::new("updates", KeyType::Array(&KeyType::Object), "");
 pub(crate) const SKILL_NAME: KeySpec = KeySpec::new("name", KeyType::Str, "");
@@ -828,7 +831,7 @@ pub(crate) const EXECUTOR_RUNTIME_POLICY: KeySpec = KeySpec::with_aliases(
 pub(crate) const EXECUTOR_DRAINING: KeySpec = KeySpec::new(
     "draining",
     KeyType::Bool,
-    "true imposes the authenticated owning thread\'s record; false clears only that thread\'s record and imported legacy state. Other owners and fences remain; operator lifting requires accepted lift_drain. No live connection generation required",
+    "true imposes your thread's drain; false clears only yours and imported legacy state (an operator drain needs an accepted lift_drain)",
 );
 pub(crate) const EXECUTOR_DRAIN_REASON: KeySpec = KeySpec::new(
     "reason",
@@ -838,33 +841,33 @@ pub(crate) const EXECUTOR_DRAIN_REASON: KeySpec = KeySpec::new(
 pub(crate) const EXECUTOR_ROLE: KeySpec = KeySpec::new(
     "role",
     KeyType::Str,
-    "buildsOnly | general | inferenceOnly | publishOnly | servicesOnly: what this machine is for; omitted means general (or, re-enrolling, the role it holds). Durable runner-side state like draining: unfenced, works on an unreachable machine, and the machine is never told. inferenceOnly is never offered any batch class. servicesOnly takes service residents only (no run batch, check lane, REPL, terminal, dev instance or inference deployment), is ranked first for services, and is read as always on. publishOnly is the release publisher: enrol its own dedicated account with it, which then measures its isolation at attach; it takes publication legs only, the secret-bearing ones only while that isolation reads PASS, and the role is fixed at enrolment (no patch moves a machine to or from it)",
+    "buildsOnly | general | inferenceOnly | publishOnly | servicesOnly; omitted means general (or the held role); publishOnly is fixed at enrolment",
 );
 pub(crate) const EXECUTOR_PUBLISH_KINDS: KeySpec = KeySpec::with_aliases(
     "publishKinds",
     &["publish_kinds"],
     KeyType::Array(&KeyType::Str),
-    "executor | toolPin | desktopRelease: what a publishOnly machine publishes, and only with role publishOnly; omitted means executor and toolPin (or, re-enrolling, the kinds it holds). Fixed at enrolment like the role, and placement never offers a publisher a publication leg of another kind",
+    "executor | toolPin | desktopRelease, only with role publishOnly; omitted means executor and toolPin (or the held kinds); fixed at enrolment",
 );
 pub(crate) const EXECUTOR_BUILD_ROOT: KeySpec = KeySpec::new(
     "buildRoot",
     KeyType::Str,
-    "local only: an existing directory on another volume where the runner's own executor keeps its cells, managed objects, dependency catalog and build caches; null restores the home. Written while the volume is mounted (it gets a marker), and takes effect at the next runner start. While the volume is unplugged the machine stays attached and declines work that needs a cell, and it adopts its cells again when the volume returns",
+    "local only: an existing directory on a mounted volume for the executor's cells and caches, from the next runner start; null restores the home",
 );
 pub(crate) const EXECUTOR_OBJECT_MIRROR: KeySpec = KeySpec::with_aliases(
     "objectMirror",
     &["object_mirror"],
     KeyType::Object,
-    "remotely enrolled machines only: {storeCapBytes, packCacheCapBytes} makes this machine an object-plane mirror that serves the runner's Git objects to other executors on its peer listener ({} takes 32 GiB and 8 GiB; the store is held to at most a tenth of its build volume); null withdraws it and its mirror store is deleted",
+    "remotely enrolled machines only: {storeCapBytes, packCacheCapBytes} ({} for defaults) makes it a Git object mirror; null withdraws it and deletes its store",
 );
 pub(crate) const EXECUTOR_WEIGHT_ROOTS: KeySpec = KeySpec::new(
     "weightRoots",
     KeyType::Array(&KeyType::Str),
-    "absolute directories on this machine, such as another account's Hugging Face cache or model folder, where its inference starts look for pinned model files to reuse (verified by hash) before any download; replaces the earlier list, [] removes them. A root its executor's account cannot read is named on this page once the machine reports",
+    "absolute directories inference starts search for pinned model files before downloading; replaces the list, [] clears it",
 );
 pub(crate) const EXECUTOR_MEMORY_DIAGNOSTIC: KeySpec = KeySpec::new(
     "memoryDiagnostic", KeyType::Object,
-    "development local executor only: {runId,durationMs} attaches one measurement-only comparison to a currently registered runner process for 1..=60000 ms; null detaches. Requires expectedGeneration. Cannot be combined with other configuration. Reads never attach or sample",
+    "development local executor only: {runId, durationMs 1..=60000} attaches one memory comparison, null detaches; requires expectedGeneration, combines with no other configuration",
 );
 pub(crate) const EXECUTOR_EXPECTED_GENERATION: KeySpec = KeySpec::with_aliases(
     "expectedGeneration",
@@ -873,8 +876,9 @@ pub(crate) const EXECUTOR_EXPECTED_GENERATION: KeySpec = KeySpec::with_aliases(
     "the connection generation you read; required with runtimePolicy or memoryDiagnostic",
 );
 pub(crate) const EXECUTOR_REMOVAL_OPERATION_ID: KeySpec = KeySpec::new(
-    "operationId", KeyType::Str,
-    "caller-retained unique removal ID; reuse this and the frozen stable executor ID after an ambiguous failure to reconcile its durable receipt without repeating removal",
+    "operationId",
+    KeyType::Str,
+    "caller-retained unique removal ID; reuse it to reconcile an ambiguous failure",
 );
 pub(crate) const EXECUTOR_REMOVAL_CONFIRM: KeySpec = KeySpec::new(
     "confirm",
