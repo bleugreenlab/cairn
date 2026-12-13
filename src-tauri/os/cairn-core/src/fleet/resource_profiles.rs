@@ -1603,6 +1603,18 @@ enum PriorScope {
 /// [`PriorScope::Narrow`] the largest named process of its narrow suites. A
 /// largest rather than a typical number, because what it guards against is a
 /// kill.
+///
+/// Only suites that sampled their process within
+/// [`MEMORY_EVIDENCE_STALE_AFTER_MS`] of the scope's newest sample compete
+/// (`process_peak_at_unix_ms`; a completion that sampled nothing does not
+/// count, or a warm no-op of a small suite could push a large one out), so a
+/// suite the project retired, whose
+/// figure no completion can lower again, stops pricing compiles a week after
+/// the active suites move on. The window is relative to the newest row, not to
+/// the clock: the newest row always qualifies, so evidence that exists never
+/// reads as none, and a project that has been quiet for weeks keeps the
+/// largest figure of its last active week rather than the freshest row, which
+/// could be a small crate's.
 async fn load_class_prior(
     db: Arc<LocalDb>,
     project_id: &str,
@@ -1629,33 +1641,51 @@ async fn load_class_prior(
                 let mut rows = match scope {
                     PriorScope::Heavy => {
                         conn.query(
-                            "SELECT suite_key, executor_class, os, arch, upper_process_peak_bytes,
-                                process_peak_name
-                             FROM suite_memory_evidence
-                             WHERE substr(suite_key, 1, ?2) = ?1 AND process_peak_name = ?3
-                               AND upper_process_peak_bytes IS NOT NULL
+                            "WITH scope AS (
+                               SELECT suite_key, executor_class, os, arch, upper_process_peak_bytes,
+                                   process_peak_name,
+                                   COALESCE(process_peak_at_unix_ms, updated_at_unix_ms) AS sampled_at
+                               FROM suite_memory_evidence
+                               WHERE substr(suite_key, 1, ?2) = ?1 AND process_peak_name = ?3
+                                 AND upper_process_peak_bytes IS NOT NULL)
+                             SELECT suite_key, executor_class, os, arch, upper_process_peak_bytes,
+                                 process_peak_name
+                             FROM scope
+                             WHERE sampled_at >= (SELECT MAX(sampled_at) FROM scope) - ?4
                              ORDER BY upper_process_peak_bytes DESC
                              LIMIT 1",
-                            params![prefix.clone(), prefix.len() as i64, RUST_COMPILER_PROCESS],
+                            params![
+                                prefix.clone(),
+                                prefix.len() as i64,
+                                RUST_COMPILER_PROCESS,
+                                MEMORY_EVIDENCE_STALE_AFTER_MS as i64
+                            ],
                         )
                         .await?
                     }
                     PriorScope::Narrow => {
                         conn.query(
-                            "SELECT suite_key, executor_class, os, arch, upper_process_peak_bytes,
-                                process_peak_name
-                             FROM suite_memory_evidence
-                             WHERE substr(suite_key, 1, ?2) = ?1
-                               AND substr(suite_key, length(suite_key) - ?4 + 1) = ?3
-                               AND process_peak_name IS NOT NULL
-                               AND upper_process_peak_bytes IS NOT NULL
+                            "WITH scope AS (
+                               SELECT suite_key, executor_class, os, arch, upper_process_peak_bytes,
+                                   process_peak_name,
+                                   COALESCE(process_peak_at_unix_ms, updated_at_unix_ms) AS sampled_at
+                               FROM suite_memory_evidence
+                               WHERE substr(suite_key, 1, ?2) = ?1
+                                 AND substr(suite_key, length(suite_key) - ?4 + 1) = ?3
+                                 AND process_peak_name IS NOT NULL
+                                 AND upper_process_peak_bytes IS NOT NULL)
+                             SELECT suite_key, executor_class, os, arch, upper_process_peak_bytes,
+                                 process_peak_name
+                             FROM scope
+                             WHERE sampled_at >= (SELECT MAX(sampled_at) FROM scope) - ?5
                              ORDER BY upper_process_peak_bytes DESC
                              LIMIT 1",
                             params![
                                 prefix.clone(),
                                 prefix.len() as i64,
                                 NARROW_CLASS_SUFFIX,
-                                NARROW_CLASS_SUFFIX.len() as i64
+                                NARROW_CLASS_SUFFIX.len() as i64,
+                                MEMORY_EVIDENCE_STALE_AFTER_MS as i64
                             ],
                         )
                         .await?
@@ -1710,8 +1740,10 @@ pub(super) fn same_machine_total(killed_at_total: u64, total_bytes: u64) -> bool
 /// nothing about the cold compile, and one process's working set depends on
 /// the code, not on how busy the machine was. It falls only when the code
 /// did, as runs built from nothing on newer `source` show
-/// ([`PEAK_SUPERSEDED_AFTER`]); a class suite's never falls, since its runs
-/// are whichever commands of the class happened to run. The kills are not: a
+/// ([`PEAK_SUPERSEDED_AFTER`]), or as a week of whole compiles on newer
+/// source shows ([`PEAK_AGED_AFTER_COMPILES`]); a class suite's falls only
+/// by the week, since its runs are whichever commands of the class happened
+/// to run. The kills are not: a
 /// successful run of the suite here is the machine's later answer that it can
 /// hold it, and clears them. Compile-class work must also measure enough job
 /// processes to represent its width-dependent demand; a warm no-op cannot
@@ -2049,9 +2081,10 @@ async fn record_suite_evidence(
                 None => (None, None),
             };
             conn.execute(
-                r#"INSERT INTO suite_memory_evidence (suite_key, executor_class, os, arch, upper_process_peak_bytes, process_peak_name, oom_kill_count, oom_machine_total_bytes, updated_at_unix_ms, oom_kill_memory_brake, oom_crowded_kill_count, oom_crowded_most_co_resident, oom_crowded_memory_brake, oom_crowded_killed_at_unix_ms, upper_test_phase_peak_bytes, upper_test_phase_bytes_per_test, oom_event_json, oom_policy_observed_at_unix_ms, slot_jobs, slot_tree_peak_bytes)
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, CASE WHEN ?21 THEN ?19 ELSE NULL END, CASE WHEN ?21 THEN ?20 ELSE NULL END)
+                r#"INSERT INTO suite_memory_evidence (suite_key, executor_class, os, arch, upper_process_peak_bytes, process_peak_name, oom_kill_count, oom_machine_total_bytes, updated_at_unix_ms, oom_kill_memory_brake, oom_crowded_kill_count, oom_crowded_most_co_resident, oom_crowded_memory_brake, oom_crowded_killed_at_unix_ms, upper_test_phase_peak_bytes, upper_test_phase_bytes_per_test, oom_event_json, oom_policy_observed_at_unix_ms, slot_jobs, slot_tree_peak_bytes, process_peak_at_unix_ms)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, CASE WHEN ?21 THEN ?19 ELSE NULL END, CASE WHEN ?21 THEN ?20 ELSE NULL END, CASE WHEN ?5 IS NULL THEN NULL ELSE ?9 END)
                    ON CONFLICT(suite_key, executor_class, os, arch) DO UPDATE SET
+                     process_peak_at_unix_ms=CASE WHEN ?5 IS NULL THEN suite_memory_evidence.process_peak_at_unix_ms ELSE MAX(COALESCE(suite_memory_evidence.process_peak_at_unix_ms, 0), ?9) END,
                      upper_process_peak_bytes=CASE WHEN ?5 IS NULL THEN suite_memory_evidence.upper_process_peak_bytes WHEN suite_memory_evidence.upper_process_peak_bytes IS NULL OR ?5 >= suite_memory_evidence.upper_process_peak_bytes THEN ?5 ELSE suite_memory_evidence.upper_process_peak_bytes END,
                      process_peak_name=CASE WHEN ?5 IS NOT NULL AND (suite_memory_evidence.upper_process_peak_bytes IS NULL OR ?5 >= suite_memory_evidence.upper_process_peak_bytes) THEN COALESCE(?6, suite_memory_evidence.process_peak_name) ELSE suite_memory_evidence.process_peak_name END,
                      oom_kill_count=?7,
@@ -2109,14 +2142,15 @@ async fn record_suite_evidence(
                 .collect::<cairn_db::turso::Result<Vec<_>>>()?,
             )
             .await?;
-            if let Some((bytes, name)) = peak.filter(|_| !is_class_suite(&suite_key)) {
-                fold_process_peak(
-                    conn,
-                    PeakRows::Suite(&suite_key),
-                    &context,
-                    &peak_source.reading(bytes, name),
-                )
-                .await?;
+            // A kill that reported no size still starts the streak and the
+            // age over: it is new evidence whatever it measured.
+            let reading = match peak {
+                Some((bytes, name)) => Some(peak_source.reading(bytes, name)),
+                None if peak_source.killed => Some(peak_source.reading(0, None)),
+                None => None,
+            };
+            if let Some(reading) = reading {
+                fold_process_peak(conn, PeakRows::Suite(&suite_key), &context, &reading).await?;
             }
             Ok(())
         })
@@ -2143,7 +2177,38 @@ async fn record_suite_evidence(
 /// streak over, and a completed streak clears the platform's victims with
 /// the figure it lowers. A kill is evidence about the code that ran then;
 /// five clean runs built from nothing since are the evidence now.
+///
+/// The streak is never applied to a class suite: five cold runs of a small
+/// command of the class say nothing about the large one. A class suite falls
+/// only by age ([`PEAK_AGED_AFTER_COMPILES`]).
 pub(super) const PEAK_SUPERSEDED_AFTER: u32 = 5;
+
+/// How long memory evidence nothing refreshed still speaks: a class prior
+/// draws only on suites observed within this of the newest observation, and a
+/// largest process nothing re-reached for this long can fall by age. A week,
+/// the same span after which a duration profile stops speaking, kept as its
+/// own constant so the two policies can move apart.
+const MEMORY_EVIDENCE_STALE_AFTER_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+
+/// How many whole compiles on newer source must report a smaller largest
+/// process than a platform's standing figure, across at least
+/// [`MEMORY_EVIDENCE_STALE_AFTER_MS`] and with at least one of them built
+/// from nothing, before the largest of what they reported replaces it
+/// (cairn/9271).
+///
+/// The streak of [`PEAK_SUPERSEDED_AFTER`] runs built from nothing is slow,
+/// or never completes, for a figure whose work rarely starts from nothing,
+/// and a class suite's figure could never fall at all. A whole compile is one
+/// that compiled through and, for a Rust compile, cleared the job census,
+/// whatever the cell's warmth: a warm no-op or a one-crate rebuild fails the
+/// census and never counts. Ten is twice the streak, because a warm reading
+/// speaks less than a cold one; the one built from nothing keeps the new
+/// figure from falling below a cold whole compile of the newer source. On
+/// Linux the heaviest suite completes from nothing about twice a day, so a
+/// week holds about fourteen, and on a busy fleet the largest whole compile
+/// of a class over a week includes its heavy members. A quiet project never
+/// gathers ten, and its figure stands.
+const PEAK_AGED_AFTER_COMPILES: u32 = 10;
 
 /// What the runner knows about the source a completion ran, for the
 /// supersession rule.
@@ -2164,6 +2229,9 @@ pub(super) struct CompletedSource {
 struct PeakSource {
     tree_committed_at_unix_ms: Option<u64>,
     built_from_nothing: bool,
+    /// It compiled its whole work, warm or not ([`compiled_the_work`]).
+    compiled: bool,
+    finished_at_unix_ms: u64,
     /// The kernel killed the work for memory.
     killed: bool,
 }
@@ -2179,6 +2247,8 @@ impl PeakSource {
             tree_committed_at_unix_ms: source.committed_at_unix_ms,
             built_from_nothing: source.began_on_the_cell
                 && built_from_nothing(metadata, class, kind),
+            compiled: compiled_the_work(metadata, class, kind),
+            finished_at_unix_ms: metadata.finished_at_unix_ms,
             killed: matches!(metadata.stop, Some(CommandStop::OomKilled { .. })),
         }
     }
@@ -2189,6 +2259,8 @@ impl PeakSource {
             name,
             tree_committed_at_unix_ms: self.tree_committed_at_unix_ms,
             built_from_nothing: self.built_from_nothing,
+            compiled: self.compiled,
+            finished_at_unix_ms: self.finished_at_unix_ms,
             killed: self.killed,
         }
     }
@@ -2197,16 +2269,7 @@ impl PeakSource {
 /// Whether a completion compiled its whole work from nothing, so that its
 /// largest process is the largest its source holds: the executor says no
 /// retained cell had done this work class, the cell was not cloned from a
-/// sibling's build products, the compile ran to its end (the run succeeded,
-/// or its tests started), and, for a Rust compile, it ran enough build jobs
-/// to be the work rather than a fragment of it, the bar a clean run clears
-/// to release kills.
-///
-/// The job floor is a Rust compile's alone: cargo's incremental build can
-/// rebuild a crate or two on an otherwise cold cell and so measure a
-/// fragment. Other work (a formatter, a typecheck, a test runner, the
-/// frontend bundle) may never run eight processes past the census floor at
-/// all, and held to it could never lower a peak a since-fixed run once set.
+/// sibling's build products, and it compiled the work ([`compiled_the_work`]).
 fn built_from_nothing(
     metadata: &CellExecutionMeta,
     class: CellCommandClass,
@@ -2225,12 +2288,31 @@ fn built_from_nothing(
             seed: CellSeed::Clone { .. }
         })
     );
+    unprepared && !cloned && compiled_the_work(metadata, class, kind)
+}
+
+/// Whether a completion compiled its whole work, whatever it began on: the
+/// compile ran to its end (the run succeeded, or its tests started) and, for
+/// a Rust compile, it ran enough build jobs to be the work rather than a
+/// fragment of it, the bar a clean run clears to release kills. The census is
+/// the item's own, so a later batch item that compiled counts too.
+///
+/// The job floor is a Rust compile's alone: cargo's incremental build can
+/// rebuild a crate or two on an otherwise cold cell and so measure a
+/// fragment. Other work (a formatter, a typecheck, a test runner, the
+/// frontend bundle) may never run eight processes past the census floor at
+/// all, and held to it could never lower a peak a since-fixed run once set.
+fn compiled_the_work(
+    metadata: &CellExecutionMeta,
+    class: CellCommandClass,
+    kind: CompletionKind,
+) -> bool {
     let compiled_through = kind == CompletionKind::Succeeded || metadata.test_phase.is_some();
     let whole_work = !class.compiles_rust()
         || metadata
             .build_job_processes
             .is_some_and(|jobs| jobs.speaks_for_a_typical_job());
-    unprepared && !cloned && compiled_through && whole_work
+    compiled_through && whole_work
 }
 
 /// One completion's largest process, as the supersession rule reads it.
@@ -2240,6 +2322,8 @@ struct PeakReading {
     name: Option<String>,
     tree_committed_at_unix_ms: Option<u64>,
     built_from_nothing: bool,
+    compiled: bool,
+    finished_at_unix_ms: u64,
     killed: bool,
 }
 
@@ -2254,6 +2338,11 @@ struct PlatformPeak {
     standing_tree_at: Option<u64>,
     /// Completions built from nothing on newer source that reported less.
     from_nothing: u32,
+    /// Whole compiles on newer source that reported less, warm or not.
+    compiled: u32,
+    /// When the first completion on newer source that reported less
+    /// finished: the start of the figure's age.
+    since: Option<u64>,
     /// The largest process any completion on newer source reported since the
     /// streak began, built from nothing or not.
     lower: Option<(u64, Option<String>)>,
@@ -2267,38 +2356,50 @@ enum PeakStep {
     /// its source.
     Raised,
     /// Smaller, on newer source: folded into the streak, counted toward
-    /// supersession only when built from nothing.
-    Lower { counts: bool },
-    /// It completed the streak: the platform's figure is now `bytes`, as of
-    /// the newest source the streak saw.
+    /// the streak only when built from nothing, and toward age only when it
+    /// compiled its whole work.
+    Lower { counts: bool, compiled: bool },
+    /// It completed the streak or the age: the platform's figure is now
+    /// `bytes`, as of the newest source the streak saw.
     Superseded {
         bytes: u64,
         name: Option<String>,
         tree_at: u64,
+        by: Supersession,
     },
     /// Smaller, on source no newer than the figure's, or undated: it says
     /// nothing about whether the code shrank.
     Unrelated,
 }
 
+/// Which rule superseded a platform's figure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Supersession {
+    /// [`PEAK_SUPERSEDED_AFTER`] runs built from nothing.
+    FromNothing,
+    /// A week of [`PEAK_AGED_AFTER_COMPILES`] whole compiles.
+    Aged,
+}
+
 impl PlatformPeak {
-    fn fold_row(
-        &mut self,
-        standing: Option<u64>,
-        standing_tree_at: Option<u64>,
-        from_nothing: u32,
-        lower: Option<(u64, Option<String>)>,
-        lower_tree_at: Option<u64>,
-    ) {
-        self.standing = self.standing.max(standing);
-        self.standing_tree_at = self.standing_tree_at.max(standing_tree_at);
-        self.from_nothing = self.from_nothing.saturating_add(from_nothing);
-        if let Some((bytes, name)) = lower {
+    /// Read one more of the platform's rows into the figure: the largest
+    /// standing and lower figures, the newest sources, the summed counts, and
+    /// the oldest start of the age.
+    fn fold(&mut self, row: Self) {
+        self.standing = self.standing.max(row.standing);
+        self.standing_tree_at = self.standing_tree_at.max(row.standing_tree_at);
+        self.from_nothing = self.from_nothing.saturating_add(row.from_nothing);
+        self.compiled = self.compiled.saturating_add(row.compiled);
+        self.since = match (self.since, row.since) {
+            (Some(held), Some(since)) => Some(held.min(since)),
+            (held, since) => held.or(since),
+        };
+        if let Some((bytes, name)) = row.lower {
             if self.lower.as_ref().is_none_or(|(held, _)| bytes > *held) {
                 self.lower = Some((bytes, name));
             }
         }
-        self.lower_tree_at = self.lower_tree_at.max(lower_tree_at);
+        self.lower_tree_at = self.lower_tree_at.max(row.lower_tree_at);
     }
 
     /// A reading at least the standing figure raises it, as it always has.
@@ -2309,7 +2410,13 @@ impl PlatformPeak {
     /// but its silence about the units it did not rebuild proves nothing.
     /// A kill starts the streak over whatever its size: it is new evidence,
     /// and the clean runs before it cannot retire it.
-    fn step(&self, reading: &PeakReading) -> PeakStep {
+    ///
+    /// The figure also falls by age: once [`PEAK_AGED_AFTER_COMPILES`] whole
+    /// compiles on newer source, at least one built from nothing, have
+    /// reported less across [`MEMORY_EVIDENCE_STALE_AFTER_MS`], it falls to
+    /// the largest of what they reported. Only age applies where `streak` is
+    /// false, a class suite's figure.
+    fn step(&self, reading: &PeakReading, streak: bool) -> PeakStep {
         if reading.killed
             || self
                 .standing
@@ -2326,12 +2433,32 @@ impl PlatformPeak {
         {
             return PeakStep::Unrelated;
         }
-        let counted = self.from_nothing + u32::from(reading.built_from_nothing);
-        if !reading.built_from_nothing || counted < PEAK_SUPERSEDED_AFTER {
+        let from_nothing = self.from_nothing + u32::from(reading.built_from_nothing);
+        let compiled = self.compiled + u32::from(reading.compiled);
+        // The week runs from one whole compile to another: a reading that
+        // compiled nothing can neither start it nor finish it.
+        let finished = reading.finished_at_unix_ms;
+        let since = match self.since {
+            Some(since) if reading.compiled => Some(since.min(finished)),
+            None if reading.compiled => Some(finished),
+            held => held,
+        };
+        let by = if streak && reading.built_from_nothing && from_nothing >= PEAK_SUPERSEDED_AFTER {
+            Supersession::FromNothing
+        } else if reading.compiled
+            && compiled >= PEAK_AGED_AFTER_COMPILES
+            && from_nothing >= 1
+            && since.is_some_and(|since| {
+                finished.saturating_sub(since) >= MEMORY_EVIDENCE_STALE_AFTER_MS
+            })
+        {
+            Supersession::Aged
+        } else {
             return PeakStep::Lower {
                 counts: reading.built_from_nothing,
+                compiled: reading.compiled,
             };
-        }
+        };
         let (bytes, name) = match &self.lower {
             Some((held, name)) if *held > reading.bytes => (*held, name.clone()),
             _ => (reading.bytes, reading.name.clone()),
@@ -2340,6 +2467,7 @@ impl PlatformPeak {
             bytes,
             name,
             tree_at: self.lower_tree_at.map_or(tree_at, |at| at.max(tree_at)),
+            by,
         }
     }
 }
@@ -2424,14 +2552,24 @@ impl PeakRows<'_> {
             Self::Identity(identity) => format!("command {}", identity.key),
         }
     }
+
+    /// Whether the built-from-nothing streak may supersede these rows'
+    /// figure. A class suite's runs are whichever commands of the class ran,
+    /// so it falls only by age.
+    fn streak_applies(self) -> bool {
+        match self {
+            Self::Suite(key) => !is_class_suite(key),
+            Self::Identity(_) => true,
+        }
+    }
 }
 
 /// Fold one completion's largest process into its platform's streak, in the
 /// write that already recorded it on this machine context's row (so a raise
 /// is already there), and supersede the platform's figure when the streak
-/// is complete: every row of the platform above the new figure is lowered to
-/// it, an identity's recorded victims are retired, and every row's streak
-/// starts over.
+/// or the age is complete: every row of the platform above the new figure is
+/// lowered to it, an identity's recorded victims are retired, and every row's
+/// streak and age start over.
 async fn fold_process_peak(
     conn: &crate::storage::TrackedConnection,
     rows: PeakRows<'_>,
@@ -2449,31 +2587,37 @@ async fn fold_process_peak(
                 format!(
                     "SELECT {standing}, peak_tree_committed_at_unix_ms,
                             lower_from_nothing, lower_process_peak_bytes,
-                            lower_process_peak_name, lower_tree_committed_at_unix_ms
+                            lower_process_peak_name, lower_tree_committed_at_unix_ms,
+                            lower_compiled, lower_since_unix_ms
                      FROM {table} WHERE {platform}"
                 ),
                 platform_values.clone(),
             )
             .await?;
         let unsigned = |value: Option<i64>| value.map(|value| value.max(0) as u64);
+        let count = |value: i64| u32::try_from(value.max(0)).unwrap_or(u32::MAX);
         while let Some(row) = found.next().await? {
-            held.fold_row(
-                unsigned(row.get::<Option<i64>>(0)?),
-                unsigned(row.get::<Option<i64>>(1)?),
-                u32::try_from(row.get::<i64>(2)?.max(0)).unwrap_or(u32::MAX),
-                unsigned(row.get::<Option<i64>>(3)?)
+            held.fold(PlatformPeak {
+                standing: unsigned(row.get::<Option<i64>>(0)?),
+                standing_tree_at: unsigned(row.get::<Option<i64>>(1)?),
+                from_nothing: count(row.get::<i64>(2)?),
+                lower: unsigned(row.get::<Option<i64>>(3)?)
                     .map(|bytes| (bytes, row.get::<Option<String>>(4).ok().flatten())),
-                unsigned(row.get::<Option<i64>>(5)?),
-            );
+                lower_tree_at: unsigned(row.get::<Option<i64>>(5)?),
+                compiled: count(row.get::<i64>(6)?),
+                since: unsigned(row.get::<Option<i64>>(7)?),
+            });
         }
     }
-    let step = held.step(reading);
+    let step = held.step(reading, rows.streak_applies());
     let (here, here_values) = rows.here(context);
     let at = |values: &Vec<Value>, offset: usize| values.len() + offset;
     let restart = format!(
         "UPDATE {table} SET lower_from_nothing = 0, lower_process_peak_bytes = NULL,
-             lower_process_peak_name = NULL, lower_tree_committed_at_unix_ms = NULL
-         WHERE {platform} AND (lower_from_nothing > 0 OR lower_process_peak_bytes IS NOT NULL)"
+             lower_process_peak_name = NULL, lower_tree_committed_at_unix_ms = NULL,
+             lower_compiled = 0, lower_since_unix_ms = NULL
+         WHERE {platform} AND (lower_from_nothing > 0 OR lower_process_peak_bytes IS NOT NULL
+             OR lower_compiled > 0 OR lower_since_unix_ms IS NOT NULL)"
     );
     let stand_on = |tree_at: u64| {
         let mut values = here_values.clone();
@@ -2495,13 +2639,15 @@ async fn fold_process_peak(
                 conn.execute(sql.as_str(), values).await?;
             }
         }
-        PeakStep::Lower { counts } => {
+        PeakStep::Lower { counts, compiled } => {
             let mut values = here_values.clone();
-            let (counted, bytes, name, tree) = (
+            let (counted, bytes, name, tree, whole, finished) = (
                 at(&values, 1),
                 at(&values, 2),
                 at(&values, 3),
                 at(&values, 4),
+                at(&values, 5),
+                at(&values, 6),
             );
             let sql = format!(
                 "UPDATE {table} SET
@@ -2511,7 +2657,11 @@ async fn fold_process_peak(
                          THEN ?{name} ELSE lower_process_peak_name END,
                      lower_process_peak_bytes = MAX(COALESCE(lower_process_peak_bytes, 0), ?{bytes}),
                      lower_tree_committed_at_unix_ms =
-                         MAX(COALESCE(lower_tree_committed_at_unix_ms, 0), ?{tree})
+                         MAX(COALESCE(lower_tree_committed_at_unix_ms, 0), ?{tree}),
+                     lower_compiled = lower_compiled + ?{whole},
+                     lower_since_unix_ms = CASE WHEN ?{whole} = 1
+                         THEN MIN(COALESCE(lower_since_unix_ms, ?{finished}), ?{finished})
+                         ELSE lower_since_unix_ms END
                  WHERE {here}"
             );
             values.extend([
@@ -2519,6 +2669,8 @@ async fn fold_process_peak(
                 Value::Integer(reading.bytes as i64),
                 reading.name.clone().map_or(Value::Null, Value::Text),
                 Value::Integer(reading.tree_committed_at_unix_ms.unwrap_or(0) as i64),
+                Value::Integer(i64::from(*compiled)),
+                Value::Integer(reading.finished_at_unix_ms as i64),
             ]);
             conn.execute(sql.as_str(), values).await?;
         }
@@ -2526,6 +2678,7 @@ async fn fold_process_peak(
             bytes,
             name,
             tree_at,
+            by,
         } => {
             let mut values = platform_values.clone();
             let (to, named) = (at(&values, 1), at(&values, 2));
@@ -2542,8 +2695,9 @@ async fn fold_process_peak(
                 name.clone().map_or(Value::Null, Value::Text),
             ]);
             conn.execute(sql.as_str(), values).await?;
-            // Every kill on the platform predates the streak, since a kill
-            // starts it over, so the streak's runs speak for all of them.
+            // Every kill on the platform predates the streak and the age,
+            // since a kill starts both over, so their runs speak for all of
+            // them.
             if let PeakRows::Identity(_) = rows {
                 conn.execute(
                     format!(
@@ -2565,8 +2719,8 @@ async fn fold_process_peak(
                 platform = %format!("{} {}", context.os, context.arch),
                 from_bytes = held.standing.unwrap_or(0),
                 to_bytes = *bytes,
-                after = PEAK_SUPERSEDED_AFTER,
-                "largest process superseded by runs built from nothing on newer source"
+                by = ?by,
+                "largest process superseded"
             );
         }
         PeakStep::Unrelated => {}
@@ -3369,7 +3523,8 @@ pub(super) async fn observe_completed(
         // The largest single process rises and never decays: a warm run
         // says nothing about the cold compile, and nothing beside a process
         // inflates its working set. It falls only when runs built from
-        // nothing on newer source show the code shrank.
+        // nothing, or a week of whole compiles, on newer source show the
+        // code shrank.
         metadata.peak_process.as_ref(),
         PeakSource::of(metadata, class, kind, source),
     )
@@ -3461,8 +3616,9 @@ pub(super) async fn observe_memory_kill(
 
 /// Retain exact events independently of the historical victim floor. Only a
 /// newer event replaces the latest-event projection. The floor rises with
-/// each kill and is retired only by the streak that supersedes a largest
-/// process ([`PEAK_SUPERSEDED_AFTER`]), which the kill starts over.
+/// each kill and is retired only by the streak or the age that supersedes a
+/// largest process ([`PEAK_SUPERSEDED_AFTER`], [`PEAK_AGED_AFTER_COMPILES`]),
+/// both of which the kill starts over.
 async fn record_memory_kill(
     db: Arc<LocalDb>,
     identity: &CommandResourceIdentity,
@@ -5768,6 +5924,28 @@ mod process_peak_tests {
         }
     }
 
+    /// A warm completion that compiled its whole work: its job census clears
+    /// the floor.
+    fn warm_compile(peak: u64, at: u64) -> CellExecutionMeta {
+        CellExecutionMeta {
+            warmth: Some(ExecutionWarmth::PreparedWarmSlot),
+            ..from_nothing(peak, at)
+        }
+    }
+
+    /// A warm completion that rebuilt a crate or two: its job census falls
+    /// short of the floor.
+    fn warm_no_op(peak: u64, at: u64) -> CellExecutionMeta {
+        CellExecutionMeta {
+            build_job_processes: Some(BuildJobProcesses {
+                processes: BuildJobProcesses::TYPICAL_FROM_PROCESSES - 1,
+                largest_bytes: peak,
+                typical_bytes: GIB,
+            }),
+            ..warm_compile(peak, at)
+        }
+    }
+
     fn dated(committed_at_unix_ms: u64) -> CompletedSource {
         CompletedSource {
             committed_at_unix_ms: Some(committed_at_unix_ms),
@@ -5845,8 +6023,152 @@ mod process_peak_tests {
             name: Some("rustc".into()),
             tree_committed_at_unix_ms: tree_at,
             built_from_nothing,
+            compiled: built_from_nothing,
+            finished_at_unix_ms: 0,
             killed: false,
         }
+    }
+
+    /// A smaller reading on source newer than [`standing_at_30`]'s, finished
+    /// at `finished`.
+    fn whole(bytes: u64, finished: u64, built_from_nothing: bool, compiled: bool) -> PeakReading {
+        PeakReading {
+            bytes,
+            name: Some("rustc".into()),
+            tree_committed_at_unix_ms: Some(DAY_MS + finished),
+            built_from_nothing,
+            compiled,
+            finished_at_unix_ms: finished,
+            killed: false,
+        }
+    }
+
+    fn standing_at_30() -> PlatformPeak {
+        PlatformPeak {
+            standing: Some(30 * GIB),
+            standing_tree_at: Some(DAY_MS),
+            ..PlatformPeak::default()
+        }
+    }
+
+    /// Step each reading in turn from [`standing_at_30`], folding a smaller
+    /// one in as `fold_process_peak` does, and return the step that
+    /// superseded the figure, or the last one.
+    fn last_step(readings: impl IntoIterator<Item = PeakReading>, streak: bool) -> PeakStep {
+        let mut held = standing_at_30();
+        let mut step = PeakStep::Unrelated;
+        for reading in readings {
+            step = held.step(&reading, streak);
+            match step {
+                PeakStep::Lower { counts, compiled } => held.fold(PlatformPeak {
+                    from_nothing: u32::from(counts),
+                    compiled: u32::from(compiled),
+                    since: compiled.then_some(reading.finished_at_unix_ms),
+                    lower: Some((reading.bytes, reading.name.clone())),
+                    lower_tree_at: reading.tree_committed_at_unix_ms,
+                    ..PlatformPeak::default()
+                }),
+                PeakStep::Superseded { .. } => break,
+                _ => {}
+            }
+        }
+        step
+    }
+
+    /// cairn/9271: a figure nothing re-reached for a week falls to the
+    /// largest reading of that week once enough whole compiles, one built
+    /// from nothing, reported less, whether or not the streak applies. The
+    /// largest may be a warm reading that rebuilt the largest unit.
+    #[test]
+    fn a_figure_ages_out_after_a_week_of_whole_compiles_with_one_from_nothing() {
+        let base = 10 * DAY_MS;
+        let n = u64::from(PEAK_AGED_AFTER_COMPILES);
+        let span = 8 * DAY_MS / (n - 1);
+        let readings = || {
+            [
+                whole(22 * GIB, base, false, true),
+                whole(20 * GIB, base + span, true, true),
+            ]
+            .into_iter()
+            .chain((2..n).map(move |k| whole(18 * GIB, base + k * span, false, true)))
+        };
+        for streak in [true, false] {
+            assert_eq!(
+                last_step(readings(), streak),
+                PeakStep::Superseded {
+                    bytes: 22 * GIB,
+                    name: Some("rustc".into()),
+                    tree_at: DAY_MS + base + (n - 1) * span,
+                    by: Supersession::Aged,
+                },
+                "streak applies: {streak}"
+            );
+        }
+    }
+
+    /// Each of age's three terms is needed: a week, ten whole compiles, and
+    /// one of them built from nothing. Warm runs below the job census never
+    /// count, however many there are and however long they span.
+    #[test]
+    fn aging_needs_a_week_ten_whole_compiles_and_one_from_nothing() {
+        let base = 10 * DAY_MS;
+        let n = u64::from(PEAK_AGED_AFTER_COMPILES);
+        let over = |days: u64, from_nothing_at: Option<u64>| {
+            (0..n).map(move |k| {
+                whole(
+                    20 * GIB,
+                    base + k * days * DAY_MS / (n - 1),
+                    Some(k) == from_nothing_at,
+                    true,
+                )
+            })
+        };
+        assert!(matches!(
+            last_step(over(8, Some(0)), false),
+            PeakStep::Superseded { .. }
+        ));
+        assert!(
+            matches!(last_step(over(6, Some(0)), false), PeakStep::Lower { .. }),
+            "ten whole compiles inside a week age nothing"
+        );
+        assert!(
+            matches!(last_step(over(8, None), false), PeakStep::Lower { .. }),
+            "a week of warm compiles with none built from nothing ages nothing"
+        );
+        assert!(
+            matches!(
+                last_step(over(8, None).take(n as usize - 1), false),
+                PeakStep::Lower { .. }
+            ),
+            "nine whole compiles age nothing"
+        );
+        let no_ops = (0..200u64).map(|k| {
+            let cold = k % 50 == 0;
+            whole(20 * GIB, base + k * 30 * DAY_MS / 199, cold, cold)
+        });
+        assert!(
+            matches!(last_step(no_ops, false), PeakStep::Lower { .. }),
+            "a month of warm no-ops beside a few runs built from nothing ages nothing"
+        );
+
+        // A reading that compiled nothing neither finishes the week nor
+        // starts it.
+        let no_op = |finished| whole(20 * GIB, finished, false, false);
+        let early = over(1, Some(0)).chain([no_op(base + 8 * DAY_MS)]);
+        assert!(
+            matches!(last_step(early, false), PeakStep::Lower { .. }),
+            "ten whole compiles in a day, then a no-op a week later"
+        );
+        let late = [no_op(base)]
+            .into_iter()
+            .chain(over(1, Some(0)).map(|reading| PeakReading {
+                finished_at_unix_ms: reading.finished_at_unix_ms + 8 * DAY_MS,
+                ..reading
+            }));
+        assert!(
+            matches!(last_step(late, false), PeakStep::Lower { .. }),
+            "a no-op, then ten whole compiles in a day a week later"
+        );
     }
 
     /// cairn/6262: the rule on its own. A reading at least the standing
@@ -5863,12 +6185,12 @@ mod process_peak_tests {
             ..PlatformPeak::default()
         };
         assert_eq!(
-            held.step(&reading(4 * GIB, None, true)),
+            held.step(&reading(4 * GIB, None, true), true),
             PeakStep::Unrelated,
             "an undated run says nothing about newer source"
         );
         assert_eq!(
-            held.step(&reading(4 * GIB, Some(DAY_MS), true)),
+            held.step(&reading(4 * GIB, Some(DAY_MS), true), true),
             PeakStep::Unrelated,
             "the figure's own source is not newer than itself"
         );
@@ -5885,7 +6207,7 @@ mod process_peak_tests {
             ..almost
         };
         assert!(matches!(
-            undated.step(&reading(4 * GIB, Some(1), true)),
+            undated.step(&reading(4 * GIB, Some(1), true), true),
             PeakStep::Superseded { .. }
         ));
     }
@@ -6390,11 +6712,12 @@ mod process_peak_tests {
         assert_eq!(kill_floor_on(&db, &ub3, &id).await, None);
     }
 
-    /// A class suite's runs are whichever commands of the class ran, so a
-    /// run of a small one says nothing about the large one: its figure stays
-    /// rise-only.
+    /// A class suite's runs are whichever commands of the class ran, so five
+    /// small runs built from nothing say nothing about the large one: the
+    /// streak never lowers its figure. A week of whole compiles of the class
+    /// does, and the heavy prior follows it down.
     #[tokio::test]
-    async fn a_class_suites_largest_process_never_falls() {
+    async fn a_class_suites_largest_process_falls_only_by_age() {
         let db = Arc::new(crate::storage::migrated_test_db("process-peak-class-suite.db").await);
         let fedora = context("fedora:fedora");
         let class = suite_key("cairn", None, CellCommandClass::CargoTest);
@@ -6414,22 +6737,372 @@ mod process_peak_tests {
                 .await
             }
         };
+        let class_figure = || {
+            let (db, fedora, class) = (db.clone(), fedora.clone(), class.clone());
+            async move {
+                resolve_process_demand(
+                    db,
+                    None,
+                    class.as_deref(),
+                    CellCommandClass::CargoTest,
+                    None,
+                    &fedora,
+                )
+                .await
+                .demand
+                .unwrap()
+                .peak_bytes
+            }
+        };
         observe(from_nothing(10 * GIB, 1), dated(DAY_MS)).await;
         for at in 2..2 + u64::from(PEAK_SUPERSEDED_AFTER) {
             observe(from_nothing(GIB, at), dated(2 * DAY_MS)).await;
         }
-        let demand = resolve_process_demand(
+        assert_eq!(class_figure().await, 10 * GIB, "the streak never applies");
+        for at in 10..10 + u64::from(PEAK_AGED_AFTER_COMPILES - PEAK_SUPERSEDED_AFTER - 1) {
+            observe(warm_compile(3 * GIB, at), dated(2 * DAY_MS)).await;
+        }
+        assert_eq!(class_figure().await, 10 * GIB);
+        observe(warm_compile(2 * GIB, 8 * DAY_MS), dated(3 * DAY_MS)).await;
+        assert_eq!(class_figure().await, 3 * GIB, "a week of whole compiles");
+        let compile = ad_hoc_identity(
+            "cairn",
+            "cargo check -p cairn-core",
+            CellCommandClass::CargoCheck,
+        )
+        .unwrap();
+        let prior = resolve_process_demand(
             db.clone(),
-            None,
-            class.as_deref(),
-            CellCommandClass::CargoTest,
+            Some(&compile),
+            suite_key("cairn", Some(&compile), CellCommandClass::CargoCheck).as_deref(),
+            CellCommandClass::CargoCheck,
             None,
             &fedora,
         )
         .await
         .demand
         .unwrap();
-        assert_eq!(demand.peak_bytes, 10 * GIB);
+        assert_eq!(
+            (prior.peak_bytes, prior.suite.as_deref()),
+            (3 * GIB, Some("class:cargoTest")),
+            "the heavy prior follows the class suite down"
+        );
+    }
+
+    /// A kill the executor reported with no size, of a process it never
+    /// sampled, still starts a class suite's age over: one more whole compile
+    /// after it cannot complete a week begun before it.
+    #[tokio::test]
+    async fn a_kill_without_a_size_starts_a_class_suites_age_over() {
+        let db = Arc::new(crate::storage::migrated_test_db("process-peak-unsized-kill.db").await);
+        let fedora = context("fedora:fedora");
+        let class = suite_key("cairn", None, CellCommandClass::CargoClippy);
+        let observe = |meta: CellExecutionMeta, kind, source| {
+            let (db, fedora, class) = (db.clone(), fedora.clone(), class.clone());
+            async move {
+                observe_suite(
+                    db,
+                    class.as_deref(),
+                    CellCommandClass::CargoClippy,
+                    &fedora,
+                    &meta,
+                    kind,
+                    MachineAdmission::default(),
+                    source,
+                )
+                .await
+            }
+        };
+        let ok = CompletionKind::Succeeded;
+        observe(from_nothing(10 * GIB, 1), ok, dated(DAY_MS)).await;
+        observe(from_nothing(3 * GIB, 2), ok, dated(2 * DAY_MS)).await;
+        for at in 3..2 + u64::from(PEAK_AGED_AFTER_COMPILES - 1) {
+            observe(warm_compile(3 * GIB, at), ok, dated(2 * DAY_MS)).await;
+        }
+        let mut killed = oom_killed_for_test(GIB, Some(15 * GIB), 0, 3 * DAY_MS);
+        if let Some(CommandStop::OomKilled { rss_bytes, .. }) = killed.stop.as_mut() {
+            *rss_bytes = None;
+        }
+        assert_eq!(killed.peak_process, None);
+        observe(killed, CompletionKind::Failed, CompletedSource::default()).await;
+        observe(warm_compile(3 * GIB, 8 * DAY_MS), ok, dated(3 * DAY_MS)).await;
+        let demand = resolve_process_demand(
+            db.clone(),
+            None,
+            class.as_deref(),
+            CellCommandClass::CargoClippy,
+            None,
+            &fedora,
+        )
+        .await
+        .demand
+        .unwrap();
+        assert_eq!(
+            demand.peak_bytes,
+            10 * GIB,
+            "the week began before the kill, so it cannot lower the figure"
+        );
+    }
+
+    /// Identity-only and suite-only process demand for `id` on `machine`.
+    async fn figures(
+        db: &Arc<LocalDb>,
+        machine: &ProfileContext,
+        id: &CommandResourceIdentity,
+    ) -> [u64; 2] {
+        let suite = suite_key("cairn", Some(id), CellCommandClass::CargoTest);
+        let mut figures = [0; 2];
+        for (slot, (identity, suite)) in [(Some(id), None), (None, suite.as_deref())]
+            .into_iter()
+            .enumerate()
+        {
+            figures[slot] = resolve_process_demand(
+                db.clone(),
+                identity,
+                suite,
+                CellCommandClass::CargoTest,
+                None,
+                machine,
+            )
+            .await
+            .demand
+            .unwrap()
+            .peak_bytes;
+        }
+        figures
+    }
+
+    /// cairn/9271: a sustained reduction lowers both a suite's figure and a
+    /// command identity's by age, never before the week is out, and a warm
+    /// run that rebuilt only a crate or two never lowers the price of a real
+    /// compile, however many of them run.
+    #[tokio::test]
+    async fn a_sustained_reduction_lowers_a_figure_by_age_and_a_warm_no_op_never_does() {
+        let db = Arc::new(crate::storage::migrated_test_db("process-peak-aged.db").await);
+        let fedora = context("fedora:fedora");
+        let base = 10 * DAY_MS;
+        let n = u64::from(PEAK_AGED_AFTER_COMPILES);
+        let span = 6 * DAY_MS / (n - 1);
+        type Run = fn(u64, u64) -> CellExecutionMeta;
+        let warm_runs: [(&str, Run, u64); 2] = [
+            ("rust-tests-aged", warm_compile, 22 * GIB),
+            ("rust-tests-no-op", warm_no_op, 30 * GIB),
+        ];
+        for (check, warm, settles_at) in warm_runs {
+            let id = CommandResourceIdentity {
+                version: 1,
+                key: check.into(),
+                suite: Some(check.into()),
+            };
+            learn(&db, &fedora, &id, &from_nothing(30 * GIB, 1), dated(DAY_MS)).await;
+            learn(
+                &db,
+                &fedora,
+                &id,
+                &from_nothing(20 * GIB, base),
+                dated(base),
+            )
+            .await;
+            for k in 1..n {
+                let at = base + k * span;
+                learn(&db, &fedora, &id, &warm((20 + k % 3) * GIB, at), dated(at)).await;
+            }
+            assert_eq!(
+                figures(&db, &fedora, &id).await,
+                [30 * GIB; 2],
+                "{check}: inside a week the figure stands"
+            );
+            let at = base + 8 * DAY_MS;
+            learn(&db, &fedora, &id, &warm(20 * GIB, at), dated(at)).await;
+            assert_eq!(figures(&db, &fedora, &id).await, [settles_at; 2], "{check}");
+        }
+    }
+
+    /// A kill starts the age over, so the week before it cannot lower the
+    /// figure; a week after it can, and retires the victim with the figure.
+    #[tokio::test]
+    async fn a_kill_inside_the_week_starts_the_age_over() {
+        let db = Arc::new(crate::storage::migrated_test_db("process-peak-aged-kill.db").await);
+        let (fedora, ub3) = (
+            context("fedora-device:fedora"),
+            context("bgsrv-ub3-device:bgsrv-ub3"),
+        );
+        let id = identity("rust-tests-aged-kill");
+        let base = 10 * DAY_MS;
+        let compile = |day: u64, cold: bool| {
+            let (db, fedora, id) = (db.clone(), fedora.clone(), id.clone());
+            async move {
+                let at = base + day * DAY_MS;
+                let peak = (20 + day % 3) * GIB;
+                let meta = if cold {
+                    from_nothing(peak, at)
+                } else {
+                    warm_compile(peak, at)
+                };
+                learn(&db, &fedora, &id, &meta, dated(at)).await;
+            }
+        };
+        learn(&db, &fedora, &id, &from_nothing(30 * GIB, 1), dated(DAY_MS)).await;
+        compile(0, true).await;
+        for day in 1..=5 {
+            compile(day, false).await;
+        }
+        let killed_at = base + 5 * DAY_MS + DAY_MS / 2;
+        killed_on(&db, &ub3, &id, 25 * GIB, killed_at, dated(killed_at)).await;
+        for day in 6..=9 {
+            compile(day, false).await;
+        }
+        assert_eq!(
+            judged_on(&db, &fedora, &id).await,
+            30 * GIB,
+            "ten whole compiles across nine days, but the kill started the age over"
+        );
+        assert_eq!(kill_floor_on(&db, &ub3, &id).await, Some(25 * GIB));
+        compile(10, true).await;
+        for day in 11..=15 {
+            compile(day, false).await;
+        }
+        assert_eq!(judged_on(&db, &fedora, &id).await, 22 * GIB);
+        assert_eq!(
+            kill_floor_on(&db, &ub3, &id).await,
+            None,
+            "an aged supersession retires the victim"
+        );
+    }
+
+    /// cairn/9271: a retired suite, whose figure nothing can lower again,
+    /// stops pricing an unmeasured compile once the project's newest evidence
+    /// is a week past it, under the heavy and the narrow prior alike. Evidence
+    /// that is only old, with nothing newer, still prices at its largest,
+    /// never at its freshest.
+    #[tokio::test]
+    async fn a_retired_suite_yields_the_class_prior_to_fresh_suites() {
+        let db = Arc::new(crate::storage::migrated_test_db("class-prior-fresh.db").await);
+        let fedora = context("fedora:fedora");
+        let observe = |suite: &'static str, peak: u64, at: u64| {
+            let (db, fedora) = (db.clone(), fedora.clone());
+            async move {
+                observe_suite(
+                    db,
+                    Some(suite),
+                    CellCommandClass::CargoTest,
+                    &fedora,
+                    &completed(peak, at),
+                    CompletionKind::Succeeded,
+                    MachineAdmission::default(),
+                    CompletedSource::default(),
+                )
+                .await;
+            }
+        };
+        let priors = || {
+            let (db, fedora) = (db.clone(), fedora.clone());
+            async move {
+                let mut priors = Vec::new();
+                for (command, class, suite) in [
+                    (
+                        "cargo check -p cairn-core",
+                        CellCommandClass::CargoCheck,
+                        None,
+                    ),
+                    (
+                        "cargo test -p cairn-common",
+                        CellCommandClass::CargoTest,
+                        Some(narrow_class_suite_key("cairn", CellCommandClass::CargoTest)),
+                    ),
+                ] {
+                    let identity = ad_hoc_identity("cairn", command, class).unwrap();
+                    let suite = suite.or_else(|| suite_key("cairn", Some(&identity), class));
+                    let demand = resolve_process_demand(
+                        db.clone(),
+                        Some(&identity),
+                        suite.as_deref(),
+                        class,
+                        None,
+                        &fedora,
+                    )
+                    .await
+                    .demand
+                    .expect("a compile is priced on something");
+                    assert_eq!(
+                        demand.basis,
+                        ProcessDemandBasis::ClassPrior {
+                            platform: None,
+                            compiles: None
+                        }
+                    );
+                    priors.push((demand.peak_bytes, demand.suite.unwrap_or_default()));
+                }
+                priors
+            }
+        };
+        let prior = |peak: u64, suite: &str| (peak, suite.to_string());
+        observe("cairn/source-scans", 30 * GIB, 1).await;
+        observe("cairn/source-scans:narrow", 8 * GIB, 1).await;
+        observe("cairn/uri-wasm", GIB / 2, 3).await;
+        observe("cairn/uri-wasm:narrow", GIB / 2, 3).await;
+        assert_eq!(
+            priors().await,
+            [
+                prior(30 * GIB, "source-scans"),
+                prior(8 * GIB, "source-scans:narrow")
+            ],
+            "only old evidence: its largest, not its freshest"
+        );
+        // A week later the small suites run again but sample no process: a
+        // warm no-op that teaches only its test phase. Activity without a
+        // sampled process does not make their rows the newest.
+        for suite in ["cairn/uri-wasm", "cairn/uri-wasm:narrow"] {
+            observe_suite(
+                db.clone(),
+                Some(suite),
+                CellCommandClass::CargoTest,
+                &fedora,
+                &CellExecutionMeta {
+                    peak_process: None,
+                    test_phase: Some(TestPhaseMeasurement {
+                        entered_at_unix_ms: 8 * DAY_MS,
+                        peak_bytes: GIB / 4,
+                        concurrent_tests: 1,
+                    }),
+                    ..completed(GIB / 2, 8 * DAY_MS)
+                },
+                CompletionKind::Succeeded,
+                MachineAdmission::default(),
+                CompletedSource::default(),
+            )
+            .await;
+        }
+        assert_eq!(
+            priors().await,
+            [
+                prior(30 * GIB, "source-scans"),
+                prior(8 * GIB, "source-scans:narrow")
+            ],
+            "a completion that sampled no process refreshes nothing"
+        );
+
+        observe("cairn/rust-tests", 20 * GIB, 8 * DAY_MS).await;
+        observe("cairn/rust-tests:narrow", 5 * GIB, 8 * DAY_MS).await;
+        assert_eq!(
+            priors().await,
+            [
+                prior(20 * GIB, "rust-tests"),
+                prior(5 * GIB, "rust-tests:narrow")
+            ],
+            "a week past the retired suites, the fresh ones price"
+        );
+
+        observe("cairn/source-scans", 30 * GIB, 2 * DAY_MS).await;
+        observe("cairn/source-scans:narrow", 8 * GIB, 2 * DAY_MS).await;
+        assert_eq!(
+            priors().await,
+            [
+                prior(30 * GIB, "source-scans"),
+                prior(8 * GIB, "source-scans:narrow")
+            ],
+            "inside the week, the larger figure still prices"
+        );
     }
 }
 
