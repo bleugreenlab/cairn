@@ -31,8 +31,9 @@ use super::placement_facts::{HardKeyInputs, ProcessFit};
 use super::seat::Seat;
 use super::selection::{
     candidate_warmth, entry_process_capacity, executor_bound_rejection, hard_process_refusal,
-    model_room_rejection, peer_protocol_rejection, placement_readings, policy_evidence,
-    process_demand_record, refused_placement, unresolved_rationale, PlacementFailure,
+    model_room_rejection, outside_target, peer_protocol_rejection, placement_readings,
+    policy_evidence, process_demand_record, refused_placement, unresolved_rationale,
+    PlacementFailure, RequestTarget,
 };
 use super::*;
 use cairn_common::executor_protocol::{
@@ -1726,25 +1727,39 @@ impl Fleet {
         let unattached = self.unattached_enrolled_remotes();
         // The survey alone reads the table; everything after it takes locks
         // of its own, the connection lock among them.
-        let surveyed = {
+        // Which refused machines the request's own selector or pin ruled out
+        // is judged here, on the snapshot the refusal is decided on.
+        let (surveyed, outside) = {
             let connections = self.lock_connections();
-            survey_candidates(&connections, &unattached, request, now).map(|survey| {
-                let waits = survey
-                    .rejected
-                    .iter()
-                    .any(|rejection| waits_on_machine(&rejection.reason));
-                let colocated_refused = survey.rejected.iter().any(|rejection| {
-                    connections
-                        .get(&rejection.executor_id)
-                        .is_some_and(|entry| entry.colocated)
+            let surveyed =
+                survey_candidates(&connections, &unattached, request, now).map(|survey| {
+                    let waits = survey
+                        .rejected
+                        .iter()
+                        .any(|rejection| waits_on_machine(&rejection.reason));
+                    let colocated_refused = survey.rejected.iter().any(|rejection| {
+                        connections
+                            .get(&rejection.executor_id)
+                            .is_some_and(|entry| entry.colocated)
+                    });
+                    (waits, colocated_refused.then_some(survey.rejected))
                 });
-                (waits, colocated_refused.then_some(survey.rejected))
-            })
+            let refused: Vec<&PlacementRejection> = match &surveyed {
+                Ok((_, Some(rejected))) => rejected.iter().collect(),
+                Ok((_, None)) => Vec::new(),
+                Err(failure) => failure.rejected.iter().collect(),
+            };
+            let outside = outside_target(
+                &connections,
+                &RequestTarget::of(request),
+                refused.into_iter().chain(&figured.excluded),
+            );
+            (surveyed, outside)
         };
         let (something_to_wait_for, refused_everywhere) = match surveyed {
             Ok(surveyed) => surveyed,
             Err(failure) => {
-                let refused = refused_placement(request, now, policy, None, failure);
+                let refused = refused_placement(request, now, policy, None, failure, &outside);
                 return Some((
                     CellOutcome::Unavailable {
                         reason: refused.reason,
@@ -1804,6 +1819,7 @@ impl Fleet {
                     diagnostic,
                     rejected,
                 },
+                &outside,
             );
             return Some((
                 CellOutcome::Unavailable {
@@ -1842,6 +1858,7 @@ impl Fleet {
                     diagnostic,
                     rejected,
                 },
+                &outside,
             );
             return Some((
                 CellOutcome::Unavailable {

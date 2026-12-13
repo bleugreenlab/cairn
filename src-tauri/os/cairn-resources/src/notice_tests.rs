@@ -255,6 +255,7 @@ async fn placement_refusal_notice_is_live_and_preserves_typed_reason() {
             executor_id: "local-id".into(),
             reason: PlacementRejectionReason::Drained,
             drain_blockers: Vec::new(),
+            outside_target: false,
         }],
     };
     for expired in [false, true] {

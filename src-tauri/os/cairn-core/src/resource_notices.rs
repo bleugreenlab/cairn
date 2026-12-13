@@ -256,26 +256,52 @@ pub(crate) async fn render_for_job(orch: &Orchestrator, db: &LocalDb, job_id: &s
     }
 }
 
-/// Attach the same live instruction a machine's page carries to every named
-/// placement refusal. Called after placement releases its locks.
+/// What introduces the notices a placement refusal carries, so none reads as
+/// the reason the batch was refused.
+const REFUSAL_NOTICES_PREAMBLE: &str = "\n\nNotices on machines this batch could use (context from their operators, not the reason it was refused):";
+
+/// The refused machines whose notices a placement refusal carries: those its
+/// request could have run on. A machine its selector or pin ruled out was
+/// never a candidate, as placement marked it when it decided the refusal
+/// (`PlacementRefusal::outside_target`).
+pub(crate) fn notice_machines(
+    outcome: &cairn_common::executor_protocol::CellOutcome,
+) -> std::collections::BTreeSet<String> {
+    use cairn_common::executor_protocol::{CellOutcome, CellUnavailableReason};
+    match outcome {
+        CellOutcome::Unavailable {
+            reason: CellUnavailableReason::NoMatchingExecutor { rejected },
+            ..
+        } => rejected
+            .iter()
+            .filter(|machine| !machine.outside_target)
+            .map(|machine| machine.executor_name.clone())
+            .collect(),
+        _ => Default::default(),
+    }
+}
+
+/// Attach the live instruction a machine's page carries to a placement
+/// refusal, for each of its [`notice_machines`]; any other machine's notice is
+/// neither shown nor counted. The notices follow the refusal under
+/// [`REFUSAL_NOTICES_PREAMBLE`], and a refusal with no live notice is left as
+/// it was. Called after placement releases its locks.
 pub async fn annotate_refusal(
     orch: &Orchestrator,
     outcome: &mut cairn_common::executor_protocol::CellOutcome,
 ) {
-    use cairn_common::executor_protocol::{CellOutcome, CellUnavailableReason};
-    let CellOutcome::Unavailable {
-        reason: CellUnavailableReason::NoMatchingExecutor { rejected },
-        diagnostic,
-    } = outcome
+    let machines = notice_machines(outcome);
+    let cairn_common::executor_protocol::CellOutcome::Unavailable { diagnostic, .. } = outcome
     else {
         return;
     };
-    let names: std::collections::BTreeSet<_> = rejected
-        .iter()
-        .map(|machine| machine.executor_name.clone())
-        .collect();
-    for name in names {
-        diagnostic.push_str(&render_for(orch, &format!("cairn://executors/{name}")).await);
+    let mut notices = String::new();
+    for name in machines {
+        notices.push_str(&render_for(orch, &format!("cairn://executors/{name}")).await);
+    }
+    if !notices.is_empty() {
+        diagnostic.push_str(REFUSAL_NOTICES_PREAMBLE);
+        diagnostic.push_str(&notices);
     }
 }
 
@@ -397,5 +423,122 @@ mod tests {
             .await
             .unwrap()
             .contains("Fleet maintenance"));
+    }
+
+    /// Each row: the machine, its reason, and whether placement marked it
+    /// outside the request's target.
+    fn refusal(
+        rejected: Vec<(
+            &str,
+            cairn_common::executor_protocol::PlacementRejectionReason,
+            bool,
+        )>,
+    ) -> cairn_common::executor_protocol::CellOutcome {
+        use cairn_common::executor_protocol::{
+            CellOutcome, CellUnavailableReason, PlacementRefusal,
+        };
+        CellOutcome::Unavailable {
+            reason: CellUnavailableReason::NoMatchingExecutor {
+                rejected: rejected
+                    .into_iter()
+                    .map(|(name, reason, outside_target)| PlacementRefusal {
+                        drain_blockers: Vec::new(),
+                        executor_name: name.into(),
+                        executor_id: format!("{name}-id"),
+                        reason,
+                        outside_target,
+                    })
+                    .collect(),
+            },
+            diagnostic: "executor local is held by a run-alone batch".into(),
+        }
+    }
+
+    fn diagnostic(outcome: &cairn_common::executor_protocol::CellOutcome) -> &str {
+        match outcome {
+            cairn_common::executor_protocol::CellOutcome::Unavailable { diagnostic, .. } => {
+                diagnostic
+            }
+            other => panic!("not a refusal: {other:?}"),
+        }
+    }
+
+    async fn shown(orch: &Orchestrator, resource: &str) -> i64 {
+        load(&orch.db.local, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.resource == resource)
+            .map(|row| row.count)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_refusal_carries_only_eligible_machines_notices_marked_as_context() {
+        use cairn_common::executor_protocol::PlacementRejectionReason;
+        let env = env("resource-notices-refusal.db").await;
+        let orch = &env.orch;
+        for (machine, text) in [
+            ("local", "local is reserved for the release build"),
+            ("bgcar", "bgcar is being reimaged"),
+            ("pinned", "pinned is read-only today"),
+        ] {
+            set(
+                orch,
+                "",
+                &format!("cairn://executors/{machine}"),
+                "operator",
+                &json!({ "text": text }),
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        // The mark decides, not the reason: `pinned` was refused as drained,
+        // a reason a candidate could give, but placement marked it outside.
+        let mut outcome = refusal(vec![
+            (
+                "bgcar",
+                PlacementRejectionReason::SelectorMismatch {
+                    requested: "executor local".into(),
+                },
+                true,
+            ),
+            ("pinned", PlacementRejectionReason::Drained, true),
+            ("local", PlacementRejectionReason::Drained, false),
+        ]);
+        annotate_refusal(orch, &mut outcome).await;
+        let text = diagnostic(&outcome);
+        let (reason, notices) = text
+            .split_once(REFUSAL_NOTICES_PREAMBLE)
+            .expect("the selected machine's notice is introduced as context");
+        assert_eq!(reason, "executor local is held by a run-alone batch");
+        assert!(
+            notices.contains("local is reserved for the release build"),
+            "{text}"
+        );
+        assert!(!text.contains("bgcar is being reimaged"), "{text}");
+        assert!(!text.contains("pinned is read-only today"), "{text}");
+        assert_eq!(shown(orch, "cairn://executors/local").await, 1);
+        assert_eq!(shown(orch, "cairn://executors/bgcar").await, 0);
+        assert_eq!(shown(orch, "cairn://executors/pinned").await, 0);
+
+        // Only machines it could not use have notices: the refusal is left as it was.
+        let mut outcome = refusal(vec![
+            (
+                "bgcar",
+                PlacementRejectionReason::SelectorMismatch {
+                    requested: "executor quiet".into(),
+                },
+                true,
+            ),
+            ("quiet", PlacementRejectionReason::Drained, false),
+        ]);
+        annotate_refusal(orch, &mut outcome).await;
+        assert_eq!(
+            diagnostic(&outcome),
+            "executor local is held by a run-alone batch"
+        );
+        assert_eq!(shown(orch, "cairn://executors/bgcar").await, 0);
     }
 }

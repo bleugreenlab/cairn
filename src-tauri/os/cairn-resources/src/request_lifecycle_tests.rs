@@ -1041,3 +1041,38 @@ async fn a_check_lane_reads_its_adoption_by_request_attempt_and_observation() {
         "{text}"
     );
 }
+
+/// A running batch's page offers its cancel beneath its owner's home only
+/// where that home has a batches collection; a service's home has none.
+#[tokio::test]
+async fn a_running_batch_offers_its_cancel_only_beneath_a_home_with_batches() {
+    let db = fixture("lifecycle-owner-home.db").await;
+    db.execute_script(format!(
+        r#"INSERT INTO run_batch_detached (request_id, job_id, run_id, label, commits, holds_branch, state, reason, created_ms)
+           VALUES ('{REQUEST}', 'job', 'run', 'cargo test', 0, 0, 'running', 'call could not suspend', 2000);"#
+    ))
+    .await
+    .unwrap();
+    seed::seed(&db, REQUEST, "toolu_owner", "job", "run", "p", 1_000).await;
+    for (home, offered) in [
+        ("cairn://p/prj/2/1/builder", true),
+        ("cairn://p/prj/services/svc-1", false),
+        ("cairn://p/prj/devops/services/monitor", false),
+    ] {
+        let context = Context {
+            node: Some(home.into()),
+            ..context()
+        };
+        let lifecycle = lifecycle(&db, REQUEST, &context).await;
+        assert_eq!(lifecycle.end.kind, "still_running", "{home}");
+        assert_eq!(
+            lifecycle
+                .actions
+                .iter()
+                .any(|action| action.contains(&format!("{home}/batches/"))),
+            offered,
+            "{home}: {:?}",
+            lifecycle.actions
+        );
+    }
+}

@@ -1792,7 +1792,11 @@ fn build(
     };
     let mut actions = Vec::new();
     if end.kind == "still_running" {
-        if let Some(node) = &context.node {
+        if let Some(node) = context
+            .node
+            .as_ref()
+            .filter(|home| detached::home_has_batches(home))
+        {
             actions.push(format!(
                 "Where it is held, and its cancel: `{node}/batches/{}`",
                 detached::batch_segment(ledger.as_ref().and_then(|row| row.number), request_id)

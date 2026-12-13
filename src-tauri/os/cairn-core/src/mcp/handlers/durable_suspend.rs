@@ -564,7 +564,8 @@ pub(crate) fn detached_by_message_result(
     request_id: &str,
     waiting: Option<&str>,
 ) -> String {
-    let handle = super::run::detached::handle_uri(request_id);
+    // Only an agent's turn is steered, and its home has a batches collection.
+    let handle = super::run::detached::batch_handle(None, None, request_id);
     let stands = match waiting {
         Some(waiting) => format!(
             "Its batch has not started yet: it is {waiting}, and it keeps its place in the queue."
@@ -5879,6 +5880,7 @@ mod tests {
                         late_report: None,
                         published_ms: None,
                         number: None,
+                        owner_home: None,
                     },
                 )
                 .await
@@ -5980,6 +5982,7 @@ mod tests {
                     late_report: None,
                     published_ms: None,
                     number: None,
+                    owner_home: None,
                 },
             )
             .await

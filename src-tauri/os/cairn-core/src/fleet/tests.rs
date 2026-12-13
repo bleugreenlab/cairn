@@ -10853,6 +10853,58 @@ fn drain_told(executor: &mut mpsc::UnboundedReceiver<ExecutorMessage>) -> Option
     told
 }
 
+/// A refusal carries notices only for machines its selector names, judged
+/// against the machine and not the row's reason: a publish-only machine the
+/// selector never named is refused for its role, which placement reports
+/// ahead of the selector, and still carries no notice. The judgement is the
+/// refusal's own, made on its decision's snapshot, so the machine detaching
+/// before the notices are attached changes nothing.
+#[test]
+fn a_refusals_notices_name_only_machines_its_selector_names() {
+    let mut connections = HashMap::from([
+        fleet_entry("bglab-sp1", "linux", 0, &[]),
+        fleet_entry("bgpub", "linux", 0, &[]),
+    ]);
+    connections.get_mut("bglab-sp1").unwrap().drained = true;
+    connections.get_mut("bgpub").unwrap().machine_role =
+        cairn_config::fleet::MachineRole::PublishOnly;
+    let mut request = targeted_request("linux");
+    request.executor = Some(ExecutorSelector {
+        name: Some("bglab-sp1".into()),
+        ..ExecutorSelector::default()
+    });
+    let fleet = Fleet::default();
+    *fleet.lock_connections() = connections;
+    let outcome = fleet.wait_horizon_outcome(&request, &[]);
+    let CellOutcome::Unavailable {
+        reason: CellUnavailableReason::NoMatchingExecutor { rejected },
+        ..
+    } = &outcome
+    else {
+        panic!("a drained target must refuse at the horizon: {outcome:?}");
+    };
+    let publisher = rejected
+        .iter()
+        .find(|row| row.executor_id == "bgpub")
+        .expect("the publisher is refused too");
+    assert!(
+        !publisher.reason.excluded_by_request(),
+        "{:?}",
+        publisher.reason
+    );
+    assert!(publisher.outside_target);
+    let target = rejected
+        .iter()
+        .find(|row| row.executor_id == "bglab-sp1")
+        .unwrap();
+    assert!(!target.outside_target);
+    fleet.lock_connections().remove("bgpub");
+    assert_eq!(
+        crate::resource_notices::notice_machines(&outcome),
+        std::collections::BTreeSet::from([target.executor_name.clone()])
+    );
+}
+
 /// Placement is the runner's own decision, so a drained machine is passed
 /// over here rather than by asking the machine to refuse the admission. A
 /// machine too wedged to answer is exactly the one whose refusal cannot be

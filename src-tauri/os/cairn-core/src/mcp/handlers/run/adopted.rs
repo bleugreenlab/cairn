@@ -428,7 +428,7 @@ pub(crate) async fn adopt(orch: &Orchestrator, result: UnboundResult) -> Adoptio
     }
     // A batch already settled lost has told its job that its branch is free,
     // so its result is reported and never published.
-    let late = late_report_of(&result);
+    let late = late_report_of(&detached::handle_for(orch, &request_id).await, &result);
     for db in orch.db.all_dbs().await {
         match detached::report_late(orch, &db, &request_id, &late).await {
             Ok(true) => {
@@ -455,13 +455,9 @@ pub(crate) async fn adopt(orch: &Orchestrator, result: UnboundResult) -> Adoptio
 
 /// What a result that arrives for a lost batch reports: its verdict as the
 /// batch's own settlement would state it, and the commit it sealed.
-fn late_report_of(result: &UnboundResult) -> detached::LateReport {
-    let (_, verdict) = super::compose_adopted_result(
-        &detached::handle_uri(&result.request_id),
-        &result.outcome,
-        &result.machine,
-        None,
-    );
+fn late_report_of(handle: &str, result: &UnboundResult) -> detached::LateReport {
+    let (_, verdict) =
+        super::compose_adopted_result(handle, &result.outcome, &result.machine, None);
     let commit = match &result.outcome {
         CellOutcome::Completed {
             mutation_delta: Some(delta),
@@ -1420,6 +1416,7 @@ mod parked_cancel_tests {
                 late_report: None,
                 published_ms: None,
                 number: None,
+                owner_home: None,
             },
         )
         .await

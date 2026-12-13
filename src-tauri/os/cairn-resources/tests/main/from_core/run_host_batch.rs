@@ -178,6 +178,7 @@ async fn the_owner_cancels_one_parked_batch_and_releases_its_branch() {
             late_report: None,
             published_ms: None,
             number: None,
+            owner_home: None,
         },
     )
     .await
@@ -414,4 +415,92 @@ async fn an_inline_cancel_retains_its_batch_page_without_a_wait_or_a_notice() {
         cairn_resources::testing::read_cairn_resource(&orch, &write_request(None), &target).await;
     assert!(page.contains("cancel inline work"), "{page}");
     assert_eq!(run_batch_notices(&orch).await, 0);
+}
+
+/// cairn/9137: a batch a service call starts is numbered within the service's
+/// job, whose home has no batches collection, while the error reaches the
+/// thread that called the service. The call's answer names it by its project
+/// request address, which reads that batch from the thread; the thread's own
+/// `cairn:~/batches/1` still reads the thread's own batch of the same number.
+/// The owner is resolved as `handle_run` resolves it; a routed placement
+/// refusal needs a checkout this fixture lacks, so the batch's answer here is
+/// its detach, which names it through the same `BatchControl::handle`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_calls_batch_links_its_own_lifecycle_not_the_callers() {
+    use cairn_core::internal::project_services::{rows, ServiceOwner};
+    let orch = env().await;
+    let db = &orch.db.local;
+    db.execute_script(
+        "INSERT INTO threads(id,project_id,name,created_at,updated_at) VALUES('thread-models','p','models',1,1);
+         INSERT INTO jobs(id,project_id,node_name,status,thread_id,uri_segment,created_at,updated_at)
+           VALUES('job-thread','p','session','running','thread-models','thread',1,1);
+         INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at)
+           VALUES('run-thread','p','job-thread','live',1,1);",
+    )
+    .await
+    .unwrap();
+    const THREAD_BATCH: &str = "0d1a4f61-0000-4000-8000-0000000000bb";
+    cairn_core::internal::mcp::handlers::run::ledger::testing::seed(
+        db,
+        THREAD_BATCH,
+        "toolu_thread",
+        "job-thread",
+        "run-thread",
+        "p",
+        1_000,
+    )
+    .await;
+    let job = rows::ensure_service_job(db, "p", &ServiceOwner::Project, "echo")
+        .await
+        .unwrap();
+    let service_run = rows::mint_run(db, "p", &job).await.unwrap();
+
+    let mut request = call_request(json!({
+        "executor": {"name": "no-such-machine"},
+        "commands": [{"command": "true", "timeout": 30_000}],
+    }));
+    request.run_id = Some(service_run);
+    request.tool_use_id = Some("toolu_service".into());
+    let control = BatchControl::new(false);
+    control.set_owner(detached::BatchOwner {
+        job_id: job.clone(),
+        home: cairn_core::internal::mcp::handlers::run_context::lookup_home_uri_routed(
+            &orch.db, &request,
+        )
+        .await
+        .ok(),
+    });
+    let deadlines = CallDeadlines::new(
+        tokio::time::Instant::now(),
+        ms(100),
+        ms(200),
+        ms(1_500),
+        Some(ms(600_000)),
+    );
+    let (_tx, rx) = tokio::sync::oneshot::channel();
+    let text = envelope_text(&answer_call(&orch, &request, deadlines, control.clone(), rx).await);
+    assert!(!text.contains("cairn:~/batches/"), "{text}");
+    let link = text
+        .split('`')
+        .find(|part| part.starts_with("cairn://p/prj/requests/"))
+        .unwrap_or_else(|| panic!("the failure links its lifecycle: {text}"));
+    let service_batch = link.trim_start_matches("cairn://p/prj/requests/");
+    assert_ne!(service_batch, THREAD_BATCH);
+
+    let as_thread = McpCallbackRequest {
+        run_id: Some("run-thread".into()),
+        tool: "read".into(),
+        ..call_request(json!({}))
+    };
+    let service_page = cairn_resources::testing::read_cairn_resource(&orch, &as_thread, link).await;
+    assert!(
+        service_page.starts_with(&format!("# Request `{service_batch}`")),
+        "{service_page}"
+    );
+    let own_page =
+        cairn_resources::testing::read_cairn_resource(&orch, &as_thread, "cairn:~/batches/1").await;
+    assert!(
+        own_page.starts_with(&format!("# Request `{THREAD_BATCH}`")),
+        "{own_page}"
+    );
 }

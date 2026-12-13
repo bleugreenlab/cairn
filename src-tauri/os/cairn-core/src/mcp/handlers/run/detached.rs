@@ -108,12 +108,15 @@ pub struct DetachedBatch {
     /// The number its ledger row took within its job: its `batches/{n}`
     /// handle. `None` for a batch received before the ledger existed.
     pub number: Option<u64>,
+    /// Its owning job's home, resolved when the row is loaded. It decides how
+    /// [`Self::handle`] names the batch ([`batch_handle`]).
+    pub owner_home: Option<String>,
 }
 
 impl DetachedBatch {
-    /// Its caller-home-relative handle.
+    /// Its handle, as its owner's reader resolves it ([`batch_handle`]).
     pub(crate) fn handle(&self) -> String {
-        handle_uri(&batch_segment(self.number, &self.request_id))
+        batch_handle(self.owner_home.as_deref(), self.number, &self.request_id)
     }
 }
 
@@ -172,7 +175,24 @@ fn from_row(row: &cairn_db::turso::Row) -> DbResult<DetachedBatch> {
             .and_then(|json| serde_json::from_str(&json).ok()),
         number: row.opt_i64(19)?.and_then(|n| u64::try_from(n).ok()),
         published_ms,
+        owner_home: None,
     })
+}
+
+/// `batches` with each one's owner home resolved, once per job.
+async fn with_owner_homes(db: &LocalDb, mut batches: Vec<DetachedBatch>) -> Vec<DetachedBatch> {
+    let mut homes: std::collections::HashMap<String, Option<String>> = Default::default();
+    for batch in &mut batches {
+        if !homes.contains_key(&batch.job_id) {
+            let home = crate::jobs::queries::home_uri_for_job(db, &batch.job_id)
+                .await
+                .ok()
+                .flatten();
+            homes.insert(batch.job_id.clone(), home);
+        }
+        batch.owner_home = homes[&batch.job_id].clone();
+    }
+    batches
 }
 
 /// Request ids whose detached batch has a resolver waiting on it in this
@@ -1152,10 +1172,49 @@ fn holder_gone_evidence(orch: &Orchestrator, holder: &Holder) -> String {
     evidence
 }
 
-/// The caller-home-relative handle, resolved beneath the owning node or task:
-/// `cairn:~/batches/{n}`. It reads the batch's whole lifecycle.
-pub(crate) fn handle_uri(segment: &str) -> String {
-    format!("cairn:~/batches/{segment}")
+/// Whether `home` has a batches collection. A node, task or thread home does;
+/// a service home does not.
+pub fn home_has_batches(home: &str) -> bool {
+    matches!(
+        cairn_uri::parse_uri(&format!("{home}/batches"))
+            .and_then(|resource| cairn_uri::delegate_thread_descendant(resource).ok()),
+        Some(
+            cairn_uri::CairnResource::NodeBatches { .. }
+                | cairn_uri::CairnResource::TaskBatches { .. }
+        )
+    )
+}
+
+/// How a text names a batch for whoever reads it; the handle reads the batch's
+/// whole lifecycle.
+///
+/// Where the owner's home has a batches collection, the owner is the reader and
+/// the handle is `cairn:~/batches/{n}`, which that home resolves. A service
+/// home has none, and its call's result is read by another job, whose own `~`
+/// would open a different batch of the same number; so the handle is the
+/// project's request address, which names the same batch from any home. With
+/// no owner resolved yet, the reader is the caller.
+pub(crate) fn batch_handle(
+    owner_home: Option<&str>,
+    number: Option<u64>,
+    request_id: &str,
+) -> String {
+    owner_home
+        .and_then(|home| request_address_beside(home, request_id))
+        .unwrap_or_else(|| format!("cairn:~/batches/{}", batch_segment(number, request_id)))
+}
+
+/// The project request address of a batch whose owner `home` has no batches
+/// collection; `None` when it has one, or names no project.
+fn request_address_beside(home: &str, request_id: &str) -> Option<String> {
+    if home_has_batches(home) {
+        return None;
+    }
+    let home = cairn_uri::parse_uri(home)?;
+    Some(cairn_uri::build_project_request_uri(
+        home.project_key()?,
+        request_id,
+    ))
 }
 
 /// A batch's handle segment: its number, or for a batch received before the
@@ -1164,10 +1223,14 @@ pub fn batch_segment(number: Option<u64>, request_id: &str) -> String {
     number.map_or_else(|| request_id.to_string(), |number| number.to_string())
 }
 
-/// A batch's canonical address under its owner's home URI: the typed
-/// node or task batch builder when the home parses as one and the batch has
-/// its number, and its handle segment beneath the home otherwise.
-pub(crate) fn batch_uri_under(home: &str, number: Option<u64>, request_id: &str) -> String {
+/// A batch's canonical address from its owner's home URI: the typed node or
+/// task batch builder when the home parses as one and the batch has its number,
+/// the project's request address when the home has no batches collection
+/// ([`home_has_batches`]), and its handle segment beneath the home otherwise.
+pub fn batch_uri_under(home: &str, number: Option<u64>, request_id: &str) -> String {
+    if let Some(address) = request_address_beside(home, request_id) {
+        return address;
+    }
     match (number, cairn_uri::parse_uri(home)) {
         (
             Some(batch),
@@ -1194,16 +1257,30 @@ pub(crate) fn batch_uri_under(home: &str, number: Option<u64>, request_id: &str)
     }
 }
 
-/// The handle of the batch `request_id` names, read from its ledger row in
-/// whichever database holds it.
+/// The handle of the batch `request_id` names, from its ledger row's number and
+/// owning job in whichever database holds it.
 pub(crate) async fn handle_for(orch: &Orchestrator, request_id: &str) -> String {
-    use cairn_db::storage::address_numbers::{number_of, Numbered};
     for db in orch.db.all_dbs().await {
-        if let Ok(Some(number)) = number_of(&db, Numbered::RunBatch, None, request_id).await {
-            return handle_uri(&number.to_string());
+        let row = db
+            .query_opt(
+                "SELECT number, job_id FROM run_batch_requests WHERE request_id=?1",
+                params![request_id.to_string()],
+                |row| Ok((row.opt_i64(0)?, row.text(1)?)),
+            )
+            .await;
+        if let Ok(Some((number, job_id))) = row {
+            let home = crate::jobs::queries::home_uri_for_job(&db, &job_id)
+                .await
+                .ok()
+                .flatten();
+            return batch_handle(
+                home.as_deref(),
+                number.and_then(|number| u64::try_from(number).ok()),
+                request_id,
+            );
         }
     }
-    handle_uri(request_id)
+    batch_handle(None, None, request_id)
 }
 
 /// What a call that detached answers with.
@@ -1781,26 +1858,32 @@ pub async fn insert(db: &LocalDb, batch: &DetachedBatch) -> Result<(), String> {
 }
 
 pub async fn load(db: &LocalDb, request_id: &str) -> Result<Option<DetachedBatch>, String> {
-    db.query_opt(
-        format!("SELECT {SELECT_COLUMNS} FROM run_batch_detached WHERE request_id=?1"),
-        params![request_id.to_string()],
-        from_row,
-    )
-    .await
-    .map_err(|error| error.to_string())
+    let batch = db
+        .query_opt(
+            format!("SELECT {SELECT_COLUMNS} FROM run_batch_detached WHERE request_id=?1"),
+            params![request_id.to_string()],
+            from_row,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(with_owner_homes(db, batch.into_iter().collect())
+        .await
+        .pop())
 }
 
 /// Every detached batch of one job, newest first.
 pub async fn for_job(db: &LocalDb, job_id: &str) -> Result<Vec<DetachedBatch>, String> {
-    db.query_all(
-        format!(
-            "SELECT {SELECT_COLUMNS} FROM run_batch_detached WHERE job_id=?1 ORDER BY created_ms DESC"
-        ),
-        params![job_id.to_string()],
-        from_row,
-    )
-    .await
-    .map_err(|error| error.to_string())
+    let batches = db
+        .query_all(
+            format!(
+                "SELECT {SELECT_COLUMNS} FROM run_batch_detached WHERE job_id=?1 ORDER BY created_ms DESC"
+            ),
+            params![job_id.to_string()],
+            from_row,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(with_owner_homes(db, batches).await)
 }
 
 /// Record the bound execution metadata and hold in the same durable operation.
@@ -1950,26 +2033,30 @@ pub(crate) async fn running_for_job(
     db: &LocalDb,
     job_id: &str,
 ) -> Result<Vec<DetachedBatch>, String> {
-    db.query_all(
-        format!("SELECT {SELECT_COLUMNS} FROM run_batch_detached WHERE job_id=?1 AND state IN ('parked','running')"),
-        params![job_id.to_string()],
-        from_row,
-    )
-    .await
-    .map_err(|error| error.to_string())
+    let batches = db
+        .query_all(
+            format!("SELECT {SELECT_COLUMNS} FROM run_batch_detached WHERE job_id=?1 AND state IN ('parked','running')"),
+            params![job_id.to_string()],
+            from_row,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(with_owner_homes(db, batches).await)
 }
 
 /// Every batch still unsettled detached in this database: parked or running.
 pub(crate) async fn all_running(db: &LocalDb) -> Result<Vec<DetachedBatch>, String> {
-    db.query_all(
-        format!(
-            "SELECT {SELECT_COLUMNS} FROM run_batch_detached WHERE state IN ('parked','running')"
-        ),
-        (),
-        from_row,
-    )
-    .await
-    .map_err(|error| error.to_string())
+    let batches = db
+        .query_all(
+            format!(
+                "SELECT {SELECT_COLUMNS} FROM run_batch_detached WHERE state IN ('parked','running')"
+            ),
+            (),
+            from_row,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(with_owner_homes(db, batches).await)
 }
 
 /// How a running batch ends.
@@ -2122,6 +2209,10 @@ async fn finish(
                 None => return Ok(None),
             };
             drop(rows);
+            batch.owner_home = crate::jobs::queries::home_uri_for_job_conn(c, &batch.job_id)
+                .await
+                .ok()
+                .flatten();
             if notify && (!parked || batch.reason != INLINE_CAPTURE) {
                 queue_notice(c, &batch.job_id, &id, &notice_sentence(&batch), now / 1000)
                     .await?;
@@ -2302,11 +2393,16 @@ pub(crate) async fn report_late(
                         params![id.clone()],
                     )
                     .await?;
-                let batch = match rows.next().await? {
+                let mut batch = match rows.next().await? {
                     Some(row) => from_row(&row)?,
                     None => return Ok(None),
                 };
                 drop(rows);
+                batch.owner_home =
+                    crate::jobs::queries::home_uri_for_job_conn(c, &batch.job_id)
+                        .await
+                        .ok()
+                        .flatten();
                 queue_notice_as(
                     c,
                     &late_notice_id(&id),
@@ -2515,6 +2611,7 @@ pub mod testing {
             late_report: None,
             published_ms: None,
             number: None,
+            owner_home: None,
         }
     }
 
@@ -2565,6 +2662,48 @@ pub mod testing {
 mod tests {
     pub use super::testing::*;
     use super::*;
+
+    /// A handle is home-relative only where the owner's home has a batches
+    /// collection; a service's batch is named by its project request address,
+    /// which reads the same batch from whichever home reads it.
+    #[test]
+    fn a_handle_is_relative_only_beneath_a_home_with_batches() {
+        for home in [
+            "cairn://p/prj/2/1/builder",
+            "cairn://p/prj/2/1/builder/task/explore",
+            "cairn://p/prj/devops",
+            "cairn://p/prj/devops/task/explore",
+        ] {
+            assert!(home_has_batches(home), "{home}");
+            assert_eq!(
+                batch_handle(Some(home), Some(496), "req-1"),
+                "cairn:~/batches/496",
+                "{home}"
+            );
+        }
+        for home in [
+            "cairn://p/prj/services/svc-1",
+            "cairn://p/prj/devops/services/monitor",
+        ] {
+            assert!(!home_has_batches(home), "{home}");
+            assert_eq!(
+                batch_handle(Some(home), Some(496), "req-1"),
+                "cairn://p/prj/requests/req-1",
+                "{home}"
+            );
+            assert_eq!(
+                batch_uri_under(home, Some(496), "req-1"),
+                "cairn://p/prj/requests/req-1",
+                "{home}"
+            );
+        }
+        assert_eq!(batch_handle(None, Some(3), "req-1"), "cairn:~/batches/3");
+        assert_eq!(batch_handle(None, None, "req-1"), "cairn:~/batches/req-1");
+        assert_eq!(
+            batch_handle(Some("cairn://p/prj/2/1/builder"), None, "req-1"),
+            "cairn:~/batches/req-1"
+        );
+    }
 
     /// The specimen of cairn/8162: placed at 05:43:39, then nearly five
     /// minutes in project setup on a cold cell. Its progress names the
@@ -3237,7 +3376,7 @@ mod tests {
         let row = running("req-1");
         assert!(summary_line(&row, "cairn://p/x/1/1/builder", &queued)
             .ends_with("queued, not yet placed on any machine"));
-        let refusal = reissue_refusal_text(&handle_uri("1"), &queued);
+        let refusal = reissue_refusal_text(&batch_handle(None, Some(1), "req"), &queued);
         assert!(
             refusal.contains("already in flight as `cairn:~/batches/1`"),
             "{refusal}"
@@ -3258,7 +3397,7 @@ mod tests {
         let parked = LiveState::Parked {
             waiting: "waiting for the job's residency on bgsrv-mac: running `batch-1`".into(),
         };
-        let refusal = reissue_refusal_text(&handle_uri("2"), &parked);
+        let refusal = reissue_refusal_text(&batch_handle(None, Some(2), "req"), &parked);
         assert!(
             refusal.contains("already in flight as `cairn:~/batches/2`"),
             "{refusal}"
@@ -3270,13 +3409,13 @@ mod tests {
     fn the_detach_answer_says_nothing_was_cancelled_and_names_the_handle() {
         assert_eq!(
             detach_answer_text(
-                &handle_uri("1"),
+                &batch_handle(None, Some(1), "req"),
                 "the project store was busy past its answer deadline"
             ),
             "This batch is still running. Cairn could not suspend this call (the project store was busy past its answer deadline), so the call answers now instead. Nothing was cancelled. When it settles, Cairn delivers its result to this job as a notice, and you can read it and its whole lifecycle any time at `cairn:~/batches/1`. Do not re-run it."
         );
         assert!(!crate::mcp::handlers::run::envelope_reports_run_failure(
-            &detach_answer_text(&handle_uri("1"), "x")
+            &detach_answer_text(&batch_handle(None, Some(1), "req"), "x")
         ));
     }
     /// The ending functions, enumerated from the source: a detached row leaves

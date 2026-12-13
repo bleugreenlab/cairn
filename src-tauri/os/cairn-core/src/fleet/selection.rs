@@ -251,6 +251,7 @@ pub(super) fn refused_placement(
     policy: &ActivePlacementPolicy,
     unpinned_winner: Option<PlacementCounterfactualWinner>,
     failure: PlacementFailure,
+    outside: &std::collections::BTreeSet<String>,
 ) -> RefusedPlacement {
     let PlacementFailure {
         diagnostic,
@@ -269,7 +270,7 @@ pub(super) fn refused_placement(
         ),
         diagnostic,
         reason: CellUnavailableReason::NoMatchingExecutor {
-            rejected: rejected.iter().map(Into::into).collect(),
+            rejected: refusal_rows(&rejected, outside),
         },
     }
 }
@@ -1315,33 +1316,78 @@ pub(super) fn horizon_rows(
     rejected
 }
 
-/// Whether `row` is about a machine this targeted request could have run on:
-/// its pin, or a machine its selector names. Only those bear on a refusal of
-/// work the caller tied to a machine; every other machine would only say it
-/// is not that one.
+/// What a request is tied to, when anything: its pin, or its selector.
+#[derive(Clone, Debug, Default)]
+pub(super) struct RequestTarget {
+    pinned_executor_id: Option<String>,
+    selector: Option<ExecutorSelector>,
+}
+
+impl RequestTarget {
+    pub(super) fn of(request: &CellRequest) -> Self {
+        Self {
+            pinned_executor_id: request.pinned_executor_id.clone(),
+            selector: request
+                .executor
+                .clone()
+                .filter(|selector| !selector.is_empty()),
+        }
+    }
+}
+
+/// Whether the machine `executor_id`, refused for `reason`, is one a request
+/// tied to `target` could have run on: its pin, or a machine its selector
+/// names, judged against the machine itself rather than the refusal's reason,
+/// since a role or fence refusal takes precedence over the selector's. An
+/// untargeted request could have run on any of them. Only those bear on a
+/// refusal of work the caller tied to a machine; every other machine would
+/// only say it is not that one.
 fn bears_on_target(
     connections: &HashMap<String, ExecutorConnectionState>,
-    request: &CellRequest,
-    row: &PlacementRejection,
+    target: &RequestTarget,
+    executor_id: &str,
+    reason: &PlacementRejectionReason,
 ) -> bool {
-    if let Some(pinned) = request.pinned_executor_id.as_deref() {
-        return row.executor_id == pinned;
+    if let Some(pinned) = target.pinned_executor_id.as_deref() {
+        return executor_id == pinned;
     }
-    let Some(selector) = request
-        .executor
-        .as_ref()
-        .filter(|selector| !selector.is_empty())
-    else {
+    let Some(selector) = target.selector.as_ref() else {
         return true;
     };
-    match connections.get(&row.executor_id) {
+    match connections.get(executor_id) {
         Some(entry) => matches_selector(entry, selector),
-        None => !matches!(
-            row.reason,
-            PlacementRejectionReason::SelectorMismatch { .. }
-                | PlacementRejectionReason::PinMismatch { .. }
-        ),
+        None => !reason.excluded_by_request(),
     }
+}
+
+/// The ids of the machines among `rows` that a request tied to `target` could
+/// not have run on ([`bears_on_target`]), judged on `connections`: the
+/// snapshot the refusal is decided on, never a later read, in which a machine
+/// that has since detached would be judged by its reason alone.
+pub(super) fn outside_target<'a>(
+    connections: &HashMap<String, ExecutorConnectionState>,
+    target: &RequestTarget,
+    rows: impl IntoIterator<Item = &'a PlacementRejection>,
+) -> std::collections::BTreeSet<String> {
+    rows.into_iter()
+        .filter(|row| !bears_on_target(connections, target, &row.executor_id, &row.reason))
+        .map(|row| row.executor_id.clone())
+        .collect()
+}
+
+/// `rejected` as a refusal carries them, each marked when its machine is in
+/// `outside` ([`outside_target`]).
+fn refusal_rows(
+    rejected: &[PlacementRejection],
+    outside: &std::collections::BTreeSet<String>,
+) -> Vec<cairn_common::executor_protocol::PlacementRefusal> {
+    rejected
+        .iter()
+        .map(|row| cairn_common::executor_protocol::PlacementRefusal {
+            outside_target: outside.contains(&row.executor_id),
+            ..row.into()
+        })
+        .collect()
 }
 
 /// The drain blockers `rows` carry, as trailing sentences.
@@ -1385,9 +1431,10 @@ pub(super) fn horizon_outcome(
             .filter(|selector| !selector.is_empty())
             .map(|selector| selector.describe())
             .unwrap_or_else(|| "the machine holding this job's working tree".to_string());
+        let tied = RequestTarget::of(request);
         let bearing: Vec<&PlacementRejection> = rejected
             .iter()
-            .filter(|row| bears_on_target(connections, request, row))
+            .filter(|row| bears_on_target(connections, &tied, &row.executor_id, &row.reason))
             .collect();
         let account = if bearing.is_empty() {
             format!(
@@ -1444,9 +1491,10 @@ pub(super) fn horizon_outcome(
             "no executor became usable before this request's wait horizon".to_string()
         }
     };
+    let outside = outside_target(connections, &RequestTarget::of(request), rejected);
     CellOutcome::Unavailable {
         reason: CellUnavailableReason::NoMatchingExecutor {
-            rejected: rejected.iter().map(Into::into).collect(),
+            rejected: refusal_rows(rejected, &outside),
         },
         diagnostic,
     }

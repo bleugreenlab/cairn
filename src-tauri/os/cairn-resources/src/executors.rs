@@ -5179,9 +5179,14 @@ fn placement_not_found(
 /// resource, whose `action:"cancel"` patch ends that batch and nothing else.
 /// The fleet request id of a run batch is the batch's request id.
 fn run_batch_line(request_id: &str) -> String {
-    match cairn_core::internal::mcp::handlers::run::detached::live_owner(request_id)
-        .and_then(|owner| owner.home)
-    {
+    use cairn_core::internal::mcp::handlers::run::detached;
+    match detached::live_owner(request_id).and_then(|owner| owner.home) {
+        // A service's batch is read at its project request address, which
+        // offers no cancel.
+        Some(home) if !detached::home_has_batches(&home) => format!(
+            "  - Run batch: `{}`, which reads its whole lifecycle\n",
+            detached::batch_uri_under(&home, None, request_id)
+        ),
         Some(home) => {
             let batch =
                 cairn_core::internal::mcp::handlers::run::detached::live_segment(request_id)
@@ -7880,7 +7885,10 @@ fn render_running_now_with_attribution(
                     .and_then(|owner| owner.home)
                     .zip(detached::live_segment(&request.request_id))
                 {
-                    Some((home, segment)) => format!("batch [{segment}]({home}/batches/{segment})"),
+                    Some((home, segment)) => format!(
+                        "batch [{segment}]({})",
+                        detached::batch_uri_under(&home, segment.parse().ok(), &request.request_id)
+                    ),
                     None => format!("request {}", request.request_id),
                 }
             }),

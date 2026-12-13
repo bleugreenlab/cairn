@@ -11512,6 +11512,14 @@ pub struct LearnedResourceEstimate {
 /// that unclassified work waits behind a `CommandSetsJobs` hold, as admission
 /// already did. No frame or field changes; an older executor holds the same
 /// commands alone, and the runner only words what it already received.
+///
+/// cairn/9137 does not move the number. It adds
+/// `PlacementRejectionReason::excluded_by_request`, a method, and the optional
+/// [`PlacementRefusal::outside_target`], which the runner alone writes into the
+/// refusals it builds and reads to decide which refused machines' notices a
+/// placement refusal carries. An executor never builds or reads a refusal
+/// row, and an absent flag reads as a candidate, as before; so a runner gets
+/// nothing wrong talking to an older executor.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 200;
 
 /// The version `build.rs` derived from the paragraphs above
@@ -28218,6 +28226,12 @@ pub struct PlacementRefusal {
     pub executor_name: String,
     pub executor_id: String,
     pub reason: PlacementRejectionReason,
+    /// The request's own selector or pin ruled this machine out, judged on the
+    /// connections the refusal was decided on, so it was never a candidate.
+    /// `reason` cannot say so: a role or fence refusal is reported ahead of
+    /// the selector's.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub outside_target: bool,
 }
 
 impl From<&PlacementRejection> for PlacementRefusal {
@@ -28227,6 +28241,7 @@ impl From<&PlacementRejection> for PlacementRefusal {
             executor_id: rejection.executor_id.clone(),
             reason: rejection.reason.clone(),
             drain_blockers: rejection.drain_blockers.clone(),
+            outside_target: false,
         }
     }
 }
@@ -29372,6 +29387,16 @@ fn describe_until(at_unix_ms: u64) -> String {
 }
 
 impl PlacementRejectionReason {
+    /// Whether the request ruled this machine out, rather than the machine
+    /// refusing the request: the caller's selector or the work's pin named
+    /// another machine, so this one was never a candidate.
+    pub fn excluded_by_request(&self) -> bool {
+        matches!(
+            self,
+            Self::SelectorMismatch { .. } | Self::PinMismatch { .. }
+        )
+    }
+
     /// A single line an operator can act on, for the readable surfaces.
     pub fn describe(&self) -> String {
         match self {
@@ -33000,12 +33025,14 @@ mod tests {
                         age_ms: 100_000,
                         stale_after_ms: 90_000,
                     },
+                    outside_target: false,
                 },
                 PlacementRefusal {
                     drain_blockers: Vec::new(),
                     executor_id: "drained".into(),
                     executor_name: "drained".into(),
                     reason: PlacementRejectionReason::Drained,
+                    outside_target: false,
                 },
             ],
         };

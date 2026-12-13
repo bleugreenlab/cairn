@@ -84,7 +84,8 @@ impl CancelReport {
     /// The cancel's answer, for the principal that asked. `request_id` is the
     /// batch as the reply names it: its number within its job.
     pub fn sentence(&self, request_id: &str) -> String {
-        let lifecycle = detached::handle_uri(request_id);
+        // The cancel was written to the canceller's own batches collection.
+        let lifecycle = detached::batch_handle(None, None, request_id);
         let sentence = match self {
             Self::CancelledBeforeGrant => before_grant_cancel_sentence(request_id),
             Self::Stopped { settled: true } => format!(

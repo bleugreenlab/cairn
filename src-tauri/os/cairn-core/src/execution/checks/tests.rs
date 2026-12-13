@@ -35,6 +35,7 @@ fn no_matching_executor_classifies_immutable_refusals() {
                 executor_id: format!("machine-{i}"),
                 executor_name: format!("machine-{i}"),
                 reason,
+                outside_target: false,
             })
             .collect();
         super::check_result_from_cell_outcome(

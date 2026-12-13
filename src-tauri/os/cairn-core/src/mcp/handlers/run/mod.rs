@@ -5449,6 +5449,7 @@ pub(crate) mod slot_publication_tests {
                 late_report: None,
                 published_ms: None,
                 number: None,
+                owner_home: None,
             },
         )
         .await
@@ -11228,7 +11229,7 @@ impl CapacityWait {
             let elapsed = self.started.elapsed();
             if elapsed >= budget {
                 return Err(format!(
-                    "{reason}, and the {}s this batch's own item timeouts allow for waiting elapsed while it queued ({diagnostic}). Lifecycle: `{handle}`.",
+                    "{reason}, and the {}s this batch's own item timeouts allow for waiting elapsed while it queued: {diagnostic}\n\nLifecycle: `{handle}`.",
                     budget.as_secs(),
                 ));
             }
@@ -12128,13 +12129,11 @@ struct ItemProgress {
 }
 
 impl BatchControl {
-    /// The batch's caller-home-relative handle, `cairn:~/batches/{n}`, which
-    /// reads its whole lifecycle.
+    /// The batch's handle, which reads its whole lifecycle, as its owner's
+    /// reader resolves it ([`detached::batch_handle`]).
     pub fn handle(&self) -> String {
-        detached::handle_uri(&detached::batch_segment(
-            self.ledger.number(),
-            &self.request_id,
-        ))
+        let home = self.owner().and_then(|owner| owner.home);
+        detached::batch_handle(home.as_deref(), self.ledger.number(), &self.request_id)
     }
 
     pub fn new(commits: bool) -> std::sync::Arc<Self> {
@@ -13659,6 +13658,7 @@ pub async fn record_detached(
         late_report: None,
         published_ms: None,
         number: control.ledger.number(),
+        owner_home: control.owner().and_then(|owner| owner.home),
     };
     detached::insert(&db, &batch).await?;
     let admitted = control.row_written(db.clone());

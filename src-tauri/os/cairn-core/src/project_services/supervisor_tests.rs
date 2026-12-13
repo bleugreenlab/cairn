@@ -3329,3 +3329,39 @@ async fn eventually_frame(h: &Harness, method: &str) -> Value {
     eventually("the call frame", || !calls_of(h, method).is_empty()).await;
     calls_of(h, method).remove(0)
 }
+/// A batch a service call starts is numbered within the service's job, whose
+/// home has no batches collection. Every text names it by its project request
+/// address instead, which reads the same batch from the thread that receives
+/// the call's error, rather than `cairn:~/batches/<n>`, which that thread
+/// would resolve to a batch of its own.
+#[tokio::test]
+async fn a_service_calls_batch_is_named_by_its_project_request_address() {
+    use crate::mcp::handlers::run::{detached, ledger};
+    let h = harness().await;
+    let db = &h.orch.db.local;
+    let job =
+        crate::project_services::rows::ensure_service_job(db, "p", &ServiceOwner::Project, "echo")
+            .await
+            .unwrap();
+    let run = crate::project_services::rows::mint_run(db, "p", &job)
+        .await
+        .unwrap();
+    let request = "0d1a4f61-0000-4000-8000-0000000000aa";
+    ledger::testing::seed(db, request, "toolu_service", &job, &run, "p", 1_000).await;
+    let address = format!("cairn://p/cairn/requests/{request}");
+
+    assert_eq!(detached::handle_for(&h.orch, request).await, address);
+
+    let mut batch = detached::testing::batch(detached::DetachedState::Running, false, None);
+    batch.request_id = request.into();
+    batch.job_id = job.clone();
+    batch.run_id = run.clone();
+    detached::insert(db, &batch).await.unwrap();
+    let loaded = detached::load(db, request).await.unwrap().unwrap();
+    assert_eq!(loaded.handle(), address);
+    assert!(!detached::reissue_refusal_text(
+        &loaded.handle(),
+        &detached::live_state(&h.orch, &loaded)
+    )
+    .contains("cairn:~/batches/"));
+}
