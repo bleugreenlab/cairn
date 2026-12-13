@@ -238,7 +238,7 @@ pub const RESERVATION_TTL_MS: i64 = 10 * 60 * 1000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Claim {
     /// The filing holds the PR's reservation for its execution.
-    Reserved { row: ContributionRow },
+    Reserved { row: Box<ContributionRow> },
     /// A round of the PR is live, on this filing's issue or another.
     Live { round: LiveRound },
     /// Another filing, from the issue named (possibly this filing's own),
@@ -423,7 +423,9 @@ pub async fn claim(db: &LocalDb, pr: &ImportedPr, execution_id: &str) -> DbResul
                 .map(|r| row(&r))
                 .transpose()?
                 .ok_or_else(|| DbError::internal("upstream contribution vanished in its claim"))?;
-            Ok(Claim::Reserved { row: reserved })
+            Ok(Claim::Reserved {
+                row: Box::new(reserved),
+            })
         })
     })
     .await

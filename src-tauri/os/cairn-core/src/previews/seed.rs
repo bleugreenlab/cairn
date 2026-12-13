@@ -155,6 +155,7 @@ const COPY: &[&str] = &[
     "tool_invocations",
     "trigger_accumulator_state",
     "turns",
+    "upstream_contribution_settlements",
     "upstream_contributions",
     "vibe_axes",
     "workspaces",

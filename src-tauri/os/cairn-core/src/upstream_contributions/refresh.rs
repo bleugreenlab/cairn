@@ -1198,7 +1198,7 @@ mod tests {
             *second.resolved.borrow(),
             vec![("issue-b".to_string(), "closed".to_string())]
         );
-        let told = second.told.borrow();
+        let told = second.told.borrow().clone();
         assert_eq!(told.len(), 2, "{told:?}");
         assert!(told[0].starts_with("issue-a done: "), "{}", told[0]);
         assert!(told[1].starts_with("issue-b closed: "), "{}", told[1]);

@@ -592,6 +592,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "trigger_accumulator_state",
             "turns",
             "upstream_contribution_acts",
+            "upstream_contribution_settlements",
             "upstream_contributions",
             "upstream_sync_episodes",
             "vibe_axes",

@@ -483,7 +483,7 @@ where
         .await
         .map_err(|error| format!("{name} could not be recorded ({error}). {NOTHING_FILED}"))?;
     let row = match claim {
-        store::Claim::Reserved { row } => row,
+        store::Claim::Reserved { row } => *row,
         store::Claim::Live { round } => {
             return Err(round_is_live(&name, &round, Some(&pr.filing_issue_id)));
         }
@@ -1136,7 +1136,7 @@ mod tests {
         let claimed = std::sync::Arc::new(tokio::sync::Barrier::new(2));
         let filings = [2_i64, 3_i64].map(|seq| {
             let (db, claimed) = (db.clone(), claimed.clone());
-            tokio::spawn(async move {
+            cairn_common::task::spawn(async move {
                 let execution_id = format!("execution-b{seq}");
                 let filed = file_concurrently(&db, &claimed, "issue-b", &execution_id, seq).await;
                 filed.map(|()| execution_id)
@@ -1172,7 +1172,7 @@ mod tests {
         let claimed = std::sync::Arc::new(tokio::sync::Barrier::new(2));
         let filings = [("issue-b", 2_i64), ("issue-c", 3_i64)].map(|(issue, seq)| {
             let (db, claimed) = (db.clone(), claimed.clone());
-            tokio::spawn(async move {
+            cairn_common::task::spawn(async move {
                 let execution_id = format!("execution-{issue}");
                 let filed = file_concurrently(&db, &claimed, issue, &execution_id, seq).await;
                 filed.map(|()| (issue, seq))
