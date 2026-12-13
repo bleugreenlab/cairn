@@ -417,8 +417,10 @@ async fn pending_permission_uri(
 
 /// Best-effort: resolve the blocked node's detail URI for an issue.
 ///
-/// A blocked node is a gated agent **job** (resolve to its gated-artifact
-/// URI), a blocked **action_run** — notably a `pr` node awaiting merge/close,
+/// A blocked node is an agent **job** whose gated artifact waits on its
+/// approver, by the census's rule (`cairn_db::pending_approval_artifact_sql!`,
+/// so a planner still running a turn counts; resolve to that artifact's URI),
+/// a blocked **action_run** — notably a `pr` node awaiting merge/close,
 /// whose detail URI is the bare node `cairn://p/proj/N/EXEC/pr` (no artifact
 /// name: the PR *is* the node's content) — or a **condition** that blocked and
 /// routed nowhere. A condition has no node URI of its own, so it resolves to
@@ -437,7 +439,6 @@ async fn blocked_node_artifact_uri(
         Job {
             seq: i64,
             segment: String,
-            parent_segment: Option<String>,
             output_name: Option<String>,
         },
         Action {
@@ -455,27 +456,29 @@ async fn blocked_node_artifact_uri(
         .read(|conn| {
             let issue_id = issue_id.clone();
             Box::pin(async move {
-                // Most-recent blocked agent job, with its latest artifact name.
+                // Most-recent job whose gated artifact waits on its approver,
+                // with the pending artifact's name. The rule is the one the
+                // issue's NeedsApproval projection counts by, and it admits only
+                // top-level jobs. Within a job, versions are chain-local, so
+                // the pending chain is chosen as the census chooses it: newest
+                // write first, then version.
                 let mut job_rows = conn
                     .query(
-                        "SELECT e.seq, j.uri_segment, parent.uri_segment, a.output_name, j.created_at
-                         FROM jobs j
-                         JOIN executions e ON j.execution_id = e.id
-                         LEFT JOIN jobs parent ON j.parent_job_id = parent.id
-                         LEFT JOIN artifacts a ON a.job_id = j.id
-                         WHERE j.issue_id = ?1 AND j.status = 'blocked'
-                         ORDER BY j.created_at DESC, a.version DESC LIMIT 1",
+                        concat!(
+                            "SELECT e.seq, j.uri_segment, a.output_name, j.created_at
+                             FROM jobs j
+                             JOIN executions e ON j.execution_id = e.id
+                             JOIN artifacts a ON ",
+                            cairn_db::pending_approval_artifact_sql!(),
+                            "
+                             WHERE j.issue_id = ?1 AND j.uri_segment IS NOT NULL
+                             ORDER BY j.created_at DESC, a.created_at DESC, a.version DESC LIMIT 1"
+                        ),
                         (issue_id.as_str(),),
                     )
                     .await?;
                 let job = match job_rows.next().await? {
-                    Some(row) => Some((
-                        row.i64(0)?,
-                        row.text(1)?,
-                        row.opt_text(2)?,
-                        row.opt_text(3)?,
-                        row.i64(4)?,
-                    )),
+                    Some(row) => Some((row.i64(0)?, row.text(1)?, row.opt_text(2)?, row.i64(3)?)),
                     None => None,
                 };
                 drop(job_rows);
@@ -531,13 +534,12 @@ async fn blocked_node_artifact_uri(
                         best = Some((created, owner));
                     }
                 };
-                if let Some((seq, segment, parent_segment, output_name, created)) = job {
+                if let Some((seq, segment, output_name, created)) = job {
                     consider(
                         created,
                         BlockedOwner::Job {
                             seq,
                             segment,
-                            parent_segment,
                             output_name,
                         },
                     );
@@ -565,29 +567,14 @@ async fn blocked_node_artifact_uri(
         BlockedOwner::Job {
             seq,
             segment,
-            parent_segment,
             output_name,
-        } => {
-            // A blocked sub-agent task nests under its parent node so the URI
-            // resolves (issue #143); a top-level node uses the flat node URI.
-            match parent_segment {
-                Some(parent) => cairn_uri::build_task_artifact_uri_named(
-                    &project_key,
-                    number,
-                    seq as i32,
-                    &parent,
-                    &segment,
-                    output_name.as_deref(),
-                ),
-                None => cairn_uri::build_node_artifact_uri_named(
-                    &project_key,
-                    number,
-                    seq as i32,
-                    &segment,
-                    output_name.as_deref(),
-                ),
-            }
-        }
+        } => cairn_uri::build_node_artifact_uri_named(
+            &project_key,
+            number,
+            seq as i32,
+            &segment,
+            output_name.as_deref(),
+        ),
     })
 }
 
@@ -1035,6 +1022,56 @@ mod tests {
             idle_detail_uri(&db).await,
             "cairn://p/cairn/7/2/pr",
             "a re-evaluated condition no longer blocks; the action run is the owner again"
+        );
+    }
+
+    /// A planner still running a turn while its plan waits is the issue's
+    /// approval owner, addressed at the plan itself rather than the bare issue.
+    #[tokio::test]
+    async fn a_running_planners_waiting_plan_is_the_approval_detail() {
+        let db = crate::storage::migrated_test_db("attention-running-plan.db").await;
+        db.execute_script(
+            "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1);
+             INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES ('p','w','P','cairn','/tmp/p',1,1);
+             INSERT INTO issues (id, project_id, number, title, status, progress, attention, created_at, updated_at)
+               VALUES ('issue','p',7,'Issue','waiting','active','needs_approval',1,1);
+             INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq)
+               VALUES ('exec','r','issue','p','running',1,1);
+             INSERT INTO jobs (id, execution_id, issue_id, project_id, status, uri_segment, node_name, created_at, updated_at)
+               VALUES ('j','exec','issue','p','running','planner','Planner',1,1);
+             INSERT INTO artifacts (id, job_id, artifact_type, data, version, output_name, confirmed, created_at, updated_at)
+               VALUES ('a1','j','plan','{}',1,'plan',0,5,5);",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            idle_detail_uri(&db).await,
+            "cairn://p/cairn/7/1/planner/plan"
+        );
+
+        // A resume gate parked after the terminal plan's third version: its
+        // version number is lower, but it is the newer write, and the census
+        // shows it, so the wake points at it too.
+        db.execute_script(
+            "INSERT INTO artifacts (id, job_id, artifact_type, data, version, output_name, confirmed, created_at, updated_at)
+               VALUES ('a3','j','plan','{}',3,'plan',0,6,6);
+             INSERT INTO sessions(id,job_id,backend,status,sequence,created_at,updated_at)
+               VALUES('s','j','claude','open',1,1,1);
+             INSERT INTO runs(id,project_id,job_id,session_id,status,created_at,updated_at)
+               VALUES('r','p','j','s','live',1,1);
+             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)
+               VALUES('t','s','r','j',1,'yielded','initial',1,1);
+             INSERT INTO artifacts (id, job_id, artifact_type, data, version, output_name, confirmed, resumes_producer, created_at, updated_at)
+               VALUES ('g1','j','proposal','{}',1,'proposal',0,1,9,9);
+             INSERT INTO agent_waits(id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,state,created_at,kind)
+               VALUES('w','j','r','s','t','call','{\"output_name\":\"proposal\",\"version\":1}','pending',9,'artifact_gate');",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            idle_detail_uri(&db).await,
+            "cairn://p/cairn/7/1/planner/proposal"
         );
     }
 

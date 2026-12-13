@@ -609,6 +609,22 @@ async fn stored_projection(
     Ok((stored, project_id))
 }
 
+/// How many of issue `?1`'s jobs have a gated artifact waiting on its approver.
+/// It runs on every issue recompute, so it seeks `jobs` on `issue_id` and reads
+/// `artifacts` only through `idx_artifacts_awaiting_confirmation`; a test pins
+/// that plan.
+macro_rules! pending_approval_jobs_sql {
+    () => {
+        concat!(
+            "SELECT COUNT(*) FROM jobs j
+              WHERE j.issue_id = ?1
+                AND EXISTS (SELECT 1 FROM artifacts a WHERE ",
+            cairn_db::pending_approval_artifact_sql!(),
+            ")"
+        )
+    };
+}
+
 async fn issue_progress_attention(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
@@ -689,25 +705,30 @@ async fn issue_progress_attention(
     } else if issue_count(
         conn,
         issue_id,
-        // A blocked job, a blocked action_run, a blocked condition, or an open
-        // merge request all mean the issue awaits a human decision. The
-        // merge_requests arm is load-bearing: a coordinator can still need child
-        // wakes after its PR has opened, even if the PR action_run is not the
-        // durable blocked row. Only terminal PR states release the approval
+        // A job whose gated artifact waits on its approver, a blocked
+        // action_run, a blocked condition, or an open merge request all mean
+        // the issue awaits a human decision.
+        //
+        // A job counts by the pending-approval census's own rule
+        // (`pending_approval_artifact_sql!`), not by `status = 'blocked'`: a
+        // planner whose plan waits can be stored running (a warm run, a
+        // follow-up turn, a parked resume gate), and a blocked job waiting on
+        // its own agent (a missing output, a task's unwritten return) waits on
+        // no human. So the issue needs approval exactly when the approvals list
+        // shows one, plus the approvals below that the census does not model.
+        //
+        // The merge_requests arm is load-bearing: a coordinator can still need
+        // child wakes after its PR has opened, even if the PR action_run is not
+        // the durable blocked row. Only terminal PR states release the approval
         // attention.
         //
         // A condition has no job or action_run row, so it is counted from
         // `condition_evaluations`: a condition still routed nowhere, in an
         // execution that is still live. A condition left behind by a superseded
         // execution waits on no one.
-        //
-        // A parked resume gate leaves its job Running, so it is counted from
-        // its wait: the producer's `write` waiting on the gate owner's answer.
         concat!(
-            "SELECT (SELECT COUNT(*) FROM jobs WHERE issue_id = ?1 AND status = 'blocked')
-              + (SELECT COUNT(*) FROM agent_waits w JOIN jobs gj ON gj.id = w.job_id
-                 WHERE gj.issue_id = ?1 AND ",
-            cairn_db::pending_artifact_gate_sql!(),
+            "SELECT (",
+            pending_approval_jobs_sql!(),
             ")
               + (SELECT COUNT(*) FROM action_runs WHERE issue_id = ?1 AND status = 'blocked')
               + (SELECT COUNT(*)
@@ -728,12 +749,13 @@ async fn issue_progress_attention(
     } else if issue_count(
             conn,
             issue_id,
-            // A long-running agent node resting Idle keeps the issue in
-            // `waiting` (awaiting a wake, not a human decision). Ranked below
-            // the human-decision attentions so a real prompt/permission/approval
-            // wins.
-            //
-            "SELECT COUNT(*) FROM jobs WHERE issue_id = ?1 AND status = 'idle'",
+            // A job resting with nothing running, waiting on a wake rather than
+            // a human decision: a long-running node resting Idle, or a blocked
+            // job the approval arm above did not count because it waits on its
+            // own agent (a missing output, a delegated task's unwritten
+            // return). Ranked below the human-decision attentions so a real
+            // prompt/permission/approval wins.
+            "SELECT COUNT(*) FROM jobs WHERE issue_id = ?1 AND status IN ('idle', 'blocked')",
         )
         .await?
         > 0
@@ -1090,20 +1112,79 @@ mod tests {
 
     #[tokio::test]
     async fn a_thread_needing_a_human_decision_surfaces_like_any_issue() {
-        // Only the resting presentation is gated. A blocked job is a pending
-        // human decision, and it reaches the same attention on a thread as on an
-        // issue — one channel, not a thread-specific one.
-        {
-            let db = migrated_db().await;
-            seed_issue_with_job(&db, "blocked").await;
+        // Only the resting presentation is gated. A gated artifact awaiting its
+        // approver is a pending human decision, and it reaches the same
+        // attention on a thread as on an issue — one channel, not a
+        // thread-specific one.
+        let db = migrated_db().await;
+        seed_issue_with_job(&db, "blocked").await;
+        db.execute(
+            "INSERT INTO artifacts(id, job_id, artifact_type, data, version, output_name, confirmed, created_at, updated_at)
+             VALUES ('a', 'j', 'plan', '{}', 1, 'plan', 0, 1, 1)",
+            (),
+        )
+        .await
+        .unwrap();
+        let _ = recompute(&db).await;
+        assert_eq!(
+            issue_status_attention(&db).await,
+            ("waiting".to_string(), "needs_approval".to_string()),
+            "a job whose gated artifact waits must need approval"
+        );
+    }
 
-            let _ = recompute(&db).await;
+    /// A blocked job with no artifact waits on its own agent to write its
+    /// output (tenet 1314), not on a human, so the issue rests idle.
+    #[tokio::test]
+    async fn a_blocked_job_owing_its_own_output_rests_idle() {
+        let db = migrated_db().await;
+        seed_issue_with_job(&db, "blocked").await;
+        let _ = recompute(&db).await;
+        assert_eq!(
+            issue_status_attention(&db).await,
+            ("waiting".to_string(), "idle".to_string())
+        );
+    }
 
-            assert_eq!(
-                issue_status_attention(&db).await,
-                ("waiting".to_string(), "needs_approval".to_string()),
-                "a blocked issue job must need approval"
-            );
+    /// The pending-approval count runs on every issue recompute, so it must
+    /// seek jobs by issue and read artifacts only from the awaiting-confirmation
+    /// index, never a row (a row read assembles the artifact's `data`).
+    #[tokio::test]
+    async fn the_pending_approval_count_seeks_and_never_reads_an_artifact_row() {
+        let db = migrated_db().await;
+        let plan = db
+            .read(|conn| {
+                Box::pin(async move {
+                    let sql = concat!("EXPLAIN QUERY PLAN ", pending_approval_jobs_sql!());
+                    let mut rows = conn.query(sql, ("i",)).await?;
+                    let mut plan = Vec::new();
+                    while let Some(row) = rows.next().await? {
+                        plan.push(row.text(3)?);
+                    }
+                    Ok(plan.join("\n"))
+                })
+            })
+            .await
+            .unwrap();
+        assert!(
+            plan.contains("idx_artifacts_awaiting_confirmation"),
+            "{plan}"
+        );
+        assert!(!plan.contains("AUTOMATIC"), "{plan}");
+        for line in plan.lines() {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let alias = match words.get(2) {
+                Some(&"AS") => words.get(3),
+                _ => words.get(1),
+            };
+            match alias.copied() {
+                Some("j") => assert!(!line.contains("SCAN"), "jobs is scanned:\n{plan}"),
+                Some("a" | "n" | "u") => assert!(
+                    line.contains("COVERING INDEX"),
+                    "an artifact row is read:\n{plan}"
+                ),
+                _ => {}
+            }
         }
     }
 

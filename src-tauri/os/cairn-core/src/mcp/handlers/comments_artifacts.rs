@@ -2707,6 +2707,32 @@ mod capture_tests {
         (orch, local)
     }
 
+    /// An execution-less job's writes are never user-gated: with no recipe
+    /// node and execution there is no terminal or `context-self` policy to
+    /// take, so every version is stored confirmed and none can become a
+    /// pending approval. That is why no execution-less path recomputes an
+    /// issue's `needs_approval` on an artifact write.
+    #[tokio::test]
+    async fn an_execution_less_jobs_writes_are_never_user_gated() {
+        let (orch, db) = orch_with_db().await;
+        db.execute_script(
+            "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1);
+             INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p','w','P','prj','/tmp/p',1,1);
+             INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at) VALUES ('i','p',7,'T','active',1,1);
+             INSERT INTO jobs (id, issue_id, project_id, status, uri_segment, created_at, updated_at) VALUES ('solo','i','p','running','planner',1,1);",
+        )
+        .await
+        .unwrap();
+        for name in [None, Some("plan"), Some("proposal")] {
+            let contract = super::resolve_artifact_contract(&orch, "solo", None, name).await;
+            assert!(
+                matches!(contract.confirm_policy, crate::models::ConfirmPolicy::Auto),
+                "{name:?}"
+            );
+            assert!(!contract.is_resume_gate(), "{name:?}");
+        }
+    }
+
     /// A call contract whose custom schema requires a numeric `score`.
     fn score_contract() -> String {
         serde_json::to_string(&crate::models::DelegatedOutputContract {

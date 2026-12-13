@@ -4,8 +4,11 @@
 //! A job's approval is pending when the job is top-level and has not ended, it
 //! owns no pull request (a PR's lifecycle is its own approval), its issue is
 //! unresolved, and the newest version of one of its artifact chains is
-//! unconfirmed. The census, the notification center, the gated-artifact
-//! affordance and the ask-condition sweep all read it here.
+//! unconfirmed. The per-job rule is `cairn_db::pending_approval_artifact_sql!`,
+//! which the issue's `needs_approval` attention and its attention wake read
+//! too, so an issue needs approval exactly when this census lists it. The
+//! census, the notification center, the gated-artifact affordance and the
+//! ask-condition sweep all read it here, with the issue-resolution check added.
 //!
 //! ## Not keyed on `blocked`
 //!
@@ -157,26 +160,12 @@ const PENDING_SQL: &str = concat!(
    JOIN issues i ON i.id = j.issue_id
    JOIN projects p ON p.id = i.project_id
    LEFT JOIN executions e ON e.id = j.execution_id
-  WHERE a.confirmed = 0
-    AND j.parent_job_id IS NULL
-    AND j.status NOT IN ('complete', 'failed', 'cancelled')
+  WHERE ",
+    cairn_db::pending_approval_artifact_sql!(),
+    "
     AND i.status NOT IN (",
     cairn_db::resolved_issue_statuses_sql!(),
-    ")
-    AND NOT EXISTS (SELECT 1 FROM merge_requests mr WHERE mr.job_id = j.id)
-    AND NOT EXISTS (SELECT 1 FROM artifacts n
-                     WHERE n.output_name = a.output_name AND n.job_id = a.job_id
-                       AND n.version > a.version)
-    AND NOT EXISTS (SELECT 1 FROM artifacts u
-                     WHERE a.output_name IS NULL AND u.output_name IS NULL
-                       AND u.job_id = a.job_id AND u.version > a.version)
-    AND (a.resumes_producer = 0
-         OR EXISTS (SELECT 1 FROM agent_waits w
-                     WHERE w.job_id = a.job_id AND ",
-    cairn_db::pending_artifact_gate_sql!(),
-    "
-                       AND json_extract(w.condition_json, '$.output_name') = a.output_name
-                       AND json_extract(w.condition_json, '$.version') = a.version))"
+    ")"
 );
 
 const CONDITIONS_SQL: &str = "SELECT id, ask_id, until_json, created_at, fired_at, fired_kind,
@@ -820,6 +809,105 @@ pub(crate) mod tests {
         };
         assert!(!deferred.is_stale(10 * STALE_AFTER_SECS));
         assert_eq!(deferred.stale_from(), None);
+    }
+    /// The issue needs approval exactly when this census lists one, because
+    /// both read `cairn_db::pending_approval_artifact_sql!`. A blocked job
+    /// that waits on its own agent (a missing output, a task's return) rests
+    /// idle. The one deliberate asymmetry is an open merge request: the issue
+    /// arm counts it as an approval the census does not model.
+    #[tokio::test]
+    async fn the_issue_needs_approval_exactly_when_the_census_lists_one() {
+        const PLAN: &str = "INSERT INTO artifacts(id, job_id, artifact_type, data, version, output_name, confirmed, created_at, updated_at)
+             VALUES ('a1', 'j-plan', 'plan', '{}', 1, 'plan', 0, 500, 500);";
+        const GATE: &str = "INSERT INTO sessions(id,job_id,backend,status,sequence,created_at,updated_at)
+               VALUES('s','j-plan','claude','open',1,1,1);
+             INSERT INTO runs(id,project_id,job_id,session_id,status,created_at,updated_at)
+               VALUES('r','p','j-plan','s','live',1,1);
+             INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)
+               VALUES('t','s','r','j-plan',1,'yielded','initial',1,1);
+             INSERT INTO artifacts(id, job_id, artifact_type, data, version, output_name, confirmed, resumes_producer, created_at, updated_at)
+               VALUES ('g1','j-plan','proposal','{}',1,'proposal',0,1,500,500);
+             INSERT INTO agent_waits(id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,state,created_at,kind)
+               VALUES('w','j-plan','r','s','t','call','{\"output_name\":\"proposal\",\"version\":1}','pending',1,'artifact_gate');";
+        const OPEN_MR: &str = "an unconfirmed plan on a job owning an open PR";
+        let cases: [(&str, String, &str); 9] = [
+            (
+                "blocked on an unconfirmed plan",
+                format!("{PLAN} UPDATE jobs SET status = 'blocked';"),
+                "needs_approval",
+            ),
+            (
+                "running a turn with an unconfirmed plan",
+                PLAN.to_string(),
+                "needs_approval",
+            ),
+            (
+                "running on a parked resume gate",
+                GATE.to_string(),
+                "needs_approval",
+            ),
+            (
+                "a resume gate whose wait was answered",
+                format!("{GATE} UPDATE agent_waits SET state = 'resolved';"),
+                "none",
+            ),
+            (
+                "v1 unconfirmed under a confirmed v2",
+                format!(
+                    "{PLAN} INSERT INTO artifacts(id, job_id, artifact_type, data, version, output_name, confirmed, created_at, updated_at)
+                       VALUES ('a2', 'j-plan', 'plan', '{{}}', 2, 'plan', 1, 600, 600);"
+                ),
+                "none",
+            ),
+            (
+                "confirmed and complete",
+                format!(
+                    "{PLAN} UPDATE artifacts SET confirmed = 1; UPDATE jobs SET status = 'complete';"
+                ),
+                "none",
+            ),
+            (
+                "blocked on a missing output",
+                "UPDATE jobs SET status = 'blocked';".to_string(),
+                "idle",
+            ),
+            (
+                "a blocked task job owing its return",
+                format!("{PLAN} UPDATE jobs SET status = 'blocked', parent_job_id = 'j-plan';"),
+                "idle",
+            ),
+            (
+                OPEN_MR,
+                format!(
+                    "{PLAN} INSERT INTO merge_requests(id, job_id, project_id, issue_id, title, source_branch, target_branch, status, opened_at, updated_at)
+                       VALUES ('mr', 'j-plan', 'p', 'i4', 'T', 'b', 'main', 'open', 1, 1);"
+                ),
+                "needs_approval",
+            ),
+        ];
+        for (index, (case, setup, expected)) in cases.into_iter().enumerate() {
+            let db = approvals_fixture(&format!("approvals-parity-{index}.db")).await;
+            db.execute_script(setup).await.unwrap();
+            db.write(|conn| {
+                Box::pin(async move {
+                    crate::transitions::outcome::recompute_issue_status_conn(conn, "i4").await
+                })
+            })
+            .await
+            .unwrap();
+            let attention = db
+                .query_opt_text("SELECT attention FROM issues WHERE id = 'i4'", ())
+                .await
+                .unwrap()
+                .unwrap();
+            let listed = !pending(&db).await.is_empty();
+            assert_eq!(attention, expected, "{case}");
+            if case == OPEN_MR {
+                assert!(!listed, "a PR's lifecycle is its own approval: {case}");
+            } else {
+                assert_eq!(listed, attention == "needs_approval", "{case}");
+            }
+        }
     }
     /// The loader runs on every census, notification rebuild and affordance
     /// render, so it must never read an artifact row (cairn/5894: a row read

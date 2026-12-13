@@ -214,13 +214,57 @@ macro_rules! batch_permission_owns_successor_sql {
 
 /// True when wait `w` is a parked resume gate: a producer's `write` of a
 /// `context-self` artifact under confirmPolicy `user`, still waiting on its gate
-/// owner's answer. The pending-approval census, the chain a confirmation
-/// targets and the issue's `needs_approval` attention all read this one
-/// predicate. Expects an `agent_waits` row aliased `w`.
+/// owner's answer. The chain a confirmation targets reads it directly, and the
+/// pending-approval census and the issue's `needs_approval` attention reach it
+/// through [`pending_approval_artifact_sql!`]. Expects an `agent_waits` row
+/// aliased `w`.
 #[macro_export]
 macro_rules! pending_artifact_gate_sql {
     () => {
         "w.kind = 'artifact_gate' AND w.state = 'pending'"
+    };
+}
+
+/// True when artifact `a` is job `j`'s gated artifact waiting on its approver:
+/// `j` is top-level and has not ended, owns no pull request (a PR's lifecycle
+/// is its own approval), and `a` is the unconfirmed newest version of its chain,
+/// a terminal chain (`resumes_producer = 0`) or a resume gate whose parked wait
+/// ([`pending_artifact_gate_sql!`]) still names that version. A legacy chain
+/// with a NULL `output_name` is compared among its own versions by the `u`
+/// probe, because `NULL = NULL` is never true.
+///
+/// The pending-approval census (`cairn_core::execution::approvals`), the
+/// issue's `needs_approval` attention and the attention wake's detail URI all
+/// read this one rule, so an issue needs approval exactly when the approvals
+/// list shows one. Whether the issue is resolved stays outside it: the status
+/// projection writes `issues.status`, so it must not read it, and a resolved
+/// issue's progress outranks its attention anyway.
+///
+/// Expects `jobs` aliased `j` and `artifacts` aliased `a`. Every artifact
+/// column it takes is in `idx_artifacts_awaiting_confirmation`, so a reader
+/// that seeks `a` on `job_id` never reads an artifact row.
+#[macro_export]
+macro_rules! pending_approval_artifact_sql {
+    () => {
+        concat!(
+            "(a.job_id = j.id AND a.confirmed = 0
+              AND j.parent_job_id IS NULL
+              AND j.status NOT IN ('complete', 'failed', 'cancelled')
+              AND NOT EXISTS (SELECT 1 FROM merge_requests mr WHERE mr.job_id = j.id)
+              AND NOT EXISTS (SELECT 1 FROM artifacts n
+                               WHERE n.output_name = a.output_name AND n.job_id = a.job_id
+                                 AND n.version > a.version)
+              AND NOT EXISTS (SELECT 1 FROM artifacts u
+                               WHERE a.output_name IS NULL AND u.output_name IS NULL
+                                 AND u.job_id = a.job_id AND u.version > a.version)
+              AND (a.resumes_producer = 0
+                   OR EXISTS (SELECT 1 FROM agent_waits w
+                               WHERE w.job_id = a.job_id AND ",
+            $crate::pending_artifact_gate_sql!(),
+            "
+                                 AND json_extract(w.condition_json, '$.output_name') = a.output_name
+                                 AND json_extract(w.condition_json, '$.version') = a.version)))"
+        )
     };
 }
 
