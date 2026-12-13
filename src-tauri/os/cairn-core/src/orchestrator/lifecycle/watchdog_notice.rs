@@ -54,9 +54,10 @@ const OWED_FILER_WINDOW_SECS: i64 = 24 * 60 * 60;
 /// Where the turn a give-up left behind stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Standing {
-    /// The watchdog cut it off at `at` (`interrupted` by the recovery), and
+    /// The watchdog cut it off at `at` (`interrupted` by the recovery), after
+    /// `silent` seconds of provider silence when its lease recorded them, and
     /// nothing continues it.
-    Cut { at: i64 },
+    Cut { at: i64, silent: Option<i64> },
     /// It still reads live; its provider has been silent since `since`.
     LeftAsIs { since: i64 },
 }
@@ -112,11 +113,12 @@ fn stamp(timestamp: i64) -> String {
 fn node_sentence(standing: Standing, reason: &str, detail: Option<&str>) -> String {
     let why = reason_in_words(reason, detail);
     match standing {
-        Standing::Cut { at } => format!(
-            "The provider went silent on this turn and the watchdog cut it off at {}; recovery \
+        Standing::Cut { at, silent } => format!(
+            "The provider went silent on this turn and the watchdog cut it off at {}{}; recovery \
              did not continue it ({why}), so whatever the turn was doing when it was cut was \
              not finished.",
-            stamp(at)
+            stamp(at),
+            crate::messages::cut_turn::seconds_of_silence(silent.as_slice())
         ),
         Standing::LeftAsIs { since } => format!(
             "The provider has been silent on this turn since {}; the watchdog's recovery gave up \
@@ -167,7 +169,13 @@ async fn judge_turn(
         (
             "interrupted",
             Some("watchdog_recovery" | crate::runs::outage::RUNNER_OUTAGE_RECOVERY),
-        ) => Standing::Cut { at: moved_at },
+        ) => {
+            let progress = last_provider_progress(conn, identity).await?;
+            Standing::Cut {
+                at: moved_at,
+                silent: (progress > 0 && moved_at >= progress).then(|| moved_at - progress),
+            }
+        }
         ("pending" | "running", _) => Standing::LeftAsIs {
             since: last_provider_progress(conn, identity).await?,
         },
@@ -385,6 +393,14 @@ async fn deliver_owed_filer_notices_conn(
         let Some(filer) = filer_for_job_conn(conn, &job_id).await? else {
             continue;
         };
+        // A parent already told this child stopped on this same cut, with
+        // what it returned and what to do, has its one notice of it
+        // (`messages::system`); the node's own notice keeps recovery's reason.
+        // A give-up keyed on a lease names no turn and matches no cut notice.
+        let cut_turn = &message_id[node_prefix.len()..];
+        if crate::messages::system::told_of_cut_conn(conn, &job_id, cut_turn, &filer).await? {
+            continue;
+        }
         let Some(filer_run) = latest_run_conn(conn, &filer).await? else {
             continue;
         };

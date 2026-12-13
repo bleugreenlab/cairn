@@ -16,6 +16,8 @@ use cairn_db::turso::params;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 pub const REPROMPT_PREFIX: &str = "Your task ended without calling `return`";
+/// The re-prompt a task cut off mid-turn receives instead.
+pub const CUT_REPROMPT_PREFIX: &str = "Your last turn was ";
 pub const LAST_WORDS: &str = "Let me check how placement treats a drained executor";
 pub const RETURNED: &str = "Placement skips drained executors before scoring the rest.";
 /// Place the parked task on a live run with an open Claude session and open its
@@ -206,7 +208,7 @@ pub async fn reprompts(orch: &Orchestrator, child: &str) -> i64 {
             "SELECT COUNT(*) FROM messages m JOIN message_recipients rr ON rr.message_id = m.id
              WHERE rr.recipient_job_id = '{child}' AND m.channel_type = 'direct'
                AND m.sender_name = 'system' AND m.sender_run_id IS NULL
-               AND m.content LIKE '{REPROMPT_PREFIX}%'"
+               AND (m.content LIKE '{REPROMPT_PREFIX}%' OR m.content LIKE '{CUT_REPROMPT_PREFIX}%')"
         ),
     )
     .await
@@ -219,7 +221,8 @@ pub async fn reprompt_delivered_into(orch: &Orchestrator, child: &str) -> Option
             "SELECT e.turn_id FROM attention_pushes ap
              JOIN messages m ON ap.key = 'direct:' || m.id
              JOIN events e ON e.id = ap.delivered_event_id
-             WHERE ap.recipient = '{child}' AND m.content LIKE '{REPROMPT_PREFIX}%'"
+             WHERE ap.recipient = '{child}'
+               AND (m.content LIKE '{REPROMPT_PREFIX}%' OR m.content LIKE '{CUT_REPROMPT_PREFIX}%')"
         ),
     )
     .await
@@ -415,6 +418,26 @@ async fn a_task_cut_off_by_its_provider_is_still_asked_for_its_return() {
         Some("child-turn-1"),
         "the re-prompt answers the turn that was cut off"
     );
+    // It says what cut the turn, and with no watchdog lease to measure the
+    // silence, names no number.
+    let reprompt = text(
+        &orch,
+        &format!(
+            "SELECT m.content FROM messages m JOIN message_recipients rr ON rr.message_id = m.id
+              WHERE rr.recipient_job_id = '{child}' AND m.sender_name = 'system'
+                AND m.content LIKE '{CUT_REPROMPT_PREFIX}%'"
+        ),
+    )
+    .await
+    .expect("the cut re-prompt");
+    assert!(
+        reprompt.starts_with(
+            "Your last turn was interrupted by the provider, before you called `return`, so \
+             your parent has received nothing. Continue where you left off"
+        ),
+        "{reprompt}"
+    );
+    assert!(!reprompt.contains("seconds"), "{reprompt}");
 }
 /// A Codex task whose turn the watchdog cut off is continued by the recovery
 /// that cut it, whose claim holds the task `running`: the turn-end does not
@@ -534,6 +557,134 @@ async fn no_reprompt_for_a_terminal_retry_cut() {
     );
     assert_eq!(reprompts(&orch, &child).await, 0);
 }
+/// The watchdog cuts the task's work turn: the turn's end is recomputed and the
+/// task asked for its `return` in words that name the cut and its 45 seconds
+/// of silence, as measured by the lease (a Claude lease names the turn).
+async fn watchdog_cut(orch: &Orchestrator, child: &str, turn: &str, started: i64, ended: i64) {
+    orch.db
+        .local
+        .execute(
+            "UPDATE turns SET state = 'interrupted', end_reason = 'watchdog_recovery',
+                    ended_at = ?2, updated_at = ?2
+              WHERE id = ?1",
+            params![turn.to_string(), ended],
+        )
+        .await
+        .unwrap();
+    orch.db
+        .local
+        .execute(
+            "INSERT INTO codex_watchdog_leases(run_id, session_id, provider_turn_id, generation,
+                    runner_boot_id, phase, phase_deadline_at, last_provider_progress_at,
+                    last_worker_heartbeat_at, armed_at, updated_at, state)
+             VALUES ('run-child', 'session-child', ?1, 'g', 'boot', 'provider_progress', ?3,
+                     ?4, ?3, ?2, ?3, 'terminalized')",
+            params![turn.to_string(), started, ended - 5, ended - 45],
+        )
+        .await
+        .unwrap();
+    let child = child.to_string();
+    on_blocking_thread(orch, move |orch| {
+        crate::execution::advancement::recompute_job(orch, &child).unwrap();
+    })
+    .await;
+}
+
+/// A task the watchdog cut twice, the second time on the turn that carried
+/// Cairn's request for its result. It fails, and everything its parent can
+/// read says the cut did it: the issue channel, the task result. The parent
+/// gets no separate cut notice, since the task result is that notice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_the_watchdog_cut_twice_fails_saying_the_cut_did_it() {
+    let (orch, child, _requests) = spawn_and_park("return-followup-cut-twice.db").await;
+    open_child_turn(&orch, &child, "run-child", "child-turn-1").await;
+    say(&orch, "run-child", "child-turn-1", LAST_WORDS).await;
+    watchdog_cut(&orch, &child, "child-turn-1", 10, 60).await;
+    assert_eq!(job_status(&orch, &child).await, "blocked");
+    assert_eq!(
+        settle_directly(&orch, &child, "run-child").await,
+        MissingReturn::Asked
+    );
+    let reprompt = text(
+        &orch,
+        &format!(
+            "SELECT m.content FROM messages m JOIN message_recipients rr ON rr.message_id = m.id
+              WHERE rr.recipient_job_id = '{child}' AND m.content LIKE '{CUT_REPROMPT_PREFIX}%'"
+        ),
+    )
+    .await
+    .expect("the cut re-prompt");
+    assert!(
+        reprompt.starts_with(
+            "Your last turn was cut off by the watchdog after 45 seconds of provider silence, \
+             before you called `return`"
+        ),
+        "{reprompt}"
+    );
+
+    // The re-prompt reached the next turn, which the watchdog cut as well.
+    orch.db
+        .local
+        .execute_script(&format!(
+            "UPDATE attention_pushes SET delivered_event_id = 'archived-delivery'
+              WHERE recipient = '{child}';
+             INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason,
+                               created_at, started_at, updated_at)
+               VALUES ('child-turn-2', 'session-child', 'run-child', '{child}', 2, 'running',
+                       'follow_up', 70, 70, 70);
+             UPDATE jobs SET current_turn_id = 'child-turn-2' WHERE id = '{child}';"
+        ))
+        .await
+        .unwrap();
+    watchdog_cut(&orch, &child, "child-turn-2", 70, 120).await;
+    assert_eq!(
+        settle_directly(&orch, &child, "run-child").await,
+        MissingReturn::Abandoned
+    );
+    let recompute_child = child.clone();
+    on_blocking_thread(&orch, move |orch| {
+        crate::execution::advancement::recompute_job(orch, &recompute_child).unwrap();
+    })
+    .await;
+    assert_eq!(job_status(&orch, &child).await, "failed");
+
+    let line = text(
+        &orch,
+        "SELECT content FROM messages WHERE sender_name = 'system' AND channel_type = 'issue'
+            AND content LIKE '%failed%' ORDER BY rowid DESC LIMIT 1",
+    )
+    .await
+    .expect("the failure is announced");
+    assert!(
+        line.contains(
+            "failed without a result because the watchdog cut it, not because of its work: the \
+             watchdog cut its last 2 turns after 45 and 45 seconds of provider silence (the \
+             second was Cairn asking it for its result), and nothing continued it."
+        ),
+        "{line}"
+    );
+    assert_eq!(
+        count(
+            &orch,
+            "SELECT COUNT(*) FROM messages WHERE id LIKE 'reconcile:task-cut:%'"
+        )
+        .await,
+        0,
+        "the task result is the parent's notice"
+    );
+    let result =
+        super::results::build_task_callback_response(&orch.db.local, &child, "map", "return")
+            .await
+            .result;
+    assert!(
+        result.starts_with(
+            "Task 'map' returned no result because the watchdog cut it, not because it failed \
+             at the work: the watchdog cut its last 2 turns after 45 and 45 seconds"
+        ),
+        "{result}"
+    );
+}
+
 /// The operator stopped the task: that is their call, not a missing return.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_reprompt_after_an_operator_stop() {

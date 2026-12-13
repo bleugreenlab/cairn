@@ -407,8 +407,7 @@ async fn load_head_turn(
 }
 
 /// What a summary reads for a job with this status: liveness and head turn
-/// for a running job, the head turn alone for one at rest (so
-/// [`cut_turn_since`] can judge it), nothing otherwise.
+/// for a running job, the head turn alone for one at rest, nothing otherwise.
 async fn load_standing_for_status(
     conn: &TrackedConnection,
     job_id: &str,
@@ -437,40 +436,48 @@ async fn load_work_head(
     Some((head.state, head.end_reason, head.ended.unwrap_or_default()))
 }
 
-fn rests_after_work(status: &str) -> bool {
-    matches!(status, "complete" | "idle" | "failed" | "cancelled")
+use cairn_db::job_head::{rests_after_work, CutTurns};
+
+/// The cut turns a job at rest ended on (`cairn_db::job_head`): its head is a
+/// turn the watchdog, a runner outage or the provider cut off, and nothing
+/// continued it (a successor would have become the head). Best-effort: a page
+/// is better without the line than not rendered at all.
+async fn cut_turns_for_status(
+    conn: &TrackedConnection,
+    job_id: &str,
+    status: &str,
+) -> Option<CutTurns> {
+    if !rests_after_work(status) {
+        return None;
+    }
+    cairn_db::job_head::cut_turns_at_head_conn(conn, job_id)
+        .await
+        .ok()
+        .flatten()
 }
 
-/// When a job at rest ended on a turn the provider watchdog cut off: its head
-/// turn is the recovery's `interrupted` turn, so nothing continued it (a
-/// successor would have become the head). The same predicate that settles the
-/// job on that turn once recovery lets it go (`watchdog_recovery` in
-/// cairn-core), whichever exit got it there.
-fn cut_turn_since(status: &str, head: Option<&(String, Option<String>, i64)>) -> Option<i64> {
-    let (state, end_reason, since) = head?;
-    (rests_after_work(status)
-        && state == "interrupted"
-        && end_reason.as_deref() == Some("watchdog_recovery"))
-    .then_some(*since)
-}
-
-fn cut_turn_line(since: i64, now: i64) -> String {
+fn cut_turn_line(cuts: &CutTurns, now: i64) -> String {
+    use cairn_core::messages::cut_turn::{retry_explanation, what_happened, NOTHING_CONTINUED};
+    if let Some(explanation) = retry_explanation(cuts) {
+        return format!("Its last turn did not end by itself. {explanation}\n\n");
+    }
     format!(
-        "Its last turn did not end by itself: the provider watchdog cut it {} ago and it was not \
-         continued, so its output may predate what the agent was doing.\n\n",
-        cairn_core::internal::clock::format_elapsed(now.saturating_sub(since).max(0))
+        "Its last turn did not end by itself: {}, {} ago, {NOTHING_CONTINUED}, so its output may \
+         predate what the agent was doing.\n\n",
+        what_happened(cuts),
+        cairn_core::internal::clock::format_elapsed(
+            now.saturating_sub(cuts.head().ended_at).max(0)
+        )
     )
 }
 
-/// Whether the job ended on a turn the provider watchdog cut off, for the
-/// issue tree's one-word marker.
+/// Whether the job ended on a cut turn, for the issue tree's one-word marker.
 pub(super) async fn ended_on_cut_turn_conn(
     conn: &TrackedConnection,
     job_id: &str,
     status: &str,
 ) -> bool {
-    rests_after_work(status)
-        && cut_turn_since(status, load_work_head(conn, job_id).await.as_ref()).is_some()
+    cut_turns_for_status(conn, job_id, status).await.is_some()
 }
 
 /// The sentence beneath a node's header when its turn ended without the output
@@ -3182,6 +3189,7 @@ struct JobSummaryRows {
     named_artifacts: Vec<ResourceArtifact>,
     pr: Option<NodePrRow>,
     work: WorkStanding,
+    cut: Option<CutTurns>,
 }
 
 /// A job's observed liveness, and its head turn's state, end
@@ -3285,6 +3293,7 @@ pub(super) async fn read_node(
                 None
             };
             let work = load_standing_for_status(conn, &job.id, &job.status, &observer).await;
+            let cut = cut_turns_for_status(conn, &job.id, &job.status).await;
             Ok(NodeSummaryRows::Job(Box::new(JobSummaryRows {
                 job,
                 failure_reason,
@@ -3293,6 +3302,7 @@ pub(super) async fn read_node(
                 named_artifacts,
                 pr,
                 work,
+                cut,
             })))
         })
     });
@@ -3304,6 +3314,7 @@ pub(super) async fn read_node(
         named_artifacts,
         pr,
         work,
+        cut,
     } = match read.await {
         Ok(NodeSummaryRows::Job(rows)) => *rows,
         Ok(NodeSummaryRows::Action(action_run)) => {
@@ -3345,7 +3356,6 @@ pub(super) async fn read_node(
     // Branch preparation queues for the project store before any run exists,
     // so without this line a new job reads as stalled for as long as it waits.
     let preparation = orch.branch_preparation_wait(&job.id);
-    let cut = cut_turn_since(&job.status, work.1.as_ref());
     // Whatever holds or launches the job owns it, so it is not stopped work.
     let stopped =
         (hold.is_none() && admission_wait.is_none() && launch.is_none() && preparation.is_none())
@@ -3360,8 +3370,8 @@ pub(super) async fn read_node(
         never_launched,
         stopped.as_ref(),
     );
-    if let Some(since) = cut {
-        output.push_str(&cut_turn_line(since, chrono::Utc::now().timestamp()));
+    if let Some(cuts) = &cut {
+        output.push_str(&cut_turn_line(cuts, chrono::Utc::now().timestamp()));
     }
     push_missing_output(&mut output, db, &job.id).await;
     if !named_artifacts.is_empty() {
@@ -4760,6 +4770,7 @@ pub(super) async fn read_task(
                 let artifact = get_direct_artifact_for_job(conn, &task_job.id).await;
                 let work =
                     load_standing_for_status(conn, &task_job.id, &task_job.status, &observer).await;
+                let cut = cut_turns_for_status(conn, &task_job.id, &task_job.status).await;
                 // The address a failed task's parent is handed must say why,
                 // exactly as an issue node's page does.
                 let failure_reason = if task_job.status == "failed" {
@@ -4770,15 +4781,14 @@ pub(super) async fn read_task(
                 } else {
                     None
                 };
-                (parent_segment, artifact, work, failure_reason)
+                (parent_segment, artifact, work, failure_reason, cut)
             })
         },
     );
-    let (_, task_job, (parent_segment, artifact, work, failure_reason)) = read.await?;
+    let (_, task_job, (parent_segment, artifact, work, failure_reason, cut)) = read.await?;
 
     let hold = cairn_core::messages::delivery::describe_hold(db, &task_job.id).await;
     let admission_wait = admission_waits.get(&task_job.id);
-    let cut = cut_turn_since(&task_job.status, work.1.as_ref());
     // Whatever holds or admits the task owns it, so it is not stopped work.
     let stopped = (hold.is_none() && admission_wait.is_none())
         .then(|| StoppedWork::read(&task_job.status, work.0.as_ref(), work.1))
@@ -4794,8 +4804,8 @@ pub(super) async fn read_task(
         false,
         stopped.as_ref(),
     );
-    if let Some(since) = cut {
-        output.push_str(&cut_turn_line(since, chrono::Utc::now().timestamp()));
+    if let Some(cuts) = &cut {
+        output.push_str(&cut_turn_line(cuts, chrono::Utc::now().timestamp()));
     }
     if let Some(reason) = failure_reason {
         output.push_str(&format!("Failure: {reason}\n\n"));

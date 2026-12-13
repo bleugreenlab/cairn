@@ -143,7 +143,7 @@ impl std::str::FromStr for TurnYieldReason {
 }
 
 /// Notable reason a terminal turn ended. `None` means natural completion.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnEndReason {
     ArtifactHandoff,

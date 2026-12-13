@@ -74,12 +74,23 @@ fn reprompt_idempotency_key(job_id: &str) -> String {
     format!("return-followup:{job_id}")
 }
 
-fn reprompt_text(artifact_name: &str) -> String {
-    format!(
-        "Your task ended without calling `return`, so your parent has received nothing. Call \
-         `return` now with your result (write it to `cairn:~/{artifact_name}`), or with an \
-         account of why you could not finish."
-    )
+/// The re-prompt. A turn cut off mid-work did not choose to end without
+/// `return`, so it is told what cut it and asked to continue rather than to
+/// account for a decision it never made.
+fn reprompt_text(artifact_name: &str, cut: Option<&cairn_db::job_head::CutTurns>) -> String {
+    match cut {
+        Some(cuts) => format!(
+            "{}, before you called `return`, so your parent has received nothing. Continue \
+             where you left off and call `return` with your result (write it to \
+             `cairn:~/{artifact_name}`), or with an account of why you could not finish.",
+            crate::messages::cut_turn::your_last_turn_was_cut(cuts)
+        ),
+        None => format!(
+            "Your task ended without calling `return`, so your parent has received nothing. \
+             Call `return` now with your result (write it to `cairn:~/{artifact_name}`), or \
+             with an account of why you could not finish."
+        ),
+    }
 }
 
 /// A job's latest turn, as the job-status derivation orders it.
@@ -286,11 +297,18 @@ async fn settle_conn(
             if claimed == 0 {
                 return Ok(MissingReturn::AwaitingReply);
             }
+            let cut = if latest.truncated {
+                cairn_db::job_head::cut_turns_at_head_conn(conn, job_id)
+                    .await?
+                    .filter(|cuts| cuts.head().turn_id == latest.id)
+            } else {
+                None
+            };
             crate::messages::delivery::insert_system_direct_push_once_conn(
                 conn,
                 job_id,
                 Some(run_id),
-                &reprompt_text(&artifact_name),
+                &reprompt_text(&artifact_name, cut.as_ref()),
                 DeliveryUrgency::Queue,
                 &reprompt_idempotency_key(job_id),
             )

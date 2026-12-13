@@ -92,10 +92,13 @@ pub(super) enum TaskResult {
     },
     /// The child's work ended without its result. `asked` says whether it was
     /// re-prompted for it once first. `last_message` is what it last said,
-    /// reported as exactly that and never as the result.
+    /// reported as exactly that and never as the result. `cut` is set when its
+    /// work ended on turns cut off mid-work that nothing continued: then the
+    /// missing result is the cut's, not the task's.
     EndedWithoutReturn {
         last_message: Option<String>,
         asked: bool,
+        cut: Option<cairn_db::job_head::CutTurns>,
     },
     /// The child failed. `cause` is why, as its run recorded it; `None` when
     /// nothing trusted was recorded, and the report stays generic.
@@ -251,11 +254,26 @@ pub(super) async fn task_result(
         }
     };
 
+    let cut = || async {
+        let job_id = job_id.to_string();
+        db.read(|conn| {
+            let job_id = job_id.clone();
+            Box::pin(
+                async move { cairn_db::job_head::ended_on_cut_turns_conn(conn, &job_id).await },
+            )
+        })
+        .await
+        .inspect_err(|error| log::warn!("could not read whether task {job_id} was cut: {error}"))
+        .ok()
+        .flatten()
+    };
+
     Ok(match (outcome, artifact) {
         (TaskOutcome::Succeeded, Some(content)) => TaskResult::Returned { content },
         (TaskOutcome::Succeeded, None) => TaskResult::EndedWithoutReturn {
             last_message: last_message().await?,
             asked: false,
+            cut: cut().await,
         },
         (TaskOutcome::Failed, partial) => {
             let cause = recorded_failure_cause(
@@ -270,6 +288,7 @@ pub(super) async fn task_result(
                 TaskResult::EndedWithoutReturn {
                     last_message: last_message().await?,
                     asked: true,
+                    cut: cut().await,
                 }
             } else {
                 TaskResult::Failed { partial, cause }
@@ -315,6 +334,35 @@ pub(super) fn render_task_result(
         TaskResult::EndedWithoutReturn {
             last_message,
             asked,
+            cut: Some(cuts),
+        } => {
+            use crate::messages::cut_turn::{
+                asked_for_result, cut_by, what_happened, what_next, NOTHING_CONTINUED,
+            };
+            if let Some(explanation) = crate::messages::cut_turn::retry_explanation(cuts) {
+                return format!(
+                    "Task '{title}' returned no result. {explanation} Its last message was: {}.",
+                    last_message.as_deref().unwrap_or("none"),
+                );
+            }
+            let asked = if *asked {
+                format!(" {}", asked_for_result(cuts))
+            } else {
+                String::new()
+            };
+            format!(
+                "Task '{title}' returned no result because {}, not because it failed at the \
+                 work: {}{asked}, {NOTHING_CONTINUED}. {} Its last message was: {}.",
+                cut_by(cuts),
+                what_happened(cuts),
+                what_next(task_uri),
+                last_message.as_deref().unwrap_or("none"),
+            )
+        }
+        TaskResult::EndedWithoutReturn {
+            last_message,
+            asked,
+            cut: None,
         } => {
             let mut text = format!(
                 "Task '{title}' ended without returning a result ({}). Its last message was: {}.",
@@ -801,7 +849,85 @@ mod callback_response_tests {
             TaskResult::EndedWithoutReturn {
                 last_message: Some("Let me check X".to_string()),
                 asked: false,
+                cut: None,
             }
+        );
+    }
+
+    /// A task cut twice, the second time on the turn Cairn started to ask it
+    /// for its result, and abandoned: the parent is told the cut did it, with
+    /// each silence its Codex lease measured, and that nothing continues it.
+    /// Once a successor continues the work, the plain report returns.
+    #[tokio::test]
+    async fn a_task_cut_twice_says_the_cut_returned_nothing() {
+        let db = warm_completed_child().await;
+        db.execute_script(
+            "DELETE FROM artifacts WHERE job_id = 'j-task';
+             INSERT INTO sessions(id, job_id, status, created_at, updated_at)
+               VALUES ('s-task', 'j-task', 'open', 1, 1);
+             UPDATE runs SET session_id = 's-task', status = 'exited' WHERE id = 'r-task';
+             INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason,
+                               end_reason, started_at, ended_at, created_at, updated_at)
+               VALUES ('t1', 's-task', 'r-task', 'j-task', 1, 'interrupted', 'initial',
+                       'watchdog_recovery', 10, 100, 10, 100),
+                      ('t2', 's-task', 'r-task', 'j-task', 2, 'interrupted', 'follow_up',
+                       'watchdog_recovery', 150, 200, 150, 200);
+             INSERT INTO codex_watchdog_leases(run_id, session_id, provider_turn_id, generation,
+                               runner_boot_id, phase, phase_deadline_at,
+                               last_provider_progress_at, last_worker_heartbeat_at, armed_at,
+                               updated_at, state)
+               VALUES ('r-task', 's-task', 'codex-1', 'g', 'boot', 'provider_progress', 90, 55,
+                       90, 10, 100, 'terminalized'),
+                      ('r-task', 's-task', 'codex-2', 'g', 'boot', 'provider_progress', 190, 155,
+                       190, 150, 200, 'terminalized');
+             UPDATE jobs SET status = 'failed', current_turn_id = 't2',
+                    return_followup_turn_id = 't1', return_abandoned_at = 201
+              WHERE id = 'j-task';",
+        )
+        .await
+        .unwrap();
+        say(&db, "Let me check X").await;
+        assert_eq!(
+            respond(&db).await.result,
+            "Task 'explore it' returned no result because the watchdog cut it, not because it \
+             failed at the work: the watchdog cut its last 2 turns after 45 and 45 seconds of \
+             provider silence (the second was Cairn asking it for its result), and nothing \
+             continued it. Cairn will not continue it on its own: message it at \
+             cairn://p/cairn/7/1/builder/task/probe to continue, or run it again. Its last \
+             message was: Let me check X."
+        );
+
+        // Without the second cut's own lease, the first one (earlier on the
+        // same run) is not borrowed for it: no number rather than a wrong one.
+        db.execute(
+            "DELETE FROM codex_watchdog_leases WHERE provider_turn_id = 'codex-2'",
+            (),
+        )
+        .await
+        .unwrap();
+        let result = respond(&db).await.result;
+        assert!(
+            result.contains(
+                "the watchdog cut its last 2 turns (the second was Cairn asking it for its \
+                 result)"
+            ),
+            "{result}"
+        );
+        assert!(!result.contains("seconds"), "{result}");
+
+        db.execute_script(
+            "INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason,
+                               started_at, ended_at, created_at, updated_at)
+               VALUES ('t3', 's-task', 'r-task', 'j-task', 3, 'complete', 'follow_up',
+                       210, 220, 210, 220);
+             UPDATE jobs SET current_turn_id = 't3' WHERE id = 'j-task';",
+        )
+        .await
+        .unwrap();
+        let result = respond(&db).await.result;
+        assert!(
+            result.starts_with("Task 'explore it' ended without returning a result (asked once)"),
+            "{result}"
         );
     }
 
@@ -916,6 +1042,7 @@ mod callback_response_tests {
             let expected = TaskResult::EndedWithoutReturn {
                 last_message: boundary.map(str::to_string),
                 asked: false,
+                cut: None,
             };
             assert_eq!(hot, expected);
             assert_eq!(pack, expected);

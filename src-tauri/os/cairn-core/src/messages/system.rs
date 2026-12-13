@@ -42,14 +42,19 @@ pub(crate) fn emit_job_event(
         None => ctx.node_name.clone(),
     };
 
-    let content = match event {
-        JobEvent::Started => format!("{} started working", label),
-        JobEvent::Completed => format!("{} finished successfully", label),
+    let ending = match event {
+        JobEvent::Completed | JobEvent::Failed => read_cut_ending(db.clone(), job_id),
+        _ => None,
+    };
+    // A run that ended on a terminal Codex retry stored its own explanation
+    // (cairn/9150). That explanation is the whole of a failure's story, so it
+    // is said once, in its own words, instead of the cut's.
+    let retry_notice = match event {
         JobEvent::Failed => {
             let job_id = job_id.to_string();
             let run_id = run_id.map(str::to_owned);
             let db = db.clone();
-            let cause = run_db_blocking(move || async move {
+            run_db_blocking(move || async move {
                 Ok(
                     crate::execution::delegation::runtime::recorded_terminal_retry_notice(
                         &db,
@@ -60,17 +65,23 @@ pub(crate) fn emit_job_event(
                 )
             })
             .ok()
-            .flatten();
-            match cause {
-                Some(cause) => format!("{label} failed. {cause}"),
-                None => format!("{label} failed"),
+            .flatten()
+        }
+        _ => None,
+    };
+    let content = match (&event, &ending, retry_notice) {
+        (JobEvent::Failed, _, Some(cause)) => format!("{label} failed. {cause}"),
+        (JobEvent::Completed | JobEvent::Failed, Some(ending), _) => {
+            match ending.sentence(&event, &label) {
+                Some(sentence) => sentence,
+                None => plain_job_event_line(&event, &label),
             }
         }
-        JobEvent::Blocked { reason } => match reason {
-            Some(reason) => format!("{label} is blocked: {reason}"),
-            None => format!("{label} is blocked waiting for approval"),
-        },
+        _ => plain_job_event_line(&event, &label),
     };
+    if let (JobEvent::Completed, Some(ending)) = (&event, &ending) {
+        tell_parent_of_cut(orch, &db, job_id, &label, ending);
+    }
 
     let msg = super::db::insert_message(
         &db,
@@ -90,6 +101,213 @@ pub(crate) fn emit_job_event(
 }
 
 pub use cairn_workflow::effects::types::JobEvent;
+
+fn plain_job_event_line(event: &JobEvent, label: &str) -> String {
+    match event {
+        JobEvent::Started => format!("{label} started working"),
+        JobEvent::Completed => format!("{label} finished successfully"),
+        JobEvent::Failed => format!("{label} failed"),
+        JobEvent::Blocked { reason } => match reason {
+            Some(reason) => format!("{label} is blocked: {reason}"),
+            None => format!("{label} is blocked waiting for approval"),
+        },
+    }
+}
+
+/// A job that came to rest on a cut turn, as its ending is announced.
+struct CutEnding {
+    cuts: cairn_db::job_head::CutTurns,
+    /// It wrote an artifact before the cut, so what it returned stands.
+    has_artifact: bool,
+    /// It was re-prompted for its `return` and that turn was cut too.
+    abandoned: bool,
+    parent_job_id: Option<String>,
+    /// A delegated packet's result target: its parent receives its task
+    /// result, which already says it was cut.
+    packet_task: bool,
+}
+
+impl CutEnding {
+    /// The lifecycle line for this ending, or `None` when the plain line is
+    /// still true (a failure that was not the cut's).
+    fn sentence(&self, event: &JobEvent, label: &str) -> Option<String> {
+        use super::cut_turn::{cut_after_result, failed_on_cut, stopped_without_finishing};
+        match event {
+            JobEvent::Completed if self.has_artifact => Some(format!(
+                "{label} finished successfully{}",
+                cut_after_result(&self.cuts)
+            )),
+            JobEvent::Completed => Some(stopped_without_finishing(label, &self.cuts, None)),
+            JobEvent::Failed if self.abandoned && !self.has_artifact => {
+                Some(failed_on_cut(label, &self.cuts, None))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether its parent is owed a direct notice: it returned nothing and no
+    /// task result will say so. This notice is the parent's one notice of the
+    /// cut, even when watchdog recovery gave up on it: the give-up's own filer
+    /// notice skips a parent that holds it ([`told_of_cut_conn`]).
+    fn owes_parent(&self) -> Option<&str> {
+        (!self.has_artifact && !self.packet_task)
+            .then_some(self.parent_job_id.as_deref())
+            .flatten()
+    }
+}
+
+fn read_cut_ending(db: Arc<LocalDb>, job_id: &str) -> Option<CutEnding> {
+    let owned = job_id.to_string();
+    run_db_blocking(move || async move {
+        db.read(|conn| {
+            let job_id = owned.clone();
+            Box::pin(async move { read_cut_ending_conn(conn, &job_id).await })
+        })
+        .await
+        .map_err(|error| error.to_string())
+    })
+    .inspect_err(|error| log::warn!("could not read how job {job_id} ended: {error}"))
+    .ok()
+    .flatten()
+}
+
+async fn read_cut_ending_conn(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+) -> Result<Option<CutEnding>, DbError> {
+    let Some(cuts) = cairn_db::job_head::ended_on_cut_turns_conn(conn, job_id).await? else {
+        return Ok(None);
+    };
+    let mut rows = conn
+        .query(
+            "SELECT parent_job_id, execution_id, return_abandoned_at IS NOT NULL,
+                    EXISTS (SELECT 1 FROM artifacts a WHERE a.job_id = jobs.id)
+               FROM jobs WHERE id = ?1",
+            params![job_id],
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(None);
+    };
+    let (parent_job_id, execution_id, abandoned, has_artifact) = (
+        row.opt_text(0)?,
+        row.opt_text(1)?,
+        row.i64(2)? != 0,
+        row.i64(3)? != 0,
+    );
+    drop(rows);
+    let packet_task = match execution_id.as_deref() {
+        Some(execution_id) => {
+            cairn_workflow::delegated_packets::find_by_result_job(conn, execution_id, job_id)
+                .await?
+                .is_some()
+        }
+        None => false,
+    };
+    Ok(Some(CutEnding {
+        cuts,
+        has_artifact,
+        abandoned,
+        parent_job_id,
+        packet_task,
+    }))
+}
+
+/// Whether `parent` holds the cut notice for `job_id`'s cut on `turn_id`.
+pub(crate) async fn told_of_cut_conn(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+    turn_id: &str,
+    parent: &str,
+) -> Result<bool, DbError> {
+    // Keyed on the one cut: a notice of an earlier cut, which the parent may
+    // have answered by resuming the child, says nothing about this one.
+    let id = super::delivery::system_direct_once_message_id(&task_cut_key(job_id, turn_id));
+    let mut rows = conn
+        .query(
+            "SELECT 1 FROM message_recipients WHERE message_id = ?1 AND recipient_job_id = ?2
+              LIMIT 1",
+            params![id.as_str(), parent],
+        )
+        .await?;
+    Ok(rows.next().await?.is_some())
+}
+
+/// The idempotency key of a parent's notice that its child ended on a cut:
+/// one per cut a child rests on, so a replayed announcement is silent.
+fn task_cut_key(job_id: &str, turn_id: &str) -> String {
+    format!("task-cut:{job_id}:{turn_id}")
+}
+
+/// Write the parent's cut notice once per `key`; returns whether it was new.
+async fn notify_parent_of_cut_conn(
+    conn: &crate::storage::TrackedConnection,
+    parent_id: &str,
+    content: &str,
+    key: &str,
+) -> Result<bool, DbError> {
+    let parent_run = crate::storage::query_opt_text_conn(
+        conn,
+        "SELECT id FROM runs WHERE job_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 1",
+        params![parent_id],
+    )
+    .await?;
+    let (_, _, inserted) = super::delivery::insert_system_direct_push_once_conn(
+        conn,
+        parent_id,
+        parent_run.as_deref(),
+        content,
+        super::queued::DeliveryUrgency::Queue,
+        key,
+    )
+    .await?;
+    Ok(inserted)
+}
+
+/// Tell a parent, once, that a child it is not receiving a task result from
+/// (a recipe node such as a review) stopped on a cut without returning
+/// anything. Its issue-channel line is otherwise all the parent would see.
+fn tell_parent_of_cut(
+    orch: &Orchestrator,
+    db: &Arc<LocalDb>,
+    job_id: &str,
+    label: &str,
+    ending: &CutEnding,
+) {
+    let Some(parent) = ending.owes_parent() else {
+        return;
+    };
+    let content =
+        super::cut_turn::stopped_without_finishing(&format!("Your {label}"), &ending.cuts, None);
+    let key = task_cut_key(job_id, &ending.cuts.head().turn_id);
+    let (db, parent_id) = (db.clone(), parent.to_string());
+    let written = run_db_blocking({
+        let parent_id = parent_id.clone();
+        move || async move {
+            db.write(|conn| {
+                let (parent_id, content, key) = (parent_id.clone(), content.clone(), key.clone());
+                Box::pin(async move {
+                    notify_parent_of_cut_conn(conn, &parent_id, &content, &key).await
+                })
+            })
+            .await
+            .map_err(|error| error.to_string())
+        }
+    });
+    match written {
+        Ok(true) => {
+            if let Err(error) = super::delivery::nudge_job_for_urgency(
+                orch,
+                &parent_id,
+                super::queued::DeliveryUrgency::Queue,
+            ) {
+                log::warn!("cut notice for {parent_id} is queued but the nudge failed: {error}");
+            }
+        }
+        Ok(false) => {}
+        Err(error) => log::warn!("could not tell {parent_id} that {job_id} was cut: {error}"),
+    }
+}
 
 struct JobContext {
     channel_id: String,
@@ -301,6 +519,132 @@ mod tests {
         .await
         .unwrap();
         ("job-builder".to_string(), "job-review".to_string())
+    }
+
+    /// A recipe child (a review) whose only turn the watchdog cut, with
+    /// nothing written: its lease saw the provider last 51 seconds before the
+    /// cut. The builder above it has a run to be told on.
+    async fn seed_cut_review(db: &LocalDb) {
+        seed_node_and_subtask(db).await;
+        db.execute_script(
+            "INSERT INTO sessions(id, job_id, status, created_at, updated_at)
+               VALUES ('sess-review', 'job-review', 'open', 1, 1);
+             INSERT INTO runs(id, job_id, status, session_id, created_at, updated_at)
+               VALUES ('run-review', 'job-review', 'exited', 'sess-review', 1, 1),
+                      ('run-builder', 'job-builder', 'live', NULL, 1, 1);
+             INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason,
+                               end_reason, started_at, ended_at, created_at, updated_at)
+               VALUES ('t-cut', 'sess-review', 'run-review', 'job-review', 1, 'interrupted',
+                       'initial', 'watchdog_recovery', 10, 200, 10, 200);
+             INSERT INTO codex_watchdog_leases(run_id, session_id, provider_turn_id, generation,
+                               runner_boot_id, phase, phase_deadline_at,
+                               last_provider_progress_at, last_worker_heartbeat_at, armed_at,
+                               updated_at, state)
+               VALUES ('run-review', 'sess-review', 't-cut', 'g1', 'boot', 'provider_progress',
+                       190, 149, 190, 10, 200, 'terminalized');
+             UPDATE jobs SET current_turn_id = 't-cut' WHERE id = 'job-review';",
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn cut_ending(db: &LocalDb) -> Option<CutEnding> {
+        db.read(|conn| Box::pin(async move { read_cut_ending_conn(conn, "job-review").await }))
+            .await
+            .unwrap()
+    }
+
+    /// A review cut with nothing written is never announced as finished, and
+    /// its builder is told once, by a notice a replay cannot repeat.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cut_recipe_child_stopped_without_finishing_and_its_parent_is_told_once() {
+        let db = migrated_db().await;
+        seed_cut_review(&db).await;
+        let ending = cut_ending(&db).await.expect("the review rests on its cut");
+        let label = "review (cairn://p/proj/42/1/builder/task/review)";
+        let line = ending.sentence(&JobEvent::Completed, label).unwrap();
+        assert!(!line.contains("finished successfully"), "{line}");
+        assert!(!line.contains("ended without"), "{line}");
+        assert!(line.contains("stopped without finishing"), "{line}");
+        assert!(
+            line.contains("cut its last turn after 51 seconds"),
+            "{line}"
+        );
+        assert!(line.contains("run it again"), "{line}");
+        assert_eq!(ending.owes_parent(), Some("job-builder"));
+
+        let key = task_cut_key("job-review", &ending.cuts.head().turn_id);
+        for expected in [true, false] {
+            let key = key.clone();
+            let written = db
+                .write(|conn| {
+                    let key = key.clone();
+                    Box::pin(async move {
+                        notify_parent_of_cut_conn(conn, "job-builder", "notice", &key).await
+                    })
+                })
+                .await
+                .unwrap();
+            assert_eq!(written, expected);
+        }
+        let ids: Vec<String> = db
+            .query_all(
+                "SELECT m.id FROM messages m JOIN message_recipients r ON r.message_id = m.id
+                  WHERE r.recipient_job_id = 'job-builder'",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ids, vec!["reconcile:task-cut:job-review:t-cut".to_string()]);
+
+        // The notice answers this cut only: a later cut of the same child,
+        // after the parent resumed it, is still owed its own give-up notice.
+        let told = |turn: &'static str| {
+            db.read(move |conn| {
+                Box::pin(
+                    async move { told_of_cut_conn(conn, "job-review", turn, "job-builder").await },
+                )
+            })
+        };
+        assert!(told("t-cut").await.unwrap());
+        assert!(!told("t-later-cut").await.unwrap());
+    }
+
+    /// A child that wrote its result and was cut afterwards keeps it: still
+    /// finished, with the cut named, and no notice owed.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_result_written_before_the_cut_stands() {
+        let db = migrated_db().await;
+        seed_cut_review(&db).await;
+        db.execute(
+            "INSERT INTO artifacts (id, job_id, artifact_type, output_name, data, created_at, updated_at)
+             VALUES ('a', 'job-review', 'review', 'review', '{\"approval\":\"approved\"}', 5, 5)",
+            (),
+        )
+        .await
+        .unwrap();
+        let ending = cut_ending(&db).await.unwrap();
+        assert_eq!(
+            ending.sentence(&JobEvent::Completed, "review").as_deref(),
+            Some(
+                "review finished successfully; its last turn after that was cut by the watchdog \
+                 and not continued"
+            )
+        );
+        assert_eq!(ending.owes_parent(), None);
+
+        // A successor that continued the cut leaves nothing to say.
+        db.execute_script(
+            "INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason,
+                               started_at, ended_at, created_at, updated_at)
+               VALUES ('t-next', 'sess-review', 'run-review', 'job-review', 2, 'complete',
+                       'follow_up', 201, 210, 201, 210);
+             UPDATE jobs SET current_turn_id = 't-next' WHERE id = 'job-review';",
+        )
+        .await
+        .unwrap();
+        assert!(cut_ending(&db).await.is_none());
     }
 
     #[tokio::test(flavor = "current_thread")]

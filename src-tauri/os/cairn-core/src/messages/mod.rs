@@ -5,6 +5,7 @@
 //! stdin of warm processes.
 
 pub mod client_inbox;
+pub mod cut_turn;
 pub mod db;
 pub mod delivery;
 pub mod pending;

@@ -1420,6 +1420,23 @@ enum CutJob {
     /// `plan` artifact is written), which completes, and with it the
     /// execution.
     ContractSatisfiedNode,
+    /// A recipe child of the coordinator with no output contract and nothing
+    /// written, the shape of a build's review node: it completes on its cut
+    /// with nothing to show for it.
+    OutputlessChildNode,
+}
+
+/// The one-node recipe [`CutJob::OutputlessChildNode`] runs: the agent node
+/// alone, owing nothing.
+fn outputless_node_snapshot() -> String {
+    let mut snapshot: serde_json::Value =
+        serde_json::from_str(&contract_satisfied_node_snapshot()).unwrap();
+    snapshot["recipe"]["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|node| node["id"] == "builder-node");
+    snapshot["recipe"]["edges"] = serde_json::json!([]);
+    snapshot.to_string()
 }
 
 /// The one-node recipe [`CutJob::ContractSatisfiedNode`] runs: an agent node
@@ -1502,7 +1519,7 @@ async fn claude_post_tool_fixture_for(
     ))
     .await
     .unwrap();
-    if let CutJob::ContractSatisfiedNode = shape {
+    if let CutJob::ContractSatisfiedNode | CutJob::OutputlessChildNode = shape {
         db.execute(
             "INSERT INTO issues (id, project_id, number, title, status, attention, created_at, updated_at)
                VALUES ('issue', 'project', 1, 'T', 'active', 'none', 1, 1)",
@@ -1510,22 +1527,32 @@ async fn claude_post_tool_fixture_for(
         )
         .await
         .unwrap();
+        let snapshot = match shape {
+            CutJob::OutputlessChildNode => outputless_node_snapshot(),
+            _ => contract_satisfied_node_snapshot(),
+        };
         db.execute(
             "INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot)
                VALUES ('execution', 'r', 'issue', 'project', 'running', 1, 1, ?1)",
-            (contract_satisfied_node_snapshot(),),
+            (snapshot,),
         )
         .await
         .unwrap();
         db.execute_batch(
             "UPDATE jobs SET execution_id = 'execution', recipe_node_id = 'builder-node',
                     issue_id = 'issue'
-              WHERE id = 'job';
-             INSERT INTO artifacts (id, job_id, artifact_type, confirmed, data, version, output_name, created_at, updated_at)
-               VALUES ('plan', 'job', 'plan', 1, '{}', 1, 'plan', 1, 1);",
+              WHERE id = 'job';",
         )
         .await
         .unwrap();
+        if let CutJob::ContractSatisfiedNode = shape {
+            db.execute_batch(
+                "INSERT INTO artifacts (id, job_id, artifact_type, confirmed, data, version, output_name, created_at, updated_at)
+                   VALUES ('plan', 'job', 'plan', 1, '{}', 1, 'plan', 1, 1);",
+            )
+            .await
+            .unwrap();
+        }
         // The issue was filed under a parent issue whose coordinator is
         // mid-turn, so a wake to it is queued for that turn and starts nothing.
         db.execute_batch(
@@ -1544,6 +1571,15 @@ async fn claude_post_tool_fixture_for(
         )
         .await
         .unwrap();
+        if let CutJob::OutputlessChildNode = shape {
+            db.execute_batch(
+                "UPDATE jobs SET parent_job_id = 'coord', node_name = 'review',
+                        uri_segment = 'review'
+                  WHERE id = 'job';",
+            )
+            .await
+            .unwrap();
+        }
     }
     let identity = WatchdogIdentity {
         run_id: "run".into(),
@@ -1702,7 +1738,7 @@ async fn assert_interrupt_continues_the_job_despite(
     // Nothing ended: the cut turn neither completed the node nor its execution.
     let expected_execution = match shape {
         CutJob::Standalone => None,
-        CutJob::ContractSatisfiedNode => Some("running".to_string()),
+        CutJob::ContractSatisfiedNode | CutJob::OutputlessChildNode => Some("running".to_string()),
     };
     assert_eq!(execution, &expected_execution, "{state}");
     assert_eq!(
@@ -1897,6 +1933,177 @@ async fn assert_released_interrupt_settles_the_node(
         0
     );
     assert_told(give_up_notices(&run.orch).await);
+}
+
+/// The issue channel's lifecycle lines.
+async fn channel_lines(orch: &Orchestrator) -> Vec<String> {
+    orch.db
+        .local
+        .query_all(
+            "SELECT content FROM messages WHERE sender_name = 'system' AND channel_type = 'issue'
+              ORDER BY rowid",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap()
+}
+
+/// The notices of a cut the coordinator (the review's parent) received: the
+/// cut notice and the give-up filer notice, by message id.
+async fn cut_notices_to_parent(orch: &Orchestrator) -> Vec<String> {
+    orch.db
+        .local
+        .query_all(
+            "SELECT m.id FROM messages m JOIN message_recipients r ON r.message_id = m.id
+              WHERE r.recipient_job_id = 'coord'
+                AND (m.id LIKE 'reconcile:task-cut:%'
+                     OR m.id LIKE 'reconcile:watchdog-gave-up:filer:%')
+              ORDER BY m.id",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap()
+}
+
+fn assert_stopped_without_finishing(lines: &[String], state: &str) -> String {
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.contains("finished successfully")),
+        "{state}: {lines:?}"
+    );
+    lines
+        .iter()
+        .find(|line| line.contains("stopped without finishing: the watchdog cut its last turn"))
+        .unwrap_or_else(|| panic!("{state}: {lines:?}"))
+        .clone()
+}
+
+/// A review the watchdog cut, released after recovery gave up: it completes
+/// with nothing written, the issue channel says it stopped without finishing,
+/// and its parent hears it once, by the cut notice that says it returned
+/// nothing and what to do. The give-up's filer notice stands down for it;
+/// the node's own notice still carries recovery's reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_review_whose_recovery_gave_up_tells_its_parent_once() {
+    let run = run_claude_post_tool_interrupt(
+        "watchdog-cut-review-gave-up",
+        CutJob::OutputlessChildNode,
+        InterruptRace::ReaderTurnEndFirst,
+        Obstacle::BudgetSpent,
+    )
+    .await;
+    let state = &run.state;
+    assert_eq!(
+        run.job.as_ref().map(|(status, _)| status.as_str()),
+        Some("complete"),
+        "{state}"
+    );
+    assert_stopped_without_finishing(&channel_lines(&run.orch).await, state);
+    assert_eq!(
+        cut_notices_to_parent(&run.orch).await,
+        vec!["reconcile:task-cut:job:turn".to_string()],
+        "{state}"
+    );
+    let notice = run
+        .orch
+        .db
+        .local
+        .query_one(
+            "SELECT content FROM messages WHERE id = 'reconcile:task-cut:job:turn'",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap();
+    assert!(
+        notice.starts_with("Your review")
+            && notice.contains("stopped without finishing: the watchdog cut its last turn")
+            && notice.contains("It returned nothing after the cut.")
+            && notice.contains("message it to continue, or run it again"),
+        "{state}: {notice}"
+    );
+    let notices = give_up_notices(&run.orch).await;
+    assert_eq!(
+        notices.len(),
+        1,
+        "only the node's own: {state}: {notices:?}"
+    );
+    assert_eq!(notices[0].0, "job", "{state}");
+    assert!(
+        notices[0].2.contains("recovery budget"),
+        "{state}: {notices:?}"
+    );
+    // A later retry pass still owes the parent nothing.
+    assert_eq!(
+        super::deliver_owed_filer_notices(&run.orch, &run.orch.db.local).await,
+        0
+    );
+    assert_eq!(cut_notices_to_parent(&run.orch).await.len(), 1, "{state}");
+}
+
+/// A review cut on a recovery exit recorded as a success (no give-up), then
+/// settled by the release recompute: the channel names the cut and its
+/// silence, and the parent gets exactly one cut notice, which a replayed
+/// announcement does not repeat.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_review_with_no_give_up_tells_its_parent_once() {
+    let (orch, _identity) = claude_post_tool_fixture_for(
+        "watchdog-cut-review-released",
+        Box::new(NoExactInterrupt),
+        CutJob::OutputlessChildNode,
+    )
+    .await;
+    orch.process_state.processes.lock().unwrap().remove("run");
+    orch.db
+        .local
+        .execute_script(
+            "UPDATE turns SET state = 'interrupted', end_reason = 'watchdog_recovery',
+                    ended_at = 160
+              WHERE id = 'turn';
+             UPDATE codex_watchdog_leases SET state = 'terminalized',
+                    last_provider_progress_at = 100;",
+        )
+        .await
+        .unwrap();
+    let settle = |orch: &Orchestrator| {
+        let orch = orch.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::execution::advancement::recompute_job(&orch, "job").unwrap();
+        })
+    };
+    settle(&orch).await.unwrap();
+    let status = orch
+        .db
+        .local
+        .query_one("SELECT status FROM jobs WHERE id = 'job'", (), |row| {
+            row.text(0)
+        })
+        .await
+        .unwrap();
+    assert_eq!(status, "complete");
+    let line = assert_stopped_without_finishing(&channel_lines(&orch).await, "released");
+    assert!(
+        line.contains("after 60 seconds of provider silence") && line.contains("run it again"),
+        "{line}"
+    );
+    let replay = orch.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::messages::system::emit_job_event(
+            &replay,
+            "job",
+            None,
+            crate::messages::system::JobEvent::Completed,
+        );
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        cut_notices_to_parent(&orch).await,
+        vec!["reconcile:task-cut:job:turn".to_string()]
+    );
 }
 
 async fn run_claude_post_tool_interrupt(
