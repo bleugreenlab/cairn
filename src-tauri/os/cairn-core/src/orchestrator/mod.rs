@@ -993,6 +993,11 @@ impl OrchestratorBuilder {
         if let Err(error) = crate::operator_requests::create_thread::register(&orchestrator) {
             tracing::error!(%error, "create_thread consumer registration failed");
         }
+        // In process on every platform, and registered before the rebuilt
+        // notice is minted, so the notice can link the request it files.
+        if let Err(error) = crate::operator_requests::search_upgrade::register(&orchestrator) {
+            tracing::error!(%error, "search_upgrade consumer registration failed");
+        }
         orchestrator
     }
 }
@@ -2955,6 +2960,7 @@ impl Orchestrator {
             tracing::error!(%error, "upstream_contribution consumer registration failed");
         }
         crate::operator_requests::create_thread::spawn_recovery(self.clone());
+        crate::operator_requests::search_upgrade::spawn_boot(self.clone());
         #[cfg(target_os = "macos")]
         if let Err(error) = crate::rebuilds::consumer::install(self) {
             tracing::error!(%error, "rebuild adapter registration failed");

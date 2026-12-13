@@ -47,6 +47,11 @@ fn id() -> String {
 fn nonblank(s: &str) -> bool {
     !s.trim().is_empty()
 }
+/// A contribution Cairn filed itself ([`file_system_request`]): it names no
+/// run, so there is no filer to wake and no owner to tell.
+fn system_filed(c: &RequestContribution) -> bool {
+    c.run_id.is_empty()
+}
 async fn text<P: crate::turso::params::IntoParams + Send>(
     conn: &TrackedConnection,
     sql: &str,
@@ -172,6 +177,7 @@ async fn get_conn(conn: &TrackedConnection, request: &str) -> DbResult<Option<Op
         ),
         acceptance_policy: Default::default(),
         headline: None,
+        progress: None,
     };
     drop(rows);
     out.member_request_ids = members(conn, &out.cohort_id).await?;
@@ -492,7 +498,11 @@ async fn changed_many(
     }
     let mut filers: BTreeMap<String, Filer> = BTreeMap::new();
     for (r, c) in &settled {
-        if withdrawer.is_some() || c.answered_by_call || !nonblank(&c.wake_destination) {
+        if withdrawer.is_some()
+            || c.answered_by_call
+            || system_filed(c)
+            || !nonblank(&c.wake_destination)
+        {
             continue;
         }
         let filer = filers.entry(c.wake_destination.clone()).or_default();
@@ -510,7 +520,8 @@ async fn changed_many(
     }
     let mut owners: BTreeMap<String, Owner> = BTreeMap::new();
     for (r, c) in settled.iter().filter(|_| lines) {
-        if !nonblank(&c.owner_uri)
+        if system_filed(c)
+            || !nonblank(&c.owner_uri)
             || c.owner_uri == c.wake_destination
             || withdrawer == Some(c.owner_uri.as_str())
             || filers.contains_key(&c.owner_uri)
@@ -755,7 +766,9 @@ async fn file_conn(
                 params![contribution.clone(),request.clone(),c.origin_uri.clone(),c.run_id.clone(),encode(&c.principal)?,c.wake_destination.clone(),c.rationale.clone(),requirements,c.minimum_target.clone(),normalized,filing_key,now,c.owner_uri.clone(),i64::from(c.answered_by_call)]).await?;
         // The owner sees what its children ask the operator for as a card,
         // passively; the filer already holds the filing's reply.
-        enqueue(conn,&request,"reference",Some(&c.owner_uri),json!({"request_id":request,"request_uri":request_uri_conn(conn,&request).await?,"run_id":c.run_id,"origin_uri":c.origin_uri}),now).await?;
+        if !system_filed(c) {
+            enqueue(conn,&request,"reference",Some(&c.owner_uri),json!({"request_id":request,"request_uri":request_uri_conn(conn,&request).await?,"run_id":c.run_id,"origin_uri":c.origin_uri}),now).await?;
+        }
     } else {
         // A redelivered filing whose call holds for the outcome is answered
         // by that call; an earlier one's held call still is.
@@ -804,6 +817,43 @@ async fn file_conn(
         wake_destination: input.contribution.wake_destination.clone(),
         adjustments: Vec::new(),
     })
+}
+/// Files (or joins) a request of a kind Cairn raises itself
+/// ([`RequestKind::filed_by_cairn`]). Its one contribution names no run, and
+/// its origin is also its wake destination and owner, so nothing is told on
+/// filing and its outcome wakes nobody. The same filing again joins the open
+/// request as a duplicate and changes nothing.
+pub async fn file_system_request(
+    db: &LocalDb,
+    input: &NormalizedRequest,
+    now: i64,
+) -> DbResult<FiledOperatorRequest> {
+    let c = &input.contribution;
+    if !input.kind.filed_by_cairn()
+        || !system_filed(c)
+        || !nonblank(&input.workspace_id)
+        || !nonblank(&input.target_identity)
+        || input
+            .coalescing_key
+            .as_deref()
+            .is_none_or(|key| !nonblank(key))
+        || !nonblank(&c.origin_uri)
+        || c.wake_destination != c.origin_uri
+        || c.owner_uri != c.origin_uri
+        || c.answered_by_call
+        || !c.waiting.is_empty()
+        || !nonblank(&c.rationale)
+    {
+        return Err(error(
+            "a Cairn-filed request is of a kind Cairn files, names no run, and is its own origin, destination and owner",
+        ));
+    }
+    let input_owned = input.clone();
+    db.exclusive(move |conn| {
+        let input = input_owned.clone();
+        Box::pin(async move { file_conn(conn, &input, now).await })
+    })
+    .await
 }
 /// Files a `create_thread` request, holding its thread address (the
 /// request's `target_identity`) for as long as it is open, accepted or
@@ -1257,6 +1307,18 @@ fn validate_acceptance(a: &RequestAcceptance) -> DbResult<()> {
             {
                 return Err(error(
                     "secret_slot acceptance requires its slot, scope, fields, generation and grant",
+                ));
+            }
+        }
+        RequestKind::SearchUpgrade => {
+            if a.target.as_deref().is_none_or(|target| !nonblank(target))
+                || a.target.as_deref() != Some(a.target_identity.as_str())
+                || a.drain.is_some()
+                || a.candidate_commit.is_some()
+                || a.fenced_command.is_some()
+            {
+                return Err(error(
+                    "search_upgrade acceptance requires its target generation and nothing else",
                 ));
             }
         }
@@ -3849,6 +3911,87 @@ mod tests {
             .await
             .unwrap()
             .unwrap_or_else(|| panic!("request {id} has no number"))
+    }
+    fn cairn_filed() -> NormalizedRequest {
+        let mut filing = input(RequestKind::SearchUpgrade, "cairn://search", Some("v1"));
+        filing.target_identity = "v1".into();
+        filing.coalescing_key = Some("search_upgrade:v1".into());
+        let c = &mut filing.contribution;
+        c.run_id = String::new();
+        c.principal = PrincipalRef::Machine {
+            device_id: "test-install".into(),
+        };
+        c.wake_destination = c.origin_uri.clone();
+        c.owner_uri = c.origin_uri.clone();
+        c.waiting = vec![];
+        c.requirements = RequestRequirements::default();
+        filing
+    }
+    /// A request Cairn files itself tells nobody when it is filed or when it
+    /// settles, by acceptance and report or by decline: its card is the whole
+    /// conversation. The same filing again joins it, and an agent-attributed
+    /// or agent-filed kind is refused.
+    #[tokio::test]
+    async fn a_cairn_filed_request_tells_nobody_and_joins_itself() {
+        let db = db().await;
+        let first = file_system_request(&db, &cairn_filed(), 1).await.unwrap();
+        assert!(first.created);
+        let again = file_system_request(&db, &cairn_filed(), 2).await.unwrap();
+        assert!(!again.created);
+        assert_eq!(again.request.id, first.request.id);
+        assert_eq!(again.request.requesters.len(), 1);
+        let mut attributed = cairn_filed();
+        attributed.contribution.run_id = "run".into();
+        assert!(file_system_request(&db, &attributed, 3).await.is_err());
+        let mut agent_kind = cairn_filed();
+        agent_kind.kind = RequestKind::Rebuild;
+        assert!(file_system_request(&db, &agent_kind, 3).await.is_err());
+
+        let mut acceptance = envelope(&db, &first.request.id).await;
+        acceptance.candidate_commit = None;
+        let attempt = accept_request(&db, &acceptance).await.unwrap();
+        claim_request(
+            &db,
+            &attempt.authorization_event_id,
+            &acceptance,
+            "claim",
+            4,
+        )
+        .await
+        .unwrap();
+        report_request(
+            &db,
+            &acceptance.attempt_id,
+            "claim",
+            "receipt",
+            RequestAttemptOutcome::Failed,
+            json!({"evidence":{"error":"interrupted"}}),
+            true,
+            5,
+        )
+        .await
+        .unwrap();
+        let declined = file_system_request(&db, &cairn_filed(), 6).await.unwrap();
+        let (p, s) = proof();
+        decline_request(
+            &db,
+            &declined.request.id,
+            declined.request.revision,
+            None,
+            "not now",
+            &p,
+            &s,
+            7,
+        )
+        .await
+        .unwrap();
+        let told: Vec<_> = pending_outbox(&db, 200)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|item| item.kind == "wake" || item.kind == "reference")
+            .collect();
+        assert!(told.is_empty(), "{told:?}");
     }
     #[tokio::test]
     async fn filing_is_coalesced_idempotent_and_preserves_distinct_rationales() {

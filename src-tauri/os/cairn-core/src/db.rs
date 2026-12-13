@@ -6,7 +6,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
+
+mod search_upgrade;
 use tokio::sync::Mutex;
 
 use crate::services::EventEmitter;
@@ -65,7 +67,10 @@ impl NavigationHealth {
 pub struct DbState {
     /// The authoritative database. Always present.
     pub local: Arc<LocalDb>,
-    pub search_index: Arc<SearchIndex>,
+    search: Arc<ServingSearch>,
+    search_path: Option<PathBuf>,
+    search_upgrade_gate: Mutex<()>,
+    search_upgrade_phase: RwLock<Option<&'static str>>,
     navigation_health: Arc<Mutex<NavigationHealth>>,
     /// The private database's store when `storage.backend` is S3, for the
     /// pass that drains the file archive into it.
@@ -340,7 +345,13 @@ impl DbState {
     pub fn new(local: Arc<LocalDb>, search_index: Arc<SearchIndex>) -> Self {
         Self {
             local,
-            search_index,
+            search: Arc::new(ServingSearch {
+                generation: RwLock::new(search_index),
+                drain_gate: Mutex::new(()),
+            }),
+            search_path: None,
+            search_upgrade_gate: Mutex::new(()),
+            search_upgrade_phase: RwLock::new(None),
             navigation_health: Arc::new(Mutex::new(NavigationHealth::default())),
             remote_archive: None,
         }
@@ -387,13 +398,14 @@ impl DbState {
     }
 
     pub(crate) async fn apply_pending_search(&self) -> DbResult<usize> {
-        apply_pending_search(&self.local, &self.search_index).await
+        self.search.drain(&self.local).await
     }
 
     pub async fn refresh_search_index(&self) -> DbResult<usize> {
-        self.search_index.prepare().await?;
-        if self.search_index.needs_rebuild() {
-            self.search_index.rebuild(&self.local).await
+        let index = self.search_index();
+        index.prepare().await?;
+        if index.needs_rebuild() {
+            index.rebuild(&self.local).await
         } else {
             self.apply_pending_search().await
         }
@@ -406,14 +418,14 @@ impl DbState {
     /// and index weakly and ends when either is dropped.
     pub fn spawn_search_drain(&self) {
         let local = Arc::downgrade(&self.local);
-        let index = Arc::downgrade(&self.search_index);
+        let search = Arc::downgrade(&self.search);
         cairn_common::task::spawn(async move {
             let mut tick = tokio::time::interval(SEARCH_DRAIN_INTERVAL);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last_error: Option<String> = None;
             loop {
                 tick.tick().await;
-                let (Some(local), Some(index)) = (local.upgrade(), index.upgrade()) else {
+                let (Some(local), Some(search)) = (local.upgrade(), search.upgrade()) else {
                     return;
                 };
                 let drained = match local
@@ -423,13 +435,13 @@ impl DbState {
                     )
                     .await
                 {
-                    Ok(Some(_)) => apply_pending_search(&local, &index).await.map(|_| ()),
+                    Ok(Some(_)) => search.drain(&local).await.map(|_| ()),
                     // Nothing live is waiting: the next window of a backfill
                     // is queued and drained now.
                     Ok(None) => match search_backfill::enqueue_step(&local).await {
                         Ok(Some(step)) => {
                             log_backfill_step(&step);
-                            apply_pending_search(&local, &index).await.map(|_| ())
+                            search.drain(&local).await.map(|_| ())
                         }
                         Ok(None) => Ok(()),
                         Err(error) => Err(error),
@@ -449,6 +461,22 @@ impl DbState {
                 }
             }
         });
+    }
+}
+
+struct ServingSearch {
+    generation: RwLock<Arc<SearchIndex>>,
+    drain_gate: Mutex<()>,
+}
+
+impl ServingSearch {
+    fn snapshot(&self) -> Arc<SearchIndex> {
+        self.generation.read().unwrap().clone()
+    }
+
+    async fn drain(&self, local: &LocalDb) -> DbResult<usize> {
+        let _drain = self.drain_gate.lock().await;
+        apply_pending_search(local, &self.snapshot()).await
     }
 }
 

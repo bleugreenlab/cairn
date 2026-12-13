@@ -134,9 +134,15 @@ impl ResourcePort for Tripwire {
     fn references_block<'a>(
         &'a self,
         _: &'a Orchestrator,
-        _: &'a str,
+        text: &'a str,
     ) -> BoxFuture<'a, Option<String>> {
-        tripped("references_block")
+        if cairn_common::references::reference_uris(text)
+            .iter()
+            .any(|uri| !uri.starts_with("file:"))
+        {
+            tripped("references_block");
+        }
+        Box::pin(async { None })
     }
     fn resolve_reference<'a>(
         &'a self,

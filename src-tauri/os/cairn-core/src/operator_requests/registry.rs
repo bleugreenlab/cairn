@@ -24,6 +24,7 @@ pub const REGISTERED_KINDS: &[&str] = &[
     "secret_slot",
     "upstream_contribution",
     "create_thread",
+    "search_upgrade",
 ];
 
 pub use cairn_common::requests::AcceptancePolicy;
@@ -74,6 +75,12 @@ pub const DEFINITIONS: &[KindDefinition] = &[
         dependency: "the create_thread consumer, which births the accepted thread",
         acceptance_policy: RequestKind::CreateThread.acceptance_policy(),
     },
+    KindDefinition {
+        name: "search_upgrade",
+        actor: super::search_upgrade::ACTOR,
+        dependency: "the search_upgrade consumer, which every runner registers and which rebuilds the search index in process",
+        acceptance_policy: RequestKind::SearchUpgrade.acceptance_policy(),
+    },
 ];
 
 pub fn definition(kind: &str) -> Result<&'static KindDefinition, String> {
@@ -123,6 +130,13 @@ pub(crate) trait RequestConsumer: Send + Sync {
         None
     }
     async fn availability(&self, orch: &Orchestrator) -> Result<(), String>;
+    /// Where an accepted act stands while it runs, in the operator's words
+    /// (a phase name, never an estimate). Served on each read of an accepted
+    /// or acting request and never persisted; `None` when the consumer has
+    /// nothing live to say.
+    fn progress(&self, _orch: &Orchestrator) -> Option<String> {
+        None
+    }
     /// `target` is the request target as filed (or stored), so a consumer whose
     /// facts are per-target (lift_drain's executor) never needs mutable state
     /// to learn what a filing is about. Consumers with one global fact set

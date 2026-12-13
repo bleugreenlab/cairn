@@ -20,7 +20,7 @@ use cairn_uri::{
     build_message_uri, build_node_artifact_uri, build_node_chat_turn_uri, build_node_chat_uri,
     build_node_uri, build_post_comment_uri, build_project_messages_uri, build_project_tenet_uri,
     build_project_uri, build_task_artifact_uri, build_task_chat_turn_uri, build_task_chat_uri,
-    build_thread_uri,
+    build_thread_uri, build_transcript_event_uri,
 };
 use turso::Value;
 
@@ -31,7 +31,8 @@ use crate::storage::{fold_if_due, DbResult, FoldTally, LocalDb, Migration, RowEx
 /// The metadata shape the file's rows were written for. Bump it whenever the
 /// index schema or the metadata a document records changes: a file stamped
 /// with another version (or left `rebuilding`) makes the index rebuild both.
-pub const SEARCH_SCHEMA_VERSION: &str = "1";
+pub const SEARCH_SCHEMA_VERSION: &str = "2";
+pub(super) const PREDECESSOR_SCHEMA_VERSION: &str = "1";
 
 /// The `search_meta` value a rebuild stamps while it rewrites the rows.
 pub(super) const REBUILDING: &str = "rebuilding";
@@ -48,7 +49,25 @@ pub const SEARCH_MIGRATIONS: &[Migration] = &[
         "search_document_parties",
         include_str!("../../../../../search_migrations/0002_search_document_parties.sql"),
     ),
+    Migration::new(
+        "0003",
+        "search_authored_event_uri",
+        include_str!("../../../../../search_migrations/0003_search_authored_event_uri.sql"),
+    ),
+    Migration::new(
+        "0004",
+        "search_authored_event_uri_index",
+        include_str!("../../../../../search_migrations/0004_search_authored_event_uri_index.sql"),
+    ),
 ];
+
+pub(super) fn migrations(include_authored_index: bool) -> &'static [Migration] {
+    if include_authored_index {
+        SEARCH_MIGRATIONS
+    } else {
+        &SEARCH_MIGRATIONS[..3]
+    }
+}
 
 /// Rows per write transaction when a rebuild rewrites the file. Turso keeps a
 /// transaction's row versions in memory, so a rebuild never writes millions
@@ -107,6 +126,8 @@ pub struct SearchDocumentMeta {
     pub uri_base: String,
     /// The URI after its base's prefix; the whole URI for `absolute`.
     pub uri_tail: String,
+    /// Exact event path when an authored carrier has no addressable turn.
+    pub authored_uri_tail: Option<String>,
     pub created_at: i64,
     /// The threads and issues the document is filed under besides its own (a
     /// message's parties). Written with the row; not read back with it.
@@ -147,7 +168,7 @@ pub struct MetaParty {
     pub project_id: String,
 }
 
-const META_COLUMNS: &str = "key, kind, project_id, issue, thread_id, job_id, node, turn, role, title, uri_base, uri_tail, created_at";
+const META_COLUMNS: &str = "key, kind, project_id, issue, thread_id, job_id, node, turn, role, title, uri_base, uri_tail, created_at, authored_uri_tail";
 
 impl SearchDocumentMeta {
     fn from_row(row: &turso::Row) -> DbResult<Self> {
@@ -165,6 +186,7 @@ impl SearchDocumentMeta {
             uri_base: row.text(10)?,
             uri_tail: row.text(11)?,
             created_at: row.i64(12)?,
+            authored_uri_tail: row.opt_text(13)?,
             parties: Vec::new(),
         })
     }
@@ -187,6 +209,7 @@ impl SearchDocumentMeta {
             text(&self.uri_base),
             text(&self.uri_tail),
             Value::Integer(self.created_at),
+            opt_text(&self.authored_uri_tail),
         ]
     }
 }
@@ -205,7 +228,7 @@ pub(super) enum MetaChange {
     },
 }
 
-const UPSERT_SQL: &str = "INSERT OR REPLACE INTO search_documents (key, kind, project_id, issue, thread_id, job_id, node, turn, role, title, uri_base, uri_tail, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)";
+const UPSERT_SQL: &str = "INSERT OR REPLACE INTO search_documents (key, kind, project_id, issue, thread_id, job_id, node, turn, role, title, uri_base, uri_tail, created_at, authored_uri_tail) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)";
 
 const DELETE_PARTIES_SQL: &str = "DELETE FROM search_document_parties WHERE key = ?1";
 
@@ -321,7 +344,17 @@ async fn set_schema_version(db: &LocalDb, version: &str) -> DbResult<()> {
 /// The log folds between transactions at [`FOLD_AT_LOG_BYTES`], and once more
 /// at the end whatever its size, so a rebuild leaves its rows in the main file
 /// rather than in a log every later open replays.
-pub(super) async fn rewrite_all(db: &LocalDb, rows: Vec<SearchDocumentMeta>) -> DbResult<()> {
+pub(super) async fn rewrite_all(
+    db: &LocalDb,
+    rows: Vec<SearchDocumentMeta>,
+    version: &'static str,
+) -> DbResult<()> {
+    begin_rebuild(db).await?;
+    append_rebuild_rows(db, rows).await?;
+    finish_rebuild(db, version).await
+}
+
+pub(super) async fn begin_rebuild(db: &LocalDb) -> DbResult<()> {
     set_schema_version(db, REBUILDING).await?;
     for table in ["search_documents", "search_document_parties"] {
         loop {
@@ -339,6 +372,13 @@ pub(super) async fn rewrite_all(db: &LocalDb, rows: Vec<SearchDocumentMeta>) -> 
             fold_if_past_threshold(db).await;
         }
     }
+    Ok(())
+}
+
+pub(super) async fn append_rebuild_rows(
+    db: &LocalDb,
+    rows: Vec<SearchDocumentMeta>,
+) -> DbResult<()> {
     let mut rows = rows.into_iter().peekable();
     while rows.peek().is_some() {
         let chunk: Vec<SearchDocumentMeta> = rows.by_ref().take(REBUILD_CHUNK).collect();
@@ -354,7 +394,11 @@ pub(super) async fn rewrite_all(db: &LocalDb, rows: Vec<SearchDocumentMeta>) -> 
         .await?;
         fold_if_past_threshold(db).await;
     }
-    set_schema_version(db, SEARCH_SCHEMA_VERSION).await?;
+    Ok(())
+}
+
+pub(super) async fn finish_rebuild(db: &LocalDb, version: &'static str) -> DbResult<()> {
+    set_schema_version(db, version).await?;
     // A threshold of zero: fold now, unless an earlier fold is still running.
     fold_if_due(db, 0, &mut FoldTally::default(), "search metadata").await;
     Ok(())
@@ -422,12 +466,12 @@ pub(super) async fn newest_artifact_versions(
     .await
 }
 
-/// The newest row stored at each address, one seek of `search_documents_uri`
-/// each: what a kept search result's address names now. An address with no
-/// row is absent from the map.
+/// The newest row stored at each ordinary or authored address: what a kept
+/// result's address names now. An address with no row is absent from the map.
 pub(super) async fn newest_at(
     db: &LocalDb,
     addresses: &[DocumentAddress],
+    include_authored: bool,
 ) -> DbResult<HashMap<DocumentAddress, SearchDocumentMeta>> {
     let addresses: BTreeSet<DocumentAddress> = addresses.iter().cloned().collect();
     db.read(|conn| {
@@ -435,29 +479,28 @@ pub(super) async fn newest_at(
         Box::pin(async move {
             let mut found = HashMap::with_capacity(addresses.len());
             for address in addresses {
-                let mut rows = conn
-                    .query(
-                        &format!(
-                            "SELECT {META_COLUMNS} FROM search_documents
-                              WHERE project_id = ?1 AND uri_base = ?2 AND uri_tail = ?3
-                                AND (?4 IS NULL OR thread_id = ?4)
-                              ORDER BY created_at DESC LIMIT 1"
-                        ),
-                        turso::params![
-                            address.project_id.as_str(),
-                            address.uri_base.as_str(),
-                            address.uri_tail.as_str(),
-                            address.thread_id.as_deref()
-                        ],
-                    )
-                    .await?;
-                let row = match rows.next().await? {
-                    Some(row) => Some(SearchDocumentMeta::from_row(&row)?),
-                    None => None,
-                };
-                drop(rows);
-                if let Some(row) = row {
-                    found.insert(address, row);
+                let columns = ["uri_tail", "authored_uri_tail"];
+                for column in &columns[..1 + usize::from(include_authored)] {
+                    let mut rows = conn
+                        .query(
+                            &format!(
+                                "SELECT {META_COLUMNS} FROM search_documents
+                                  WHERE project_id = ?1 AND uri_base = ?2 AND {column} = ?3
+                                    AND (?4 IS NULL OR thread_id = ?4)
+                                  ORDER BY created_at DESC LIMIT 1"
+                            ),
+                            turso::params![
+                                address.project_id.as_str(),
+                                address.uri_base.as_str(),
+                                address.uri_tail.as_str(),
+                                address.thread_id.as_deref()
+                            ],
+                        )
+                        .await?;
+                    if let Some(row) = rows.next().await? {
+                        found.insert(address.clone(), SearchDocumentMeta::from_row(&row)?);
+                        break;
+                    }
                 }
             }
             Ok(found)
@@ -538,6 +581,7 @@ pub(super) struct Locator {
     message_numbers: HashMap<String, i64>,
     /// Turn id to (session, sequence).
     turns: HashMap<String, (Option<String>, i64)>,
+    authored_runs: HashMap<String, i64>,
 }
 
 impl Locator {
@@ -553,6 +597,7 @@ impl Locator {
         let mut tenets = BTreeSet::new();
         let mut messages = BTreeSet::new();
         let mut turns = BTreeSet::new();
+        let mut authored_runs = BTreeSet::new();
         let mut any = false;
         for document in documents {
             any = true;
@@ -561,6 +606,7 @@ impl Locator {
             jobs.extend(document.job_id.clone());
             jobs.extend(document.recipient_jobs.iter().cloned());
             turns.extend(document.turn_id.clone());
+            authored_runs.extend(document.authored_event.iter().map(|(run, _)| run.clone()));
             let id = document.source_id.clone();
             match document.content_type {
                 SearchContentType::Comment => {
@@ -617,6 +663,19 @@ impl Locator {
             )
             .await?,
             jobs,
+            // Match the transcript reader's created_at/rowid order for a job.
+            authored_runs: by_ids(
+                db,
+                authored_runs,
+                |p| format!(
+                    "SELECT r.id, 1 + (SELECT count(*) FROM runs prior
+                         WHERE prior.job_id = r.job_id AND (prior.created_at < r.created_at
+                            OR (prior.created_at = r.created_at AND prior.rowid < r.rowid)))
+                     FROM runs r WHERE r.id IN ({p})"
+                ),
+                pair_int,
+            )
+            .await?,
             message_numbers: by_ids(
                 db,
                 messages,
@@ -782,6 +841,11 @@ impl Locator {
                 }
             }
         };
+        let authored_uri_tail = if turn.is_none() {
+            self.authored_uri_tail(document, base, &tail)
+        } else {
+            None
+        };
         Some(SearchDocumentMeta {
             key,
             kind: document.content_type.public_kind().to_string(),
@@ -795,9 +859,31 @@ impl Locator {
             title: document.title.clone(),
             uri_base: base.to_string(),
             uri_tail: tail,
+            authored_uri_tail,
             created_at: document.created_at,
             parties,
         })
+    }
+
+    fn authored_uri_tail(
+        &self,
+        document: &SearchDocument,
+        base: &str,
+        tail: &str,
+    ) -> Option<String> {
+        let (run, event_seq) = document.authored_event.as_ref()?;
+        let run_seq = i32::try_from(*self.authored_runs.get(run)?).ok()?;
+        let home = tail.strip_suffix("/chat")?;
+        let project = self.project_keys.get(&document.project_id)?;
+        let prefix = match base {
+            "thread" => {
+                build_thread_uri(project, self.thread_home(document.thread_id.as_deref()?)?)
+            }
+            "project" => build_project_uri(project),
+            _ => return None,
+        };
+        let event = build_transcript_event_uri(&format!("{prefix}{home}"), run_seq, *event_seq)?;
+        strip(&event, &prefix)
     }
 
     fn thread_home(&self, thread_id: &str) -> Option<&cairn_uri::ThreadHome> {

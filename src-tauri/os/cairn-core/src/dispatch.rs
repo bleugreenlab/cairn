@@ -2541,18 +2541,22 @@ async fn claim_pushes(
     let mut trial = *budget;
     let mut claim = Vec::new();
     for push in pushes {
-        let resolved =
-            crate::orchestrator::attention_delivery::render_push_resolved(orch, push).await;
-        let bound = home.reference_bound(&trial, &resolved).await;
-        let Some(fit) = trial.fit(&resolved, bound.as_deref()) else {
+        let item = cairn_attention::delivery::render_push_resolved_item(
+            &crate::attention_host::runtime(orch),
+            push,
+        )
+        .await;
+        let resolved = item.content();
+        let bound = home.reference_bound(&trial, resolved).await;
+        let Some(fit) = trial.fit(resolved, bound.as_deref()) else {
             break;
         };
         let cost = match (fit, bound.as_deref()) {
-            (ReminderFit::Reference, Some(bound)) => trial.reference(&resolved, bound),
-            _ => resolved.clone(),
+            (ReminderFit::Reference, Some(bound)) => trial.reference(resolved, bound),
+            _ => resolved.to_owned(),
         };
         trial.spend(&cost);
-        claim.push((push.clone(), resolved, fit));
+        claim.push((push.clone(), item, fit));
     }
 
     while !claim.is_empty() {
@@ -2579,7 +2583,7 @@ async fn claim_pushes(
             PushCarry::Carried(event) => {
                 for (_, resolved, fit) in claim {
                     if let Some(reminder) =
-                        claimed_reminder(budget, home, fit, resolved, Some(&event))
+                        claimed_reminder(budget, home, fit, resolved.into_content(), Some(&event))
                     {
                         reminders.push(reminder);
                     }

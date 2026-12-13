@@ -42,7 +42,7 @@ mod vcs;
 mod workspace;
 
 pub use nodes::ARTIFACT_PATCH_LABEL;
-pub use search::SEARCH_KIND_VALUES;
+pub use search::{AuthoredSearch, SEARCH_KIND_VALUES};
 pub use specs::BROWSER_ACTIONS;
 pub use types::*;
 

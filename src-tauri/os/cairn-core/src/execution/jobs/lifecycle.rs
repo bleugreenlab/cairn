@@ -1092,7 +1092,7 @@ pub async fn drain_resume_pushes(
     (
         Vec<crate::orchestrator::attention_push::Push>,
         Option<String>,
-        Vec<String>,
+        Vec<cairn_attention::delivery::RenderedPush>,
     ),
     String,
 > {
@@ -1125,11 +1125,12 @@ pub async fn drain_resume_pushes(
             );
             pushes
                 .iter()
-                .map(cairn_attention::push::render_push)
+                .map(|push| cairn_attention::push::render_push(push).into())
                 .collect()
         }
     };
-    let prompt = (!items.is_empty()).then(|| items.join("\n\n"));
+    let prompt =
+        (!items.is_empty()).then(|| cairn_attention::delivery::join_rendered_pushes(&items));
     Ok((pushes, prompt, items))
 }
 

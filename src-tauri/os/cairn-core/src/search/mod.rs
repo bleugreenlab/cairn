@@ -307,7 +307,7 @@ pub async fn search_content_across(
         projects.push(String::new());
         search_content_scoped(
             db,
-            &dbs.search_index,
+            &dbs.search_index(),
             query,
             filters.clone(),
             limits,
@@ -667,7 +667,10 @@ fn candidate_limit(
 /// [`semantic_hits`]; a thread is applied through each hit's metadata row
 /// ([`within_thread`]).
 fn semantic_applies(filters: &SearchFilters) -> bool {
-    includes_events(filters) && filters.role.is_none() && !filters.title_only
+    includes_events(filters)
+        && filters.role.is_none()
+        && !filters.title_only
+        && filters.authored.is_none()
 }
 
 fn includes_events(filters: &SearchFilters) -> bool {
@@ -1866,6 +1869,10 @@ mod tests {
         // A body retriever has nothing to say about a title-only search.
         assert!(!semantic_applies(&SearchFilters {
             title_only: true,
+            ..base.clone()
+        }));
+        assert!(!semantic_applies(&SearchFilters {
+            authored: Some(cairn_common::contract::AuthoredSearch::Operator),
             ..base.clone()
         }));
         // Transcripts excluded entirely: nothing for this lane to contribute.

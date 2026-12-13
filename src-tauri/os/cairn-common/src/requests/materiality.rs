@@ -513,7 +513,30 @@ fn actor_facts<W: Walk>(w: &mut W, kind: RequestKind, shown: &ActorFacts, curren
         RequestKind::SecretSlot => slot_document(w, document, &current.document),
         RequestKind::UpstreamContribution => contribution_document(w, document, &current.document),
         RequestKind::CreateThread => thread_document(w, document, &current.document),
+        RequestKind::SearchUpgrade => search_upgrade_document(w, document, &current.document),
     }
+}
+
+/// The target generation is the act: a different one is a different upgrade.
+fn search_upgrade_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
+    let (Ok(from), Ok(to)) = (
+        super::SearchUpgradeFacts::deserialize(shown),
+        super::SearchUpgradeFacts::deserialize(current),
+    ) else {
+        w.json(
+            FactField::UnknownField,
+            "document",
+            Some(shown),
+            Some(current),
+        );
+        return;
+    };
+    w.typed(
+        FactField::FrozenAct,
+        "document.target",
+        &from.target,
+        &to.target,
+    );
 }
 
 fn contribution_acceptance<W: Walk>(

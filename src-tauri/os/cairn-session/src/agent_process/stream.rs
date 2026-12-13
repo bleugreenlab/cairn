@@ -218,7 +218,33 @@ impl cairn_common::security::Sanitize for TranscriptEvent {
             }
         }
         if let Some(raw) = self.raw.as_mut() {
+            let before = matches!(
+                self.event_type.as_str(),
+                "attention:briefing" | "attention:delivery"
+            )
+            .then(|| raw.get("delivery_items").and_then(Value::as_array))
+            .flatten()
+            .filter(|items| {
+                items
+                    .iter()
+                    .any(|item| item.get("operator_content_range").is_some())
+            })
+            .cloned();
             sanitizer.json(raw);
+            if let Some((before, items)) =
+                before.zip(raw.get_mut("delivery_items").and_then(Value::as_array_mut))
+            {
+                for (original, item) in before.iter().zip(items) {
+                    // Even a rewrite before the operator text can invalidate its
+                    // byte offsets. Keep the sanitized item, not stale evidence.
+                    if original != item {
+                        if let Some(item) = item.as_object_mut() {
+                            item.remove("operator_content_range");
+                            item.remove("operator_message_id");
+                        }
+                    }
+                }
+            }
         }
     }
 }

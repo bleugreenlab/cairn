@@ -1432,13 +1432,15 @@ async fn direct_message_body(
     runtime: &AttentionRuntime,
     msg: &cairn_domain::Message,
     reader_job_id: &str,
-) -> String {
-    let body = crate::message_render::render_direct_message(msg, reader_job_id);
+) -> (String, std::ops::Range<usize>) {
+    let (mut body, range) =
+        crate::message_render::render_direct_message_with_range(msg, reader_job_id);
     let cited = cairn_common::references::without_references_block(&msg.content);
-    match runtime.host.references_block(cited).await {
-        Some(block) => format!("{body}\n\n{block}"),
-        None => body,
+    if let Some(block) = runtime.host.references_block(cited).await {
+        body.push_str("\n\n");
+        body.push_str(&block);
     }
+    (body, range)
 }
 
 /// A persisted own failure, rather than a descendant's inherited failed projection.
@@ -1719,16 +1721,101 @@ async fn pushed_direct_message(
     runtime: &AttentionRuntime,
     push: &crate::push::Push,
 ) -> Option<cairn_domain::Message> {
-    let db = runtime
-        .host
-        .database_for_job(&push.recipient)
+    let (message, _) = pushed_direct_message_with_source(runtime, push).await;
+    message
+}
+
+async fn pushed_direct_message_with_source(
+    runtime: &AttentionRuntime,
+    push: &crate::push::Push,
+) -> (Option<cairn_domain::Message>, Option<String>) {
+    let routed_db = runtime.host.database_for_job(&push.recipient).await;
+    let db = routed_db.as_ref().unwrap_or(&runtime.private_db).as_ref();
+    let message = direct_push_message(
+        db,
+        push,
+        |id| async move { runtime.host.message(db, &id).await },
+    )
+    .await;
+    let operator_id = match message.as_ref() {
+        Some(carrier) if routed_db.is_ok() => {
+            exact_operator_message_id(runtime, db, push, carrier).await
+        }
+        _ => None,
+    };
+    (message, operator_id)
+}
+
+async fn exact_operator_message_id(
+    runtime: &AttentionRuntime,
+    db: &LocalDb,
+    push: &crate::push::Push,
+    carrier: &cairn_domain::Message,
+) -> Option<String> {
+    use crate::models::ChannelType;
+
+    let id = crate::push::operator_message_id_from_key(&push.key)?;
+    if crate::push::direct_message_id_from_key(&push.key)? != carrier.id
+        || carrier.channel_type != ChannelType::Direct
+        || !carrier
+            .recipients
+            .iter()
+            .any(|recipient| recipient.job_id.as_deref() == Some(push.recipient.as_str()))
+    {
+        return None;
+    }
+    let original = runtime.host.message(db, id).await?;
+    // The operator marker names the original, not the synthetic direct row.
+    // Delivery variants that add text to that row must not guess a subrange.
+    (original.id == id
+        && original.channel_type == ChannelType::Thread
+        && original.content == carrier.content)
+        .then(|| id.to_owned())
+}
+
+/// One unjoined, reference-first push block and any exact source it embeds.
+#[derive(Clone, Debug)]
+pub struct RenderedPush {
+    content: String,
+    operator: Option<(String, std::ops::Range<usize>)>,
+}
+
+impl RenderedPush {
+    pub fn content(&self) -> &str {
+        &self.content
+    }
+
+    pub fn into_content(self) -> String {
+        self.content
+    }
+
+    pub fn operator_content(&self) -> Option<(&str, std::ops::Range<usize>)> {
+        let (id, range) = self.operator.as_ref()?;
+        Some((id, range.clone()))
+    }
+}
+
+impl From<String> for RenderedPush {
+    fn from(content: String) -> Self {
+        Self {
+            content,
+            operator: None,
+        }
+    }
+}
+
+pub fn join_rendered_pushes(items: &[RenderedPush]) -> String {
+    items
+        .iter()
+        .map(RenderedPush::content)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+pub async fn render_push_resolved(runtime: &AttentionRuntime, push: &crate::push::Push) -> String {
+    render_push_resolved_item(runtime, push)
         .await
-        .unwrap_or_else(|_| runtime.private_db.clone());
-    let db = &db;
-    direct_push_message(db, push, move |message_id| async move {
-        runtime.host.message(db, &message_id).await
-    })
-    .await
+        .into_content()
 }
 
 /// Render a drained attention push as a compact, reference-first update.
@@ -1742,9 +1829,12 @@ async fn pushed_direct_message(
 /// prompt assembly holds the launch lock, and making a resource read per pending
 /// push made user messages wait tens of seconds. The URI remains the canonical
 /// route to the live content through the read tool.
-pub async fn render_push_resolved(runtime: &AttentionRuntime, push: &crate::push::Push) -> String {
+pub async fn render_push_resolved_item(
+    runtime: &AttentionRuntime,
+    push: &crate::push::Push,
+) -> RenderedPush {
     if crate::push::queue_placement_summary(push).is_some() {
-        return crate::push::render_push(push);
+        return crate::push::render_push(push).into();
     }
     let header = format!(
         "Attention update ({}): {}",
@@ -1773,17 +1863,18 @@ pub async fn render_push_resolved(runtime: &AttentionRuntime, push: &crate::push
                     push.wake.as_str(),
                     label
                 );
-                let body = direct_message_body(runtime, &msg, &push.recipient).await;
-                return format!("{schedule_header}\n\n{body}");
+                let (body, _) = direct_message_body(runtime, &msg, &push.recipient).await;
+                return format!("{schedule_header}\n\n{body}").into();
             }
         }
-        return header;
+        return header.into();
     }
     if push.key.starts_with("resolved:") {
         return match resolved_issue_confirmation(runtime, &push.content_ref).await {
             Some(body) => format!("{header}\n\n{body}"),
             None => header,
-        };
+        }
+        .into();
     }
 
     // A `turn-checks:` push exists to say that a check went red, and a verdict is
@@ -1800,7 +1891,7 @@ pub async fn render_push_resolved(runtime: &AttentionRuntime, push: &crate::push
             .render_content(ContentRequest::Checks(&push.recipient))
             .await
         {
-            return format!("{header}\n\n{body}");
+            return format!("{header}\n\n{body}").into();
         }
     }
 
@@ -1820,7 +1911,7 @@ pub async fn render_push_resolved(runtime: &AttentionRuntime, push: &crate::push
             })
             .await
         {
-            return format!("{header}\n\n{body}");
+            return format!("{header}\n\n{body}").into();
         }
     }
 
@@ -1840,7 +1931,7 @@ pub async fn render_push_resolved(runtime: &AttentionRuntime, push: &crate::push
             })
             .await
         {
-            return format!("{header}\n\n{body}");
+            return format!("{header}\n\n{body}").into();
         }
     }
 
@@ -1859,7 +1950,7 @@ pub async fn render_push_resolved(runtime: &AttentionRuntime, push: &crate::push
             })
             .await
         {
-            return format!("{header}\n\n{body}");
+            return format!("{header}\n\n{body}").into();
         }
     }
 
@@ -1878,7 +1969,7 @@ pub async fn render_push_resolved(runtime: &AttentionRuntime, push: &crate::push
             })
             .await
         {
-            return format!("{header}\n\n{body}");
+            return format!("{header}\n\n{body}").into();
         }
     }
 
@@ -1888,12 +1979,20 @@ pub async fn render_push_resolved(runtime: &AttentionRuntime, push: &crate::push
     // links to). Falls back to the header line if the row is missing
     // (CAIRN-1900).
     if push.key.starts_with("direct:") {
-        return match pushed_direct_message(runtime, push).await {
+        let (message, operator_id) = pushed_direct_message_with_source(runtime, push).await;
+        return match message {
             Some(msg) => {
-                let body = direct_message_body(runtime, &msg, &push.recipient).await;
-                format!("{header}\n\n{body}")
+                let (body, range) = direct_message_body(runtime, &msg, &push.recipient).await;
+                let mut content = header;
+                content.push_str("\n\n");
+                let start = content.len();
+                content.push_str(&body);
+                RenderedPush {
+                    content,
+                    operator: operator_id.map(|id| (id, start + range.start..start + range.end)),
+                }
             }
-            _ => header,
+            None => header.into(),
         };
     }
     // A `catchup:` push says what the child has been doing without rendering the
@@ -1914,7 +2013,7 @@ pub async fn render_push_resolved(runtime: &AttentionRuntime, push: &crate::push
             .collect::<Vec<_>>()
             .join("\n\n");
         if !body.is_empty() {
-            return format!("{header}\n\n{body}");
+            return format!("{header}\n\n{body}").into();
         }
     }
     // A `review:` push's fingerprint is a source-state marker (`artifact:`,
@@ -1923,7 +2022,8 @@ pub async fn render_push_resolved(runtime: &AttentionRuntime, push: &crate::push
         return match review_artifact_line(runtime, &push.content_ref).await {
             Some(body) => format!("{header}\n\n{body}"),
             None => pointer_update(&header, push),
-        };
+        }
+        .into();
     }
     // A system direct push under its own coalescing key (`automation:`,
     // `condition:`, `gate:`, `tenet-verdict:`, `tenet-contradiction:`, ...) has
@@ -1932,10 +2032,10 @@ pub async fn render_push_resolved(runtime: &AttentionRuntime, push: &crate::push
     // carries, not by a list of prefixes: a list missed every producer added
     // after it, and each of those reached its recipient as a pointer home.
     if let Some(msg) = pushed_direct_message(runtime, push).await {
-        let body = direct_message_body(runtime, &msg, &push.recipient).await;
-        return format!("{header}\n\n{body}");
+        let (body, _) = direct_message_body(runtime, &msg, &push.recipient).await;
+        return format!("{header}\n\n{body}").into();
     }
-    pointer_update(&header, push)
+    pointer_update(&header, push).into()
 }
 
 /// The bare reference-first update: the push kind's headline and the address to
@@ -1956,17 +2056,17 @@ pub async fn render_pushes_resolved(
     pushes: &[crate::push::Push],
 ) -> Option<String> {
     let blocks = render_pushes_resolved_items(runtime, pushes).await;
-    (!blocks.is_empty()).then(|| blocks.join("\n\n"))
+    (!blocks.is_empty()).then(|| join_rendered_pushes(&blocks))
 }
 
 /// Resolve once, preserving individual items in transport order for exact cuts.
 pub async fn render_pushes_resolved_items(
     runtime: &AttentionRuntime,
     pushes: &[crate::push::Push],
-) -> Vec<String> {
+) -> Vec<RenderedPush> {
     use futures_util::{stream, StreamExt};
     let mut blocks = stream::iter(pushes.iter().enumerate())
-        .map(|(index, push)| async move { (index, render_push_resolved(runtime, push).await) })
+        .map(|(index, push)| async move { (index, render_push_resolved_item(runtime, push).await) })
         .buffer_unordered(16)
         .collect::<Vec<_>>()
         .await;

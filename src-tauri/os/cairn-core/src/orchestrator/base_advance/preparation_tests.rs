@@ -739,7 +739,7 @@ async fn conflict_episode_changes_coordinates_once_and_rearms_after_proof() {
         RUN,
         None,
         &pushes,
-        &["the conflict wake".to_string()],
+        &["the conflict wake".to_string().into()],
         &[],
     )
     .await;
@@ -782,7 +782,7 @@ async fn conflict_episode_changes_coordinates_once_and_rearms_after_proof() {
         RUN,
         None,
         &pushes,
-        &["retried conflict wake".to_string()],
+        &["retried conflict wake".to_string().into()],
         &[],
     )
     .await;
@@ -979,7 +979,7 @@ async fn conflict_episode_finished_producer_and_closed_session_refusal() {
         RUN,
         Some("owner-session"),
         &pushes,
-        &[all[0].1.clone()],
+        &[all[0].1.clone().into()],
         &[],
     )
     .await;
@@ -1131,7 +1131,7 @@ async fn conflict_episode_notifies_status_transitions_not_repeated_polls() {
         RUN,
         None,
         &pushes,
-        &["conflict".to_string()],
+        &["conflict".to_string().into()],
         &[],
     )
     .await;

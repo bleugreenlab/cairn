@@ -534,6 +534,11 @@ fn render_summary(
                 })
                 .unwrap_or_default()
         }
+        RequestKind::SearchUpgrade => request
+            .target
+            .as_deref()
+            .map(|target| format!("; search index: {}", single_line(target, usize::MAX)))
+            .unwrap_or_default(),
     };
     format!(
         "{} | {} | {} | from: {} | {} | age: {}s{}",

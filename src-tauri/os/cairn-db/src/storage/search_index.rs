@@ -7,6 +7,7 @@ use std::sync::{
 };
 
 use crate::models::{SearchContentType, SearchFilters};
+use crate::operator_deliveries::{self, OperatorDelivery, VISIBLE_ATTENTION_CARRIER};
 use serde_json::Value as JsonValue;
 use tantivy::collector::{Collector, Count, DocSetCollector, TopDocs};
 use tantivy::query::{
@@ -39,6 +40,9 @@ use documents::{Locator, MetaChange};
 /// Pending outbox entries one drain applies: one index commit and one
 /// metadata transaction per batch, however long the queue.
 const DRAIN_BATCH: usize = 2000;
+
+// Refuse cutover rather than holding unbounded unacknowledged shadow work.
+const UPGRADE_CAPTURE_LIMIT: usize = 250_000;
 
 const INDEX_WRITER_MEMORY_BUDGET: usize = 50_000_000;
 
@@ -244,6 +248,9 @@ struct SearchDocument {
     role: String,
     title: String,
     body: String,
+    operator_authored: Option<String>,
+    /// Carrier coordinates for the alternate event address in metadata.
+    authored_event: Option<(String, i32)>,
     created_at: i64,
     /// An event's turn and session, carried from its row so the locator can
     /// place it without reading the event (or its pack) again.
@@ -514,6 +521,13 @@ pub const ISSUE_THREAD_OUTBOX_TABLE: &str = "issue_thread";
 
 /// The event types the index holds.
 const INDEXED_EVENT_TYPES: [&str; 4] = ["assistant", "text", "tool_result", "user"];
+const CARRIER_EVENT_TYPES: [&str; 5] = [
+    "assistant",
+    "text",
+    "tool_result",
+    "user",
+    VISIBLE_ATTENTION_CARRIER,
+];
 
 /// What the hot `events` table holds for an event an upsert names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -545,7 +559,16 @@ struct SearchFields {
     role: Field,
     title: Field,
     body: Field,
+    operator_authored: Option<Field>,
     created_at: Field,
+}
+
+/// Entries consumed by the serving generation while a replacement builds.
+/// The replacement is unpublished, so this journal need not survive a crash.
+#[derive(Default)]
+pub struct SearchUpgradeChanges {
+    entries: Vec<SearchOutboxEntry>,
+    overflow: bool,
 }
 
 pub struct SearchIndex {
@@ -559,6 +582,7 @@ pub struct SearchIndex {
     // Serialize source reads through commit and acknowledgement: a stale
     // snapshot must never overwrite a newer, already-acknowledged outbox drain.
     operation_gate: tokio::sync::Mutex<()>,
+    upgrade_changes: Mutex<Option<SearchUpgradeChanges>>,
     fields: SearchFields,
     needs_rebuild: AtomicBool,
     /// The metadata file, `<index path>.db`, opened on first use.
@@ -593,18 +617,32 @@ fn open_writer_with_retry(index: &Index) -> DbResult<IndexWriter<TantivyDocument
 
 impl SearchIndex {
     pub fn open_or_create(path: impl AsRef<Path>) -> DbResult<Self> {
-        let path = path.as_ref();
+        Self::open(path.as_ref(), false)
+    }
+
+    /// Keep a complete predecessor generation available for ordinary search
+    /// until its replacement has been built and published.
+    pub fn open_for_serving(path: impl AsRef<Path>) -> DbResult<Self> {
+        Self::open(path.as_ref(), true)
+    }
+
+    fn open(path: &Path, keep_predecessor: bool) -> DbResult<Self> {
         std::fs::create_dir_all(path)?;
 
-        let schema = search_schema();
-        let wanted = serde_json::to_string(&schema).ok();
+        let schema = search_schema(true);
+        let metadata_path = PathBuf::from(format!("{}.db", path.display()));
         let existed = path.join("meta.json").exists();
         let (index, needs_rebuild) = if existed {
             match Index::open_in_dir(path) {
                 // Any difference from the current schema (a field's options
                 // as well as its presence) rebuilds: documents indexed under
                 // the old options would not answer the new queries.
-                Ok(index) if serde_json::to_string(&index.schema()).ok() == wanted => {
+                Ok(index) if index.schema() == schema => (index, false),
+                Ok(index)
+                    if keep_predecessor
+                        && metadata_path.is_file()
+                        && index.schema() == search_schema(false) =>
+                {
                     (index, false)
                 }
                 _ => {
@@ -616,7 +654,6 @@ impl SearchIndex {
         } else {
             (Index::create_in_dir(path, schema)?, true)
         };
-        let metadata_path = PathBuf::from(format!("{}.db", path.display()));
         let needs_rebuild = needs_rebuild || !metadata_path.exists();
         let fields = search_fields(&index.schema())?;
 
@@ -630,12 +667,25 @@ impl SearchIndex {
             reader,
             writer: Mutex::new(None),
             operation_gate: tokio::sync::Mutex::new(()),
+            upgrade_changes: Mutex::new(None),
             fields,
             needs_rebuild: AtomicBool::new(needs_rebuild),
             metadata_path,
             metadata: tokio::sync::OnceCell::new(),
             thread_rows: OnceLock::new(),
         })
+    }
+
+    pub fn needs_schema_upgrade(&self) -> bool {
+        self.fields.operator_authored.is_none()
+    }
+
+    fn metadata_version(&self) -> &'static str {
+        if self.needs_schema_upgrade() {
+            documents::PREDECESSOR_SCHEMA_VERSION
+        } else {
+            SEARCH_SCHEMA_VERSION
+        }
     }
 
     pub fn needs_rebuild(&self) -> bool {
@@ -665,12 +715,12 @@ impl SearchIndex {
         let _ = self.thread_rows.set(source);
     }
 
-    /// Open the metadata file and check it was written for this build's
-    /// schema; any other version, or a rebuild that never finished, marks the
-    /// index for rebuild.
+    /// The metadata version describes the generation being served, not the
+    /// executable. The additive migration does not invalidate ordinary rows
+    /// written by the predecessor or grant them authored evidence.
     pub async fn prepare(&self) -> DbResult<()> {
         let db = self.metadata_db().await?;
-        if documents::schema_version(&db).await?.as_deref() != Some(SEARCH_SCHEMA_VERSION) {
+        if documents::schema_version(&db).await?.as_deref() != Some(self.metadata_version()) {
             self.needs_rebuild.store(true, Ordering::SeqCst);
         }
         Ok(())
@@ -682,8 +732,9 @@ impl SearchIndex {
     pub async fn metadata_db(&self) -> DbResult<Arc<LocalDb>> {
         self.metadata
             .get_or_try_init(|| async {
-                let db = LocalDb::open_lineage(&self.metadata_path, SEARCH_MIGRATIONS).await?;
-                MigrationRunner::new(SEARCH_MIGRATIONS).run(&db).await?;
+                let migrations = documents::migrations(!self.needs_schema_upgrade());
+                let db = LocalDb::open_lineage(&self.metadata_path, migrations).await?;
+                MigrationRunner::new(migrations).run(&db).await?;
                 documents::fold_if_past_threshold(&db).await;
                 Ok::<_, DbError>(Arc::new(db))
             })
@@ -724,7 +775,12 @@ impl SearchIndex {
         if addresses.is_empty() {
             return Ok(HashMap::new());
         }
-        documents::newest_at(&*self.metadata_db().await?, addresses).await
+        documents::newest_at(
+            &*self.metadata_db().await?,
+            addresses,
+            !self.needs_schema_upgrade(),
+        )
+        .await
     }
 
     pub async fn rebuild(&self, db: &LocalDb) -> DbResult<usize> {
@@ -736,6 +792,153 @@ impl SearchIndex {
         backfill::complete_all(db).await?;
         self.needs_rebuild.store(false, Ordering::SeqCst);
         Ok(indexed_count)
+    }
+
+    /// Build an unpublished generation without acknowledging work owed to the
+    /// serving generation or marking a global backfill complete.
+    pub async fn rebuild_shadow(self: &Arc<Self>, db: &LocalDb) -> DbResult<usize> {
+        let metadata = self.metadata_db().await?;
+        let metadata = metadata.as_ref();
+        let _operation = self.operation_gate.lock().await;
+        let owners = ThreadOwners::load_all(db).await?;
+        let owners = &owners;
+        let now = chrono::Utc::now().timestamp();
+        documents::begin_rebuild(metadata).await?;
+        self.with_writer(|writer| {
+            writer.delete_all_documents()?;
+            Ok(())
+        })?;
+        visit_rebuild_sources(db, |batch| {
+            Box::pin(self.append_shadow_page(db, metadata, owners, batch, false, now))
+        })
+        .await?;
+        visit_event_documents(db, |batch, packed| {
+            Box::pin(self.append_shadow_page(db, metadata, owners, batch, packed, now))
+        })
+        .await?;
+        self.visit_thread_row_documents(db, |batch| {
+            Box::pin(self.append_shadow_page(db, metadata, owners, batch, false, now))
+        })
+        .await?;
+        let index = self.clone();
+        let count = tokio::task::spawn_blocking(move || {
+            index.with_writer(|writer| {
+                writer.commit()?;
+                Ok(())
+            })?;
+            index.reader.reload()?;
+            Ok::<_, DbError>(index.reader.searcher().num_docs() as usize)
+        })
+        .await
+        .map_err(|error| DbError::Search(format!("Search rebuild writer stopped: {error}")))??;
+        documents::finish_rebuild(metadata, self.metadata_version()).await?;
+        self.needs_rebuild.store(false, Ordering::SeqCst);
+        Ok(count)
+    }
+
+    async fn append_shadow_page(
+        self: &Arc<Self>,
+        db: &LocalDb,
+        metadata: &LocalDb,
+        owners: &ThreadOwners,
+        mut batch: Vec<SearchDocument>,
+        packed: bool,
+        now: i64,
+    ) -> DbResult<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        owners.tag_all(&mut batch);
+        let locator = Locator::load(db, batch.iter()).await?;
+        let index = self.clone();
+        let rows = tokio::task::spawn_blocking(move || {
+            index.with_writer(|writer| {
+                let mut rows = Vec::new();
+                for mut document in batch {
+                    if let Err(refused) = admit_time(&document, now) {
+                        log::warn!("search: {refused}");
+                        continue;
+                    }
+                    // Eviction can publish a pack after a hot page was read.
+                    // The packed projection is authoritative for that key.
+                    if packed {
+                        let key = source_key(&document.content_type, &document.source_id);
+                        writer.delete_term(Term::from_field_text(index.fields.source_key, &key));
+                    }
+                    rows.extend(locator.locate(&mut document));
+                    writer.add_document(index.tantivy_document(document))?;
+                }
+                Ok(rows)
+            })
+        })
+        .await
+        .map_err(|error| DbError::Search(format!("Search rebuild writer stopped: {error}")))??;
+        documents::append_rebuild_rows(metadata, rows).await
+    }
+
+    /// Reopen the metadata contract and verify that its sampled keys resolve
+    /// in the committed Tantivy reader before publishing either store.
+    pub async fn validate_upgrade(&self) -> DbResult<()> {
+        self.prepare().await?;
+        if self.needs_rebuild() || self.needs_schema_upgrade() {
+            return Err(DbError::Search(
+                "Replacement search generation is incomplete".into(),
+            ));
+        }
+        let metadata = self.metadata_db().await?;
+        let keys = metadata
+            .query_all(
+                "SELECT key FROM search_documents ORDER BY key LIMIT 16",
+                (),
+                |row| row.text(0),
+            )
+            .await?;
+        if self.stored_documents(&keys, None)?.len() != keys.len() {
+            return Err(DbError::Search(
+                "Replacement search documents and metadata do not agree".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Call before the shadow starts reading source data.
+    pub async fn start_upgrade_capture(&self) {
+        let _operation = self.operation_gate.lock().await;
+        *self.upgrade_changes.lock().unwrap() = Some(SearchUpgradeChanges::default());
+    }
+
+    /// Take the queued entries in original drain order. The last take must run
+    /// with serving drains excluded until the new generation is published.
+    pub async fn take_upgrade_changes(&self, finish: bool) -> SearchUpgradeChanges {
+        let _operation = self.operation_gate.lock().await;
+        let mut capture = self.upgrade_changes.lock().unwrap();
+        if finish {
+            capture.take().unwrap_or_default()
+        } else {
+            capture.as_mut().map(std::mem::take).unwrap_or_default()
+        }
+    }
+
+    pub async fn replay_upgrade_changes(
+        &self,
+        db: &LocalDb,
+        projects: &[String],
+        changes: SearchUpgradeChanges,
+    ) -> DbResult<()> {
+        let _operation = self.operation_gate.lock().await;
+        if changes.overflow {
+            return Err(DbError::Search(
+                "Search changed too quickly to catch up; the prior index is still serving".into(),
+            ));
+        }
+        let mut entries = changes.entries.into_iter();
+        loop {
+            let batch: Vec<_> = entries.by_ref().take(DRAIN_BATCH).collect();
+            if batch.is_empty() {
+                return Ok(());
+            }
+            self.apply_entries(db, Some(projects), batch, false).await?;
+        }
     }
 
     /// Rebuilds the index from the source rows of EVERY supplied database.
@@ -817,7 +1020,7 @@ impl SearchIndex {
             Ok(())
         })?;
         self.reader.reload()?;
-        documents::rewrite_all(metadata, rows).await?;
+        documents::rewrite_all(metadata, rows, self.metadata_version()).await?;
         Ok((indexed_count, pending))
     }
 
@@ -825,8 +1028,22 @@ impl SearchIndex {
     /// store that cannot be read is skipped with a warning: one broken thread
     /// must not hold every other document out of the index.
     async fn load_thread_row_documents(&self, db: &LocalDb) -> DbResult<Vec<SearchDocument>> {
+        let mut documents = Vec::new();
+        self.visit_thread_row_documents(db, |batch| {
+            documents.extend(batch);
+            Box::pin(async { Ok(()) })
+        })
+        .await?;
+        Ok(documents)
+    }
+
+    async fn visit_thread_row_documents<'a>(
+        &self,
+        db: &LocalDb,
+        mut visit: impl FnMut(Vec<SearchDocument>) -> RebuildVisit<'a> + Send,
+    ) -> DbResult<()> {
         let Some(source) = self.thread_rows.get() else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         let threads = db
             .query_all("SELECT id, project_id FROM threads", (), |row| {
@@ -834,16 +1051,15 @@ impl SearchIndex {
             })
             .await?;
         let now = chrono::Utc::now().timestamp();
-        let mut documents = Vec::new();
         for (thread_id, project_id) in threads {
             match thread_documents(source.as_ref(), &thread_id, &project_id, None, now).await {
-                Ok(rows) => documents.extend(rows),
+                Ok(rows) => visit(rows).await?,
                 Err(error) => {
                     log::warn!("search: thread {thread_id}'s database was not indexed: {error}")
                 }
             }
         }
-        Ok(documents)
+        Ok(())
     }
 
     pub async fn apply_pending(&self, db: &LocalDb) -> DbResult<usize> {
@@ -891,6 +1107,16 @@ impl SearchIndex {
         project_ids: Option<&[String]>,
     ) -> DbResult<usize> {
         let entries = self.pending_entries(db).await?;
+        self.apply_entries(db, project_ids, entries, true).await
+    }
+
+    async fn apply_entries(
+        &self,
+        db: &LocalDb,
+        project_ids: Option<&[String]>,
+        entries: Vec<SearchOutboxEntry>,
+        acknowledge: bool,
+    ) -> DbResult<usize> {
         if entries.is_empty() {
             return Ok(0);
         }
@@ -921,7 +1147,7 @@ impl SearchIndex {
         let applied_ids: Vec<String> = entries.iter().map(|entry| entry.id.clone()).collect();
         let mut actions: Vec<Action> = Vec::new();
         let mut retagged_issues: Vec<String> = Vec::new();
-        for (entry, latest) in entries.into_iter().zip(latest) {
+        for (entry, latest) in entries.iter().zip(latest) {
             if !latest {
                 continue;
             }
@@ -937,12 +1163,22 @@ impl SearchIndex {
                 continue;
             }
             if entry.deletes_job_events() {
-                actions.push(Action::DeleteJobEvents(entry.source_id));
+                actions.push(Action::DeleteJobEvents(entry.source_id.clone()));
                 continue;
             }
             if entry.source_table == THREAD_ROWS_OUTBOX_TABLE {
-                self.thread_row_actions(db, &metadata, &entry, &mut actions)
+                self.thread_row_actions(db, &metadata, entry, &mut actions)
                     .await?;
+                continue;
+            }
+            if entry.source_table == "authored_event" {
+                let (run_id, event_id): (String, String) =
+                    serde_json::from_str(&entry.source_id)
+                        .map_err(|error| DbError::Search(error.to_string()))?;
+                actions.push(match load_carrier_document(db, &run_id, &event_id).await? {
+                    Some(document) => Action::Upsert(Box::new(document)),
+                    None => Action::Delete(source_key(&SearchContentType::Event, &event_id)),
+                });
                 continue;
             }
             let key = source_key(&entry.content_type, &entry.source_id);
@@ -977,7 +1213,7 @@ impl SearchIndex {
                             // with identical content, and indexes events
                             // whose pending upsert had not yet applied when
                             // the row was archived.
-                            match load_archived_event_document(db, &entry.source_id).await? {
+                            match load_event_document(db, &entry.source_id, true).await? {
                                 Some(document) => Some(document),
                                 // No reconstructable document: keep whatever
                                 // the index already holds rather than delete
@@ -985,7 +1221,10 @@ impl SearchIndex {
                                 None => continue,
                             }
                         }
-                        Some(HotEvent::Inline) | None => self.load_document(db, &entry).await?,
+                        Some(HotEvent::Inline) => {
+                            load_event_document(db, &entry.source_id, false).await?
+                        }
+                        None => self.load_document(db, entry).await?,
                     };
                     actions.push(match document {
                         Some(document) => Action::Upsert(Box::new(document)),
@@ -1075,7 +1314,19 @@ impl SearchIndex {
             changes.extend(self.retag_issue_documents(&retags)?);
         }
         documents::apply_changes(&metadata, changes).await?;
-        mark_applied(db, &applied_ids).await?;
+        if acknowledge {
+            // Record before acknowledging: even if a retry is needed, the
+            // shadow replays idempotently and no acknowledged row can escape.
+            if let Some(capture) = self.upgrade_changes.lock().unwrap().as_mut() {
+                if capture.entries.len().saturating_add(entries.len()) > UPGRADE_CAPTURE_LIMIT {
+                    capture.entries = Vec::new();
+                    capture.overflow = true;
+                } else if !capture.overflow {
+                    capture.entries.extend(entries);
+                }
+            }
+            mark_applied(db, &applied_ids).await?;
+        }
         documents::fold_if_past_threshold(&metadata).await;
         Ok(applied_ids.len())
     }
@@ -1259,7 +1510,7 @@ impl SearchIndex {
         {
             return Ok(None);
         }
-        let fields = self.query_fields(filters.title_only);
+        let fields = self.filtered_query_fields(filters.title_only, filters.authored)?;
         let terms = self.terms_in(searcher, query, &fields)?;
         let Some((text_query, coverage, held)) = self.build_text_query(&terms, &fields) else {
             return Ok(None);
@@ -1283,6 +1534,46 @@ impl SearchIndex {
         } else {
             vec![self.fields.title, self.fields.body]
         }
+    }
+
+    fn snippet_field(
+        &self,
+        authored: Option<cairn_common::contract::AuthoredSearch>,
+    ) -> DbResult<Field> {
+        match authored {
+            Some(cairn_common::contract::AuthoredSearch::Operator) => {
+                self.fields.operator_authored.ok_or_else(|| {
+                    DbError::Search(
+                        "Verified operator search requires the pending search index upgrade".into(),
+                    )
+                })
+            }
+            None => Ok(self.fields.body),
+        }
+    }
+
+    fn filtered_query_fields(
+        &self,
+        title_only: bool,
+        authored: Option<cairn_common::contract::AuthoredSearch>,
+    ) -> DbResult<Vec<Field>> {
+        if authored.is_some() {
+            Ok(vec![self.snippet_field(authored)?])
+        } else {
+            Ok(self.query_fields(title_only))
+        }
+    }
+
+    pub fn query_terms_for_filters(
+        &self,
+        query: &str,
+        filters: &SearchFilters,
+    ) -> DbResult<QueryTerms> {
+        self.terms_in(
+            &self.reader.searcher(),
+            query,
+            &self.filtered_query_fields(filters.title_only, filters.authored)?,
+        )
     }
 
     /// The distinct words `query` searches for, as [`Self::search`] reads
@@ -1378,8 +1669,9 @@ impl SearchIndex {
         let Some(prepared) = self.prepared_query(&searcher, query, &filters, project_ids)? else {
             return Ok(Vec::new());
         };
+        let snippet_field = self.snippet_field(filters.authored)?;
         let mut snippet_generator =
-            SnippetGenerator::create(&searcher, prepared.snippet.as_ref(), self.fields.body)?;
+            SnippetGenerator::create(&searcher, prepared.snippet.as_ref(), snippet_field)?;
         snippet_generator.set_max_num_chars(150);
 
         // TopDocs needs a concrete size; an unlimited search sizes it by
@@ -1400,7 +1692,13 @@ impl SearchIndex {
         for ((mut key, address), held) in top_docs.into_iter().zip(held) {
             key.matched = held;
             let doc = searcher.doc::<TantivyDocument>(address)?;
-            let hit = self.hit_from_doc(&doc, key, &snippet_generator, &prepared.words)?;
+            let hit = self.hit_from_doc(
+                &doc,
+                key,
+                &snippet_generator,
+                snippet_field,
+                &prepared.words,
+            )?;
             if hit_matches_filters(&hit, &filters) {
                 hits.push(hit);
                 if limit.is_some_and(|limit| hits.len() >= limit) {
@@ -1478,8 +1776,29 @@ impl SearchIndex {
         keys: &[String],
         query: Option<&str>,
     ) -> DbResult<HashMap<String, StoredBody>> {
+        self.stored_documents_with_projection(keys, query, None)
+    }
+
+    /// Keep the ordinary body for SQL documents, but render a hit's snippet
+    /// from the same authored field used to retrieve it.
+    pub fn stored_documents_for_snippets(
+        &self,
+        keys: &[String],
+        query: &str,
+        authored: cairn_common::contract::AuthoredSearch,
+    ) -> DbResult<HashMap<String, StoredBody>> {
+        self.stored_documents_with_projection(keys, Some(query), Some(authored))
+    }
+
+    fn stored_documents_with_projection(
+        &self,
+        keys: &[String],
+        query: Option<&str>,
+        authored: Option<cairn_common::contract::AuthoredSearch>,
+    ) -> DbResult<HashMap<String, StoredBody>> {
         let searcher = self.reader.searcher();
-        let fields = self.query_fields(false);
+        let fields = self.filtered_query_fields(false, authored)?;
+        let snippet_field = self.snippet_field(authored)?;
         let terms = match query.map(str::trim).filter(|query| !query.is_empty()) {
             Some(query) => Some(self.terms_in(&searcher, query, &fields)?),
             None => None,
@@ -1489,17 +1808,17 @@ impl SearchIndex {
             .map(QueryTerms::live_words)
             .unwrap_or_default();
         let snippet_generator = match &terms {
-            Some(terms) => {
-                self.build_text_query(terms, &fields)
-                    .map(|(text_query, _, _)| {
-                        SnippetGenerator::create(&searcher, text_query.as_ref(), self.fields.body)
-                            .map(|mut generator| {
-                                generator.set_max_num_chars(150);
-                                generator
-                            })
-                    })
-                    .transpose()?
-            }
+            Some(terms) => self
+                .build_text_query(terms, &fields)
+                .map(|(text_query, _, _)| {
+                    SnippetGenerator::create(&searcher, text_query.as_ref(), snippet_field).map(
+                        |mut generator| {
+                            generator.set_max_num_chars(150);
+                            generator
+                        },
+                    )
+                })
+                .transpose()?,
             None => None,
         };
         let mut stored = HashMap::with_capacity(keys.len());
@@ -1520,9 +1839,13 @@ impl SearchIndex {
             };
             let doc = searcher.doc::<TantivyDocument>(address)?;
             let body = doc_text(&doc, self.fields.body)?;
+            let snippet_body = doc
+                .get_first(snippet_field)
+                .and_then(|value| value.as_str());
             let snippet = snippet_generator
                 .as_ref()
-                .map(|generator| snippet_text(generator, &doc, &body, &words));
+                .zip(snippet_body)
+                .map(|(generator, text)| snippet_text(generator, &doc, text, &words));
             stored.insert(key.clone(), StoredBody { body, snippet });
         }
         Ok(stored)
@@ -1892,6 +2215,11 @@ impl SearchIndex {
         doc.add_text(self.fields.role, document.role);
         doc.add_text(self.fields.title, document.title);
         doc.add_text(self.fields.body, document.body);
+        if let (Some(field), Some(text)) =
+            (self.fields.operator_authored, document.operator_authored)
+        {
+            doc.add_text(field, text);
+        }
         doc.add_i64(self.fields.created_at, document.created_at);
         doc
     }
@@ -1911,6 +2239,11 @@ impl SearchIndex {
             role: doc_text(doc, self.fields.role)?,
             title: doc_text(doc, self.fields.title)?,
             body: doc_text(doc, self.fields.body)?,
+            operator_authored: self
+                .fields
+                .operator_authored
+                .and_then(|field| doc_texts(doc, field).next()),
+            authored_event: None,
             created_at: doc_i64(doc, self.fields.created_at)?,
             turn_id: None,
             session_id: None,
@@ -1925,12 +2258,13 @@ impl SearchIndex {
         doc: &TantivyDocument,
         key: RankKey,
         snippet_generator: &SnippetGenerator,
+        snippet_field: Field,
         words: &[String],
     ) -> DbResult<SearchIndexHit> {
         let content_type: SearchContentType = doc_text(doc, self.fields.content_type)?
             .parse::<SearchContentType>()
             .map_err(DbError::Search)?;
-        let body = doc_text(doc, self.fields.body)?;
+        let body = doc_text(doc, snippet_field)?;
 
         Ok(SearchIndexHit {
             key: doc_text(doc, self.fields.source_key)?,
@@ -1987,6 +2321,8 @@ impl SearchIndex {
                     role: String::new(),
                     title: String::new(),
                     body: background_body.to_string(),
+                    operator_authored: None,
+                    authored_event: None,
                     created_at: 0,
                     turn_id: None,
                     session_id: None,
@@ -2011,6 +2347,8 @@ impl SearchIndex {
                     role: meta.role.clone(),
                     title: meta.title.clone(),
                     body,
+                    operator_authored: None,
+                    authored_event: None,
                     created_at: meta.created_at,
                     turn_id: None,
                     session_id: None,
@@ -2024,11 +2362,11 @@ impl SearchIndex {
             Ok(())
         })?;
         self.reader.reload()?;
-        documents::rewrite_all(&metadata, rows).await
+        documents::rewrite_all(&metadata, rows, self.metadata_version()).await
     }
 }
 
-fn search_schema() -> Schema {
+fn search_schema(with_operator_authored: bool) -> Schema {
     let mut builder = Schema::builder();
     let stored_string = STRING | STORED;
     // FAST so ranked key lists read a column instead of the document store.
@@ -2042,6 +2380,9 @@ fn search_schema() -> Schema {
     builder.add_text_field("role", stored_string);
     builder.add_text_field("title", TEXT | STORED);
     builder.add_text_field("body", TEXT | STORED);
+    if with_operator_authored {
+        builder.add_text_field("operator_authored", TEXT | STORED);
+    }
     builder.add_i64_field(
         "created_at",
         NumericOptions::default().set_stored().set_fast(),
@@ -2062,15 +2403,17 @@ fn search_fields(schema: &Schema) -> DbResult<SearchFields> {
         role: schema.get_field("role")?,
         title: schema.get_field("title")?,
         body: schema.get_field("body")?,
+        operator_authored: schema.get_field("operator_authored").ok(),
         created_at: schema.get_field("created_at")?,
     })
 }
 
 // Each source's SELECT, shared by the single-row drain (`source_query`) and the
-// rebuild (`rebuild_source_queries`) so the two cannot drift. Columns: 0 id,
+// rebuild (`REBUILD_SOURCES`) so the two cannot drift. Columns: 0 id,
 // 1 content type, 2 project, 3 issue, 4 job, 5 title, 6 body, 7 created_at;
-// events add 8 turn and 9 session; messages add 10 role, 11 thread, 12 the
-// recipient parties and 13 the sender party (`message_parties`).
+// messages reserve 8 and 9, then add 10 role, 11 thread, 12 the recipient
+// parties and 13 the sender party (`message_parties`). Events use the history
+// projection so authored evidence sees exactly the same reconstructed carrier.
 
 /// An issue's body is its description and a `labels:` line.
 macro_rules! issues_select {
@@ -2230,18 +2573,6 @@ fn source_query(source_table: &str) -> Option<&'static str> {
         "comments" => Some(concat!(comments_select!(), " WHERE c.id = ?1")),
         "artifacts" => Some(concat!(artifacts_select!(), " AND a.id = ?1")),
         "tenets" => Some(concat!(tenets_select!(), " WHERE t.id = ?1")),
-        // The two trailing columns place the event in its conversation
-        // (`row_to_search_document`).
-        "events" => Some(
-            "SELECT e.id, 'event', r.project_id, r.issue_id, r.job_id, e.event_type,
-                    json_extract(e.data, '$.content'),
-                    e.created_at, e.turn_id, e.session_id
-             FROM events e
-             JOIN runs r ON r.id = e.run_id
-             WHERE e.id = ?1
-               AND e.event_type IN ('assistant', 'text', 'tool_result', 'user')
-               AND json_extract(e.data, '$.content') IS NOT NULL",
-        ),
         "messages" => Some(concat!(messages_select!(), " WHERE m.id = ?1")),
         _ => None,
     }
@@ -2432,101 +2763,253 @@ async fn issue_project(db: &LocalDb, issue_id: &str) -> DbResult<Option<String>>
 
 /// Rebuild sources that are safe to read straight from SQL. Events are handled
 /// separately by `load_event_documents` so archived rows reconstruct first.
-fn rebuild_source_queries() -> [&'static str; 7] {
-    [
-        issues_select!(),
-        comments_select!(),
-        artifacts_select!(),
-        messages_select!(),
-        "SELECT CAST(id AS TEXT), 'post', COALESCE(project_id, ''), NULL, NULL,
-                COALESCE(title, 'Post'), content, created_at FROM posts",
-        "SELECT CAST(c.id AS TEXT), 'post_comment', COALESCE(p.project_id, ''), NULL, NULL,
-                'Post Comment', c.content, c.created_at
-         FROM post_comments c JOIN posts p ON p.id = c.post_id",
-        tenets_select!(),
-    ]
+#[derive(Clone, Copy)]
+struct RebuildSource {
+    table: &'static str,
+    bound: &'static str,
+    select: &'static str,
 }
 
-/// Build search documents for indexable events, reconstructing archived rows
-/// from git coordinates first so their text is indexed (not their stub). Loads
-/// all `assistant`/`user`/`tool_result` events (plus legacy `text`),
-/// reconstructs in one pass, then keeps
-/// those whose reconstructed `data` carries a `content` string — mirroring the
-/// live `json_extract(data,'$.content') IS NOT NULL` filter.
-///
-/// A run whose execution was archived out of the hot table
-/// (`history_pack::evict`) is read from its pack instead, and only from there:
-/// its hot rows may still be draining. An unreadable pack fails the load, so a
-/// rebuild errors before it deletes anything rather than dropping the
-/// archive's documents.
+const REBUILD_SOURCES: [RebuildSource; 7] = [
+    RebuildSource {
+        table: "issues",
+        bound: "WHERE i.rowid > ?1 AND i.rowid <= ?2",
+        select: issues_select!(),
+    },
+    RebuildSource {
+        table: "comments",
+        bound: "WHERE c.rowid > ?1 AND c.rowid <= ?2",
+        select: comments_select!(),
+    },
+    RebuildSource {
+        table: "artifacts",
+        bound: "AND a.rowid > ?1 AND a.rowid <= ?2",
+        select: artifacts_select!(),
+    },
+    RebuildSource {
+        table: "messages",
+        bound: "WHERE m.rowid > ?1 AND m.rowid <= ?2",
+        select: messages_select!(),
+    },
+    RebuildSource {
+        table: "posts",
+        bound: "WHERE posts.rowid > ?1 AND posts.rowid <= ?2",
+        select: "SELECT CAST(id AS TEXT), 'post', COALESCE(project_id, ''), NULL, NULL,
+                        COALESCE(title, 'Post'), content, created_at FROM posts",
+    },
+    RebuildSource {
+        table: "post_comments",
+        bound: "WHERE c.rowid > ?1 AND c.rowid <= ?2",
+        select: "SELECT CAST(c.id AS TEXT), 'post_comment', COALESCE(p.project_id, ''),
+                        NULL, NULL, 'Post Comment', c.content, c.created_at
+                 FROM post_comments c JOIN posts p ON p.id = c.post_id",
+    },
+    RebuildSource {
+        table: "tenets",
+        bound: "WHERE t.rowid > ?1 AND t.rowid <= ?2",
+        select: tenets_select!(),
+    },
+];
+
+/// Collect the bounded producer for rebuilds that still take a snapshot.
 async fn load_event_documents(db: &LocalDb) -> DbResult<Vec<SearchDocument>> {
-    use crate::models::Event;
-
-    // Project EVENT_COLUMNS in a subquery so `e.*` stays unambiguous against the
-    // joined `runs` row (both tables have an `id`), while preserving the exact
-    // column order `event_from_row` expects.
-    let columns = crate::storage::events::columns::EVENT_COLUMNS;
-    let archived = crate::storage::events::history::archived_run_sql(db, "events.run_id");
-    let sql = format!(
-        "SELECT e.*, r.project_id, r.issue_id, r.job_id
-         FROM (SELECT {columns} FROM events
-               WHERE event_type IN ('assistant', 'text', 'tool_result', 'user')
-                 AND NOT {archived}) e
-         JOIN runs r ON r.id = e.run_id"
-    );
-
-    type EventRow = (Event, Option<String>, Option<String>, Option<String>);
-    let rows: Vec<EventRow> = db
-        .read(move |conn| {
-            Box::pin(async move {
-                let mut out: Vec<EventRow> = Vec::new();
-                let mut rows = conn.query(&sql, ()).await?;
-                while let Some(row) = rows.next().await? {
-                    let event = crate::storage::events::columns::event_from_row(&row)?;
-                    // r.project_id/issue_id/job_id ride just past EVENT_COLUMNS;
-                    // key off EVENT_COLUMN_COUNT so adding an event column shifts
-                    // them in lockstep instead of silently reading the wrong slot.
-                    let project_id =
-                        row.opt_text(crate::storage::events::columns::EVENT_COLUMN_COUNT)?;
-                    let issue_id =
-                        row.opt_text(crate::storage::events::columns::EVENT_COLUMN_COUNT + 1)?;
-                    let job_id =
-                        row.opt_text(crate::storage::events::columns::EVENT_COLUMN_COUNT + 2)?;
-                    out.push((event, project_id, issue_id, job_id));
-                }
-                Ok(out)
-            })
-        })
-        .await?;
-
-    // (project_id, issue_id, job_id) carried alongside each event across
-    // reconstruction so the documents can be rebuilt afterwards.
-    type EventMeta = (Option<String>, Option<String>, Option<String>);
-    let (events, meta): (Vec<Event>, Vec<EventMeta>) = rows
-        .into_iter()
-        .map(|(event, project_id, issue_id, job_id)| (event, (project_id, issue_id, job_id)))
-        .unzip();
-    let events = super::reconstruct_events(db, events).await;
-
     let mut documents = Vec::new();
-    for (event, (project_id, issue_id, job_id)) in events.into_iter().zip(meta) {
-        if let Some(document) = event_search_document(event, project_id, issue_id, job_id) {
-            documents.push(document);
+    let mut packed = Vec::new();
+    visit_event_documents(db, |page, is_packed| {
+        if is_packed {
+            packed.extend(page);
+        } else {
+            documents.extend(page);
         }
-    }
-    documents.extend(load_packed_event_documents(db).await?);
+        Box::pin(std::future::ready(Ok(())))
+    })
+    .await?;
+    // An execution can finish eviction between the hot and packed reads.
+    let packed_ids: HashSet<_> = packed.iter().map(|doc| doc.source_id.as_str()).collect();
+    documents.retain(|doc| !packed_ids.contains(doc.source_id.as_str()));
+    documents.extend(packed);
     Ok(documents)
 }
 
-/// Search documents for the events of every archived run, read from their
-/// packs through the history seam (so a quarantined row is withheld here as on
-/// any read). The run's project, issue and job come from its hot `runs` row,
-/// as for a hot event.
-async fn load_packed_event_documents(db: &LocalDb) -> DbResult<Vec<SearchDocument>> {
+type EventPageFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = DbResult<()>> + Send + 'a>>;
+
+/// Emit projected events in bounded pages. Hot reads end before reconstruction
+/// and before calling the visitor. Packed pages come last; their documents
+/// replace any hot document with the same key. Read and visitor failures abort
+/// the load, so callers must not publish a partially visited generation.
+async fn visit_event_documents<'a>(
+    db: &LocalDb,
+    mut visit: impl FnMut(Vec<SearchDocument>, bool) -> EventPageFuture<'a> + Send,
+) -> DbResult<()> {
+    use super::RECONSTRUCT_BATCH_ROWS;
+    use crate::storage::events::columns::EVENT_COLUMNS;
+
+    let high_water = db
+        .query_opt_i64(
+            "SELECT rowid FROM events WHERE rowid <= ?1 ORDER BY rowid DESC LIMIT 1",
+            (i64::MAX,),
+        )
+        .await?;
+    let deliveries = operator_deliveries::search_deliveries(db, None).await?;
+    if let Some(high_water) = high_water {
+        let archived = crate::storage::events::history::archived_run_sql(db, "events.run_id");
+        // Keep EVENT_COLUMNS unambiguous against the joined run. The ordinary
+        // scan uses the rowid range: the type/run index cannot serve rowid
+        // order and would sort the remaining matching suffix on every page.
+        let sql = |from: &str, filter: &str| {
+            format!(
+                "SELECT e.*, r.project_id, r.issue_id, r.job_id
+                 FROM (SELECT {EVENT_COLUMNS}, rowid AS event_rowid FROM {from}
+                       WHERE {filter} AND NOT {archived}) e
+                 CROSS JOIN runs r ON r.id = e.run_id
+                 ORDER BY e.event_rowid LIMIT {RECONSTRUCT_BATCH_ROWS}"
+            )
+        };
+        let ordinary = sql(
+            "events NOT INDEXED",
+            "event_type = ?1 AND rowid > ?2 AND rowid <= ?3",
+        );
+        // Cap the candidate range too. A rare or absent event type must not
+        // hold a read open while its filter walks the entire history.
+        let mut after = i64::MIN;
+        let window = format!(
+            "SELECT MAX(rowid) FROM (
+                 SELECT rowid FROM events WHERE rowid > ?1 AND rowid <= ?2
+                 ORDER BY rowid LIMIT {}
+             )",
+            16 * RECONSTRUCT_BATCH_ROWS
+        );
+        while let Some(end) = db
+            .query_one(&window, (after, high_water), |row| row.opt_i64(0))
+            .await?
+        {
+            for event_type in INDEXED_EVENT_TYPES {
+                visit_hot_event_pages(
+                    db,
+                    &ordinary,
+                    event_type,
+                    (after, end),
+                    &deliveries,
+                    &mut visit,
+                )
+                .await?;
+            }
+            if end == high_water {
+                break;
+            }
+            after = end;
+        }
+
+        // The wake arm looks up only ledger event IDs. The unary + keeps the
+        // type and rowid predicates from displacing the primary-key lookups.
+        let wake = sql(
+            "events",
+            &format!(
+                "id IN (SELECT value FROM json_each(?1))
+                 AND +event_type = '{VISIBLE_ATTENTION_CARRIER}'
+                 AND +rowid > ?2 AND +rowid <= ?3"
+            ),
+        );
+        let mut carrier_ids = deliveries.keys();
+        loop {
+            let ids: Vec<_> = carrier_ids.by_ref().take(RECONSTRUCT_BATCH_ROWS).collect();
+            if ids.is_empty() {
+                break;
+            }
+            let ids =
+                serde_json::to_string(&ids).map_err(|error| DbError::Search(error.to_string()))?;
+            visit_hot_event_pages(
+                db,
+                &wake,
+                &ids,
+                (i64::MIN, high_water),
+                &deliveries,
+                &mut visit,
+            )
+            .await?;
+        }
+    }
+    visit_packed_event_documents(db, &deliveries, &mut visit).await
+}
+
+async fn visit_hot_event_pages<'a>(
+    db: &LocalDb,
+    sql: &str,
+    selection: &str,
+    (mut after, high_water): (i64, i64),
+    deliveries: &HashMap<String, Vec<OperatorDelivery>>,
+    visit: &mut (impl FnMut(Vec<SearchDocument>, bool) -> EventPageFuture<'a> + Send),
+) -> DbResult<()> {
+    use super::RECONSTRUCT_BATCH_BYTES;
+    use crate::storage::events::columns::{event_from_row, EVENT_COLUMN_COUNT};
+
+    while after < high_water {
+        let sql = sql.to_owned();
+        let selection = selection.to_owned();
+        let (events, meta, last) = db
+            .read(move |conn| {
+                Box::pin(async move {
+                    let mut rows = conn
+                        .query(&sql, (selection.as_str(), after, high_water))
+                        .await?;
+                    let mut events = Vec::new();
+                    let mut meta = Vec::new();
+                    let mut bytes = 0;
+                    let mut last = None;
+                    while let Some(row) = rows.next().await? {
+                        let event = event_from_row(&row)?;
+                        bytes += event.data.len() + event.data_blob.as_ref().map_or(0, Vec::len);
+                        last = Some(row.i64(EVENT_COLUMN_COUNT)?);
+                        meta.push((
+                            row.opt_text(EVENT_COLUMN_COUNT + 1)?,
+                            row.opt_text(EVENT_COLUMN_COUNT + 2)?,
+                            row.opt_text(EVENT_COLUMN_COUNT + 3)?,
+                        ));
+                        events.push(event);
+                        if bytes >= RECONSTRUCT_BATCH_BYTES {
+                            break;
+                        }
+                    }
+                    Ok((events, meta, last))
+                })
+            })
+            .await?;
+        let Some(last) = last else {
+            break;
+        };
+        after = last;
+        let events = super::reconstruct_events(db, events).await;
+        let documents: Vec<_> = events
+            .into_iter()
+            .zip(meta)
+            .filter_map(|(event, (project_id, issue_id, job_id))| {
+                let ledger = deliveries
+                    .get(&event.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                event_search_document(event, project_id, issue_id, job_id, ledger)
+            })
+            .collect();
+        if !documents.is_empty() {
+            visit(documents, false).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Walk evicted runs through the history reader, including its quarantine gate.
+/// Keep at most one opened archive scope and one event page at a time.
+async fn visit_packed_event_documents<'a>(
+    db: &LocalDb,
+    deliveries: &HashMap<String, Vec<OperatorDelivery>>,
+    visit: &mut (impl FnMut(Vec<SearchDocument>, bool) -> EventPageFuture<'a> + Send),
+) -> DbResult<()> {
+    use super::RECONSTRUCT_BATCH_ROWS;
     use crate::storage::events::history::{EventFilter, HistoryReader};
 
     if !db.has_history_catalog() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     type ArchivedRun = (
         String,
@@ -2556,32 +3039,52 @@ async fn load_packed_event_documents(db: &LocalDb) -> DbResult<Vec<SearchDocumen
         )
         .await?;
 
-    let mut documents = Vec::new();
     for scope in runs.chunk_by(|a, b| a.0 == b.0) {
-        // One reader per scope, so the load holds one opened pack at a time.
         let mut reader = HistoryReader::new(db);
         let run_ids: Vec<String> = scope.iter().map(|run| run.1.clone()).collect();
         reader.prime_runs(&run_ids).await?;
         for (_, run_id, project_id, issue_id, job_id) in scope {
-            let page = reader
-                .run_events(run_id, EventFilter::types(&INDEXED_EVENT_TYPES))
-                .await?;
-            documents.extend(page.rows.into_iter().filter_map(|row| {
-                INDEXED_EVENT_TYPES
-                    .contains(&row.event.event_type.as_str())
-                    .then(|| {
+            let mut after = i64::MIN;
+            loop {
+                let page = reader
+                    .run_events_page(
+                        run_id,
+                        after,
+                        RECONSTRUCT_BATCH_ROWS,
+                        EventFilter::types(&CARRIER_EVENT_TYPES),
+                    )
+                    .await?;
+                let next = page
+                    .last_rowid
+                    .filter(|_| page.fetched == RECONSTRUCT_BATCH_ROWS);
+                let documents: Vec<_> = page
+                    .rows
+                    .into_iter()
+                    .filter_map(|row| {
+                        let ledger = deliveries
+                            .get(&row.event.id)
+                            .map(Vec::as_slice)
+                            .unwrap_or_default();
                         event_search_document(
                             row.event,
                             project_id.clone(),
                             issue_id.clone(),
                             job_id.clone(),
+                            ledger,
                         )
                     })
-                    .flatten()
-            }));
+                    .collect();
+                if !documents.is_empty() {
+                    visit(documents, true).await?;
+                }
+                let Some(last) = next else {
+                    break;
+                };
+                after = last;
+            }
         }
     }
-    Ok(documents)
+    Ok(())
 }
 
 /// Build the search document for a (reconstructed) event row: `None` when the
@@ -2591,17 +3094,29 @@ fn event_search_document(
     project_id: Option<String>,
     issue_id: Option<String>,
     job_id: Option<String>,
+    deliveries: &[OperatorDelivery],
 ) -> Option<SearchDocument> {
     let project_id = project_id?;
-    let body = serde_json::from_str::<JsonValue>(&event.data)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("content")
-                .and_then(|content| content.as_str())
-                .map(str::to_string)
-        })?;
-    let role = derive_role(&SearchContentType::Event, &event.event_type);
+    let ordinary = INDEXED_EVENT_TYPES.contains(&event.event_type.as_str());
+    if !ordinary && deliveries.is_empty() {
+        return None;
+    }
+    let data: JsonValue = serde_json::from_str(&event.data).ok()?;
+    let content = data.get("content")?.as_str()?;
+    let operator_authored =
+        operator_deliveries::authored_event_text(&event, job_id.as_deref(), &data, deliveries);
+    let (title, body) = if ordinary {
+        (event.event_type, normalize_search_body(content))
+    } else {
+        // This carrier had no ordinary chat document. Do not index the wake's
+        // title or its combined body in the ordinary lexical fields.
+        operator_authored.as_ref()?;
+        (String::new(), String::new())
+    };
+    let role = derive_role(&SearchContentType::Event, &title);
+    let authored_event = operator_authored
+        .as_ref()
+        .map(|_| (event.run_id.clone(), event.sequence));
     Some(SearchDocument {
         source_id: event.id,
         content_type: SearchContentType::Event,
@@ -2610,8 +3125,10 @@ fn event_search_document(
         job_id,
         thread_id: None,
         role,
-        title: event.event_type,
-        body: normalize_search_body(&body),
+        title,
+        body,
+        operator_authored,
+        authored_event,
         created_at: epoch_seconds(event.created_at),
         turn_id: event.turn_id,
         session_id: event.session_id,
@@ -2621,12 +3138,11 @@ fn event_search_document(
     })
 }
 
-/// Load and reconstruct a single event row for incremental indexing of an
-/// archived event (see `apply_pending`). Mirrors `load_event_documents`,
-/// scoped to one id.
-async fn load_archived_event_document(
+/// Load a single hot event row, reconstructing it first if it is a storage stub.
+async fn load_event_document(
     db: &LocalDb,
     event_id: &str,
+    reconstruct: bool,
 ) -> DbResult<Option<SearchDocument>> {
     use crate::models::Event;
 
@@ -2634,7 +3150,8 @@ async fn load_archived_event_document(
     let sql = format!(
         "SELECT e.*, r.project_id, r.issue_id, r.job_id
          FROM (SELECT {columns} FROM events
-               WHERE id = ?1 AND event_type IN ('assistant', 'text', 'tool_result', 'user')) e
+               WHERE id = ?1 AND event_type IN
+                 ('assistant', 'text', 'tool_result', 'user', '{VISIBLE_ATTENTION_CARRIER}')) e
          JOIN runs r ON r.id = e.run_id"
     );
 
@@ -2661,54 +3178,139 @@ async fn load_archived_event_document(
     let Some((event, project_id, issue_id, job_id)) = row else {
         return Ok(None);
     };
-    let Some(event) = super::reconstruct_events(db, vec![event]).await.pop() else {
-        return Ok(None);
+    let event = if reconstruct {
+        let Some(event) = super::reconstruct_events(db, vec![event]).await.pop() else {
+            return Ok(None);
+        };
+        event
+    } else {
+        event
     };
-    Ok(event_search_document(event, project_id, issue_id, job_id))
+    let ledger = if matches!(
+        event.event_type.as_str(),
+        "user" | VISIBLE_ATTENTION_CARRIER
+    ) {
+        operator_deliveries::search_deliveries(db, Some(event_id))
+            .await?
+            .remove(event_id)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Ok(event_search_document(
+        event, project_id, issue_id, job_id, &ledger,
+    ))
 }
 
-async fn load_rebuild_snapshot(db: &LocalDb) -> DbResult<SearchRebuildSnapshot> {
-    db.read(|conn| {
-        Box::pin(async move {
-            let mut documents = Vec::new();
-            // Posts are private-lineage sources, not team replica tables.
-            // Missing shared tables still fail; only these deliberate absences
-            // are skipped.
-            let mut private_sources = std::collections::HashSet::new();
-            let mut schema = conn.query(
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('posts', 'post_comments')", ()
-            ).await?;
-            while let Some(row) = schema.next().await? {
-                private_sources.insert(row.text(0)?);
-            }
-            for (source, sql) in ["issues", "comments", "artifacts", "messages", "posts", "post_comments", "tenets"]
-                .into_iter().zip(rebuild_source_queries()) {
-                if matches!(source, "posts" | "post_comments") && !private_sources.contains(source) {
-                    continue;
-                }
-                let mut rows = conn.query(sql, ()).await?;
-                while let Some(row) = rows.next().await? {
-                    if let Some(document) = row_to_search_document(&row)? {
-                        documents.push(document);
-                    }
-                }
-            }
+/// Ledger changes also reach carriers that have left the hot event table.
+async fn load_carrier_document(
+    db: &LocalDb,
+    run_id: &str,
+    event_id: &str,
+) -> DbResult<Option<SearchDocument>> {
+    use crate::storage::events::history::HistoryReader;
 
-            let mut pending_outbox_ids = Vec::new();
-            let mut rows = conn
-                .query("SELECT id FROM search_outbox WHERE status = 'pending'", ())
+    let Some((project_id, issue_id, job_id)) = db
+        .query_opt(
+            "SELECT project_id, issue_id, job_id FROM runs WHERE id = ?1",
+            (run_id.to_owned(),),
+            |row| Ok((row.opt_text(0)?, row.opt_text(1)?, row.opt_text(2)?)),
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let Some(row) = HistoryReader::new(db)
+        .run_events_by_id(run_id, &[event_id.to_owned()])
+        .await?
+        .pop()
+    else {
+        return Ok(None);
+    };
+    let ledger = operator_deliveries::search_deliveries(db, Some(event_id))
+        .await?
+        .remove(event_id)
+        .unwrap_or_default();
+    Ok(event_search_document(
+        row.event, project_id, issue_id, job_id, &ledger,
+    ))
+}
+
+async fn visit_rebuild_sources<'a>(
+    db: &LocalDb,
+    mut visit: impl FnMut(Vec<SearchDocument>) -> RebuildVisit<'a> + Send,
+) -> DbResult<()> {
+    for source in REBUILD_SOURCES {
+        // Posts live in the private lineage, not in every team replica.
+        if matches!(source.table, "posts" | "post_comments")
+            && db
+                .query_opt_i64(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    (source.table,),
+                )
+                .await?
+                .is_none()
+        {
+            continue;
+        }
+        let Some(high_water) = db
+            .query_opt_i64(
+                format!(
+                    "SELECT rowid FROM {} WHERE rowid <= ?1 ORDER BY rowid DESC LIMIT 1",
+                    source.table
+                ),
+                (i64::MAX,),
+            )
+            .await?
+        else {
+            continue;
+        };
+        let bounds = format!(
+            "SELECT MAX(rowid) FROM (SELECT rowid FROM {}
+             WHERE rowid > ?1 AND rowid <= ?2 ORDER BY rowid LIMIT 512)",
+            source.table,
+        );
+        let select = format!("{} {}", source.select, source.bound);
+        let mut after = i64::MIN;
+        while after < high_water {
+            let Some(end) = db
+                .query_opt(&bounds, (after, high_water), |row| row.opt_i64(0))
+                .await?
+                .flatten()
+            else {
+                break;
+            };
+            let batch = db
+                .query_all(&select, (after, end), row_to_search_document)
                 .await?;
-            while let Some(row) = rows.next().await? {
-                pending_outbox_ids.push(row.text(0)?);
-            }
+            visit(batch.into_iter().flatten().collect()).await?;
+            after = end;
+        }
+    }
+    Ok(())
+}
 
-            Ok(SearchRebuildSnapshot {
-                documents,
-                pending_outbox_ids,
-            })
-        })
+type RebuildVisit<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = DbResult<()>> + Send + 'a>>;
+
+async fn load_rebuild_snapshot(db: &LocalDb) -> DbResult<SearchRebuildSnapshot> {
+    let pending_outbox_ids = db
+        .query_all(
+            "SELECT id FROM search_outbox WHERE status = 'pending'",
+            (),
+            |row| row.text(0),
+        )
+        .await?;
+    let mut documents = Vec::new();
+    visit_rebuild_sources(db, |batch| {
+        documents.extend(batch);
+        Box::pin(async { Ok(()) })
     })
-    .await
+    .await?;
+    Ok(SearchRebuildSnapshot {
+        documents,
+        pending_outbox_ids,
+    })
 }
 
 fn row_to_search_document(row: &turso::Row) -> DbResult<Option<SearchDocument>> {
@@ -2725,12 +3327,6 @@ fn row_to_search_document(row: &turso::Row) -> DbResult<Option<SearchDocument>> 
         .map_err(DbError::Search)?;
     let title = row.text(5)?;
     let mut role = derive_role(&content_type, &title);
-    // Only the event source query selects the turn and session.
-    let (turn_id, session_id) = if content_type == SearchContentType::Event {
-        (row.opt_text(8)?, row.opt_text(9)?)
-    } else {
-        (None, None)
-    };
     let mut thread_id = None;
     let mut parties = MessageParties::default();
     if content_type == SearchContentType::Message {
@@ -2739,8 +3335,8 @@ fn row_to_search_document(row: &turso::Row) -> DbResult<Option<SearchDocument>> 
         parties = message_parties(row.opt_text(12)?.as_deref(), row.opt_text(13)?.as_deref());
     }
     let mut document = SearchDocument {
-        turn_id,
-        session_id,
+        turn_id: None,
+        session_id: None,
         source_id: row.text(0)?,
         content_type,
         project_id,
@@ -2750,6 +3346,8 @@ fn row_to_search_document(row: &turso::Row) -> DbResult<Option<SearchDocument>> 
         role,
         title,
         body: normalize_search_body(&body),
+        operator_authored: None,
+        authored_event: None,
         created_at: epoch_seconds(row.i64(7)?),
         party_threads: Vec::new(),
         party_issues: Vec::new(),
@@ -2987,6 +3585,8 @@ fn thread_row_document(
         role: String::new(),
         title: row.table,
         body: row.body,
+        operator_authored: None,
+        authored_event: None,
         created_at: row.created_at.map_or(now, epoch_seconds),
         turn_id: None,
         session_id: None,
@@ -3158,7 +3758,7 @@ mod tests {
     fn read_tool_results_are_not_content_indexed() {
         // A reconstructed gitcoord/hybrid read carries its rendered bytes under
         // `toolResult`, never `content`; the event search body is extracted from
-        // `$.content` only (`event_search_document` / `rebuild_source_queries`),
+        // `$.content` only (`event_search_document`),
         // so a read is never indexed by search. This is the invariant that keeps
         // the startup search refresh non-corrupting even though it reconstructs
         // archived reads before the mcp render seam is registered: whether the
@@ -3177,7 +3777,7 @@ mod tests {
             None,
             None,
         );
-        assert!(event_search_document(event, Some("proj".to_string()), None, None).is_none());
+        assert!(event_search_document(event, Some("proj".to_string()), None, None, &[]).is_none());
     }
 
     /// Search through an execution archived out of the hot table.
@@ -3240,6 +3840,133 @@ mod tests {
             db.query_one("SELECT COUNT(*) FROM events", (), |row| row.i64(0))
                 .await
                 .unwrap()
+        }
+
+        #[tokio::test]
+        async fn event_pages_emit_packed_override_after_eviction_during_visit() {
+            let fixture = packed("search-handoff").await;
+            let db = &fixture.db;
+            let event_id = &fixture.events.plain;
+            let mut seen = Vec::new();
+            visit_event_documents(db, |page, is_packed| {
+                let contains_event = page.iter().any(|doc| &doc.source_id == event_id);
+                if contains_event {
+                    seen.push(is_packed);
+                }
+                Box::pin(async move {
+                    if contains_event && !is_packed {
+                        // The producer must have released its hot read before
+                        // it hands off a page, making this eviction possible.
+                        archive_for_test(db).await;
+                    }
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+            assert_eq!(seen, [false, true]);
+            assert_eq!(hot_events(db).await, 0);
+        }
+
+        #[tokio::test]
+        async fn authored_projection_survives_packing_and_ledger_withdrawal() {
+            use crate::operator_deliveries::{AnnotationCommentRange, OperatorSource};
+
+            let db_dir = tempfile::tempdir().unwrap();
+            let index_dir = tempfile::tempdir().unwrap();
+            let db = LocalDb::open_migrated_for_test(db_dir.path().join("search.db"))
+                .await
+                .unwrap();
+            let events = seed_fixture_execution(&db, "authored-packed").await;
+            let quote = "> amphibian outsidevoice\n\n";
+            let comment = "amphibian été";
+            let source = OperatorSource {
+                text: "froglight".into(),
+                generated: format!("{quote}{comment}"),
+                attachment_uris: Vec::new(),
+                comment_ranges: Some(vec![AnnotationCommentRange {
+                    start: quote.len(),
+                    end: quote.len() + comment.len(),
+                }]),
+            };
+            let content = source.compose();
+            let data = serde_json::json!({ "eventType": "user", "content": content });
+            db.execute(
+                "UPDATE events SET event_type = 'user', data = ?2 WHERE id = ?1",
+                (events.plain.clone(), data.to_string()),
+            )
+            .await
+            .unwrap();
+            let index = SearchIndex::open_or_create(index_dir.path()).unwrap();
+            index.rebuild(&db).await.unwrap();
+            let authored = SearchFilters {
+                authored: Some(cairn_common::contract::AuthoredSearch::Operator),
+                ..Default::default()
+            };
+            let expected = std::slice::from_ref(&events.plain);
+            let ordinary_ids = || {
+                index
+                    .search("outsidevoice", None)
+                    .unwrap()
+                    .into_iter()
+                    .map(|hit| hit.id)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(ordinary_ids().as_slice(), expected);
+            assert!(index
+                .search("amphibian", Some(authored.clone()))
+                .unwrap()
+                .is_empty());
+
+            db.execute(
+                "INSERT INTO operator_deliveries
+                 (id, job_id, source_payload, author_provenance, event_id, item_ordinal,
+                  run_id, session_id, turn_id, delivery_order, created_at)
+                 SELECT 'authored-ledger', r.job_id, ?2, ?3, e.id, 0,
+                        e.run_id, e.session_id, e.turn_id, 1, e.created_at
+                   FROM events e JOIN runs r ON r.id = e.run_id WHERE e.id = ?1",
+                (
+                    events.plain.clone(),
+                    serde_json::to_string(&source).unwrap(),
+                    r#"{"kind":"operator","principal":{"kind":"machine","device_id":"fixture"}}"#,
+                ),
+            )
+            .await
+            .unwrap();
+            index.apply_pending(&db).await.unwrap();
+            let verify_authored = || {
+                let hits = index.search("amphibian", Some(authored.clone())).unwrap();
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].id, events.plain);
+                assert!(hits[0].snippet.contains("<mark>amphibian</mark> été"));
+                assert!(!hits[0].snippet.contains("outsidevoice"));
+                assert!(index
+                    .search("outsidevoice", Some(authored.clone()))
+                    .unwrap()
+                    .is_empty());
+            };
+            verify_authored();
+
+            resolve_fixture_issue(&db, 1).await;
+            publish_for_test(&db, "exec-1").await;
+            archive_for_test(&db).await;
+            assert_eq!(hot_events(&db).await, 0);
+            index.rebuild(&db).await.unwrap();
+            verify_authored();
+            assert_eq!(ordinary_ids().as_slice(), expected);
+
+            db.execute(
+                "DELETE FROM operator_deliveries WHERE id = 'authored-ledger'",
+                (),
+            )
+            .await
+            .unwrap();
+            index.apply_pending(&db).await.unwrap();
+            assert!(index
+                .search("amphibian", Some(authored.clone()))
+                .unwrap()
+                .is_empty());
+            assert_eq!(ordinary_ids().as_slice(), expected);
         }
 
         #[tokio::test]
@@ -3571,6 +4298,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn serving_predecessor_keeps_search_live_and_replays_acknowledged_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_migrated_for_test(dir.path().join("cairn.db"))
+            .await
+            .unwrap();
+        let old = dir.path().join("cairn.search");
+        std::fs::create_dir(&old).unwrap();
+        Index::create_in_dir(&old, search_schema(false)).unwrap();
+        // Model the companion file already initialized on a previous boot.
+        let metadata = PathBuf::from(format!("{}.db", old.display()));
+        std::fs::File::create(metadata).unwrap();
+        let serving = SearchIndex::open_for_serving(&old).unwrap();
+        assert!(serving.needs_schema_upgrade());
+        assert!(!serving.needs_rebuild());
+        assert!(serving
+            .query_terms_for_filters(
+                "probe",
+                &SearchFilters {
+                    authored: Some(cairn_common::contract::AuthoredSearch::Operator),
+                    ..SearchFilters::default()
+                }
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("pending search index upgrade"));
+        db.execute_script(
+            "INSERT INTO workspaces (id,name,created_at,updated_at) VALUES ('w','W',1,1);
+             INSERT INTO projects (id,workspace_id,name,key,repo_path,created_at,updated_at)
+               VALUES ('p','w','P','prj','/tmp/p',1,1);
+             INSERT INTO issues (id,project_id,number,title,status,attention,created_at,updated_at)
+               VALUES ('i','p',1,'Predecessor probe','active','none',1,1);",
+        )
+        .await
+        .unwrap();
+        serving.rebuild(&db).await.unwrap();
+        drop(serving);
+        let serving = SearchIndex::open_for_serving(&old).unwrap();
+        serving.prepare().await.unwrap();
+        assert!(
+            !serving.needs_rebuild(),
+            "boot must not rebuild a complete predecessor"
+        );
+        assert!(serving
+            .metadata_db()
+            .await
+            .unwrap()
+            .query_opt_i64(
+                "SELECT 1 FROM sqlite_schema WHERE name = 'search_documents_authored_uri'",
+                (),
+            )
+            .await
+            .unwrap()
+            .is_none());
+        let shadow = Arc::new(SearchIndex::open_for_serving(dir.path().join("shadow")).unwrap());
+        serving.start_upgrade_capture().await;
+        shadow.rebuild_shadow(&db).await.unwrap();
+        db.execute(
+            "UPDATE issues SET title = 'Cutover probe' WHERE id = 'i'",
+            (),
+        )
+        .await
+        .unwrap();
+        serving.apply_pending(&db).await.unwrap();
+        assert_eq!(serving.search("cutover", None).unwrap().len(), 1);
+        assert!(shadow.search("cutover", None).unwrap().is_empty());
+        let changes = serving.take_upgrade_changes(true).await;
+        shadow
+            .replay_upgrade_changes(&db, &["p".into()], changes)
+            .await
+            .unwrap();
+        assert_eq!(shadow.search("cutover", None).unwrap().len(), 1);
+        assert!(shadow.search("predecessor", None).unwrap().is_empty());
+        shadow.validate_upgrade().await.unwrap();
+        assert!(SearchIndex::open_for_serving(&old)
+            .unwrap()
+            .needs_schema_upgrade());
+    }
+
+    #[test]
+    fn serving_open_marks_unusable_caches_for_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["corrupt", "foreign", "missing-metadata"] {
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            match name {
+                "corrupt" => std::fs::write(path.join("meta.json"), b"{").unwrap(),
+                "foreign" => {
+                    Index::create_in_dir(&path, Schema::builder().build()).unwrap();
+                }
+                _ => {
+                    Index::create_in_dir(&path, search_schema(false)).unwrap();
+                }
+            }
+            let index = SearchIndex::open_for_serving(path).unwrap();
+            assert!(index.needs_rebuild(), "{name}");
+            assert!(!index.needs_schema_upgrade(), "{name}");
+            assert!(index.search("sentinel", None).unwrap().is_empty(), "{name}");
+        }
+    }
+
+    #[tokio::test]
     async fn the_writer_opens_on_the_first_write_not_on_open() {
         let db_dir = tempfile::tempdir().unwrap();
         let index_dir = tempfile::tempdir().unwrap();
@@ -3627,6 +4455,7 @@ mod tests {
             title: "kestrel".to_string(),
             uri_base: "project".to_string(),
             uri_tail: "/1".to_string(),
+            authored_uri_tail: None,
             created_at: 1,
             parties: Vec::new(),
         };

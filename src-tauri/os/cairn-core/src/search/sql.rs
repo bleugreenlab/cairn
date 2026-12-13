@@ -24,6 +24,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use cairn_common::contract::AuthoredSearch;
 use cairn_common::query::QueryParam;
 use cairn_db::turso::Value;
 
@@ -726,7 +727,13 @@ fn check_limit(tokens: &[Token]) -> Result<(), String> {
 }
 
 /// The scoped views, the live names they join, and each `hits()` CTE.
-fn view_ctes(scope: &Scope, names: &Names, grant: &SearchGrant, hits: &[String]) -> String {
+fn view_ctes(
+    scope: &Scope,
+    names: &Names,
+    grant: &SearchGrant,
+    hits: &[String],
+    hit_queries: &[SnippetQuery<'_>],
+) -> String {
     let json = |map: &HashMap<String, String>| {
         let ordered: BTreeMap<&String, &String> = map.iter().collect();
         serde_json::to_string(&ordered).unwrap_or_else(|_| "{}".to_string())
@@ -734,12 +741,36 @@ fn view_ctes(scope: &Scope, names: &Names, grant: &SearchGrant, hits: &[String])
     let scope_predicate = scope.sql_predicate("d");
     let project = "CASE WHEN d.project_id = '' THEN NULL ELSE n.p ->> d.project_id END";
     let thread = "n.t ->> d.thread_id";
-    let uri = format!(
-        "CASE d.uri_base WHEN 'absolute' THEN d.uri_tail \
-         WHEN 'thread' THEN 'cairn://p/' || ({project}) || '/' || ({thread}) || d.uri_tail \
-         ELSE 'cairn://p/' || ({project}) || d.uri_tail END"
-    );
+    let uri = |tail: &str| {
+        format!(
+            "CASE d.uri_base WHEN 'absolute' THEN {tail} \
+             WHEN 'thread' THEN 'cairn://p/' || ({project}) || '/' || ({thread}) || ({tail}) \
+             ELSE 'cairn://p/' || ({project}) || ({tail}) END"
+        )
+    };
     let excludes_rows = grant.excludes(grant::THREAD_ROW_KIND);
+    // Title-less chat documents carry only authored text. An ordinary scan
+    // must not discover them, but documents can still be joined to a
+    // verified hit from this statement.
+    let authored_keys = hit_queries
+        .iter()
+        .enumerate()
+        .filter(|(_, query)| query.authored.is_some())
+        .map(|(index, _)| format!("SELECT key FROM __hits_{}", index + 1))
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    let (authored_exception, document_uri) = if authored_keys.is_empty() {
+        (String::new(), uri("d.uri_tail"))
+    } else {
+        let matched = format!("d.key IN ({authored_keys})");
+        (
+            format!(" OR {matched}"),
+            uri(&format!(
+                "CASE WHEN d.authored_uri_tail IS NOT NULL AND {matched} \
+                 THEN d.authored_uri_tail ELSE d.uri_tail END"
+            )),
+        )
+    };
     let mut ctes = vec![
         format!(
             "__names(p, t) AS (SELECT {}, {})",
@@ -755,10 +786,11 @@ fn view_ctes(scope: &Scope, names: &Names, grant: &SearchGrant, hits: &[String])
             ))
         ),
         format!(
-            "documents AS (SELECT d.key AS key, {uri} AS uri, d.kind AS kind, {project} AS project, \
+            "documents AS (SELECT d.key AS key, {document_uri} AS uri, d.kind AS kind, {project} AS project, \
              d.issue AS issue, d.node AS node, d.turn AS turn, {thread} AS thread, d.role AS role, \
              d.title AS title, char(57344) || 'b:' || d.key AS body, d.created_at AS created_at \
-             FROM search_documents d, __names n WHERE {scope_predicate}{})",
+             FROM search_documents d, __names n WHERE {scope_predicate}{} \
+             AND (d.kind <> 'chat_turn' OR d.title <> ''{authored_exception}))",
             if excludes_rows {
                 " AND d.kind <> 'thread_row'"
             } else {
@@ -768,10 +800,11 @@ fn view_ctes(scope: &Scope, names: &Names, grant: &SearchGrant, hits: &[String])
     ];
     if !excludes_rows {
         ctes.push(format!(
-            "thread_rows AS (SELECT d.key AS key, {uri} AS uri, {thread} AS thread, \
+            "thread_rows AS (SELECT d.key AS key, {} AS uri, {thread} AS thread, \
              d.title AS table_name, substr(d.key, 14 + length(d.thread_id) + length(d.title)) AS row_key, \
              char(57344) || 'r:' || d.key AS row, d.created_at AS created_at \
-             FROM search_documents d, __names n WHERE d.kind = 'thread_row' AND {scope_predicate})"
+             FROM search_documents d, __names n WHERE d.kind = 'thread_row' AND {scope_predicate})",
+            uri("d.uri_tail")
         ));
     }
     ctes.extend(hits.iter().cloned());
@@ -1020,16 +1053,21 @@ async fn eligible_keys(
     Ok(eligible)
 }
 
+struct SnippetQuery<'a> {
+    query: &'a str,
+    authored: Option<AuthoredSearch>,
+}
+
 /// Fill every lazy placeholder in `rows`: bodies and snippets from the index's
 /// stored text, rows from their thread stores, all scrubbed. A placeholder
 /// naming a key outside the caller's scope or grant becomes NULL.
 async fn hydrate(
-    orch: &Orchestrator,
+    index: &crate::storage::SearchIndex,
     metadata: &LocalDb,
     scope: &Scope,
     grant: &SearchGrant,
     rows: &mut [Vec<Value>],
-    hit_queries: &[String],
+    hit_queries: &[SnippetQuery<'_>],
 ) -> Result<(), String> {
     let mut named = BTreeSet::new();
     for value in rows.iter().flatten() {
@@ -1064,17 +1102,24 @@ async fn hydrate(
     if bodies.is_empty() && snippets.is_empty() && thread_rows.is_empty() {
         return Ok(());
     }
-    let index = &orch.db.search_index;
     let failed = |error: DbError| format!("Reading indexed text failed: {error}");
     let bodies = index
         .stored_documents(&bodies.into_iter().collect::<Vec<_>>(), None)
         .map_err(failed)?;
     let mut excerpts: HashMap<usize, HashMap<String, String>> = HashMap::new();
     for (number, keys) in snippets {
-        let query = hit_queries.get(number - 1).map(String::as_str);
-        let stored = index
-            .stored_documents(&keys.into_iter().collect::<Vec<_>>(), query)
-            .map_err(failed)?;
+        let Some(query) = number
+            .checked_sub(1)
+            .and_then(|index| hit_queries.get(index))
+        else {
+            continue;
+        };
+        let keys: Vec<String> = keys.into_iter().collect();
+        let stored = match query.authored {
+            Some(authored) => index.stored_documents_for_snippets(&keys, query.query, authored),
+            None => index.stored_documents(&keys, Some(query.query)),
+        }
+        .map_err(failed)?;
         excerpts.insert(
             number,
             stored
@@ -1211,7 +1256,7 @@ async fn run_statement(
     let statement = sql.trim().trim_end_matches(';').trim();
     let plan = plan(statement, grant, limits)?;
     let db = &orch.db.local;
-    let index = &orch.db.search_index;
+    let index = &orch.db.search_index();
 
     let mut notes = Vec::new();
     let mut hits_ctes = Vec::new();
@@ -1241,14 +1286,17 @@ async fn run_statement(
             ));
         }
         hits_ctes.push(hits_cte(position + 1, &found.hits));
-        hit_queries.push(call.query.clone());
+        hit_queries.push(SnippetQuery {
+            query: &call.query,
+            authored: filters.authored,
+        });
     }
 
     let names = Names::load(db).await?;
     let statement = rewrite(
         statement,
         &plan,
-        &view_ctes(scope, &names, grant, &hits_ctes),
+        &view_ctes(scope, &names, grant, &hits_ctes, &hit_queries),
     );
     let metadata = index
         .metadata_db()
@@ -1260,7 +1308,7 @@ async fn run_statement(
         .await
         .map_err(search_read_failure)?;
     let mut page = read.value;
-    hydrate(orch, &metadata, scope, grant, &mut page.rows, &hit_queries).await?;
+    hydrate(index, &metadata, scope, grant, &mut page.rows, &hit_queries).await?;
 
     let shown = page.rows.len();
     let mut out = format!(

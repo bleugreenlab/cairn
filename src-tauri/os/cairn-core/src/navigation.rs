@@ -81,7 +81,7 @@ pub async fn search_navigation_metadata(
     let result: Result<Vec<NavigationMetadataResult>, String> = async {
         let projects = project_authority(db).await.map_err(|e| e.to_string())?;
         let indexed = dbs
-            .search_index
+            .search_index()
             .search_in_projects(
                 query,
                 Some(SearchFilters {
@@ -305,28 +305,31 @@ mod tests {
              INSERT INTO issues(id, project_id, number, title, description, created_at, updated_at)
              VALUES ('unscoped-first', 'q', 1, 'ancient', 'ancient ancient ancient', 200, 200);"
         ).await.unwrap();
-        dbs.search_index.apply_pending(&dbs.local).await.unwrap();
+        dbs.search_index().apply_pending(&dbs.local).await.unwrap();
         let filter = Some(SearchFilters {
             limit: Some(1),
             ..Default::default()
         });
         assert_eq!(
-            dbs.search_index.search("ancient", filter.clone()).unwrap()[0].project_id,
+            dbs.search_index()
+                .search("ancient", filter.clone())
+                .unwrap()[0]
+                .project_id,
             "q",
             "fixture must put an unauthorized candidate before the allowed result"
         );
         assert!(dbs
-            .search_index
+            .search_index()
             .search_in_projects("ancient", filter.clone(), &[])
             .unwrap()
             .is_empty());
         assert!(dbs
-            .search_index
+            .search_index()
             .search_in_projects("ancient", filter.clone(), &["absent".into()])
             .unwrap()
             .is_empty());
         assert_eq!(
-            dbs.search_index
+            dbs.search_index()
                 .search_in_projects("ancient", filter, &["p".into()])
                 .unwrap()
                 .len(),

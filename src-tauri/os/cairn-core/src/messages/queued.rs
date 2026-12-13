@@ -967,11 +967,34 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn request_id_is_idempotent_without_conflating_equal_content() {
         let db = migrated_db().await;
-        let first =
-            enqueue_idempotent(&db, "job-a", "retry me", Delivery::Queue, "request-1").unwrap();
-        let retry =
-            enqueue_idempotent(&db, "job-a", "retry me", Delivery::Queue, "request-1").unwrap();
-        enqueue_idempotent(&db, "job-a", "retry me", Delivery::Queue, "request-2").unwrap();
+        use cairn_db::operator_deliveries::{AnnotationCommentRange, OperatorSource};
+        let actor = cairn_common::identity::PrincipalRef::Machine {
+            device_id: "fixture".into(),
+        };
+        let mut source = OperatorSource {
+            text: String::new(),
+            generated: "retry me".into(),
+            attachment_uris: vec![],
+            comment_ranges: Some(vec![AnnotationCommentRange { start: 0, end: 8 }]),
+        };
+        let send = |id: &str, source: &OperatorSource| {
+            enqueue_idempotent_attributed(
+                &db,
+                "job-a",
+                "retry me",
+                Delivery::Queue,
+                id,
+                &actor,
+                Some(source),
+            )
+        };
+        let first = send("request-1", &source).unwrap();
+        let retry = send("request-1", &source).unwrap();
+        source.comment_ranges = None;
+        assert!(send("request-1", &source)
+            .unwrap_err()
+            .contains("source authority"));
+        send("request-2", &source).unwrap();
 
         assert_eq!(retry.id, first.id);
         let pending = list_pending_for_job_async(&db, "job-a").await.unwrap();

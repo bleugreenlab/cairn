@@ -2635,6 +2635,7 @@ mod tests {
                     text: text.into(),
                     generated: String::new(),
                     attachment_uris: Vec::new(),
+                    comment_ranges: None,
                 };
                 append_thread_message(
                     &orch,

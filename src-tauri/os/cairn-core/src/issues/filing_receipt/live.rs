@@ -237,7 +237,7 @@ async fn find(
         .clone()
         .try_acquire_owned()
         .map_err(|_| Unavailable::Saturated)?;
-    let index = orch.db.search_index.clone();
+    let index = orch.db.search_index();
     let query = query_text(FORM, &filing.title, Some(&filing.description));
     let projects = vec![filing.project_id.clone()];
     let until = Some(filing.created_at);

@@ -15,12 +15,20 @@ async fn an_answered_message_is_replaced_once_and_the_launch_adopts_the_installe
     let job = "edit-done";
     let (orch, db, prompts, starts, _backend) = host_recording("replacement-done", false).await;
     use cairn_core::runs::queries::restart_resume_tests::{seed_node_job, seed_turn};
-    let generated =
-        "[Reference](cairn://p/cairn/1)\n[Attachment](cairn://p/cairn/1/images/1)".to_string();
+    let framing = "[Reference](cairn://p/cairn/1)\n[Attachment](cairn://p/cairn/1/images/1)\n\n";
+    let comment = "comment été";
+    let generated = format!("{framing}{comment}");
+    let comment_ranges = Some(vec![
+        cairn_db::operator_deliveries::AnnotationCommentRange {
+            start: framing.len(),
+            end: generated.len(),
+        },
+    ]);
     let source = cairn_db::operator_deliveries::OperatorSource {
         text: TYPO.into(),
         generated: generated.clone(),
         attachment_uris: vec!["cairn://p/cairn/1/images/1".into()],
+        comment_ranges: comment_ranges.clone(),
     };
     seed_node_job(&db, job, 1, "active").await;
     seed_turn(
@@ -55,6 +63,7 @@ async fn an_answered_message_is_replaced_once_and_the_launch_adopts_the_installe
         serde_json::from_str(&installed.replacement_payload).unwrap();
     assert_eq!(source.text, CORRECTED);
     assert_eq!(source.generated, generated);
+    assert_eq!(source.comment_ranges, comment_ranges);
     assert_eq!(source.attachment_uris, vec!["cairn://p/cairn/1/images/1"]);
     let sent = prompts_with(&prompts, CORRECTED, 1).await;
     assert_eq!(occurrences(&sent, &source.compose()), 1);
@@ -121,6 +130,7 @@ async fn editing_an_opening_message_keeps_the_late_boundary_and_seed() {
             text: TYPO.into(),
             generated: String::new(),
             attachment_uris: Vec::new(),
+            comment_ranges: None,
         },
     )
     .await;

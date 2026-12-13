@@ -276,6 +276,7 @@ impl FixtureDocument {
                 title: expand(&self.title),
                 uri_base: self.uri_base,
                 uri_tail: self.uri_tail,
+                authored_uri_tail: None,
                 created_at: self.created_at,
                 parties: Vec::new(),
             },
@@ -371,7 +372,7 @@ async fn fixture_keys(index: &SearchIndex, names: &Names, set: &[EvalQuery]) -> 
         for (position, key) in hit_keys.into_iter().enumerate() {
             let wanted = rows
                 .get(&key)
-                .and_then(|row| names.uri(row))
+                .and_then(|row| names.uri(row, None))
                 .is_some_and(|uri| query.wanted.contains(&uri));
             if (position < FIXTURE_DEPTH || wanted) && seen.insert(key.clone()) {
                 keys.push(key);
@@ -815,6 +816,7 @@ async fn specimen_index(
                 title: title.to_string(),
                 uri_base: "absolute".to_string(),
                 uri_tail: uri.to_string(),
+                authored_uri_tail: None,
                 created_at: 1_780_000_000,
                 parties: Vec::new(),
             },

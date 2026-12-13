@@ -203,6 +203,9 @@ pub fn filed_reply(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -> 
                 RequestKind::CreateThread => {
                     "the thread does not exist yet, and waits for the operator to accept it".into()
                 }
+                RequestKind::SearchUpgrade => {
+                    "waiting for the operator to accept the search index upgrade".into()
+                }
             };
             format!(
                 "{what}. Its outcome wakes {wake} when it settles; read {uri} for its state, or withdraw it with patch {{withdraw:true}}."

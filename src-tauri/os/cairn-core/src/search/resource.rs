@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+use cairn_common::contract::AuthoredSearch;
 use cairn_common::query::QueryParam;
 use cairn_db::storage::{
     DocumentAddress, QueryTerms, SearchDocumentMeta, SearchIndex, SearchIndexHit,
@@ -37,8 +38,9 @@ const DEFAULT_HITS: usize = 20;
 const MAX_HITS: usize = 100;
 
 /// The filter grammar `?q=` and `hits()`'s second argument share.
-pub(super) const FILTER_KEYS: &[&str] =
-    &["kind", "since", "until", "issue", "thread", "role", "in"];
+pub(super) const FILTER_KEYS: &[&str] = &[
+    "kind", "since", "until", "issue", "thread", "role", "in", "authored",
+];
 
 /// The deepest a model-facing ranked read pages: each page re-ranks from the
 /// top, so the candidates it reads grow with `offset`. A read from code may
@@ -46,8 +48,8 @@ pub(super) const FILTER_KEYS: &[&str] =
 const MAX_RANKED_OFFSET: usize = 900;
 
 const RANKED_KEYS: &[&str] = &[
-    "q", "kind", "since", "until", "issue", "thread", "role", "in", "project", "offset", "limit",
-    "semantic", "local",
+    "q", "kind", "since", "until", "issue", "thread", "role", "in", "authored", "project",
+    "offset", "limit", "semantic", "local",
 ];
 const SQL_KEYS: &[&str] = &["sql", "offset", "limit", "project"];
 
@@ -162,21 +164,26 @@ impl Names {
 
     /// A metadata row's URI under today's names; `None` when its project or
     /// thread is gone.
-    pub(super) fn uri(&self, row: &SearchDocumentMeta) -> Option<String> {
+    pub(super) fn uri(
+        &self,
+        row: &SearchDocumentMeta,
+        authored: Option<AuthoredSearch>,
+    ) -> Option<String> {
+        let tail = if authored.is_some() {
+            row.authored_uri_tail.as_deref().unwrap_or(&row.uri_tail)
+        } else {
+            &row.uri_tail
+        };
         match row.uri_base.as_str() {
-            "absolute" => Some(row.uri_tail.clone()),
+            "absolute" => Some(tail.to_string()),
             "thread" => {
                 let project = self.projects.get(&row.project_id)?;
                 let thread = self.threads.get(row.thread_id.as_ref()?)?;
-                Some(format!(
-                    "{}{}",
-                    build_thread_uri(project, thread),
-                    row.uri_tail
-                ))
+                Some(format!("{}{}", build_thread_uri(project, thread), tail))
             }
             _ => {
                 let project = self.projects.get(&row.project_id)?;
-                Some(format!("{}{}", build_project_uri(project), row.uri_tail))
+                Some(format!("{}{}", build_project_uri(project), tail))
             }
         }
     }
@@ -238,6 +245,7 @@ pub(super) async fn local_page(
             "project" => {
                 format!("; project= narrows cairn://search, and {address} is already one project's")
             }
+            "authored" => "; use hits('query', 'authored=operator') within sql=".to_string(),
             _ => String::new(),
         };
         let keys: Vec<&str> = allowed
@@ -470,6 +478,7 @@ pub(super) struct FilterArgs {
     thread: Option<String>,
     role: Option<String>,
     title_only: bool,
+    authored: Option<AuthoredSearch>,
 }
 
 impl FilterArgs {
@@ -519,6 +528,14 @@ impl FilterArgs {
                 "issue" => args.issue = Some(value.to_string()),
                 "thread" => args.thread = Some(value.to_string()),
                 "role" => args.role = Some(value.to_string()),
+                "authored" => match value {
+                    "operator" => args.authored = Some(AuthoredSearch::Operator),
+                    _ => {
+                        return Err(format!(
+                            "Unsupported authored='{value}' in {context}; use authored=operator"
+                        ))
+                    }
+                },
                 "in" => match value {
                     "title" => args.title_only = true,
                     other => {
@@ -534,6 +551,11 @@ impl FilterArgs {
                     ))
                 }
             }
+        }
+        if args.authored.is_some() && args.title_only {
+            return Err(format!(
+                "authored=operator cannot be combined with in=title in {context}"
+            ));
         }
         Ok(args)
     }
@@ -586,6 +608,7 @@ pub(super) async fn index_filters(
         content_types,
         role: args.role.clone(),
         title_only: args.title_only,
+        authored: args.authored,
         since: args.since,
         until: args.until,
         exclude_content_types: grant.excluded_content_types(),
@@ -788,12 +811,13 @@ pub(super) async fn lexical(
     project_ids: &[String],
 ) -> Result<Lexical, String> {
     let terms = index
-        .query_terms(query, filters.title_only)
+        .query_terms_for_filters(query, &filters)
         .map_err(|error| format!("Search failed: {error}"))?;
+    let authored = filters.authored;
     let hits = index
         .search_in_projects(query, Some(filters), project_ids)
         .map_err(|error| format!("Search failed: {error}"))?;
-    let places = lexical_places(index, names, hits, terms.counted_mask()).await?;
+    let places = lexical_places(index, names, hits, terms.counted_mask(), authored).await?;
     Ok(Lexical { places, terms })
 }
 
@@ -802,6 +826,7 @@ async fn lexical_places(
     names: &Names,
     hits: Vec<SearchIndexHit>,
     counted: u64,
+    authored: Option<AuthoredSearch>,
 ) -> Result<Vec<Place>, String> {
     let keys: Vec<String> = hits.iter().map(|hit| hit.key.clone()).collect();
     let rows = index
@@ -817,7 +842,14 @@ async fn lexical_places(
         .newest_artifact_versions(&artifacts)
         .await
         .map_err(|error| format!("Search metadata lookup failed: {error}"))?;
-    Ok(places(hits, &rows, names, counted, &newest_versions))
+    Ok(places(
+        hits,
+        &rows,
+        names,
+        counted,
+        &newest_versions,
+        authored,
+    ))
 }
 
 /// The matching rule a lexical read applied, in a few words for its header:
@@ -871,8 +903,9 @@ fn places(
     names: &Names,
     counted: u64,
     newest_versions: &HashMap<DocumentAddress, i64>,
+    authored: Option<AuthoredSearch>,
 ) -> Vec<Place> {
-    let mut out = gathered(hits, rows, names, newest_versions);
+    let mut out = gathered(hits, rows, names, newest_versions, authored);
     let covered = |place: &Place| (place.matched & counted).count_ones();
     out.sort_by(|a, b| {
         coverage_first(
@@ -890,6 +923,7 @@ fn gathered(
     rows: &HashMap<String, SearchDocumentMeta>,
     names: &Names,
     newest_versions: &HashMap<DocumentAddress, i64>,
+    authored: Option<AuthoredSearch>,
 ) -> Vec<Place> {
     let mut out = Vec::new();
     let mut conversations: HashMap<String, Vec<Member<'_>>> = HashMap::new();
@@ -898,7 +932,7 @@ fn gathered(
         let Some(row) = rows.get(&hit.key) else {
             continue;
         };
-        let Some(uri) = names.uri(row) else {
+        let Some(uri) = names.uri(row, authored) else {
             continue;
         };
         let member = Member { hit, row, uri };
@@ -999,7 +1033,7 @@ pub(super) async fn semantic_places(
     for hit in &mut hits {
         hit.matched = matched_in(index, terms, &hit.snippet);
     }
-    let mut out = gathered(hits, &rows, names, &HashMap::new());
+    let mut out = gathered(hits, &rows, names, &HashMap::new(), None);
     out.sort_by(|a, b| {
         b.rank
             .total_cmp(&a.rank)
@@ -1285,8 +1319,11 @@ async fn ranked(
             .map(|p| (p.key.as_str(), p.value.as_str())),
         "q=",
     )?;
+    if semantic && args.authored.is_some() {
+        return Err("authored=operator is lexical only; remove &semantic".to_string());
+    }
     let db = &orch.db.local;
-    let index = &orch.db.search_index;
+    let index = &orch.db.search_index();
     let mut filters = index_filters(db, scope, &args, grant).await?;
     filters.exclude_keys = super::asking_turn_keys(orch, request).await;
 
@@ -1368,12 +1405,14 @@ async fn ranked(
         page,
         offset,
         semantic,
+        args.authored,
         rule.as_deref(),
         lexical_only,
         id,
         started,
     );
-    if let Some(reason) = thin {
+    // Authored search asks about private delivery evidence, not the web.
+    if let Some(reason) = thin.filter(|_| args.authored.is_none()) {
         match super::outbound::check(orch, request, scope, params, query).await {
             Ok(()) => {
                 match super::web::run(orch, request, query, 0, 5, true, &mut timing.web).await {
@@ -1511,6 +1550,7 @@ fn render_places(
     places: &[Place],
     offset: usize,
     semantic: bool,
+    authored: Option<AuthoredSearch>,
     rule: Option<&str>,
     lexical_only: Option<Decline>,
     kept: Option<i64>,
@@ -1524,7 +1564,11 @@ fn render_places(
         scope.label,
         rule.map(|rule| format!(" · {rule}")).unwrap_or_default(),
         started.elapsed().as_millis(),
-        if semantic { " · semantic" } else { "" },
+        match (semantic, authored) {
+            (_, Some(AuthoredSearch::Operator)) => " · authored=operator",
+            (true, None) => " · semantic",
+            (false, None) => "",
+        },
         kept.map(|id| format!(" · kept at {}", cairn_uri::build_stored_search_uri(id)))
             .unwrap_or_default()
     );
@@ -1567,9 +1611,13 @@ fn render_places(
         unit_ends.push(record_end(&out));
     }
     if places.is_empty() && !semantic {
-        out.push_str(
-            "\n\nMatching is lexical. Add &semantic to also match by meaning (about 1 s slower).",
-        );
+        out.push_str(match authored {
+            Some(AuthoredSearch::Operator) => {
+                "\n\nOnly verified operator words match. For transcript context, remove \
+                 authored=operator and use kind=chat_turn; those hits do not establish authorship."
+            }
+            None => "\n\nMatching is lexical. Add &semantic to also match by meaning (about 1 s slower).",
+        });
     }
     out.push('\n');
     (out, unit_ends)
@@ -1621,6 +1669,7 @@ mod local_time_tests {
             title: "plan".to_string(),
             uri_base: "project".to_string(),
             uri_tail: "/7/1/builder/artifact".to_string(),
+            authored_uri_tail: None,
             created_at,
             parties: Vec::new(),
         };
@@ -1656,7 +1705,7 @@ mod local_time_tests {
             },
             30,
         )]);
-        let places = places(hits, &rows, &names, 0, &newest);
+        let places = places(hits, &rows, &names, 0, &newest, None);
         let scope = Scope {
             label: "project proj".to_string(),
             project_ids: vec!["p".to_string()],
@@ -1670,6 +1719,7 @@ mod local_time_tests {
             &places,
             0,
             false,
+            None,
             None,
             None,
             None,

@@ -118,7 +118,7 @@ address given.
 | PR title and body | the node's `create-pr` artifact | Never: the same text is indexed as the artifact. |
 | Task and launch prompts | the task's chat | Never: a full prompt per launch, the same text as the task chat's seed. |
 | Queued operator input | the transcript | Never: delivered into the transcript as user events. |
-| Message edits and operator deliveries | the transcript | Never: the original and corrected text are the user events they produced, and edit records are audit state shown through the transcript. |
+| Message edits and operator deliveries | the transcript | Edit records are audit state. The delivery ledger verifies authored chat text and does not create separate results. |
 | External channel outbound | the message or question it rendered | Never: renders content that is indexed. |
 | Stream buffers and injections | the transcript | Never: transient buffers whose text lands in events. |
 | Skill prompts and configurations | `cairn://skills/ID` | Never here: derived from skill files. |
@@ -428,6 +428,41 @@ rebuild finishes, and after each drain batch.
 
 That granularity is right for storage and wrong for answers. A conversation is
 not an event; it is a stretch of them.
+
+## Index upgrades
+
+A search schema upgrade preserves the serving index and its companion metadata.
+Ordinary search keeps running while an install-scoped operator request is open.
+Queries that require the new schema report that the upgrade is pending. Leaving
+the request open defers the work without discarding the ordinary index. Boot
+checks metadata against the serving generation; it does not build the new
+generation's authored-address index in the predecessor's metadata.
+
+The approved action builds a separate generation from the source records, then
+replays changes that the serving index already acknowledged. New writes remain
+in the ordinary outbox. Cutover excludes old-generation drains, publishes the
+replacement pointer and directs new queries to the replacement. Each query
+pins one generation for ranking, metadata and excerpts. If the build fails or
+is interrupted before publication, the old index still serves. A restart after
+publication opens the replacement; the old files are not overwritten in place.
+
+The search index is a rebuildable cache, so inactive generations are deleted
+only where no reader can hold them. A failed attempt deletes the generation it
+built as soon as it fails, unless the pointer names it. Each attempt builds
+under a fresh id, so without this, retries in one process would pile up full
+index copies. A replaced generation stays on disk until the next startup,
+because queries already in flight may still pin it and open its metadata
+lazily. At startup, before the serving generation opens, the daemon deletes
+every other generation directory with its metadata companions (`.db`,
+`.db-wal`, `.db-log`): the predecessor and any build a crash interrupted.
+This is safe because the daemon is the only owner of the data directory
+(`orch.lock`). It matches only the exact names the upgrade writes, never
+follows a symlink, and skips the sweep entirely when the pointer cannot be
+read. A deletion that fails is logged and retried at the next startup. Until
+that restart, an upgrade holds both generations on disk.
+
+The build-change notice links the request as a
+[deferred local upgrade](./cairn-orch.md#deferred-local-upgrades).
 
 ## Query semantics: scored disjunction, ordered by coverage
 
@@ -941,6 +976,22 @@ comments, `agent`/`operator`/`system` for messages), `issue`, `thread`, `since`,
 clauses, so filtering never perturbs ranking. `kind=message&role=agent,operator`
 is not a filter the grammar takes (a role is one value); to leave machine
 notices out, filter `role=agent` or `role=operator`.
+
+## Verified operator words
+
+Read `cairn:@/search?q=example words&authored=operator`, then open the chat link
+on the hit to see its exchange. This lexical filter matches and excerpts the
+operator's independently stored prose and composer-attested annotation comments
+at a verified delivery. It excludes quoted selections, attachment framing,
+other items in an attention wake, and machine notices. A historical delivery
+can verify separately stored prose, but flattened annotations do not verify
+comments or quotes.
+
+If nothing matches, try `cairn:@/search?q=example words&kind=chat_turn` for
+transcript context. `role=user` describes the transcript role, not who authored
+those bytes. Authored search stays local and cannot be combined with
+`semantic` or `in=title`. SQL `hits()` accepts the same filter and returns authored excerpts;
+`documents.body` remains the ordinary transcript body.
 
 ## Navigation metadata and live agents
 

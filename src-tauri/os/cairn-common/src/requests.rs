@@ -25,16 +25,22 @@ pub enum RequestKind {
     /// only by appending to a thread collection, never through the generic
     /// filing; the thread exists only once the operator accepts.
     CreateThread,
+    /// Cairn asks the operator before rebuilding the install's search index
+    /// onto the schema this build serves. Filed by Cairn itself, never by an
+    /// agent; ordinary search keeps answering from the current index until
+    /// the accepted upgrade publishes its replacement.
+    SearchUpgrade,
 }
 impl RequestKind {
     /// Every kind, in the order the affordance lists them.
-    pub const ALL: [RequestKind; 6] = [
+    pub const ALL: [RequestKind; 7] = [
         Self::Rebuild,
         Self::LiftDrain,
         Self::FencedCommand,
         Self::SecretSlot,
         Self::UpstreamContribution,
         Self::CreateThread,
+        Self::SearchUpgrade,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -45,7 +51,15 @@ impl RequestKind {
             Self::SecretSlot => "secret_slot",
             Self::UpstreamContribution => "upstream_contribution",
             Self::CreateThread => "create_thread",
+            Self::SearchUpgrade => "search_upgrade",
         }
+    }
+
+    /// Whether Cairn files this kind itself, with no agent run behind it.
+    /// Such a request's one contribution names no run, and its outcome is
+    /// delivered to nobody: the card is the whole conversation.
+    pub const fn filed_by_cairn(self) -> bool {
+        matches!(self, Self::SearchUpgrade)
     }
 
     /// The assurance an acceptance of this kind must carry. The kind's code
@@ -53,7 +67,7 @@ impl RequestKind {
     /// chained-acceptance check both read it here.
     pub const fn acceptance_policy(self) -> AcceptancePolicy {
         match self {
-            Self::Rebuild | Self::LiftDrain | Self::CreateThread => {
+            Self::Rebuild | Self::LiftDrain | Self::CreateThread | Self::SearchUpgrade => {
                 AcceptancePolicy::OperatorCredential
             }
             Self::FencedCommand | Self::SecretSlot | Self::UpstreamContribution => {
@@ -529,6 +543,15 @@ pub struct CreateThreadOpening {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateThreadFacts {
     pub act: CreateThreadAct,
+}
+
+/// A `search_upgrade` card: the [`ActorFacts::document`] its consumer
+/// publishes. The target is the search generation the upgrade builds, as the
+/// running build names it, and the whole of what an acceptance binds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SearchUpgradeFacts {
+    pub target: String,
 }
 
 /// The facts a request kind's runner component publishes for its card, stored
@@ -1040,6 +1063,11 @@ pub struct OperatorRequest {
     /// it serves the request; absent when no thread wrote one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headline: Option<crate::headlines::HeadlineAbout>,
+    /// Where an accepted or acting act stands, as its consumer names it now
+    /// (a phase, never an estimate). Supplied by the runner when it serves
+    /// the request and never stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<String>,
 }
 /// The answer to an acceptance or a supply that was not refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

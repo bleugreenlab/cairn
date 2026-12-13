@@ -30,7 +30,8 @@ pub enum Coverage {
     /// triggers.
     Indexed { kind: &'static str },
     /// Read into the documents of `parent` (as message recipients are into
-    /// messages), and queued through `parent`'s triggers.
+    /// messages), and queued as a reproject of `parent` rather than as an
+    /// independent search result.
     Within {
         kind: &'static str,
         parent: &'static str,
@@ -100,6 +101,14 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
     indexed("Tenets", "tenet", &["tenets"]),
     indexed("Artifacts", "artifact", &["artifacts"]),
     indexed("Chat transcripts", "chat_turn", &["events"]),
+    CatalogGroup {
+        class: "Chat transcripts",
+        coverage: Coverage::Within {
+            kind: "chat_turn",
+            parent: "events",
+        },
+        tables: &["operator_deliveries"],
+    },
     indexed("Messages", "message", &["messages"]),
     CatalogGroup {
         class: "Messages",
@@ -285,7 +294,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
     never(
         "Message edits and operator deliveries",
         Reason::Derived,
-        &["message_replacements", "operator_deliveries"],
+        &["message_replacements"],
     ),
     never(
         "External channel outbound",

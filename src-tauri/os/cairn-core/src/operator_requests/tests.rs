@@ -10502,6 +10502,9 @@ mod security_key_acceptance {
             RequestKind::CreateThread => {
                 unreachable!("a requested thread is filed by its collection append")
             }
+            RequestKind::SearchUpgrade => {
+                unreachable!("a search upgrade is filed by Cairn; its consumer's tests cover it")
+            }
         }
     }
 

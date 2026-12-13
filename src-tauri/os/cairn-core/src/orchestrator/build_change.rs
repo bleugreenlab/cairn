@@ -169,13 +169,34 @@ pub fn notice_identity(change: &BuildChange, project_id: &str) -> String {
 
 /// Tell one project's base camp about `change`: one fact, however many
 /// threads the project has. Returns the row id, or `None` when the project
-/// was already told.
+/// was already told. When this build's search index upgrade waits for the
+/// operator, the notice names that request and links it.
 pub async fn announce_project(
     orch: &Orchestrator,
     change: &BuildChange,
     project_id: &str,
     project_key: &str,
 ) -> Result<Option<i64>, String> {
+    let upgrade = crate::operator_requests::search_upgrade::current(orch)
+        .await?
+        .map(|request| request.uri);
+    announce_project_linking(orch, change, project_id, project_key, upgrade.as_deref()).await
+}
+
+/// [`announce_project`] with the search upgrade request already resolved.
+async fn announce_project_linking(
+    orch: &Orchestrator,
+    change: &BuildChange,
+    project_id: &str,
+    project_key: &str,
+    upgrade: Option<&str>,
+) -> Result<Option<i64>, String> {
+    let mut summary = render(change);
+    if let Some(uri) = upgrade {
+        summary.push_str(&format!(
+            " Ordinary search stays available. The search index upgrade, {uri}, needs operator approval."
+        ));
+    }
     crate::camps::notify_camp(
         orch,
         crate::camps::CampNotice {
@@ -184,8 +205,8 @@ pub async fn announce_project(
             camp_slug: crate::models::BASE_CAMP_SLUG,
             kind: "rebuild",
             identity: notice_identity(change, project_id),
-            summary: render(change),
-            detail_uri: None,
+            summary,
+            detail_uri: upgrade.map(str::to_string),
             actor_job_id: None,
         },
     )
@@ -199,6 +220,18 @@ pub async fn announce_project(
 pub async fn announce(orch: &Orchestrator, change: &BuildChange) -> Announced {
     let mut minted = 0;
     let mut failures = 0;
+    // Filed before any notice is minted, so each one can link it. The request
+    // is install-scoped and stands whether or not any project is told. A
+    // filing that failed leaves the notice owed, so the next boot asks again
+    // rather than telling base camps without the link.
+    let upgrade = match crate::operator_requests::search_upgrade::ensure_filed(orch).await {
+        Ok(request) => request.map(|request| request.uri),
+        Err(error) => {
+            log::warn!("could not ask for the search index upgrade: {error}");
+            failures += 1;
+            None
+        }
+    };
     for db in orch.db.all_dbs().await {
         let projects = match active_projects(&db, change.booted_at - RECENT_SECONDS).await {
             Ok(projects) => projects,
@@ -209,7 +242,15 @@ pub async fn announce(orch: &Orchestrator, change: &BuildChange) -> Announced {
             }
         };
         for (project_id, project_key) in projects {
-            match announce_project(orch, change, &project_id, &project_key).await {
+            match announce_project_linking(
+                orch,
+                change,
+                &project_id,
+                &project_key,
+                upgrade.as_deref(),
+            )
+            .await
+            {
                 Ok(Some(_)) => minted += 1,
                 Ok(None) => {}
                 Err(error) => {

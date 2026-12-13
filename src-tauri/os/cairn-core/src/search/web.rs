@@ -554,7 +554,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let index = &orch.db.search_index;
+        let index = &orch.db.search_index();
         index.rebuild(db).await.unwrap();
         let docs = index.query_terms("quill", false).unwrap().num_docs;
         let request = McpCallbackRequest {

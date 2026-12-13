@@ -184,3 +184,32 @@ fn every_transcript_field_that_can_carry_backend_text_is_sanitized() {
     assert!(json.contains("sess-1"));
     assert!(json.contains("toolu_1"));
 }
+
+#[test]
+fn attention_attestation_does_not_survive_a_transcript_rewrite() {
+    const SECRET: &str = "attention-test-Ek7Uy1Io4Pa8Sd";
+    let _guard = register("crossing-attention-attestation", SECRET);
+    let item = |header: &str, id: &str| {
+        serde_json::json!({
+            "event_type": "user",
+            "content": format!("{header}écho"),
+            "operator_message_id": id,
+            "operator_content_range": {"start": header.len(), "end": header.len() + "écho".len()},
+        })
+    };
+    let unchanged = item("ordinary header: ", "untouched");
+    let event: TranscriptEvent = serde_json::from_value(serde_json::json!({
+        "eventType": "attention:briefing",
+        "isError": false,
+        "raw": {"delivery_items": [item(&format!("{SECRET}: "), "scrubbed"), unchanged.clone()]},
+    }))
+    .unwrap();
+
+    let json = event.observed().to_event_json();
+    let event: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let items = event["raw"]["delivery_items"].as_array().unwrap();
+    assert_eq!(items[0]["content"], "[REDACTED]: écho");
+    assert!(items[0].get("operator_content_range").is_none());
+    assert!(items[0].get("operator_message_id").is_none());
+    assert_eq!(items[1], unchanged);
+}

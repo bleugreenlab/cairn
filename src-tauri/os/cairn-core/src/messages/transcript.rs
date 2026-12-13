@@ -57,13 +57,13 @@ pub(crate) async fn insert_attention_push_events(
     run_id: &str,
     session_id: Option<&str>,
     pushes: &[crate::orchestrator::attention_push::Push],
-    resolved_items: &[String],
+    resolved_items: &[cairn_attention::delivery::RenderedPush],
     by_reference: &[String],
 ) -> PushCarry {
     if pushes.is_empty() || pushes.len() != resolved_items.len() {
         return PushCarry::Failed;
     }
-    let resolved = resolved_items.join("\n\n");
+    let resolved = cairn_attention::delivery::join_rendered_pushes(resolved_items);
     let db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
         .await
         .unwrap_or_else(|_| orch.db.local.clone());
@@ -148,20 +148,28 @@ pub(crate) async fn insert_attention_push_events(
 /// Ordered source items captured before joining the transport prompt.
 pub(crate) fn push_delivery_items(
     pushes: &[crate::orchestrator::attention_push::Push],
-    resolved_items: &[String],
+    resolved_items: &[cairn_attention::delivery::RenderedPush],
 ) -> serde_json::Value {
     serde_json::Value::Array(
         pushes
             .iter()
             .zip(resolved_items)
-            .map(|(push, content)| {
+            .map(|(push, item)| {
                 let operator =
-                    crate::orchestrator::attention_push::operator_message_id_from_key(&push.key)
-                        .is_some();
-                serde_json::json!({
-                    "event_type": if operator { "user" } else { "system:message" },
-                    "content": content,
-                })
+                    crate::orchestrator::attention_push::operator_message_id_from_key(&push.key);
+                let mut value = serde_json::json!({
+                    "event_type": if operator.is_some() { "user" } else { "system:message" },
+                    "content": item.content(),
+                });
+                if let Some((id, range)) = item
+                    .operator_content()
+                    .filter(|(id, _)| Some(*id) == operator)
+                {
+                    value["operator_message_id"] = serde_json::json!(id);
+                    value["operator_content_range"] =
+                        serde_json::json!({"start": range.start, "end": range.end});
+                }
+                value
             })
             .collect(),
     )
@@ -1064,6 +1072,7 @@ mod tests {
             text: "follow up".into(),
             generated: String::new(),
             attachment_uris: vec![],
+            comment_ranges: None,
         };
         let msg = crate::messages::queued::enqueue_idempotent_attributed(
             &orch.db.local,
@@ -1157,7 +1166,7 @@ mod tests {
             "run-1",
             Some("session-1"),
             &[push],
-            &["resolved body".to_string()],
+            &["resolved body".to_string().into()],
             &[],
         )
         .await;
@@ -1173,6 +1182,16 @@ mod tests {
 
         let (orch, _) = orch_with_recorder().await;
         seed_run(&orch.db.local, "run-1").await;
+        const WORDS: &str = "écho\n(Cite as literal.)";
+        orch.db
+            .local
+            .execute(
+                "INSERT INTO messages (id, channel_type, sender_name, content, created_at)
+             VALUES ('thread-input', 'thread', 'écho', ?1, 1)",
+                (WORDS,),
+            )
+            .await
+            .unwrap();
         for cold in [false, true] {
             for mixed in [false, true] {
                 let key = format!("queue-placement:{cold}-{mixed}");
@@ -1192,26 +1211,43 @@ mod tests {
                 .await
                 .unwrap();
                 if mixed {
-                    attention::push(
-                        &orch.db.local,
-                        "job-1",
-                        "cairn://p/proj/42",
-                        Wake::Wake,
-                        Boundary::Event,
-                        "direct:message",
-                    )
-                    .await
-                    .unwrap();
+                    orch.db
+                        .local
+                        .write(|conn| {
+                            Box::pin(async move {
+                                for (variant, body) in [
+                                    ("exact", WORDS.to_owned()),
+                                    ("prefixed", format!("routing notice: {WORDS}")),
+                                ] {
+                                    cairn_attention::direct::settle_direct_conn(
+                                        conn,
+                                        "job-1",
+                                        "run-1",
+                                        "écho",
+                                        &body,
+                                        crate::models::DeliveryUrgency::Steer,
+                                        &format!("{variant}-{cold}"),
+                                        Some(attention::DirectTrigger::Operator("thread-input")),
+                                        crate::models::WakeCause::Addressed,
+                                    )
+                                    .await?;
+                                }
+                                Ok(())
+                            })
+                        })
+                        .await
+                        .unwrap();
                 }
                 let pushes = attention::list_pending_live(&orch.db.local, "job-1")
                     .await
                     .unwrap();
-                assert_eq!(pushes.len(), if mixed { 2 } else { 1 });
-                let resolved_items: Vec<String> = pushes
-                    .iter()
-                    .map(|push| attention::render_pushes(std::slice::from_ref(push)).unwrap())
-                    .collect();
-                let resolved = resolved_items.join("\n\n");
+                assert_eq!(pushes.len(), if mixed { 3 } else { 1 });
+                let resolved_items = cairn_attention::delivery::render_pushes_resolved_items(
+                    &crate::attention_host::runtime(&orch),
+                    &pushes,
+                )
+                .await;
+                let resolved = cairn_attention::delivery::join_rendered_pushes(&resolved_items);
                 assert!(resolved.contains("proj/42: queued 4"));
                 let event_id = if cold {
                     let content = attention::push_event_content_json_with_resolutions(
@@ -1281,8 +1317,31 @@ mod tests {
                     serde_json::from_str(event["content"].as_str().unwrap()).unwrap();
                 assert_eq!(
                     content["active"].as_array().unwrap().len(),
-                    usize::from(mixed)
+                    if mixed { 2 } else { 0 }
                 );
+                let items = event["raw"]["delivery_items"].as_array().unwrap();
+                for (push, item) in pushes.iter().zip(items) {
+                    let range = &item["operator_content_range"];
+                    if push.key.starts_with("direct:exact-") {
+                        assert_eq!(item["operator_message_id"], "thread-input");
+                        let rendered = item["content"].as_str().unwrap();
+                        let prefix = format!(
+                            "Attention update (wake): {}\n\n[Direct message from écho] ",
+                            push.content_ref
+                        );
+                        assert_eq!(rendered, format!("{prefix}{WORDS}"));
+                        assert_eq!(
+                            range,
+                            &serde_json::json!({
+                                "start": prefix.len(),
+                                "end": prefix.len() + WORDS.len()
+                            })
+                        );
+                    } else {
+                        assert!(item.get("operator_content_range").is_none());
+                        assert!(item.get("operator_message_id").is_none());
+                    }
+                }
                 assert!(content["catchup"].as_array().unwrap().is_empty());
                 assert!(content["resolved"]
                     .as_str()
@@ -1368,7 +1427,7 @@ mod tests {
             "run-1",
             Some("session-1"),
             &rendered,
-            &["the first text".to_string()],
+            &["the first text".to_string().into()],
             &[],
         )
         .await;
@@ -1387,7 +1446,7 @@ mod tests {
             "run-1",
             Some("session-1"),
             &next,
-            &["the second text".to_string()],
+            &["the second text".to_string().into()],
             &[],
         )
         .await
@@ -1428,7 +1487,7 @@ mod tests {
             "run-1",
             Some("session-1"),
             &rendered,
-            &["the first text".to_string()],
+            &["the first text".to_string().into()],
             &[],
         )
         .await

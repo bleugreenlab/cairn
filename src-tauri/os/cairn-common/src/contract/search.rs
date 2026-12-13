@@ -7,6 +7,14 @@
 use super::specs::*;
 use super::types::*;
 use cairn_uri::ResourceKind;
+use serde::{Deserialize, Serialize};
+
+/// The verified text projection a lexical search matches instead of the transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthoredSearch {
+    Operator,
+}
 
 /// The `kind` filter's help: the public kinds of `SearchContentType` in its
 /// order. `cairn-common` cannot see that enumeration, so cairn-core's
@@ -31,6 +39,11 @@ macro_rules! search_description {
              fuse in the meaning lane (about 1 s slower). Each q= search is kept: its reply names \
              cairn://searches/N, which reads the same ranked addresses later, and its next page \
              continues that ranking rather than searching again.\n\
+             authored=operator matches only verified operator words in chat, including attested \
+             annotation comments. It stays local, requires lexical search and cannot be combined with \
+             &semantic or in=title. role=user is a transcript role, not evidence of authorship. For historical \
+             comments without authorship evidence, use ordinary kind=chat_turn for context. \
+             If the search index upgrade is pending, ordinary search is still available.\n\
              sql= runs one read-only SELECT or WITH (EXPLAIN allowed) over three views and nothing \
              else (live application state is cairn://db?sql=):\n\
              documents(key, uri, kind, project, issue, node, turn, thread, role, title, body, \
@@ -42,7 +55,10 @@ macro_rules! search_description {
              thread_rows(key, uri, thread, table_name, row_key, row, created_at): one per row of a \
              thread table with a single-column primary key.\n\
              hits('query'[, 'filters'])(key, rank, snippet): ranked index matches, a table to join \
-             on key; filters take q='s grammar (kind=chat_turn&since=2026-11-01&thread=harness); \
+             on key; filters take q='s grammar (kind=chat_turn&since=2026-11-01&thread=harness). \
+             hits('query', 'authored=operator') matches and snippets verified operator text; \
+             documents.body is still the ordinary indexed text. Chat events with only verified \
+             authored text join to those hits but do not appear in ordinary documents scans. The table contributes \
              at most 1,000 ranked keys, and the reply says when more matched.\n\
              body, snippet and row are lazy: filled after the statement runs, so they may appear \
              only as bare select-list items, and a statement selecting one (or * over a view) must \
@@ -97,6 +113,10 @@ macro_rules! search_projections {
             ProjectionSpec {
                 key: "in",
                 values: "title (match titles only)",
+            },
+            ProjectionSpec {
+                key: "authored",
+                values: "operator (verified operator words in chat; lexical only, not with semantic or in=title; pass inside hits() for SQL)",
             },
             ProjectionSpec {
                 key: "offset",

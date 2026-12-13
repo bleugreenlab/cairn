@@ -5,6 +5,17 @@
 use crate::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use crate::turso::params;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// The visible wake carrier; agent-only attention receipts are not chat hits.
+pub(crate) const VISIBLE_ATTENTION_CARRIER: &str = "attention:briefing";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnnotationCommentRange {
+    pub start: usize,
+    pub end: usize,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -12,6 +23,8 @@ pub struct OperatorSource {
     pub text: String,
     pub generated: String,
     pub attachment_uris: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_ranges: Option<Vec<AnnotationCommentRange>>,
 }
 
 impl OperatorSource {
@@ -24,7 +37,25 @@ impl OperatorSource {
             .join("\n\n")
     }
 
+    fn comments(&self) -> Result<impl Iterator<Item = &str>, String> {
+        let ranges = self.comment_ranges.as_deref().unwrap_or_default();
+        let mut previous_end = 0;
+        for range in ranges {
+            if range.start < previous_end
+                || range.start >= range.end
+                || self.generated.get(range.start..range.end).is_none()
+            {
+                return Err("invalid operator annotation comment range".into());
+            }
+            previous_end = range.end;
+        }
+        Ok(ranges
+            .iter()
+            .map(|range| &self.generated[range.start..range.end]))
+    }
+
     pub fn validate_content(&self, content: &str) -> Result<(), String> {
+        let _ = self.comments()?;
         if self.compose() != content {
             return Err("operator source does not match delivered content".into());
         }
@@ -34,6 +65,17 @@ impl OperatorSource {
             }
         }
         Ok(())
+    }
+
+    /// The composer attests the meaning of the ranges; this checks their bytes
+    /// against the exact delivered composition, not the rendered Markdown.
+    pub fn authored_text(&self, content: &str) -> Result<String, String> {
+        self.validate_content(content)?;
+        Ok(std::iter::once(self.text.as_str())
+            .chain(self.comments()?)
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n"))
     }
 }
 
@@ -128,6 +170,112 @@ fn from_row(row: &crate::turso::Row) -> DbResult<OperatorDelivery> {
         provider_checkpoint: row.opt_text(12)?,
         created_at: row.i64(13)?,
     })
+}
+
+/// Load the sparse ledger once per rebuild, not once per event. On a live
+/// drain the carrier's unique key prefix narrows this to its own items.
+pub(crate) async fn search_deliveries(
+    db: &LocalDb,
+    event_id: Option<&str>,
+) -> DbResult<HashMap<String, Vec<OperatorDelivery>>> {
+    let event_id = event_id.map(str::to_owned);
+    db.read(move |conn| {
+        Box::pin(async move {
+            let mut schema = conn.query(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'operator_deliveries'",
+                (),
+            ).await?;
+            if schema.next().await?.is_none() {
+                return Ok(HashMap::new());
+            }
+            drop(schema);
+            let select = format!("SELECT {COLUMNS} FROM operator_deliveries");
+            let mut rows = match event_id {
+                Some(id) => {
+                    conn.query(
+                        &format!("{select} WHERE event_id = ?1 ORDER BY item_ordinal"),
+                        params![id],
+                    )
+                    .await?
+                }
+                None => {
+                    conn.query(&format!("{select} ORDER BY event_id, item_ordinal"), ())
+                        .await?
+                }
+            };
+            let mut deliveries = HashMap::<String, Vec<_>>::new();
+            while let Some(row) = rows.next().await? {
+                let delivery = match from_row(&row) {
+                    Ok(delivery) => delivery,
+                    Err(error) => {
+                        log::warn!("skipping malformed authored search ledger row: {error}");
+                        continue;
+                    }
+                };
+                deliveries
+                    .entry(delivery.event_id.clone())
+                    .or_default()
+                    .push(delivery);
+            }
+            Ok(deliveries)
+        })
+    })
+    .await
+}
+
+/// Match only the physical delivery's own item, with the same byte validation
+/// as ingestion. Other items in a wake never contribute text to the projection.
+pub(crate) fn authored_event_text(
+    event: &crate::models::Event,
+    job_id: Option<&str>,
+    data: &serde_json::Value,
+    deliveries: &[OperatorDelivery],
+) -> Option<String> {
+    if event.parent_tool_use_id.is_some() {
+        return None;
+    }
+    let texts: Vec<_> = deliveries
+        .iter()
+        .filter_map(|delivery| {
+            author_principal(&delivery.author_provenance)?;
+            if Some(delivery.job_id.as_str()) != job_id
+                || delivery.event_id != event.id
+                || delivery.run_id != event.run_id
+                || delivery.session_id != event.session_id
+                || delivery.turn_id != event.turn_id
+            {
+                return None;
+            }
+            let source: OperatorSource = serde_json::from_str(&delivery.source_payload).ok()?;
+            let content = match event.event_type.as_str() {
+                "user" if delivery.item_ordinal == 0 => data.get("content")?.as_str()?,
+                VISIBLE_ATTENTION_CARRIER => {
+                    let ordinal = usize::try_from(delivery.item_ordinal).ok()?;
+                    let item = data
+                        .get("raw")?
+                        .get("delivery_items")?
+                        .as_array()?
+                        .get(ordinal)?;
+                    if item.get("event_type")?.as_str()? != "user" {
+                        return None;
+                    }
+                    let rendered = item.get("content")?.as_str()?;
+                    if item.get("operator_message_id")?.as_str()? != delivery.id {
+                        return None;
+                    }
+                    let range: AnnotationCommentRange =
+                        serde_json::from_value(item.get("operator_content_range")?.clone()).ok()?;
+                    rendered.get(range.start..range.end)?
+                }
+                _ => return None,
+            };
+            source
+                .authored_text(content)
+                .ok()
+                .filter(|text| !text.is_empty())
+        })
+        .collect();
+    (!texts.is_empty()).then(|| texts.join("\n\n"))
 }
 
 /// Record a complete trusted source at a carrying boundary. Ordering is allocated
@@ -526,6 +674,107 @@ mod tests {
     use super::*;
 
     #[test]
+    fn comment_ranges_extract_only_exact_delivered_bytes() {
+        let quote = "> répété with nearby quote context\n\n";
+        let comment = "répété";
+        let start = quote.len();
+        let end = start + comment.len();
+        let mut source = OperatorSource {
+            text: "prose".into(),
+            generated: format!("{quote}{comment}"),
+            attachment_uris: vec![],
+            comment_ranges: Some(vec![AnnotationCommentRange { start, end }]),
+        };
+        assert_eq!(
+            source.authored_text(&source.compose()).unwrap(),
+            "prose\n\nrépété"
+        );
+        assert!(source.authored_text("prose\n\nother framing").is_err());
+
+        for (start, end) in [(start, end + 1), (start + 2, end), (end, end), (end, start)] {
+            source.comment_ranges = Some(vec![AnnotationCommentRange { start, end }]);
+            assert!(source.authored_text(&source.compose()).is_err());
+        }
+        source.comment_ranges = Some(vec![
+            AnnotationCommentRange { start, end },
+            AnnotationCommentRange { start: 0, end: 1 },
+        ]);
+        assert!(source.authored_text(&source.compose()).is_err());
+        for ranges in [None, Some(vec![])] {
+            source.comment_ranges = ranges;
+            assert_eq!(source.authored_text(&source.compose()).unwrap(), "prose");
+        }
+    }
+
+    #[test]
+    fn authored_attention_requires_the_bound_item_and_excludes_other_items() {
+        let source = OperatorSource {
+            text: "literal prose".into(),
+            generated: String::new(),
+            attachment_uris: vec![],
+            comment_ranges: None,
+        };
+        let event = crate::storage::events::reconstruct_fixture::make_event(
+            "carrier",
+            VISIBLE_ATTENTION_CARRIER,
+            "{}",
+            None,
+            None,
+            None,
+            None,
+        );
+        let mut delivery = OperatorDelivery {
+            id: "operator-message".into(),
+            job_id: "job".into(),
+            source_queue_id: None,
+            source_payload: serde_json::to_string(&source).unwrap(),
+            author_provenance: serde_json::json!({
+                "kind": "operator",
+                "principal": cairn_common::identity::PrincipalRef::Machine { device_id: "fixture".into() }
+            }).to_string(),
+            event_id: event.id.clone(),
+            item_ordinal: 1,
+            run_id: event.run_id.clone(),
+            session_id: None,
+            turn_id: None,
+            delivery_order: 1,
+            current_revision: 0,
+            provider_checkpoint: None,
+            created_at: 1,
+        };
+        let frames = "préfix: ";
+        let composition = source.compose();
+        let mut data = serde_json::json!({
+            "content": "combined wake",
+            "raw": { "delivery_items": [
+                { "event_type": "system:message", "content": "machine notice" },
+                { "event_type": "user",
+                  "content": format!("{frames}{composition}\nfooter"),
+                  "operator_message_id": delivery.id,
+                  "operator_content_range": { "start": frames.len(), "end": frames.len() + composition.len() } },
+                { "event_type": "user", "content": "another author's item" },
+            ] }
+        });
+        let extract = |event: &crate::models::Event,
+                       data: &serde_json::Value,
+                       delivery: &OperatorDelivery| {
+            authored_event_text(event, Some("job"), data, std::slice::from_ref(delivery))
+        };
+        assert_eq!(
+            extract(&event, &data, &delivery).as_deref(),
+            Some("literal prose")
+        );
+        for wrong_ordinal in [0, 2, 3] {
+            delivery.item_ordinal = wrong_ordinal;
+            assert_eq!(extract(&event, &data, &delivery), None);
+        }
+        delivery.item_ordinal = 1;
+        data["raw"]["delivery_items"][1]["operator_content_range"]["start"] = 2.into();
+        assert_eq!(extract(&event, &data, &delivery), None);
+        assert!(authored_event_text(&event, Some("job"), &data, &[]).is_none());
+    }
+
+    #[test]
     fn authenticated_ownership_and_structured_source_are_not_inferred() {
         use cairn_common::identity::PrincipalRef;
         let actor = PrincipalRef::Machine {
@@ -547,6 +796,7 @@ mod tests {
             text: "**literal**".into(),
             generated: "![Pasted image](cairn://p/CAIRN/1/images/1)".into(),
             attachment_uris: vec!["cairn://p/CAIRN/1/images/1".into()],
+            comment_ranges: None,
         };
         assert!(source.validate_content(&source.compose()).is_ok());
         assert!(source.validate_content("**literal**").is_err());

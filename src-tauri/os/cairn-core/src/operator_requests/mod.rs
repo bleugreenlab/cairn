@@ -13,6 +13,7 @@ pub mod fenced_command;
 pub(crate) mod not_started;
 pub mod registry;
 pub(crate) mod republish;
+pub mod search_upgrade;
 pub mod secret_slot;
 pub mod security_key;
 #[cfg(test)]
@@ -65,7 +66,8 @@ async fn decorate(orch: &Orchestrator, mut request: OperatorRequest) -> Operator
         Err(error) => Some(error),
         // An acceptance a restart interrupted waits for its machine to come
         // back before it is carried; the read says so.
-        Ok(_) if matches!(request.state, RequestState::Accepted | RequestState::Acting) => {
+        Ok(adapter) if matches!(request.state, RequestState::Accepted | RequestState::Acting) => {
+            request.progress = adapter.progress(orch).map(scrub_text);
             carry::waiting(orch, &request).await
         }
         Ok(_) if request.state != RequestState::Open => None,
@@ -526,6 +528,12 @@ async fn file_inner(
     if input.kind == RequestKind::CreateThread {
         return Err("A thread is requested by appending {name, jurisdiction} to the threads collection it would live in (cairn://p/PROJECT/threads, or a parent thread's cairn:~/threads), which checks who may ask and files the request; it is not filed here.".into());
     }
+    if input.kind.filed_by_cairn() {
+        return Err(format!(
+            "{} is filed by Cairn itself when a build needs it; it is not filed here.",
+            input.kind.as_str()
+        ));
+    }
     if input.act.is_some() && input.kind != RequestKind::UpstreamContribution {
         return Err(format!(
             "`act` belongs to upstream_contribution; {} takes none",
@@ -734,7 +742,9 @@ async fn file_inner(
                 json!({"act": filing.act.as_str(), "executionId": filing.execution_id}),
             )
         }
-        RequestKind::CreateThread => unreachable!("refused at the top of file_inner"),
+        RequestKind::CreateThread | RequestKind::SearchUpgrade => {
+            unreachable!("refused at the top of file_inner")
+        }
     };
     // Filing identity describes what was asked, not the moving source state
     // that resolved its fixed minimum. A redelivery must preserve that minimum.
@@ -1624,6 +1634,13 @@ async fn check_snapshot(
                     != request.target_identity
             {
                 return Err("The displayed act differs from the request's frozen act".into());
+            }
+        }
+        RequestKind::SearchUpgrade => {
+            if acceptance.target != request.target
+                || acceptance.target.as_deref() != Some(request.target_identity.as_str())
+            {
+                return Err("The displayed upgrade differs from the request's target".into());
             }
         }
     }

@@ -97,7 +97,8 @@ async fn filing_receipt_bench() {
             .unwrap();
         }
     }
-    let indexed = orch.db.search_index.rebuild(&orch.db.local).await.unwrap();
+    let index = orch.db.search_index();
+    let indexed = index.rebuild(&orch.db.local).await.unwrap();
     // The index's reader sees a commit a moment after it lands.
     let probe = cases
         .iter()
@@ -107,7 +108,7 @@ async fn filing_receipt_bench() {
     let mut visible = 0;
     for _ in 0..100 {
         visible = cairn_core::search::resource::issue_matches(
-            &orch.db.search_index,
+            &index,
             &probe,
             std::slice::from_ref(&project_id),
             None,

@@ -404,7 +404,7 @@ async fn current_documents(
             Located::At(addresses) => by_address.push((row.uri.clone(), addresses)),
         }
     }
-    let index = &orch.db.search_index;
+    let index = &orch.db.search_index();
     let keys: Vec<String> = by_key.iter().map(|(_, key)| key.clone()).collect();
     let keyed = index
         .document_metadata(&keys)

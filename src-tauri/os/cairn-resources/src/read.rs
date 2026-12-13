@@ -6312,6 +6312,282 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn authored_search_keeps_its_ranking_and_uses_the_same_sql_excerpt() {
+        use cairn_core::internal::db::DbState;
+        use cairn_core::internal::orchestrator::OrchestratorBuilder;
+        use cairn_core::internal::services::testing::TestServicesBuilder;
+        use cairn_core::internal::storage::{LocalDb, SearchIndex};
+        use cairn_core::search::{resource, stored};
+        use std::time::Duration;
+
+        let request = |run_id: &str| McpCallbackRequest {
+            run_id: Some(run_id.to_string()),
+            ..read_request()
+        };
+        let ranks = |body: &str| {
+            body.lines()
+                .filter(|line| {
+                    line.split_once(". ")
+                        .is_some_and(|(n, _)| n.parse::<u32>().is_ok())
+                })
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+
+        let config = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_migrated_for_test(config.path().join("authored.db"))
+            .await
+            .unwrap();
+        db.execute_script(
+            r#"INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('w', 'W', 1, 1);
+               INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+                 VALUES ('p', 'w', 'P', 'p', '/tmp/p', 1, 1);
+               INSERT INTO threads(id, project_id, name, created_at, updated_at)
+                 VALUES ('th', 'p', 'topic', 1, 1);
+               INSERT INTO issues(id, project_id, number, title, created_at, updated_at)
+                 VALUES ('i', 'p', 1, 'Authored search', 1, 1);
+               INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)
+                 VALUES ('x', 'recipe', 'i', 'p', 'running', 1, 1);
+               INSERT INTO jobs(id, execution_id, issue_id, project_id, status, node_name, uri_segment,
+                                created_at, updated_at)
+                 VALUES ('j', 'x', 'i', 'p', 'running', 'Builder', 'builder', 1, 1);
+               INSERT INTO runs(id, issue_id, project_id, job_id, status, session_id, created_at, updated_at)
+                 VALUES ('r', 'i', 'p', 'j', 'exited', 's', 1, 1),
+                        ('r2', 'i', 'p', 'j', 'exited', 's2', 1, 1);
+               INSERT INTO jobs(id, project_id, thread_id, status, created_at, updated_at)
+                 VALUES ('thread-job', 'p', 'th', 'running', 1, 1);
+               INSERT INTO runs(id, project_id, job_id, status, session_id, created_at, updated_at)
+                 VALUES ('thread-run', 'p', 'thread-job', 'exited', 'thread-session', 1, 1);
+               INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, created_at, updated_at)
+                 VALUES ('t1', 's', 'r', 'j', 1, 'done', 1, 1),
+                        ('t3', 's2', 'r2', 'j', 3, 'done', 3, 3),
+                        ('t5', 's', 'r', 'j', 5, 'done', 5, 5);
+               INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data,
+                                  created_at, turn_id)
+                 VALUES ('annotated', 'r', 's', 1, 1, 'user',
+                         '{"content":"quoteonly quill comment quill"}', 1, 't1'),
+                        ('prose', 'r2', 's2', 3, 3, 'user',
+                         '{"content":"prose quill"}', 3, 't3'),
+                        ('legacy', 'r', 's', 5, 5, 'user',
+                         '{"content":"legacy quill"}', 5, 't5'),
+                        ('briefing', 'r', 's', 6, 6, 'attention:briefing',
+                         '{"content":"system and operator","raw":{"delivery_items":[{"event_type":"system","content":"system"},{"event_type":"user","content":"wakeword","operator_message_id":"d3","operator_content_range":{"start":0,"end":8}}]}}',
+                         6, NULL),
+                        ('thread-event', 'thread-run', 'thread-session', 7, 7, 'user',
+                         '{"content":"threadword"}', 7, NULL);
+               INSERT INTO operator_deliveries(id, job_id, source_payload, author_provenance,
+                                  event_id, item_ordinal, run_id, session_id, turn_id, delivery_order,
+                                  created_at)
+                 VALUES ('d1', 'j',
+                         '{"text":"","generated":"quoteonly quill comment quill","attachmentUris":[],"commentRanges":[{"start":16,"end":29}]}',
+                         '{"kind":"operator","principal":{"kind":"human","issuer":"test","subject":"operator"}}',
+                         'annotated', 0, 'r', 's', 't1', 1, 1),
+                        ('d2', 'j', '{"text":"prose quill","generated":"","attachmentUris":[]}',
+                         '{"kind":"operator","principal":{"kind":"human","issuer":"test","subject":"operator"}}',
+                         'prose', 0, 'r2', 's2', 't3', 2, 3),
+                        ('d3', 'j', '{"text":"wakeword","generated":"","attachmentUris":[]}',
+                         '{"kind":"operator","principal":{"kind":"human","issuer":"test","subject":"operator"}}',
+                         'briefing', 1, 'r', 's', NULL, 3, 6),
+                        ('thread-delivery', 'thread-job', '{"text":"threadword","generated":"","attachmentUris":[]}',
+                         '{"kind":"operator","principal":{"kind":"human","issuer":"test","subject":"operator"}}',
+                         'thread-event', 0, 'thread-run', 'thread-session', NULL, 1, 7);"#,
+        )
+        .await
+        .unwrap();
+        let index = SearchIndex::open_or_create(config.path().join("index")).unwrap();
+        index.rebuild(&db).await.unwrap();
+        let db = Arc::new(db);
+        let orch = OrchestratorBuilder::new(
+            Arc::new(DbState::new(db.clone(), Arc::new(index))),
+            Arc::new(TestServicesBuilder::new().build()),
+            config.path().to_path_buf(),
+            Arc::new(crate::ResourcesHost),
+        )
+        .build();
+        let scope = CairnResource::ProjectSearch {
+            project: "p".to_string(),
+        };
+        let read = |query: &str| {
+            let params = parse_query_params(query).unwrap();
+            let orch = &orch;
+            let scope = &scope;
+            async move { resource::page(orch, &request("reader"), scope, &params).await }
+        };
+
+        let all = read("q=quill&authored=operator").await.unwrap();
+        assert_eq!(all.shown, 2, "{}", all.body);
+        assert!(!all.body.contains("quoteonly") && !all.body.contains("legacy"));
+        let annotated_uri = "cairn://p/p/1/1/builder/chat/turn/1";
+        assert!(all.body.contains(annotated_uri), "{}", all.body);
+        let secondary_uri = "cairn://p/p/1/1/builder/chat/2/3";
+        assert!(all.body.contains(secondary_uri), "{}", all.body);
+        let excerpt = all
+            .body
+            .lines()
+            .find(|line| line.starts_with("   comment "))
+            .unwrap()
+            .trim();
+
+        // Two hits() producers join the same source key. Each gets its own
+        // snippet projection; the body always comes from the ordinary one.
+        let sql = read(
+            "sql=SELECT d.uri, a.snippet, o.snippet, d.body \
+             FROM hits('quill', 'kind=chat_turn&authored=operator') a \
+             JOIN hits('quill') o USING (key) JOIN documents d USING (key) \
+             WHERE d.turn = 1 LIMIT 1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(sql.shown, 1, "{}", sql.body);
+        let mut columns = sql.body.lines().nth(2).unwrap().split('\t');
+        assert_eq!(columns.next(), Some(annotated_uri));
+        assert_eq!(columns.next(), Some(excerpt), "{}", sql.body);
+        assert!(
+            columns.next().unwrap().contains("quoteonly"),
+            "{}",
+            sql.body
+        );
+        assert_eq!(columns.next(), Some("quoteonly quill comment quill"));
+        let sql_matches = read("sql=SELECT key FROM hits('quill', 'authored=operator')")
+            .await
+            .unwrap();
+        assert_eq!(sql_matches.shown, 2, "{}", sql_matches.body);
+        assert!(
+            !sql_matches.body.contains("event:legacy"),
+            "{}",
+            sql_matches.body
+        );
+
+        let ordinary_docs = read("sql=SELECT key FROM documents WHERE kind = 'chat_turn'")
+            .await
+            .unwrap();
+        assert_eq!(ordinary_docs.shown, 4, "{}", ordinary_docs.body);
+        assert!(!ordinary_docs.body.contains("event:briefing"));
+        let wake = read(
+            "sql=SELECT d.key, d.uri, h.snippet, d.body \
+             FROM hits('wakeword', 'authored=operator') h JOIN documents d USING (key) LIMIT 1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(wake.shown, 1, "{}", wake.body);
+        let row = wake.body.lines().nth(2).unwrap();
+        let wake_uri = "cairn://p/p/1/1/builder/chat/1/6";
+        assert!(
+            row.starts_with(&format!("event:briefing\t{wake_uri}\t")),
+            "{row}"
+        );
+        let thread = read("q=threadword&authored=operator").await.unwrap();
+        let thread_uri = "cairn://p/p/topic/chat/1/7";
+        assert!(thread.body.contains(thread_uri), "{}", thread.body);
+        let thread_plain = read("q=threadword").await.unwrap();
+        assert!(
+            thread_plain.body.contains("cairn://p/p/topic/chat "),
+            "{}",
+            thread_plain.body
+        );
+        assert!(
+            !thread_plain.body.contains(thread_uri),
+            "{}",
+            thread_plain.body
+        );
+        assert!(row.contains("wakeword") && row.ends_with("\tNULL"), "{row}");
+
+        let ordinary = read("q=quoteonly&kind=chat_turn").await.unwrap();
+        assert_eq!(ordinary.shown, 1, "{}", ordinary.body);
+        assert!(ordinary.body.contains(annotated_uri), "{}", ordinary.body);
+        let empty = read("q=quoteonly&authored=operator").await.unwrap();
+        assert_eq!(empty.shown, 0, "{}", empty.body);
+        assert!(
+            empty.body.contains("no document contains: quoteonly"),
+            "{}",
+            empty.body
+        );
+        assert!(!empty.body.contains("&semantic"), "{}", empty.body);
+
+        for (query, refusal) in [
+            ("q=quill&authored=user", "use authored=operator"),
+            ("q=quill&authored=operator&semantic", "remove &semantic"),
+            (
+                "q=quill&authored=operator&in=title",
+                "cannot be combined with in=title",
+            ),
+            (
+                "sql=SELECT key FROM hits('quill', 'in=title&authored=operator')",
+                "cannot be combined with in=title in hits()",
+            ),
+        ] {
+            let Err(error) = read(query).await else {
+                panic!("accepted {query}");
+            };
+            assert!(error.contains(refusal), "{error}");
+        }
+
+        // The first ranked read starts reserving kept IDs in the background.
+        let continuation = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let first = read("q=quill&authored=operator&limit=1").await.unwrap();
+                if let Some(continuation) = first.continue_at {
+                    break continuation;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("kept search continuation");
+        let id: i64 = continuation
+            .strip_prefix("cairn://searches/")
+            .and_then(|tail| tail.strip_suffix("?limit=1"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let ranking = ranks(&all.body);
+        let recorded = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let rows = db
+                    .query_all(
+                        "SELECT filters FROM search_reads WHERE id = ?1",
+                        [id],
+                        |row| row.get::<String>(0).map_err(Into::into),
+                    )
+                    .await
+                    .unwrap();
+                if !rows.is_empty() {
+                    break rows;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("kept search record");
+        assert_eq!(recorded, ["authored=operator"]);
+        let kept = stored::page(
+            &orch,
+            &request("later-reader"),
+            &CairnResource::StoredSearch { id },
+            &parse_query_params("offset=1&limit=1").unwrap(),
+        )
+        .await
+        .unwrap();
+        let second_uri = ranking[1].split_whitespace().nth(1).unwrap();
+        assert!(ranks(&kept.body)[0].starts_with(&format!("2. {second_uri} ")));
+        let full_kept = stored::page(
+            &orch,
+            &request("later-reader"),
+            &CairnResource::StoredSearch { id },
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(full_kept.body.contains(secondary_uri), "{}", full_kept.body);
+        assert!(!full_kept.body.contains("(gone:"), "{}", full_kept.body);
+        assert!(
+            kept.body.contains("q=quill&authored=operator"),
+            "{}",
+            kept.body
+        );
+    }
+
     /// An address the grammar refuses fails the read with the grammar's own
     /// account: garbled, or naming something this runner does not have (which
     /// names the runner, the known families and the nearest one). A retired

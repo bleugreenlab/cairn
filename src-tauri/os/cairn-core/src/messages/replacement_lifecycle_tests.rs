@@ -148,6 +148,7 @@ pub async fn answer_operator_message(
             text: TYPO.into(),
             generated: String::new(),
             attachment_uris: vec![],
+            comment_ranges: None,
         },
     )
     .await;
@@ -888,6 +889,7 @@ pub async fn queue_operator_message(orch: &Orchestrator, job: &str, text: &str) 
             text: text.clone(),
             generated: String::new(),
             attachment_uris: vec![],
+            comment_ranges: None,
         };
         crate::messages::queued::enqueue_idempotent_attributed(
             &sender.db.local,
@@ -1036,6 +1038,7 @@ pub async fn correction_control_send(
             text,
             generated: String::new(),
             attachment_uris: vec![],
+            comment_ranges: None,
         };
         crate::messages::queued::enqueue_idempotent_attributed(
             &sender.db.local,
@@ -1732,6 +1735,7 @@ pub async fn opening_delivered(
         text: TYPO.into(),
         generated: String::new(),
         attachment_uris: vec![],
+        comment_ranges: None,
     };
     let principal = actor();
     let message = crate::messages::db::insert_operator_thread_message(

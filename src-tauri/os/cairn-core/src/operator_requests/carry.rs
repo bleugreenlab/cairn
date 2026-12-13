@@ -68,6 +68,11 @@ fn candidate(orch: &Orchestrator, attempt: &RequestAttempt) -> Result<(), String
     if accepted.kind == RequestKind::CreateThread {
         return Err("a create_thread acceptance is dispatched or recovered by its own consumer, never carried".into());
     }
+    // An unclaimed acceptance is dispatched as it stands, and a claimed one
+    // is settled by its own recovery, which never reruns the rebuild.
+    if accepted.kind == RequestKind::SearchUpgrade {
+        return Err("a search_upgrade acceptance is dispatched or settled by its own consumer, never carried".into());
+    }
     // A claimed action may already have started its publication under this
     // attempt's key; a carry's new attempt would start another.
     let action = accepted

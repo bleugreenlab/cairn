@@ -178,6 +178,9 @@ pub struct SearchFilters {
     /// Match the query against the title field only (the `in=title` axis).
     #[serde(default)]
     pub title_only: bool,
+    /// Match only against the selected verified authored-text projection.
+    #[serde(default)]
+    pub authored: Option<cairn_common::contract::AuthoredSearch>,
     /// Only include results after this timestamp
     pub since: Option<i64>,
     /// Only include results created at or before this timestamp.

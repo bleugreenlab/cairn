@@ -220,10 +220,17 @@ pub fn message_uri(msg: &Message) -> Option<String> {
 /// URI-addressable, or the post-in-this-conversation affordance when the
 /// sender is an external session.
 pub fn render_direct_message(msg: &Message, reader_job_id: &str) -> String {
+    render_direct_message_with_range(msg, reader_job_id).0
+}
+
+pub(crate) fn render_direct_message_with_range(
+    msg: &Message,
+    reader_job_id: &str,
+) -> (String, std::ops::Range<usize>) {
     // A camp's wake leads with its own camp line; a camp has no inbox, so it
     // gets no reply hint.
     if is_camp_sender(&msg.sender_name) && camp_line_slug(&msg.content).is_some() {
-        return msg.content.clone();
+        return (msg.content.clone(), 0..msg.content.len());
     }
     let others: Vec<String> = msg
         .recipients
@@ -235,15 +242,21 @@ pub fn render_direct_message(msg: &Message, reader_job_id: &str) -> String {
         Some(client) => client_sender_display(client),
         None => msg.sender_name.clone(),
     };
-    let head = if others.is_empty() {
-        format!("{HEADER_PREFIX}{sender}] {}", msg.content)
+    let mut head = if others.is_empty() {
+        format!("{HEADER_PREFIX}{sender}] ")
     } else {
         format!(
-            "{HEADER_PREFIX}{sender}{CC_SEPARATOR}{}] {}",
-            others.join(", "),
-            msg.content
+            "{HEADER_PREFIX}{sender}{CC_SEPARATOR}{}] ",
+            others.join(", ")
         )
     };
+    let start = head.len();
+    head.push_str(&msg.content);
+    let range = start..head.len();
+    (with_direct_message_hint(head, msg, &others), range)
+}
+
+fn with_direct_message_hint(head: String, msg: &Message, others: &[String]) -> String {
     if let Some(client) = &msg.sender_client {
         let hint = client_sender_hint(client);
         return match message_uri(msg) {

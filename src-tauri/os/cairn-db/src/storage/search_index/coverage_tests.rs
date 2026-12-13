@@ -414,6 +414,8 @@ fn a_document_dated_past_thirty_years_ahead_is_refused() {
         role: String::new(),
         title: String::new(),
         body: String::new(),
+        operator_authored: None,
+        authored_event: None,
         created_at,
         turn_id: None,
         session_id: None,
