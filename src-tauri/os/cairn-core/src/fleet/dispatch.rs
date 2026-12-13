@@ -3791,6 +3791,11 @@ impl Fleet {
             // batch's observed upload is retired by its own acknowledgement.
             self.settle_request_publication(&key.0);
         }
+        // Each annotation counts one display of a notice. That holds because no
+        // caller re-presents a `NoMatchingExecutor` it got from here: placement
+        // classifies it structural, so the run loop returns it rather than
+        // waiting, and a check lane surfaces a placement refusal rather than
+        // retrying it. Making it capacity-shaped would make every retry count.
         crate::resource_notices::annotate_refusal(orch, &mut executed.outcome).await;
         executed
     }
