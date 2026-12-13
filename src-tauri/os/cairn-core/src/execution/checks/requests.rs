@@ -2636,7 +2636,9 @@ pub(crate) async fn judged_answer(
         {
             crate::execution::checks_status::observation_verdict_by_id(db, project_id, id)
                 .await
-                .inspect_err(|error| log::debug!("check request answer judged as recorded: {error}"))
+                .inspect_err(|error| {
+                    log::debug!("check request answer judged as recorded: {error}")
+                })
                 .ok()
                 .flatten()
         }

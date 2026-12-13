@@ -1690,11 +1690,11 @@ mod tests {
     /// same words in their own modules.)
     #[tokio::test]
     async fn one_unverified_lint_row_reads_the_same_on_every_surface() {
+        use super::fixture::REASON;
         use crate::execution::checks_status::{
             format_check_wake_body, job_observation_verdicts, observation_verdict, LaneRow,
             VerdictState,
         };
-        use super::fixture::REASON;
         let expected = format!("unverified \u{2014} {REASON}");
         let db = crate::execution::cache::testing::cache_db().await;
         super::fixture::record_unverified_lint_observation(&db);

@@ -588,21 +588,26 @@ mod tests {
             not_recorded: None,
         };
         let answer = super::CheckRequestAnswer::Complete {
-            result: Box::new(crate::execution::checks::manual::manual_configured_check_result(
-                "rust-lint",
-                "cairn",
-                "head".into(),
-                "head-tree".into(),
-                "head-input".into(),
-                Some("bun run check:rust"),
-                outcome,
-            )),
+            result: Box::new(
+                crate::execution::checks::manual::manual_configured_check_result(
+                    "rust-lint",
+                    "cairn",
+                    "head".into(),
+                    "head-tree".into(),
+                    "head-input".into(),
+                    Some("bun run check:rust"),
+                    outcome,
+                ),
+            ),
         };
         let observation = "cairn://p/cairn/check-observations/7";
         let judged = super::super::judged_answer(&db, "project-a", answer.clone()).await;
         assert_eq!(
             super::summary(&judged),
-            format!("unverified \u{2014} {} (fresh), {observation}", fixture::REASON)
+            format!(
+                "unverified \u{2014} {} (fresh), {observation}",
+                fixture::REASON
+            )
         );
         fixture::land_clean_base(&db).await;
         let judged = super::super::judged_answer(&db, "project-a", answer).await;
