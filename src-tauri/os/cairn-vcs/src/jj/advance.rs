@@ -415,18 +415,19 @@ fn capture_replay_typed(
     let workspace = crate::load_workspace(store).map_err(AdvanceCaptureError::Repository)?;
     let loader = workspace.repo_loader();
     let repo = futures::executor::block_on(async {
-        let heads = loader
-            .op_heads_store()
-            .get_op_heads()
-            .await
-            .map_err(|error| AdvanceCaptureError::Repository(error.to_string()))?;
-        let [head] = heads.as_slice() else {
-            return Err(AdvanceCaptureError::UnsettledOperations { heads: heads.len() });
+        let operation = match crate::settled_head_of(
+            workspace.repo_path(),
+            loader,
+            crate::AncestorHeads::Prune,
+        )
+        .await
+        .map_err(AdvanceCaptureError::Repository)?
+        {
+            crate::OperationHeads::Settled(operation) => operation,
+            crate::OperationHeads::Split(heads) => {
+                return Err(AdvanceCaptureError::UnsettledOperations { heads: heads.len() });
+            }
         };
-        let operation = loader
-            .load_operation(head)
-            .await
-            .map_err(|error| AdvanceCaptureError::Repository(error.to_string()))?;
         loader
             .load_at(&operation)
             .await

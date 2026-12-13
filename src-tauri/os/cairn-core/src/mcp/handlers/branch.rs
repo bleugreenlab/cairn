@@ -87,20 +87,27 @@ async fn resolve_run_coordinate(
         .project_path
         .ok_or_else(|| format!("project '{}' has no local repository", project.project_id))?;
     let repository_path = crate::jj::project_store_dir(&orch.config_dir, &project_path);
-    let commit_id = cairn_vcs::resolve_coordinate(&repository_path, &rev)
-        .await
-        .map_err(|error| {
-            let error = map_own_coordinate_error(error, &rev, own_branch.as_deref());
-            if matches!(error, BranchRefResolutionError::OwnBranchLost { .. }) {
-                log::error!(
+    let commit_id = match cairn_vcs::resolve_coordinate(&repository_path, &rev).await {
+        Ok(commit_id) => commit_id,
+        Err(error) => {
+            let mut error = map_own_coordinate_error(error, &rev, own_branch.as_deref());
+            match &mut error {
+                BranchRefResolutionError::OwnBranchLost { .. } => log::error!(
                     "run {} (job {}) lost its own branch `{rev}`: it no longer resolves in {}",
                     run.run_id,
                     run.job_id,
                     repository_path.display()
-                );
+                ),
+                BranchRefResolutionError::UnsettledStore { own_head, .. }
+                    if own_branch.as_deref() == Some(rev.as_str()) =>
+                {
+                    *own_head = last_accepted_head(&db, &project.project_id, &rev).await;
+                }
+                _ => {}
             }
-            error.to_string()
-        })?;
+            return Err(error.to_string());
+        }
+    };
     let default_commit_id =
         resolve_default_for_read(&repository_path, &project.default_branch, &commit_id).await;
     Ok(BranchResolution {
@@ -262,6 +269,28 @@ fn map_own_coordinate_error(
         };
     }
     map_coordinate_error(error, requested)
+}
+
+/// The head most recently accepted onto `branch`, as its open pull request
+/// records it (`record_accepted_branch_head`): a commit id an agent can still
+/// name while the branch name itself does not resolve. `None` when no open
+/// pull request tracks the branch or the lookup fails.
+async fn last_accepted_head(
+    db: &crate::storage::LocalDb,
+    project_id: &str,
+    branch: &str,
+) -> Option<String> {
+    db.query_opt(
+        "SELECT head_sha FROM merge_requests
+         WHERE project_id = ?1 AND source_branch = ?2 AND status = 'open'
+           AND head_sha IS NOT NULL
+         ORDER BY updated_at DESC LIMIT 1",
+        (project_id.to_string(), branch.to_string()),
+        |row| row.text(0),
+    )
+    .await
+    .ok()
+    .flatten()
 }
 
 /// The coordinate a job's own reads and writes address: the branch it minted,
@@ -1194,6 +1223,15 @@ pub(crate) enum BranchRefResolutionError {
     OwnBranchLost {
         branch: String,
     },
+    /// The project's store holds concurrent operation histories no writer has
+    /// combined, so no branch name resolves; commit ids still do.
+    UnsettledStore {
+        requested: String,
+        heads: Vec<String>,
+        /// The calling job's last accepted head, when the request named its
+        /// own branch and one is recorded.
+        own_head: Option<String>,
+    },
 }
 
 impl std::fmt::Display for BranchRefResolutionError {
@@ -1260,6 +1298,37 @@ impl std::fmt::Display for BranchRefResolutionError {
                  where the next attempt will find it, such as a comment on the issue, then end \
                  your turn. A new execution of the issue starts on a fresh branch."
             ),
+            // A publication in flight is waited out before this is raised, so
+            // reaching it means a writer outside Cairn's serialized writers.
+            Self::UnsettledStore {
+                requested,
+                heads,
+                own_head,
+            } => {
+                write!(
+                    f,
+                    "Branch ref '{requested}' cannot be resolved right now: the project's \
+                     version-control store has {} operation histories ({}), recorded \
+                     concurrently by something outside Cairn's serialized writers (for example a \
+                     `jj` command in a shell), that no writer has combined yet. This branch did \
+                     not cause it, and retrying will not help until a Cairn writer settles the \
+                     store. Reads and runs by full commit id still work",
+                    heads.len(),
+                    heads.join(", ")
+                )?;
+                match own_head {
+                    Some(head) => write!(f, ": pass `branch:\"{head}\"`, this branch's last head")?,
+                    None => write!(
+                        f,
+                        ": pass the commit id of the head `cairn:~/diff` shows as `branch:`"
+                    )?,
+                }
+                write!(
+                    f,
+                    ". Please report this through `cairn://bug`: it means some writer is not \
+                     taking Cairn's store lock."
+                )
+            }
         }
     }
 }
@@ -1297,6 +1366,13 @@ fn map_coordinate_error(
             reason: refusal.as_ref().map(|refusal| refusal.reason.clone()),
             commands: refusal.map(|refusal| refusal.commands).unwrap_or_default(),
         },
+        cairn_vcs::CoordinateResolutionError::Unsettled { heads } => {
+            BranchRefResolutionError::UnsettledStore {
+                requested: requested.to_string(),
+                heads,
+                own_head: None,
+            }
+        }
         other => BranchRefResolutionError::Unresolvable {
             requested: requested.to_string(),
             diagnostic: other.to_string(),
@@ -1956,6 +2032,41 @@ mod tests {
             map_own_coordinate_error(absent(base), base, Some("agent/cairn-1-builder-0")),
             BranchRefResolutionError::Unresolvable { .. }
         ));
+    }
+
+    /// A split store is not the agent's doing and not fixed by retrying; the
+    /// refusal has to say so and name the commit-id workaround, with the
+    /// branch's own head when one is known.
+    #[test]
+    fn an_unsettled_store_names_the_commit_id_workaround() {
+        let branch = "agent/cairn-9167-builder-0";
+        let split = || cairn_vcs::CoordinateResolutionError::Unsettled {
+            heads: vec!["aa11".into(), "bb22".into()],
+        };
+        let error = map_own_coordinate_error(split(), branch, Some(branch));
+        assert!(
+            matches!(
+                &error,
+                BranchRefResolutionError::UnsettledStore { own_head: None, .. }
+            ),
+            "{error:?}"
+        );
+        let unknown = error.to_string();
+        assert!(
+            unknown.contains("2 operation histories (aa11, bb22)"),
+            "{unknown}"
+        );
+        assert!(unknown.contains("retrying will not help"), "{unknown}");
+        assert!(unknown.contains("cairn:~/diff"), "{unknown}");
+        assert!(unknown.contains("cairn://bug"), "{unknown}");
+
+        let mut error = map_own_coordinate_error(split(), branch, Some(branch));
+        if let BranchRefResolutionError::UnsettledStore { own_head, .. } = &mut error {
+            *own_head = Some("0123abcd".into());
+        }
+        let known = error.to_string();
+        assert!(known.contains("branch:\"0123abcd\""), "{known}");
+        assert!(!known.contains("cairn:~/diff"), "{known}");
     }
 
     #[test]

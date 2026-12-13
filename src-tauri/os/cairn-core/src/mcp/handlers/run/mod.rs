@@ -5093,6 +5093,70 @@ pub(crate) mod slot_publication_tests {
         );
         drop(lock(&orch, &fx).await);
     }
+    /// The incident's shape through Cairn's own paths: a run resolving its
+    /// branch while the commit barrier lands and exports onto it, which
+    /// publishes several jj operations back to back. Every resolution answers,
+    /// with the head before or the head after, and the first one after the
+    /// barrier returns names the commit it just landed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(jj)]
+    async fn a_run_resolving_its_branch_beside_a_publication_is_never_refused() {
+        let Some(fx) = straddle(None, &[("mine.rs", "the batch's work\n")]).await else {
+            eprintln!(
+                "skipping a_run_resolving_its_branch_beside_a_publication: jj not resolvable"
+            );
+            return;
+        };
+        let fx = Arc::new(fx);
+        let orch = orchestrator(&fx).await;
+        let resolve =
+            || crate::mcp::handlers::branch::resolve_current_for_run(&orch, "run-feature");
+        let before = resolve()
+            .await
+            .expect("the run's branch resolves")
+            .commit_id;
+        assert_eq!(before, fx.bookmark());
+
+        let publisher = cairn_common::task::spawn({
+            let (orch, fx) = (orch.clone(), fx.clone());
+            async move {
+                publish_visible_slot_delta(
+                    &orch,
+                    &fx.target,
+                    &fx.request,
+                    &fx.delta,
+                    "the batch",
+                    None,
+                    None,
+                )
+                .await
+                .is_ok()
+            }
+        });
+        let mut seen = std::collections::BTreeSet::new();
+        let mut reads = 0;
+        while !publisher.is_finished() {
+            let resolved = resolve()
+                .await
+                .unwrap_or_else(|error| panic!("read {reads} beside the publication: {error}"));
+            seen.insert(resolved.commit_id);
+            reads += 1;
+        }
+        assert!(publisher.await.unwrap(), "the batch published");
+        let published = fx.bookmark();
+        assert_ne!(published, before, "the batch landed");
+        assert_eq!(
+            resolve()
+                .await
+                .expect("resolves after the barrier")
+                .commit_id,
+            published,
+            "the run resolves the head the barrier just landed"
+        );
+        seen.remove(&before);
+        seen.remove(&published);
+        assert!(seen.is_empty(), "no third head was ever served: {seen:?}");
+    }
     /// A landing is only as good as the reservation it runs under. One whose
     /// reservation does not cover its branch is held, its sealed commit kept
     /// under its ref, and the branch is never published.

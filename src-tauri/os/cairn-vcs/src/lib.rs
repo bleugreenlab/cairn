@@ -144,6 +144,15 @@ pub enum CoordinateResolutionError {
         /// maintainer's commands. `None` until a repair has been attempted.
         refusal: Option<Box<jj::RepairRefusal>>,
     },
+    /// The store's operation log holds several heads that are not ancestors of
+    /// one another, even after waiting out any publication in flight (see
+    /// [`settled_head_of`]). Each head holds a different bookmark view, so a
+    /// symbolic read has no single answer until a writer settles the store; a
+    /// read by immutable commit ID is unaffected.
+    Unsettled {
+        /// The concurrent heads, by full hexadecimal ID, sorted.
+        heads: Vec<String>,
+    },
     Repository(String),
 }
 
@@ -1443,6 +1452,13 @@ impl std::fmt::Display for CoordinateResolutionError {
                 "revision coordinate {coordinate:?} has several competing targets ({})",
                 targets.join(", ")
             ),
+            Self::Unsettled { heads } => write!(
+                f,
+                "the store has {} concurrent operation heads ({}); literal inspection requires \
+                 one settled operation and does not reconcile them",
+                heads.len(),
+                heads.join(", ")
+            ),
             Self::Repository(diagnostic) => write!(f, "load jj repository: {diagnostic}"),
         }
     }
@@ -1695,21 +1711,40 @@ pub enum SettledOperation {
 
 /// Read the store's operation heads in process, without running jj and so
 /// without settling a split log. The one rule for "settled" is
-/// [`settled_head`], which [`load_repo_at_head`] shares.
+/// [`settled_head_of`], which [`load_repo_at_head`] shares.
 pub fn settled_operation(repository_path: &Path) -> Result<SettledOperation, String> {
     let workspace = load_workspace(repository_path)?;
-    let heads =
-        futures::executor::block_on(workspace.repo_loader().op_heads_store().get_op_heads())
-            .map_err(|error| {
-                format!(
-                    "read the operation heads of {}: {error}",
-                    repository_path.display()
-                )
-            })?;
-    Ok(match settled_head(heads) {
-        Ok(head) => SettledOperation::Single(head.hex()),
-        Err(heads) => SettledOperation::Split(heads.iter().map(|head| head.hex()).collect()),
+    let heads = futures::executor::block_on(settled_head_of(
+        workspace.repo_path(),
+        workspace.repo_loader(),
+        AncestorHeads::Prune,
+    ))
+    .map_err(|error| {
+        format!(
+            "read the operation heads of {}: {error}",
+            repository_path.display()
+        )
+    })?;
+    Ok(match heads {
+        OperationHeads::Settled(operation) => SettledOperation::Single(operation.id().hex()),
+        OperationHeads::Split(heads) => {
+            log_split(repository_path, &heads);
+            SettledOperation::Split(heads)
+        }
     })
+}
+
+/// Cairn's own publications are serialized by its store writer lock, so they
+/// cannot leave concurrent heads; one that survives the wait means some writer
+/// ran outside that lock (a `jj` command in a shell, say) and is worth finding.
+fn log_split(repository_path: &Path, heads: &[String]) {
+    log::error!(
+        "the jj store at {} has {} concurrent operation heads ({}) that no writer has merged; \
+         symbolic reads refuse until one does",
+        repository_path.display(),
+        heads.len(),
+        heads.join(", ")
+    );
 }
 
 /// One operation head whose index holds every commit in `commits`, for a read
@@ -1767,15 +1802,125 @@ pub fn operation_indexing(repository_path: &Path, commits: &[&str]) -> Result<St
     })
 }
 
-/// The single operation head, or every head (sorted) when there is not exactly
-/// one. The one place the store decides whether it is settled.
-fn settled_head(mut heads: Vec<OperationId>) -> Result<OperationId, Vec<OperationId>> {
-    heads.sort();
-    if heads.len() == 1 {
-        Ok(heads.remove(0))
-    } else {
-        Err(heads)
+/// What a literal reader finds at the store's operation heads.
+pub(crate) enum OperationHeads {
+    /// The one operation every symbolic read in this pass answers from.
+    Settled(jj_lib::operation::Operation),
+    /// Concurrent heads no writer has merged yet, by full hexadecimal ID,
+    /// sorted. Only a writer may combine them.
+    Split(Vec<String>),
+}
+
+/// Whether a head that is an ancestor of another head counts as settled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AncestorHeads {
+    /// Answer from the descendant, as jj itself would. Right for every reader.
+    Prune,
+    /// Refuse. For a pass that rewrites the operation log, which must not
+    /// leave a stale head file naming an operation it removed.
+    Keep,
+}
+
+/// The store's one settled operation head: the single place this crate decides
+/// whether the operation log is settled, without writing anything.
+///
+/// jj publishes an operation by writing the new head file and then removing
+/// its parent's, both under the op-heads lock, so an unlocked listing can see
+/// the parent and the child together, or neither. jj's own `resolve_op_heads`
+/// answers that by taking the lock, re-reading, and dropping heads that are
+/// ancestors of other heads (a writer that died between the two steps leaves
+/// one), and only then merging. A reader must never merge, which would write
+/// an operation and publish a view nobody judged; the first two steps write
+/// nothing, so this does exactly those.
+///
+/// The fallback listing and the ancestry walk run under the same lock a
+/// publication holds, so the listing is a stable snapshot: no publication is
+/// half done inside it, and a second publication cannot start between the
+/// wait and the read. The lock is jj's own `FileLock` on the file
+/// `SimpleOpHeadsStore::lock` uses (`op_heads/heads/lock` under `repo_path`),
+/// taken directly because the guard `OpHeadsStore::lock` returns is not
+/// `Send`, and holding it across an await would make every async resolver
+/// non-`Send`; `FileLock` is. Writers hold it for two filesystem calls, so a
+/// reader waits microseconds. A stale ancestor head is left in place for the
+/// next writer, whose own resolution removes it. Taking the lock creates and
+/// removes jj's lock file, which is lock bookkeeping, not an operation or a
+/// view.
+pub(crate) async fn settled_head_of(
+    repo_path: &Path,
+    loader: &jj_lib::repo::RepoLoader,
+    ancestors: AncestorHeads,
+) -> Result<OperationHeads, String> {
+    let store = loader.op_heads_store();
+    // An unlocked listing can be empty mid-publication ("no head operation");
+    // that is "not exactly one", not a fault, so it falls through to the lock.
+    if let Ok(heads) = store.get_op_heads().await {
+        if let [head] = heads.as_slice() {
+            return load_operation(loader, head)
+                .await
+                .map(OperationHeads::Settled);
+        }
     }
+    if store
+        .downcast_ref::<jj_lib::simple_op_heads_store::SimpleOpHeadsStore>()
+        .is_none()
+    {
+        return Err(format!(
+            "the store's operation heads are kept by `{}`, whose lock a reader cannot take",
+            store.name()
+        ));
+    }
+    let lock_path = repo_path.join("op_heads").join("heads").join("lock");
+    let _lock = jj_lib::lock::FileLock::lock(lock_path)
+        .map_err(|error| format!("take the operation-heads lock: {error}"))?;
+    #[cfg(test)]
+    tests::after_op_heads_lock();
+    let heads = store
+        .get_op_heads()
+        .await
+        .map_err(|error| format!("read the operation heads: {error}"))?;
+    if let [head] = heads.as_slice() {
+        return load_operation(loader, head)
+            .await
+            .map(OperationHeads::Settled);
+    }
+    let mut remaining = match ancestors {
+        AncestorHeads::Keep => heads,
+        AncestorHeads::Prune => {
+            let mut operations = Vec::with_capacity(heads.len());
+            for head in &heads {
+                operations.push(load_operation(loader, head).await?);
+            }
+            let mut descendants = jj_lib::dag_walk_async::heads(
+                operations,
+                |operation: &jj_lib::operation::Operation| operation.id().clone(),
+                async |operation: &jj_lib::operation::Operation| operation.parents().await,
+            )
+            .await
+            .map_err(|error| format!("walk the operation heads' ancestry: {error}"))?;
+            if descendants.len() == 1 {
+                let operation = descendants.drain().next().expect("one descendant");
+                return Ok(OperationHeads::Settled(operation));
+            }
+            descendants
+                .iter()
+                .map(|operation| operation.id().clone())
+                .collect()
+        }
+    };
+    remaining.sort();
+    Ok(OperationHeads::Split(
+        remaining.iter().map(|head| head.hex()).collect(),
+    ))
+}
+
+async fn load_operation(
+    loader: &jj_lib::repo::RepoLoader,
+    head: &OperationId,
+) -> Result<jj_lib::operation::Operation, String> {
+    loader
+        .load_operation(head)
+        .await
+        .map_err(|error| format!("load operation {}: {error}", head.hex()))
 }
 
 /// Build an immutable, unpublished import candidate at an exact source operation.
@@ -1926,24 +2071,18 @@ async fn load_repo_at_head(
     let workspace = Workspace::load(&settings, repository_path, &stores, &working_copies)
         .map_err(|error| CoordinateResolutionError::Repository(error.to_string()))?;
     let loader = workspace.repo_loader();
-    let heads = loader
-        .op_heads_store()
-        .get_op_heads()
-        .await
-        .map_err(|error| CoordinateResolutionError::Repository(error.to_string()))?;
-    let head = settled_head(heads).map_err(|heads| {
-        CoordinateResolutionError::Repository(format!(
-            "the store has {} operation heads; literal inspection requires one settled operation \
-             and does not reconcile them",
-            heads.len()
-        ))
-    })?;
     // load_at_head resolves concurrent operations by publishing a merged view.
     // A read must instead capture one operation or refuse an unsettled store.
-    let operation = loader
-        .load_operation(&head)
+    let operation = match settled_head_of(workspace.repo_path(), loader, AncestorHeads::Prune)
         .await
-        .map_err(|error| CoordinateResolutionError::Repository(error.to_string()))?;
+        .map_err(CoordinateResolutionError::Repository)?
+    {
+        OperationHeads::Settled(operation) => operation,
+        OperationHeads::Split(heads) => {
+            log_split(repository_path, &heads);
+            return Err(CoordinateResolutionError::Unsettled { heads });
+        }
+    };
     loader
         .load_at(&operation)
         .await
@@ -2270,6 +2409,23 @@ mod tests {
                 "{expected}|Logical Author|logical@cairn.local|Logical Author|logical@cairn.local"
             )
         );
+    }
+
+    std::thread_local! {
+        static AFTER_OP_HEADS_LOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Run `hook` on this thread the next time [`settled_head_of`] holds the
+    /// op-heads lock, before it lists the heads.
+    fn set_after_op_heads_lock(hook: Box<dyn FnOnce()>) {
+        AFTER_OP_HEADS_LOCK.with(|slot| *slot.borrow_mut() = Some(hook));
+    }
+
+    pub(super) fn after_op_heads_lock() {
+        if let Some(hook) = AFTER_OP_HEADS_LOCK.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
     }
 
     fn runtime() -> tokio::runtime::Runtime {
@@ -3277,6 +3433,253 @@ mod tests {
         })
     }
 
+    /// jj publishes by writing the child's head file and then removing the
+    /// parent's, under the op-heads lock. A reader that lists the heads in
+    /// between waits for the publisher instead of calling the store split, and
+    /// answers from the published child without writing anything.
+    #[test]
+    fn a_publication_in_flight_is_waited_out_not_refused() {
+        let (_dir, store, local, _) = conflicted_bookmark_fixture();
+        let (parent, child, commit) = runtime().block_on(async {
+            let repo = load_repo_at_head(&store).await.unwrap();
+            let parent_id = CommitId::try_from_hex(&local).unwrap();
+            let tree = repo.store().get_commit(&parent_id).unwrap().tree();
+            let mut tx = repo.start_transaction();
+            let commit = tx
+                .repo_mut()
+                .new_commit(vec![parent_id], tree)
+                .set_description("in flight")
+                .write()
+                .await
+                .unwrap();
+            tx.repo_mut().set_local_bookmark_target(
+                RefName::new("in-flight"),
+                RefTarget::normal(commit.id().clone()),
+            );
+            let unpublished = tx.write("publication in flight").await.unwrap();
+            let child = unpublished.operation().id().hex();
+            unpublished.leave_unpublished();
+            (repo.op_id().hex(), child, commit.id().hex())
+        });
+        let heads_dir = store.join(".jj/repo/op_heads/heads");
+
+        // The publisher's first step, under jj's own op-heads lock (the one
+        // `UnpublishedOperation::publish` takes): the child is a head and the
+        // parent still is.
+        let workspace = load_workspace(&store).unwrap();
+        let lock =
+            futures::executor::block_on(workspace.repo_loader().op_heads_store().lock()).unwrap();
+        std::fs::write(heads_dir.join(&child), "").unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader_store = store.clone();
+        let reader = std::thread::spawn(move || {
+            let answer = runtime().block_on(resolve_coordinate(&reader_store, "in-flight"));
+            sender.send(answer).unwrap();
+        });
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "the reader waits on the publisher's lock rather than refusing"
+        );
+
+        // The publisher's second step, then its release.
+        std::fs::remove_file(heads_dir.join(&parent)).unwrap();
+        drop(lock);
+        let answer = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the reader answers once the publication lands");
+        reader.join().unwrap();
+        assert_eq!(answer.unwrap(), commit);
+        assert_eq!(op_heads(&store), vec![child], "the reader wrote nothing");
+    }
+
+    /// The incident's shape: a run resolving its branch while publications
+    /// land one after another. Every publication passes through the instant
+    /// where parent and child are both heads; no read may call that a split.
+    #[test]
+    fn a_reader_beside_a_publishing_writer_never_sees_a_split() {
+        let (_dir, store, local, _) = conflicted_bookmark_fixture();
+        let writer = std::thread::spawn({
+            let store = store.clone();
+            move || {
+                runtime().block_on(async {
+                    let mut repo = load_repo_at_head(&store).await.unwrap();
+                    for n in 0..300 {
+                        repo = repo
+                            .start_transaction()
+                            .commit(format!("publication {n}"))
+                            .await
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let runtime = runtime();
+        let mut reads = 0;
+        // Polling the thread, not a flag it sets, so a writer that panics
+        // ends the loop and its panic surfaces at the join.
+        while !writer.is_finished() {
+            match runtime.block_on(resolve_coordinate(&store, "keep-l")) {
+                Ok(commit) => assert_eq!(commit, local),
+                Err(error) => panic!("read {reads} beside a publication refused: {error}"),
+            }
+            reads += 1;
+        }
+        writer.join().unwrap();
+        assert!(reads > 0, "the reader overlapped the publications");
+        assert_eq!(op_heads(&store).len(), 1);
+    }
+
+    /// The fallback listing is taken under the lock, not after waiting for it.
+    /// Waiting and then listing would let a second publication start in
+    /// between, and its half-done pair is a split to the strict policy log
+    /// truncation uses. Here a second publisher starts the instant the reader
+    /// holds the lock and stops between its two steps; the reader still sees
+    /// one head.
+    #[test]
+    fn the_fallback_listing_is_a_locked_snapshot() {
+        let (_dir, store, local, _) = conflicted_bookmark_fixture();
+        let parent = op_heads(&store).remove(0);
+        let child = runtime().block_on(async {
+            let repo = load_repo_at_head(&store).await.unwrap();
+            let parent_id = CommitId::try_from_hex(&local).unwrap();
+            let tree = repo.store().get_commit(&parent_id).unwrap().tree();
+            let mut tx = repo.start_transaction();
+            tx.repo_mut()
+                .new_commit(vec![parent_id], tree)
+                .write()
+                .await
+                .unwrap();
+            let unpublished = tx.write("first publication").await.unwrap();
+            let child = unpublished.operation().id().hex();
+            unpublished.leave_unpublished();
+            child
+        });
+        let heads_dir = store.join(".jj/repo/op_heads/heads");
+        // Never loaded: the strict policy only lists it.
+        let second = "ab".repeat(64);
+
+        let workspace = load_workspace(&store).unwrap();
+        let first_lock =
+            futures::executor::block_on(workspace.repo_loader().op_heads_store().lock()).unwrap();
+        std::fs::write(heads_dir.join(&child), "").unwrap();
+
+        let (added_tx, added) = std::sync::mpsc::channel();
+        let (finish, finish_rx) = std::sync::mpsc::channel::<()>();
+        let publisher = Arc::new(std::sync::Mutex::new(None));
+        let (answer_tx, answer) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn({
+            let (store, heads_dir, second, publisher) = (
+                store.clone(),
+                heads_dir.clone(),
+                second.clone(),
+                publisher.clone(),
+            );
+            move || {
+                let hook_store = store.clone();
+                set_after_op_heads_lock(Box::new(move || {
+                    let handle = std::thread::spawn(move || {
+                        let workspace = load_workspace(&hook_store).unwrap();
+                        let _lock = futures::executor::block_on(
+                            workspace.repo_loader().op_heads_store().lock(),
+                        )
+                        .unwrap();
+                        std::fs::write(heads_dir.join(&second), "").unwrap();
+                        added_tx.send(()).unwrap();
+                        finish_rx
+                            .recv_timeout(std::time::Duration::from_secs(30))
+                            .unwrap();
+                        std::fs::remove_file(heads_dir.join(&second)).unwrap();
+                    });
+                    *publisher.lock().unwrap() = Some(handle);
+                    // Room for the second publisher to write its head, were
+                    // the reader's listing not under the lock.
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }));
+                let workspace = load_workspace(&store).unwrap();
+                let heads = runtime()
+                    .block_on(settled_head_of(
+                        workspace.repo_path(),
+                        workspace.repo_loader(),
+                        AncestorHeads::Keep,
+                    ))
+                    .unwrap();
+                answer_tx
+                    .send(match heads {
+                        OperationHeads::Settled(operation) => Ok(operation.id().hex()),
+                        OperationHeads::Split(heads) => Err(heads),
+                    })
+                    .unwrap();
+            }
+        });
+        assert!(
+            answer
+                .recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "the reader waits on the first publisher's lock"
+        );
+        std::fs::remove_file(heads_dir.join(&parent)).unwrap();
+        drop(first_lock);
+
+        let answer = answer
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the reader answers");
+        reader.join().unwrap();
+        assert_eq!(
+            answer,
+            Ok(child.clone()),
+            "the listing saw the second publication's first step"
+        );
+        added
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the second publisher ran once the reader let go");
+        finish.send(()).unwrap();
+        let handle = publisher.lock().unwrap().take().expect("the hook ran");
+        handle.join().unwrap();
+        assert_eq!(op_heads(&store), vec![child]);
+    }
+
+    /// A writer that died between adding its head and removing its parent's
+    /// leaves a head that is an ancestor of another. A reader answers from the
+    /// descendant, as jj would, and leaves the stale file for the next writer;
+    /// a pass that rewrites the log still refuses it.
+    #[test]
+    fn a_stale_ancestor_head_is_read_past_without_being_removed() {
+        let (_dir, store, local, _) = conflicted_bookmark_fixture();
+        let parent = op_heads(&store).remove(0);
+        let commit = commit_with_bookmark(&store, &local, "after-crash");
+        let child = op_heads(&store).remove(0);
+        std::fs::write(store.join(".jj/repo/op_heads/heads").join(&parent), "").unwrap();
+        let mut both = vec![parent, child.clone()];
+        both.sort();
+        assert_eq!(op_heads(&store), both);
+
+        assert_eq!(
+            runtime()
+                .block_on(resolve_coordinate(&store, "after-crash"))
+                .unwrap(),
+            commit
+        );
+        assert_eq!(
+            settled_operation(&store).unwrap(),
+            SettledOperation::Single(child)
+        );
+        let workspace = load_workspace(&store).unwrap();
+        let kept = runtime()
+            .block_on(settled_head_of(
+                workspace.repo_path(),
+                workspace.repo_loader(),
+                AncestorHeads::Keep,
+            ))
+            .unwrap();
+        assert!(
+            matches!(&kept, OperationHeads::Split(heads) if *heads == both),
+            "log truncation still refuses a stale ancestor head"
+        );
+        assert_eq!(op_heads(&store), both, "reading past it removes nothing");
+    }
+
     /// The pure operation query and the pinned read environments built on it,
     /// against the real jj CLI: a split log is reported, never merged, by the
     /// query and by every read probe run through a pinned environment, while
@@ -3500,9 +3903,15 @@ mod tests {
             before.sort();
             assert_eq!(before.len(), 2, "fixture must have concurrent operations");
 
+            let expected = before.iter().map(|head| head.hex()).collect::<Vec<_>>();
             for coordinate in ["main", "agent/x"] {
                 let error = resolve_coordinate(&store, coordinate).await.unwrap_err();
-                assert!(matches!(error, CoordinateResolutionError::Repository(_)));
+                assert_eq!(
+                    error,
+                    CoordinateResolutionError::Unsettled {
+                        heads: expected.clone()
+                    }
+                );
             }
             assert_eq!(resolve_coordinate(&store, &local).await.unwrap(), local);
             let ancestry = history::ancestry(

@@ -167,21 +167,19 @@ pub fn create_bookmark_expecting_absent(
 async fn settled_repo(store: &Path) -> Result<Arc<ReadonlyRepo>, String> {
     let workspace = crate::load_workspace(store)?;
     let loader = workspace.repo_loader();
-    let heads = loader
-        .op_heads_store()
-        .get_op_heads()
-        .await
-        .map_err(|error| format!("read operation heads: {error}"))?;
-    let [head] = heads.as_slice() else {
-        return Err(format!(
-            "the store has {} operation heads; a branch is retired only from one settled operation",
-            heads.len()
-        ));
-    };
-    let operation = loader
-        .load_operation(head)
-        .await
-        .map_err(|error| format!("load the store's operation: {error}"))?;
+    let operation =
+        match crate::settled_head_of(workspace.repo_path(), loader, crate::AncestorHeads::Prune)
+            .await?
+        {
+            crate::OperationHeads::Settled(operation) => operation,
+            crate::OperationHeads::Split(heads) => {
+                return Err(format!(
+                    "the store has {} operation heads; a branch is retired only from one settled \
+                 operation",
+                    heads.len()
+                ));
+            }
+        };
     loader
         .load_at(&operation)
         .await

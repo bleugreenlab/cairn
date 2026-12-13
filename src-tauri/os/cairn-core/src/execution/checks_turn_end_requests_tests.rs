@@ -537,12 +537,12 @@ async fn a_handed_off_turn_end_judges_its_settled_head_from_the_ledger() {
     let mut grants = passing_machine(&h.orch);
 
     let first = run_wave(&h.orch, JOB).await;
+    let (sealed, settled_hashes, reason) = recorded_wave(&h.db, &first).await;
     assert_eq!(
         drain(&mut grants),
         SUITES.iter().map(|suite| suite.to_string()).collect(),
-        "the first wave runs every lane"
+        "the first wave runs every lane: {reason:?}"
     );
-    let (sealed, settled_hashes, _) = recorded_wave(&h.db, &first).await;
     assert_eq!(sealed.as_deref(), Some(head.as_str()));
 
     h.db.execute_script(format!(

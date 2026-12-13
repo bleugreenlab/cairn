@@ -158,7 +158,9 @@ impl JjEnv {
     /// resolves symbolic names: bookmarks, and revsets built over them.
     ///
     /// The operation comes from [`crate::settled_operation`], which reads jj's
-    /// operation heads in process, so finding it settles nothing. A split log is
+    /// operation heads in process, so finding it settles nothing. A publication
+    /// in flight, or a stale head left behind by an interrupted one, is not a
+    /// split: the query waits it out or answers from the descendant. A split log is
     /// refused rather than pinned to one side: each side holds a different
     /// bookmark view, and either would describe a view the store may never
     /// take. Capture once per pass and reuse the returned environment, so every

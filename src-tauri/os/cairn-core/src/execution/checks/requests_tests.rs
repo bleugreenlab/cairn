@@ -300,10 +300,26 @@ async fn an_identical_open_request_is_joined_not_duplicated() {
     let mut same = spec("rust-tests", None);
     same.subject_job_id = "j".into();
     let key = open_key(&same, "rust-tests", &Coordinate::Unresolved);
-    let open = insert_request(&orch, "queued", &format!("open_key='{key}'")).await;
+    let open = insert_request(
+        &orch,
+        "queued",
+        &format!("open_key='{key}', filed_at_own_head=1"),
+    )
+    .await;
     let joined = file_check_request(&orch, same.clone()).await.unwrap();
     assert!(joined.joined);
     assert_eq!(joined.id, open);
+    let mark = orch
+        .db
+        .local
+        .query_one(
+            "SELECT filed_at_own_head FROM check_requests WHERE id=?1",
+            (open.clone(),),
+            |row| row.i64(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mark, 1, "joining leaves the original filing's mark intact");
 
     let mut other = same;
     other.requester_ref = "cairn://p/proj/9/1/builder".into();

@@ -784,7 +784,7 @@ async fn prepare_inner(
     let workspace = crate::load_workspace(store)?;
     let loader = workspace.repo_loader();
     let op_store = loader.op_store().clone();
-    let head = single_head(loader).await?;
+    let head = single_head(store, loader).await?;
     past_deadline(deadline, 0, 0)?;
     let view = head
         .view()
@@ -1074,7 +1074,7 @@ impl PreparedTruncation {
     /// The store's single head, and the operations it has that the rewritten
     /// log does not, newest first.
     async fn pending(&self, loader: &RepoLoader) -> Result<(Operation, Vec<Operation>), String> {
-        let head = single_head(loader).await?;
+        let head = single_head(&self.store, loader).await?;
         if *head.id() == self.old_head {
             return Ok((head, Vec::new()));
         }
@@ -1191,23 +1191,20 @@ struct HeadSwap {
 /// The store's one operation head. Loading at head would merge divergent heads
 /// and publish the merge, a change nobody judged; a split log is refused
 /// instead, without touching the heads.
-async fn single_head(loader: &RepoLoader) -> Result<Operation, String> {
-    let heads = loader
-        .op_heads_store()
-        .get_op_heads()
-        .await
-        .map_err(|error| format!("read the store's operation heads: {error}"))?;
-    let [head_id] = heads.as_slice() else {
-        return Err(format!(
+///
+/// Unlike a reader, truncation keeps a stale head that is an ancestor of
+/// another: it rewrites the log, and answering from the descendant would leave
+/// a head file naming an operation the rewrite removes.
+async fn single_head(store: &Path, loader: &RepoLoader) -> Result<Operation, String> {
+    let workspace = crate::load_workspace(store)?;
+    match crate::settled_head_of(workspace.repo_path(), loader, crate::AncestorHeads::Keep).await? {
+        crate::OperationHeads::Settled(operation) => Ok(operation),
+        crate::OperationHeads::Split(heads) => Err(format!(
             "operation-log truncation refused: the store has {} operation heads, and \
              truncating only from one settled head; nothing was changed",
             heads.len()
-        ));
-    };
-    loader
-        .load_operation(head_id)
-        .await
-        .map_err(|error| format!("load the store's head operation: {error}"))
+        )),
+    }
 }
 
 /// A workspace other than the store's own whose directory still exists would

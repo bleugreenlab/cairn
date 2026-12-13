@@ -581,10 +581,12 @@ pub(super) fn manual_check_branch_refusal(
         | BranchRefResolutionError::Ambiguous { .. } => {
             format!("{error}. {MANUAL_CHECK_BRANCH_FORMS}.")
         }
-        // A conflicted or lost branch was named correctly; its refusal carries
-        // its own way forward, and a list of forms would only bury it.
+        // A conflicted or lost branch, or an unsettled store, was named
+        // correctly; its refusal carries its own way forward, and a list of
+        // forms would only bury it.
         BranchRefResolutionError::Conflicted { .. }
-        | BranchRefResolutionError::OwnBranchLost { .. } => error.to_string(),
+        | BranchRefResolutionError::OwnBranchLost { .. }
+        | BranchRefResolutionError::UnsettledStore { .. } => error.to_string(),
     }
 }
 
