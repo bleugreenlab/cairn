@@ -1,7 +1,9 @@
 //! Advisory filing work shares one deadline; all displayed positions come from
 //! the canonical queue, never from a scorer's proposed ordinal.
 use crate::deadline::Deadline;
-use crate::execution::queue::{in_line_phrase, ordinal, QueueItem, QueueState};
+use crate::execution::queue::{
+    in_line_phrase, ordinal, seat_cost_phrase, QueueItem, QueueState, SlicePositions,
+};
 use crate::judgment::token_forecast::{
     self,
     contract::{ForecastOutcome, ForecastRequest, IssueRef, UnavailableReason},
@@ -34,14 +36,15 @@ pub struct FilingSnapshot {
     pub position: Option<usize>,
     pub owner_ordinal: Option<usize>,
     pub owner_queued: usize,
-    /// The owner's earliest free position ([`QueueState::free_positions`]): a
-    /// move there, on an unchanged queue, needs no approval.
+    /// The front of the owner's line ([`SlicePositions::front`]): the earliest
+    /// position a move to which, on an unchanged queue, needs no approval and
+    /// costs no other entry its seat.
     #[serde(default)]
-    pub highest_without_approval: Option<usize>,
-    /// The owner's other entry seated at that position, as `project/number`:
-    /// taking the position starts this issue now by putting it behind.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub best_position_holder: Option<String>,
+    pub front: Option<usize>,
+    /// The owner's free positions a move to which would cost other entries
+    /// their seats, each with those entries as `project/number`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seat_taking: Vec<(usize, Vec<String>)>,
     pub owner: String,
     pub ahead_of: Option<String>,
     pub behind: Option<String>,
@@ -105,26 +108,35 @@ impl FilingSnapshot {
     }
 
     fn move_hint(&self) -> String {
-        let position = self
-            .highest_without_approval
-            .map(|position| {
-                let seat = self
-                    .best_position_holder
-                    .as_ref()
-                    .map(|holder| {
-                        format!(
-                            " (a running seat your {holder} holds: taking it starts this issue \
-                             now and puts {holder} behind it, which can cost it its seat)"
-                        )
-                    })
-                    .unwrap_or_default();
-                format!(
-                    "Best position you can take without approval: {position}{seat}; it holds \
-                     only until the queue changes, your own next move included. "
-                )
+        let mut hint = String::new();
+        if let Some(front) = self.front {
+            hint.push_str(&format!(
+                "Front of your line: position {front} (it takes no seat; or name \
+                 position:\"front\")."
+            ));
+        }
+        let paying: Vec<(usize, Vec<String>)> = self
+            .seat_taking
+            .iter()
+            .map(|(position, holders)| {
+                let holders = holders.iter().map(|h| format!("your {h}")).collect();
+                (*position, holders)
             })
-            .unwrap_or_default();
-        format!("{position}To move it: patch cairn://p/{}/queue {{move:{{execution:\"{}\",position:N}}}} (N is a position as a queue read lists it). A position one of your thread's own entries in this project holds needs no approval. For any other position the move takes the nearest one that needs none and says so; add askOperator:true to ask the operator for that exact position instead.", self.project_key, self.execution_uri)
+            .collect();
+        if let Some(cost) = seat_cost_phrase(&paying) {
+            let mut cost = cost;
+            cost[..1].make_ascii_uppercase();
+            hint.push_str(&format!(
+                " {cost}; a move takes a seat only with takeSeat:true, which stops that \
+                 entry's work at its next safe boundary."
+            ));
+        }
+        if !hint.is_empty() {
+            hint.push_str(
+                " Positions hold only until the queue changes, your own next move included. ",
+            );
+        }
+        format!("{}To move it: patch cairn://p/{}/queue {{move:{{execution:\"{}\",position:N}}}} (each queue read row starts with its position). A position one of your thread's own entries in this project holds needs no approval. For any other position the move takes the nearest one that needs none and takes no seat, and says so; add askOperator:true to ask the operator for that exact position instead.", hint.trim_start(), self.project_key, self.execution_uri)
     }
 
     pub fn line(&self) -> String {
@@ -610,7 +622,8 @@ async fn capture_placement(
         .await
         .map_err(|e| e.to_string())?
         .ok_or("execution filing facts missing")?;
-    let (state, placement) = crate::execution::queue::filing_snapshot(orch, execution_id).await?;
+    let (state, positions, placement) =
+        crate::execution::queue::filing_snapshot(orch, execution_id).await?;
     let peer_issue_ids: Vec<String> = state
         .items
         .iter()
@@ -654,6 +667,7 @@ async fn capture_placement(
     let (issue, recipe) = (format!("{}/{}", facts.0, facts.4), facts.6);
     let mut snapshot = from_queue(
         &state,
+        positions.as_ref(),
         execution_id,
         &peers,
         facts.2,
@@ -671,8 +685,11 @@ async fn capture_placement(
     snapshot.recipe = recipe;
     Ok((snapshot, placement.map(|placement| placement.id)))
 }
+
+#[allow(clippy::too_many_arguments)]
 fn from_queue(
     state: &QueueState,
+    positions: Option<&SlicePositions>,
     execution_id: &str,
     peers: &HashMap<String, String>,
     owner: String,
@@ -690,15 +707,27 @@ fn from_queue(
     let at = owner_line
         .iter()
         .position(|item| item.execution_id == execution_id);
-    let best = state
-        .free_positions(|entry| peers.contains_key(&entry.issue_id))
-        .first()
-        .copied();
-    let best_position_holder = best
-        .and_then(|position| state.items.iter().filter(|e| !e.parked).nth(position - 1))
-        .filter(|holder| holder.runs && holder.execution_id != execution_id)
-        .and_then(|holder| peers.get(&holder.issue_id))
-        .cloned();
+    let seat_taking = positions
+        .map(|positions| {
+            positions
+                .seat_taking
+                .iter()
+                .map(|taking| {
+                    let holders = taking
+                        .holders
+                        .iter()
+                        .map(|holder| {
+                            peers
+                                .get(&holder.issue_id)
+                                .cloned()
+                                .unwrap_or_else(|| format!("issue {}", holder.issue_id))
+                        })
+                        .collect();
+                    (taking.position, holders)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     FilingSnapshot {
         execution_id: execution_id.to_owned(),
         execution_uri,
@@ -708,8 +737,8 @@ fn from_queue(
         position: state.shown_position(execution_id),
         owner_ordinal: at.map(|i| i + 1),
         owner_queued: owner_line.len(),
-        highest_without_approval: best,
-        best_position_holder,
+        front: positions.and_then(SlicePositions::front),
+        seat_taking,
         owner,
         ahead_of: at
             .and_then(|i| owner_line.get(i + 1))
@@ -823,7 +852,7 @@ pub(super) async fn assert_forecast_roundtrip(
                 assert!(!line.contains("p50 0"));
             }
         }
-        let (_, placement) = crate::execution::queue::filing_snapshot(orch, execution_id)
+        let (_, _, placement) = crate::execution::queue::filing_snapshot(orch, execution_id)
             .await
             .unwrap();
         let placement = placement.expect("a member has placement evidence");
@@ -953,8 +982,25 @@ mod tests {
             .map(|s| (s.to_string(), format!("p/{s}")))
             .collect();
         let uri = || "cairn://p/p/5/executions/1".to_string();
+        // As the move computes it: position 1 is the seat whose holder a move
+        // there would push out; 2 is the front of the line.
+        let positions = SlicePositions {
+            seat_free: vec![2, 4, 5, 6],
+            seat_taking: vec![crate::execution::queue::SeatTaking {
+                position: 1,
+                holders: vec![crate::execution::queue::SeatHolder {
+                    execution_id: "seat".into(),
+                    issue_id: "seat".into(),
+                    activity: Activity::Active,
+                    external_wait: None,
+                }],
+            }],
+            front_at: Some(2),
+            front_target: Some(2),
+        };
         let mut snapshot = from_queue(
             &state,
+            Some(&positions),
             "subject",
             &peers,
             "harness".into(),
@@ -972,24 +1018,28 @@ mod tests {
             ),
             (Some(5), Some(3), Some(2), 3)
         );
-        assert_eq!(snapshot.highest_without_approval, Some(1));
-        // Position 1 is the owner's running seat: the hint says what taking
-        // it costs, and that it lasts only until the queue changes.
-        assert_eq!(snapshot.best_position_holder.as_deref(), Some("p/seat"));
+        assert_eq!(snapshot.front, Some(2));
+        assert_eq!(snapshot.seat_taking, [(1, vec!["p/seat".to_string()])]);
         assert_eq!(snapshot.ahead_of.as_deref(), Some("p/after"));
         assert_eq!(snapshot.behind.as_deref(), Some("p/before"));
         let line = snapshot.line();
         assert!(line.starts_with("Queued 3; 2nd of harness's 3 queued"));
         assert!(line.contains("ranking pending"));
-        assert!(line.contains(
-            "Best position you can take without approval: 1 (a running seat your p/seat holds: \
-             taking it starts this issue now and puts p/seat behind it, which can cost it its \
-             seat); it holds only until the queue changes, your own next move included."
-        ));
+        assert!(
+            line.contains(
+                "Front of your line: position 2 (it takes no seat; or name position:\"front\"). \
+                 Position 1 would cost your p/seat its seat; a move takes a seat only with \
+                 takeSeat:true, which stops that entry's work at its next safe boundary. \
+                 Positions hold only until the queue changes, your own next move included."
+            ),
+            "{line}"
+        );
+        assert!(line.contains("each queue read row starts with its position"));
         assert!(line.contains("execution:\"cairn://p/p/5/executions/1\",position:N"));
         assert!(line.contains("as of 42"));
         let seated = from_queue(
             &state,
+            None,
             "seat",
             &peers,
             "harness".into(),
@@ -1016,6 +1066,7 @@ mod tests {
         let snapshot = |id: &str| {
             let mut snapshot = from_queue(
                 &state,
+                None,
                 id,
                 &HashMap::new(),
                 "harness".into(),
@@ -1084,6 +1135,7 @@ mod tests {
             .collect();
         let line = from_queue(
             &state,
+            None,
             id,
             &peers,
             "harness".into(),
@@ -1153,6 +1205,7 @@ mod tests {
             serde_json::from_str(token_forecast::contract::VALID_OUTCOMES_FIXTURE).unwrap();
         let mut snapshot = from_queue(
             &QueueState::default(),
+            None,
             "e",
             &HashMap::new(),
             "owner".into(),

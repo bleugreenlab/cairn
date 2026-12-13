@@ -2221,9 +2221,10 @@ pub(crate) mod tests {
     /// is the persisted snapshot's, on the record the capture chose, and its
     /// queue number is the queue's own.
     async fn filed_agrees(env: &Env, reply: &str, execution_id: &str) {
-        let (state, placement) = crate::execution::queue::filing_snapshot(&env.orch, execution_id)
-            .await
-            .unwrap();
+        let (state, _, placement) =
+            crate::execution::queue::filing_snapshot(&env.orch, execution_id)
+                .await
+                .unwrap();
         let placement = placement.expect("first membership records a placement");
         let persisted = env
             .db

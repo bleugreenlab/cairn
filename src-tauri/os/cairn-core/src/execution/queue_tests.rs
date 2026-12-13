@@ -771,9 +771,37 @@ fn an_own_slice_can_trade_only_the_seats_it_releases() {
             .unwrap()
             + 1;
         assert_eq!(target, if trade { 1 } else { 3 });
+        let owns = actor_owns(&actor, &facts);
+        let goal = SliceGoal::Position(target);
+        if trade {
+            // Taking `own-top`'s seat is refused unless the move says so, and
+            // the refusal names the entry the trial found would pay.
+            let mut untouched = rows.clone();
+            let refused = plan_slice_move(
+                &mut untouched,
+                &facts,
+                CAP,
+                &owns,
+                "own-up",
+                &goal,
+                true,
+                false,
+            )
+            .unwrap();
+            let SliceOutcome::WouldTakeSeat {
+                holders, positions, ..
+            } = refused
+            else {
+                panic!("{refused:?}")
+            };
+            assert_eq!(holders.len(), 1);
+            assert_eq!(holders[0].execution_id, "own-top");
+            assert_eq!(positions.front(), Some(3), "own-up's own place");
+            assert_eq!(untouched, rows);
+        }
         assert_eq!(
-            plan_slice_move(&mut rows, &facts, CAP, &actor, "own-up", target, false)
-                .map(|plan| plan.map(|plan| plan.place)),
+            plan_slice_move(&mut rows, &facts, CAP, &owns, "own-up", &goal, false, true)
+                .map(|outcome| outcome.planned().map(|plan| plan.place)),
             Ok(Some(target))
         );
         let after = update_seats(&mut rows, &facts, CAP);
@@ -786,6 +814,76 @@ fn an_own_slice_can_trade_only_the_seats_it_releases() {
             assert_eq!((new.rank, new.runs), (old.rank, old.runs));
         }
     }
+}
+
+/// The front is where a seat-free move lands, not the number it aims at.
+/// Stored ranks interleave with the seats here: `wait` is stored ahead of the
+/// thread's seated `run` but shows behind it, so a move aimed at `run`'s
+/// position 2 lands back at 3. The front is 3, never `run`'s seat. The front
+/// is per entry: every slot ahead of `next` unseats `run`, so `next`'s front is
+/// its own place and a front move leaves it there.
+#[test]
+fn the_front_is_where_a_seat_free_move_lands() {
+    let facts = facts(&[
+        ("foreign", Some("foreign"), Active),
+        ("wait", Some("own"), Wanting),
+        ("run", Some("own"), Active),
+        ("next", Some("own"), Wanting),
+    ]);
+    let mut rows = joined(&facts);
+    rows[0].seat_place = 1;
+    rows[2].seat_place = 2;
+    assert_eq!(
+        shown_ids(&shown(&rows, &facts, CAP)),
+        ["foreign", "run", "wait", "next"]
+    );
+    let positions = slice_positions(&rows, &facts, CAP, "wait").unwrap();
+    assert_eq!(positions.front(), Some(3), "{positions:?}");
+    let actor = super::super::placement::protection::Actor {
+        project_id: Some("project".into()),
+        thread_id: Some("own".into()),
+        provenance: serde_json::json!({}),
+    };
+    let owns = actor_owns(&actor, &facts);
+    let mut same = rows.clone();
+    assert_eq!(
+        plan_slice_move(
+            &mut same,
+            &facts,
+            CAP,
+            &owns,
+            "wait",
+            &SliceGoal::Front,
+            false,
+            false
+        ),
+        Ok(SliceOutcome::AlreadyFront { position: 3 })
+    );
+    assert_eq!(same, rows);
+    let from_back = slice_positions(&rows, &facts, CAP, "next").unwrap();
+    assert_eq!(from_back.front(), Some(4), "{from_back:?}");
+    assert!(
+        from_back
+            .seat_taking
+            .iter()
+            .all(|taking| taking.holders[0].execution_id == "run"),
+        "{from_back:?}"
+    );
+    let mut stays = rows.clone();
+    assert_eq!(
+        plan_slice_move(
+            &mut stays,
+            &facts,
+            CAP,
+            &owns,
+            "next",
+            &SliceGoal::Front,
+            false,
+            false,
+        ),
+        Ok(SliceOutcome::AlreadyFront { position: 4 })
+    );
+    assert_eq!(stays, rows);
 }
 
 /// A thread's number names a shown place on its own-slice path too, never a
@@ -824,6 +922,7 @@ fn an_own_slice_move_reads_its_position_in_the_shown_list() {
     // not own-slice moves, though stored slot 2 is the thread's own. 3 shows
     // `own-wait`, but no own slot shows `own-run` nearer than where it is. 5
     // shows `own-next`, whose slot puts it there.
+    let owns = actor_owns(&actor, &facts);
     for (position, expected) in [
         (1, Some(1)),
         (2, None),
@@ -832,9 +931,19 @@ fn an_own_slice_move_reads_its_position_in_the_shown_list() {
         (5, Some(5)),
     ] {
         let mut rows = start.clone();
-        let place = plan_slice_move(&mut rows, &facts, SEATS, &actor, "own-run", position, false)
-            .unwrap()
-            .map(|plan| plan.place);
+        let place = plan_slice_move(
+            &mut rows,
+            &facts,
+            SEATS,
+            &owns,
+            "own-run",
+            &SliceGoal::Position(position),
+            false,
+            false,
+        )
+        .unwrap()
+        .planned()
+        .map(|plan| plan.place);
         assert_eq!(place, expected, "position {position}");
         let after = update_seats(&mut rows, &facts, SEATS);
         match place {
@@ -863,9 +972,19 @@ fn an_own_slice_move_reads_its_position_in_the_shown_list() {
     );
     for (position, target) in [(2, 1), (4, 3), (9, 5)] {
         let mut rows = start.clone();
-        let plan = plan_slice_move(&mut rows, &facts, SEATS, &actor, "own-run", position, true)
-            .unwrap()
-            .unwrap();
+        let plan = plan_slice_move(
+            &mut rows,
+            &facts,
+            SEATS,
+            &owns,
+            "own-run",
+            &SliceGoal::Position(position),
+            true,
+            false,
+        )
+        .unwrap()
+        .planned()
+        .unwrap();
         assert_eq!(plan.target, target, "position {position}");
     }
 }

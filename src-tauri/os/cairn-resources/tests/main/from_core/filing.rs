@@ -48,7 +48,7 @@ async fn public_batch_filing_lines_match_applied_snapshots() {
         .unwrap_or_else(|| panic!("the batch created its issue: {report}"));
     for number in [created as i32, 3] {
         let (execution_id, ..) = execution(&env, number).await;
-        let (state, placement) =
+        let (state, _, placement) =
             cairn_core::internal::execution::queue::filing_snapshot(&env.orch, &execution_id)
                 .await
                 .unwrap();

@@ -577,7 +577,7 @@ async fn demand_moves_waiting_work_ahead_and_records_its_evidence() {
         assert!(receipt[0].1["to_rank"].as_i64() > receipt[0].1["from_rank"].as_i64());
     }
     // The value-reason reader ignores demand receipts.
-    let (_, placement) = queue::filing_snapshot(&orch, "d").await.unwrap();
+    let (_, _, placement) = queue::filing_snapshot(&orch, "d").await.unwrap();
     assert!(placement.is_some_and(|placement| !placement.id.starts_with("demand:")));
     // A settle that changes nothing records nothing.
     settle(&orch).await;
@@ -1162,7 +1162,7 @@ async fn measurement_fixture(endorsed: bool) -> Vec<Vec<Vec<String>>> {
                 .endorsed_by,
             ["p-tc"]
         );
-        let filing = queue::filing_snapshot(&orch, "e").await.unwrap().1.unwrap();
+        let filing = queue::filing_snapshot(&orch, "e").await.unwrap().2.unwrap();
         assert!(!filing.id.starts_with("endorsement:") && !filing.id.starts_with("demand:"));
         let owner = Owner {
             project_id: "p".into(),

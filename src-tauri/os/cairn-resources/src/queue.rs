@@ -460,8 +460,23 @@ pub(super) fn render(view: &QueueView) -> String {
         out.push_str(&format!("; {paced} paced"));
     }
     out.push('\n');
-    // Each group keeps the authority's order; only a row's state carries a
-    // number, and only when the row takes room.
+    out.push_str(
+        "\nPositions are what a move names; seats come first, so a low position held by a \
+         running entry is its seat. Move to position:\"front\" to be first in line without \
+         taking a seat.\n",
+    );
+    // The number a move names: each unparked row's place in the shown order,
+    // which `view` keeps. Groups below regroup rows, so a Waiting entry
+    // between queued ones still prints its own number.
+    let positions: std::collections::HashMap<&str, usize> = view
+        .items
+        .iter()
+        .filter(|row| !row.item.parked)
+        .enumerate()
+        .map(|(index, row)| (row.item.execution_id.as_str(), index + 1))
+        .collect();
+    // Each group keeps the authority's order; a row's state carries a seat or
+    // line number only when the row takes room.
     let groups: [QueueGroup; 5] = [
         ("Running", |item| item.runs),
         ("Paced", |item| item.paced),
@@ -478,8 +493,12 @@ pub(super) fn render(view: &QueueView) -> String {
         }
         out.push_str(&format!("\n## {heading}\n\n"));
         for row in rows {
+            let position = positions
+                .get(row.item.execution_id.as_str())
+                .map(|position| format!("position {position} · "))
+                .unwrap_or_default();
             out.push_str(&format!(
-                "- {} · {} · {} · {}\n",
+                "- {position}{} · {} · {} · {}\n",
                 issue_label(row),
                 row.thread_name.as_deref().unwrap_or("no thread"),
                 row.state,
@@ -620,12 +639,16 @@ mod tests {
         let d = "cairn://p/prj/1/executions/4";
         let e = "cairn://p/prj/1/executions/5";
         assert!(text.contains(&format!(
-            "- [prj/1 — Issue](cairn://p/prj/1) · alpha · waiting on review · {a}\n"
+            "- position 1 · [prj/1 — Issue](cairn://p/prj/1) · alpha · waiting on review · {a}\n"
         )));
         assert!(text.contains(&format!(
-            "- [prj/1 — Issue](cairn://p/prj/1) · alpha · queued 1 · {b}\n"
+            "- position 2 · [prj/1 — Issue](cairn://p/prj/1) · alpha · queued 1 · {b}\n"
         )));
         assert!(text.contains(&format!("running 1/25 · {c}\n")));
+        assert!(
+            text.contains("- [prj/1 — Issue](cairn://p/prj/1) · alpha · parked ·"),
+            "a parked row has no position: {text}"
+        );
         assert!(!text.contains("execution a"), "{text}");
         assert!(!text.contains("waiting\n"), "no entry is demanded: {text}");
         let at = |needle: &str| text.find(needle).unwrap();
@@ -642,6 +665,56 @@ mod tests {
         ] {
             assert!(!text.contains(old));
         }
+    }
+
+    /// Each unparked row prints the position a move names, which is
+    /// `QueueState::shown_position`, even where grouping prints a waiting
+    /// entry apart from the queued ones it sits between.
+    #[test]
+    fn every_unparked_row_prints_the_position_a_move_names() {
+        let mut queued_two = row("queued-two", 4, Some(4), false, Activity::Wanting);
+        queued_two.item.place = Some(QueuePlace::Line { place: 2 });
+        let rows = vec![
+            row("seat", 1, Some(1), true, Activity::Active),
+            row("queued-one", 2, Some(2), false, Activity::Wanting),
+            row("waiting", 3, Some(3), false, Activity::Dormant),
+            queued_two,
+            row("parked", 5, None, false, Activity::Dormant),
+        ];
+        let state = queue::QueueState {
+            items: rows.iter().map(|row| row.item.clone()).collect(),
+            global_cap: 1,
+        };
+        let text = render(&QueueView {
+            items: rows,
+            global_cap: 1,
+        });
+        assert!(text.contains("Move to position:\"front\""), "{text}");
+        for (id, seq) in [
+            ("seat", 1),
+            ("queued-one", 2),
+            ("waiting", 3),
+            ("queued-two", 4),
+        ] {
+            let position = state.shown_position(id).unwrap();
+            let line = text
+                .lines()
+                .find(|line| line.ends_with(&format!("/executions/{seq}")))
+                .unwrap();
+            assert!(
+                line.starts_with(&format!("- position {position} · ")),
+                "{id}: {line}"
+            );
+        }
+        // Waiting prints after both queued rows, so line order is not the
+        // order of positions; the printed number is.
+        let at = |needle: &str| text.find(needle).unwrap();
+        assert!(at("/executions/4\n") < at("/executions/3\n"));
+        let parked = text
+            .lines()
+            .find(|line| line.ends_with("/executions/5"))
+            .unwrap();
+        assert!(!parked.contains("position"), "{parked}");
     }
 
     /// A demanded entry says how many other threads wait on it, whether it
