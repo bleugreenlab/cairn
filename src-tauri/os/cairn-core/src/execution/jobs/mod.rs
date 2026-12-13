@@ -132,7 +132,10 @@ pub(crate) use slash_commands::resolve_skill_slash_command;
 pub use snapshots::deliver_queued_messages_for_test;
 pub(crate) use snapshots::queued_transcript_event;
 #[cfg(test)]
-pub(crate) use snapshots::{store_attention_push_event, AttentionDelivery};
+pub(crate) use snapshots::{
+    store_attention_push_event, store_seed_event_with_turn, store_user_event_with_turn,
+    AttentionDelivery,
+};
 pub(crate) use turns::{
     admit_codex_goal_turn, goal_start_superseded_by_delivery, CodexGoalTurnAdmission,
 };

@@ -738,6 +738,17 @@ async fn later_input_delivered_in_its_own_turn_ends_recovery_of_the_correction()
         "the later input has its own turn, outside the correction's chain"
     );
     assert_eq!(user_events_with(&db, job, LATER).await, 1);
+    let fresh_run = one_text(
+        &db,
+        &format!(
+            "SELECT e.run_id FROM events e JOIN runs r ON r.id = e.run_id
+              WHERE r.job_id = ?1 AND e.event_type = 'user' AND e.data LIKE '%{LATER}%'"
+        ),
+        job,
+    )
+    .await
+    .expect("the run that delivered the later input");
+    assert_opening_batch_shares_run_stamp(&db, &fresh_run, Some(LATER)).await;
 
     let (restarted, _restarted_backend, prompts, starts, summary) =
         crash_and_restart(booted, 0).await;
@@ -756,6 +767,7 @@ async fn later_input_delivered_in_its_own_turn_ends_recovery_of_the_correction()
     operator_stop(&restarted, job).await;
     let forced = correction_control_digest_resume(&restarted, job).await;
     assert!(forced.is_ok(), "{forced:?}");
+    assert_opening_batch_shares_run_stamp(&db, forced.as_deref().unwrap(), None).await;
     let rebuilt = prompts_with(&prompts, "", 2).await;
     assert_eq!(rebuilt.len(), 2, "{rebuilt:#?}");
     assert!(

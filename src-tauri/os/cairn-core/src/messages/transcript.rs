@@ -264,11 +264,17 @@ pub(crate) fn insert_goal_release_refused_sync(
 /// Insert the one quiet marker that explains a process/session continuity seam.
 /// Its content is intentionally empty: transcript surfaces render the structured
 /// metadata as a rule, while raw readers can still inspect the exact transition.
+///
+/// `created_at` is the caller's stamp, not a fresh clock read: the boundary
+/// opens a batch (the seed and opening input that follow it) written at one
+/// captured second, and chronological readers order by `(created_at, rowid)`.
+/// A later clock here would sort the divider behind the very events it opens.
 pub(crate) fn insert_session_boundary_sync(
     orch: &Orchestrator,
     run_id: &str,
     session_id: Option<&str>,
     turn_id: Option<&str>,
+    created_at: i32,
     raw: serde_json::Value,
 ) -> Result<(), String> {
     let db = crate::storage::run_db_blocking({
@@ -305,7 +311,7 @@ pub(crate) fn insert_session_boundary_sync(
         session_id,
         "system:session_boundary",
         &data,
-        chrono::Utc::now().timestamp() as i32,
+        created_at,
         turn_id,
     )
     .map(|_| ())
@@ -1448,6 +1454,87 @@ mod tests {
                 (id, "cairn://p/proj/42?first".into(), 1, Some(event.id)),
             ]
         );
+    }
+
+    /// The opening batch of a run (boundary, seed, trigger) carries one stamp,
+    /// so the chronological reader and the sequence reader agree on its order.
+    /// The fixture run was created at second 1, far from any wall clock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_opening_boundary_keeps_the_runs_stamp_and_sorts_before_its_seed() {
+        use crate::storage::events::history::HistoryReader;
+        use crate::transcripts::history::{load_job_history, HistoryMode};
+
+        let (orch, _) = orch_with_recorder().await;
+        let db = orch.db.local.clone();
+        seed_run(&db, "run-1").await;
+        let opened_at = 1;
+        {
+            let orch = orch.clone();
+            tokio::task::spawn_blocking(move || {
+                insert_session_boundary_sync(
+                    &orch,
+                    "run-1",
+                    Some("session-1"),
+                    None,
+                    opened_at,
+                    serde_json::json!({ "kind": "digest_reseed" }),
+                )?;
+                crate::execution::jobs::store_seed_event_with_turn(
+                    &orch,
+                    "run-1",
+                    "session-1",
+                    "the seed",
+                    opened_at,
+                    None,
+                )?;
+                crate::execution::jobs::store_user_event_with_turn(
+                    &orch,
+                    "run-1",
+                    "session-1",
+                    "the trigger",
+                    opened_at,
+                    None,
+                )
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        }
+
+        let stored = db
+            .query_all(
+                "SELECT id, event_type, timestamp, created_at FROM events
+                  WHERE run_id = 'run-1' ORDER BY sequence",
+                (),
+                |row| {
+                    use crate::storage::RowExt;
+                    Ok((row.text(0)?, row.text(1)?, row.i64(2)?, row.i64(3)?))
+                },
+            )
+            .await
+            .unwrap();
+        let types: Vec<&str> = stored.iter().map(|row| row.1.as_str()).collect();
+        assert_eq!(types, ["system:session_boundary", "user:seed", "user"]);
+        let (boundary_timestamp, boundary_created) = (stored[0].2, stored[0].3);
+        assert_eq!(boundary_timestamp, i64::from(opened_at));
+        assert_eq!(boundary_created, i64::from(opened_at));
+        let by_sequence: Vec<String> = stored.iter().map(|row| row.0.clone()).collect();
+
+        let sequence_read: Vec<String> = HistoryReader::new(&db)
+            .run_events_after_sequence("run-1", i64::MIN)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.event.id)
+            .collect();
+        assert_eq!(sequence_read, by_sequence);
+        let chronological: Vec<String> = load_job_history(&db, "job-1", HistoryMode::Active)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|event| event.id)
+            .collect();
+        assert_eq!(chronological, by_sequence);
     }
 
     #[tokio::test]

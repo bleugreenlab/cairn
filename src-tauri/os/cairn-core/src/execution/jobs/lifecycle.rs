@@ -5174,12 +5174,16 @@ fn continue_job_launch_locked_inner(
     // event ahead of every other event in this turn, so the transcript renders a
     // divider followed by the verbatim trigger message rather than a giant seed
     // bubble, and future digests collapse the seed to one line (CAIRN-2534).
+    // The boundary takes the same `now` as the run, seed and opening input:
+    // chronological readers order by `(created_at, rowid)`, and a fresh clock
+    // read here could sort the divider after the events it opens.
     if let Some(boundary) = &session_boundary {
         crate::messages::transcript::insert_session_boundary_sync(
             orch,
             &run_id,
             Some(&session_id),
             Some(&turn_id),
+            now,
             boundary.raw(),
         )?;
     }

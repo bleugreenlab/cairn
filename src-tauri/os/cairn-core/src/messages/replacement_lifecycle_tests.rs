@@ -398,6 +398,56 @@ pub async fn one_text(db: &LocalDb, sql: &str, arg: &str) -> Option<String> {
     db.query_opt_text(sql, (arg.to_string(),)).await.unwrap()
 }
 
+/// A reseeded run opens with its session boundary, then its seed, then (when
+/// `trigger` names one) the persisted input carrying that text, and stamps all
+/// of them with the run's own creation second, so the chronological order of
+/// the opening batch is its sequence order.
+pub async fn assert_opening_batch_shares_run_stamp(
+    db: &LocalDb,
+    run_id: &str,
+    trigger: Option<&str>,
+) {
+    use crate::storage::RowExt;
+    let created = db
+        .query_opt_i64("SELECT created_at FROM runs WHERE id = ?1", params![run_id])
+        .await
+        .unwrap()
+        .expect("the launched run");
+    let opening = db
+        .query_all(
+            "SELECT event_type, created_at, data FROM events WHERE run_id = ?1
+               AND event_type IN ('system:session_boundary', 'user:seed', 'user', 'user:continuation')
+             ORDER BY sequence",
+            params![run_id],
+            |row| Ok((row.text(0)?, row.i64(1)?, row.text(2)?)),
+        )
+        .await
+        .unwrap();
+    let shape: Vec<(&str, i64)> = opening.iter().map(|row| (row.0.as_str(), row.1)).collect();
+    assert_eq!(
+        shape.first().map(|row| row.0),
+        Some("system:session_boundary"),
+        "the boundary opens the run: {shape:?}"
+    );
+    let seed = shape
+        .iter()
+        .position(|row| row.0 == "user:seed")
+        .unwrap_or_else(|| panic!("a reseeded run stores its seed: {shape:?}"));
+    if let Some(needle) = trigger {
+        let input = opening
+            .iter()
+            .position(|row| {
+                row.0.starts_with("user") && row.0 != "user:seed" && row.2.contains(needle)
+            })
+            .unwrap_or_else(|| panic!("the trigger {needle:?} is persisted: {shape:?}"));
+        assert!(seed < input, "the seed precedes the trigger: {shape:?}");
+    }
+    assert!(
+        shape.iter().all(|row| row.1 == created),
+        "run created at {created}: {shape:?}"
+    );
+}
+
 /// `user` events carrying `needle`, across every run of the job.
 pub async fn user_events_with(db: &LocalDb, job: &str, needle: &str) -> i64 {
     db.query_opt_i64(
