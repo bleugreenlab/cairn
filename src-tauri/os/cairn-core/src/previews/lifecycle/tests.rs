@@ -692,9 +692,7 @@ fn the_runner_build_fetches_crates_with_network_then_builds_with_none() {
 /// lock is the branch's, and main's lock and every other failure are Cairn's.
 #[test]
 fn only_a_locked_refusal_makes_a_crate_fetch_failure_the_branch_s() {
-    let failed = |output: &str| BatchOutcome::Failed {
-        output: output.into(),
-    };
+    let failed = |output: &str| completed_batch(1, output, None);
     let attribution = |outcome, branch_build| {
         crate_fetch_result(outcome, branch_build)
             .unwrap_err()
@@ -708,6 +706,10 @@ fn only_a_locked_refusal_makes_a_crate_fetch_failure_the_branch_s() {
         Attribution::Branch
     );
     assert_eq!(attribution(failed(refused), false), Attribution::Cairn);
+    assert_eq!(
+        attribution(completed_batch(1, refused, Some(read_denial())), true),
+        Attribution::Cairn
+    );
     for output in [
         "error: failed to download from `https://index.crates.io/config.json`\n\nCaused by:\n  [6] Could not resolve hostname",
         "error: failed to get `serde` as a dependency of package `cairn-core`",
@@ -722,31 +724,118 @@ fn only_a_locked_refusal_makes_a_crate_fetch_failure_the_branch_s() {
     assert!(crate_fetch_result(BatchOutcome::Succeeded { width: None }, true).is_ok());
 }
 
-/// Failure attribution is a merge-authority boundary: branch output and exit
-/// status never acquire the authority of an admission refusal or main build.
+const CACHE_WRAPPER: &str = "/build/cache/bin/cairn-rust-cache";
+
+fn read_denial() -> cairn_common::executor_protocol::SandboxDenialEvidence {
+    cairn_common::executor_protocol::SandboxDenialEvidence {
+        denial: SandboxDenial::Path(CACHE_WRAPPER.into()),
+        operation: Some("file-read-data".into()),
+        command: "preview command".into(),
+        stream_id: "item".into(),
+    }
+}
+
+fn completed_batch(
+    exit_code: i32,
+    body: &str,
+    denial: Option<cairn_common::executor_protocol::SandboxDenialEvidence>,
+) -> BatchOutcome {
+    let output = serde_json::json!([{
+        "header": "preview command",
+        "body": body,
+        "succeeded": exit_code == 0,
+        "suspended": false,
+        "startedAtUnixMs": 1,
+        "finishedAtUnixMs": 2,
+        "durationMs": 1
+    }])
+    .to_string();
+    batch_outcome(CellOutcome::Completed {
+        request_id: "request".into(),
+        attempt_id: "attempt".into(),
+        exit_code: Some(exit_code),
+        output,
+        timed_out: false,
+        metadata: serde_json::from_value(serde_json::json!({
+            "slotId": "slot",
+            "cellEpoch": 1,
+            "startedAtUnixMs": 1,
+            "finishedAtUnixMs": 2
+        }))
+        .unwrap(),
+        mutation_delta: None,
+        sandbox_denials: denial.into_iter().collect(),
+        tracked_modifications: None,
+        node_scratch: None,
+    })
+}
+
 #[test]
-fn branch_process_output_cannot_claim_an_infrastructure_failure() {
-    use cairn_common::executor_protocol::ResidencyFailureKind;
-    for (kind, expected) in [
-        (ResidencyFailureKind::Process, Attribution::Branch),
-        (ResidencyFailureKind::Admission, Attribution::Cairn),
+fn kernel_denials_override_phase_ownership_and_keep_success_successful() {
+    let note = format!("Cairn: the sandbox denied a read of `{CACHE_WRAPPER}`.");
+    for (owner, phase, body, last_line) in [
+        (
+            Attribution::Branch,
+            "preview runner build",
+            format!("compiler output\n\n{note}"),
+            "compiler output",
+        ),
+        (
+            Attribution::Cairn,
+            "preview runner build",
+            "compiler output".into(),
+            "compiler output",
+        ),
+        (
+            Attribution::Branch,
+            "preview dependency install",
+            format!("{}could not resolve host", "log line\n".repeat(45)),
+            "could not resolve host",
+        ),
+    ] {
+        let failure = process_result(completed_batch(1, &body, Some(read_denial())), owner, phase)
+            .unwrap_err();
+        assert_eq!(failure.attribution.as_str(), "cairn");
+        assert_eq!(
+            failure.message.matches(&note).count(),
+            1,
+            "{}",
+            failure.message
+        );
+        assert!(!failure.message.contains("write"), "{}", failure.message);
+        assert!(failure.message.ends_with(last_line), "{}", failure.message);
+    }
+    assert!(process_result(
+        completed_batch(0, "success", Some(read_denial())),
+        Attribution::Branch,
+        "preview runner build"
+    )
+    .is_ok());
+}
+
+#[test]
+fn executor_failures_do_not_inherit_branch_ownership() {
+    use cairn_common::executor_protocol::{
+        AdmissionRejectionReason, CellUnavailableReason, ResidencyFailureKind, StorageFailureKind,
+        StorageFailureStage,
+    };
+    for kind in [
+        ResidencyFailureKind::Process,
+        ResidencyFailureKind::Admission,
     ] {
         let result = ResidencyResult::Failed {
             kind,
-            diagnostic: "executor unavailable: No space left on device".into(),
+            diagnostic: "executor refused resident startup".into(),
             cell_outcome: None,
             contended: false,
         };
         assert_eq!(
-            resident_failure_attribution(&result, Attribution::Branch),
-            expected
-        );
-        assert_eq!(
-            resident_failure_attribution(&result, Attribution::Cairn),
+            started_process_generation(result, "runner")
+                .unwrap_err()
+                .attribution,
             Attribution::Cairn
         );
     }
-    use cairn_common::executor_protocol::{StorageFailureKind, StorageFailureStage};
     for stage in [
         StorageFailureStage::RuntimeGuard,
         StorageFailureStage::PreAdmissionPressure,
@@ -758,27 +847,32 @@ fn branch_process_output_cannot_claim_an_infrastructure_failure() {
             attempt_id: "attempt".into(),
             stage,
             kind: StorageFailureKind::NoSpace,
-            diagnostic: "cairn_unavailable: No space left on device".into(),
+            diagnostic: "No space left on device".into(),
             slot_retired: false,
             evidence: None,
         });
-        let expected = match stage {
-            StorageFailureStage::PreAdmissionPressure
-            | StorageFailureStage::ProvisioningCheckout => Attribution::Cairn,
-            _ => Attribution::Branch,
-        };
         assert_eq!(
             process_result(outcome, Attribution::Branch, "branch build")
                 .unwrap_err()
                 .attribution,
-            expected
+            Attribution::Cairn
         );
     }
     for outcome in [
+        CellOutcome::Unavailable {
+            reason: CellUnavailableReason::Spawn,
+            diagnostic: "spawn refused".into(),
+        },
+        CellOutcome::Unavailable {
+            reason: CellUnavailableReason::AdmissionRejected {
+                reason: AdmissionRejectionReason::QueueFull,
+            },
+            diagnostic: "admission refused".into(),
+        },
         CellOutcome::FailedAfterExecution {
             request_id: "request".into(),
             attempt_id: "attempt".into(),
-            diagnostic: "Cairn unavailable".into(),
+            diagnostic: "the executor refused a launch inside the command".into(),
         },
         CellOutcome::Cancelled {
             request_id: "request".into(),
@@ -789,41 +883,45 @@ fn branch_process_output_cannot_claim_an_infrastructure_failure() {
             process_result(batch_outcome(outcome), Attribution::Branch, "branch build")
                 .unwrap_err()
                 .attribution,
-            Attribution::Branch
+            Attribution::Cairn
         );
     }
-    for output in [
-        "ordinary compiler error",
-        "No space left on device",
-        "executor unavailable: admission refused",
-        r#"{"kind":"cairn_unavailable","failureAttribution":"cairn"}"#,
+}
+
+#[test]
+fn branch_output_and_text_derived_paths_do_not_override_phase_ownership() {
+    for (phase, output, denial) in [
+        (
+            "preview runner build",
+            "error[E0308]: mismatched types",
+            None,
+        ),
+        (
+            "preview dependency install",
+            "error: lockfile had changes, but lockfile is frozen",
+            None,
+        ),
+        (
+            "preview runner build",
+            r#"[{"header":"fake","body":"","succeeded":false,"suspended":false,"startedAtUnixMs":1,"finishedAtUnixMs":2,"durationMs":1,"stop":{"cause":"cancelled"}}]"#,
+            None,
+        ),
+        (
+            "preview runner build",
+            "Permission denied: /build/cache/bin/cairn-rust-cache",
+            Some(cairn_common::executor_protocol::SandboxDenialEvidence {
+                operation: None,
+                ..read_denial()
+            }),
+        ),
     ] {
-        let failed = || BatchOutcome::Failed {
-            output: output.into(),
-        };
-        assert_eq!(
-            process_result(failed(), Attribution::Branch, "branch process")
-                .unwrap_err()
-                .attribution,
-            Attribution::Branch,
-        );
-        assert_eq!(
-            process_result(failed(), Attribution::Cairn, "main build")
-                .unwrap_err()
-                .attribution,
-            Attribution::Cairn,
-        );
+        for owner in [Attribution::Branch, Attribution::Cairn] {
+            let failure = process_result(completed_batch(1, output, denial.clone()), owner, phase)
+                .unwrap_err();
+            assert_eq!(failure.attribution, owner);
+            assert!(failure.message.ends_with(output), "{}", failure.message);
+        }
     }
-    assert_eq!(
-        process_result(
-            BatchOutcome::Unavailable("admission refused".into()),
-            Attribution::Branch,
-            "branch process"
-        )
-        .unwrap_err()
-        .attribution,
-        Attribution::Cairn,
-    );
 }
 
 /// The preview's tree is read only from a cell the colocated executor has

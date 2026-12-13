@@ -11,13 +11,10 @@
 //! that output said the cell's boundary was the cause, or which scope the tool
 //! had needed.
 //!
-//! The note is appended after the command's untouched output, and only when the
-//! evidence supports it. The command failed; its output names a refused path,
-//! or the kernel log recovered one; that path is outside every writable scope
-//! of the policy the spawn ran under; and the path's own permissions would have
-//! let this user write it. The last condition is what separates the fence's
-//! refusal from an ordinary file-mode error outside the cell, which would have
-//! failed unconfined too and is not the fence's to explain.
+//! A kernel observation identifies the denied operation and path directly.
+//! Without one, a write hint requires a failed command, an output path outside
+//! the writable scopes, and file permissions that would allow an unconfined
+//! process to write there.
 
 use std::path::{Path, PathBuf};
 
@@ -34,30 +31,41 @@ const PRECEDING_LINES: usize = 3;
 /// (see `is_selinux_creation_context_warning`).
 const PSEUDO_FILESYSTEMS: [&str; 3] = ["/proc", "/sys", "/dev"];
 
-/// The diagnostic to append to a failed command's output when the fence it ran
-/// under refused a write outside every scope it may write, or `None` for every
-/// other outcome.
-///
-/// `recovered` is the path the platform's own violation record named, when it
-/// named one (the macOS unified log); it is preferred over a path read out of
-/// the command's output.
+/// Wording shared by the executor's output and consumers of its denial evidence.
+pub fn sandbox_denial_note(path: &Path, operation: Option<&str>) -> String {
+    let path = path.display();
+    match operation {
+        Some(operation) if operation.starts_with("file-read-") => {
+            format!("Cairn: the sandbox denied a read of `{path}`.")
+        }
+        Some(operation) if operation.starts_with("file-write-") => {
+            format!("Cairn: the sandbox denied a write to `{path}`.")
+        }
+        Some(operation) => format!("Cairn: the sandbox denied `{operation}` on `{path}`."),
+        None => format!("Cairn: the sandbox denied access to `{path}`."),
+    }
+}
+
+/// Explain a failed fenced command's kernel-observed denial, or infer a write
+/// hint from its output when the platform supplied no violation record.
 pub fn out_of_bounds_write_note(
     confinement: &Confinement,
     exit_code: Option<i32>,
     output: &str,
-    recovered: Option<&Path>,
+    recovered: Option<(&Path, Option<&str>)>,
 ) -> Option<String> {
-    if crate::profile_refusal(confinement, exit_code, output).is_some() {
-        return None;
-    }
     exit_code.filter(|code| *code != 0)?;
     let Confinement::Fenced(policy) = confinement else {
         return None;
     };
-    let refused = recovered
-        .map(Path::to_path_buf)
+    if crate::profile_refusal(confinement, exit_code, output).is_some() {
+        return None;
+    }
+    if let Some((path, operation)) = recovered {
+        return Some(sandbox_denial_note(path, operation));
+    }
+    let refused = refused_paths_in_output(output)
         .into_iter()
-        .chain(refused_paths_in_output(output))
         .find(|path| refused_by_the_fence(policy, path))?;
     Some(note(policy, &refused))
 }
@@ -296,6 +304,33 @@ mod tests {
         assert!(note.is_some_and(|note| note.contains(&target.display().to_string())));
     }
 
+    #[test]
+    fn a_kernel_denial_preserves_the_operation_instead_of_guessing_from_output() {
+        let worktree = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let path = outside.path().join("cache-wrapper");
+        let output = cargo_refusal(&outside.path().join("write-looking"));
+        for (operation, diagnosis) in [
+            (Some("file-read-data"), "denied a read of"),
+            (Some("file-write-data"), "denied a write to"),
+            (Some("process-exec"), "denied `process-exec` on"),
+            (None, "denied access to"),
+        ] {
+            assert_eq!(
+                out_of_bounds_write_note(
+                    &fenced(worktree.path()),
+                    Some(1),
+                    &output,
+                    Some((&path, operation)),
+                ),
+                Some(format!(
+                    "Cairn: the sandbox {diagnosis} `{}`.",
+                    path.display()
+                ))
+            );
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn the_setuid_explanation_wins_even_over_a_recovered_write_path() {
@@ -304,10 +339,14 @@ mod tests {
         let recovered = outside.path().join("file");
         let confinement = fenced(worktree.path());
         let output = "/bin/sh: /bin/ps: Operation not permitted";
-        assert!(permissions_allow_write(&recovered));
         assert!(crate::profile_refusal(&confinement, Some(1), output).is_some());
         assert_eq!(
-            out_of_bounds_write_note(&confinement, Some(1), output, Some(&recovered)),
+            out_of_bounds_write_note(
+                &confinement,
+                Some(1),
+                output,
+                Some((&recovered, Some("file-write-data"))),
+            ),
             None
         );
     }

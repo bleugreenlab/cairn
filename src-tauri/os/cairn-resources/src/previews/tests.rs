@@ -53,3 +53,42 @@ fn the_seed_line_shows_its_age_and_a_postponed_refresh() {
     assert!(!line.contains("refresh"), "{line}");
     assert_eq!(seed_line(None, None, now), None);
 }
+
+#[test]
+fn a_failed_preview_renders_the_stored_label_and_diagnostic() {
+    let diagnostic = "Cairn: the sandbox denied a read of `/build/cache/bin/cairn-rust-cache`.";
+    let mut view = PreviewView {
+        id: "preview".into(),
+        project_id: "project".into(),
+        branch: "feature".into(),
+        issue_id: None,
+        state: "failed".into(),
+        failure_attribution: Some("cairn".into()),
+        failure: Some(diagnostic.into()),
+        runner_kind: "branch".into(),
+        runner_commit: None,
+        commit_id: None,
+        url: None,
+        routes: vec![],
+        seed_built_at: None,
+        seed_refresh: None,
+        started_at: 0,
+        ready_at: None,
+        stopped_at: None,
+        stop_reason: None,
+        idle_deadline_unix_ms: None,
+        timings: Default::default(),
+        log_tail: vec![],
+    };
+    let rendered = render_preview(&view);
+    assert!(rendered.contains("**State:** failed, in Cairn (not the branch's fault)"));
+    assert!(rendered.contains(diagnostic));
+
+    view.failure_attribution = Some("branch".into());
+    let rendered = render_preview(&view);
+    assert!(rendered.contains("**State:** failed, in the branch's own code"));
+    assert!(
+        rendered.contains(diagnostic),
+        "the message does not determine the label"
+    );
+}

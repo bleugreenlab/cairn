@@ -22,13 +22,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cairn_common::cow::{self, CloneOptions};
 use cairn_common::executor_protocol::{
-    CellCommandClass, CellOutcome, CellRequest, OwnerDeathPolicy, PeerFeature, PersistentCellState,
-    PlacementMobility, PlacementWorkClass, PreviewProcessRole, PreviewSandbox, ProcessBatch,
-    ProcessBatchExecution, ProcessBatchItem, ProcessSandboxMode, RepositoryLocator,
-    ResidencyAcquireRequest, ResidencyFence, ResidencyFootprint, ResidencyHolder,
-    ResidencyOperation, ResidencyResult, ResidentProcessCwdRoot, ResidentProcessEventKind,
-    ResidentProcessIoMode, ResidentProcessKind, ResidentProcessSpec, ResidentProcessStatus,
-    ResidentStreamFraming, ResourceReservation, ResourceReservationSource,
+    CellCommandClass, CellOutcome, CellRequest, CommandStop, OwnerDeathPolicy, PeerFeature,
+    PersistentCellState, PlacementMobility, PlacementWorkClass, PreviewProcessRole, PreviewSandbox,
+    ProcessBatch, ProcessBatchExecution, ProcessBatchItem, ProcessBatchItemOutcome,
+    ProcessSandboxMode, RepositoryLocator, ResidencyAcquireRequest, ResidencyFence,
+    ResidencyFootprint, ResidencyHolder, ResidencyOperation, ResidencyResult,
+    ResidentProcessCwdRoot, ResidentProcessEventKind, ResidentProcessIoMode, ResidentProcessKind,
+    ResidentProcessSpec, ResidentProcessStatus, ResidentStreamFraming, ResourceReservation,
+    ResourceReservationSource, SandboxDenial,
 };
 use cairn_common::wire_vocabulary::CellPriority;
 use serde::{Deserialize, Serialize};
@@ -1171,7 +1172,7 @@ async fn follow_branch_head(orch: &Orchestrator, project_id: &str, branch: &str,
         orch,
         &fence,
         VITE_KEY,
-        (PreviewProcessRole::Vite, Attribution::Branch),
+        PreviewProcessRole::Vite,
         &branch_name,
         vite_reservation(),
         spec,
@@ -1689,7 +1690,7 @@ async fn launch(orch: &Orchestrator, id: &str) -> Result<(), Failure> {
         orch,
         &fence,
         VITE_KEY,
-        (PreviewProcessRole::Vite, Attribution::Branch),
+        PreviewProcessRole::Vite,
         &branch,
         vite_reservation(),
         spec,
@@ -1838,7 +1839,7 @@ async fn start_process(
     orch: &Orchestrator,
     fence: &ResidencyFence,
     key: &str,
-    role: (PreviewProcessRole, Attribution),
+    role: PreviewProcessRole,
     branch: &str,
     reservation: ResourceReservation,
     spec: ResidentProcessSpec,
@@ -1852,13 +1853,17 @@ async fn start_process(
                 process_key: key.to_string(),
                 kind: ResidentProcessKind::BranchPreview {
                     branch: branch.to_string(),
-                    role: role.0,
+                    role,
                 },
                 reservation: Some(reservation),
                 process: Box::new(spec),
             },
         )
         .await;
+    started_process_generation(result, key)
+}
+
+fn started_process_generation(result: ResidencyResult, key: &str) -> Result<u64, Failure> {
     match result {
         ResidencyResult::State { ref cell } => cell
             .occupancy
@@ -1866,25 +1871,10 @@ async fn start_process(
             .get(key)
             .map(|process| process.generation)
             .ok_or_else(|| cairn_failure(format!("the executor started no `{key}`"))),
-        other => {
-            let message = crate::fleet::residency::acquisition_refusal_text(&other)
-                .unwrap_or_else(|| format!("{other:?}"));
-            let attribution = resident_failure_attribution(&other, role.1);
-            Err(Failure {
-                attribution,
-                message,
-            })
-        }
-    }
-}
-
-fn resident_failure_attribution(result: &ResidencyResult, owner: Attribution) -> Attribution {
-    match result {
-        ResidencyResult::Failed {
-            kind: cairn_common::executor_protocol::ResidencyFailureKind::Process,
-            ..
-        } => owner,
-        _ => Attribution::Cairn,
+        other => Err(cairn_failure(
+            crate::fleet::residency::acquisition_refusal_text(&other)
+                .unwrap_or_else(|| format!("{other:?}")),
+        )),
     }
 }
 
@@ -2196,7 +2186,7 @@ async fn shared_runner(
             orch,
             &fence,
             RUNNER_KEY,
-            (PreviewProcessRole::Runner, Attribution::Cairn),
+            PreviewProcessRole::Runner,
             "main",
             runner_reservation(),
             runner_spec(&binary, &home, port, &origins, &tmp),
@@ -2277,7 +2267,7 @@ async fn restart_shared_process(
         orch,
         &runner.fence,
         RUNNER_KEY,
-        (PreviewProcessRole::Runner, Attribution::Cairn),
+        PreviewProcessRole::Runner,
         "main",
         runner_reservation(),
         runner_spec(&runner.binary, &runner.home, runner.port, &origins, &tmp),
@@ -2404,7 +2394,7 @@ async fn branch_runner(
         orch,
         fence,
         RUNNER_KEY,
-        (PreviewProcessRole::Runner, Attribution::Branch),
+        PreviewProcessRole::Runner,
         branch,
         runner_reservation(),
         runner_spec(&build::runner_binary(&target), &home, port, &origins, tmp),
@@ -2606,10 +2596,8 @@ async fn install_dependencies(
     if inputs_are_mains && clone_main_node_modules(&resolved.repo, cell) {
         return Ok(());
     }
-    // The manifests and lockfiles are branch input even though the cache fill
-    // disables scripts, so a failure is the branch's. When they equal main's,
-    // main's own inputs fail the same way and the failure is Cairn's. Decided
-    // from the manifests read here, never from the processes' output.
+    // Ordinary command failures belong to the manifest owner, even when the
+    // cache fill disables scripts. Executor failures override that default.
     let attribution = if inputs_are_mains {
         Attribution::Cairn
     } else {
@@ -2761,11 +2749,11 @@ struct BatchSpec<'a> {
 enum BatchOutcome {
     Succeeded { width: Option<u32> },
     Failed { output: String },
+    SandboxDenied { note: String, output: String },
     Unavailable(String),
 }
 
-/// Process status inherits ownership assigned by main. Executor/admission
-/// refusal is a separate typed path; output can never promote a branch failure.
+/// Use phase ownership only when the command itself delivered a verdict.
 fn process_result(
     outcome: BatchOutcome,
     attribution: Attribution,
@@ -2777,6 +2765,9 @@ fn process_result(
             attribution,
             message: format!("{context} failed:\n{output}"),
         }),
+        BatchOutcome::SandboxDenied { note, output } => {
+            Err(cairn_failure(format!("{context} failed: {note}\n{output}")))
+        }
         BatchOutcome::Unavailable(diagnostic) => Err(cairn_failure(format!(
             "{context} could not run: {diagnostic}"
         ))),
@@ -2879,24 +2870,43 @@ fn batch_outcome(outcome: CellOutcome) -> BatchOutcome {
                 .and_then(|allocation| allocation.build_jobs)
                 .map(|jobs| jobs.jobs),
         },
-        CellOutcome::Completed { output, .. } => BatchOutcome::Failed {
-            output: output_tail(&output),
-        },
-        CellOutcome::Unavailable { diagnostic, .. } => BatchOutcome::Unavailable(diagnostic),
-        CellOutcome::StorageFailure {
-            stage:
-                cairn_common::executor_protocol::StorageFailureStage::PreAdmissionPressure
-                | cairn_common::executor_protocol::StorageFailureStage::ProvisioningCheckout,
-            diagnostic,
+        CellOutcome::Completed {
+            output,
+            sandbox_denials,
             ..
-        } => BatchOutcome::Unavailable(diagnostic),
-        CellOutcome::FailedAfterExecution { diagnostic, .. }
-        | CellOutcome::StorageFailure { diagnostic, .. } => {
-            BatchOutcome::Failed { output: diagnostic }
+        } => {
+            // The stderr fallback can name a path, but only a kernel record
+            // supplies an operation. Branch text cannot override phase ownership.
+            let note = sandbox_denials.iter().find_map(|evidence| {
+                match (&evidence.denial, evidence.operation.as_deref()) {
+                    (SandboxDenial::Path(path), Some(operation)) if !operation.is_empty() => Some(
+                        cairn_sandbox::sandbox_denial_note(Path::new(path), Some(operation)),
+                    ),
+                    _ => None,
+                }
+            });
+            let items = serde_json::from_str::<Vec<ProcessBatchItemOutcome>>(&output).ok();
+            let body = items.as_ref().and_then(|items| items.first());
+            let output = body.map_or(output.as_str(), |item| item.body.as_str());
+            if let Some(note) = note {
+                // The executor can also append the same note to the item body.
+                let output = output.replace(&format!("\n\n{note}"), "");
+                BatchOutcome::SandboxDenied {
+                    note,
+                    output: output_tail(&output),
+                }
+            } else if body.is_some_and(|item| item.stop == Some(CommandStop::Cancelled)) {
+                BatchOutcome::Unavailable(output_tail(output))
+            } else {
+                BatchOutcome::Failed {
+                    output: output_tail(output),
+                }
+            }
         }
-        CellOutcome::Cancelled { .. } => BatchOutcome::Failed {
-            output: "cancelled".into(),
-        },
+        CellOutcome::Unavailable { diagnostic, .. }
+        | CellOutcome::FailedAfterExecution { diagnostic, .. }
+        | CellOutcome::StorageFailure { diagnostic, .. } => BatchOutcome::Unavailable(diagnostic),
+        CellOutcome::Cancelled { .. } => BatchOutcome::Unavailable("cancelled".into()),
     }
 }
 

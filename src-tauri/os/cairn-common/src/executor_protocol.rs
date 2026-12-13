@@ -11495,6 +11495,11 @@ pub struct LearnedResourceEstimate {
 /// those items carry only the env their step names. The existing per-item
 /// `env` field carries fewer entries; no frame, field or executor obligation
 /// changes, so a runner gets nothing wrong talking to an older executor.
+/// cairn/9143 does not move the number. Preview attribution uses the sandbox
+/// operation and path already carried in `CellOutcome::Completed`, and existing
+/// typed executor failures. The executor corrects wording in the item's human
+/// diagnostic body. An older executor can still supply the older wording in
+/// that body, but sends the same structured facts and receives the same requests.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 200;
 
 /// The version `build.rs` derived from the paragraphs above

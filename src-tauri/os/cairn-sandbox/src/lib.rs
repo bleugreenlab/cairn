@@ -61,7 +61,7 @@ pub use withheld_login::{
     carries_withheld_login_refusal, withheld_login_denial, withheld_login_note,
     withheld_login_refusal,
 };
-pub use write_refusal::out_of_bounds_write_note;
+pub use write_refusal::{out_of_bounds_write_note, sandbox_denial_note};
 
 use cairn_common::signed_in_tool::SignedInTool;
 use std::path::{Path, PathBuf};
