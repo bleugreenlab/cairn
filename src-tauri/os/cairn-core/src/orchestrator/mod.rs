@@ -4503,6 +4503,24 @@ impl Orchestrator {
                         }
                     });
                 }
+                // Before the reconciler, which would otherwise take a claim an
+                // earlier runner left once it is 300 seconds old and settle
+                // its job on the cut turn. Boot hands these over first; this
+                // catches one that pass missed.
+                {
+                    let orch = orch.clone();
+                    if let Err(error) = tokio::task::spawn_blocking(move || {
+                        crate::orchestrator::lifecycle::hand_over_dead_recovery_claims(
+                            &orch,
+                            orch.boot_at,
+                            chrono::Utc::now().timestamp(),
+                        )
+                    })
+                    .await
+                    {
+                        log::error!("watchdog claim handover task failed: {error}");
+                    }
+                }
                 for db in orch.db.all_dbs().await {
                     match crate::runs::watchdog_reconciler::reconcile_watchdog_leases(
                         &db,

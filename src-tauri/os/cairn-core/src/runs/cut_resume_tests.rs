@@ -498,7 +498,7 @@ async fn only_a_lease_the_watchdog_sweep_owns_keeps_a_cut_from_the_ledger() {
             "INSERT INTO codex_watchdog_leases(run_id,session_id,provider_turn_id,generation,
                  runner_boot_id,phase,phase_deadline_at,last_provider_progress_at,
                  last_worker_heartbeat_at,armed_at,updated_at,state,terminal_reason)
-             VALUES('r-j','s-j','pt','g','b','turn',1,1,1,1,1,'terminalized',?1)",
+             VALUES('r-j','s-j','pt','g','b','provider_progress',1,1,1,1,1,'terminalized',?1)",
             params![reason],
         )
         .await

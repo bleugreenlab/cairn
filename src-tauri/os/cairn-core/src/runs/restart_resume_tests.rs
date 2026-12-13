@@ -1969,18 +1969,66 @@ async fn jobs_that_must_not_auto_resume_get_no_continuation() {
         assert_ne!(status(&db, job).await, "running", "{job}");
     }
 }
+/// A watchdog lease on turn `turn` of job `job` (on its run `r-{job}`), in
+/// `state` with `reason`, last written at `updated_at`.
+async fn seed_watchdog_lease(
+    db: &LocalDb,
+    job: &str,
+    turn: &str,
+    state: &str,
+    reason: Option<&str>,
+    updated_at: i64,
+) {
+    db.execute(
+        "INSERT INTO codex_watchdog_leases(run_id,session_id,provider_turn_id,generation,
+             runner_boot_id,phase,phase_deadline_at,last_provider_progress_at,
+             last_worker_heartbeat_at,armed_at,updated_at,state,terminal_reason)
+         VALUES('r-' || ?1,'s-' || ?1,?2,'generation','earlier-boot','post_tool_continuation',
+                1,1,1,1,?3,?4,?5)",
+        params![job, turn, updated_at, state, reason],
+    )
+    .await
+    .unwrap();
+}
+/// Job `job` (issue `number`) as a runner restart leaves a watchdog recovery
+/// it killed: its turn cut `interrupted/watchdog_recovery`, the recovery's
+/// claim on it taken before this boot, its run `exited/runner_shutdown`, and
+/// the job still reading `running` because the held claim kept it there.
+async fn seed_dead_watchdog_claim(db: &LocalDb, job: &str, number: i64) {
+    seed_node_job(db, job, number, "active").await;
+    seed_turn(
+        db,
+        &format!("turn-{job}"),
+        job,
+        Some(&format!("r-{job}")),
+        1,
+        "interrupted",
+        "initial",
+        Some("watchdog_recovery"),
+    )
+    .await;
+    db.execute(
+        "UPDATE runs SET status = 'exited', exit_reason = 'runner_shutdown' WHERE job_id = ?1",
+        params![job],
+    )
+    .await
+    .unwrap();
+    seed_watchdog_lease(db, job, &format!("turn-{job}"), "recovery_claimed", None, 2).await;
+}
 /// A head the provider cut off (`provider_interrupt`) or a watchdog kill whose
 /// continuation budget ran out (`watchdog_recovery`) is truncated work, not a
 /// restart casualty: boot never selects it for a resume. Each head is seeded in
 /// the shape every other filter of the selection admits (job resting, no live
 /// run, turn ended after boot), beside a `host_restart` head of the same shape
-/// that is selected, so only the end reason keeps them out.
+/// that is selected, so only the end reason keeps them out. A watchdog cut
+/// whose claim boot handed over (cairn/9106) is a restart cut, and is selected.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn truncated_heads_are_not_selected_for_a_boot_resume() {
+async fn only_restart_cut_heads_are_selected_for_a_boot_resume() {
     let (orch, db, _prompts, _backend) = host("restart-resume-truncated").await;
     let heads = [
         ("j-provider", "t-provider", "provider_interrupt"),
         ("j-watchdog", "t-watchdog", "watchdog_recovery"),
+        ("j-handed", "t-handed", "watchdog_recovery"),
         ("j-retry", "t-retry", "provider_retry_terminal"),
         ("j-restart", "t-restart", "host_restart"),
     ];
@@ -2016,6 +2064,15 @@ async fn truncated_heads_are_not_selected_for_a_boot_resume() {
         .await
         .unwrap();
     }
+    seed_watchdog_lease(
+        &db,
+        "j-handed",
+        "t-handed",
+        "terminalized",
+        Some(cairn_db::watchdog_handover::RECOVERY_CLAIMANT_RESTARTED),
+        BOOT_AT,
+    )
+    .await;
 
     let selector = orch.clone();
     let selected = tokio::task::spawn_blocking(move || super::select_owed_resumes(&selector))
@@ -2027,8 +2084,11 @@ async fn truncated_heads_are_not_selected_for_a_boot_resume() {
         .collect::<Vec<_>>();
     assert_eq!(
         selected,
-        vec![("j-restart".to_string(), "t-restart".to_string())],
-        "only the restart casualty is resumed at boot"
+        vec![
+            ("j-handed".to_string(), "t-handed".to_string()),
+            ("j-restart".to_string(), "t-restart".to_string())
+        ],
+        "only restart casualties are resumed at boot"
     );
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2072,6 +2132,52 @@ async fn boot_finishes_a_retry_cut_recorded_before_the_process_exited() {
     assert_eq!(resume(&orch).await.selected, 0);
 }
 
+/// cairn/9106: a watchdog recovery the restart killed left its claim on the
+/// cut turn. Boot hands the claim over, re-derives the node to Pending, and
+/// the restart resume continues it exactly once, in a turn whose predecessor
+/// is the cut turn, with the attempt on that turn's ledger.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watchdog_claim_left_by_a_restart_is_resumed_once() {
+    let (orch, db, prompts, _backend) = host("restart-resume-watchdog-claim").await;
+    seed_dead_watchdog_claim(&db, "j", 1).await;
+    let (orch, _restarted) = reboot(&orch, prompts.clone());
+
+    reconcile(&orch).await;
+    assert_eq!(
+        text(
+            &db,
+            "SELECT state || '/' || COALESCE(terminal_reason, '-') FROM codex_watchdog_leases
+              WHERE provider_turn_id = ?1",
+            "turn-j",
+        )
+        .await
+        .as_deref(),
+        Some("terminalized/recovery_claimant_restarted")
+    );
+    assert_eq!(status(&db, "j").await, "pending");
+
+    let summary = resume(&orch).await;
+    assert_eq!(summary.admitted, 1, "{summary:?}");
+    await_prompts(&prompts, 1).await;
+    let turns = launched_turns(&db, "j").await;
+    assert_eq!(turns.len(), 1, "{turns:?}");
+    assert_eq!(
+        text(
+            &db,
+            "SELECT predecessor_id FROM turns WHERE id = ?1",
+            &turns[0].0
+        )
+        .await
+        .as_deref(),
+        Some("turn-j")
+    );
+    assert_eq!(ledger(&db, "turn-j").await, vec!["attempt:1/admitted"]);
+    assert_eq!(
+        tick(&orch, BOOT_AT + RETRY_SECS).await,
+        super::RestartResumeSummary::default(),
+        "resumed exactly once"
+    );
+}
 /// A resume that fails (here: the job's agent cannot be resolved, so the launch
 /// is refused after its turn was minted) settles the job wants-to-run, and is
 /// tried again only once its retry interval has run, each attempt on the
@@ -3376,6 +3482,46 @@ async fn a_resume_that_never_places_is_given_up_with_its_reason_and_one_notice()
         "a given-up obligation is never attempted again"
     );
 }
+/// cairn/9106: a handed-over watchdog cut on a child node whose resume can
+/// never be started is given up like any restart cut. Its parent hears once,
+/// and the node rests Pending: a written output does not complete it on a
+/// turn cut off mid-work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handed_over_watchdog_cut_that_never_places_tells_the_parent_once() {
+    use crate::orchestrator::lifecycle::sweep_unresumed_children;
+    let (orch, db, prompts, _backend) = host("restart-resume-watchdog-given-up").await;
+    seed_parent_coordinator(&db, 1).await;
+    seed_dead_watchdog_claim(&db, "jc", 2).await;
+    db.execute(
+        "UPDATE issues SET parent_issue_id = 'parent' WHERE id = 'i-jc'",
+        (),
+    )
+    .await
+    .unwrap();
+    refuse_launches(&db, "jc").await;
+    let (orch, _restarted) = reboot(&orch, prompts.clone());
+    reconcile(&orch).await;
+
+    let mut given_up = 0;
+    for step in 0..=(super::RESTART_RESUME_WINDOW_SECS / RETRY_SECS) {
+        let pass = tick(&orch, BOOT_AT + step * RETRY_SECS).await;
+        assert_eq!(pass.admitted, 0, "{pass:?}");
+        let told = sweep_unresumed_children(&orch).await;
+        if given_up + pass.given_up == 0 {
+            assert!(told.told.is_empty(), "nobody hears before a give-up");
+        }
+        given_up += pass.given_up;
+    }
+    assert_eq!(given_up, 1, "{:?}", ledger(&db, "turn-jc").await);
+    let pushes = unresumed_pushes(&db).await;
+    assert_eq!(pushes.len(), 1, "{pushes:?}");
+    assert_eq!(pushes[0].0, "parent-job");
+    assert!(
+        sweep_unresumed_children(&orch).await.told.is_empty(),
+        "and told once"
+    );
+    assert_eq!(status(&db, "jc").await, "pending");
+}
 /// Spawner node `spawner` on issue `number`, and its delegated sub-agent task
 /// `task`, cut by an orderly shutdown as [`seed_shutdown_cut`] leaves a job.
 pub async fn seed_delegated_task_cut(db: &LocalDb, spawner: &str, number: i64, task: &str) {
@@ -3591,6 +3737,66 @@ async fn a_running_job_whose_head_was_cut_by_a_restart_is_rederived_by_the_sweep
         status(&db, "jf").await,
         "running",
         "a warm run is behind it"
+    );
+}
+/// A terminalized lease is history, not an owner: a job that carries one from
+/// an earlier turn (`target_turn_completed`) and reads `running` with nothing
+/// behind it is re-derived. Only the job the stranded-watchdog sweep would
+/// continue (its latest lease a reconciliation, with no successor, on its open
+/// session) is left to that sweep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_stranded_sweeps_own_job_is_left_out_of_the_rederivation() {
+    let (orch, db, _prompts, _backend) = host("unowned-rederives-past-old-lease").await;
+    seed_shutdown_cut(&db, "jo", 1, false).await;
+    seed_watchdog_lease(
+        &db,
+        "jo",
+        "turn-jo",
+        "terminalized",
+        Some("target_turn_completed"),
+        1,
+    )
+    .await;
+    seed_node_job(&db, "js", 2, "active").await;
+    seed_turn(
+        &db,
+        "turn-js",
+        "js",
+        Some("r-js"),
+        1,
+        "complete",
+        "initial",
+        None,
+    )
+    .await;
+    db.execute("UPDATE runs SET status = 'exited' WHERE job_id = 'js'", ())
+        .await
+        .unwrap();
+    seed_watchdog_lease(
+        &db,
+        "js",
+        "turn-js",
+        "terminalized",
+        Some(crate::orchestrator::lifecycle::ALREADY_TERMINAL_RECONCILED_REASON),
+        1,
+    )
+    .await;
+
+    let sweep = {
+        let (orch, db) = (orch.clone(), db.clone());
+        tokio::task::spawn_blocking(move || {
+            crate::orchestrator::lifecycle::sweep_unowned_running_in(&orch, &db, BOOT_AT)
+        })
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    assert_eq!(sweep.rederived, vec!["jo".to_string()]);
+    assert_eq!(status(&db, "jo").await, "pending");
+    assert_eq!(
+        status(&db, "js").await,
+        "running",
+        "left to the stranded sweep"
     );
 }
 /// The restart-resume ledger of `turn`, oldest first: `attempt:N/outcome` per

@@ -32,3 +32,4 @@ pub mod push_keys;
 pub mod relations;
 pub mod sql;
 pub mod stored_status;
+pub mod watchdog_handover;

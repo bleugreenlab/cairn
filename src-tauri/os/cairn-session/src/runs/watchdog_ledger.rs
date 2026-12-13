@@ -857,6 +857,50 @@ pub async fn finish_watchdog_recovery_conn(
     Ok(changed == 1)
 }
 
+/// Hand a recovery claim whose claimant died with an earlier runner to the
+/// restart resume: terminalize the lease with
+/// [`cairn_db::watchdog_handover::RECOVERY_CLAIMANT_RESTARTED`] and no
+/// successor.
+///
+/// `runner_boot_id` cannot say who holds a claim, because claiming never
+/// writes it. The claim's own time can: on a `recovery_claimed` row
+/// `updated_at` is when it was taken, and one taken before `boot_at` (this
+/// runner's boot) was taken by a process that no longer exists.
+///
+/// This compare-and-set is the handover's exactly-once boundary. It writes
+/// only while the lease is still the claim taken at `claimed_at`, that claim
+/// predates `boot_at`, and no successor is recorded. A reconciler that claims
+/// the lease again moves `updated_at` to at least `boot_at`, and a queued
+/// successor sets `successor_run_id`, so either leaves this writing nothing.
+pub async fn hand_over_dead_recovery_claim(
+    db: &LocalDb,
+    identity: &WatchdogIdentity,
+    claimed_at: i64,
+    boot_at: i64,
+    now: i64,
+) -> DbResult<bool> {
+    let identity = identity.clone();
+    db.execute(
+        "UPDATE codex_watchdog_leases
+         SET state = 'terminalized', terminal_reason = ?6, updated_at = ?1
+         WHERE run_id = ?2 AND session_id = ?3 AND provider_turn_id = ?4
+           AND generation = ?5 AND state = 'recovery_claimed'
+           AND updated_at = ?7 AND ?7 < ?8 AND successor_run_id IS NULL",
+        params![
+            now,
+            identity.run_id,
+            identity.session_id,
+            identity.provider_turn_id,
+            identity.generation,
+            cairn_db::watchdog_handover::RECOVERY_CLAIMANT_RESTARTED,
+            claimed_at,
+            boot_at,
+        ],
+    )
+    .await
+    .map(|changed| changed == 1)
+}
+
 /// Attach the successor a settled reconciliation launched to its already
 /// terminalized lease.
 ///

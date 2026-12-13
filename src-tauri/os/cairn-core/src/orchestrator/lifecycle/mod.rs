@@ -129,7 +129,8 @@ pub(crate) use watchdog_notice::{deliver_owed_filer_notices, deliver_owed_filer_
 pub(crate) use watchdog_recovery::notify_watchdog_successor_started;
 pub(crate) use watchdog_recovery::sweep_give_up_notices;
 pub(crate) use watchdog_recovery::{
-    record_late_callback, sweep_missing_callbacks, sweep_stranded_watchdog_jobs,
+    hand_over_dead_recovery_claims, record_late_callback, sweep_missing_callbacks,
+    sweep_stranded_watchdog_jobs, STRANDED_WATCHDOG_LEASE_SQL,
 };
 pub(crate) use watchdog_recovery::{
     recover_provider_watchdog, recover_provider_watchdog_at_deadline, ProviderWatchdogRecovery,

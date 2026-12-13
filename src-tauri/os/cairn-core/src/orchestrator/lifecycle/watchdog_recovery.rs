@@ -620,6 +620,9 @@ fn recover_claimed_watchdog_turn(
     observed_deadline: Option<i64>,
 ) -> Result<ProviderWatchdogRecovery, String> {
     let db = owning_db_for_identity(orch, identity)?;
+    if defer_to_restart_resume(orch, &db, identity, now) {
+        return Ok(ProviderWatchdogRecovery::LostClaim);
+    }
     let outage = run_db_blocking({
         let orch = orch.clone();
         let db = db.clone();
@@ -1926,43 +1929,58 @@ async fn notify_missing_callback(
     }
 }
 
+/// The lease `w`, on a run of job `j`, by which
+/// [`sweep_stranded_watchdog_jobs`] owns `j`: `j`'s latest lease, terminalized
+/// as a reconciliation of an already-ended turn or as a runner outage, on
+/// `j`'s open current session, with no successor recorded.
+///
+/// The lease's own successor field is what says the reconciliation has
+/// already been continued. It replaces `needs_fresh_session`, which a
+/// successor consumed by rotating, so the flag disarmed the sweep only as a
+/// side effect of replacing a native conversation (CAIRN-4618).
+///
+/// Named because it has a second reader: the re-derivation of jobs that read
+/// `running` with nothing behind them
+/// (`runs::queries::RUNNING_WITH_NOTHING_BEHIND_SQL`) leaves exactly these
+/// jobs to this sweep, which selects a job only while it reads `running`.
+pub(crate) const STRANDED_WATCHDOG_LEASE_SQL: &str = "w.state = 'terminalized'
+       AND w.terminal_reason IN ('provider_silence_already_terminal_reconciled',
+                                 'runner_outage_recovery')
+       AND w.successor_run_id IS NULL
+       AND j.current_session_id = w.session_id
+       AND EXISTS (SELECT 1 FROM sessions current_session
+                    WHERE current_session.id = j.current_session_id
+                      AND current_session.status = 'open')
+       AND w.rowid = (SELECT latest.rowid FROM codex_watchdog_leases latest
+                        JOIN runs latest_run ON latest_run.id = latest.run_id
+                       WHERE latest_run.job_id = j.id
+                       ORDER BY latest.updated_at DESC LIMIT 1)";
+
 pub(crate) fn sweep_stranded_watchdog_jobs(orch: &Orchestrator) -> usize {
     const STRANDED_GRACE_SECS: i64 = 120;
+    static CANDIDATES_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "SELECT j.id, w.run_id, w.session_id, w.provider_turn_id, w.generation,
+                    w.terminal_reason
+               FROM jobs j
+               JOIN runs r ON r.job_id = j.id
+               JOIN codex_watchdog_leases w ON w.run_id = r.id
+              WHERE j.status IN ('blocked', 'running')
+                AND {STRANDED_WATCHDOG_LEASE_SQL}
+                AND j.updated_at <= ?1
+                AND NOT EXISTS (
+                  SELECT 1 FROM runs live
+                  WHERE live.job_id = j.id AND live.status IN ('starting', 'live')
+                )"
+        )
+    });
     let db = orch.db.local.clone();
     let now = chrono::Utc::now().timestamp();
     let candidates = match run_db_blocking({
         let db = db.clone();
         move || async move {
             db.query_all(
-                "SELECT j.id, w.run_id, w.session_id, w.provider_turn_id, w.generation, w.terminal_reason
-                 FROM jobs j
-                 JOIN runs r ON r.job_id = j.id
-                 JOIN codex_watchdog_leases w ON w.run_id = r.id
-                 WHERE j.status IN ('blocked', 'running')
-                   AND j.current_session_id = w.session_id
-                   AND w.state = 'terminalized'
-                   AND w.terminal_reason IN ('provider_silence_already_terminal_reconciled','runner_outage_recovery')
-                   -- The lease's own successor field is what says this
-                   -- reconciliation has already been continued. It replaces
-                   -- `needs_fresh_session`, which a successor consumed by
-                   -- rotating — so the flag disarmed the sweep only as a side
-                   -- effect of replacing a native conversation (CAIRN-4618).
-                   AND w.successor_run_id IS NULL
-                   AND EXISTS (
-                     SELECT 1 FROM sessions current_session
-                     WHERE current_session.id = j.current_session_id
-                       AND current_session.status = 'open'
-                   )
-                   AND j.updated_at <= ?1
-                   AND NOT EXISTS (
-                     SELECT 1 FROM runs live
-                     WHERE live.job_id = j.id AND live.status IN ('starting', 'live')
-                   )
-                   AND w.rowid = (
-                     SELECT latest.rowid FROM codex_watchdog_leases latest
-                     JOIN runs latest_run ON latest_run.id = latest.run_id
-                     WHERE latest_run.job_id = j.id ORDER BY latest.updated_at DESC LIMIT 1
-                   )",
+                CANDIDATES_SQL.as_str(),
                 (now.saturating_sub(STRANDED_GRACE_SECS),),
                 |row| {
                     Ok((
@@ -2086,6 +2104,227 @@ pub(crate) fn sweep_stranded_watchdog_jobs(orch: &Orchestrator) -> usize {
         }
     }
     recovered
+}
+
+/// Hand every recovery claim whose claimant died with an earlier runner to the
+/// restart resume, and return how many were handed over.
+///
+/// A recovery claims its lease, interrupts the turn, and then decides what
+/// follows the cut. A runner restart in between kills the recovery, and boot
+/// finalizes its run, so the claim is left on a turn nobody will continue: the
+/// projection reads the claimed cut as live work, the restart resume does not
+/// select a truncated turn, and the periodic reconciler, once the claim is 300
+/// seconds old, finds no live run and releases it, which settles the job on a
+/// turn cut off mid-work (completing a node whose output was written, and
+/// advancing its DAG).
+///
+/// The claim is where the knowledge lives, so the lease decides and the
+/// restart resume continues. A claim qualifies when it was taken before
+/// `boot_at` (the claim's time is the lease's `updated_at`, so its claimant
+/// was a process that no longer exists), no successor is recorded, its job's
+/// head is a turn on the lease's run and session that ended
+/// `interrupted`/`watchdog_recovery`, and nothing runs the job. The head is
+/// matched on the run and session, as the status projection matches a held
+/// claim, because a Codex lease names the provider's turn rather than Cairn's. Under the job's launch lock it is re-read, then terminalized with
+/// `recovery_claimant_restarted` by the ledger's compare-and-set, and recorded
+/// on the lifecycle.
+///
+/// Nothing is recomputed here. The re-derivation that follows at boot, and
+/// the unowned-running sweep every pass, find the job reading `running` with
+/// nothing behind it and re-derive it, and the projection then reads the cut
+/// as a restart cut (Pending or Idle), which the restart resume selects. No
+/// watchdog successor budget is reserved: the restart resume's own bound
+/// limits the continuation.
+///
+/// Left as they are: a claim taken during this boot (its recovery may still be
+/// running, and the 300-second reconciler covers one that died), a claim with a
+/// queued successor (admission completes it when it promotes the successor), a
+/// claim whose turn the boot settled `host_restart` (the restart resume owns
+/// it already).
+///
+/// This host's private database only, the same scope as the restart resume.
+pub(crate) fn hand_over_dead_recovery_claims(orch: &Orchestrator, boot_at: i64, now: i64) -> usize {
+    let db = orch.db.local.clone();
+    let candidates = match dead_recovery_claims(db.clone(), boot_at, None) {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            log::error!("could not read recovery claims left by an earlier runner: {error}");
+            return 0;
+        }
+    };
+    let mut handed_over = 0;
+    for claim in candidates {
+        match hand_over_dead_recovery_claim(orch, db.clone(), &claim, boot_at, now) {
+            Ok(true) => handed_over += 1,
+            Ok(false) => {}
+            Err(error) => log::warn!(
+                "could not hand job {}'s watchdog claim to the restart resume: {error}",
+                &claim.job_id[..claim.job_id.len().min(8)]
+            ),
+        }
+    }
+    if handed_over > 0 {
+        log::info!("Watchdog claims handed to restart resume: {handed_over}");
+    }
+    handed_over
+}
+
+/// Hand one qualifying claim over under its job's launch lock, and record it
+/// on the lifecycle. `Ok(false)` when it no longer qualifies.
+fn hand_over_dead_recovery_claim(
+    orch: &Orchestrator,
+    db: Arc<LocalDb>,
+    claim: &DeadRecoveryClaim,
+    boot_at: i64,
+    now: i64,
+) -> Result<bool, String> {
+    let launch_lock = orch.job_launch_lock(&claim.job_id);
+    let _guard = launch_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !hand_over_dead_recovery_claim_locked(db.clone(), claim, boot_at, now)? {
+        return Ok(false);
+    }
+    record_lifecycle(
+        db,
+        &claim.identity,
+        WatchdogLifecycleKind::TerminalizationSucceeded,
+        Some(cairn_db::watchdog_handover::RECOVERY_CLAIMANT_RESTARTED),
+        Some(serde_json::json!({
+            "claimed_at": claim.claimed_at,
+            "boot_at": boot_at,
+            "cut_turn_id": claim.cut_turn_id,
+            "continued_by": "restart_resume",
+        })),
+        now,
+    );
+    Ok(true)
+}
+
+/// Whether a recovery about to claim `identity` on `db` must not, because the
+/// lease is a claim an earlier runner's recovery left, which belongs to the
+/// restart resume. Such a claim is handed over here, so the reclaim boundary
+/// enforces the handover itself: a handover pass that failed or never ran is
+/// retried by the next pass, and never lost to a reclaim that would overwrite
+/// the claim time, the only proof its claimant died. An error here stands the
+/// recovery down too, for the same reason.
+///
+/// This host's private database only, as for the handover pass.
+fn defer_to_restart_resume(
+    orch: &Orchestrator,
+    db: &Arc<LocalDb>,
+    identity: &WatchdogIdentity,
+    now: i64,
+) -> bool {
+    if !Arc::ptr_eq(db, &orch.db.local) {
+        return false;
+    }
+    let outcome =
+        dead_recovery_claims(db.clone(), orch.boot_at, Some(identity.clone())).and_then(|claims| {
+            match claims.into_iter().next() {
+                Some(claim) => {
+                    hand_over_dead_recovery_claim(orch, db.clone(), &claim, orch.boot_at, now)
+                        .map(|_| true)
+                }
+                None => Ok(false),
+            }
+        });
+    match outcome {
+        Ok(deferred) => deferred,
+        Err(error) => {
+            log::warn!(
+                "watchdog recovery of run {} stands down: could not tell whether its claim \
+                 belongs to the restart resume: {error}",
+                identity.run_id
+            );
+            true
+        }
+    }
+}
+
+/// A recovery claim [`hand_over_dead_recovery_claims`] hands over.
+struct DeadRecoveryClaim {
+    job_id: String,
+    identity: WatchdogIdentity,
+    claimed_at: i64,
+    /// The Cairn turn the claim's recovery cut, the job's head.
+    cut_turn_id: String,
+}
+
+/// Every claim [`hand_over_dead_recovery_claims`] qualifies, or, with `only`,
+/// that one lease if it still qualifies.
+fn dead_recovery_claims(
+    db: Arc<LocalDb>,
+    boot_at: i64,
+    only: Option<WatchdogIdentity>,
+) -> Result<Vec<DeadRecoveryClaim>, String> {
+    const SQL: &str = "SELECT j.id, w.run_id, w.session_id, w.provider_turn_id, w.generation,
+                              w.updated_at, t.id
+                         FROM codex_watchdog_leases w
+                         JOIN turns t ON t.run_id = w.run_id AND t.session_id = w.session_id
+                         JOIN jobs j ON j.id = t.job_id AND j.current_turn_id = t.id
+                                    AND j.current_session_id = w.session_id
+                        WHERE w.state = 'recovery_claimed' AND w.updated_at < ?1
+                          AND w.successor_run_id IS NULL
+                          AND t.state = 'interrupted' AND t.end_reason = 'watchdog_recovery'
+                          AND NOT EXISTS (SELECT 1 FROM runs live
+                                           WHERE live.job_id = j.id
+                                             AND live.status IN ('starting', 'live'))
+                          AND (?2 IS NULL OR (w.run_id = ?2 AND w.session_id = ?3
+                                              AND w.provider_turn_id = ?4
+                                              AND w.generation = ?5))
+                        ORDER BY w.updated_at, w.run_id";
+    run_db_blocking(move || async move {
+        let only = only.as_ref();
+        db.query_all(
+            SQL,
+            (
+                boot_at,
+                only.map(|identity| identity.run_id.clone()),
+                only.map(|identity| identity.session_id.clone()),
+                only.map(|identity| identity.provider_turn_id.clone()),
+                only.map(|identity| identity.generation.clone()),
+            ),
+            |row| {
+                Ok(DeadRecoveryClaim {
+                    job_id: row.text(0)?,
+                    identity: WatchdogIdentity {
+                        run_id: row.text(1)?,
+                        session_id: row.text(2)?,
+                        provider_turn_id: row.text(3)?,
+                        generation: row.text(4)?,
+                    },
+                    claimed_at: row.i64(5)?,
+                    cut_turn_id: row.text(6)?,
+                })
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())
+    })
+}
+
+/// Under the job's launch lock: re-read that `claim` still qualifies (a launch
+/// that reached the job since selection has moved its head or started a run),
+/// then hand it over through the ledger's compare-and-set.
+fn hand_over_dead_recovery_claim_locked(
+    db: Arc<LocalDb>,
+    claim: &DeadRecoveryClaim,
+    boot_at: i64,
+    now: i64,
+) -> Result<bool, String> {
+    if dead_recovery_claims(db.clone(), boot_at, Some(claim.identity.clone()))?.is_empty() {
+        return Ok(false);
+    }
+    let identity = claim.identity.clone();
+    let claimed_at = claim.claimed_at;
+    run_db_blocking(move || async move {
+        crate::runs::watchdog_ledger::hand_over_dead_recovery_claim(
+            &db, &identity, claimed_at, boot_at, now,
+        )
+        .await
+        .map_err(|error| error.to_string())
+    })
 }
 
 /// Record a recovery that worked: its lease is `terminalized`.

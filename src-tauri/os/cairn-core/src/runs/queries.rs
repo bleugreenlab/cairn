@@ -90,6 +90,13 @@ pub fn reconcile_stale_runs(
     );
     if let Ok(result) = result {
         answer_calls_cut_off_by_restart(orch, &result.settled_turns);
+        // Before any re-derivation below sweeps an execution, so whichever
+        // sweeps a handed-over job first reads its cut as a restart cut.
+        crate::orchestrator::lifecycle::hand_over_dead_recovery_claims(
+            orch,
+            boot_at,
+            chrono::Utc::now().timestamp(),
+        );
         // `recompute_job` sweeps a job's whole execution, and the repair
         // candidates cluster by execution (a resolved issue contributes every
         // job it left unsettled), so sweep each execution once.
@@ -301,13 +308,17 @@ pub fn resume_jobs_interrupted_by_restart(
 ///
 /// ## What is owed
 ///
-/// A resume is owed to a turn a restart cut: it ended `host_restart` (the
-/// stale-run settlement, or an orderly shutdown's) or `orphaned_pending` (the
-/// runless-pending sweep), it is still its job's head, counting back over
-/// launches refused before they ran, and the job rests Pending (a node) or
-/// Idle (a thread session) with no active run. Boot reconciliation re-derives
-/// a job its predecessor's shutdown cut but never re-derived
-/// ([`jobs_cut_without_rederivation`]), so a job left reading `running` is
+/// A resume is owed to a cut turn ([`cut_turn_sql`]): it ended `host_restart`
+/// (the stale-run settlement, or an orderly shutdown's), `orphaned_pending`
+/// (the runless-pending sweep), `crash` or `provider_failure`, or the watchdog
+/// cut it while a recovery that then died with its runner held the claim,
+/// which boot hands over
+/// (`orchestrator::lifecycle::watchdog_recovery::hand_over_dead_recovery_claims`).
+/// The turn is still its job's head, counting back over launches refused
+/// before they ran, and the job rests where a cut leaves it
+/// ([`OWED_RESTING_SQL`]). Boot reconciliation re-derives a job its
+/// predecessor's shutdown cut but never re-derived
+/// ([`jobs_running_with_nothing_behind`]), so a job left reading `running` is
 /// owed too.
 ///
 /// ## The ledger
@@ -512,11 +523,18 @@ fn launch_installed_replacements(orch: &crate::orchestrator::Orchestrator) {
 const CUT_TURN_END_REASONS_SQL: &str =
     "'host_restart', 'orphaned_pending', 'crash', 'provider_failure'";
 
-/// Whether a turn that ended `reason` cut its job's work off.
-pub(crate) fn is_cut_end_reason(reason: &str) -> bool {
-    reason
-        .parse::<crate::models::TurnEndReason>()
-        .is_ok_and(|reason| reason.is_cut())
+/// SQL that is true when the turn aliased `turn` is a cut turn, the turn the
+/// cut-turn resume is owed to: it ended for one of
+/// [`CUT_TURN_END_REASONS_SQL`], or the watchdog cut it and boot handed its
+/// recovery's claim over because the runner holding it restarted
+/// ([`cairn_db::watchdog_handover::handed_over_cut_sql`]). Every reader that
+/// decides whether a turn is owed that resume asks this one fragment, which is
+/// `0` or `1`, never NULL (a turn still running has no end reason).
+pub(crate) fn cut_turn_sql(turn: &str) -> String {
+    format!(
+        "COALESCE(({turn}.end_reason IN ({CUT_TURN_END_REASONS_SQL}) OR {}), 0)",
+        cairn_db::watchdog_handover::handed_over_cut_sql(turn)
+    )
 }
 
 /// A cut a living host made of its own work rather than a restart's.
@@ -539,26 +557,23 @@ pub(crate) const CUT_CHAIN_BUDGET: usize = 3;
 const CHAIN_LINKS: usize = 64;
 
 /// The job `lifecycle::watchdog_recovery::sweep_stranded_watchdog_jobs` owns,
-/// in SQL over a `jobs` row aliased `j`: its latest watchdog lease was
-/// terminalized by a reconciliation that owes a continuation
-/// (`provider_silence_already_terminal_reconciled`, `runner_outage_recovery`),
-/// has no successor, and belongs to its open current session. A lease
-/// terminalized for any other reason (`watchdog_target_no_longer_current`, a
-/// re-armed goal continuation) owns nothing, however long it stays.
-pub(crate) const WATCHDOG_STRANDED_JOB_SQL: &str = "EXISTS (
-       SELECT 1 FROM codex_watchdog_leases w
-         JOIN runs lr ON lr.id = w.run_id
-         JOIN sessions cs ON cs.id = j.current_session_id AND cs.status = 'open'
-        WHERE lr.job_id = j.id
-          AND w.session_id = j.current_session_id
-          AND w.state = 'terminalized'
-          AND w.terminal_reason IN ('provider_silence_already_terminal_reconciled',
-                                    'runner_outage_recovery')
-          AND w.successor_run_id IS NULL
-          AND w.rowid = (SELECT latest.rowid FROM codex_watchdog_leases latest
-                           JOIN runs latest_run ON latest_run.id = latest.run_id
-                          WHERE latest_run.job_id = j.id
-                          ORDER BY latest.updated_at DESC LIMIT 1))";
+/// in SQL over a `jobs` row aliased `j`: one of its leases matches that
+/// sweep's own lease predicate
+/// (`lifecycle::watchdog_recovery::STRANDED_WATCHDOG_LEASE_SQL`: its latest
+/// lease, terminalized by a reconciliation that owes a continuation, with no
+/// successor, on its open current session). A lease terminalized for any other
+/// reason (`watchdog_target_no_longer_current`, a re-armed goal continuation,
+/// a claim handed to this resume) owns nothing, however long it stays.
+pub(crate) static WATCHDOG_STRANDED_JOB_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| {
+        format!(
+            "EXISTS (SELECT 1 FROM codex_watchdog_leases w
+                       JOIN runs lr ON lr.id = w.run_id
+                      WHERE lr.job_id = j.id
+                        AND {})",
+            crate::orchestrator::lifecycle::STRANDED_WATCHDOG_LEASE_SQL
+        )
+    });
 
 /// A job resting where a cut leaves it, so nothing but the cut-turn resume
 /// will move it: Pending or Idle with no active run, or `running` because a
@@ -627,14 +642,14 @@ pub(crate) struct CutTurn {
     pub(crate) end_reason: String,
 }
 
-/// Every job resting Pending or Idle whose head is a cut turn, or a refused
-/// launch after one.
+/// Every job resting where a cut leaves it whose head is a cut turn
+/// ([`cut_turn_sql`]), or a refused launch after one.
 ///
 /// The plan seeks: `idx_jobs_status_execution` yields the resting jobs (169
 /// on the live database when this was written), each head is one primary-key
-/// probe of `turns`, and only a head that ended `host_restart`,
-/// `orphaned_pending` or `launch_refused` reaches the predecessor walk and the
-/// ledger's `idx_events_turn_id` probes. With nothing owed, which is nearly
+/// probe of `turns`, a head that ended `watchdog_recovery` adds one
+/// primary-key probe of its lease, and only a cut or a `launch_refused` head
+/// reaches the predecessor walk and the ledger's `idx_events_turn_id` probes. With nothing owed, which is nearly
 /// always, it reads no `events` row at all.
 fn select_owed_resumes(
     orch: &crate::orchestrator::Orchestrator,
@@ -645,10 +660,12 @@ fn select_owed_resumes(
     let sql = format!(
         "SELECT j.id, ht.id, ht.end_reason, ht.predecessor_id, j.status, j.current_session_id
          FROM jobs j {JOB_HEAD_JOIN_SQL}
-         WHERE ht.end_reason IN ({CUT_TURN_END_REASONS_SQL}, 'launch_refused')
+         WHERE (ht.end_reason = 'launch_refused' OR {cut})
            AND {OWED_RESTING_SQL}
-           AND NOT {WATCHDOG_STRANDED_JOB_SQL}
-         ORDER BY j.created_at, j.id"
+           AND NOT {stranded}
+         ORDER BY j.created_at, j.id",
+        cut = cut_turn_sql("ht"),
+        stranded = WATCHDOG_STRANDED_JOB_SQL.as_str(),
     );
     let heads = crate::storage::run_db_blocking({
         let db = db.clone();
@@ -701,21 +718,26 @@ async fn cut_turn_behind_refusals(
     mut predecessor: Option<String>,
 ) -> Result<Option<String>, String> {
     use crate::storage::RowExt as _;
+    static LINK_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "SELECT COALESCE(t.end_reason, '') = 'launch_refused', t.predecessor_id, {}
+               FROM turns t WHERE t.id = ?1",
+            cut_turn_sql("t")
+        )
+    });
     for _ in 0..REFUSED_LINKS {
         let Some(turn_id) = predecessor else {
             return Ok(None);
         };
         let row = db
-            .query_opt(
-                "SELECT COALESCE(end_reason, ''), predecessor_id FROM turns WHERE id = ?1",
-                (turn_id.clone(),),
-                |row| Ok((row.text(0)?, row.opt_text(1)?)),
-            )
+            .query_opt(LINK_SQL.as_str(), (turn_id.clone(),), |row| {
+                Ok((row.i64(0)? != 0, row.opt_text(1)?, row.i64(2)? != 0))
+            })
             .await
             .map_err(|error| error.to_string())?;
         match row {
-            Some((reason, next)) if reason == "launch_refused" => predecessor = next,
-            Some((reason, _)) if is_cut_end_reason(&reason) => return Ok(Some(turn_id)),
+            Some((true, next, _)) => predecessor = next,
+            Some((false, _, true)) => return Ok(Some(turn_id)),
             _ => return Ok(None),
         }
     }
@@ -1140,15 +1162,9 @@ impl ChainCut {
 /// last is the episode's first cut.
 async fn cut_chain(db: &crate::storage::LocalDb, turn_id: &str) -> Result<Vec<ChainCut>, String> {
     use crate::storage::RowExt as _;
-    let mut chain = Vec::new();
-    let mut next = Some(turn_id.to_string());
-    for _ in 0..CHAIN_LINKS {
-        let Some(id) = next.take() else {
-            break;
-        };
-        let row = db
-            .query_opt(
-                "SELECT COALESCE(t.end_reason, ''), t.predecessor_id, t.started_at IS NOT NULL,
+    static CHAIN_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "SELECT COALESCE(t.end_reason, ''), t.predecessor_id, t.started_at IS NOT NULL,
                         t.created_at, COALESCE(t.ended_at, t.updated_at),
                         (SELECT json_extract(e.data, '$.raw.api_error') FROM events e
                           WHERE e.turn_id = t.id AND e.event_type LIKE 'result:%'
@@ -1161,22 +1177,32 @@ async fn cut_chain(db: &crate::storage::LocalDb, turn_id: &str) -> Result<Vec<Ch
                             WHERE e.turn_id = t.id AND e.event_type LIKE 'result:%'
                               AND json_extract(e.data, '$.isError')
                             ORDER BY e.created_at DESC, e.sequence DESC LIMIT 1),
-                          (SELECT r.error_message FROM runs r WHERE r.id = t.run_id))
+                          (SELECT r.error_message FROM runs r WHERE r.id = t.run_id)),
+                        {}
                    FROM turns t WHERE t.id = ?1",
-                (id.clone(),),
-                |row| {
-                    Ok((
-                        row.text(0)?,
-                        row.opt_text(1)?,
-                        row.i64(2)? != 0,
-                        row.i64(3)?,
-                        row.i64(4)?,
-                        row.opt_text(5)?,
-                        row.opt_i64(6)?,
-                        row.opt_text(7)?,
-                    ))
-                },
-            )
+            cut_turn_sql("t")
+        )
+    });
+    let mut chain = Vec::new();
+    let mut next = Some(turn_id.to_string());
+    for _ in 0..CHAIN_LINKS {
+        let Some(id) = next.take() else {
+            break;
+        };
+        let row = db
+            .query_opt(CHAIN_SQL.as_str(), (id.clone(),), |row| {
+                Ok((
+                    row.text(0)?,
+                    row.opt_text(1)?,
+                    row.i64(2)? != 0,
+                    row.i64(3)?,
+                    row.i64(4)?,
+                    row.opt_text(5)?,
+                    row.opt_i64(6)?,
+                    row.opt_text(7)?,
+                    row.i64(8)? != 0,
+                ))
+            })
             .await
             .map_err(|error| error.to_string())?;
         let Some((
@@ -1188,6 +1214,7 @@ async fn cut_chain(db: &crate::storage::LocalDb, turn_id: &str) -> Result<Vec<Ch
             api_error,
             status,
             error,
+            cut,
         )) = row
         else {
             break;
@@ -1196,7 +1223,7 @@ async fn cut_chain(db: &crate::storage::LocalDb, turn_id: &str) -> Result<Vec<Ch
             next = predecessor;
             continue;
         }
-        if !is_cut_end_reason(&end_reason) {
+        if !cut {
             break;
         }
         chain.push(ChainCut {
@@ -1406,6 +1433,10 @@ pub(crate) async fn describe_cut(db: &crate::storage::LocalDb, turn_id: &str) ->
         }
         "provider_failure" => "its provider failed the turn",
         "crash" => "its agent process ended without finishing the turn",
+        "watchdog_recovery" => {
+            "Cairn's provider watchdog cut its turn, and a host restart ended the recovery \
+             that would have continued it"
+        }
         _ => "its turn was cut off",
     };
     match cut.error {
@@ -1774,27 +1805,31 @@ fn restart_head_still_matches(
 /// derives `running` is left as it is, and a restart-cut job then reads
 /// Pending or Idle and the restart resume owns it.
 ///
-/// One owner is excluded by name: a job whose latest watchdog lease was
-/// terminalized without a successor is continued by
-/// `lifecycle::watchdog_recovery::sweep_stranded_watchdog_jobs`, which selects
-/// it only while it reads `running`, so re-deriving it would take it from that
-/// owner.
-pub(crate) const RUNNING_WITH_NOTHING_BEHIND_SQL: &str =
-    "SELECT j.id, j.execution_id FROM jobs j
-       JOIN turns ht ON ht.id = j.current_turn_id
-      WHERE j.status = 'running'
-        AND ht.ended_at IS NOT NULL AND ht.ended_at <= ?1
-        AND NOT EXISTS (SELECT 1 FROM runs r
-                         WHERE r.job_id = j.id AND r.status IN ('starting', 'live'))
-        AND NOT EXISTS (SELECT 1 FROM turns live
-                         WHERE live.job_id = j.id AND live.state IN ('pending', 'running', 'yielded'))
-        AND NOT EXISTS (SELECT 1 FROM agent_waits w
-                         WHERE w.job_id = j.id AND w.state IN ('pending', 'resolving'))
-        AND NOT EXISTS (SELECT 1 FROM runs lr
-                          JOIN codex_watchdog_leases w ON w.run_id = lr.id
-                         WHERE lr.job_id = j.id AND w.state = 'terminalized'
-                           AND w.successor_run_id IS NULL)
-      ORDER BY j.created_at, j.id";
+/// One owner is excluded, by the exact predicate that owner selects on: a job
+/// `lifecycle::watchdog_recovery::sweep_stranded_watchdog_jobs` continues
+/// ([`WATCHDOG_STRANDED_JOB_SQL`]). That sweep selects a job only while it
+/// reads `running`, so re-deriving it would take it from that owner. Any other
+/// terminalized lease a job carries is history, not an owner, and leaves it to
+/// this re-derivation.
+pub(crate) static RUNNING_WITH_NOTHING_BEHIND_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| {
+        format!(
+            "SELECT j.id, j.execution_id FROM jobs j
+               JOIN turns ht ON ht.id = j.current_turn_id
+              WHERE j.status = 'running'
+                AND ht.ended_at IS NOT NULL AND ht.ended_at <= ?1
+                AND NOT EXISTS (SELECT 1 FROM runs r
+                                 WHERE r.job_id = j.id AND r.status IN ('starting', 'live'))
+                AND NOT EXISTS (SELECT 1 FROM turns live
+                                 WHERE live.job_id = j.id
+                                   AND live.state IN ('pending', 'running', 'yielded'))
+                AND NOT EXISTS (SELECT 1 FROM agent_waits aw
+                                 WHERE aw.job_id = j.id AND aw.state IN ('pending', 'resolving'))
+                AND NOT {}
+              ORDER BY j.created_at, j.id",
+            WATCHDOG_STRANDED_JOB_SQL.as_str()
+        )
+    });
 
 /// Every job [`RUNNING_WITH_NOTHING_BEHIND_SQL`] finds whose head ended at or
 /// before `ended_before`, with its execution.
@@ -1803,9 +1838,11 @@ pub(crate) async fn jobs_running_with_nothing_behind(
     ended_before: i64,
 ) -> Result<Vec<(String, Option<String>)>, String> {
     use crate::storage::RowExt as _;
-    db.query_all(RUNNING_WITH_NOTHING_BEHIND_SQL, (ended_before,), |row| {
-        Ok((row.text(0)?, row.opt_text(1)?))
-    })
+    db.query_all(
+        RUNNING_WITH_NOTHING_BEHIND_SQL.as_str(),
+        (ended_before,),
+        |row| Ok((row.text(0)?, row.opt_text(1)?)),
+    )
     .await
     .map_err(|error| error.to_string())
 }

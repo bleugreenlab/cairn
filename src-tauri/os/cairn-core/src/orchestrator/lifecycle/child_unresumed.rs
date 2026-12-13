@@ -94,13 +94,18 @@ pub(crate) struct Episode {
     pub(crate) sequence: i64,
     pub(crate) ended_at: i64,
     pub(crate) run_id: Option<String>,
+    /// Whether the turn is a cut turn, read with the cut-turn resume's own
+    /// predicate (`runs::queries::cut_turn_sql`), because this fact is that
+    /// resume's report.
+    pub(crate) cut: bool,
 }
 
 impl Episode {
-    /// The end reasons the cut-turn resume keys on, because this fact is that
-    /// resume's report.
-    fn is_cut(&self) -> bool {
-        crate::runs::queries::is_cut_end_reason(&self.end_reason)
+    /// A watchdog cut whose recovery's claim was handed to the cut-turn
+    /// resume: the watchdog interrupted it, and the restart killed the
+    /// recovery that would have continued it.
+    fn watchdog_cut(&self) -> bool {
+        self.end_reason == TurnEndReason::WatchdogRecovery.to_string()
     }
 }
 
@@ -208,6 +213,12 @@ impl UnresumedChild {
                 "Its provider failed its turn `{}` (`{}`, {ended}).",
                 episode.turn_id, episode.end_reason
             )
+        } else if episode.watchdog_cut() {
+            format!(
+                "Its turn `{}` was cut off mid-flight by Cairn's provider watchdog (`{}`, \
+                 {ended}), and a host restart ended the recovery that would have continued it.",
+                episode.turn_id, episode.end_reason
+            )
         } else if episode.started {
             format!(
                 "Its turn `{}` was interrupted mid-flight by a host restart (`{}`, {ended}), so \
@@ -272,31 +283,35 @@ const CANDIDATE_SQL: &str = concat!(
 /// agent. Any later queued, running or started turn takes this position, and
 /// that is how the child's own recovery retires the fact.
 async fn episode_turn(db: &LocalDb, job_id: &str) -> Result<Option<Episode>, String> {
-    let row = db
-        .query_opt(
-            "SELECT id, COALESCE(end_reason, ''), started_at IS NOT NULL, created_at, sequence,
-                    ended_at, run_id
-               FROM turns
-              WHERE job_id = ?1
-                AND COALESCE(end_reason, '') != 'launch_refused'
-              ORDER BY created_at DESC, sequence DESC
+    static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "SELECT t.id, COALESCE(t.end_reason, ''), t.started_at IS NOT NULL, t.created_at,
+                    t.sequence, t.ended_at, t.run_id, {}
+               FROM turns t
+              WHERE t.job_id = ?1
+                AND COALESCE(t.end_reason, '') != 'launch_refused'
+              ORDER BY t.created_at DESC, t.sequence DESC
               LIMIT 1",
-            (job_id.to_string(),),
-            |row| {
-                Ok((
-                    row.text(0)?,
-                    row.text(1)?,
-                    row.i64(2)? != 0,
-                    row.i64(3)?,
-                    row.i64(4)?,
-                    row.opt_i64(5)?,
-                    row.opt_text(6)?,
-                ))
-            },
+            crate::runs::queries::cut_turn_sql("t")
         )
+    });
+    let row = db
+        .query_opt(SQL.as_str(), (job_id.to_string(),), |row| {
+            Ok((
+                row.text(0)?,
+                row.text(1)?,
+                row.i64(2)? != 0,
+                row.i64(3)?,
+                row.i64(4)?,
+                row.opt_i64(5)?,
+                row.opt_text(6)?,
+                row.i64(7)? != 0,
+            ))
+        })
         .await
         .map_err(|error| format!("unresumed-child sweep failed to load a turn: {error}"))?;
-    let Some((turn_id, end_reason, started, created_at, sequence, ended_at, run_id)) = row else {
+    let Some((turn_id, end_reason, started, created_at, sequence, ended_at, run_id, cut)) = row
+    else {
         return Ok(None);
     };
     // A turn that has not ended is not an episode, whatever else it is.
@@ -308,6 +323,7 @@ async fn episode_turn(db: &LocalDb, job_id: &str) -> Result<Option<Episode>, Str
         sequence,
         ended_at,
         run_id,
+        cut,
     }))
 }
 
@@ -482,7 +498,7 @@ async fn evaluate(
     let Some(episode) = episode_turn(db, &candidate.job_id).await? else {
         return Ok(None);
     };
-    if !episode.is_cut() {
+    if !episode.cut {
         return Ok(None);
     }
     let given_up = crate::runs::queries::resume_ledger(db, &episode.turn_id)

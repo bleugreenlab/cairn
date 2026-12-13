@@ -455,7 +455,9 @@ pub async fn is_job_ready_conn(
 const REFUSED_LINKS: usize = 64;
 
 /// Whether `job_id`'s head turn, counting back over launches refused before
-/// they ran, was cut ([`cairn_domain::TurnEndReason::is_cut`]). The cut-turn
+/// they ran, was cut ([`cairn_domain::TurnEndReason::is_cut`], or a watchdog
+/// cut whose recovery's claim boot handed to the resume,
+/// [`cairn_db::watchdog_handover::handed_over_cut_sql`]). The cut-turn
 /// resume is that job's one relauncher and keeps its own bound and ledger, so
 /// advancement never claims it: a sibling's completion re-deriving the job to
 /// `pending` must not start a second, unbounded relaunch path.
@@ -472,24 +474,26 @@ pub async fn job_head_cut_conn(
         (job_id,),
     )
     .await?;
+    static LINK_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "SELECT COALESCE(t.end_reason, ''), t.predecessor_id, {}
+               FROM turns t WHERE t.id = ?1",
+            cairn_db::watchdog_handover::handed_over_cut_sql("t")
+        )
+    });
     for _ in 0..REFUSED_LINKS {
         let Some(turn_id) = next.take() else {
             return Ok(false);
         };
-        let mut rows = conn
-            .query(
-                "SELECT COALESCE(end_reason, ''), predecessor_id FROM turns WHERE id = ?1",
-                (turn_id.as_str(),),
-            )
-            .await?;
+        let mut rows = conn.query(LINK_SQL.as_str(), (turn_id.as_str(),)).await?;
         let Some(row) = rows.next().await? else {
             return Ok(false);
         };
-        let (reason, predecessor) = (row.text(0)?, row.opt_text(1)?);
+        let (reason, predecessor, handed_over) = (row.text(0)?, row.opt_text(1)?, row.i64(2)? != 0);
         drop(rows);
         match reason.parse::<cairn_domain::TurnEndReason>() {
             Ok(cairn_domain::TurnEndReason::LaunchRefused) => next = predecessor,
-            Ok(reason) => return Ok(reason.is_cut()),
+            Ok(reason) => return Ok(reason.is_cut() || handed_over),
             Err(_) => return Ok(false),
         }
     }

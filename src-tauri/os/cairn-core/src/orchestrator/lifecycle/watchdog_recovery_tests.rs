@@ -2545,89 +2545,313 @@ async fn a_run_that_exits_while_recovery_holds_the_claim_does_not_settle_the_nod
     assert_eq!(run.execution.as_deref(), Some("running"), "{state}");
 }
 
-/// A runner restart while a recovery holds its claim on a cut turn: the
-/// recovery died with the old runner, and boot finalized its run `exited`. The
-/// claim still holds the node `running` (the cut turn is not the end of its
-/// work), until the periodic watchdog reconciler, which re-runs recovery on
-/// every open lease, takes the claim again once it is 300 seconds old. That
-/// recovery finds no live run to continue on, releases the claim, and its
-/// exit settles the node on the cut turn.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_claim_left_by_a_restart_holds_the_node_until_the_reconciler_releases_it() {
-    let (orch, identity) = claude_post_tool_fixture_for(
-        "watchdog-claim-across-restart",
+/// A recovery's claim at `claimed_at` on the cut turn of a contract-satisfied
+/// node, as a runner restart leaves it: the recovery died with the old runner,
+/// the reader settled the turn cut (its recompute held the node `running`,
+/// because the claim was held), and boot's finalize exited the run. This
+/// runner booted at `boot_at`.
+async fn claim_left_by_a_restart(
+    name: &str,
+    claimed_at: i64,
+    boot_at: i64,
+) -> (Orchestrator, WatchdogIdentity) {
+    let (mut orch, identity) = claude_post_tool_fixture_for(
+        name,
         Box::new(NoExactInterrupt),
         CutJob::ContractSatisfiedNode,
     )
     .await;
-    // The dead recovery's claim, the reader's settlement, and boot's finalize.
-    assert!(claim_watchdog_recovery(&orch.db.local, &identity, 300)
-        .await
-        .unwrap());
+    assert!(
+        claim_watchdog_recovery(&orch.db.local, &identity, claimed_at)
+            .await
+            .unwrap()
+    );
     orch.process_state.processes.lock().unwrap().remove("run");
     orch.db
         .local
-        .execute_batch(
-            "UPDATE turns SET state = 'interrupted', end_reason = 'watchdog_recovery', ended_at = 300
-              WHERE id = 'turn';
-             UPDATE runs SET status = 'exited', exit_reason = 'runner_shutdown' WHERE id = 'run';",
+        .execute(
+            "UPDATE turns SET state = 'interrupted', end_reason = 'watchdog_recovery', ended_at = ?1
+              WHERE id = 'turn'",
+            (claimed_at,),
         )
         .await
         .unwrap();
-    crate::execution::advancement::recompute_job(&orch, "job").unwrap();
-    let status = |orch: Orchestrator| async move {
-        orch.db
-            .local
-            .query_opt(
-                "SELECT j.status, e.status FROM jobs j JOIN executions e ON e.id = j.execution_id
-                  WHERE j.id = 'job'",
-                (),
-                |row| Ok((row.text(0)?, row.text(1)?)),
-            )
-            .await
-            .unwrap()
-            .unwrap()
-    };
-    assert_eq!(
-        status(orch.clone()).await,
-        ("running".into(), "running".into())
-    );
+    orch.db
+        .local
+        .execute(
+            "UPDATE runs SET status = 'exited', exit_reason = 'runner_shutdown' WHERE id = 'run'",
+            (),
+        )
+        .await
+        .unwrap();
+    orch.boot_at = boot_at;
+    (orch, identity)
+}
 
-    // Too young to take again: the claim, and the node, stand.
+/// Boot reconciliation, off the async runtime as startup runs it.
+async fn boot(orch: &Orchestrator) {
+    let boot = orch.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::runs::queries::reconcile_stale_runs(
+            &boot,
+            boot.services.emitter.as_ref(),
+            boot.boot_at,
+            &crate::agent_process::orphan::RecordingProcessTable::default(),
+        )
+    })
+    .await
+    .unwrap();
+}
+
+/// [`crate::orchestrator::lifecycle::hand_over_dead_recovery_claims`] on its
+/// own, off the async runtime.
+async fn hand_over(orch: &Orchestrator, now: i64) -> usize {
+    let orch = orch.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::orchestrator::lifecycle::hand_over_dead_recovery_claims(&orch, orch.boot_at, now)
+    })
+    .await
+    .unwrap()
+}
+
+async fn lease_of(
+    orch: &Orchestrator,
+    identity: &WatchdogIdentity,
+) -> crate::runs::watchdog_ledger::WatchdogLease {
+    get_watchdog_lease(
+        &orch.db.local,
+        &identity.run_id,
+        &identity.session_id,
+        &identity.provider_turn_id,
+    )
+    .await
+    .unwrap()
+    .unwrap()
+}
+
+async fn job_and_execution_status(orch: &Orchestrator) -> (String, String) {
+    orch.db
+        .local
+        .query_opt(
+            "SELECT j.status, e.status FROM jobs j JOIN executions e ON e.id = j.execution_id
+              WHERE j.id = 'job'",
+            (),
+            |row| Ok((row.text(0)?, row.text(1)?)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// cairn/9106: a runner restart while a recovery holds its claim on a cut
+/// turn. The claim was taken before this runner booted, so its claimant is
+/// gone and nothing will decide what follows the cut. Boot hands the claim to
+/// the restart resume: the lease is terminalized `recovery_claimant_restarted`
+/// once, and the node rests Pending, owed a resume, rather than reading
+/// `running` until the 300-second reconciler releases the claim and completes
+/// it (advancing its DAG) on a turn cut off mid-work. The reconciler then has
+/// nothing to take. The resume itself is pinned in `restart_resume_tests`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_left_by_a_restart_is_handed_to_the_restart_resume_at_boot() {
+    let (orch, identity) = claim_left_by_a_restart("watchdog-claim-across-restart", 300, 400).await;
+
+    boot(&orch).await;
+
+    let lease = lease_of(&orch, &identity).await;
+    assert_eq!(lease.state, WatchdogLeaseState::Terminalized);
     assert_eq!(
-        recover_provider_watchdog(&orch, &identity, 400),
-        Ok(ProviderWatchdogRecovery::LostClaim)
+        lease.terminal_reason.as_deref(),
+        Some(cairn_db::watchdog_handover::RECOVERY_CLAIMANT_RESTARTED)
     );
+    assert_eq!(lease.successor_run_id, None);
+    let handovers = list_watchdog_lifecycle(&orch.db.local, &identity)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| {
+            event.kind == WatchdogLifecycleKind::TerminalizationSucceeded
+                && event.reason.as_deref()
+                    == Some(cairn_db::watchdog_handover::RECOVERY_CLAIMANT_RESTARTED)
+        })
+        .count();
+    assert_eq!(handovers, 1);
     assert_eq!(
-        status(orch.clone()).await,
-        ("running".into(), "running".into())
+        job_and_execution_status(&orch).await,
+        ("pending".into(), "running".into()),
+        "the node rests owed a resume, and its DAG has not advanced"
     );
 
     assert_eq!(
         recover_provider_watchdog(&orch, &identity, 700),
-        Ok(ProviderWatchdogRecovery::Recovered {
-            reason: "watchdog_target_no_longer_current".into(),
-            successor: None,
-        })
+        Ok(ProviderWatchdogRecovery::LostClaim),
+        "the reconciler has no claim left to take"
     );
+    assert_eq!(hand_over(&orch, 800).await, 0, "handed over once");
     assert_eq!(
-        status(orch.clone()).await,
-        ("complete".into(), "complete".into())
+        job_and_execution_status(&orch).await,
+        ("pending".into(), "running".into())
     );
-    // The ledger calls this exit a success, so recovery says nothing; the node
-    // page's cut-turn line is what tells a reader the node ended on this turn.
+    // Nothing gave up, so no give-up notice is owed: whether the resume takes
+    // or is given up is the restart resume's to tell.
     assert_eq!(give_up_notices(&orch).await, Vec::new());
-    // The stand-down is in the lifecycle history, not only on the lease row.
+    // And the 300-second release never ran: no recovery stood down on it.
     let lifecycle = list_watchdog_lifecycle(&orch.db.local, &identity)
         .await
         .unwrap();
     assert!(
-        lifecycle.iter().any(|event| {
-            event.kind == WatchdogLifecycleKind::TerminalizationSucceeded
-                && event.reason.as_deref() == Some("watchdog_target_no_longer_current")
-        }),
+        !lifecycle
+            .iter()
+            .any(|event| event.reason.as_deref() == Some("watchdog_target_no_longer_current")),
         "{lifecycle:?}"
     );
+}
+
+/// PR #6600 review: the 300-second reclaim must never win for a claim an
+/// earlier runner left, even when the handover pass missed it or failed. Here
+/// boot's pass never ran, and the claim is already old enough to reclaim when
+/// the reconciler reaches it. A first pass whose qualification read fails
+/// stands down without claiming, so the claim time (the only proof its
+/// claimant died) survives; the next pass hands the claim over instead of
+/// reclaiming it, and the node rests Pending, not complete.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reconciler_never_reclaims_a_claim_an_earlier_runner_left() {
+    let (orch, identity) =
+        claim_left_by_a_restart("watchdog-claim-reclaim-boundary", 300, 400).await;
+
+    // The qualification read fails for one pass.
+    orch.db
+        .local
+        .execute("ALTER TABLE turns RENAME TO turns_unreadable", ())
+        .await
+        .unwrap();
+    assert_eq!(
+        recover_provider_watchdog(&orch, &identity, 700),
+        Ok(ProviderWatchdogRecovery::LostClaim)
+    );
+    orch.db
+        .local
+        .execute("ALTER TABLE turns_unreadable RENAME TO turns", ())
+        .await
+        .unwrap();
+    let lease = lease_of(&orch, &identity).await;
+    assert_eq!(lease.state, WatchdogLeaseState::RecoveryClaimed);
+    assert_eq!(
+        lease.updated_at, 300,
+        "the claim time survives the failed pass"
+    );
+
+    assert_eq!(
+        recover_provider_watchdog(&orch, &identity, 730),
+        Ok(ProviderWatchdogRecovery::LostClaim)
+    );
+    let lease = lease_of(&orch, &identity).await;
+    assert_eq!(lease.state, WatchdogLeaseState::Terminalized);
+    assert_eq!(
+        lease.terminal_reason.as_deref(),
+        Some(cairn_db::watchdog_handover::RECOVERY_CLAIMANT_RESTARTED)
+    );
+    assert_eq!(
+        job_and_execution_status(&orch).await,
+        ("pending".into(), "running".into())
+    );
+    assert_eq!(give_up_notices(&orch).await, Vec::new());
+}
+
+/// cairn/9012's in-boot rule stands: a claim taken since this runner booted may
+/// belong to a recovery still deciding, so boot leaves it, and the claimed cut
+/// still holds the node `running`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_taken_during_this_boot_is_not_handed_over() {
+    let (orch, identity) = claim_left_by_a_restart("watchdog-claim-this-boot", 300, 250).await;
+
+    boot(&orch).await;
+
+    let lease = lease_of(&orch, &identity).await;
+    assert_eq!(lease.state, WatchdogLeaseState::RecoveryClaimed);
+    assert_eq!(lease.updated_at, 300);
+    assert_eq!(
+        job_and_execution_status(&orch).await,
+        ("running".into(), "running".into())
+    );
+}
+
+/// A Codex lease names the provider's own turn, which no `turns` row carries.
+/// Its recovery continues the job with a successor like any provider's, so a
+/// claim an earlier runner left on it is handed to the restart resume too,
+/// matched on the cut turn's run and session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_claim_from_an_earlier_boot_is_handed_over() {
+    let (orch, identity) = claim_left_by_a_restart("watchdog-codex-claim", 300, 400).await;
+    orch.db
+        .local
+        .execute(
+            "UPDATE codex_watchdog_leases SET provider_turn_id = 'codex-provider-turn'
+              WHERE run_id = 'run'",
+            (),
+        )
+        .await
+        .unwrap();
+    let codex = WatchdogIdentity {
+        provider_turn_id: "codex-provider-turn".into(),
+        ..identity
+    };
+
+    assert_eq!(hand_over(&orch, 500).await, 1);
+
+    let lease = lease_of(&orch, &codex).await;
+    assert_eq!(lease.state, WatchdogLeaseState::Terminalized);
+    assert_eq!(
+        lease.terminal_reason.as_deref(),
+        Some(cairn_db::watchdog_handover::RECOVERY_CLAIMANT_RESTARTED)
+    );
+    let cut_turns = list_watchdog_lifecycle(&orch.db.local, &codex)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| {
+            event.reason.as_deref()
+                == Some(cairn_db::watchdog_handover::RECOVERY_CLAIMANT_RESTARTED)
+        })
+        .map(|event| {
+            let details: serde_json::Value =
+                serde_json::from_str(event.details_json.as_deref().unwrap()).unwrap();
+            details["cut_turn_id"].as_str().map(str::to_owned)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        cut_turns,
+        vec![Some(identity.provider_turn_id.clone())],
+        "names the Cairn turn"
+    );
+    boot(&orch).await;
+    assert_eq!(
+        job_and_execution_status(&orch).await,
+        ("pending".into(), "running".into())
+    );
+}
+
+/// A claim whose recovery recorded a queued successor is completed by
+/// admission when it promotes that successor, so it is not handed over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_with_a_queued_successor_is_left_to_admission() {
+    let (orch, identity) = claim_left_by_a_restart("watchdog-claim-queued", 300, 400).await;
+    orch.db
+        .local
+        .execute_batch(
+            "INSERT INTO runs (id, job_id, session_id, status, created_at, updated_at)
+               VALUES ('successor-run', 'job', 'session', 'pending', 300, 300);
+             UPDATE codex_watchdog_leases
+                SET successor_run_id = 'successor-run', successor_turn_id = 'successor-turn'
+              WHERE run_id = 'run';",
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(hand_over(&orch, 500).await, 0);
+
+    let lease = lease_of(&orch, &identity).await;
+    assert_eq!(lease.state, WatchdogLeaseState::RecoveryClaimed);
+    assert_eq!(lease.successor_run_id.as_deref(), Some("successor-run"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
