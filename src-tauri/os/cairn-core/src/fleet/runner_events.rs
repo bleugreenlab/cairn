@@ -2140,9 +2140,11 @@ FROM episodes"#;
         }
         let rate = |runtime: &tokio::runtime::Runtime, db: &LocalDb| {
             runtime
-                .block_on(db.query_all(UNATTRIBUTED_RESIDENT_FLOOR_STOP_RATE_SQL, (), |row| {
-                    Ok((row.f64(0)?, row.i64(1)?))
-                }))
+                .block_on(
+                    db.query_all(UNATTRIBUTED_RESIDENT_FLOOR_STOP_RATE_SQL, (), |row| {
+                        Ok((row.f64(0)?, row.i64(1)?))
+                    }),
+                )
                 .unwrap()
         };
 

@@ -202,15 +202,13 @@ pub(crate) fn spawn(orch: &Orchestrator) {
             .await;
             let reading = reading.ok().and_then(Result::ok).map(|reading| {
                 let health = fleet.colocated_maintenance_health();
-                let guard = health.as_deref().and_then(|h| h.machine.storage_guard.as_ref());
+                let guard = health
+                    .as_deref()
+                    .and_then(|h| h.machine.storage_guard.as_ref());
                 let origin = origin(guard, &reading, unix_now_ms());
                 (reading, origin)
             });
-            storage.publish(
-                reading,
-                start.elapsed(),
-                emitter.as_ref(),
-            );
+            storage.publish(reading, start.elapsed(), emitter.as_ref());
         }
     });
 }
@@ -344,7 +342,11 @@ mod tests {
                 ..quiet.clone()
             },
         ] {
-            assert_eq!(judge(vec![unmatched.clone()]), Origin::Unknown, "{unmatched:?}");
+            assert_eq!(
+                judge(vec![unmatched.clone()]),
+                Origin::Unknown,
+                "{unmatched:?}"
+            );
         }
         // Two summaries for one volume contradict or duplicate each other.
         assert_eq!(judge(vec![quiet.clone(), active]), Origin::Unknown);
