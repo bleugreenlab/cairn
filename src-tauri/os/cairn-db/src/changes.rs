@@ -159,18 +159,15 @@ pub fn job_db_change(job: &models::Job, action: &str) -> Value {
             &job.project_id,
         ),
         &job.status.to_string(),
+        job.current_session_id.is_some(),
     )
 }
 
-/// Stamp a `jobs` payload with the status the job holds after the write.
-///
-/// The operator notification center skips a status-bearing `jobs` frame for a
-/// job it did not read unless that status could open an entry by itself, so a
-/// status read before the write would hide the very transition being announced.
-/// Only a builder holding the committed row may call this. A payload without
-/// `status` is always treated as relevant, which is the safe degradation.
-fn with_job_status(mut payload: Value, status: &str) -> Value {
+/// Include committed state so consumers can distinguish job lifecycle changes
+/// from writes to other fields such as the current turn or branch head.
+fn with_job_status(mut payload: Value, status: &str, has_session: bool) -> Value {
     payload["status"] = json!(status);
+    payload["hasSession"] = json!(has_session);
     payload
 }
 
@@ -189,7 +186,7 @@ pub async fn job_db_change_for_id(db: &LocalDb, job_id: &str, action: &str) -> V
                 let mut rows = conn
                     .query(
                         "SELECT issue_id, thread_id, execution_id, parent_job_id, parent_tool_use_id, project_id,
-                                status
+                                status, current_session_id
                          FROM jobs WHERE id = ?1 LIMIT 1",
                         (job_id.as_str(),),
                     )
@@ -203,6 +200,7 @@ pub async fn job_db_change_for_id(db: &LocalDb, job_id: &str, action: &str) -> V
                         row.opt_text(4)?,
                         row.opt_text(5)?,
                         row.text(6)?,
+                        row.opt_text(7)?.is_some(),
                     ))),
                     None => Ok(None),
                 }
@@ -218,6 +216,7 @@ pub async fn job_db_change_for_id(db: &LocalDb, job_id: &str, action: &str) -> V
             parent_tool_use_id,
             Some(project_id),
             status,
+            has_session,
         ))) => with_job_status(
             job_db_change_ids(
                 action,
@@ -230,6 +229,7 @@ pub async fn job_db_change_for_id(db: &LocalDb, job_id: &str, action: &str) -> V
                 &project_id,
             ),
             &status,
+            has_session,
         ),
         Ok(_) => json!({"table": "jobs", "action": action}),
         Err(error) => {
@@ -676,7 +676,7 @@ pub async fn job_db_changes_for_execution(
     job_db_changes_where(
         db,
         "SELECT id, issue_id, thread_id, execution_id, parent_job_id, parent_tool_use_id, project_id,
-                status
+                status, current_session_id
          FROM jobs WHERE execution_id = ?1",
         execution_id,
         action,
@@ -689,7 +689,7 @@ pub async fn job_db_changes_for_issue(db: &LocalDb, issue_id: &str, action: &str
     job_db_changes_where(
         db,
         "SELECT id, issue_id, thread_id, execution_id, parent_job_id, parent_tool_use_id, project_id,
-                status
+                status, current_session_id
          FROM jobs WHERE issue_id = ?1",
         issue_id,
         action,
@@ -721,6 +721,7 @@ async fn job_db_changes_where(
                         row.opt_text(5)?,
                         row.text(6)?,
                         row.text(7)?,
+                        row.opt_text(8)?.is_some(),
                     ));
                 }
                 Ok(jobs)
@@ -740,6 +741,7 @@ async fn job_db_changes_where(
                     parent_tool_use_id,
                     project_id,
                     status,
+                    has_session,
                 )| {
                     with_job_status(
                         job_db_change_ids(
@@ -753,6 +755,7 @@ async fn job_db_changes_where(
                             project_id,
                         ),
                         status,
+                        *has_session,
                     )
                 },
             )

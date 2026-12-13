@@ -466,8 +466,18 @@ async fn awaiting_review(
     let approvals = pending_approvals(db, ApprovalScope::Project(project.id.clone()))
         .await
         .map_err(db_error)?;
+    let operator_issues = super::derive::operator_review_issues(
+        db,
+        approvals
+            .iter()
+            .map(|approval| approval.issue_id.clone())
+            .collect(),
+    )
+    .await?;
+    let vocabulary = crate::execution::gates::authoring::gate_vocabulary();
     Ok(approvals
         .into_iter()
+        .filter(|approval| operator_issues.contains(&approval.issue_id))
         .map(|approval| {
             let key = match &approval.resurfaced_by {
                 Some(condition) => format!("review:{}:{condition}", approval.artifact_id),
@@ -478,18 +488,15 @@ async fn awaiting_review(
                 key,
                 NotificationKind::AwaitingReview,
                 approval.pending_since,
-                format!(
-                    "#{} {}: {} awaits your review",
-                    approval.issue_number,
-                    approval.node_name,
-                    approval.what()
-                ),
+                super::derive::review_summary(approval.issue_number, &approval.issue_title),
                 approval.artifact_uri.clone(),
                 None,
                 None,
             );
             review.stale = approval.is_stale(now);
-            review.deferred_until = approval.deferral.map(|deferral| deferral.until_rendered);
+            review.deferred_until = approval
+                .deferral
+                .map(|deferral| super::derive::review_waits(&vocabulary, &deferral.until));
             review
         })
         .collect())

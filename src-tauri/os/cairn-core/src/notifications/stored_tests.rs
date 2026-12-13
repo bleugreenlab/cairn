@@ -336,18 +336,18 @@ async fn job_status(db: &LocalDb, from: crate::models::JobStatus, to: crate::mod
     .unwrap();
 }
 
-async fn write_artifact(db: &LocalDb) {
+async fn write_artifact(db: &LocalDb) -> String {
     db.write(|conn| {
         Box::pin(async move {
             crate::mcp::handlers::comments_artifacts::insert_next_artifact_version(
                 conn, "j", "plan", "plan", "{}", false, None, None,
             )
             .await
-            .map(|_| ())
+            .map(|artifact| artifact.artifact_id)
         })
     })
     .await
-    .unwrap();
+    .unwrap()
 }
 
 async fn confirm_artifact(db: &LocalDb) {
@@ -360,6 +360,166 @@ async fn confirm_artifact(db: &LocalDb) {
     })
     .await
     .unwrap();
+}
+
+async fn assert_reviews(db: &LocalDb, expected: Option<(&str, Option<Vec<ReviewWait>>)>) {
+    let now = chrono::Utc::now().timestamp();
+    let holds = HoldRegistry::default();
+    let dismissals = HashMap::new();
+    let oracle = super::oracle::derive_snapshot(db, db, &holds, "p", now, &dismissals)
+        .await
+        .unwrap();
+    let reviews = |entries: Vec<OperatorNotification>| {
+        entries
+            .into_iter()
+            .filter(|e| e.kind == NotificationKind::AwaitingReview)
+            .collect::<Vec<_>>()
+    };
+    let oracle = reviews(oracle);
+    for view in [NotificationView::Open, NotificationView::All] {
+        let stored = reviews(
+            read_project(db, db, &holds, "p", view, now, &dismissals)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(stored, oracle);
+        assert_eq!(
+            stored.len(),
+            usize::from(expected.is_some()),
+            "{view:?}: {stored:#?}"
+        );
+        if let Some((key, waits)) = &expected {
+            let row = &stored[0];
+            assert_eq!(&row.key, key);
+            assert_eq!(row.summary, "#7 T");
+            assert_eq!(row.source_uri, "cairn://p/prj/7/1/builder/plan");
+            assert_eq!(&row.deferred_until, waits);
+        }
+    }
+}
+
+fn assert_review_announced() {
+    let announced = cairn_db::stored_status::take_delivered_on_this_thread();
+    assert!(
+        announced.contains(&(super::PROJECTION.to_string(), "p".to_string())),
+        "{announced:?}"
+    );
+}
+
+#[tokio::test]
+async fn review_visibility_and_deferral_follow_the_pending_version() {
+    use crate::execution::gates::ask_conditions::defer;
+    use serde_json::json;
+
+    let (db, orch) = seeded("stored-review.db").await;
+    db.execute_script(
+        "INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at)
+         VALUES ('i-parent', 'p', 8, 'Parent', 'active', 1, 1);
+         INSERT INTO jobs (id, issue_id, project_id, node_name, status, current_session_id,
+                           created_at, updated_at, uri_segment)
+         VALUES ('j-parent', 'i-parent', 'p', 'Coordinator', 'running', 's-parent', 1, 1, 'coordinator');
+         INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at)
+         VALUES ('s-parent', 'j-parent', 'claude', 'open', 1, 1, 1);
+         UPDATE issues SET parent_thread_id = 't-design' WHERE id = 'i';",
+    )
+    .await
+    .unwrap();
+    let _ = cairn_db::stored_status::take_delivered_on_this_thread();
+    let v1 = write_artifact(&db).await;
+    assert_review_announced();
+    // An active thread owns the gate even without a session.
+    assert_reviews(&db, None).await;
+    db.execute(
+        "UPDATE issues SET parent_thread_id = NULL, parent_issue_id = 'i-parent' WHERE id = 'i'",
+        (),
+    )
+    .await
+    .unwrap();
+    assert_reviews(&db, None).await;
+    // Without a coordinating job the same pending version falls back to the operator.
+    db.execute(
+        "UPDATE jobs SET status = 'cancelled' WHERE id = 'j-parent'",
+        (),
+    )
+    .await
+    .unwrap();
+    let key_v1 = format!("review:{v1}");
+    assert_reviews(&db, Some((&key_v1, None))).await;
+
+    let due = orch.services.clock.now() + 3_600;
+    let iso = chrono::DateTime::from_timestamp(due, 0)
+        .unwrap()
+        .to_rfc3339();
+    let clock = json!({"fact": "clock", "notBefore": iso});
+    let merge =
+        json!({"fact": "issue_resolution", "issue": "cairn://p/prj/8", "resolution": "merged"});
+    let time = ReviewWait::Clock { at: due };
+    let fact = ReviewWait::Fact {
+        text: "prj/8 merges".to_owned(),
+    };
+    for (clauses, expected) in [
+        (json!([clock]), vec![time.clone()]),
+        (json!([merge]), vec![fact.clone()]),
+        (json!([clock, merge]), vec![time, fact]),
+    ] {
+        let _ = cairn_db::stored_status::take_delivered_on_this_thread();
+        defer(
+            &orch,
+            &db,
+            "j",
+            Some("plan"),
+            Some(&clauses),
+            Some("operator".to_owned()),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_review_announced();
+        assert_reviews(&db, Some((&key_v1, Some(expected)))).await;
+    }
+
+    let _ = cairn_db::stored_status::take_delivered_on_this_thread();
+    let v2 = write_artifact(&db).await;
+    assert_review_announced();
+    let key_v2 = format!("review:{v2}");
+    assert_reviews(&db, Some((&key_v2, None))).await;
+
+    let _ = cairn_db::stored_status::take_delivered_on_this_thread();
+    defer(
+        &orch,
+        &db,
+        "j",
+        Some("plan"),
+        Some(&json!([clock])),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_review_announced();
+    let condition = db
+        .query_opt_text(
+            "SELECT id FROM ask_conditions WHERE ask_id = ?1 AND fired_at IS NULL",
+            (v2,),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_reviews(
+        &db,
+        Some((&key_v2, Some(vec![ReviewWait::Clock { at: due }]))),
+    )
+    .await;
+    let _ = cairn_db::stored_status::take_delivered_on_this_thread();
+    gate_pass(&orch, due).await;
+    assert_review_announced();
+    let resurfaced_key = format!("{key_v2}:{condition}");
+    assert_reviews(&db, Some((&resurfaced_key, None))).await;
+
+    let _ = cairn_db::stored_status::take_delivered_on_this_thread();
+    confirm_artifact(&db).await;
+    assert_review_announced();
+    assert_reviews(&db, None).await;
 }
 
 fn proposer() -> crate::tenets::Proposer {

@@ -12,12 +12,17 @@
 
 use super::{
     HoldRegistry, NotificationAction, NotificationKind, NotificationState, NotificationView,
-    OperatorNotification, PermissionActionRequest, ProjectRef,
+    OperatorNotification, PermissionActionRequest, ProjectRef, ReviewWait,
 };
+use crate::execution::gates::vocabulary::GateVocabulary;
+use crate::orchestrator::wakes::gate_owner_for_child_conn;
+use crate::routes::TriggerClause;
 use crate::storage::{DbError, LocalDb, RowExt};
+use cairn_attention::wakes::GateOwner;
 use cairn_db::stored_status::notifications::{OPEN_BUT_FOR_ISSUE_SQL, OPEN_SQL};
 use cairn_db::turso::{params, Row};
 use cairn_uri as uri;
+use std::collections::HashSet;
 
 /// The longest summary line, in characters.
 const SUMMARY_CHARS: usize = 160;
@@ -519,26 +524,72 @@ pub(super) fn failure_entry(
     )
 }
 
-/// What a review entry says about its node: the node's name, else its
-/// segment.
-fn review_entry(
-    project: &ProjectRef,
-    place: &JobPlace,
-    artifact_id: &str,
-    resurfaced_by: Option<&str>,
-    output_name: Option<&str>,
-    pending_since: i64,
-    resolved_at: Option<i64>,
-) -> OperatorNotification {
+pub(super) fn review_summary(number: i64, title: &str) -> String {
+    format!("#{number} {title}")
+}
+
+pub(super) async fn operator_review_issues(
+    db: &LocalDb,
+    candidates: HashSet<String>,
+) -> Result<HashSet<String>, String> {
+    if candidates.is_empty() {
+        return Ok(candidates);
+    }
+    db.read(move |conn| {
+        let candidates = candidates.clone();
+        Box::pin(async move {
+            let mut operator = HashSet::new();
+            for id in candidates {
+                if matches!(
+                    gate_owner_for_child_conn(conn, &id).await?,
+                    GateOwner::Operator
+                ) {
+                    operator.insert(id);
+                }
+            }
+            Ok(operator)
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+pub(super) fn review_waits(
+    vocabulary: &GateVocabulary,
+    until: &[TriggerClause],
+) -> Vec<ReviewWait> {
+    let unknown = || ReviewWait::Fact {
+        text: "the waiting condition is met".to_string(),
+    };
+    if until.is_empty() {
+        return vec![unknown()];
+    }
+    until
+        .iter()
+        .map(|clause| {
+            if vocabulary.validate(clause).is_err() {
+                return unknown();
+            }
+            if let Some(at) = vocabulary.next_due_at(clause) {
+                return ReviewWait::Clock { at };
+            }
+            vocabulary
+                .waiting_fact(clause)
+                .map_or_else(unknown, |text| ReviewWait::Fact { text })
+        })
+        .collect()
+}
+
+fn review_entry(project: &ProjectRef, row: &StoredRow) -> Option<OperatorNotification> {
+    let place = &row.place;
+    let artifact_id = &row.source_id;
+    let resurfaced_by = row.resurfaced_by.as_deref();
+    let output_name = row.review_output.as_deref();
+    let issue_title = row.issue_title.as_deref()?;
     let key = match resurfaced_by {
         Some(condition) => format!("review:{artifact_id}:{condition}"),
         None => format!("review:{artifact_id}"),
     };
-    let node = place
-        .node_name
-        .as_deref()
-        .or(place.segment.as_deref())
-        .unwrap_or("node");
     let artifact_uri = match (place.issue_number, place.exec_seq, place.segment.as_deref()) {
         (Some(number), Some(seq), Some(segment)) => uri::build_node_artifact_uri_named(
             &project.key,
@@ -550,20 +601,16 @@ fn review_entry(
         (Some(number), ..) => uri::build_issue_uri(&project.key, number as i32),
         _ => uri::build_project_uri(&project.key),
     };
-    entry(
+    Some(entry(
         project,
         key,
         NotificationKind::AwaitingReview,
-        pending_since,
-        format!(
-            "#{} {node}: {} awaits your review",
-            place.issue_number.unwrap_or_default(),
-            output_name.unwrap_or("output")
-        ),
+        row.at,
+        review_summary(place.issue_number?, issue_title),
         artifact_uri,
-        resolved_at,
+        row.resolved_at,
         None,
-    )
+    ))
 }
 
 /// The stored-entry statement; `{filter}` names the rows and binds the
@@ -576,7 +623,7 @@ const STORED_SQL: &str =
         pr.run_id, pr.tool_use_id, pr.tool_name, pr.tool_input, pr.created_at,
         tn.number, tn.statement,
         ar.uri_segment, ae.seq, pi.number,
-        a.output_name, ac.until_json,
+        a.output_name, ac.until_json, n.issue_id, i.title,
         {PLACE}
    FROM operator_notifications n INDEXED BY {INDEX}
    LEFT JOIN prompts p ON n.kind = 'question' AND p.id = n.source_id
@@ -644,6 +691,8 @@ struct StoredRow {
     action: (Option<String>, Option<i64>, Option<i64>),
     review_output: Option<String>,
     deferral_until: Option<String>,
+    issue_id: Option<String>,
+    issue_title: Option<String>,
     place: JobPlace,
 }
 
@@ -679,7 +728,9 @@ fn read_stored(row: &Row) -> Result<StoredRow, DbError> {
         action: (row.opt_text(20)?, row.opt_i64(21)?, row.opt_i64(22)?),
         review_output: row.opt_text(23)?,
         deferral_until: row.opt_text(24)?,
-        place: JobPlace::read(row, 25)?,
+        issue_id: row.opt_text(25)?,
+        issue_title: row.opt_text(26)?,
+        place: JobPlace::read(row, 27)?,
     })
 }
 
@@ -765,18 +816,10 @@ fn render(
             resolved_at,
         )),
         "awaiting_review" => {
-            let mut review = review_entry(
-                project,
-                &row.place,
-                &row.source_id,
-                row.resurfaced_by.as_deref(),
-                row.review_output.as_deref(),
-                row.at,
-                resolved_at,
-            );
+            let mut review = review_entry(project, &row)?;
             review.stale = row.stale_at.is_some_and(|at| at <= now);
             review.deferred_until = row.deferral_until.map(|until| {
-                crate::execution::approvals::render_until(
+                review_waits(
                     vocabulary,
                     &crate::execution::approvals::parse_until(&until),
                 )
@@ -810,6 +853,21 @@ pub(super) async fn stored(
             );
         }
     }
+    let operator_issues = operator_review_issues(
+        db,
+        rows.iter()
+            .filter(|row| row.kind == "awaiting_review")
+            .filter_map(|row| row.issue_id.clone())
+            .collect(),
+    )
+    .await?;
+    rows.retain(|row| {
+        row.kind != "awaiting_review"
+            || row
+                .issue_id
+                .as_ref()
+                .is_some_and(|id| operator_issues.contains(id))
+    });
     resolve_nested_places(db, rows.iter_mut().map(|row| &mut row.place)).await;
     let vocabulary = crate::execution::gates::authoring::gate_vocabulary();
     Ok(rows

@@ -323,8 +323,28 @@ async fn a_job_blocked_on_its_missing_output_is_not_an_entry() {
     )
     .await
     .unwrap();
-    let kinds: Vec<_> = derive().await.iter().map(|entry| entry.kind).collect();
-    assert_eq!(kinds, vec![NotificationKind::AwaitingReview]);
+    let entries = derive().await;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].kind, NotificationKind::AwaitingReview);
+    assert_eq!(entries[0].summary, "#4 Plan the backoff");
+    db.execute(
+        "UPDATE issues SET title = ?1 WHERE id = 'i4'",
+        ("é".repeat(180),),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        derive().await[0].summary,
+        format!("#4 {}…", "é".repeat(156))
+    );
+    db.execute_script(
+        "INSERT INTO threads (id, project_id, name, status, created_at, updated_at)
+         VALUES ('owner', 'p', 'design', 'active', 1, 1);
+         UPDATE issues SET parent_thread_id = 'owner' WHERE id = 'i4';",
+    )
+    .await
+    .unwrap();
+    assert!(derive().await.is_empty());
 }
 
 /// cairn/5519: a thread's non-blocking question stays open after its turn has

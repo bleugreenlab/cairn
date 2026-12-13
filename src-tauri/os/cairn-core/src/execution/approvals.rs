@@ -84,6 +84,7 @@ pub struct PendingApproval {
     pub job_id: String,
     pub issue_id: String,
     pub issue_number: i64,
+    pub issue_title: String,
     /// The node's display name (`node_name`, else its URI segment).
     pub node_name: String,
     pub exec_seq: Option<i64>,
@@ -144,7 +145,7 @@ pub enum ApprovalScope {
 /// that pin its plan.
 const PENDING_SQL: &str = concat!(
     "SELECT j.id, j.issue_id, COALESCE(j.node_name, j.uri_segment), j.uri_segment,
-        e.seq, i.number, p.key, a.id, a.output_name, a.version, a.created_at
+        e.seq, i.number, p.key, a.id, a.output_name, a.version, a.created_at, i.title
    FROM jobs j
    JOIN artifacts a ON a.job_id = j.id
    JOIN issues i ON i.id = j.issue_id
@@ -238,6 +239,7 @@ pub async fn pending_approvals_conn(
                 job_id: job_id.clone(),
                 issue_id: row.text(1)?,
                 issue_number: number,
+                issue_title: row.text(11)?,
                 node_name: row.opt_text(2)?.unwrap_or_else(|| "node".to_string()),
                 exec_seq,
                 artifact_id: row.text(7)?,

@@ -404,6 +404,85 @@ impl GateVocabulary {
         }
     }
 
+    /// A notification's waiting phrase for a validated non-clock clause.
+    pub(crate) fn waiting_fact(&self, clause: &TriggerClause) -> Option<String> {
+        let issue = || {
+            let uri = issue_uri(clause).ok()?;
+            Some(uri.strip_prefix("cairn://p/")?.to_owned())
+        };
+        let phrase = |field, any| field_phrase(clause, field, any);
+        Some(match self.source_for(clause).ok()?.fact() {
+            "issue_resolution" => {
+                let verb = |state: &str| match state {
+                    "merged" => "merges",
+                    "closed" => "closes",
+                    "done" => "is marked done",
+                    _ => "is resolved",
+                };
+                let states = match clause.get("resolution") {
+                    Some(Value::Array(states)) if !states.is_empty() => states
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(verb)
+                        .collect::<Vec<_>>()
+                        .join(" or "),
+                    Some(Value::String(state)) => verb(state).to_owned(),
+                    None => "is resolved".to_owned(),
+                    _ => return None,
+                };
+                format!("{} {states}", issue()?)
+            }
+            "pr_state" => format!(
+                "a pull request on {} is {}",
+                issue()?,
+                phrase("state", "present")
+            ),
+            "artifact_confirmed" => {
+                let artifact = match clause.get("artifact") {
+                    None => "an artifact".to_owned(),
+                    Some(Value::String(name)) if !name.trim().is_empty() => name.clone(),
+                    Some(Value::Array(names)) if !names.is_empty() => names
+                        .iter()
+                        .map(Value::as_str)
+                        .collect::<Option<Vec<_>>>()?
+                        .join(" or "),
+                    _ => return None,
+                };
+                format!("{artifact} on {} is confirmed", issue()?)
+            }
+            "check_verdict" => format!(
+                "the {} check on {} is {}",
+                clause_str(clause, "check")?,
+                issue()?,
+                phrase("verdict", "decided")
+            ),
+            "request" => format!(
+                "request {} is {}",
+                request_id(clause).ok()?,
+                phrase("outcome", "answered")
+            ),
+            "tenet_verdict" => {
+                let (project, number) = tenet_address(clause).ok()?;
+                format!(
+                    "tenet {project}/{number} is {}",
+                    phrase("outcome", "answered")
+                )
+            }
+            "criterion" => {
+                let criterion = match clause_str(clause, "metric") {
+                    Some(metric) => format!("the {metric} criterion"),
+                    None => "a success criterion".to_owned(),
+                };
+                format!(
+                    "{criterion} on {} is {}",
+                    issue()?,
+                    phrase("outcome", "answered")
+                )
+            }
+            _ => return None,
+        })
+    }
+
     pub fn next_due_at(&self, clause: &TriggerClause) -> Option<i64> {
         self.source_for(clause).ok()?.next_due_at(clause)
     }
