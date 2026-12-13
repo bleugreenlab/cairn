@@ -385,18 +385,19 @@ enum Action {
     DeleteJobEvents(String),
 }
 
-/// A search's text query (for snippets) and its filtered query (for retrieval).
 /// A search's text query (for snippets), its filtered query (for retrieval),
-/// and each live word's own clause (for coverage).
+/// each distinctive word's clause (for ranking's coverage), and each live
+/// word's clause (for the words a returned hit holds).
 struct PreparedQuery {
     snippet: Box<dyn Query>,
     search: Box<dyn Query>,
     coverage: Coverage,
+    held: Coverage,
     /// The words the corpus holds, which a long body's excerpt centres on.
     words: Vec<String>,
 }
 
-/// Each distinctive query word's clause, by its bit in a hit's `matched`.
+/// Query words' exact-form clauses, each by its bit in a hit's `matched`.
 struct Coverage(Vec<(u32, Box<dyn Query>)>);
 
 /// [`Coverage`]'s clauses as weights, shared by every segment's collector.
@@ -417,6 +418,46 @@ impl Coverage {
             })
             .collect::<DbResult<Vec<_>>>()?;
         Ok(Arc::new(weights))
+    }
+
+    /// The words each of `addresses` holds, in order. Each word costs one seek
+    /// per document, never a walk of its postings, so a word as common as
+    /// "the" costs no more than a rare one: it suits a page of hits, where
+    /// ranking's per-document coverage ([`ranked`]) would have to gather
+    /// every document a common word holds.
+    fn held_by(&self, searcher: &Searcher, addresses: &[DocAddress]) -> DbResult<Vec<u64>> {
+        let mut held = vec![0u64; addresses.len()];
+        let mut order: Vec<usize> = (0..addresses.len()).collect();
+        order
+            .sort_by_key(|&position| (addresses[position].segment_ord, addresses[position].doc_id));
+        for (bit, weight) in self.weights(searcher)?.iter() {
+            let mut open: Option<(u32, Box<dyn tantivy::query::Scorer>)> = None;
+            for &position in &order {
+                let DocAddress {
+                    segment_ord,
+                    doc_id,
+                } = addresses[position];
+                if open
+                    .as_ref()
+                    .is_none_or(|(segment, _)| *segment != segment_ord)
+                {
+                    let scorer = weight.scorer(searcher.segment_reader(segment_ord), 1.0)?;
+                    open = Some((segment_ord, scorer));
+                }
+                let Some((_, scorer)) = open.as_mut() else {
+                    continue;
+                };
+                let at = if scorer.doc() < doc_id {
+                    scorer.seek(doc_id)
+                } else {
+                    scorer.doc()
+                };
+                if at == doc_id {
+                    held[position] |= 1 << bit;
+                }
+            }
+        }
+        Ok(held)
     }
 }
 
@@ -1220,7 +1261,7 @@ impl SearchIndex {
         }
         let fields = self.query_fields(filters.title_only);
         let terms = self.terms_in(searcher, query, &fields)?;
-        let Some((text_query, coverage)) = self.build_text_query(&terms, &fields) else {
+        let Some((text_query, coverage, held)) = self.build_text_query(&terms, &fields) else {
             return Ok(None);
         };
         let snippet = text_query.box_clone();
@@ -1229,6 +1270,7 @@ impl SearchIndex {
             snippet,
             search,
             coverage,
+            held,
             words: terms.live_words(),
         }))
     }
@@ -1344,9 +1386,12 @@ impl SearchIndex {
         }
         let coverage = prepared.coverage.weights(&searcher)?;
         let top_docs = searcher.search(prepared.search.as_ref(), &ranked(collect, coverage))?;
+        let addresses: Vec<DocAddress> = top_docs.iter().map(|(_, address)| *address).collect();
+        let held = prepared.held.held_by(&searcher, &addresses)?;
 
         let mut hits = Vec::new();
-        for (key, address) in top_docs {
+        for ((mut key, address), held) in top_docs.into_iter().zip(held) {
+            key.matched = held;
             let doc = searcher.doc::<TantivyDocument>(address)?;
             let hit = self.hit_from_doc(&doc, key, &snippet_generator, &prepared.words)?;
             if hit_matches_filters(&hit, &filters) {
@@ -1439,7 +1484,7 @@ impl SearchIndex {
         let snippet_generator = match &terms {
             Some(terms) => {
                 self.build_text_query(terms, &fields)
-                    .map(|(text_query, _)| {
+                    .map(|(text_query, _, _)| {
                         SnippetGenerator::create(&searcher, text_query.as_ref(), self.fields.body)
                             .map(|mut generator| {
                                 generator.set_max_num_chars(150);
@@ -1492,7 +1537,8 @@ impl SearchIndex {
         Ok(tokens)
     }
 
-    /// Build the scored text query and its coverage clauses.
+    /// Build the scored text query, its coverage clauses, and every live
+    /// word's exact-form clause (for the words a returned hit holds).
     ///
     /// Every word the corpus holds becomes a `Should` clause, so a multi-word
     /// query is a scored disjunction: one document need not hold every word.
@@ -1525,7 +1571,7 @@ impl SearchIndex {
         &self,
         terms: &QueryTerms,
         fields: &[Field],
-    ) -> Option<(Box<dyn Query>, Coverage)> {
+    ) -> Option<(Box<dyn Query>, Coverage, Coverage)> {
         let live: Vec<(u32, Box<dyn Query>)> = terms
             .terms
             .iter()
@@ -1555,14 +1601,22 @@ impl SearchIndex {
         // A distinctive word counts by its exact form: the trailing word's
         // prefix widens what matches, but gathering every word it begins would
         // make counting as costly as a common word.
-        let coverage = terms
-            .terms
-            .iter()
-            .enumerate()
-            .filter(|(_, term)| term.distinctive)
-            .map(|(bit, term)| (bit as u32, self.token_clause(&term.text, false, fields)))
-            .collect();
-        Some((text_query, Coverage(coverage)))
+        let exact = |keep: fn(&QueryTerm) -> bool| {
+            Coverage(
+                terms
+                    .terms
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, term)| keep(term))
+                    .map(|(bit, term)| (bit as u32, self.token_clause(&term.text, false, fields)))
+                    .collect(),
+            )
+        };
+        Some((
+            text_query,
+            exact(|term| term.distinctive),
+            exact(|term| term.in_corpus),
+        ))
     }
 
     /// A single token's cross-field `Should` group (see `build_text_query`).
@@ -3549,6 +3603,45 @@ mod tests {
         assert_eq!(
             hits.iter().map(|hit| hit.id.as_str()).collect::<Vec<_>>(),
             ["i"]
+        );
+    }
+
+    /// A returned hit's `matched` names every query word it holds, the common
+    /// ones too, while ranking's coverage counts only the distinctive ones.
+    #[tokio::test]
+    async fn a_hit_names_every_query_word_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = SearchIndex::open_or_create(dir.path().join("index")).unwrap();
+        let meta = SearchDocumentMeta {
+            key: "issue:i".to_string(),
+            kind: "issue".to_string(),
+            project_id: "p".to_string(),
+            issue: Some(1),
+            thread_id: None,
+            job_id: None,
+            node: None,
+            turn: None,
+            role: String::new(),
+            title: "kestrel".to_string(),
+            uri_base: "project".to_string(),
+            uri_tail: "/1".to_string(),
+            created_at: 1,
+            parties: Vec::new(),
+        };
+        index
+            .load_fixture(vec![(meta, "common kestrel".to_string())], 40, "common")
+            .await
+            .unwrap();
+        let terms = index.query_terms("kestrel common absent", false).unwrap();
+        assert_eq!(terms.counted_mask(), 0b001, "only kestrel is distinctive");
+        let hits = index
+            .search_in_projects("kestrel common absent", None, &["p".to_string()])
+            .unwrap();
+        assert_eq!(
+            hits.iter()
+                .map(|hit| (hit.id.as_str(), hit.matched))
+                .collect::<Vec<_>>(),
+            [("i", 0b011)]
         );
     }
 

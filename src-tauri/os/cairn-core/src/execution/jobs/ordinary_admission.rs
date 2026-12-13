@@ -747,7 +747,7 @@ fn start_stateless_now(
             &prepared.turn_id,
             TurnDelivery::Unknown,
         );
-        let withdrawn = settle_unlaunched_run(orch, &prepared.run_id, &prepared.turn_id)?;
+        let withdrawn = settle_unlaunched_run(orch, &prepared.run_id, &prepared.turn_id, reason)?;
         // Recomputing may launch a successor: neither the old launch claim nor
         // this non-reentrant mutex may survive into it.
         drop(prepared.launch_claim.take());
@@ -1393,12 +1393,20 @@ fn start_leased_inner(
     // A same-session handle that is starting, serving a turn, or awaiting the
     // host is not reusable. In particular, never overwrite its occupancy and
     // write a second prompt to its stdin. That process serves the returned
-    // attention at its next turn boundary.
-    if orch
+    // attention at its next turn boundary, and the cut-turn resume retries the
+    // launch within its bound. A handle whose own run already ended serves
+    // nothing and never reaches a boundary, so it is reaped and the launch goes
+    // on.
+    if let Some(occupant) = orch
         .process_state
         .find_process_by_session(&snapshot.session_id)
-        .is_some()
+        .filter(|occupant| !reap_stale_occupant(orch, occupant))
     {
+        log::info!(
+            "ordinary admission of run {} defers to same-session process {}",
+            &snapshot.run_id[..snapshot.run_id.len().min(8)],
+            &occupant[..occupant.len().min(8)]
+        );
         return withdraw_unlaunched(
             orch,
             lease,
@@ -1746,7 +1754,7 @@ fn withdraw_unlaunched(
         &snapshot.turn_id,
         TurnDelivery::Unknown,
     );
-    let withdrawn = settle_unlaunched_run(orch, &snapshot.run_id, &snapshot.turn_id)?;
+    let withdrawn = settle_unlaunched_run(orch, &snapshot.run_id, &snapshot.turn_id, detail)?;
     finish(orch, lease, "cancelled", Some(detail))?;
     // Re-deriving the job may launch it again, and the launch lock is not
     // reentrant.
@@ -1766,6 +1774,68 @@ fn withdraw_unlaunched(
     }
     relaunch_kept_replacement(orch, &snapshot.job_id, withdrawn);
     Ok(false)
+}
+
+/// Reap `occupant` when its run row has already ended, returning whether it is
+/// gone. A stale occupant ([`occupant_is_stale`]) is not serving a turn of
+/// this session, so deferring to it would refuse every launch until the
+/// runner next shut down (cairn/9126). Teardown is the ordinary
+/// release-and-stop, which also releases any admission claim it still holds.
+fn reap_stale_occupant(orch: &Orchestrator, occupant: &str) -> bool {
+    if !occupant_is_stale(orch, occupant) {
+        return false;
+    }
+    log::warn!(
+        "reaping same-session process {}: it owns no live turn",
+        &occupant[..occupant.len().min(8)]
+    );
+    crate::orchestrator::lifecycle::release_and_stop_process(orch, occupant);
+    orch.process_state.get_occupancy(occupant).is_none()
+}
+
+/// Whether a registered process owns no live turn of its session, read from
+/// its own rows rather than from the launch asking: its run row has ended, or
+/// the turn it is registered as serving has ended (complete, failed,
+/// cancelled, interrupted). A process starting before its first turn, one
+/// awaiting its host on a yielded turn, and one whose rows cannot be read are
+/// not stale.
+pub(crate) fn occupant_is_stale(orch: &Orchestrator, occupant: &str) -> bool {
+    let turn = orch.process_state.get_current_turn_id(occupant);
+    let rows = run_db({
+        let dbs = orch.db.clone();
+        let run_id = occupant.to_string();
+        async move {
+            let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            let run = db
+                .query_opt_text("SELECT status FROM runs WHERE id = ?1", (run_id,))
+                .await
+                .map_err(|e| e.to_string())?;
+            let turn = match turn {
+                Some(turn) => db
+                    .query_opt_text("SELECT state FROM turns WHERE id = ?1", (turn,))
+                    .await
+                    .map_err(|e| e.to_string())?,
+                None => None,
+            };
+            Ok::<_, String>((run, turn))
+        }
+    });
+    match rows {
+        Ok((run, turn)) => {
+            run.and_then(|status| status.parse::<crate::models::RunStatus>().ok())
+                .is_some_and(|status| !status.is_active())
+                || matches!(
+                    turn.as_deref(),
+                    Some("complete" | "failed" | "cancelled" | "interrupted")
+                )
+        }
+        Err(error) => {
+            log::warn!("could not read same-session occupant {occupant}'s rows: {error}");
+            false
+        }
+    }
 }
 
 /// What withdrawing a run that never reached a process settled.
@@ -1817,15 +1887,18 @@ fn relaunch_kept_replacement(orch: &Orchestrator, job_id: &str, withdrawn: Withd
 /// that pending turn, so cancelling it would lose the correction for good. It
 /// is unbound from the exited run and kept pending instead. A stale
 /// correction's turn is cancelled like any other, so its packet can never be
-/// delivered by a later ordinary launch.
+/// delivered by a later ordinary launch. A cancelled turn keeps `reason` as its
+/// `failure_reason`, so the refusal is read off the turn.
 fn settle_unlaunched_run(
     orch: &Orchestrator,
     run_id: &str,
     turn_id: &str,
+    reason: &str,
 ) -> Result<Withdrawn, String> {
     let dbs = orch.db.clone();
     let run_id = run_id.to_string();
     let turn_id = turn_id.to_string();
+    let reason = reason.to_string();
     let changes = run_db(async move {
         let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
             .await
@@ -1837,6 +1910,7 @@ fn settle_unlaunched_run(
                 move |conn| {
                     let run_id = run_id.clone();
                     let turn_id = turn_id.clone();
+                    let reason = reason.clone();
                     Box::pin(async move {
                         let now = chrono::Utc::now().timestamp();
                         let changed = conn
@@ -1889,12 +1963,13 @@ fn settle_unlaunched_run(
                         let cancelled = conn.execute(
                             // Every turn the launch would have started: pending, or
                             // a retry reserved on this run (`TURN_AWAITS_LAUNCH_SQL`).
-                            "UPDATE turns SET state='cancelled', end_reason=?3, ended_at=?4, updated_at=?4 WHERE id=?1 AND run_id=?2 AND (state='pending' OR (state='running' AND start_reason='retry'))",
+                            "UPDATE turns SET state='cancelled', end_reason=?3, failure_reason=?5, ended_at=?4, updated_at=?4 WHERE id=?1 AND run_id=?2 AND (state='pending' OR (state='running' AND start_reason='retry'))",
                             cairn_db::turso::params![
                                 turn_id.as_str(),
                                 run_id.as_str(),
                                 crate::models::TurnEndReason::LaunchRefused.to_string(),
-                                now
+                                now,
+                                reason.as_str()
                             ],
                         )
                         .await?;
@@ -4393,6 +4468,15 @@ mod tests {
             "cancelled:launch_refused",
             "a superseded launch's turn is not failed work"
         );
+        assert_eq!(
+            text(
+                orch,
+                "SELECT COALESCE(failure_reason, '') FROM turns WHERE id='t'"
+            )
+            .await,
+            detail,
+            "the refusal is read off the turn"
+        );
         assert!(delivery_returned(orch, "j", "t").await);
         // The run was created at t=1, far past the grace; were it still
         // `starting`, this is the sweep that would have crashed it.
@@ -4560,6 +4644,8 @@ mod tests {
             lifecycle_fixture("ordinary-superseded-by-busy-process.db").await;
         brief(&orch, "cold", "t", "j").await;
         orch.db.local.execute("INSERT INTO runs(id,project_id,issue_id,job_id,session_id,status,started_at,created_at,updated_at) VALUES('existing','p','i','j','s','live',1,1,1)", ()).await.unwrap();
+        // The occupant genuinely serves a running turn of the session.
+        orch.db.local.execute("INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,started_at,updated_at) VALUES('existing-turn','s','existing','j',99,'running','follow_up',1,1,1)", ()).await.unwrap();
         orch.process_state
             .register_process(
                 "existing".into(),
@@ -4583,6 +4669,71 @@ mod tests {
             "existing",
         )
         .await;
+    }
+
+    /// cairn/9126: a same-session process whose own run already ended serves no
+    /// turn and never reaches a boundary. Deferring to it refused every launch
+    /// of the session until the runner shut down, so the launch reaps it and
+    /// starts.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_same_session_process_whose_run_ended_is_reaped_and_the_launch_starts() {
+        let (orch, request, snapshot) = lifecycle_fixture("ordinary-finalized-occupant.db").await;
+        brief(&orch, "cold", "t", "j").await;
+        orch.db.local.execute("INSERT INTO runs(id,project_id,issue_id,job_id,session_id,status,started_at,created_at,updated_at) VALUES('existing','p','i','j','s','crashed',1,1,1)", ()).await.unwrap();
+        orch.process_state
+            .register_process(
+                "existing".into(),
+                crate::agent_process::process::RunHandle::test_handle(Some("s"), Some("j")),
+            )
+            .unwrap();
+        orch.process_state.begin_turn("existing", "existing-turn");
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        crate::orchestrator::session::install_test_session_backend(Box::new(CountingBackend(
+            starts.clone(),
+        )));
+
+        let _ = super::start_leased(&orch, super::OrdinaryLease::Private(request), snapshot);
+
+        assert!(
+            orch.process_state.get_occupancy("existing").is_none(),
+            "the finalized run's process is reaped"
+        );
+        assert_eq!(
+            starts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "and the launch goes on"
+        );
+        assert_ne!(
+            request_state(&orch, "req").await.1.as_deref(),
+            Some("same-session process is not warm and idle")
+        );
+    }
+
+    /// A live run row is not ownership: an occupant registered as serving a
+    /// turn that has already ended owns nothing, and is reaped like one whose
+    /// run ended.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_live_run_whose_registered_turn_ended_is_reaped_and_the_launch_starts() {
+        let (orch, request, snapshot) = lifecycle_fixture("ordinary-ended-turn-occupant.db").await;
+        brief(&orch, "cold", "t", "j").await;
+        orch.db.local.execute("INSERT INTO runs(id,project_id,issue_id,job_id,session_id,status,started_at,created_at,updated_at) VALUES('existing','p','i','j','s','live',1,1,1)", ()).await.unwrap();
+        orch.db.local.execute("INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,end_reason,created_at,started_at,ended_at,updated_at) VALUES('existing-turn','s','existing','j',99,'interrupted','follow_up','crash',1,1,1,1)", ()).await.unwrap();
+        orch.process_state
+            .register_process(
+                "existing".into(),
+                crate::agent_process::process::RunHandle::test_handle(Some("s"), Some("j")),
+            )
+            .unwrap();
+        orch.process_state.begin_turn("existing", "existing-turn");
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        crate::orchestrator::session::install_test_session_backend(Box::new(CountingBackend(
+            starts.clone(),
+        )));
+
+        let _ = super::start_leased(&orch, super::OrdinaryLease::Private(request), snapshot);
+
+        assert!(orch.process_state.get_occupancy("existing").is_none());
+        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// The same withdrawal when another run of the job holds the launch claim.

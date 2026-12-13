@@ -53,6 +53,8 @@ pub(crate) async fn resolve_project_and_issue(
 
 /// Facts for continuing work without reopening its original issue.
 pub struct ResolvedFiling {
+    /// The resolved issue's id: a successor's filing receipt leaves it out.
+    pub issue_id: String,
     pub title: String,
     pub parent: Option<String>,
     pub resolution: &'static str,
@@ -125,6 +127,7 @@ pub async fn resolved_filing(
                 }
             }
             Ok(Some(ResolvedFiling {
+                issue_id: id,
                 title,
                 parent,
                 // Done work landed nothing, so like closed work it continues

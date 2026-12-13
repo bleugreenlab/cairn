@@ -522,6 +522,18 @@ async fn render_issue_parts(
         };
         head.push_str(&format!("Resolved: done {when}{what}\n"));
     }
+    let duplicates = cairn_core::issues::duplicates::of_issue_conn(conn, &issue_id)
+        .await
+        .map_err(|error| storage_error("Failed to load duplicates", error))?;
+    if let Some(owner) = &duplicates.duplicate_of {
+        head.push_str(&format!("Closed as a duplicate of {owner}\n"));
+    }
+    if !duplicates.duplicates.is_empty() {
+        head.push_str(&format!(
+            "Issues closed as its duplicates: {}\n",
+            duplicates.duplicates.join(", ")
+        ));
+    }
     let mut output = String::new();
     if !labels.is_empty() {
         output.push_str(&format!(

@@ -31,6 +31,12 @@ pub(crate) const ISSUE_CONTRACT: ResourceContract =
                         KeyType::Str,
                         "record a resolution (merged | closed | done — done means the work succeeded without landing code, as a report-ending recipe does; on an issue whose report still waits on its gate, done confirms that report as you, and is refused naming who may confirm when you may not): work still live on the issue is stopped, work that never started is cancelled (reopening picks both back up), and the reply names that work and the branches retired; to MERGE a PR, patch its create-pr artifact with action:\"merge\" instead — status:merged with an open PR is refused",
                     ),
+                    KeySpec::with_aliases(
+                        "duplicate_of",
+                        &["duplicateOf", "duplicate"],
+                        KeyType::Str,
+                        "close this issue as a duplicate of an earlier issue of its project, by address (cairn://p/PROJECT/N) or number (N or #N): recorded with the closure and shown on both issues' reads; status may be omitted, or \"closed\"",
+                    ),
                     KeySpec::new(
                         "parent",
                         KeyType::Str,
@@ -51,7 +57,7 @@ pub(crate) const ISSUE_CONTRACT: ResourceContract =
                     SUCCESS,
                 ],
                 label: "patch issue",
-                example: "write({changes:[{target:\"cairn://p/PROJECT/NUMBER\",mode:\"patch\",payload:{status:\"closed\"}}]}) | in-place description edit: write({changes:[{target:\"cairn://p/PROJECT/NUMBER\",mode:\"patch\",payload:{old_string:\"- old bullet\",new_string:\"- new bullet\"}}]})",
+                example: "write({changes:[{target:\"cairn://p/PROJECT/NUMBER\",mode:\"patch\",payload:{status:\"closed\"}}]}) | close as a duplicate: write({changes:[{target:\"cairn://p/PROJECT/NUMBER\",mode:\"patch\",payload:{duplicate_of:\"cairn://p/PROJECT/OWNER_NUMBER\"}}]}) | in-place description edit: write({changes:[{target:\"cairn://p/PROJECT/NUMBER\",mode:\"patch\",payload:{old_string:\"- old bullet\",new_string:\"- new bullet\"}}]})",
             },
             MutationSpec {
                 mode: ChangeMode::Append,

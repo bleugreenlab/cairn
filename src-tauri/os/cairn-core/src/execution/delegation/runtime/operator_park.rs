@@ -45,11 +45,13 @@
 //! parent whose resume marker the dead process had already committed is
 //! answered by that marker's adoption (`resume::resume_stranded_markers`).
 //!
-//! A host restart that cuts a task's turn, and whose automatic resume then
-//! gives up (`runs::queries::resume_owed_restart_turns`), parks the task the
-//! same way ([`after_restart_resume_given_up`]), so the spawner waiting on it
-//! is answered through the same paths and decides. The park's `cause` says
-//! which of the two parked it, and the answer names it.
+//! A task whose turn was cut (by a host restart, a process that died, or a
+//! provider that failed it) and whose automatic resume then gives up
+//! (`runs::queries::resume_owed_restart_turns`) is parked the same way
+//! ([`after_cut_resume_given_up`]), so the spawner waiting on it is answered
+//! through the same paths and decides. The park's `cause` says which of the
+//! two parked it, and the answer names it. The cut-resume cause is stored as
+//! `restart_resume_given_up`, the value the column's CHECK admits.
 //!
 //! [`operator_stop_job`]: crate::orchestrator::lifecycle::operator_stop_job
 //! [`operator_stop_run`]: crate::orchestrator::lifecycle::operator_stop_run
@@ -65,29 +67,29 @@ use super::spawner_stop::is_terminal_status;
 pub enum ParkCause {
     /// The operator pressed Stop on it.
     OperatorStop,
-    /// A host restart cut its turn and the automatic resume gave up, for this
-    /// reason.
-    RestartResumeGivenUp { reason: String },
+    /// Its turn was cut and the automatic resume gave up. `reason` names what
+    /// cut it and why the resume gave up.
+    CutResumeGivenUp { reason: String },
 }
 
 impl ParkCause {
     fn as_str(&self) -> &'static str {
         match self {
             Self::OperatorStop => "operator_stop",
-            Self::RestartResumeGivenUp { .. } => "restart_resume_given_up",
+            Self::CutResumeGivenUp { .. } => "restart_resume_given_up",
         }
     }
 
     fn reason(&self) -> Option<&str> {
         match self {
             Self::OperatorStop => None,
-            Self::RestartResumeGivenUp { reason } => Some(reason),
+            Self::CutResumeGivenUp { reason } => Some(reason),
         }
     }
 
     fn from_row(cause: &str, reason: Option<String>) -> Self {
         match cause {
-            "restart_resume_given_up" => Self::RestartResumeGivenUp {
+            "restart_resume_given_up" => Self::CutResumeGivenUp {
                 reason: reason.unwrap_or_default(),
             },
             _ => Self::OperatorStop,
@@ -95,7 +97,7 @@ impl ParkCause {
     }
 }
 
-/// One stop that parked a task (`task_parks`): the operator's, or a restart
+/// One stop that parked a task (`task_parks`): the operator's, or a cut turn
 /// whose automatic resume gave up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperatorPark {
@@ -140,8 +142,8 @@ impl OperatorPark {
     pub fn stopped(&self) -> String {
         match &self.cause {
             ParkCause::OperatorStop => format!("stopped by the operator {}", self.when()),
-            ParkCause::RestartResumeGivenUp { reason } => format!(
-                "cut off by a host restart, and Cairn gave up resuming it {} ({reason})",
+            ParkCause::CutResumeGivenUp { reason } => format!(
+                "cut off, and Cairn gave up resuming it {} ({reason})",
                 self.when()
             ),
         }
@@ -448,8 +450,8 @@ pub fn after_operator_stop(orch: &Orchestrator, job_id: &str) {
     }
 }
 
-/// A host restart cut delegated task `job_id`'s turn and its automatic resume
-/// gave up for `reason`: park it, and wake whoever waits on it, who decides
+/// Delegated task `job_id`'s turn was cut and its automatic resume gave up for
+/// `reason`: park it, and wake whoever waits on it, who decides
 /// what happens next. The park is fenced to `head_turn_id`, the head the
 /// give-up saw, so a successor that won in between is never parked. Runs on a
 /// blocking thread.
@@ -463,7 +465,7 @@ pub fn after_operator_stop(orch: &Orchestrator, job_id: &str) {
 /// waiters again (a claim a dead process left undelivered binds nobody); the
 /// report claim keeps the spawner told once. It answers `Ok(false)` so the
 /// caller's next pass looks again.
-pub fn after_restart_resume_given_up(
+pub fn after_cut_resume_given_up(
     orch: &Orchestrator,
     job_id: &str,
     head_turn_id: &str,
@@ -472,7 +474,7 @@ pub fn after_restart_resume_given_up(
     let parked_now = park_and_wake(
         orch,
         job_id,
-        ParkCause::RestartResumeGivenUp {
+        ParkCause::CutResumeGivenUp {
             reason: reason.to_string(),
         },
         Some(head_turn_id),
@@ -497,7 +499,7 @@ pub fn after_restart_resume_given_up(
     })?;
     match standing {
         Some(ParkStanding::Parked(park))
-            if matches!(park.cause, ParkCause::RestartResumeGivenUp { .. }) =>
+            if matches!(park.cause, ParkCause::CutResumeGivenUp { .. }) =>
         {
             if park.delivered_at.is_some() {
                 return Ok(true);

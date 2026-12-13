@@ -597,6 +597,23 @@ pub(super) fn run_fails_terminally(orch: &Orchestrator, run_id: &str) -> bool {
     .is_some()
 }
 
+/// Whether `run_id` belongs to a one-shot whose caller waits on the run's end
+/// (a workflow run or an ephemeral call), so a provider failure ends the run
+/// instead of pausing its session. A run with no job is treated as one.
+pub(super) fn run_is_one_shot(orch: &Orchestrator, run_id: &str) -> bool {
+    let Some(job_id) = job_id_for_run(orch, run_id) else {
+        return true;
+    };
+    crate::execution::delegation::is_call_child(orch, &job_id)
+        || blocking_text_lookup(
+            orch,
+            &job_id,
+            "SELECT id FROM jobs WHERE id = ?1 AND agent_config_id = 'workflow'",
+            TextColumn::Optional,
+        )
+        .is_some()
+}
+
 /// Finalize a run that hit an unrecoverable backend turn failure.
 ///
 /// For a delegated TASK run (the job has a `parent_job_id`), the turn is marked

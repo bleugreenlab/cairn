@@ -84,7 +84,8 @@ pub(crate) use calls::{
     prepared_call_provider_metadata, promote_call_lanes, start_call_run,
 };
 pub(crate) use ordinary_admission::{
-    promote_private_lane, recover_on_startup as recover_ordinary_admissions_on_startup,
+    occupant_is_stale, promote_private_lane,
+    recover_on_startup as recover_ordinary_admissions_on_startup,
 };
 // The per-call Restart action reaches this via
 // `cairn_core::internal::execution::jobs::restart_call`.

@@ -504,8 +504,100 @@ fn launch_installed_replacements(orch: &crate::orchestrator::Orchestrator) {
     }
 }
 
-/// The turn ends a restart leaves on a job's head.
-const RESTART_CUT_END_REASONS_SQL: &str = "'host_restart', 'orphaned_pending'";
+/// The turn ends that cut a job's work off unfinished, each owed a resume: a
+/// restart's (`host_restart`, and `orphaned_pending` for a runless pending
+/// turn), a process that died while its host lived (`crash`), and a provider
+/// that failed the turn while its process lived on (`provider_failure`).
+/// [`crate::models::TurnEndReason::is_cut`] in SQL.
+const CUT_TURN_END_REASONS_SQL: &str =
+    "'host_restart', 'orphaned_pending', 'crash', 'provider_failure'";
+
+/// Whether a turn that ended `reason` cut its job's work off.
+pub(crate) fn is_cut_end_reason(reason: &str) -> bool {
+    reason
+        .parse::<crate::models::TurnEndReason>()
+        .is_ok_and(|reason| reason.is_cut())
+}
+
+/// A cut a living host made of its own work rather than a restart's.
+fn is_live_host_cut(reason: &str) -> bool {
+    reason == "crash" || reason == "provider_failure"
+}
+
+/// How long a live host's cut stands before the ledger attempts it, so an
+/// owner that acts at a turn's end (a capacity retry's claim, the
+/// queued-content flush, a parent's answer) goes first.
+pub(crate) const CUT_GRACE_SECS: i64 = 30;
+
+/// Relaunches one episode may start that are cut again for the job's own
+/// cause before the ledger gives it up. An episode runs from the first cut
+/// since the job's last turn that ended any other way.
+pub(crate) const CUT_CHAIN_BUDGET: usize = 3;
+
+/// How far back a chain walk reads: past this the oldest turn reached stands
+/// for the episode's start.
+const CHAIN_LINKS: usize = 64;
+
+/// The job `lifecycle::watchdog_recovery::sweep_stranded_watchdog_jobs` owns,
+/// in SQL over a `jobs` row aliased `j`: its latest watchdog lease was
+/// terminalized by a reconciliation that owes a continuation
+/// (`provider_silence_already_terminal_reconciled`, `runner_outage_recovery`),
+/// has no successor, and belongs to its open current session. A lease
+/// terminalized for any other reason (`watchdog_target_no_longer_current`, a
+/// re-armed goal continuation) owns nothing, however long it stays.
+pub(crate) const WATCHDOG_STRANDED_JOB_SQL: &str = "EXISTS (
+       SELECT 1 FROM codex_watchdog_leases w
+         JOIN runs lr ON lr.id = w.run_id
+         JOIN sessions cs ON cs.id = j.current_session_id AND cs.status = 'open'
+        WHERE lr.job_id = j.id
+          AND w.session_id = j.current_session_id
+          AND w.state = 'terminalized'
+          AND w.terminal_reason IN ('provider_silence_already_terminal_reconciled',
+                                    'runner_outage_recovery')
+          AND w.successor_run_id IS NULL
+          AND w.rowid = (SELECT latest.rowid FROM codex_watchdog_leases latest
+                           JOIN runs latest_run ON latest_run.id = latest.run_id
+                          WHERE latest_run.job_id = j.id
+                          ORDER BY latest.updated_at DESC LIMIT 1))";
+
+/// A job resting where a cut leaves it, so nothing but the cut-turn resume
+/// will move it: Pending or Idle with no active run, or `running` because a
+/// provider failure kept its run live and its process warm, with no pending,
+/// running or yielded turn and no open wait. The second shape is also checked
+/// against this host's processes ([`warm_or_resting`]): a live run with no
+/// process behind it is the unowned-running sweep's to report.
+const OWED_RESTING_SQL: &str = "(
+       (j.status IN ('pending', 'idle')
+        AND NOT EXISTS (SELECT 1 FROM runs r
+                         WHERE r.job_id = j.id AND r.status IN ('starting', 'live')))
+    OR (j.status = 'running'
+        AND NOT EXISTS (SELECT 1 FROM turns live
+                         WHERE live.job_id = j.id
+                           AND live.state IN ('pending', 'running', 'yielded'))
+        AND NOT EXISTS (SELECT 1 FROM agent_waits w
+                         WHERE w.job_id = j.id AND w.state IN ('pending', 'resolving'))))";
+
+/// Whether a job [`OWED_RESTING_SQL`] selected in `status` rests where only
+/// the cut-turn resume moves it: any Pending or Idle job, and a `running` one
+/// only while this host holds its session's process parked warm, or holds one
+/// that owns no live turn ([`crate::execution::jobs::occupant_is_stale`]),
+/// which admission reaps.
+fn warm_or_resting(
+    orch: &crate::orchestrator::Orchestrator,
+    status: &str,
+    session_id: Option<&str>,
+) -> bool {
+    status != "running"
+        || session_id.is_some_and(|session| {
+            orch.process_state.find_warm_by_session(session).is_some()
+                || orch
+                    .process_state
+                    .find_process_by_session(session)
+                    .is_some_and(|occupant| {
+                        crate::execution::jobs::occupant_is_stale(orch, &occupant)
+                    })
+        })
+}
 
 /// Launches refused before they ran that a cut turn's head walk steps back
 /// over. Each attempt refused after minting adds one, and the bound allows
@@ -532,6 +624,7 @@ pub(crate) struct CutTurn {
     /// runless turn the job's newest run.
     pub(crate) ledger_run_id: String,
     pub(crate) ended_at: i64,
+    pub(crate) end_reason: String,
 }
 
 /// Every job resting Pending or Idle whose head is a cut turn, or a refused
@@ -550,23 +643,36 @@ fn select_owed_resumes(
     use crate::storage::RowExt as _;
     let db = orch.db.local.clone();
     let sql = format!(
-        "SELECT j.id, ht.id, ht.end_reason, ht.predecessor_id
+        "SELECT j.id, ht.id, ht.end_reason, ht.predecessor_id, j.status, j.current_session_id
          FROM jobs j {JOB_HEAD_JOIN_SQL}
-         WHERE j.status IN ('pending', 'idle')
-           AND ht.end_reason IN ({RESTART_CUT_END_REASONS_SQL}, 'launch_refused')
-           AND NOT EXISTS (
-               SELECT 1 FROM runs r
-               WHERE r.job_id = j.id AND r.status IN ('starting', 'live')
-           )
+         WHERE ht.end_reason IN ({CUT_TURN_END_REASONS_SQL}, 'launch_refused')
+           AND {OWED_RESTING_SQL}
+           AND NOT {WATCHDOG_STRANDED_JOB_SQL}
          ORDER BY j.created_at, j.id"
     );
-    crate::storage::run_db_blocking(move || async move {
-        let heads = db
-            .query_all(&sql, (), |row| {
-                Ok((row.text(0)?, row.text(1)?, row.text(2)?, row.opt_text(3)?))
+    let heads = crate::storage::run_db_blocking({
+        let db = db.clone();
+        move || async move {
+            db.query_all(&sql, (), |row| {
+                Ok((
+                    row.text(0)?,
+                    row.text(1)?,
+                    row.text(2)?,
+                    row.opt_text(3)?,
+                    row.text(4)?,
+                    row.opt_text(5)?,
+                ))
             })
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.to_string())
+        }
+    })?;
+    let heads: Vec<_> = heads
+        .into_iter()
+        .filter(|(_, _, _, _, status, session)| warm_or_resting(orch, status, session.as_deref()))
+        .map(|(job_id, head, reason, predecessor, _, _)| (job_id, head, reason, predecessor))
+        .collect();
+    crate::storage::run_db_blocking(move || async move {
         let mut owed = Vec::new();
         for (job_id, head_turn_id, end_reason, predecessor) in heads {
             let cut_turn_id = if end_reason == "launch_refused" {
@@ -589,7 +695,7 @@ fn select_owed_resumes(
     })
 }
 
-/// The first turn behind a chain of refused launches, if a restart cut it.
+/// The first turn behind a chain of refused launches, if it was cut.
 async fn cut_turn_behind_refusals(
     db: &crate::storage::LocalDb,
     mut predecessor: Option<String>,
@@ -609,9 +715,7 @@ async fn cut_turn_behind_refusals(
             .map_err(|error| error.to_string())?;
         match row {
             Some((reason, next)) if reason == "launch_refused" => predecessor = next,
-            Some((reason, _)) if reason == "host_restart" || reason == "orphaned_pending" => {
-                return Ok(Some(turn_id))
-            }
+            Some((reason, _)) if is_cut_end_reason(&reason) => return Ok(Some(turn_id)),
             _ => return Ok(None),
         }
     }
@@ -631,19 +735,20 @@ async fn cut_turn(
         "SELECT t.session_id,
                 COALESCE(t.run_id, (SELECT r.id FROM runs r WHERE r.job_id = ?2
                                      ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1)),
-                COALESCE(t.ended_at, t.updated_at)
+                COALESCE(t.ended_at, t.updated_at), COALESCE(t.end_reason, '')
            FROM turns t WHERE t.id = ?1",
         (turn_id.to_string(), job_id.to_string()),
-        |row| Ok((row.text(0)?, row.opt_text(1)?, row.i64(2)?)),
+        |row| Ok((row.text(0)?, row.opt_text(1)?, row.i64(2)?, row.text(3)?)),
     )
     .await
     .map(|row| {
-        row.and_then(|(session_id, run_id, ended_at)| {
+        row.and_then(|(session_id, run_id, ended_at, end_reason)| {
             Some(CutTurn {
                 id: turn_id.to_string(),
                 session_id,
                 ledger_run_id: run_id?,
                 ended_at,
+                end_reason,
             })
         })
     })
@@ -655,19 +760,52 @@ async fn cut_turn(
 pub(crate) struct ResumeLedger {
     pub(crate) attempts: i64,
     pub(crate) first_attempt_at: Option<i64>,
+    /// Where the bound's clock starts: the first attempt since the obligation
+    /// was last held, so time a hold owned it is not counted.
+    pub(crate) window_from: Option<i64>,
     pub(crate) last_attempt_at: Option<i64>,
+    /// The reason of the newest outage hold, which is recorded once per cause.
+    pub(crate) outage_held: Option<String>,
     /// The newest refusal's words, for a give-up's reason.
     pub(crate) last_refusal: Option<String>,
     /// An attempt the single-shot pass recorded before the ledger existed.
     pub(crate) legacy_attempt: bool,
     pub(crate) given_up: Option<GivenUp>,
+    /// Refusal time already spent and closed by a hold, or carried from the
+    /// episode's earlier cuts: the bound's clock is frozen while a hold or an
+    /// outage owns the obligation, never restarted.
+    pub(crate) refusal_secs: i64,
+    /// Attempts the episode's earlier cuts spent ([`EpisodeCarry`]).
+    pub(crate) carried_attempts: i64,
+}
+
+impl ResumeLedger {
+    /// Refusal time charged by `now`: closed segments plus the open one.
+    fn refusal_elapsed(&self, now: i64) -> i64 {
+        self.refusal_secs + self.window_from.map_or(0, |from| (now - from).max(0))
+    }
+
+    /// Fold in what the episode's earlier cuts spent, so one bound covers the
+    /// whole episode rather than each cut of it.
+    fn carry(&mut self, earlier: &[ResumeLedger]) {
+        for cut in earlier {
+            self.carried_attempts += cut.attempts + cut.carried_attempts;
+            let open = match (cut.window_from, cut.last_attempt_at) {
+                (Some(from), Some(last)) => (last - from).max(0),
+                _ => 0,
+            };
+            self.refusal_secs += cut.refusal_secs + open;
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GivenUp {
     pub(crate) reason: String,
-    /// Refused for a reason the job's own state made permanent: nobody is
-    /// told, because the operator's act or the resolution path already is.
+    /// Refused for a reason the job's own state made permanent. Nobody is
+    /// told, because the operator's act or the resolution path already is,
+    /// except a sub-agent task's spawner, which a closed session or a
+    /// superseded execution does not answer ([`deliver_untold_give_ups`]).
     pub(crate) permanent: bool,
     pub(crate) at: i64,
 }
@@ -682,7 +820,8 @@ pub(crate) async fn resume_ledger(
             "SELECT event_type, created_at,
                     json_extract(data, '$.raw.attempt'),
                     json_extract(data, '$.raw.reason'),
-                    COALESCE(json_extract(data, '$.raw.permanent'), 0)
+                    COALESCE(json_extract(data, '$.raw.permanent'), 0),
+                    COALESCE(json_extract(data, '$.raw.outcome'), '')
                FROM events
               WHERE turn_id = ?1 AND event_type IN (?2, ?3)
               ORDER BY created_at, sequence",
@@ -698,19 +837,29 @@ pub(crate) async fn resume_ledger(
                     row.opt_i64(2)?,
                     row.opt_text(3)?,
                     row.i64(4)? != 0,
+                    row.text(5)?,
                 ))
             },
         )
         .await
         .map_err(|error| error.to_string())?;
     let mut ledger = ResumeLedger::default();
-    for (event_type, at, attempt, reason, permanent) in rows {
+    for (event_type, at, attempt, reason, permanent, outcome) in rows {
         if event_type == RESTART_RESUME_GIVEN_UP_EVENT {
             ledger.given_up = Some(GivenUp {
                 reason: reason.unwrap_or_default(),
                 permanent,
                 at,
             });
+            continue;
+        }
+        // An outage hold is no attempt: nothing was launched, and nothing is
+        // charged against the bound for the time it stood.
+        if outcome == OUTAGE_HELD {
+            ledger.outage_held = reason;
+            if let Some(from) = ledger.window_from.take() {
+                ledger.refusal_secs += (at - from).max(0);
+            }
             continue;
         }
         let Some(attempt) = attempt else {
@@ -720,6 +869,13 @@ pub(crate) async fn resume_ledger(
         ledger.attempts = ledger.attempts.max(attempt);
         ledger.first_attempt_at.get_or_insert(at);
         ledger.last_attempt_at = Some(at);
+        if outcome == "held" {
+            if let Some(from) = ledger.window_from.take() {
+                ledger.refusal_secs += (at - from).max(0);
+            }
+        } else {
+            ledger.window_from.get_or_insert(at);
+        }
         if reason.is_some() {
             ledger.last_refusal = reason;
         }
@@ -740,10 +896,19 @@ enum Attended {
     GivenUp,
 }
 
+/// The ledger outcome of a cut held for an outage: this machine's route is
+/// down, or the provider cannot be reached. It launches nothing and charges
+/// nothing.
+const OUTAGE_HELD: &str = "held_outage";
+
 /// Why an obligation is given up once its bound is spent, naming what was
 /// missing.
 fn bound_spent_reason(ledger: &ResumeLedger, now: i64) -> Option<String> {
-    let first = ledger.first_attempt_at?;
+    let attempts = ledger.attempts + ledger.carried_attempts;
+    if attempts == 0 {
+        return None;
+    }
+    let elapsed = ledger.refusal_elapsed(now);
     let last = ledger
         .last_refusal
         .as_deref()
@@ -751,17 +916,15 @@ fn bound_spent_reason(ledger: &ResumeLedger, now: i64) -> Option<String> {
         .unwrap_or_else(|| {
             " (each launch was accepted and then refused before it started)".to_string()
         });
-    if ledger.attempts >= RESTART_RESUME_MAX_ATTEMPTS {
+    if attempts >= RESTART_RESUME_MAX_ATTEMPTS {
         Some(format!(
-            "it could not be started in {} attempts{last}",
-            ledger.attempts
+            "it could not be started in {attempts} attempts{last}"
         ))
-    } else if now >= first + RESTART_RESUME_WINDOW_SECS {
+    } else if elapsed >= RESTART_RESUME_WINDOW_SECS {
         Some(format!(
-            "nothing could start it for {} after its first attempt, over {} attempt{}{last}",
-            crate::clock::format_elapsed(now - first),
-            ledger.attempts,
-            if ledger.attempts == 1 { "" } else { "s" },
+            "nothing could start it over {} of refused attempts, {attempts} attempt{}{last}",
+            crate::clock::format_elapsed(elapsed),
+            if attempts == 1 { "" } else { "s" },
         ))
     } else {
         None
@@ -779,7 +942,7 @@ fn attend_owed_resume(
     let guard = launch_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let ledger = crate::storage::run_db_blocking({
+    let mut ledger = crate::storage::run_db_blocking({
         let db = orch.db.local.clone();
         let turn_id = owed.cut.id.clone();
         move || async move { resume_ledger(&db, &turn_id).await }
@@ -794,6 +957,9 @@ fn attend_owed_resume(
     if resume_hold(orch, &owed.job_id)?.is_some() {
         return Ok(Attended::NotDue);
     }
+    if is_live_host_cut(&owed.cut.end_reason) && now < owed.cut.ended_at + CUT_GRACE_SECS {
+        return Ok(Attended::NotDue);
+    }
     if ledger
         .last_attempt_at
         .is_some_and(|last| now < last + RESTART_RESUME_RETRY_SECS)
@@ -804,6 +970,50 @@ fn attend_owed_resume(
         || !restart_head_still_matches(orch, &owed.job_id, &owed.head_turn_id)?
     {
         return Ok(Attended::Skipped);
+    }
+    let (chain, earlier) = crate::storage::run_db_blocking({
+        let db = orch.db.local.clone();
+        let turn_id = owed.cut.id.clone();
+        move || async move {
+            let chain = cut_chain(&db, &turn_id).await?;
+            let mut earlier = Vec::new();
+            for cut in chain.iter().skip(1) {
+                earlier.push(resume_ledger(&db, &cut.turn_id).await?);
+            }
+            Ok::<_, String>((chain, earlier))
+        }
+    })?;
+    ledger.carry(&earlier);
+    // An outage is one fact, owned by what watches it: nothing is attempted
+    // and nothing is charged while it stands.
+    if let Some(outage) = outage_now(orch, owed, &chain, now)? {
+        let reason = outage.describe();
+        if ledger.outage_held.as_deref() == Some(reason.as_str()) {
+            return Ok(Attended::NotDue);
+        }
+        if let Outage::ProviderUnreachable {
+            backend, account, ..
+        } = &outage
+        {
+            arm_unreachable_provider_hold(orch, owed, backend, account.as_deref(), &reason, now)?;
+        }
+        log::info!(
+            "cut-turn resume of job {} is held: {reason}",
+            short(&owed.job_id)
+        );
+        record_attempt(
+            orch,
+            &owed.cut,
+            ledger.attempts,
+            OUTAGE_HELD,
+            Some(&reason),
+            now,
+        )?;
+        return Ok(Attended::Held);
+    }
+    if let Some(reason) = chain_spent_reason(&chain) {
+        give_up(orch, owed, &ledger, &reason, false, now)?;
+        return Ok(Attended::GivenUp);
     }
     if let Some(reason) = bound_spent_reason(&ledger, now) {
         give_up(orch, owed, &ledger, &reason, false, now)?;
@@ -878,9 +1088,10 @@ fn attend_owed_resume(
             let after = ResumeLedger {
                 attempts: attempt,
                 first_attempt_at: ledger.first_attempt_at.or(Some(now)),
+                window_from: ledger.window_from.or(Some(now)),
                 last_attempt_at: Some(now),
                 last_refusal: Some(error),
-                ..ResumeLedger::default()
+                ..ledger.clone()
             };
             if let Some(reason) = bound_spent_reason(&after, now) {
                 give_up(orch, owed, &after, &reason, false, now)?;
@@ -888,6 +1099,318 @@ fn attend_owed_resume(
             }
             Ok(Attended::Refused)
         }
+    }
+}
+
+/// One cut of an episode, newest first in [`cut_chain`], with the evidence
+/// its turn left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChainCut {
+    pub(crate) turn_id: String,
+    pub(crate) end_reason: String,
+    pub(crate) started: bool,
+    pub(crate) created_at: i64,
+    pub(crate) ended_at: i64,
+    /// The provider's last error on the turn, or its run's recorded failure.
+    pub(crate) error: Option<String>,
+    /// The provider's error says it could not serve the turn: a connection
+    /// that failed, or a server error, after the provider's own retries.
+    pub(crate) unreachable: bool,
+    /// Of those, the provider said it was overloaded (503, 529).
+    pub(crate) overloaded: bool,
+}
+
+impl ChainCut {
+    /// A relaunch charged against [`CUT_CHAIN_BUDGET`]: it started, and a live
+    /// host's cut ended it for a cause that is not an outage.
+    fn charged(&self) -> bool {
+        self.started && is_live_host_cut(&self.end_reason) && !self.unreachable
+    }
+
+    fn describe(&self) -> String {
+        match &self.error {
+            Some(error) => format!("{} ({error})", self.end_reason),
+            None => self.end_reason.clone(),
+        }
+    }
+}
+
+/// The episode `turn_id` ends: it and every cut before it, stepping back over
+/// refused launches, until a turn that ended any other way. Newest first; the
+/// last is the episode's first cut.
+async fn cut_chain(db: &crate::storage::LocalDb, turn_id: &str) -> Result<Vec<ChainCut>, String> {
+    use crate::storage::RowExt as _;
+    let mut chain = Vec::new();
+    let mut next = Some(turn_id.to_string());
+    for _ in 0..CHAIN_LINKS {
+        let Some(id) = next.take() else {
+            break;
+        };
+        let row = db
+            .query_opt(
+                "SELECT COALESCE(t.end_reason, ''), t.predecessor_id, t.started_at IS NOT NULL,
+                        t.created_at, COALESCE(t.ended_at, t.updated_at),
+                        (SELECT json_extract(e.data, '$.raw.api_error') FROM events e
+                          WHERE e.turn_id = t.id AND e.event_type LIKE 'result:%'
+                          ORDER BY e.created_at DESC, e.sequence DESC LIMIT 1),
+                        (SELECT json_extract(e.data, '$.raw.api_error_status') FROM events e
+                          WHERE e.turn_id = t.id AND e.event_type LIKE 'result:%'
+                          ORDER BY e.created_at DESC, e.sequence DESC LIMIT 1),
+                        COALESCE(
+                          (SELECT json_extract(e.data, '$.content') FROM events e
+                            WHERE e.turn_id = t.id AND e.event_type LIKE 'result:%'
+                              AND json_extract(e.data, '$.isError')
+                            ORDER BY e.created_at DESC, e.sequence DESC LIMIT 1),
+                          (SELECT r.error_message FROM runs r WHERE r.id = t.run_id))
+                   FROM turns t WHERE t.id = ?1",
+                (id.clone(),),
+                |row| {
+                    Ok((
+                        row.text(0)?,
+                        row.opt_text(1)?,
+                        row.i64(2)? != 0,
+                        row.i64(3)?,
+                        row.i64(4)?,
+                        row.opt_text(5)?,
+                        row.opt_i64(6)?,
+                        row.opt_text(7)?,
+                    ))
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let Some((
+            end_reason,
+            predecessor,
+            started,
+            created_at,
+            ended_at,
+            api_error,
+            status,
+            error,
+        )) = row
+        else {
+            break;
+        };
+        if end_reason == "launch_refused" {
+            next = predecessor;
+            continue;
+        }
+        if !is_cut_end_reason(&end_reason) {
+            break;
+        }
+        chain.push(ChainCut {
+            turn_id: id,
+            end_reason,
+            started,
+            created_at,
+            ended_at,
+            error,
+            unreachable: provider_unreachable(api_error.as_deref(), status),
+            overloaded: provider_overloaded(status),
+        });
+        next = predecessor;
+    }
+    Ok(chain)
+}
+
+/// Whether a provider's terminal error is an outage rather than the job's own
+/// cause. The Claude CLI reports one only after its own retries are spent, as
+/// `api_error = "connection_failed"` (DNS, refused, reset) or a server
+/// status. A 4xx (a bad request, auth, payment, size, a policy refusal) is
+/// never an outage, and a 429 belongs to the quota hold. Codex's fatal turn
+/// error does not record its `codexErrorInfo` on the result event, so a Codex
+/// cut is never classed an outage here.
+pub(crate) fn provider_unreachable(api_error: Option<&str>, status: Option<i64>) -> bool {
+    api_error == Some("connection_failed")
+        || status.is_some_and(|status| (500..=599).contains(&status))
+}
+
+/// Whether a server status says the provider was overloaded rather than
+/// unreachable: held the same way, named differently to the operator.
+pub(crate) fn provider_overloaded(status: Option<i64>) -> bool {
+    matches!(status, Some(503 | 529))
+}
+
+/// Why the episode's chain of cut relaunches is spent, if it is: the
+/// [`CUT_CHAIN_BUDGET`]th relaunch that started was cut again for the job's
+/// own cause. The episode's first cut is not a relaunch, and an outage's cuts
+/// are not charged.
+fn chain_spent_reason(chain: &[ChainCut]) -> Option<String> {
+    let relaunches = chain.len().checked_sub(1)?;
+    let charged: Vec<&ChainCut> = chain[..relaunches]
+        .iter()
+        .filter(|cut| cut.charged())
+        .collect();
+    if charged.len() < CUT_CHAIN_BUDGET {
+        return None;
+    }
+    let cuts: Vec<String> = chain.iter().rev().map(ChainCut::describe).collect();
+    Some(format!(
+        "it was relaunched {} times and each relaunch was cut again: {}",
+        charged.len(),
+        cuts.join("; ")
+    ))
+}
+
+/// An outage that owns a cut while it stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Outage {
+    /// This machine's network route is down: the host-network episode owns
+    /// every launch that needs it, and its route-return promotion is when the
+    /// next pass can attempt.
+    HostOffline { episode_id: String },
+    /// The provider could not be reached while this host could: a resume hold
+    /// re-checks it on the supply clock.
+    ProviderUnreachable {
+        backend: String,
+        account: Option<String>,
+        overloaded: bool,
+    },
+}
+
+impl Outage {
+    fn describe(&self) -> String {
+        match self {
+            Self::HostOffline { episode_id } => format!(
+                "this machine's network route is down (host network episode {episode_id}); \
+                 it resumes when the route returns"
+            ),
+            Self::ProviderUnreachable {
+                backend,
+                overloaded: true,
+                ..
+            } => format!(
+                "its provider ({backend}) is overloaded; it resumes when a re-check gets an \
+                 answer"
+            ),
+            Self::ProviderUnreachable { backend, .. } => format!(
+                "its provider ({backend}) could not be reached; it resumes when a re-check \
+                 gets an answer"
+            ),
+        }
+    }
+}
+
+/// The outage that owns `owed` now, if one does. A route that is down now
+/// holds any cut. A provider that could not be reached holds a cut whose own
+/// error said so, unless a host-network episode overlapped the cut: then the
+/// host was the cause, its route is back, and the relaunch goes ahead
+/// uncharged.
+fn outage_now(
+    orch: &crate::orchestrator::Orchestrator,
+    owed: &OwedResume,
+    chain: &[ChainCut],
+    _now: i64,
+) -> Result<Option<Outage>, String> {
+    if let Some(hold) = orch.host_network.offline_hold() {
+        return Ok(Some(Outage::HostOffline {
+            episode_id: hold.episode_id,
+        }));
+    }
+    let Some(cut) = chain.first().filter(|cut| cut.unreachable) else {
+        return Ok(None);
+    };
+    let db = orch.db.local.clone();
+    let (job_id, started, ended, overloaded) = (
+        owed.job_id.clone(),
+        cut.created_at,
+        cut.ended_at,
+        cut.overloaded,
+    );
+    crate::storage::run_db_blocking(move || async move {
+        use crate::storage::RowExt as _;
+        let host_episode = db
+            .query_opt_i64(
+                "SELECT 1 FROM host_network_episodes
+                  WHERE started_at <= ?2 AND (ended_at IS NULL OR ended_at >= ?1) LIMIT 1",
+                (started, ended),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        if host_episode.is_some() {
+            return Ok(None);
+        }
+        let session = db
+            .query_opt(
+                "SELECT s.backend, s.account_id FROM jobs j
+                   JOIN sessions s ON s.id = j.current_session_id WHERE j.id = ?1",
+                (job_id,),
+                |row| Ok((row.text(0)?, row.opt_text(1)?)),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(
+            session.map(|(backend, account)| Outage::ProviderUnreachable {
+                backend,
+                account,
+                overloaded,
+            }),
+        )
+    })
+}
+
+/// Hold `owed` on a resume hold that re-checks its provider on the supply
+/// clock, the way a refusal for want of supply is held: the hold continues the
+/// job when a re-check or a change to the accounts lets it, and a held job is
+/// never failed.
+fn arm_unreachable_provider_hold(
+    orch: &crate::orchestrator::Orchestrator,
+    owed: &OwedResume,
+    backend: &str,
+    account: Option<&str>,
+    reason: &str,
+    now: i64,
+) -> Result<(), String> {
+    let refused = crate::orchestrator::wakes::SupplyRefusal {
+        job_id: owed.job_id.clone(),
+        kind: crate::orchestrator::wakes::HoldKind::Resume,
+        backend: backend.to_string(),
+        run_id: Some(owed.cut.ledger_run_id.clone()),
+        turn_id: Some(owed.head_turn_id.clone()),
+        refusal: cairn_models::supply::CapacityRefusal {
+            subject: format!(
+                "{}{backend}",
+                crate::orchestrator::wakes::OUTAGE_SUBJECT_PREFIX
+            ),
+            reason: reason.to_string(),
+            retry_at: None,
+            retry_account: None,
+        },
+        now,
+    };
+    let db = orch.db.local.clone();
+    crate::storage::run_db_blocking(move || async move {
+        crate::orchestrator::wakes::arm_supply_hold(&db, refused)
+            .await
+            .map(|_| ())
+    })?;
+    orch.notifier.emit_change("provider_limit_holds");
+    Ok(())
+}
+
+/// How a cut came about, in the words the party told about a give-up reads:
+/// `its provider failed the turn (API Error: ...)`.
+pub(crate) async fn describe_cut(db: &crate::storage::LocalDb, turn_id: &str) -> String {
+    let cut = cut_chain(db, turn_id)
+        .await
+        .ok()
+        .and_then(|chain| chain.into_iter().next());
+    let Some(cut) = cut else {
+        return "its turn was cut off".to_string();
+    };
+    let what = match cut.end_reason.as_str() {
+        "host_restart" if cut.started => "a host restart cut its turn",
+        "host_restart" | "orphaned_pending" => {
+            "a host restart cancelled its queued turn before it started"
+        }
+        "provider_failure" => "its provider failed the turn",
+        "crash" => "its agent process ended without finishing the turn",
+        _ => "its turn was cut off",
+    };
+    match cut.error {
+        Some(error) if is_live_host_cut(&cut.end_reason) => format!("{what} ({error})"),
+        _ => what.to_string(),
     }
 }
 
@@ -1061,7 +1584,7 @@ fn deliver_give_up(
     reason: &str,
     now: i64,
 ) -> Result<(), String> {
-    if crate::orchestrator::lifecycle::tell_restart_resume_given_up(
+    if crate::orchestrator::lifecycle::tell_cut_resume_given_up(
         orch,
         job_id,
         head_turn_id,
@@ -1095,7 +1618,11 @@ fn deliver_untold_give_ups(orch: &crate::orchestrator::Orchestrator, now: i64) {
                    JOIN turns t ON t.id = e.turn_id
                    JOIN jobs j ON j.id = t.job_id
                   WHERE e.event_type = ?1
-                    AND COALESCE(json_extract(e.data, '$.raw.permanent'), 0) = 0
+                    AND (COALESCE(json_extract(e.data, '$.raw.permanent'), 0) = 0
+                         -- A task's spawner is blocked on it whatever refused
+                         -- it. A rollout record (no attempt) tells nobody.
+                         OR (j.parent_job_id IS NOT NULL
+                             AND COALESCE(json_extract(e.data, '$.raw.attempts'), 0) > 0))
                     AND NOT EXISTS (SELECT 1 FROM events told
                                      WHERE told.turn_id = e.turn_id AND told.event_type = ?2)",
                 (RESTART_RESUME_GIVEN_UP_EVENT, RESTART_RESUME_TOLD_EVENT),
@@ -1204,33 +1731,31 @@ fn settle_admitted_resume(
 }
 
 /// The compare-and-set the resume makes under the job's launch lock: the job
-/// is still Pending or Idle, has no active run, and its canonical head turn is
-/// still the one selection saw.
+/// still rests where a cut leaves it ([`OWED_RESTING_SQL`],
+/// [`warm_or_resting`]) and its canonical head turn is still the one selection
+/// saw.
 fn restart_head_still_matches(
     orch: &crate::orchestrator::Orchestrator,
     job_id: &str,
     turn_id: &str,
 ) -> Result<bool, String> {
     use crate::jobs::queries::JOB_HEAD_JOIN_SQL;
+    use crate::storage::RowExt as _;
     let db = orch.db.local.clone();
     let job_id = job_id.to_string();
     let turn_id = turn_id.to_string();
     let sql = format!(
-        "SELECT 1 FROM jobs j {JOB_HEAD_JOIN_SQL}
-         WHERE j.id = ?1
-           AND j.status IN ('pending', 'idle')
-           AND NOT EXISTS (
-               SELECT 1 FROM runs r
-               WHERE r.job_id = j.id AND r.status IN ('starting', 'live')
-           )
-           AND ht.id = ?2"
+        "SELECT j.status, j.current_session_id FROM jobs j {JOB_HEAD_JOIN_SQL}
+         WHERE j.id = ?1 AND {OWED_RESTING_SQL} AND ht.id = ?2"
     );
-    crate::storage::run_db_blocking(move || async move {
-        db.query_opt_i64(&sql, (job_id, turn_id))
-            .await
-            .map(|row| row.is_some())
-            .map_err(|error| error.to_string())
-    })
+    let resting = crate::storage::run_db_blocking(move || async move {
+        db.query_opt(&sql, (job_id, turn_id), |row| {
+            Ok((row.text(0)?, row.opt_text(1)?))
+        })
+        .await
+        .map_err(|error| error.to_string())
+    })?;
+    Ok(resting.is_some_and(|(status, session)| warm_or_resting(orch, &status, session.as_deref())))
 }
 
 /// A job that reads `running` with nothing behind it: its head turn ended
@@ -1372,3 +1897,7 @@ fn settle_stranded_thread_tasks(
 #[cfg(any(test, feature = "test-utils"))]
 #[path = "restart_resume_tests.rs"]
 pub mod restart_resume_tests;
+
+#[cfg(test)]
+#[path = "cut_resume_tests.rs"]
+mod cut_resume_tests;

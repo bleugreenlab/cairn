@@ -915,13 +915,105 @@ fn places(
     }
     let covered = |place: &Place| (place.matched & counted).count_ones();
     out.sort_by(|a, b| {
-        covered(b)
-            .cmp(&covered(a))
-            .then(b.rank.total_cmp(&a.rank))
-            .then(b.created_at.cmp(&a.created_at))
-            .then(a.uri.cmp(&b.uri))
+        coverage_first(
+            (covered(a), a.rank, a.created_at),
+            (covered(b), b.rank, b.created_at),
+        )
+        .then(a.uri.cmp(&b.uri))
     });
     out
+}
+
+/// The ranked read's order between two hits given as (distinctive words held,
+/// relevance, time): more words first, then relevance, then the newer.
+fn coverage_first(a: (u32, f64, i64), b: (u32, f64, i64)) -> std::cmp::Ordering {
+    b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)).then(b.2.cmp(&a.2))
+}
+
+/// One issue a lexical search found: the query words it holds, how many of
+/// the query's distinctive words that is, and the index's relevance, which
+/// orders issues holding as many.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IssueMatch {
+    pub issue_id: String,
+    /// Bit `i` is word `i` of [`IssueMatches::terms`].
+    pub matched: u64,
+    pub covered: u32,
+    pub rank: f64,
+    pub created_at: i64,
+}
+
+/// A lexical search's issues, in the ranked read's order, and the words it
+/// searched for, each with how many documents hold it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct IssueMatches {
+    pub matches: Vec<IssueMatch>,
+    pub terms: QueryTerms,
+}
+
+impl IssueMatches {
+    /// The bits of the words fewer than `share` of the indexed documents hold
+    /// (and some document does). At the ranked read's own share this is its
+    /// distinctive words.
+    pub fn rare_mask(&self, share: f64) -> u64 {
+        let ceiling = share * self.terms.num_docs as f64;
+        self.terms
+            .terms
+            .iter()
+            .enumerate()
+            .filter(|(_, term)| term.doc_freq > 0 && (term.doc_freq as f64) < ceiling)
+            .fold(0, |mask, (bit, _)| mask | 1 << bit)
+    }
+}
+
+/// The issue documents of `project_ids` that a lexical search for `query`
+/// finds, at most `depth` of them, ordered as `q=` orders places. `until`
+/// bounds the documents' time and `exclude_keys` (source keys) leaves
+/// documents out, both inside the index query, before its limit.
+///
+/// This is the index's own work and it is synchronous: an async caller runs it
+/// off its runtime's workers.
+pub fn issue_matches(
+    index: &SearchIndex,
+    query: &str,
+    project_ids: &[String],
+    until: Option<i64>,
+    exclude_keys: Vec<String>,
+    depth: usize,
+) -> Result<IssueMatches, String> {
+    let terms = index
+        .query_terms(query, false)
+        .map_err(|error| format!("Search failed: {error}"))?;
+    let counted = terms.counted_mask();
+    let filters = SearchFilters {
+        content_types: Some(vec![SearchContentType::Issue.to_string()]),
+        until,
+        exclude_keys,
+        limit: Some(depth),
+        ..Default::default()
+    };
+    let hits = index
+        .search_in_projects(query, Some(filters), project_ids)
+        .map_err(|error| format!("Search failed: {error}"))?;
+    let mut matches: Vec<IssueMatch> = hits
+        .into_iter()
+        .filter(|hit| hit.content_type == SearchContentType::Issue)
+        .map(|hit| IssueMatch {
+            covered: (hit.matched & counted).count_ones(),
+            matched: hit.matched,
+            issue_id: hit.id,
+            rank: hit.rank,
+            created_at: hit.created_at,
+        })
+        .collect();
+    matches.sort_by(|a, b| {
+        coverage_first(
+            (a.covered, a.rank, a.created_at),
+            (b.covered, b.rank, b.created_at),
+        )
+        .then(a.issue_id.cmp(&b.issue_id))
+    });
+    Ok(IssueMatches { matches, terms })
 }
 
 /// A fused result as a place. An artifact row is its best-ranked matching

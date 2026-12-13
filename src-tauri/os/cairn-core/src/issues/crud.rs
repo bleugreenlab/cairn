@@ -1148,13 +1148,36 @@ pub async fn resolve(
     resolution: Resolution,
     device_id: &str,
 ) -> Result<ResolveOutcome, CairnError> {
+    resolve_recording(db, clock, id, resolution, None, device_id).await
+}
+
+/// [`resolve`], and when `duplicate_of` names an owner, record in the same
+/// write that the issue closed as its duplicate ([`super::duplicates`]). A
+/// closure the duplicate check refuses writes nothing, and the issue stays as
+/// it was.
+pub(crate) async fn resolve_recording(
+    db: &LocalDb,
+    clock: &dyn Clock,
+    id: &str,
+    resolution: Resolution,
+    duplicate_of: Option<&str>,
+    device_id: &str,
+) -> Result<ResolveOutcome, CairnError> {
     let device_id = device_id.to_string();
     let id = id.to_string();
+    let duplicate_of = duplicate_of.map(str::to_string);
     let now = clock.now();
     db.write(|conn| {
         let id = id.clone();
         let device_id = device_id.clone();
+        let duplicate_of = duplicate_of.clone();
         Box::pin(async move {
+            // The fact is checked against the issue as it stands before the
+            // flip below, in the same write, so it lands with the closure or
+            // neither does.
+            if let Some(owner_id) = duplicate_of.as_deref() {
+                super::duplicates::record_conn(conn, &id, owner_id, now).await?;
+            }
             // Read in the same write as the flip, so the edge is the one this
             // write crossed and not one a concurrent resolution crossed first.
             let mut prior = conn

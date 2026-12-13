@@ -116,6 +116,16 @@ pub const RESUME_GATE_LAUNCH_FAILED: &str = "launch_failed";
 /// anything can serve it. A change to the accounts asks sooner.
 pub const SUPPLY_RECHECK_SECS: i64 = 900;
 
+/// The `subject` prefix of a resume hold a provider outage armed
+/// (`runs::queries` cut-turn resume): `outage:<backend>`. Credentials do not
+/// say whether the provider answers, so such a hold is never released by a
+/// change to the accounts and never asks routing. Its timer is a probe: only
+/// the oldest outage hold of a backend is released when due, so one job per
+/// backend tries again each [`SUPPLY_RECHECK_SECS`], and every outage hold of
+/// that backend is released once any turn on it has completed since the hold
+/// was armed ([`release_answered_outage_holds`]).
+pub const OUTAGE_SUBJECT_PREFIX: &str = "outage:";
+
 impl ProviderLimitHold {
     fn launch_backoff_until(&self) -> Option<i64> {
         let failures: Vec<serde_json::Value> =
@@ -178,6 +188,15 @@ impl ProviderLimitHold {
     /// queue releases it when it admits the execution; it has no clock.
     pub fn is_queue_held(&self) -> bool {
         self.boundary_source == "queue"
+    }
+
+    /// Whether a provider outage armed this hold ([`OUTAGE_SUBJECT_PREFIX`]).
+    pub fn is_provider_outage(&self) -> bool {
+        self.kind == HoldKind::Resume
+            && self
+                .subject
+                .as_deref()
+                .is_some_and(|subject| subject.starts_with(OUTAGE_SUBJECT_PREFIX))
     }
 }
 
@@ -788,7 +807,66 @@ pub async fn recover_held_work(orch: &Orchestrator, now: i64) -> Result<(), Stri
         recover_undriven_resumes(orch, &db, now).await?;
         supersede_orphaned_provider_limit_holds(&db, now).await?;
     }
+    release_answered_outage_holds(orch, now).await;
     Ok(())
+}
+
+/// Release every provider-outage hold whose backend has answered since the
+/// hold was armed: a turn on a session of that backend completed, or yielded
+/// for anything but a provider limit. Returns how many were released.
+pub async fn release_answered_outage_holds(orch: &Orchestrator, now: i64) -> usize {
+    let db = orch.db.local.clone();
+    let holds = match load_active_provider_limit_holds(&db).await {
+        Ok(holds) => holds,
+        Err(error) => {
+            log::error!("Failed to load provider-outage holds: {error}");
+            return 0;
+        }
+    };
+    let mut released = 0;
+    for hold in holds.iter().filter(|hold| hold.is_provider_outage()) {
+        let answered = db
+            .query_opt_i64(
+                "SELECT 1 FROM turns t JOIN sessions s ON s.id = t.session_id
+                  WHERE s.backend = ?1 AND t.created_at >= ?2 - 86400
+                    AND t.ended_at >= ?2
+                    AND (t.state = 'complete'
+                         OR (t.state = 'yielded'
+                             AND COALESCE(t.yield_reason, '') <> 'provider_limit'))
+                  LIMIT 1",
+                params![hold.backend.as_str(), hold.created_at],
+            )
+            .await;
+        match answered {
+            Ok(Some(_)) => match resolve(orch, hold, now, Trigger::ProviderAnswered).await {
+                Ok(true) => released += 1,
+                Ok(false) => {}
+                Err(error) => log::error!("Outage hold {} could not release: {error}", hold.id),
+            },
+            Ok(None) => {}
+            Err(error) => log::error!(
+                "Outage hold {} could not read its provider: {error}",
+                hold.id
+            ),
+        }
+    }
+    released
+}
+
+/// Whether an older active outage hold of the same backend exists: that one
+/// is the backend's probe, and this one waits for it.
+async fn older_outage_hold(db: &LocalDb, hold: &ProviderLimitHold) -> Result<bool, String> {
+    db.query_opt_i64(
+        "SELECT 1 FROM provider_limit_holds
+          WHERE state = 'active' AND kind = 'resume' AND backend = ?1
+            AND subject LIKE 'outage:%' AND id <> ?2
+            AND (created_at < ?3 OR (created_at = ?3 AND id < ?2))
+          LIMIT 1",
+        params![hold.backend.as_str(), hold.id.as_str(), hold.created_at],
+    )
+    .await
+    .map(|row| row.is_some())
+    .map_err(|error| error.to_string())
 }
 
 /// Ask every supply hold not gated on the operator whether the accounts as
@@ -804,11 +882,9 @@ pub async fn release_holds_on_supply_change(orch: &Orchestrator, now: i64) -> us
             log::error!("Failed to retire orphaned provider limit holds: {error}");
         }
         match load_active_provider_limit_holds(&db).await {
-            Ok(loaded) => held.extend(
-                loaded
-                    .into_iter()
-                    .filter(|hold| hold.releasable() && !hold.is_queue_held()),
-            ),
+            Ok(loaded) => held.extend(loaded.into_iter().filter(|hold| {
+                hold.releasable() && !hold.is_queue_held() && !hold.is_provider_outage()
+            })),
             Err(error) => log::error!("Failed to load provider limit holds: {error}"),
         }
     }
@@ -1044,11 +1120,12 @@ pub async fn settle_supply_held_start(
                 };
                 let mut cancelled = conn
                     .query(
-                        "UPDATE turns SET state='cancelled', end_reason='launch_refused', ended_at=?2, updated_at=?2
+                        "UPDATE turns SET state='cancelled', end_reason='launch_refused', failure_reason=?3,
+                                ended_at=?2, updated_at=?2
                          WHERE id=(SELECT current_turn_id FROM jobs WHERE id=?1)
                            AND (state='pending' OR (state='running' AND start_reason='retry'))
                          RETURNING id",
-                        params![job.as_str(), now],
+                        params![job.as_str(), now, error.as_str()],
                     )
                     .await?;
                 let cancelled_turn = match cancelled.next().await? {
@@ -1491,12 +1568,13 @@ async fn restore_after_launch_failure(
         Box::pin(async move {
             let Some(turn_id) = hold.turn_id.clone() else { return Ok(false) };
             let changed = conn.execute(
-                "UPDATE turns SET state='cancelled', end_reason='launch_refused', ended_at=?1, updated_at=?1, predecessor_id=NULL
+                "UPDATE turns SET state='cancelled', end_reason='launch_refused', failure_reason=?6,
+                        ended_at=?1, updated_at=?1, predecessor_id=NULL
                  WHERE id=?2 AND (state='pending' OR (state='cancelled' AND end_reason='launch_refused'))
                    AND id=(SELECT current_turn_id FROM jobs WHERE id=?3)
                    AND EXISTS (SELECT 1 FROM turns WHERE id=?4 AND state='yielded' AND yield_reason='provider_limit')
                    AND EXISTS (SELECT 1 FROM provider_limit_holds WHERE id=?5 AND state='resolved')",
-                params![now, successor.as_str(), hold.job_id.as_str(), turn_id.as_str(), hold.id.as_str()],
+                params![now, successor.as_str(), hold.job_id.as_str(), turn_id.as_str(), hold.id.as_str(), error.as_str()],
             ).await?;
             conn.on_commit(cairn_db::admission_hint::evidence_changed);
             if changed == 0 { return Ok(false) }
@@ -1805,8 +1883,8 @@ async fn restore_resume_claim_inner(
         } else {
             conn.execute(
                 "UPDATE turns SET state='cancelled',end_reason='launch_refused',ended_at=?2,
-                   updated_at=?2,predecessor_id=NULL WHERE id=?1",
-                params![current.as_str(), now],
+                   updated_at=?2,predecessor_id=NULL,failure_reason=?3 WHERE id=?1",
+                params![current.as_str(), now, error],
             )
             .await?;
             let restored = conn.execute(
@@ -2066,6 +2144,8 @@ enum Trigger {
     SupplyChanged,
     /// The run queue admitted the hold's execution.
     Queue,
+    /// A provider-outage hold's backend answered another turn.
+    ProviderAnswered,
 }
 
 impl Trigger {
@@ -2073,6 +2153,7 @@ impl Trigger {
         match self {
             Self::SupplyChanged => "supply_changed",
             Self::Queue => "queue",
+            Self::ProviderAnswered => "provider_answered",
             Self::Timer if hold.retry_not_before.is_some() => "reset",
             Self::Timer => "recheck",
         }
@@ -2119,7 +2200,8 @@ async fn resolve(
     }
     let ready = match trigger {
         Trigger::Timer => hold.due_at(now).is_some(),
-        Trigger::SupplyChanged | Trigger::Queue => hold.releasable(),
+        Trigger::SupplyChanged | Trigger::Queue => hold.releasable() && !hold.is_provider_outage(),
+        Trigger::ProviderAnswered => hold.is_provider_outage() && hold.state == "active",
     };
     if !ready || hold.launch_backoff_until().is_some_and(|at| at > now) {
         return Ok(false);
@@ -2140,7 +2222,14 @@ async fn resolve(
     {
         return Ok(false);
     }
-    if !hold_can_launch(orch, &db, hold, now).await? {
+    if hold.is_provider_outage() {
+        // Routing cannot say whether the provider answers. The timer's probe
+        // is the backend's oldest hold; the rest wait a full interval more.
+        if trigger == Trigger::Timer && older_outage_hold(&db, hold).await? {
+            rearm(&db, hold, None, None, None, now).await?;
+            return Ok(false);
+        }
+    } else if !hold_can_launch(orch, &db, hold, now).await? {
         return Ok(false);
     }
     if queue_job_refusal(orch, &db, &hold.job_id).await?.is_some() {
@@ -2272,6 +2361,10 @@ async fn resolve_supply_hold(
         let note = match trigger {
             Trigger::SupplyChanged => "An account can serve this node again, so it resumes now.",
             Trigger::Queue => "The run queue admits this node again, so it resumes now.",
+            Trigger::ProviderAnswered => "Its provider answers again, so this node resumes now.",
+            Trigger::Timer if hold.is_provider_outage() => {
+                "Cairn is trying this node again to see whether its provider answers."
+            }
             Trigger::Timer if hold.retry_not_before.is_some() => {
                 "The soonest usage reset has passed, so this node resumes now."
             }

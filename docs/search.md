@@ -491,6 +491,76 @@ with the suite and fails if top-3 accuracy falls below its recorded floor. The
 data stays under `bench/` because its queries and addresses belong to a private
 workspace.
 
+## The filing receipt
+
+Most duplicate issues are findable from the filer's own title, but few filers
+search before filing. So every new issue's reply names the earlier issues of its
+project that look like the same work, or work it builds on: the filer can link
+one, or close the new issue as its duplicate. The receipt is advice. The issue
+and any execution it starts already exist when it runs, and nothing it finds
+can refuse, hold or undo them.
+
+The lookup is the ranked read's own lexical lane (`search::resource::issue_matches`),
+not a second matcher. It searches the issue's title against the issues of its
+project filed before it, to depth 20, and leaves out the issue itself and its
+parent. The gate (`issues::filing_receipt::GATE`) then reads what that lane
+already measures: an earlier issue is shown when it holds at least five of the
+query's words that fewer than 5% of documents hold, and at least three quarters
+of those words. An issue the filing cites is skipped, because the filer named
+it on purpose; the gates of the issue's executions count as its text, so an
+issue the filing is held on is cited too. At most three are shown, in rank
+order.
+
+The gate was chosen on `bench/search-ranking/filing-cases.json`: the 71 issues
+closed as duplicates over sixty days, a reproducible sample of other filings
+from the same window, and the main-incident filings as a stress set.
+`filing_receipt::eval` replays them against a snapshot of the index and
+`filing-score.py` turns the replay into rates. On those cases the gate shows
+the earlier issue for 25 of the 71 duplicates and shows anything at all for
+6.9% (weighted) of ordinary filings, 13 of whose 22 were adjudicated as the
+same work or worth seeing. Counting only the ranked read's distinctive words
+found 10 of the 71 at a similar rate, which is why the gate's rarity is wider.
+
+### Bounded, and never queued
+
+A reply waits at most 500 ms for its receipt, and the filings of one write
+call share that one wait. The index call is synchronous, so it runs on a
+blocking worker that holds one of four permits until it exits; when all four
+are held the receipt says it did not look rather than queue behind them. A
+lookup that misses the deadline is abandoned, not awaited. Its outcome is one
+of three: the issues shown, nothing (no fragment at all), or "Possible earlier
+issues were not looked up."
+
+An agent's filing, through the issues collection or as a successor through an
+issue's executions, carries the receipt as text in its reply and as
+`receipt: {outcome, candidates}` in its data. The operator's create dialog asks
+for it once through `record_filing_receipt` after the create and any start, and
+shows the first candidate as a notification; an issue whose lookup is already
+recorded answers nothing, so a later read never shows the hint. Route sinks and
+inference profile generations file issues no one reads a reply from, and take
+no receipt.
+
+Every lookup is recorded in `issue_filing_lookups` (outcome, why it was
+unavailable, the gate that decided, how long it took) with the issues it
+showed in `issue_filing_candidates`, kept 180 days. Joined with duplicate
+closures, these read live precision per gate.
+
+### Closing a duplicate
+
+`write` patch `{status:"closed", duplicate_of:"cairn://p/PROJECT/N"}` closes an
+issue as a duplicate of an earlier one in its project. The owner is recorded in
+`issue_duplicate_resolutions` by the same transaction that closes the issue,
+keyed by the issue's resolution generation, and checked twice: before the
+resolution touches anything, so a refusal leaves the issue open, and again
+inside the transaction. An issue cannot name itself, an issue of another
+project, an issue closed as its own duplicate, or a different owner than the
+one already recorded; the same owner again is a retry. Reopening bumps the
+generation, so the closure stays as history but the issue is no longer a
+duplicate, and a later plain close does not inherit it. Both ends are issue ids,
+so neither can come to name a different issue. An issue's read says "Closed as
+a duplicate of" the issue it duplicates, and lists the issues closed as its
+duplicates.
+
 ## Result shape: transcripts are hotspots
 
 Issues, comments and messages are already places, so each hit is one row. An

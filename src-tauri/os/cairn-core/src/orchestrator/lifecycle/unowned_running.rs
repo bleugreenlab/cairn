@@ -33,10 +33,10 @@
 //! What happens depends on whether the provider behind the job's session is
 //! alive, dead, or unknowable since a time:
 //!
-//! - **Alive**: this host holds the session's process, parked warm. The job is
-//!   continued on it through the ordinary launch funnel as an automatic retry.
-//!   The native conversation is kept, the launch drains whatever is pending for
-//!   the job, and the retry chain bounds the attempts.
+//! - **Alive**: this host holds the session's process, parked warm. The
+//!   cut-turn resume (`runs::queries::resume_owed_restart_turns`) owns the job
+//!   and continues it on that process within its bound, so this module leaves
+//!   it.
 //! - **Busy**: the process is serving something, which owns the transition.
 //! - **Dead**: there is no process and no run claims to be live. The existing
 //!   death policy applies, and this module does nothing.
@@ -46,17 +46,15 @@
 //!
 //! A live run row or an open session alone is never read as liveness.
 //!
-//! ## Bounded and reported once
+//! ## Reported once
 //!
-//! A continuation is an automatic retry, so it shares the capacity retry's chain
-//! and budget rather than multiplying it, and each episode turn can be claimed
-//! once: a successor that never started leaves its predecessor with a successor,
-//! which the claim refuses. When no continuation can be made (the budget is
-//! spent, the one dispatch did not start, or liveness is unknown) the node's
-//! watchers are told with a `child-unowned:` fact whose fingerprint is the
-//! episode turn and the cause, so repeated sweeps and boots wake nobody twice.
-//! Only a child issue's node has watchers to tell. Any other job stays visible
-//! through the operator's agent-failure entry for its turn.
+//! When liveness is unknown the node's watchers are told with a
+//! `child-unowned:` fact whose fingerprint is the episode turn and the cause,
+//! so repeated sweeps and boots wake nobody twice. Only a child issue's node
+//! has watchers to tell. Any other job stays visible through the operator's
+//! agent-failure entry for its turn. The failure write still reads the retry
+//! chain ([`failure_owner_at_write`]): an episode whose automatic
+//! continuations are spent is the operator's at once.
 //!
 //! ## Scope
 //!
@@ -161,8 +159,6 @@ impl Cause {
 pub(crate) enum Decision {
     /// Something owns the job, or it is not this module's shape.
     Leave,
-    /// Continue the job on this warm run.
-    Resume { run_id: String },
     /// Tell the job's watchers why it was not continued.
     Report(Cause),
 }
@@ -182,14 +178,10 @@ pub(crate) fn decide(
         return Decision::Leave;
     }
     match liveness {
-        Liveness::Busy | Liveness::Dead => Decision::Leave,
+        // A warm process is the cut-turn resume's to continue, within its
+        // bound, and it tells the job's party when it gives up.
+        Liveness::Alive { .. } | Liveness::Busy | Liveness::Dead => Decision::Leave,
         Liveness::Unknown { since } => Decision::Report(Cause::LivenessUnknown { since: *since }),
-        Liveness::Alive { run_id } => match episode.spent() {
-            Some(cause) => Decision::Report(cause),
-            None => Decision::Resume {
-                run_id: run_id.clone(),
-            },
-        },
     }
 }
 
@@ -429,80 +421,6 @@ pub(crate) async fn unowned_jobs(
     Ok(unowned)
 }
 
-/// Continue one job on its warm run, as an automatic retry of its episode turn.
-///
-/// The retry claim is the fence: it succeeds only while the episode turn is
-/// still the job's head, nothing is live, and no successor exists, so a
-/// concurrent continuation, a second sweep or a changed session wins cleanly.
-/// A launch that does not take abandons the claimed turn, which the next sweep
-/// reads as a failed dispatch and reports.
-fn resume(orch: &Orchestrator, db: &Arc<LocalDb>, job: &UnownedJob, run_id: &str) -> bool {
-    let short = &job.job_id[..job.job_id.len().min(8)];
-    let retry_turn_id = match crate::execution::jobs::claim_retry_successor_if_head_matches(
-        orch,
-        db.clone(),
-        &job.job_id,
-        &job.session_id,
-        &job.episode.turn_id,
-    ) {
-        Ok(Some(turn_id)) => turn_id,
-        Ok(None) => return false,
-        Err(error) => {
-            log::warn!(
-                "unowned-running: could not reserve a continuation for job {short}: {error}"
-            );
-            return false;
-        }
-    };
-    let attempt = job.episode.retries + 1;
-    if let Err(error) = crate::messages::transcript::insert_system_message_sync(
-        orch,
-        run_id,
-        Some(&job.session_id),
-        Some(&job.episode.turn_id),
-        &format!(
-            "The last turn ended `{}` without finishing, and nothing was going to continue it. \
-             Continuing on the same process ({attempt}/{CONTINUATION_BUDGET}).",
-            job.episode.end_reason
-        ),
-        serde_json::json!({
-            "kind": "unowned_running_continuation",
-            "endReason": job.episode.end_reason,
-            "attempt": attempt,
-            "maxAttempts": CONTINUATION_BUDGET,
-        }),
-    ) {
-        log::warn!("unowned-running: failed to note the continuation for job {short}: {error}");
-    }
-    match crate::execution::jobs::continue_automatic_retry(orch, &job.job_id, &retry_turn_id) {
-        Ok(run) => {
-            log::info!(
-                "unowned-running: dispatched continuation for job {short} after `{}` turn {} \
-                 (run {}, attempt {attempt}/{CONTINUATION_BUDGET}); launch outcome settles on \
-                 the run",
-                job.episode.end_reason,
-                job.episode.turn_id,
-                &run.id[..run.id.len().min(8)],
-            );
-            true
-        }
-        Err(error) => {
-            log::warn!("unowned-running: continuation for job {short} did not launch: {error}");
-            if let Err(cleanup) = crate::execution::jobs::abandon_pending_retry_if_head_matches(
-                db.clone(),
-                &job.job_id,
-                &retry_turn_id,
-            ) {
-                log::warn!(
-                    "unowned-running: failed to release unstarted continuation {retry_turn_id}: \
-                     {cleanup}"
-                );
-            }
-            false
-        }
-    }
-}
-
 /// Tell a child node's watchers why it was not continued, once per episode and
 /// cause. Returns who a wake should rouse.
 async fn tell(db: &LocalDb, job: &UnownedJob, cause: &Cause) -> Result<Vec<String>, String> {
@@ -575,14 +493,13 @@ pub(crate) struct UnownedSweep {
     /// Jobs that read `running` with nothing behind them and that the
     /// re-derivation moved off `running`.
     pub(crate) rederived: Vec<String>,
-    pub(crate) resumed: Vec<String>,
     /// Each reported job, with the watchers its fact roused.
     pub(crate) reported: Vec<(String, Vec<String>)>,
     pub(crate) withdrawn: usize,
 }
 
-/// One pass over `db`: continue what can be continued on a warm process,
-/// report the rest once, and withdraw facts whose node has moved on.
+/// One pass over `db`: report what nothing owns once, and withdraw facts whose
+/// node has moved on.
 pub(crate) fn sweep_unowned_running_in(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -603,11 +520,6 @@ pub(crate) fn sweep_unowned_running_in(
     for job in &found {
         match &job.decision {
             Decision::Leave => {}
-            Decision::Resume { run_id } => {
-                if resume(orch, db, job, run_id) {
-                    sweep.resumed.push(job.job_id.clone());
-                }
-            }
             Decision::Report(cause) => {
                 if let Some(node_uri) = job.child_node_uri.as_deref() {
                     reported_keys.insert(unowned_push_key(node_uri));

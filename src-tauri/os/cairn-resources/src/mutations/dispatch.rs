@@ -75,6 +75,8 @@ mod child_thread_address_tests;
 #[cfg(test)]
 mod child_thread_reporting_tests;
 #[cfg(test)]
+mod filing_receipt_bench_tests;
+#[cfg(test)]
 mod issue_mutation_tests;
 #[cfg(test)]
 mod models_account_tests;
@@ -680,8 +682,13 @@ pub async fn dispatch_resource_change_under_store(
         off_frame(|| metrics::dispatch(orch, request, index, item, dry_run, &resource)).await?
     {
         summary
-    } else if let Some(summary) =
-        off_frame(|| executions::dispatch(orch, request, index, item, dry_run, &resource)).await?
+    } else if let Some(summary) = {
+        let (resource, applied_data) = (&resource, &mut applied_data);
+        off_frame(move || {
+            executions::dispatch(orch, request, index, item, dry_run, resource, applied_data)
+        })
+    }
+    .await?
     {
         summary
     } else if let Some(summary) =

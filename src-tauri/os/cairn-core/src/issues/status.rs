@@ -172,8 +172,26 @@ pub async fn check_resolution(
     orch: &Orchestrator,
     id: &str,
     status: &str,
+    duplicate_of: Option<&str>,
     actor: ResolutionActor,
 ) -> Result<(), ResolutionRefusal> {
+    if let Some(owner_id) = duplicate_of {
+        if status != "closed" {
+            return Err(ResolutionRefusal::Rejected(format!(
+                "duplicate_of closes the issue as a duplicate, so it goes with status \"closed\" (or no status), not \"{status}\"."
+            )));
+        }
+        let db = crud::owning_db_for_issue(&orch.db, id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let (id, owner_id) = (id.to_string(), owner_id.to_string());
+        db.read(move |conn| {
+            Box::pin(async move { super::duplicates::check_conn(conn, &id, &owner_id).await })
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(ResolutionRefusal::Rejected)?;
+    }
     match status {
         // A resolution: keep checking below.
         "merged" | "closed" | "done" => {}
@@ -240,7 +258,19 @@ pub async fn update_status(
     status: &str,
     actor: ResolutionActor,
 ) -> Result<StatusUpdate, ResolutionRefusal> {
-    update_status_under(orch, id, status, actor, None).await
+    update_status_under(orch, id, status, actor, None, None).await
+}
+
+/// Close the issue as a duplicate of `owner_id`, an issue of its own project:
+/// [`update_status`] to `closed`, with the owner recorded by the same write
+/// that closes it ([`super::duplicates`]). Any refusal leaves the issue open.
+pub async fn close_as_duplicate(
+    orch: &Orchestrator,
+    id: &str,
+    owner_id: &str,
+    actor: ResolutionActor,
+) -> Result<StatusUpdate, ResolutionRefusal> {
+    update_status_under(orch, id, "closed", actor, None, Some(owner_id)).await
 }
 
 /// [`update_status`] resolving `id` to a terminal `status` under the issue's
@@ -256,7 +286,7 @@ pub(crate) async fn resolve_status_held(
     if !matches!(status, "merged" | "closed" | "done") {
         return Err(unsettable_status_refusal(status));
     }
-    update_status_under(orch, id, status, actor, Some(guard)).await
+    update_status_under(orch, id, status, actor, Some(guard), None).await
 }
 
 async fn update_status_under(
@@ -265,11 +295,16 @@ async fn update_status_under(
     status: &str,
     actor: ResolutionActor,
     held: Option<&crud::IssueResolutionGuard>,
+    duplicate_of: Option<&str>,
 ) -> Result<StatusUpdate, ResolutionRefusal> {
     let is_terminal_state = matches!(status, "merged" | "closed" | "done");
 
+    let _duplicate_graph = match duplicate_of {
+        Some(_) => Some(super::duplicates::GRAPH.lock().await),
+        None => None,
+    };
     // Every refusal before anything is written comes from here.
-    check_resolution(orch, id, status, actor).await?;
+    check_resolution(orch, id, status, duplicate_of, actor).await?;
 
     // The issue row lives in its owning database — the private DB for a local
     // project, the team replica for a team project (CAIRN-2181). resolve/unresolve
@@ -306,10 +341,29 @@ async fn update_status_under(
                         &owning_db,
                         id,
                         resolution,
+                        duplicate_of,
                         StopFailure::Refuses,
                         response_run.as_deref(),
                         None,
                         guard,
+                    )
+                    .await?
+                }
+                // A duplicate closure records its owner in the transaction
+                // that closes the issue, which runs under the issue's hold.
+                None if duplicate_of.is_some() => {
+                    let guard = crud::lock_resolution(&owning_db, id).await;
+                    let response_run = crate::pr_data::actions::merge_response_run();
+                    resolve_terminal_locked(
+                        orch,
+                        &owning_db,
+                        id,
+                        resolution,
+                        duplicate_of,
+                        StopFailure::Refuses,
+                        response_run.as_deref(),
+                        None,
+                        &guard,
                     )
                     .await?
                 }
@@ -608,6 +662,7 @@ pub(crate) fn resolve_terminal_preserving_run<'a>(
             owning_db,
             issue_id,
             resolution,
+            None,
             on_stop_failure,
             response_run_id,
             None,
@@ -619,12 +674,15 @@ pub(crate) fn resolve_terminal_preserving_run<'a>(
 
 /// The caller may retain this guard through PR-specific cleanup as well. A
 /// generation check without the shared reopen hold cannot protect a census.
+/// `duplicate_of` names the owner a closure records
+/// ([`crud::resolve_recording`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_terminal_locked<'a>(
     orch: &'a Orchestrator,
     owning_db: &'a LocalDb,
     issue_id: &'a str,
     resolution: Resolution,
+    duplicate_of: Option<&'a str>,
     on_stop_failure: StopFailure,
     response_run_id: Option<&'a str>,
     expected_generation: Option<i64>,
@@ -644,6 +702,22 @@ pub(crate) fn resolve_terminal_locked<'a>(
                 .map_err(|error| error.to_string())?;
             if current != Some(expected) {
                 return Ok(SettlementReport::new(resolution));
+            }
+        }
+        // Asked again under the resolution lock, before any work is stopped:
+        // the owner may have been reopened, closed into this issue or deleted
+        // since the preflight. The recording transaction asks once more.
+        if let Some(owner_id) = duplicate_of {
+            let (id, owner) = (issue_id.to_string(), owner_id.to_string());
+            let checked = owning_db
+                .read(move |conn| {
+                    let (id, owner) = (id.clone(), owner.clone());
+                    Box::pin(async move { super::duplicates::check_conn(conn, &id, &owner).await })
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+            if let Err(refusal) = checked {
+                return Err(ResolutionRefusal::Rejected(refusal));
             }
         }
         let issue_uri = owning_db
@@ -747,11 +821,12 @@ pub(crate) fn resolve_terminal_locked<'a>(
         };
         let device_id = orch.anon_device_manager.device_id();
         let resolved = settlement_step(issue_id, "record resolution", || {
-            crud::resolve(
+            crud::resolve_recording(
                 owning_db,
                 &*orch.services.clock,
                 issue_id,
                 resolution,
+                duplicate_of,
                 &device_id,
             )
         })
@@ -1612,6 +1687,140 @@ mod tests {
         .build()
     }
 
+    /// A duplicate closure records its owner with the close, refuses before
+    /// anything is written, and stays true only while that resolution stands.
+    /// Two closures that would make a loop, racing: one is recorded, and the
+    /// other is refused before its issue's live work is touched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn racing_duplicate_closures_refuse_the_loser_before_stopping_its_work() {
+        let orch = orch_with_queued_job().await;
+        let db = orch.db.local.clone();
+        db.execute_script(
+            "INSERT INTO issues(id, project_id, number, title, status, progress, attention, created_at, updated_at)
+              VALUES('issue-2', 'p-1', 2, 'Other', 'active', 'idle', 'none', 1, 1);
+             INSERT INTO jobs(id, project_id, issue_id, node_name, status, created_at, updated_at)
+              VALUES('job-2', 'p-1', 'issue-2', 'reviewer', 'pending', 1, 1);",
+        )
+        .await
+        .unwrap();
+        let (one, two) = tokio::join!(
+            close_as_duplicate(&orch, "issue-1", "issue-2", ResolutionActor::Agent),
+            close_as_duplicate(&orch, "issue-2", "issue-1", ResolutionActor::Agent),
+        );
+        assert!(one.is_ok() != two.is_ok(), "{one:?} {two:?}");
+        let (loser, job) = if one.is_ok() {
+            ("issue-2", "job-2")
+        } else {
+            ("issue-1", "job-queued")
+        };
+        let text = |sql: &'static str, id: &'static str| {
+            let db = db.clone();
+            async move { db.query_opt_text(sql, (id,)).await.unwrap().unwrap() }
+        };
+        assert_eq!(
+            text("SELECT status FROM issues WHERE id = ?1", loser).await,
+            "active"
+        );
+        assert_eq!(
+            text("SELECT status FROM jobs WHERE id = ?1", job).await,
+            "pending",
+            "the refused closure left its issue's work alone"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_closure_is_a_fact_of_the_resolution_that_made_it() {
+        use crate::issues::duplicates::of_issue;
+        let orch = orch_with_queued_job().await;
+        let db = orch.db.local.clone();
+        db.execute_script(
+            "INSERT INTO issues(id, project_id, number, title, status, progress, attention, created_at, updated_at)
+              VALUES('issue-2', 'p-1', 2, 'Owner', 'backlog', 'backlog', 'none', 1, 1),
+                    ('issue-3', 'p-1', 3, 'Other', 'backlog', 'backlog', 'none', 1, 1);
+             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+              VALUES('p-2', 'w', 'Elsewhere', 'else', '/tmp/else', 1, 1);
+             INSERT INTO issues(id, project_id, number, title, status, progress, attention, created_at, updated_at)
+              VALUES('issue-x', 'p-2', 1, 'Foreign', 'backlog', 'backlog', 'none', 1, 1);",
+        )
+        .await
+        .unwrap();
+        let status = |id: &'static str| {
+            let db = db.clone();
+            async move {
+                db.query_opt_text("SELECT status FROM issues WHERE id = ?1", (id,))
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        let recorded = || {
+            let db = db.clone();
+            async move {
+                db.query_opt_i64("SELECT COUNT(*) FROM issue_duplicate_resolutions", ())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+
+        for owner in ["issue-1", "issue-x", "missing"] {
+            close_as_duplicate(&orch, "issue-1", owner, ResolutionActor::Agent)
+                .await
+                .expect_err(owner);
+            assert_eq!(status("issue-1").await, "active", "{owner} left it open");
+        }
+        assert_eq!(recorded().await, 0);
+
+        close_as_duplicate(&orch, "issue-1", "issue-2", ResolutionActor::Agent)
+            .await
+            .unwrap();
+        assert_eq!(status("issue-1").await, "closed");
+        let duplicate = of_issue(&db, "issue-1").await.unwrap();
+        assert_eq!(duplicate.duplicate_of.as_deref(), Some("cairn://p/proj/2"));
+        let owner = of_issue(&db, "issue-2").await.unwrap();
+        assert_eq!(owner.duplicates, vec!["cairn://p/proj/1".to_string()]);
+
+        close_as_duplicate(&orch, "issue-1", "issue-2", ResolutionActor::Agent)
+            .await
+            .expect("the same owner again is a retry");
+        assert_eq!(recorded().await, 1);
+        close_as_duplicate(&orch, "issue-1", "issue-3", ResolutionActor::Agent)
+            .await
+            .expect_err("a different owner");
+        close_as_duplicate(&orch, "issue-2", "issue-1", ResolutionActor::Agent)
+            .await
+            .expect_err("a cycle");
+        assert_eq!(status("issue-2").await, "backlog");
+        // A longer loop: 1 into 2 stands; 2 into 3 is fine; 3 into 1 would
+        // leave no original.
+        close_as_duplicate(&orch, "issue-2", "issue-3", ResolutionActor::Agent)
+            .await
+            .unwrap();
+        close_as_duplicate(&orch, "issue-3", "issue-1", ResolutionActor::Agent)
+            .await
+            .expect_err("a three-issue cycle");
+        assert_eq!(status("issue-3").await, "backlog");
+        update_status(&orch, "issue-2", "backlog", ResolutionActor::Agent)
+            .await
+            .unwrap();
+
+        update_status(&orch, "issue-1", "backlog", ResolutionActor::Agent)
+            .await
+            .unwrap();
+        assert_eq!(of_issue(&db, "issue-1").await.unwrap(), Default::default());
+        assert!(of_issue(&db, "issue-2")
+            .await
+            .unwrap()
+            .duplicates
+            .is_empty());
+        update_status(&orch, "issue-1", "closed", ResolutionActor::Agent)
+            .await
+            .unwrap();
+        assert_eq!(of_issue(&db, "issue-1").await.unwrap().duplicate_of, None);
+        // 1 into 2 and 2 into 3, both reopened since, stay as history.
+        assert_eq!(recorded().await, 2, "reopened closures stay as history");
+    }
+
     #[tokio::test]
     async fn status_resolutions_release_endorsements_without_revival() {
         use crate::issues::crud::endorsement_lifecycle_tests::{assert_released, seed};
@@ -1778,13 +1987,13 @@ mod tests {
         let orch = orch_with_queued_job().await;
 
         for status in ["active", "waiting", "frobnicate"] {
-            check_resolution(&orch, "issue-1", status, ResolutionActor::Agent)
+            check_resolution(&orch, "issue-1", status, None, ResolutionActor::Agent)
                 .await
                 .expect_err("a derived status is not settable");
         }
 
         // Unresolving stays allowed.
-        check_resolution(&orch, "issue-1", "backlog", ResolutionActor::Agent)
+        check_resolution(&orch, "issue-1", "backlog", None, ResolutionActor::Agent)
             .await
             .expect("backlog is settable");
     }
@@ -2077,6 +2286,7 @@ mod tests {
             &db,
             "issue-1",
             Resolution::Merged,
+            None,
             StopFailure::Escalates,
             None,
             Some(0),
@@ -2106,6 +2316,7 @@ mod tests {
             &db,
             "issue-1",
             Resolution::Merged,
+            None,
             StopFailure::Escalates,
             None,
             Some(0),

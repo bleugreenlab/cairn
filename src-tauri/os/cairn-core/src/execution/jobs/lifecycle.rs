@@ -479,7 +479,9 @@ impl Drop for PendingLaunchTurnGuard<'_> {
                         let (turn_id, end_reason) = (turn_id.clone(), end_reason.clone());
                         Box::pin(async move {
                             let changed = conn.execute(
-                                "UPDATE turns SET state = 'cancelled', end_reason = ?1, ended_at = ?2, updated_at = ?2 WHERE id = ?3 AND state = 'running'",
+                                "UPDATE turns SET state = 'cancelled', end_reason = ?1, ended_at = ?2, updated_at = ?2,
+                                        failure_reason = COALESCE(failure_reason, 'its launch failed after the turn was claimed')
+                                  WHERE id = ?3 AND state = 'running'",
                                 cairn_db::turso::params![end_reason.as_str(), now, turn_id.as_str()],
                             )
                             .await?;
@@ -556,7 +558,9 @@ impl Drop for PendingLaunchTurnGuard<'_> {
                                 return Ok(0);
                             }
                             let changed = conn.execute(
-                                "UPDATE turns SET state = 'cancelled', end_reason = 'launch_refused', ended_at = ?1, updated_at = ?1 WHERE id = ?2 AND state IN ('pending', 'running')",
+                                "UPDATE turns SET state = 'cancelled', end_reason = 'launch_refused', ended_at = ?1, updated_at = ?1,
+                                        failure_reason = COALESCE(failure_reason, 'its launch failed before the turn started')
+                                  WHERE id = ?2 AND state IN ('pending', 'running')",
                                 cairn_db::turso::params![now, turn_id.as_str()],
                             )
                             .await?;

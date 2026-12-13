@@ -89,6 +89,7 @@ const COPY: &[&str] = &[
     "image_refs",
     "integrity_sweep_state",
     "issue_endorsement_events",
+    "issue_duplicate_resolutions",
     "issue_endorsements",
     "issue_labels",
     "issue_workspaces",
@@ -338,6 +339,9 @@ const OPERATIONAL: &[&str] = &[
     // A copied criterion would be judged by the preview's scheduler and
     // deliver its verdict to copied threads.
     "issue_criteria",
+    // Filing receipt telemetry: the preview's own filings record their own.
+    "issue_filing_candidates",
+    "issue_filing_lookups",
     "preview_captures",
     "preview_events",
     "previews",

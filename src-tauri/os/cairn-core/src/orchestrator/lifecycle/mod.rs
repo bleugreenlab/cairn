@@ -51,7 +51,7 @@ pub use crate::workflow_host::rearm_failed_resolutions_on_startup;
 pub(crate) use child_stall::{render_stall_push_body, sweep_stalled_children};
 pub use child_unhanded::render_unhanded_push_body;
 pub(crate) use child_unresumed::{
-    render_unresumed_push_body, sweep_unresumed_children, tell_restart_resume_given_up,
+    render_unresumed_push_body, sweep_unresumed_children, tell_cut_resume_given_up,
 };
 #[cfg(test)]
 pub(crate) use common::interrupt_turn;

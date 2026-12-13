@@ -467,7 +467,12 @@ async fn only_the_tenets_append_reports_a_proposed_tenet() {
     assert_eq!(execution["state"], "held", "{execution}");
     assert_eq!(
         created,
-        json!({"projectKey": "prj", "number": 10, "uri": "cairn://p/prj/10"})
+        json!({
+            "projectKey": "prj",
+            "number": 10,
+            "uri": "cairn://p/prj/10",
+            "receipt": {"outcome": "empty", "candidates": []},
+        })
     );
 }
 

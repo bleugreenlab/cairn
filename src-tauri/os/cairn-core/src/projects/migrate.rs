@@ -234,6 +234,11 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     ),
     spec("doc_references", "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)"),
     spec("issue_labels", "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)"),
+    // Both issues of a duplicate closure share the project, so the owner is
+    // already copied.
+    spec("issue_duplicate_resolutions", "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)"),
+    spec("issue_filing_lookups", "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)"),
+    spec("issue_filing_candidates", "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)"),
     spec("issue_workspaces", "issue_id IN (SELECT id FROM issues WHERE project_id = ?1)"),
     spec("executions", "project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1)"),
     spec("delegated_packets", "execution_id IN (SELECT id FROM executions WHERE project_id = ?1 OR issue_id IN (SELECT id FROM issues WHERE project_id = ?1))"),

@@ -11,6 +11,7 @@ use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackReques
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_core::issues::criteria::{self, payload::ParsedSuccess};
+use cairn_core::issues::filing_receipt;
 use cairn_uri::CairnResource;
 
 /// The `success` key (or a spelling with only its meaning) of an issue
@@ -246,8 +247,16 @@ pub(super) async fn dispatch(
                 if let Some(execution) = &outcome.execution {
                     data["execution"] = execution.clone();
                 }
+                let receipt =
+                    filing_receipt::look_up(orch, &outcome.project_key, &outcome.issue_id, &[])
+                        .await;
+                data["receipt"] = receipt.data();
                 *applied_data = Some(data);
                 let mut summary = outcome.summary;
+                if let Some(fragment) = receipt.fragment() {
+                    summary.push('\n');
+                    summary.push_str(&fragment);
+                }
                 if endorse.is_some() {
                     let result =
                         match endorsement_issue(orch, &outcome.project_key, outcome.number).await {
@@ -408,6 +417,30 @@ pub(super) async fn dispatch(
                     Some(status.to_string())
                 }
             };
+            let duplicate_of = parse_duplicate_of(index, item, payload, project, &mut adjustments)?;
+            // `duplicate_of` closes the issue: sent alone it can mean nothing
+            // else, and beside any other resolution it contradicts itself.
+            let status = match (status, duplicate_of) {
+                (None, Some(_)) => {
+                    adjustments.push(cairn_common::adjustment::Adjustment::new(
+                        "payload",
+                        "duplicate_of without status",
+                        "status: \"closed\"",
+                        "duplicate_of closes the issue as a duplicate",
+                    ));
+                    Some("closed".to_string())
+                }
+                (Some(status), Some(_)) if status != "closed" => {
+                    return Err(build_failure(
+                        index,
+                        item,
+                        format!(
+                            "duplicate_of closes the issue as a duplicate, so it goes with status \"closed\" (or no status), not \"{status}\"; nothing was changed"
+                        ),
+                    ));
+                }
+                (status, _) => status,
+            };
             // Re-parenting: absent leaves the parent untouched, null/empty
             // orphans the issue, a string adopts it under that canonical issue
             // or thread URI. Only the URI's shape is decided here; which edge it
@@ -467,6 +500,9 @@ pub(super) async fn dispatch(
                 }
                 if let Some(status) = status.as_deref() {
                     details.push(format!("status={status}"));
+                }
+                if let Some(owner) = duplicate_of {
+                    details.push(format!("duplicate_of={project}/{owner}"));
                 }
                 match &parent {
                     None => {}
@@ -582,6 +618,7 @@ pub(super) async fn dispatch(
                             description_section,
                             labels,
                             status,
+                            duplicate_of,
                             parent,
                             text_edit,
                         },
@@ -715,6 +752,89 @@ async fn endorsement_issue(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("Issue {project}/{number} not found"))
+}
+
+/// The issue number of `project` a patch's `duplicate_of` names (or its
+/// aliases `duplicateOf` and `duplicate`): an issue address, `PROJECT/N`, or a
+/// bare `N` or `#N` read as an issue of this project. An alias or a bare
+/// number is taken as meant and the reply says so; an issue of another
+/// project is refused, since a duplicate names one of its own.
+fn parse_duplicate_of(
+    index: usize,
+    item: &ChangeItem,
+    payload: &serde_json::Value,
+    project: &str,
+    adjustments: &mut Vec<cairn_common::adjustment::Adjustment>,
+) -> ResourceMutationResult<Option<i32>> {
+    let sent: Vec<&str> = ["duplicate_of", "duplicateOf", "duplicate"]
+        .into_iter()
+        .filter(|key| payload.get(key).is_some_and(|value| !value.is_null()))
+        .collect();
+    let key = match sent.as_slice() {
+        [] => return Ok(None),
+        [key] => *key,
+        _ => {
+            return Err(build_failure(
+                index,
+                item,
+                format!(
+                    "the payload has {}, which are the same field; send it once, as duplicate_of",
+                    sent.join(" and ")
+                ),
+            ))
+        }
+    };
+    if key != "duplicate_of" {
+        adjustments.push(cairn_common::adjustment::Adjustment::new(
+            "payload",
+            key,
+            "duplicate_of",
+            "the duplicate-closure key is duplicate_of",
+        ));
+    }
+    let value = &payload[key];
+    let refusal = || {
+        build_failure(
+            index,
+            item,
+            format!(
+                "payload.{key} names the earlier issue this one duplicates: cairn://p/{project}/N, {project}/N, N or #N"
+            ),
+        )
+    };
+    let raw = match value {
+        serde_json::Value::Number(number) => number.to_string(),
+        serde_json::Value::String(text) => text.trim().to_string(),
+        _ => return Err(refusal()),
+    };
+    let (named_project, number) = match raw
+        .strip_prefix("cairn://p/")
+        .unwrap_or(&raw)
+        .split_once('/')
+    {
+        Some((named, number)) => (Some(named.to_string()), number.to_string()),
+        None => (None, raw.trim_start_matches('#').to_string()),
+    };
+    let number: i32 = number.parse().map_err(|_| refusal())?;
+    match named_project {
+        Some(named) if named != project => Err(build_failure(
+            index,
+            item,
+            format!(
+                "payload.{key} names {named}/{number}, an issue of another project; a duplicate names an earlier issue of {project}"
+            ),
+        )),
+        Some(_) => Ok(Some(number)),
+        None => {
+            adjustments.push(cairn_common::adjustment::Adjustment::new(
+                "payload",
+                format!("{key}: {raw}"),
+                format!("cairn://p/{project}/{number}"),
+                "a bare number names an issue of this issue's project",
+            ));
+            Ok(Some(number))
+        }
+    }
 }
 
 fn parse_endorse(

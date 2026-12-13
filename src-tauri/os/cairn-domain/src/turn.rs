@@ -205,6 +205,20 @@ impl TurnEndReason {
             Self::WatchdogRecovery | Self::RunnerOutageRecovery | Self::ProviderInterrupt
         )
     }
+
+    /// A turn whose work was cut off unfinished and which the cut-turn resume
+    /// owes a relaunch: a restart's cut (`HostRestart`, and `OrphanedPending`
+    /// for a runless pending turn), a process that died while its host lived
+    /// (`Crash`), and a provider that failed the turn while its process lived
+    /// on (`ProviderFailure`). That resume is such a job's one relauncher: DAG
+    /// advancement never claims a job whose head, counting back over refused
+    /// launches, is one of these.
+    pub fn is_cut(&self) -> bool {
+        matches!(
+            self,
+            Self::HostRestart | Self::OrphanedPending | Self::Crash | Self::ProviderFailure
+        )
+    }
 }
 
 impl std::fmt::Display for TurnEndReason {

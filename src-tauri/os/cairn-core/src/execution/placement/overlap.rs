@@ -1,5 +1,8 @@
-//! Advisory overlap evidence and claim-gated merge premise checks.
-//! Neither retrieval nor a filing match changes queue authority.
+//! Claim-gated merge premise checks: after a merge, which held or waiting
+//! work it may have changed, judged by stored embeddings and a model. A match
+//! leaves a note and may request reinsertion; it never changes queue authority.
+//! Filings are told about earlier issues by the filing receipt
+//! (`issues::filing_receipt`), not here.
 use super::{
     context::{hash, sanitize},
     jobs, passive,
@@ -18,15 +21,8 @@ use crate::{
 use cairn_db::turso::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, time::Instant};
 
-fn foreground_process() -> &'static str {
-    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    ID.get_or_init(|| uuid::Uuid::new_v4().to_string()).as_str()
-}
 pub const OVERLAP_VERSION: u32 = 2;
 // The labeled-pair calibration in bench/queue-overlap/labels.json used stored
 // description-only vectors mixed with title-plus-description checkpoints.
@@ -159,20 +155,6 @@ pub struct OverlapNote {
     pub result: String,
     pub similarity: f32,
 }
-impl OverlapNote {
-    pub fn line(&self) -> String {
-        format!(
-            "{} {} ({}).",
-            if self.result == "same" {
-                "Possibly the same work as"
-            } else {
-                "Possibly overlaps"
-            },
-            self.uri,
-            self.state
-        )
-    }
-}
 fn sort_notes(notes: &mut [OverlapNote]) {
     notes.sort_by(|a, b| {
         (a.result != "same")
@@ -181,89 +163,14 @@ fn sort_notes(notes: &mut [OverlapNote]) {
             .then(a.uri.cmp(&b.uri))
     });
 }
-pub async fn snapshot(
-    orch: &Orchestrator,
-    execution_id: &str,
-) -> Result<(Vec<OverlapNote>, bool, Option<String>), String> {
-    let row = orch
-        .db
-        .local
-        .query_opt(
-            "SELECT state,payload FROM queue_placement_jobs WHERE id=?1",
-            params![format!("overlap:{execution_id}")],
-            |r| Ok((r.text(0)?, r.text(1)?)),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    let Some((state, payload)) = row else {
-        return Ok((vec![], false, None));
-    };
-    let payload: Value = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
-    let mut notes: Vec<OverlapNote> = Vec::new();
-    // Provider tasks can finish evidence before the scheduling slice manages
-    // to checkpoint its effects. The reply may still tell those known facts.
-    let rows=orch.db.local.query_all("SELECT c.payload FROM queue_comparisons c JOIN queue_placement_jobs j ON j.id=c.job_id AND j.generation=c.generation WHERE j.id=?1 AND c.scorer='overlap' AND c.context_version=json_extract(j.payload,'$.context_version') AND json_extract(c.payload,'$.result') IN ('same','overlapping')",params![format!("overlap:{execution_id}")],|r|r.text(0)).await.map_err(|e|e.to_string())?;
-    let queue = if rows.is_empty() {
-        queue::QueueState::default()
-    } else {
-        queue::read(orch).await?
-    };
-    let subject = execution_subject(orch, execution_id).await?;
-    let db = routing::owning_db_for_project(&orch.db, &subject.owner.project_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    for row in rows {
-        let e: Value = serde_json::from_str(&row).map_err(|e| e.to_string())?;
-        if let (Some(uri), Some(state), Some(result), Some(similarity)) = (
-            e["candidate_uri"].as_str(),
-            e["candidate_state"].as_str(),
-            e["result"].as_str(),
-            e["similarity"].as_f64(),
-        ) {
-            if !above_floor(&e) {
-                continue;
-            }
-            if linked_uri(&db, &subject, uri).await? {
-                continue;
-            }
-            if payload["active_candidates"][uri] != e["candidate_hash"]
-                || payload["subject_hash"] != e["subject_hash"]
-            {
-                continue;
-            }
-            if !notes.iter().any(|n| n.uri == uri) {
-                notes.push(OverlapNote {
-                    uri: uri.into(),
-                    state: match e["candidate_execution_id"].as_str() {
-                        Some(id) => execution_state(orch, &queue, id).await?,
-                        None => state.into(),
-                    },
-                    result: result.into(),
-                    similarity: similarity as f32,
-                });
-            }
-        }
-    }
-    sort_notes(&mut notes);
-    notes.truncate(5);
-    let pending = state != "completed" && state != "cancelled";
-    let reason = pending.then(|| {
-        payload["incomplete_reason"]
-            .as_str()
-            .unwrap_or("deadline")
-            .to_owned()
-    });
-    Ok((notes, pending, reason))
-}
+/// A merged change whose issue may be the premise of queued work.
 #[derive(Clone)]
 struct Subject {
     text: IssueText,
     project_key: String,
     owner: Owner,
-    execution_id: String,
-    membership_id: String,
-    number: i64,
-    comment: Option<String>,
+    /// The note left on each candidate the merge may have changed.
+    comment: String,
 }
 #[derive(Clone)]
 struct Candidate {
@@ -346,120 +253,6 @@ async fn issue_text(db: &LocalDb, id: &str) -> Result<IssueText, String> {
     .map_err(|e| e.to_string())?
     .ok_or_else(|| format!("missing issue {id}"))
 }
-async fn execution_subject(orch: &Orchestrator, id: &str) -> Result<Subject, String> {
-    let db = routing::owning_db_for_execution(&orch.db, id)
-        .await
-        .map_err(|e| e.to_string())?;
-    let (issue,project,key,thread,number) = db.query_opt(
-        "SELECT i.id,i.project_id,p.key,i.parent_thread_id,i.number FROM executions e JOIN issues i ON i.id=e.issue_id JOIN projects p ON p.id=i.project_id WHERE e.id=?1",
-        params![id], |r|Ok((r.text(0)?,r.text(1)?,r.text(2)?,r.opt_text(3)?,r.i64(4)?))
-    ).await.map_err(|e|e.to_string())?.ok_or("missing overlap execution")?;
-    let membership_id = orch
-        .db
-        .local
-        .query_opt(
-            "SELECT membership_id FROM run_queue WHERE execution_id=?1",
-            params![id],
-            |r| r.text(0),
-        )
-        .await
-        .map_err(|e| e.to_string())?
-        .unwrap_or_default();
-    Ok(Subject {
-        text: issue_text(&db, &issue).await?,
-        project_key: key,
-        owner: Owner {
-            project_id: project,
-            thread_id: thread,
-        },
-        execution_id: id.into(),
-        membership_id,
-        number,
-        comment: None,
-    })
-}
-pub async fn enqueue_filing(orch: &Orchestrator, execution_id: &str) -> Result<(), String> {
-    let subject = execution_subject(orch, execution_id).await?;
-    let id = format!("overlap:{execution_id}");
-    let db = routing::owning_db_for_project(&orch.db, &subject.owner.project_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    let (uri, text) = subject_resource(&db, &subject)
-        .await?
-        .ok_or("filing subject issue unavailable")?;
-    orch.enqueue_resource_embed(&uri, text);
-    let now = orch.services.clock.now();
-    // Before this durable insert a crash can lose only an enrichment whose
-    // filing response has not been returned. After it, the sweep owns retries.
-    orch.db.local.execute(
-        "INSERT OR IGNORE INTO queue_placement_jobs(id,project_id,owner_key,kind,execution_id,membership_id,next_attempt_at,created_at,updated_at,payload) VALUES(?1,?2,?3,'overlap',?4,?5,?6,?6,?6,?7)",
-        params![id.as_str(),subject.owner.project_id.as_str(),subject.owner.key(),execution_id,subject.membership_id,now,json!({"cause":"filing","foreground_process":foreground_process(),"incomplete_reason":"subject_vector_pending"}).to_string()]
-    ).await.map_err(|e|e.to_string())?;
-    Ok(())
-}
-pub async fn enrich(
-    orch: &Orchestrator,
-    execution_id: &str,
-    deadline: Deadline,
-) -> Result<(), String> {
-    let Ok(Ok(permit)) = deadline
-        .timeout(jobs::permits().clone().acquire_owned())
-        .await
-    else {
-        return Ok(());
-    };
-    if !wait_for_subject_vector(
-        orch,
-        execution_id,
-        deadline.clone(),
-        || orch.embedder().active(Corpus::Resources),
-        || orch.embedder().ready(),
-    )
-    .await?
-    {
-        return Ok(());
-    }
-    // A filing that stops waiting must not cut the job's own writes off.
-    let (orch, id) = (orch.clone(), format!("overlap:{execution_id}"));
-    cairn_common::task::to_completion(async move {
-        let _permit = permit;
-        jobs::run_job(&orch, &id, deadline).await
-    })
-    .await
-}
-async fn wait_for_subject_vector(
-    orch: &Orchestrator,
-    execution_id: &str,
-    deadline: Deadline,
-    space: impl Fn() -> Option<VectorKey>,
-    ready: impl Fn() -> bool,
-) -> Result<bool, String> {
-    // Only foreground waits for the canonical producer; durable slices just
-    // inspect its persisted row and release with backoff when it is absent.
-    loop {
-        let subject = execution_subject(orch, execution_id).await?;
-        let db = routing::owning_db_for_project(&orch.db, &subject.owner.project_id)
-            .await
-            .map_err(|e| e.to_string())?;
-        let (uri, text) = subject_resource(&db, &subject)
-            .await?
-            .ok_or("filing subject issue authority unavailable")?;
-        if stored_subject_vector(orch, &uri, &text, space().as_ref())
-            .await?
-            .is_some()
-        {
-            return Ok(true);
-        }
-        if !ready()
-            || deadline
-                .timeout(tokio::time::sleep(Duration::from_millis(25)))
-                .await
-                .is_err()
-        {
-            return Ok(false);
-        }
-    }
-}
 pub async fn enqueue_premise(
     orch: &Orchestrator,
     mr_id: &str,
@@ -513,21 +306,7 @@ async fn catch_up(orch: &Orchestrator) -> Result<(), String> {
         Err(format!("premise catch-up: {failures} retryable failures"))
     }
 }
-fn cites(text: &str, project: &str, number: i64) -> bool {
-    [
-        format!("{project}/{number}"),
-        format!("cairn://p/{project}/{number}"),
-    ]
-    .iter()
-    .any(|reference| {
-        text.match_indices(reference).any(|(start, matched)| {
-            let before = text[..start].chars().next_back();
-            let after = text[start + matched.len()..].chars().next();
-            !before.is_some_and(|c| c.is_alphanumeric() || "_-/:.".contains(c))
-                && !after.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-')
-        })
-    })
-}
+use crate::issues::relations::cites;
 async fn linked(db: &LocalDb, subject: &Subject, candidate_id: &str) -> Result<bool, String> {
     // Raw issue text owns linkage, even when the decision subject is a PR body.
     let row = db.query_opt(
@@ -545,31 +324,12 @@ async fn linked(db: &LocalDb, subject: &Subject, candidate_id: &str) -> Result<b
             || cites(&cd, &subject.project_key, sn)
     }))
 }
-async fn linked_uri(db: &LocalDb, subject: &Subject, uri: &str) -> Result<bool, String> {
-    let prefix = format!("cairn://p/{}/", subject.project_key);
-    let Some(number) = uri
-        .strip_prefix(&prefix)
-        .and_then(|n| n.parse::<i64>().ok())
-    else {
-        return Ok(false);
-    };
-    let id = db
-        .query_opt(
-            "SELECT id FROM issues WHERE project_id=?1 AND number=?2",
-            params![subject.owner.project_id.as_str(), number],
-            |r| r.text(0),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    match id {
-        Some(id) => linked(db, subject, &id).await,
-        None => Ok(false),
-    }
-}
+/// The live work a merge may have changed: per issue, an execution that is
+/// held or waiting for a seat (running work is past its premise), and how many
+/// were left out because they are linked to the subject.
 async fn eligible(
     orch: &Orchestrator,
     subject: &Subject,
-    held_only: bool,
 ) -> Result<(Vec<Candidate>, usize), String> {
     let db = routing::owning_db_for_project(&orch.db, &subject.owner.project_id)
         .await
@@ -619,7 +379,7 @@ async fn eligible(
             .map_err(|e| e.to_string())?;
         let selected = executions
             .into_iter()
-            .find(|(execution, _, gated)| !held_only || *gated || !queue.runs(execution));
+            .find(|(execution, _, gated)| *gated || !queue.runs(execution));
         let Some((execution, status, gated)) = selected else {
             continue;
         };
@@ -782,12 +542,7 @@ async fn premise_subject(orch: &Orchestrator, lease: &Lease) -> Result<PremiseSu
             project_id: lease.project_id.clone(),
             thread_id: None,
         },
-        execution_id: String::new(),
-        membership_id: String::new(),
-        number: 0,
-        comment: Some(format!(
-            "Queue placement: premise may have changed: see {reference}"
-        )),
+        comment: format!("Queue placement: premise may have changed: see {reference}"),
     })))
 }
 // The job's writes run to completion: its slice may stop waiting for them, but
@@ -802,7 +557,7 @@ async fn payload_patch(orch: &Orchestrator, lease: &Lease, patch: Value) -> Resu
     }).await.map_err(|e|e.to_string())?;
     Ok(())
 }
-async fn skip(
+pub(super) async fn skip(
     orch: &Orchestrator,
     lease: &Lease,
     reason: &str,
@@ -908,7 +663,7 @@ async fn decide(
         return Ok(e);
     }
     let input = input(&subject.text, &candidate.text);
-    let mut evidence = json!({"cause":if lease.kind=="premise" {"merge"} else {"filing"},
+    let mut evidence = json!({"cause":"merge",
         "rank":rank,"similarity":candidate.similarity,
         "space":{"model":model,"dims":dims},"skipped_below_floor":candidate.similarity<floor,
         "input":input,"distribution":null,"result":"unavailable","model":null,"offer":null,
@@ -985,16 +740,10 @@ async fn decide(
         context.clone(),
     );
     let now = orch.services.clock.now();
-    let execution = if lease.kind == "premise" {
-        candidate.execution_id.clone()
-    } else {
-        subject.execution_id.clone()
-    };
-    let membership = if lease.kind == "premise" {
-        candidate.membership_id.clone()
-    } else {
-        subject.membership_id.clone()
-    };
+    let (execution, membership) = (
+        candidate.execution_id.clone(),
+        candidate.membership_id.clone(),
+    );
     db.write(move |conn| {
         let (l,e,id,a,b,context,execution,membership)=(l.clone(),e.clone(),id_write.clone(),a.clone(),b.clone(),context.clone(),execution.clone(),membership.clone());
         Box::pin(async move {
@@ -1002,9 +751,6 @@ async fn decide(
                 "INSERT INTO queue_comparisons(id,project_id,owner_key,job_id,generation,execution_id,membership_id,issue_a,issue_b,text_hash_a,text_hash_b,context_version,scorer,scorer_version,created_at,payload) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'overlap',1,?13,?14) ON CONFLICT(id) DO UPDATE SET payload=json_patch(queue_comparisons.payload,excluded.payload)",
                 params![id,l.project_id,l.owner_key,l.id.as_str(),l.generation,execution,membership,a.issue_id,b.issue_id,a.text_hash,b.text_hash,context,now,e.to_string()]
             ).await?;
-            if l.kind=="overlap" && (e["result"]=="same" || e["result"]=="overlapping") {
-                conn.execute("UPDATE queue_placement_jobs SET payload=json_set(payload,'$.notes_pending',json('true')) WHERE id=?1",params![l.id]).await?;
-            }
             Ok(())
         })
     }).await.map_err(|e|e.to_string())?;
@@ -1041,12 +787,13 @@ async fn remember(
     };
     let (lease, subject, mut candidate) = (lease.clone(), subject.clone(), candidate.clone());
     let now = orch.services.clock.now();
-    if let Some(comment) = &subject.comment {
+    {
+        let comment = &subject.comment;
         let active=orch.db.local.query_opt("SELECT 1 FROM queue_placement_jobs WHERE id=?1 AND state='leased' AND lease_owner=?2 AND lease_generation=?3 AND generation=?4",params![lease.id.as_str(),lease.holder.as_str(),lease.lease_generation,lease.generation],|r|r.i64(0)).await.map_err(|e|e.to_string())?.is_some();
         if !active {
             return Ok(());
         }
-        let (current, _) = eligible(orch, &subject, true).await?;
+        let (current, _) = eligible(orch, &subject).await?;
         let Some(fresh) = current.iter().find(|c| {
             c.execution_id == candidate.execution_id && c.text.text_hash == candidate.text.text_hash
         }) else {
@@ -1090,14 +837,8 @@ async fn remember(
     // lock can be starved.
     let orch = orch.clone();
     cairn_common::task::to_completion(async move {
-    let boundary = if lease.kind == "premise" {
-        Some(queue::placement_boundary(&orch).await?)
-    } else {
-        None
-    };
-    let seated = boundary
-        .as_ref()
-        .is_some_and(|(_, state)| state.runs(&candidate.execution_id));
+    let (_, boundary) = queue::placement_boundary(&orch).await?;
+    let seated = boundary.runs(&candidate.execution_id);
     orch.db.local.write(move |conn| {
         let (l,s,c,n)=(lease.clone(),subject.clone(),candidate.clone(),note.clone());
         Box::pin(async move {
@@ -1111,14 +852,14 @@ async fn remember(
             let effect=c.text.issue_id.clone();
             let mut notes:Vec<OverlapNote>=serde_json::from_value(payload["overlaps"].clone()).unwrap_or_default();
             if notes.iter().any(|old|old.uri==n.uri) {return Ok(())}
-            if l.kind=="premise" && !effects.contains(&effect) {
+            if !effects.contains(&effect) {
                 let mut movable=conn.query(
                     "SELECT q.membership_id FROM run_queue q WHERE q.execution_id=?1 AND q.membership_id=?2 AND q.owner_key=?3 AND q.parked_at IS NULL AND NOT EXISTS(SELECT 1 FROM queue_position_locks p WHERE p.execution_id=q.execution_id AND p.membership_id=q.membership_id)",
                     params![c.execution_id.as_str(),c.membership_id.as_str(),c.owner.key()]).await?;
                 let can_move=!seated && movable.next().await?.is_some();
                 drop(movable);
                 if can_move {store::request_reinsertion(conn,&c.execution_id,&c.membership_id,"premise").await?;}
-                passive::queue_note(conn,&c.owner,&format!("{}/{}: {}.",s.project_key,c.number,s.comment.as_deref().unwrap_or_default().strip_prefix("Queue placement: ").unwrap_or_default()),now).await?;
+                passive::queue_note(conn,&c.owner,&format!("{}/{}: {}.",s.project_key,c.number,s.comment.strip_prefix("Queue placement: ").unwrap_or_default()),now).await?;
                 effects.push(effect);
             }
             notes.push(n);
@@ -1152,68 +893,27 @@ async fn work_in_space(
     let source = routing::owning_db_for_project(&orch.db, &lease.project_id)
         .await
         .map_err(|e| e.to_string())?;
-    let live = if lease.kind == "premise" {
-        source
-            .query_opt(
-                "SELECT status='merged' FROM merge_requests WHERE id=?1",
-                params![lease
-                    .id
-                    .strip_prefix("premise:")
-                    .ok_or("invalid premise id")?],
-                |r| r.i64(0),
-            )
-            .await
-            .map_err(|e| e.to_string())?
-            .unwrap_or(0)
-            != 0
-    } else {
-        source
-            .query_opt(
-                concat!(
-                    "SELECT CASE WHEN (",
-                    cairn_db::runnable_execution_status_sql!(),
-                    " AND ",
-                    cairn_db::live_execution_sql!(),
-                    ") OR (e.status='held' AND ",
-                    cairn_db::awaiting_release_sql!(),
-                    ") THEN 1 ELSE 0 END FROM executions e WHERE e.id=?1"
-                ),
-                params![lease
-                    .execution_id
-                    .as_deref()
-                    .ok_or("overlap missing execution")?],
-                |r| r.i64(0),
-            )
-            .await
-            .map_err(|e| e.to_string())?
-            .unwrap_or(0)
-            != 0
-    };
+    let live = source
+        .query_opt(
+            "SELECT status='merged' FROM merge_requests WHERE id=?1",
+            params![lease
+                .id
+                .strip_prefix("premise:")
+                .ok_or("invalid premise id")?],
+            |r| r.i64(0),
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        .unwrap_or(0)
+        != 0;
     if !live {
         return skip(orch, lease, "subject_not_live").await;
     }
-    if lease.kind != "premise" && source.query_one("SELECT EXISTS(SELECT 1 FROM executions e JOIN issues i ON i.id=e.issue_id WHERE e.id=?1)",params![lease.execution_id.as_deref().ok_or("overlap missing execution")?],|r|r.i64(0)).await.map_err(|e|e.to_string())? == 0 {
-        return skip(orch, lease, "subject_gone").await;
-    }
-    let subject = if lease.kind == "premise" {
-        match premise_subject(orch, lease).await? {
-            PremiseSubject::Ready(s) => *s,
-            PremiseSubject::Skip(reason) => return skip(orch, lease, reason).await,
-        }
-    } else {
-        execution_subject(
-            orch,
-            lease
-                .execution_id
-                .as_deref()
-                .ok_or("overlap missing execution")?,
-        )
-        .await?
+    let subject = match premise_subject(orch, lease).await? {
+        PremiseSubject::Ready(s) => *s,
+        PremiseSubject::Skip(reason) => return skip(orch, lease, reason).await,
     };
-    if lease.kind == "overlap" {
-        super::filing::record_overlap_measurement_baseline(orch, &subject.execution_id).await?;
-    }
-    let (candidates, linked) = eligible(orch, &subject, lease.kind == "premise").await?;
+    let (candidates, linked) = eligible(orch, &subject).await?;
     let eligible = candidates.len();
     let mut pending_provenance = json!({"subject_hash":subject.text.text_hash,"eligible":eligible,"linked":linked,"vectored":null,"unvectored":null});
     let (model, dims) = space
@@ -1232,14 +932,12 @@ async fn work_in_space(
         return skip(orch, lease, "subject_gone").await;
     };
     let Some(embedded) = stored_subject_vector(orch, &uri, &text, space.as_ref()).await? else {
-        if lease.kind == "premise" {
-            let now = orch.services.clock.now();
-            let since = orch.db.local.query_one("SELECT COALESCE(json_extract(payload,'$.subject_vector_pending_since'),?2) FROM queue_placement_jobs WHERE id=?1",params![lease.id.as_str(),now],|r|r.i64(0)).await.map_err(|e|e.to_string())?;
-            if now.saturating_sub(since) >= 86400 {
-                return skip(orch, lease, "subject_vector_timeout").await;
-            }
-            payload_patch(orch, lease, json!({"subject_vector_pending_since":since})).await?;
+        let now = orch.services.clock.now();
+        let since = orch.db.local.query_one("SELECT COALESCE(json_extract(payload,'$.subject_vector_pending_since'),?2) FROM queue_placement_jobs WHERE id=?1",params![lease.id.as_str(),now],|r|r.i64(0)).await.map_err(|e|e.to_string())?;
+        if now.saturating_sub(since) >= 86400 {
+            return skip(orch, lease, "subject_vector_timeout").await;
         }
+        payload_patch(orch, lease, json!({"subject_vector_pending_since":since})).await?;
         orch.enqueue_resource_embed(&uri, text);
         return defer(
             orch,
@@ -1369,143 +1067,6 @@ async fn work_in_space(
     }
     complete(orch, lease).await?;
     Ok((true, "{}".into(), jobs::Retry::Prompt))
-}
-
-const NOTES_DUE_SQL: &str = "SELECT execution_id FROM queue_placement_jobs WHERE kind='overlap' AND json_extract(payload,'$.notes_pending')=1 AND COALESCE(json_extract(payload,'$.next_notes_attempt_at'),0)<=?1 AND (COALESCE(json_extract(payload,'$.foreground_process'),'')<>?2 OR json_extract(payload,'$.foreground_finished')=1) ORDER BY created_at,id LIMIT 32";
-pub async fn reconcile_notes(orch: &Orchestrator) -> Result<(), String> {
-    let ids = orch
-        .db
-        .local
-        .query_all(
-            NOTES_DUE_SQL,
-            params![orch.services.clock.now(), foreground_process()],
-            |r| r.text(0),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    for id in ids {
-        if let Err(error) = reconcile_filing_notes(orch, &id).await {
-            log::warn!("overlap note {id}: {error}");
-            if let Err(retry)=orch.db.local.execute("UPDATE queue_placement_jobs SET payload=json_set(payload,'$.next_notes_attempt_at',?2) WHERE id=?1",params![format!("overlap:{id}"),orch.services.clock.now()+60]).await {
-                log::warn!("overlap note retry {id}: {retry}");
-            }
-        }
-    }
-    Ok(())
-}
-/// The parent calls this after recording exactly what its filing reply showed.
-/// Startup/sweep also calls it for durable pending findings after a crash.
-pub async fn reconcile_filing_notes(orch: &Orchestrator, execution_id: &str) -> Result<(), String> {
-    let payload: Value = orch
-        .db
-        .local
-        .query_opt(
-            "SELECT payload FROM queue_placement_jobs WHERE id=?1",
-            params![format!("overlap:{execution_id}")],
-            |r| r.text(0),
-        )
-        .await
-        .map_err(|e| e.to_string())?
-        .and_then(|v| serde_json::from_str(&v).ok())
-        .unwrap_or(Value::Null);
-    if payload["foreground_process"] == foreground_process()
-        && payload["foreground_finished"] != true
-    {
-        return Ok(());
-    }
-    let subject = execution_subject(orch, execution_id).await?;
-    let id = format!("overlap:{execution_id}");
-    let now = orch.services.clock.now();
-    let execution_ids=orch.db.local.query_all("SELECT json_extract(payload,'$.candidate_execution_id') FROM queue_comparisons WHERE job_id=?1 AND scorer='overlap' AND json_extract(payload,'$.result') IN ('same','overlapping')",params![id.as_str()],|r|r.opt_text(0)).await.map_err(|e|e.to_string())?;
-    let queue = if execution_ids.is_empty() {
-        queue::QueueState::default()
-    } else {
-        queue::read(orch).await?
-    };
-    let mut states = HashMap::new();
-    for execution in execution_ids.into_iter().flatten() {
-        if !states.contains_key(&execution) {
-            states.insert(
-                execution.clone(),
-                execution_state(orch, &queue, &execution).await?,
-            );
-        }
-    }
-    let db = routing::owning_db_for_project(&orch.db, &subject.owner.project_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    let uris = orch.db.local.query_all("SELECT DISTINCT json_extract(payload,'$.candidate_uri') FROM queue_comparisons WHERE job_id=?1 AND scorer='overlap' AND json_extract(payload,'$.result') IN ('same','overlapping')",params![id.as_str()],|r|r.text(0)).await.map_err(|e|e.to_string())?;
-    let mut linked_uris = std::collections::HashSet::new();
-    for uri in uris {
-        if linked_uri(&db, &subject, &uri).await? {
-            linked_uris.insert(uri);
-        }
-    }
-    orch.db.local.write(move |conn| {
-        let (id,s,states,linked_uris)=(id.clone(),subject.clone(),states.clone(),linked_uris.clone());
-        Box::pin(async move {
-            let mut rows=conn.query("SELECT payload FROM queue_placement_jobs WHERE id=?1",params![id.as_str()]).await?;
-            let Some(row)=rows.next().await? else {return Ok(())};
-            let mut p:Value=serde_json::from_str(&row.text(0)?).unwrap_or(json!({}));
-            drop(rows);
-            if p["foreground_process"]==foreground_process() && p["foreground_finished"]!=true {return Ok(())}
-            let reported:Vec<OverlapNote>=serde_json::from_value(p["reported_overlaps"].clone()).unwrap_or_default();
-            let mut delivered:Vec<String>=serde_json::from_value(p["notified"].clone()).unwrap_or_default();
-            let mut rows=conn.query("SELECT json_set(c.payload,'$.context_version',c.context_version) FROM queue_comparisons c JOIN queue_placement_jobs j ON j.id=c.job_id AND j.generation=c.generation WHERE j.id=?1 AND c.scorer='overlap' AND json_extract(c.payload,'$.result') IN ('same','overlapping')",params![id.as_str()]).await?;
-            let mut findings=Vec::new();
-            while let Some(row)=rows.next().await? {
-                let e:Value=serde_json::from_str(&row.text(0)?).unwrap_or(Value::Null);
-                findings.push(e);
-            }
-            drop(rows);
-            for e in findings {
-                let (Some(uri),Some(result),Some(state))=(e["candidate_uri"].as_str(),e["result"].as_str(),e["candidate_state"].as_str()) else {continue};
-                if linked_uris.contains(uri) || !above_floor(&e) {continue}
-                let state=e["candidate_execution_id"].as_str().and_then(|id|states.get(id)).map(String::as_str).unwrap_or(state);
-                let receipt=hash(&json!((uri,result,&e["candidate_hash"],&e["subject_hash"],&e["context_version"])).to_string());
-                if delivered.contains(&receipt) {continue}
-                if !reported.iter().any(|n|n.uri==uri && n.result==result) {
-                    passive::queue_note(conn,&s.owner,&format!("{}/{}: {} {} ({}).",s.project_key,s.number,if result=="same" {"possibly the same work as"} else {"possibly overlaps"},uri,state),now).await?;
-                }
-                delivered.push(receipt);
-            }
-            p["notified"]=json!(delivered);
-            p["notes_pending"]=json!(false);
-            conn.execute("UPDATE queue_placement_jobs SET payload=?2 WHERE id=?1",params![id,p.to_string()]).await?;
-            Ok(())
-        })
-    }).await.map_err(|e|e.to_string())
-}
-
-async fn execution_state(
-    orch: &Orchestrator,
-    queue: &queue::QueueState,
-    execution_id: &str,
-) -> Result<String, String> {
-    let db = routing::owning_db_for_execution(&orch.db, execution_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    let (status, gated) = db
-        .query_opt(
-            concat!(
-                "SELECT e.status,CASE WHEN ",
-                cairn_db::gated_unreleased_sql!(),
-                " THEN 1 ELSE 0 END FROM executions e WHERE e.id=?1"
-            ),
-            params![execution_id],
-            |r| Ok((r.text(0)?, r.i64(1)? != 0)),
-        )
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or("overlap candidate execution unavailable")?;
-    Ok(if gated {
-        "held".into()
-    } else {
-        queue
-            .item(execution_id)
-            .map(|item| item.state(None))
-            .unwrap_or(status)
-    })
 }
 
 #[cfg(test)]
@@ -1666,13 +1227,6 @@ mod tests {
             dims: Some(2),
         })
     }
-    async fn lease(orch: &Orchestrator) -> Lease {
-        enqueue_filing(orch, "e1").await.unwrap();
-        store::claim(&orch.db.local, "overlap:e1", orch.services.clock.now(), 30)
-            .await
-            .unwrap()
-            .unwrap()
-    }
     fn budget() -> Deadline {
         Deadline::injected(
             Instant::now() + Duration::from_secs(5),
@@ -1698,12 +1252,12 @@ mod tests {
         result
     }
     #[tokio::test]
-    async fn nearest_only_eligible_including_held_and_cross_thread() {
-        let (orch, fake) = fixture().await;
+    async fn premise_selects_nearest_eligible_issues_across_threads() {
+        let (orch, _) = fixture().await;
         let db = &orch.db.local;
         file(db, 1, "running", "p").await;
         for n in 2..=8 {
-            file(db, n, if n == 2 { "held" } else { "running" }, "p").await;
+            file(db, n, "held", "p").await;
             vector(db, n, &[0.8, 0.1 * n as f32]).await;
         }
         for n in 9..=28 {
@@ -1732,8 +1286,17 @@ mod tests {
             .unwrap();
         db.execute_script("INSERT INTO threads(id,project_id,name,created_at,updated_at) VALUES('t','p','other',1,1);
             UPDATE issues SET parent_thread_id='t' WHERE id='i3';").await.unwrap();
-        let subject = execution_subject(&orch, "e1").await.unwrap();
-        let (pool, linked) = eligible(&orch, &subject, false).await.unwrap();
+        let now = orch.services.clock.now();
+        db.execute("INSERT INTO merge_requests(id,job_id,project_id,issue_id,title,body,source_branch,target_branch,status,opened_at,updated_at,merged_at,github_pr_number) VALUES('nearest','owner','p','i1','Issue 1','Description','work','main','merged',1,1,?1,42)",params![now]).await.unwrap();
+        enqueue_premise(&orch, "nearest", "p").await.unwrap();
+        let lease = store::claim(db, "premise:nearest", now, 30)
+            .await
+            .unwrap()
+            .unwrap();
+        let PremiseSubject::Ready(subject) = premise_subject(&orch, &lease).await.unwrap() else {
+            panic!("expected a premise subject");
+        };
+        let (pool, linked) = eligible(&orch, &subject).await.unwrap();
         assert_eq!(linked, 0);
         assert_eq!(pool.len(), 7);
         assert!(pool
@@ -1759,197 +1322,22 @@ mod tests {
             nearest.iter().map(|c| c.number).collect::<Vec<_>>(),
             vec![2, 3, 4, 5, 6]
         );
-        // A citation beyond the scorer's text cap still frees the nearest slot.
         db.execute(
             "UPDATE issues SET description=?1 WHERE id='i1'",
             params![format!("{} p/2 q/3 cairn://p/q/4 p/80", "x".repeat(5000))],
         )
         .await
         .unwrap();
-        let subject = execution_subject(&orch, "e1").await.unwrap();
-        let (pool, linked) = eligible(&orch, &subject, false).await.unwrap();
+        let (pool, linked) = eligible(&orch, &subject).await.unwrap();
         assert_eq!(linked, 1);
         assert_eq!(pool.len(), 6);
-        let vectors = db
-            .query_all(
-                VECTORS_SQL,
-                params![
-                    json!(pool.iter().map(|c| &c.uri).collect::<Vec<_>>()).to_string(),
-                    "stub",
-                    2
-                ],
-                |r| Ok((r.text(0)?, embeddings::vector::from_bytes(&r.blob(1)?))),
-            )
-            .await
-            .unwrap()
-            .into_iter()
-            .collect();
-        assert_eq!(
-            super::nearest(pool, &vectors, &[1., 0.])
-                .iter()
-                .map(|c| c.number)
-                .collect::<Vec<_>>(),
-            vec![3, 4, 5, 6, 7]
-        );
-        vector(db, 1, &[1., 0.]).await;
-        let lease = lease(&orch).await;
-        work_in_space(&orch, &lease, budget(), stub())
-            .await
-            .unwrap();
-        let payload: String = db
-            .query_one(
-                "SELECT payload FROM queue_placement_jobs WHERE id='overlap:e1'",
-                (),
-                |r| r.text(0),
-            )
-            .await
-            .unwrap();
-        let payload: Value = serde_json::from_str(&payload).unwrap();
-        assert_eq!(payload["linked"], 1);
-        assert_eq!(payload["eligible"], 6);
-        assert_eq!(payload["vectored"], 6);
-        assert_eq!(payload["unvectored"], 0);
-        assert_eq!(db.query_one("SELECT COUNT(*) FROM queue_comparisons WHERE job_id='overlap:e1' AND json_extract(payload,'$.candidate_uri')='cairn://p/p/2'",(),|r|r.i64(0)).await.unwrap(),0);
-        // Linkage added after a paid decision suppresses cached reply and notes.
-        db.execute(
-            "UPDATE issues SET title='Follow-up cairn://p/p/3' WHERE id='i1'",
-            (),
-        )
-        .await
-        .unwrap();
-        assert!(!snapshot(&orch, "e1")
-            .await
-            .unwrap()
-            .0
-            .iter()
-            .any(|n| n.uri == "cairn://p/p/3"));
-        db.execute("UPDATE queue_placement_jobs SET payload=json_set(payload,'$.foreground_finished',json('true')) WHERE id='overlap:e1'",()).await.unwrap();
-        reconcile_filing_notes(&orch, "e1").await.unwrap();
-        let notes = db
-            .query_all(
-                "SELECT payload FROM queue_placement_jobs WHERE kind='rescore'",
-                (),
-                |r| r.text(0),
-            )
-            .await
-            .unwrap()
-            .join("\n");
-        assert!(!notes.contains("cairn://p/p/3"), "{notes}");
-        assert!(notes.contains("cairn://p/p/4"), "{notes}");
-        db.execute_script(
-            "UPDATE issues SET title='Issue 1',parent_issue_id='i5' WHERE id='i1';
-            UPDATE issues SET title='Reverse p/1' WHERE id='i3';
-            UPDATE issues SET parent_issue_id='i1' WHERE id='i4';
-            UPDATE issues SET parent_issue_id='i5' WHERE id='i6';
-            UPDATE issues SET parent_thread_id='t' WHERE id IN ('i1','i7');",
-        )
-        .await
-        .unwrap();
-        let subject = execution_subject(&orch, "e1").await.unwrap();
-        let (pool, linked) = eligible(&orch, &subject, false).await.unwrap();
-        assert_eq!(linked, 5);
-        assert_eq!(
-            pool.iter().map(|c| c.number).collect::<Vec<_>>(),
-            vec![7, 8]
-        );
-        assert!(linked_uri(db, &subject, "cairn://p/p/6").await.unwrap());
-        assert!(!linked_uri(db, &subject, "cairn://p/p/7").await.unwrap());
-        assert!(pool
-            .iter()
-            .any(|c| c.number == 7 && c.owner.thread_id == subject.owner.thread_id));
-        // PR body text cannot override the original issue's explicit linkage.
-        let mut merged = subject.clone();
-        merged.text = IssueText::new("i1".into(), "PR title".into(), "Unlinked PR body".into());
-        merged.number = 0;
-        assert!(linked_uri(db, &merged, "cairn://p/p/2").await.unwrap());
-        assert!(linked_uri(db, &merged, "cairn://p/p/3").await.unwrap());
-        // A calibrated space refuses even a cached positive below its floor.
-        let model = "nvidia/Nemotron-3-Embed-8B-BF16";
-        for n in [1, 7, 8] {
-            let mut v = vec![0.0; 4096];
-            if n == 1 {
-                v[0] = 1.0
-            } else {
-                v[0] = 0.55;
-                v[1] = (1.0f32 - 0.55 * 0.55).sqrt()
-            }
-            let text = issue_text(db, &format!("i{n}")).await.unwrap();
-            let text = sanitize(&format!("{}\n{}", text.title, text.description));
-            embeddings::queries::upsert_resource_embedding_for_text_async(
-                db,
-                &format!("cairn://p/p/{n}"),
-                &embeddings::vector::to_bytes(&v),
-                model,
-                4096,
-                &text,
-            )
-            .await
-            .unwrap();
-        }
-        let context = context_version(model, 4096);
-        db.execute("INSERT INTO queue_comparisons(id,project_id,owner_key,job_id,generation,execution_id,membership_id,issue_a,issue_b,text_hash_a,text_hash_b,context_version,scorer,scorer_version,created_at,payload)
-            SELECT 'calibration-cache',project_id,owner_key,job_id,generation,execution_id,membership_id,issue_a,issue_b,text_hash_a,text_hash_b,?1,scorer,scorer_version,created_at,json_set(payload,'$.space.model',?2,'$.space.dims',4096,'$.similarity',0.55)
-            FROM queue_comparisons WHERE job_id='overlap:e1' AND json_extract(payload,'$.candidate_uri')='cairn://p/p/7' LIMIT 1",
-            params![context.as_str(),model]).await.unwrap();
-        let calls = fake.0.load(SeqCst);
-        db.execute("UPDATE queue_placement_jobs SET state='pending',next_attempt_at=0 WHERE id='overlap:e1'",()).await.unwrap();
-        let l = store::claim(db, "overlap:e1", orch.services.clock.now(), 30)
-            .await
-            .unwrap()
-            .unwrap();
-        work_in_space(
-            &orch,
-            &l,
-            budget(),
-            Some(VectorKey {
-                model: model.into(),
-                dims: Some(4096),
-            }),
-        )
-        .await
-        .unwrap();
-        assert_eq!(fake.0.load(SeqCst), calls);
-        let payload: String = db
-            .query_one(
-                "SELECT payload FROM queue_placement_jobs WHERE id='overlap:e1'",
-                (),
-                |r| r.text(0),
-            )
-            .await
-            .unwrap();
-        let payload: Value = serde_json::from_str(&payload).unwrap();
-        assert_eq!(payload["floor"], json!(0.556f32));
-        assert_eq!(payload["effective_floor"], json!(0.556f32));
-        assert_eq!(payload["calibration"], "calibrated");
-        let skips=db.query_all("SELECT payload FROM queue_comparisons WHERE job_id='overlap:e1' AND context_version=?1 AND json_extract(payload,'$.skipped_below_floor')=1",params![context],|r|r.text(0)).await.unwrap();
-        assert_eq!(skips.len(), 2);
-        for skip in skips {
-            let skip: Value = serde_json::from_str(&skip).unwrap();
-            assert_eq!(skip["result"], "different");
-            assert_eq!(skip["reason"], "below_floor");
-            assert_eq!(skip["calibration"], "calibrated");
-            assert_eq!(skip["floor"], json!(0.556f32));
-        }
-        assert!(snapshot(&orch, "e1").await.unwrap().0.is_empty());
-        let before = db
-            .query_all(
-                "SELECT payload FROM queue_placement_jobs WHERE kind='rescore'",
-                (),
-                |r| r.text(0),
-            )
-            .await
-            .unwrap();
-        reconcile_filing_notes(&orch, "e1").await.unwrap();
-        assert_eq!(
-            db.query_all(
-                "SELECT payload FROM queue_placement_jobs WHERE kind='rescore'",
-                (),
-                |r| r.text(0)
-            )
-            .await
-            .unwrap(),
-            before
-        );
+        assert!(!pool.iter().any(|c| c.number == 2));
+    }
+
+    #[tokio::test]
+    async fn premise_queries_seek_their_indexes() {
+        let (orch, _) = fixture().await;
+        let db = &orch.db.local;
         for (sql, index) in [
             (ELIGIBLE_SQL, "idx_executions_status_listing"),
             (HELD_SQL, "idx_executions_status_listing"),
@@ -2009,7 +1397,7 @@ mod tests {
         let plan = db
             .query_all(
                 format!("EXPLAIN QUERY PLAN {}", store::CLAIM_SQL),
-                params!["overlap:e1", "holder", 30, 0],
+                params!["premise:mr", "holder", 30, 0],
                 |r| r.text(3),
             )
             .await
@@ -2021,351 +1409,6 @@ mod tests {
                 "SEARCH queue_placement_jobs USING INDEX sqlite_autoindex_queue_placement_jobs_1"
             ),
             "{plan}"
-        );
-    }
-    #[tokio::test(flavor = "multi_thread")]
-    async fn decisions_provenance_cache_accounting_and_no_queue_effects() {
-        let (orch, fake) = fixture().await;
-        let db = &orch.db.local;
-        for n in 1..=6 {
-            file(db, n, "running", "p").await;
-        }
-        for n in 2..=6 {
-            vector(db, n, if n == 6 { &[-1., 0.] } else { &[1., 0.] }).await;
-        }
-        db.execute("INSERT INTO run_queue(execution_id,issue_id,rank,added_at,project_id,membership_id,owner_key) VALUES('e2','i2',1,1,'p','member',?1)",params![Owner{project_id:"p".into(),thread_id:None}.key()]).await.unwrap();
-        let before = counts(db).await;
-        vector(db, 1, &[1., 0.]).await;
-        let l = lease(&orch).await;
-        assert!(work_in_space(&orch, &l, budget(), stub()).await.unwrap().0);
-        assert_eq!(fake.0.load(SeqCst), 4);
-        let rows=db.query_all("SELECT execution_id,membership_id,payload FROM queue_comparisons WHERE job_id='overlap:e1'",(),|r|Ok((r.text(0)?,r.text(1)?,r.text(2)?))).await.unwrap();
-        assert_eq!(rows.len(), 5);
-        for (execution, membership, payload) in rows {
-            assert_eq!(execution, "e1");
-            assert_eq!(membership, "");
-            let e: Value = serde_json::from_str(&payload).unwrap();
-            assert_eq!(e["floor"], "uncalibrated");
-            assert_eq!(e["effective_floor"], 0.0);
-            assert_eq!(e["calibration"], "uncalibrated");
-            assert_eq!(e["space"], json!({"model":"stub","dims":2}));
-            assert!(e["input"].as_str().unwrap().starts_with(INPUT_PREFIX));
-        }
-        assert_eq!(snapshot(&orch, "e1").await.unwrap().0.len(), 4);
-        assert!(!snapshot(&orch, "e1").await.unwrap().1);
-        let paid = db
-            .query_one(
-                "SELECT decide_calls,input_tokens FROM queue_placement_jobs WHERE id='overlap:e1'",
-                (),
-                |r| Ok((r.i64(0)?, r.i64(1)?)),
-            )
-            .await
-            .unwrap();
-        assert_eq!(paid, (4, 68));
-        let baseline:Value=serde_json::from_str(&db.query_one("SELECT json_extract(payload,'$.measurement_baseline') FROM queue_placement_jobs WHERE id='overlap:e1'",(),|r|r.text(0)).await.unwrap()).unwrap();
-        assert_eq!(baseline["issue_id"], "i1");
-        assert_eq!(baseline["description_hash"], hash("Description"));
-        assert_eq!(baseline["filed_at"], 1);
-        assert!(baseline["recorded_at"].as_i64().is_some());
-        for key in ["parent_issue_id", "parent_job_id", "parent_thread_id"] {
-            assert!(baseline[key].is_null());
-        }
-        // A replay lease must use the canonical-pair cache and cannot subtract
-        // the paid records already folded into the job.
-        db.execute("UPDATE queue_placement_jobs SET state='pending',next_attempt_at=0 WHERE id='overlap:e1'",()).await.unwrap();
-        let replay = store::claim(db, "overlap:e1", orch.services.clock.now(), 30)
-            .await
-            .unwrap()
-            .unwrap();
-        work_in_space(&orch, &replay, budget(), stub())
-            .await
-            .unwrap();
-        assert_eq!(fake.0.load(SeqCst), 4);
-        assert_eq!(
-            db.query_one(
-                "SELECT COUNT(*) FROM queue_comparisons WHERE job_id='overlap:e1'",
-                (),
-                |r| r.i64(0)
-            )
-            .await
-            .unwrap(),
-            5
-        );
-        reconcile_notes(&orch).await.unwrap();
-        assert_eq!(
-            db.query_one(
-                "SELECT COUNT(*) FROM queue_placement_jobs WHERE kind='rescore'",
-                (),
-                |r| r.i64(0)
-            )
-            .await
-            .unwrap(),
-            0
-        );
-        assert_eq!(
-            db.query_one(
-                "SELECT decide_calls,input_tokens FROM queue_placement_jobs WHERE id='overlap:e1'",
-                (),
-                |r| Ok((r.i64(0)?, r.i64(1)?))
-            )
-            .await
-            .unwrap(),
-            paid
-        );
-        assert_eq!(
-            db.query_one(
-                "SELECT rank FROM run_queue WHERE execution_id='e2'",
-                (),
-                |r| r.i64(0)
-            )
-            .await
-            .unwrap(),
-            1
-        );
-        assert_eq!(counts(db).await, before);
-        // A crash after completion, before any reply receipt, still delivers
-        // each unseen fact once when startup reconciles the durable flag.
-        db.execute(
-            "UPDATE queue_placement_jobs SET created_at=0,payload=json_set(payload,'$.foreground_process','previous-process') WHERE id='overlap:e1'",
-            (),
-        )
-        .await
-        .unwrap();
-        // Oldest corrupt authority must neither block this job nor monopolize
-        // the next bounded reconciliation page.
-        db.execute("INSERT INTO queue_placement_jobs(id,project_id,owner_key,kind,execution_id,created_at,updated_at,payload) VALUES('overlap:missing','p','{}','overlap','missing',-1,1,?1)",params![json!({"notes_pending":true,"foreground_process":"previous-process"}).to_string()]).await.unwrap();
-        db.execute("UPDATE executions SET status='paused' WHERE id='e3'", ())
-            .await
-            .unwrap();
-        db.execute("UPDATE queue_placement_jobs SET payload=json_set(payload,'$.active_candidates',json('{}')) WHERE id='overlap:e1'",()).await.unwrap();
-        db.execute("UPDATE queue_comparisons SET payload=json_set(payload,'$.candidate_state','stale') WHERE job_id='overlap:e1'",()).await.unwrap();
-        let expected_state = execution_state(&orch, &queue::read(&orch).await.unwrap(), "e3")
-            .await
-            .unwrap();
-        reconcile_notes(&orch).await.unwrap();
-        reconcile_notes(&orch).await.unwrap();
-        assert!(db.query_one("SELECT json_extract(payload,'$.next_notes_attempt_at') FROM queue_placement_jobs WHERE id='overlap:missing'",(),|r|r.i64(0)).await.unwrap()>orch.services.clock.now());
-        let carrier: Value = serde_json::from_str(
-            &db.query_one(
-                "SELECT payload FROM queue_placement_jobs WHERE kind='rescore'",
-                (),
-                |r| r.text(0),
-            )
-            .await
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(carrier["queue_notes"].as_array().unwrap().len(), 4);
-        assert!(carrier["queue_notes"].as_array().unwrap().iter().any(|n| n
-            .as_str()
-            .unwrap()
-            .contains(&format!("cairn://p/p/3 ({expected_state})"))));
-        assert_eq!(counts(db).await, before);
-        // A later selection can evict old findings from the rendered reply.
-        db.execute("UPDATE queue_placement_jobs SET payload=json_set(payload,'$.active_candidates',json('{}')) WHERE id='overlap:e1'",()).await.unwrap();
-        assert!(snapshot(&orch, "e1").await.unwrap().0.is_empty());
-        db.execute(
-            "UPDATE issues SET description='Edited',parent_issue_id='i2' WHERE id='i1'",
-            (),
-        )
-        .await
-        .unwrap();
-        db.execute("UPDATE queue_placement_jobs SET state='pending',next_attempt_at=0 WHERE id='overlap:e1'",()).await.unwrap();
-        let retry = store::claim(db, "overlap:e1", orch.services.clock.now(), 30)
-            .await
-            .unwrap()
-            .unwrap();
-        work_in_space(&orch, &retry, budget(), None).await.unwrap();
-        let after:Value=serde_json::from_str(&db.query_one("SELECT json_extract(payload,'$.measurement_baseline') FROM queue_placement_jobs WHERE id='overlap:e1'",(),|r|r.text(0)).await.unwrap()).unwrap();
-        assert_eq!(after, baseline);
-        db.execute(
-            "UPDATE issues SET closed_at=2,status='closed' WHERE id='i1'",
-            (),
-        )
-        .await
-        .unwrap();
-        db.execute("UPDATE queue_placement_jobs SET next_attempt_at=0,payload=json_set(payload,'$.notes_pending',json('true'),'$.notified',json('[]')) WHERE id='overlap:e1'",()).await.unwrap();
-        let l = store::claim(db, "overlap:e1", orch.services.clock.now(), 30)
-            .await
-            .unwrap()
-            .unwrap();
-        let embed = stub();
-        work_in_space(&orch, &l, budget(), embed.clone())
-            .await
-            .unwrap();
-        assert_eq!(fake.0.load(SeqCst), 4);
-        assert_eq!(
-            db.query_one(
-                "SELECT state FROM queue_placement_jobs WHERE id='overlap:e1' AND json_extract(payload,'$.skipped')=1 AND json_extract(payload,'$.skip_reason')='subject_not_live'",
-                (),
-                |r| r.text(0)
-            )
-            .await
-            .unwrap(),
-            "completed"
-        );
-        reconcile_notes(&orch).await.unwrap();
-        let notified: String = db.query_one("SELECT json_extract(payload,'$.notified') FROM queue_placement_jobs WHERE id='overlap:e1'",(),|r|r.text(0)).await.unwrap();
-        let mut notified: Vec<String> = serde_json::from_str(&notified).unwrap();
-        // The new parent edge excludes issue 2 even while a skipped job delivers owed notes.
-        let owed = db.query_all("SELECT json_set(payload,'$.context_version',context_version) FROM queue_comparisons WHERE job_id='overlap:e1' AND json_extract(payload,'$.candidate_uri') IN ('cairn://p/p/3','cairn://p/p/4','cairn://p/p/5')",(),|r|r.text(0)).await.unwrap();
-        let mut expected: Vec<String> = owed
-            .into_iter()
-            .map(|encoded| {
-                let e: Value = serde_json::from_str(&encoded).unwrap();
-                hash(
-                    &json!((
-                        &e["candidate_uri"],
-                        &e["result"],
-                        &e["candidate_hash"],
-                        &e["subject_hash"],
-                        &e["context_version"]
-                    ))
-                    .to_string(),
-                )
-            })
-            .collect();
-        assert_eq!(expected.len(), 3);
-        notified.sort();
-        expected.sort();
-        assert_eq!(notified, expected);
-    }
-    #[tokio::test(flavor = "multi_thread")]
-    async fn backoff_resume_scrubs_full_subject_and_counts_missing_vectors() {
-        let (orch, fake) = fixture().await;
-        let db = &orch.db.local;
-        file(db, 1, "held", "p").await;
-        file(db, 2, "held", "p").await;
-        let description = format!(
-            "Authorization: Bearer verysecretcredential\n{}",
-            "x".repeat(5000)
-        );
-        db.execute(
-            "UPDATE issues SET description=?1 WHERE id='i1'",
-            params![description],
-        )
-        .await
-        .unwrap();
-        let l = lease(&orch).await;
-        work_in_space(&orch, &l, budget(), None).await.unwrap();
-        let (state,next,reason)=db.query_one("SELECT state,next_attempt_at,json_extract(payload,'$.incomplete_reason') FROM queue_placement_jobs WHERE id='overlap:e1'",(),|r|Ok((r.text(0)?,r.i64(1)?,r.text(2)?))).await.unwrap();
-        assert_eq!(state, "pending");
-        assert_eq!(reason, "subject_vector_pending");
-        assert!(next >= orch.services.clock.now() + 1799);
-        assert!(snapshot(&orch, "e1").await.unwrap().1);
-        let subject = execution_subject(&orch, "e1").await.unwrap();
-        let (uri, text) = subject_resource(db, &subject).await.unwrap().unwrap();
-        assert!(!text.contains("verysecretcredential"));
-        assert!(text.contains(&"x".repeat(5000)));
-        assert!(text.starts_with("Issue 1\n"));
-        // Canonical producer persists after the placement slice has returned.
-        vector(db, 1, &[1., 0.]).await;
-        let slow = Arc::new(SlowCanonical {
-            entered: tokio::sync::Notify::new(),
-            release: tokio::sync::Semaphore::new(0),
-            calls: std::sync::Mutex::new(Vec::new()),
-        });
-        orch.start_test_embed_worker(slow.clone());
-        assert!(stored_subject_vector(&orch, &uri, &text, stub().as_ref())
-            .await
-            .unwrap()
-            .is_some());
-        assert!(stored_subject_vector(
-            &orch,
-            &uri,
-            &text,
-            Some(&VectorKey {
-                model: "other".into(),
-                dims: Some(2)
-            })
-        )
-        .await
-        .unwrap()
-        .is_none());
-        assert!(stored_subject_vector(
-            &orch,
-            &uri,
-            &text,
-            Some(&VectorKey {
-                model: "stub".into(),
-                dims: Some(3)
-            })
-        )
-        .await
-        .unwrap()
-        .is_none());
-        db.execute(
-            "UPDATE queue_placement_jobs SET state='pending',next_attempt_at=0 WHERE id='overlap:e1'",
-            (),
-        )
-        .await
-        .unwrap();
-        let l = store::claim(db, "overlap:e1", orch.services.clock.now(), 30)
-            .await
-            .unwrap()
-            .unwrap();
-        work_in_space(&orch, &l, budget(), stub()).await.unwrap();
-        let payload: String = db
-            .query_one(
-                "SELECT payload FROM queue_placement_jobs WHERE id='overlap:e1'",
-                (),
-                |r| r.text(0),
-            )
-            .await
-            .unwrap();
-        let payload: Value = serde_json::from_str(&payload).unwrap();
-        assert_eq!(payload["eligible"], 1);
-        assert_eq!(payload["vectored"], 0);
-        assert_eq!(payload["unvectored"], 1);
-        tokio::time::timeout(Duration::from_secs(2), slow.entered.notified())
-            .await
-            .unwrap();
-        assert_eq!(slow.calls.lock().unwrap().len(), 1);
-        assert!(payload.get("incomplete_reason").is_none());
-        assert_eq!(
-            db.query_one(
-                "SELECT state FROM queue_placement_jobs WHERE id='overlap:e1'",
-                (),
-                |r| r.text(0)
-            )
-            .await
-            .unwrap(),
-            "completed"
-        );
-        assert_eq!(payload["floor"], "uncalibrated");
-        assert_eq!(payload["effective_floor"], 0.0);
-        assert_eq!(payload["calibration"], "uncalibrated");
-        let (_, pending, reason) = snapshot(&orch, "e1").await.unwrap();
-        assert!(!pending);
-        assert_eq!(reason, None);
-        assert_eq!(fake.0.load(SeqCst), 0);
-        // An edit invalidates even an otherwise valid current-space row.
-        db.execute(
-            "UPDATE issues SET description='Edited during embedding' WHERE id='i1'",
-            (),
-        )
-        .await
-        .unwrap();
-        let subject = execution_subject(&orch, "e1").await.unwrap();
-        let (_, edited) = subject_resource(db, &subject).await.unwrap().unwrap();
-        assert!(stored_subject_vector(&orch, &uri, &edited, stub().as_ref())
-            .await
-            .unwrap()
-            .is_none());
-        db.execute(
-            "UPDATE queue_placement_jobs SET state='pending',next_attempt_at=0 WHERE id='overlap:e1'",
-            (),
-        )
-        .await
-        .unwrap();
-        let l = store::claim(db, "overlap:e1", orch.services.clock.now(), 30)
-            .await
-            .unwrap()
-            .unwrap();
-        work_in_space(&orch, &l, budget(), stub()).await.unwrap();
-        assert_eq!(
-            snapshot(&orch, "e1").await.unwrap().2.as_deref(),
-            Some("subject_vector_pending")
         );
     }
     struct SlowCanonical {
@@ -2448,7 +1491,7 @@ mod tests {
         panic!("canonical subject vector did not settle");
     }
     #[tokio::test]
-    async fn canonical_twenty_second_subject_survives_slices_for_filing_premise_and_edits() {
+    async fn premise_waits_for_the_current_canonical_subject_vector() {
         let (orch, _) = fixture().await;
         let db = &orch.db.local;
         file(db, 1, "held", "p").await;
@@ -2460,60 +1503,13 @@ mod tests {
             calls: Default::default(),
         });
         orch.start_test_embed_worker(slow.clone());
-        enqueue_filing(&orch, "e1").await.unwrap();
-        slow.entered.notified().await;
-        let reply = super::super::filing::filed(&orch, "e1", "p").await.unwrap();
-        assert!(reply.line().contains("Overlap check pending."));
-        assert_eq!(
-            reply.overlap_pending_reason.as_deref(),
-            Some("subject_vector_pending")
-        );
-        super::super::filing::record_overlap_foreground_finished(
-            &orch,
-            "e1",
-            &reply,
-            orch.services.clock.now(),
-        )
-        .await
-        .unwrap();
-        // Filing uses wall-clock deadlines; pause only for the controlled
-        // producer and its configured foreground-wait contract below.
-        tokio::time::pause();
-        // Exercise the production foreground waiter with configured metadata,
-        // not the fixture orchestrator's unconfigured default offer.
-        let checked = Arc::new(tokio::sync::Notify::new());
-        let (owned, signal) = (orch.clone(), checked.clone());
-        let foreground_started = tokio::time::Instant::now();
-        let filing_deadline: Deadline = (tokio::time::Instant::now()
-            + super::super::filing::BUDGET)
-            .into_std()
-            .into();
-        let foreground = cairn_common::task::spawn(async move {
-            wait_for_subject_vector(
-                &owned,
-                "e1",
-                filing_deadline,
-                || {
-                    signal.notify_one();
-                    stub()
-                },
-                || true,
-            )
-            .await
-        });
-        checked.notified().await;
-        tokio::time::advance(Duration::from_secs(2)).await;
-        tokio::task::yield_now().await;
-        assert!(!foreground.is_finished());
-        tokio::time::advance(Duration::from_secs(1)).await;
-        assert!(!foreground.await.unwrap().unwrap());
-        assert!(foreground_started.elapsed() >= super::super::filing::BUDGET);
-        assert_eq!(slow.calls.lock().unwrap().len(), 1);
         let now = orch.services.clock.now();
         db.execute("INSERT INTO merge_requests(id,job_id,project_id,issue_id,title,body,source_branch,target_branch,status,opened_at,updated_at,merged_at,github_pr_number) VALUES('slow-mr','owner','p','i1','PR decision title','PR decision body','work','main','merged',1,1,?1,42)",params![now]).await.unwrap();
         enqueue_premise(&orch, "slow-mr", "p").await.unwrap();
+        assert!(!retry_in_space(&orch, "premise:slow-mr").await);
+        slow.entered.notified().await;
+        tokio::time::pause();
         for _ in 0..2 {
-            assert!(!retry_in_space(&orch, "overlap:e1").await);
             assert!(!retry_in_space(&orch, "premise:slow-mr").await);
         }
         assert_eq!(
@@ -2523,8 +1519,6 @@ mod tests {
         tokio::time::advance(Duration::from_secs(20)).await;
         slow.release.add_permits(1);
         await_subject_row(&orch, "Issue 1\nDescription").await;
-        assert!(retry_in_space(&orch, "overlap:e1").await);
-        reconcile_filing_notes(&orch, "e1").await.unwrap();
         assert!(retry_in_space(&orch, "premise:slow-mr").await);
         let notes = db
             .query_all(
@@ -2535,10 +1529,6 @@ mod tests {
             .await
             .unwrap()
             .join("\n");
-        assert!(
-            notes.contains("possibly the same work as cairn://p/p/2"),
-            "{notes}"
-        );
         assert!(
             notes.contains("premise may have changed: see PR #42"),
             "{notes}"
@@ -2562,17 +1552,11 @@ mod tests {
         .await
         .unwrap();
         orch.enqueue_resource_embed("cairn://p/p/1", "Issue 1\nNewest edit".into());
-        assert!(!retry_in_space(&orch, "overlap:e1").await);
         assert!(!retry_in_space(&orch, "premise:slow-mr").await);
         tokio::time::advance(Duration::from_secs(20)).await;
         slow.release.add_permits(1);
         slow.entered.notified().await;
-        assert!(!retry_in_space(&orch, "overlap:e1").await);
         assert!(!retry_in_space(&orch, "premise:slow-mr").await);
-        assert_eq!(
-            snapshot(&orch, "e1").await.unwrap().2.as_deref(),
-            Some("subject_vector_pending")
-        );
         assert!(stored_subject_vector(
             &orch,
             "cairn://p/p/1",
@@ -2585,7 +1569,6 @@ mod tests {
         tokio::time::advance(Duration::from_secs(20)).await;
         slow.release.add_permits(1);
         await_subject_row(&orch, "Issue 1\nNewest edit").await;
-        assert!(retry_in_space(&orch, "overlap:e1").await);
         assert!(retry_in_space(&orch, "premise:slow-mr").await);
         assert_eq!(
             slow.calls.lock().unwrap().as_slice(),
@@ -2595,236 +1578,6 @@ mod tests {
                 vec!["Issue 1\nNewest edit".to_owned()],
             ]
         );
-    }
-    #[tokio::test(flavor = "multi_thread")]
-    async fn shared_decision_deadline_resumes_and_delivers_unseen_result() {
-        let (orch, fake) = fixture().await;
-        let db = &orch.db.local;
-        file(db, 1, "held", "p").await;
-        file(db, 2, "held", "p").await;
-        vector(db, 1, &[1., 0.]).await;
-        vector(db, 2, &[1., 0.]).await;
-        let lease = lease(&orch).await;
-        *fake.1.lock().unwrap() = true;
-        let (deadline, trigger) = Deadline::injected(
-            Instant::now() + Duration::from_secs(3),
-            Duration::from_secs(3),
-        );
-        let (owned, l) = (orch.clone(), lease.clone());
-        let task =
-            cairn_common::task::spawn(
-                async move { work_in_space(&owned, &l, deadline, stub()).await },
-            );
-        fake.3.notified().await;
-        trigger.fire();
-        let outcome = task.await.unwrap().unwrap();
-        assert_eq!((outcome.0, outcome.2), (false, jobs::Retry::SliceExpired));
-        // What the worker does with that outcome.
-        store::release(db, &lease, orch.services.clock.now(), 1, &outcome.1)
-            .await
-            .unwrap();
-        let recorded: Vec<String> = db
-            .query_all(
-                "SELECT json_extract(payload,'$.result') FROM queue_comparisons WHERE job_id='overlap:e1'",
-                (),
-                |r| r.text(0),
-            )
-            .await
-            .unwrap();
-        assert!(
-            !recorded.is_empty() && recorded.iter().all(|r| r == "slice_expired"),
-            "a decision cut off by the job's deadline is not provider unavailability: {recorded:?}"
-        );
-        assert!(snapshot(&orch, "e1").await.unwrap().1);
-        let mut reply = super::super::filing::capture(&orch, "e1", "p", None)
-            .await
-            .unwrap();
-        assert_eq!(reply.overlap_pending_reason.as_deref(), Some("deadline"));
-        let recorded_at = orch.services.clock.now();
-        super::super::filing::record_overlap_foreground_finished(&orch, "e1", &reply, recorded_at)
-            .await
-            .unwrap();
-        *fake.1.lock().unwrap() = false;
-        fake.2.notify_all();
-        db.execute("UPDATE queue_placement_jobs SET next_attempt_at=0,payload=json_set(payload,'$.foreground_finished',json('true'),'$.reported_overlaps',json('[]')) WHERE id='overlap:e1'",()).await.unwrap();
-        let lease = store::claim(db, "overlap:e1", orch.services.clock.now(), 30)
-            .await
-            .unwrap()
-            .unwrap();
-        let before = counts(db).await;
-        work_in_space(&orch, &lease, budget(), stub())
-            .await
-            .unwrap();
-        let payload: String = db
-            .query_one(
-                "SELECT payload FROM queue_placement_jobs WHERE id='overlap:e1'",
-                (),
-                |r| r.text(0),
-            )
-            .await
-            .unwrap();
-        let payload: Value = serde_json::from_str(&payload).unwrap();
-        assert!(payload.get("incomplete_reason").is_none());
-        assert_eq!(
-            payload["filing_outcome"],
-            json!({"outcome":"pending","pending":true,"reason":"deadline","recorded_at":recorded_at})
-        );
-        reply.overlap_pending = false;
-        reply.overlap_pending_reason = None;
-        super::super::filing::record_overlap_foreground_finished(
-            &orch,
-            "e1",
-            &reply,
-            recorded_at + 1,
-        )
-        .await
-        .unwrap();
-        let outcome: String = db.query_one("SELECT json_extract(payload,'$.filing_outcome') FROM queue_placement_jobs WHERE id='overlap:e1'",(),|r|r.text(0)).await.unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&outcome).unwrap(),
-            payload["filing_outcome"]
-        );
-        reconcile_filing_notes(&orch, "e1").await.unwrap();
-        reconcile_filing_notes(&orch, "e1").await.unwrap();
-        assert_eq!(db.query_one("SELECT json_array_length(payload,'$.queue_notes') FROM queue_placement_jobs WHERE kind='rescore'",(),|r|r.i64(0)).await.unwrap(),1);
-        assert_eq!(counts(db).await, before);
-
-        // The enqueue outlives a failed foreground capture in this same process.
-        file(db, 3, "held", "p").await;
-        vector(db, 3, &[1., 0.]).await;
-        let failed = super::super::filing::filed_with_capture(&orch,"e3","p",async {
-            tokio::time::timeout(Duration::from_secs(2),async {
-                loop {
-                    if db.query_one("SELECT EXISTS(SELECT 1 FROM queue_placement_jobs WHERE id='overlap:e3')",(),|r|r.i64(0)).await.unwrap()==1 { break; }
-                    tokio::task::yield_now().await;
-                }
-            }).await.unwrap();
-            Err("forced core capture failure after enqueue".into())
-        }).await;
-        assert!(failed.is_none());
-        tokio::time::timeout(Duration::from_secs(2),async {
-            loop {
-                if db.query_one("SELECT COALESCE(json_extract(payload,'$.foreground_finished'),0) FROM queue_placement_jobs WHERE id='overlap:e3'",(),|r|r.i64(0)).await.unwrap()==1 { break; }
-                tokio::task::yield_now().await;
-            }
-        }).await.unwrap();
-        let marker: String = db
-            .query_one(
-                "SELECT payload FROM queue_placement_jobs WHERE id='overlap:e3'",
-                (),
-                |r| r.text(0),
-            )
-            .await
-            .unwrap();
-        let marker: Value = serde_json::from_str(&marker).unwrap();
-        assert_eq!(marker["foreground_process"], foreground_process());
-        assert_eq!(
-            marker["filing_outcome"]["reason"],
-            "filing_snapshot_unavailable"
-        );
-        assert_eq!(marker["filing_outcome"]["pending"], true);
-        assert_eq!(marker["reported_overlaps"], json!([]));
-        let notes_before=db.query_one("SELECT COALESCE(SUM(json_array_length(payload,'$.queue_notes')),0) FROM queue_placement_jobs WHERE kind='rescore'",(),|r|r.i64(0)).await.unwrap();
-        assert!(retry_in_space(&orch, "overlap:e3").await);
-        reconcile_filing_notes(&orch, "e3").await.unwrap();
-        let notes_after=db.query_one("SELECT COALESCE(SUM(json_array_length(payload,'$.queue_notes')),0) FROM queue_placement_jobs WHERE kind='rescore'",(),|r|r.i64(0)).await.unwrap();
-        assert!(
-            notes_after > notes_before,
-            "finding must reach the carrier without a process restart"
-        );
-        assert_eq!(db.query_one("SELECT json_array_length(payload,'$.notified') FROM queue_placement_jobs WHERE id='overlap:e3'",(),|r|r.i64(0)).await.unwrap(),2);
-
-        file(db, 4, "held", "p").await;
-        db.execute_script("CREATE TRIGGER reject_overlap_e4 BEFORE INSERT ON queue_placement_jobs WHEN NEW.kind='overlap' AND NEW.execution_id='e4' BEGIN SELECT RAISE(ABORT,'forced overlap enqueue failure'); END;").await.unwrap();
-        let calls = fake.0.load(SeqCst);
-        let reply = super::super::filing::filed(&orch, "e4", "p")
-            .await
-            .expect("advisory enqueue failure must preserve placement");
-        assert_eq!(reply.line(),format!("It is waiting on its authored after: prerequisites and is not queued until they release (as of {}).",reply.as_of));
-        assert!(reply.forecast.is_none());
-        assert!(reply.overlaps.is_empty());
-        assert!(!reply.overlap_pending);
-        assert!(reply.overlap_pending_reason.is_none());
-        assert_eq!(fake.0.load(SeqCst), calls);
-        assert_eq!(
-            db.query_one(
-                "SELECT COUNT(*) FROM queue_placement_jobs WHERE id='overlap:e4'",
-                (),
-                |r| r.i64(0)
-            )
-            .await
-            .unwrap(),
-            0
-        );
-
-        // Internal launchers do not show their computed filing facts to anyone.
-        let launch_root = tempfile::tempdir().unwrap();
-        let config = launch_root.path().join("config");
-        let project = launch_root.path().join("project");
-        std::fs::create_dir_all(config.join("recipes")).unwrap();
-        std::fs::create_dir_all(config.join("agents")).unwrap();
-        std::fs::create_dir_all(project.join(".cairn/agents")).unwrap();
-        std::fs::write(
-            config.join("recipes/chore.yaml"),
-            include_str!("../../../../../packs/core/recipes/chore.yaml"),
-        )
-        .unwrap();
-        std::fs::write(
-            config.join("agents/build.md"),
-            include_str!("../../../../../packs/core/agents/build.md"),
-        )
-        .unwrap();
-        let mut launcher = orch.clone();
-        launcher.config_dir = config;
-        db.execute(
-            "UPDATE projects SET repo_path=?1 WHERE id='p'",
-            params![project.to_string_lossy().to_string()],
-        )
-        .await
-        .unwrap();
-        db.execute("INSERT INTO issues(id,project_id,number,title,description,status,created_at,updated_at) VALUES('i5','p',5,'Issue 5','Description','active',1,1)",()).await.unwrap();
-        vector(db, 5, &[1., 0.]).await;
-        let notes_before=db.query_one("SELECT COALESCE(SUM(json_array_length(payload,'$.queue_notes')),0) FROM queue_placement_jobs WHERE kind='rescore'",(),|r|r.i64(0)).await.unwrap();
-        let launched = crate::execution::recipe::start_recipe_execution_and_advance_as(
-            &launcher,
-            "e5".into(),
-            "i5",
-            Some("chore"),
-            None,
-            "p",
-            None,
-            crate::models::TriggerType::Manual,
-            crate::execution::recipe::LaunchIntent::NewAttempt,
-        )
-        .await
-        .unwrap();
-        assert_eq!(launched.execution.id, "e5");
-        tokio::time::timeout(Duration::from_secs(2),async {
-            loop {
-                if db.query_one("SELECT COALESCE(json_extract(payload,'$.foreground_finished'),0) FROM queue_placement_jobs WHERE id='overlap:e5'",(),|r|r.i64(0)).await.unwrap()==1 { break; }
-                tokio::task::yield_now().await;
-            }
-        }).await.unwrap();
-        let marker: String = db
-            .query_one(
-                "SELECT payload FROM queue_placement_jobs WHERE id='overlap:e5'",
-                (),
-                |r| r.text(0),
-            )
-            .await
-            .unwrap();
-        let marker: Value = serde_json::from_str(&marker).unwrap();
-        assert_eq!(marker["reported_overlaps"], json!([]));
-        assert_eq!(marker["filing_outcome"]["outcome"], "no_reply");
-        assert!(retry_in_space(&launcher, "overlap:e5").await);
-        reconcile_filing_notes(&launcher, "e5").await.unwrap();
-        let notes_after=db.query_one("SELECT COALESCE(SUM(json_array_length(payload,'$.queue_notes')),0) FROM queue_placement_jobs WHERE kind='rescore'",(),|r|r.i64(0)).await.unwrap();
-        assert!(
-            notes_after > notes_before,
-            "unreported wrapper findings must reach the passive carrier"
-        );
-        assert!(db.query_one("SELECT COUNT(*) FROM queue_comparisons WHERE job_id='overlap:e5' AND json_extract(payload,'$.result')='same'",(),|r|r.i64(0)).await.unwrap()>0);
-        assert_eq!(db.query_one("SELECT json_array_length(payload,'$.reported_overlaps') FROM queue_placement_jobs WHERE id='overlap:e5'",(),|r|r.i64(0)).await.unwrap(),0);
     }
     #[tokio::test(flavor = "multi_thread")]
     async fn premise_catchup_comment_dedupe_and_no_wakes() {

@@ -1637,23 +1637,19 @@ async fn handle_write_attempt(
     }
 
     // Targets are canonical now, and preview/apply have selected the actual
-    // mutating batch. Only filing doors need shared advisory enrichment; ordinary
-    // writes must not carry the write interpreter through another task-local frame.
+    // mutating batch. Only filing doors need the shared batch state (advisory
+    // enrichment, and the one wait every filing receipt in the batch shares);
+    // ordinary writes must not carry the write interpreter through another
+    // task-local frame.
     let filing_batch = payload.changes.iter().any(|item| {
-        if item.mode != ChangeMode::Append {
-            return false;
-        }
-        match cairn_uri::parse_uri(&item.target) {
-            Some(cairn_uri::CairnResource::IssueExecutions { .. }) => true,
-            Some(cairn_uri::CairnResource::ProjectIssues { .. }) => item
-                .payload
-                .as_ref()
-                .and_then(|payload| payload.get("execution"))
-                .is_some_and(|execution| {
-                    execution == &serde_json::Value::Bool(true) || execution.is_object()
-                }),
-            _ => false,
-        }
+        item.mode == ChangeMode::Append
+            && matches!(
+                cairn_uri::parse_uri(&item.target),
+                Some(
+                    cairn_uri::CairnResource::IssueExecutions { .. }
+                        | cairn_uri::CairnResource::ProjectIssues { .. }
+                )
+            )
     });
     let mutation = Box::pin(async move {
         log::info!(

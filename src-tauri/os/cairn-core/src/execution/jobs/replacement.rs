@@ -376,6 +376,7 @@ pub(crate) fn settle_stale_recovery_head(db: &Arc<LocalDb>, job_id: &str) -> Res
                     let cancelled = conn
                         .execute(
                             "UPDATE turns SET state = 'cancelled', end_reason = 'launch_refused',
+                                    failure_reason = 'its correction is no longer the current history',
                                     ended_at = ?2, updated_at = ?2, run_id = NULL
                               WHERE id = ?1 AND state = 'pending'",
                             params![turn_id.as_str(), now],

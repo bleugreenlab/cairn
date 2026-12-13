@@ -12,6 +12,16 @@ use cairn_core::internal::execution::gates::sweep::testing::{count, env, executi
 use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode};
 
 async fn file(env: &Env, number: i32, dry_run: bool) -> Result<String, String> {
+    filed(env, number, dry_run)
+        .await
+        .map(|(summary, _)| summary)
+}
+
+async fn filed(
+    env: &Env,
+    number: i32,
+    dry_run: bool,
+) -> Result<(String, Option<serde_json::Value>), String> {
     let item = ChangeItem {
         target: format!("cairn://p/prj/{number}/executions"),
         mode: ChangeMode::Append,
@@ -27,7 +37,7 @@ async fn file(env: &Env, number: i32, dry_run: bool) -> Result<String, String> {
         dry_run,
     )
     .await
-    .map(|change| change.summary)
+    .map(|change| (change.summary, change.data))
     .map_err(|failure| failure.error)
 }
 
@@ -87,9 +97,22 @@ async fn filing_on_a_merged_or_closed_issue_files_a_successor() {
         for (number, start) in [(310, start), (999, "Issue prj/999 not found")] {
             let (filed, before) = (number == 310, written(&env, number).await);
             for dry_run in [true, false] {
-                let reply = file(&env, number, dry_run).await;
+                let reply = self::filed(&env, number, dry_run).await;
                 assert_eq!(reply.is_ok(), filed, "{number}: {reply:?}");
-                let reply = reply.unwrap_or_else(|error| error);
+                // A filed successor reports itself as an issue filing does,
+                // receipt included; a preview files nothing and reports nothing.
+                let data = reply.as_ref().ok().and_then(|(_, data)| data.clone());
+                if filed && !dry_run {
+                    let data = data.expect("a filed successor reports its data");
+                    assert_eq!(data["uri"], "cairn://p/prj/1000", "{data}");
+                    assert_eq!(data["receipt"]["outcome"], "empty", "{data}");
+                    assert_eq!(data["execution"]["state"], "held", "{data}");
+                } else {
+                    assert_eq!(data, None);
+                }
+                let reply = reply
+                    .map(|(summary, _)| summary)
+                    .unwrap_or_else(|error| error);
                 let successor = match dry_run {
                     true => "Would file successor issue \"Issue 310 (continues prj/310)\"",
                     false => "Adjusted: `target` cairn://p/prj/310/executions \u{2192} cairn://p/prj/1000;",

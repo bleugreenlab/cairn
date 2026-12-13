@@ -305,6 +305,14 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // traffic and are kept 30 days, enough for a week's percentiles, the
     // success windows read from them, and a stored search's useful life.
     evict("search_reads", Eviction::SearchReads).budget(64),
+    // The filing receipt (cairn/9058): a row per filed issue, and at most
+    // three candidates under it, kept 180 days so live precision can be read
+    // over a few months of filings as the gate is tuned.
+    evict("issue_filing_lookups", Eviction::FilingLookups).budget(64),
+    owned("issue_filing_candidates", "issue_filing_lookups").budget(64),
+    // One row per duplicate closure, kept for the life of both issues: the
+    // measure of the receipt reads every one.
+    owned("issue_duplicate_resolutions", "issues").budget(64),
     evict("outbound_calls", Eviction::OutboundCalls).budget(64),
     evict("search_results", Eviction::SearchReads).budget(64),
     keep(
@@ -1051,6 +1059,8 @@ pub(crate) fn metric_history_cutoff_ms(now_s: i64) -> i64 {
 pub const OBJECT_GRANT_EVENT_AGE_S: i64 = 14 * DAY_S;
 /// A search read row is kept for 30 days of `created_at`.
 pub const SEARCH_READ_AGE_S: i64 = 30 * DAY_S;
+/// A filing lookup row is kept for 180 days of `replied_at`.
+pub const FILING_LOOKUP_AGE_S: i64 = 180 * DAY_S;
 /// Egress audit rows are kept for 90 days.
 const OUTBOUND_CALL_AGE_S: i64 = 90 * DAY_S;
 /// An ad-hoc compile identity not run for this long is forgotten: its next
@@ -1201,6 +1211,11 @@ pub(crate) const SEARCH_READ_WALK: &str = "SELECT id FROM search_reads \
 /// `search_id` prefix.
 pub(crate) const SEARCH_RESULT_ROWS: &str =
     "SELECT rowid FROM search_results WHERE search_id = ?1 LIMIT ?2";
+
+/// Filing lookup rows replied before the cutoff, oldest first, read from the
+/// `replied_at` index alone (it carries the rowid).
+pub(crate) const FILING_LOOKUP_WALK: &str = "SELECT rowid FROM issue_filing_lookups \
+     WHERE replied_at < ?1 ORDER BY replied_at LIMIT ?2";
 
 /// Ad-hoc identities' profiles last updated before the cutoff, as a seek on
 /// the primary key's `(identity_version, command_identity)` prefix.
@@ -1375,6 +1390,9 @@ pub enum Eviction {
     /// `search_reads` rows written more than [`SEARCH_READ_AGE_S`] ago, with
     /// their `search_results`.
     SearchReads,
+    /// `issue_filing_lookups` rows replied more than [`FILING_LOOKUP_AGE_S`]
+    /// ago; their candidates go with them by cascade.
+    FilingLookups,
     OutboundCalls,
     /// `run_queue` rows whose execution, in this database, stopped being live
     /// (superseded, withdrawn, or its issue merged or closed) more than an hour
@@ -1432,7 +1450,7 @@ pub enum Eviction {
 impl Eviction {
     /// The initial order before budget-driven rotation. Watchdog evidence gets
     /// the first runtime turn rather than waiting behind payload-heavy journals.
-    pub const ALL: [Eviction; 26] = [
+    pub const ALL: [Eviction; 27] = [
         Eviction::WatchdogLifecycle,
         Eviction::DoneOutbox,
         Eviction::TerminalStreams,
@@ -1448,6 +1466,7 @@ impl Eviction {
         Eviction::OldMetricAlertEvents,
         Eviction::ObjectGrantEvents,
         Eviction::SearchReads,
+        Eviction::FilingLookups,
         Eviction::OutboundCalls,
         Eviction::FinishedRunQueueEntries,
         Eviction::GoneResolutionCleanups,
@@ -1478,6 +1497,7 @@ impl Eviction {
             Eviction::OldMetricAlertEvents => "old_metric_alert_events",
             Eviction::ObjectGrantEvents => "object_grant_events",
             Eviction::SearchReads => "search_reads",
+            Eviction::FilingLookups => "filing_lookups",
             Eviction::OutboundCalls => "outbound_calls",
             Eviction::FinishedRunQueueEntries => "finished_run_queue_entries",
             Eviction::GoneResolutionCleanups => "gone_resolution_cleanups",
@@ -1514,6 +1534,7 @@ impl Eviction {
             Eviction::OldMetricAlertEvents => &["metric_alert_events"],
             Eviction::ObjectGrantEvents => &["object_grant_events"],
             Eviction::SearchReads => &["search_reads", "search_results"],
+            Eviction::FilingLookups => &["issue_filing_lookups"],
             Eviction::OutboundCalls => &["outbound_calls"],
             Eviction::FinishedRunQueueEntries => &["run_queue"],
             Eviction::GoneResolutionCleanups => &["resolution_cleanups"],
@@ -1659,6 +1680,7 @@ impl Eviction {
             }
             Eviction::ObjectGrantEvents => select_old_object_grant_events(db, now).await?,
             Eviction::SearchReads => select_old_search_reads(db, now).await?,
+            Eviction::FilingLookups => select_old_filing_lookups(db, now).await?,
             Eviction::OutboundCalls => select_old_millisecond_rows(
                 db,
                 "outbound_calls",
@@ -2668,6 +2690,22 @@ async fn select_old_search_reads(db: &LocalDb, now: i64) -> DbResult<Selection> 
         })
     })
     .await
+}
+
+/// `now` and `issue_filing_lookups.replied_at` are both seconds.
+async fn select_old_filing_lookups(db: &LocalDb, now: i64) -> DbResult<Selection> {
+    let rowids = db
+        .query_all(
+            FILING_LOOKUP_WALK,
+            (now - FILING_LOOKUP_AGE_S, PAGE_ROWS as i64),
+            |row| row.i64(0),
+        )
+        .await?;
+    Ok(Selection {
+        done: rowids.len() < PAGE_ROWS,
+        deletes: vec![("issue_filing_lookups", rowids)],
+        ..Selection::default()
+    })
 }
 
 /// The retention clock is seconds; the audit stores milliseconds.

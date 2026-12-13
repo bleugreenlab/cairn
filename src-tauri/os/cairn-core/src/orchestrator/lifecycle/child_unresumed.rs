@@ -1,5 +1,6 @@
-//! Who is told when a host restart cut a job's turn and the automatic resume
-//! gave up, and the parent-facing fact for a child issue's node.
+//! Who is told when a job's turn was cut (by a host restart, a process that
+//! died, or a provider that failed it) and the automatic resume gave up, and
+//! the parent-facing fact for a child issue's node.
 //!
 //! ## The failure this names
 //!
@@ -9,11 +10,11 @@
 //! running, and the work sat invisible until someone happened to message the
 //! node twenty-four days later. Its parent coordinator heard nothing.
 //!
-//! The restart resume (`runs::queries::resume_owed_restart_turns`) now owns that
-//! turn as an obligation, retried within a bound and recorded on the turn. What
-//! it leaves open is the obligation it gives up, and
-//! [`tell_restart_resume_given_up`] tells exactly one party about each, chosen
-//! by the job's shape:
+//! The cut-turn resume (`runs::queries::resume_owed_restart_turns`) now owns
+//! that turn as an obligation, retried within a bound and recorded on the turn.
+//! What it leaves open is the obligation it gives up, and
+//! [`tell_cut_resume_given_up`] tells exactly one party about each, chosen by
+//! the job's shape:
 //!
 //! - a child issue's own node: its parent's watchers, through this module's
 //!   `child-unresumed:` fact;
@@ -28,7 +29,7 @@
 //! ## The predicate is durable rows, not the resume's outcome
 //!
 //! The fact stands while the child's latest work turn, not counting refused
-//! launches, is still the one the restart cut, and that turn carries a
+//! launches, is still the cut one, and that turn carries a
 //! non-permanent `system:restart_resume_given_up` event. Both are rows, so the
 //! fact holds across any number of boots, needs nothing in memory to say the
 //! resume has had its chance, and is retired on its own by a later turn.
@@ -83,7 +84,7 @@ use super::child_attention::{tell_child_watchers, wake_recipients, ChildFact};
 
 use cairn_attention::push::CHILD_UNRESUMED_PUSH_PREFIX;
 
-/// The turn the restart cancelled.
+/// The turn that was cut.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Episode {
     pub(crate) turn_id: String,
@@ -96,11 +97,10 @@ pub(crate) struct Episode {
 }
 
 impl Episode {
-    /// The same two end reasons the boot resume keys on, because this fact is that
+    /// The end reasons the cut-turn resume keys on, because this fact is that
     /// resume's report.
-    fn is_restart_cancelled(&self) -> bool {
-        self.end_reason == TurnEndReason::OrphanedPending.to_string()
-            || self.end_reason == TurnEndReason::HostRestart.to_string()
+    fn is_cut(&self) -> bool {
+        crate::runs::queries::is_cut_end_reason(&self.end_reason)
     }
 }
 
@@ -197,7 +197,18 @@ impl UnresumedChild {
     fn turn_sentence(&self, now: i64) -> String {
         let episode = &self.episode;
         let ended = crate::clock::host().age(episode.ended_at, now);
-        if episode.started {
+        if episode.end_reason == TurnEndReason::Crash.to_string() {
+            format!(
+                "Its turn `{}` ended when its agent process died (`{}`, {ended}), so the \
+                 outcome of its last tool call is unknown.",
+                episode.turn_id, episode.end_reason
+            )
+        } else if episode.end_reason == TurnEndReason::ProviderFailure.to_string() {
+            format!(
+                "Its provider failed its turn `{}` (`{}`, {ended}).",
+                episode.turn_id, episode.end_reason
+            )
+        } else if episode.started {
             format!(
                 "Its turn `{}` was interrupted mid-flight by a host restart (`{}`, {ended}), so \
                  the outcome of its last tool call is unknown.",
@@ -214,7 +225,7 @@ impl UnresumedChild {
 
     fn resume_sentence(&self, now: i64) -> String {
         let lead = format!(
-            "Cairn's automatic resume after that restart gave up: {}",
+            "Cairn's automatic resume of that turn gave up: {}",
             self.given_up_reason
         );
         match (self.refusals.count, self.refusals.newest_at) {
@@ -455,8 +466,8 @@ pub(crate) async fn unresumed_children(
 ///
 /// 1. **The job is not over.** Its parent hears about a terminal job through the
 ///    resolution path.
-/// 2. **Its latest work turn is the one the restart cut.**
-/// 3. **The restart resume gave up on that turn**, for a reason that was not
+/// 2. **Its latest work turn is the cut one.**
+/// 3. **The cut-turn resume gave up on that turn**, for a reason that was not
 ///    permanent (its ledger says so), or a resume hold owns it, which is told
 ///    passively as held.
 /// 4. **Nothing is moving it** ([`in_motion`]).
@@ -471,7 +482,7 @@ async fn evaluate(
     let Some(episode) = episode_turn(db, &candidate.job_id).await? else {
         return Ok(None);
     };
-    if !episode.is_restart_cancelled() {
+    if !episode.is_cut() {
         return Ok(None);
     }
     let given_up = crate::runs::queries::resume_ledger(db, &episode.turn_id)
@@ -692,7 +703,7 @@ pub(crate) async fn render_unresumed_push_body(
     }
 }
 
-/// The shape of a job whose restart resume gave up, which names who is told.
+/// The shape of a job whose cut-turn resume gave up, which names who is told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GivenUpShape {
     /// A sub-agent task: its spawner.
@@ -703,12 +714,14 @@ enum GivenUpShape {
     TopLevel,
 }
 
-/// Tell exactly one party that the restart resume of `job_id` gave up for
+/// Tell exactly one party that the cut-turn resume of `job_id` gave up for
 /// `reason`, chosen by the job's shape (see the module docs), on a blocking
-/// thread. `head_turn_id` is the head the give-up saw; a task is parked only
-/// while it still is. `true` when nothing is left to deliver, so the ledger
-/// records the delivery; `false` when it failed and a later pass retries.
-pub(crate) fn tell_restart_resume_given_up(
+/// thread. What cut the turn is read from `turn_id` itself, so the words name
+/// the actual cause. `head_turn_id` is the head the give-up saw; a task is
+/// parked only while it still is. `true` when nothing is left to deliver, so
+/// the ledger records the delivery; `false` when it failed and a later pass
+/// retries.
+pub(crate) fn tell_cut_resume_given_up(
     orch: &Orchestrator,
     job_id: &str,
     head_turn_id: &str,
@@ -720,37 +733,41 @@ pub(crate) fn tell_restart_resume_given_up(
     let shape = crate::storage::run_db_blocking({
         let db = orch.db.local.clone();
         let job_id = job_id.to_string();
+        let turn_id = turn_id.to_string();
         move || async move {
-            db.query_opt(
-                "SELECT j.parent_job_id IS NOT NULL,
-                        COALESCE(i.parent_issue_id IS NOT NULL
-                                 OR i.parent_thread_id IS NOT NULL, 0)
-                   FROM jobs j LEFT JOIN issues i ON i.id = j.issue_id
-                  WHERE j.id = ?1",
-                (job_id,),
-                |row| Ok((row.i64(0)? != 0, row.i64(1)? != 0)),
-            )
-            .await
-            .map_err(|error| error.to_string())
+            let shape = db
+                .query_opt(
+                    "SELECT j.parent_job_id IS NOT NULL,
+                            COALESCE(i.parent_issue_id IS NOT NULL
+                                     OR i.parent_thread_id IS NOT NULL, 0)
+                       FROM jobs j LEFT JOIN issues i ON i.id = j.issue_id
+                      WHERE j.id = ?1",
+                    (job_id,),
+                    |row| Ok((row.i64(0)? != 0, row.i64(1)? != 0)),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            let cut = crate::runs::queries::describe_cut(&db, &turn_id).await;
+            Ok::<_, String>(shape.map(|shape| (shape, cut)))
         }
     });
-    let shape = match shape {
-        Ok(Some((true, _))) => GivenUpShape::Task,
-        Ok(Some((false, true))) => GivenUpShape::ChildNode,
-        Ok(Some((false, false))) => GivenUpShape::TopLevel,
+    let (shape, cut) = match shape {
+        Ok(Some(((true, _), cut))) => (GivenUpShape::Task, cut),
+        Ok(Some(((false, true), cut))) => (GivenUpShape::ChildNode, cut),
+        Ok(Some(((false, false), cut))) => (GivenUpShape::TopLevel, cut),
         Ok(None) => return true,
         Err(error) => {
-            log::warn!("could not tell anyone job {short}'s restart resume gave up: {error}");
+            log::warn!("could not tell anyone job {short}'s cut-turn resume gave up: {error}");
             return false;
         }
     };
     match shape {
         GivenUpShape::Task => {
-            match crate::execution::delegation::runtime::operator_park::after_restart_resume_given_up(
+            match crate::execution::delegation::runtime::operator_park::after_cut_resume_given_up(
                 orch,
                 job_id,
                 head_turn_id,
-                reason,
+                &format!("{cut}; {reason}"),
             ) {
                 Ok(told) => {
                     if !told {
@@ -771,7 +788,7 @@ pub(crate) fn tell_restart_resume_given_up(
         // ledger on its next tick, together with any sibling given up with it.
         GivenUpShape::ChildNode => {
             log::info!(
-                "child {short}'s restart resume gave up on turn {turn_id}; its parent's \
+                "child {short}'s cut-turn resume gave up on turn {turn_id}; its parent's \
                  watchers are told by the unresumed-child sweep"
             );
             true
@@ -781,8 +798,8 @@ pub(crate) fn tell_restart_resume_given_up(
                 let db = orch.db.local.clone();
                 let job_id = job_id.to_string();
                 let reason = format!(
-                    "a host restart cut its turn and Cairn gave up resuming it: {reason}. Send \
-                     it a message to continue it"
+                    "{cut}, and Cairn gave up resuming it: {reason}. Send it a message to \
+                     continue it"
                 );
                 move || async move {
                     db.write(|conn| {
@@ -804,7 +821,7 @@ pub(crate) fn tell_restart_resume_given_up(
                 Ok(()) => true,
                 Err(error) => {
                     log::warn!(
-                        "could not tell the operator job {short}'s restart resume gave up: \
+                        "could not tell the operator job {short}'s cut-turn resume gave up: \
                          {error}"
                     );
                     false

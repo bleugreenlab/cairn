@@ -50,9 +50,7 @@ pub fn apply_claude_turn_completion(
                     warm_and_emit(orch, emitter, run_id, None);
                 } else {
                     insert_error_event(orch, run_id, session_id, &message);
-                    // Claude's existing failure contract leaves the turn
-                    // resumable; Codex/HTTP task-aware failure is different.
-                    finalize_run(orch, run_id, RunStatus::Crashed);
+                    settle_provider_failure(orch, emitter, run_id);
                 }
                 return;
             }
@@ -77,6 +75,53 @@ pub fn apply_claude_artifact_handoff(
         return;
     }
     warm_and_emit(orch, emitter, run_id, Some(TurnEndReason::ArtifactHandoff));
+}
+
+/// A terminal error `Result` ends the provider's turn, not the CLI, which goes
+/// on reading stdin for the next one. The turn ends `interrupted` with
+/// `provider_failure` and the process is parked warm, as a Codex provider
+/// failure is, so the job's next launch reuses it and the work stays
+/// resumable.
+///
+/// A one-shot run (a workflow, an ephemeral call) is never continued, so its
+/// run ends `crashed` and its process is stopped with it. Finalizing a run
+/// does not stop its process by itself: a finalized run whose CLI stayed
+/// registered kept occupying its session, and admission refused every relaunch
+/// of that session until the runner next shut down (cairn/9126).
+fn settle_provider_failure(orch: &Orchestrator, emitter: &Arc<dyn EventEmitter>, run_id: &str) {
+    if !super::super::finalize::run_is_one_shot(orch, run_id) {
+        if let Some(identity) = orch.process_state.capture_process_identity(run_id) {
+            let owner = orch
+                .process_state
+                .capture_turn_owner_for_identity(&identity);
+            if super::super::finalize::release_owned_completion(
+                orch,
+                &identity,
+                owner.as_ref(),
+                Some((TurnState::Interrupted, Some(TurnEndReason::ProviderFailure))),
+                super::super::common::FailureOwner::Operator,
+            ) {
+                if let Some(job_id) = super::super::common::job_id_for_run(orch, run_id) {
+                    if let Err(error) = crate::execution::advancement::recompute_job(orch, &job_id)
+                    {
+                        log::error!("Failed to recompute provider-failed job {job_id}: {error}");
+                    }
+                }
+                let _ = emitter.emit(
+                    "run-turn-completed",
+                    serde_json::json!({"run_id":run_id,"is_warm":true}),
+                );
+                if let Err(error) =
+                    crate::messages::delivery::flush_pending_directs_on_idle(orch, run_id)
+                {
+                    log::warn!("provider-failure queued delivery flush failed: {error}");
+                }
+                return;
+            }
+        }
+    }
+    finalize_run(orch, run_id, RunStatus::Crashed);
+    crate::orchestrator::lifecycle::release_and_stop_process(orch, run_id);
 }
 
 /// Settle the turn an acknowledged watchdog interrupt ended as cut off by the

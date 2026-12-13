@@ -393,10 +393,55 @@ pub async fn is_job_ready_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job: &DbJob,
 ) -> DbResult<bool> {
-    if job_supply_held_conn(conn, &job.id).await? {
+    if job_supply_held_conn(conn, &job.id).await? || job_head_cut_conn(conn, &job.id).await? {
         return Ok(false);
     }
     is_job_dag_ready_conn(conn, job).await
+}
+
+/// How far back the head walk steps over refused launches.
+const REFUSED_LINKS: usize = 64;
+
+/// Whether `job_id`'s head turn, counting back over launches refused before
+/// they ran, was cut ([`cairn_domain::TurnEndReason::is_cut`]). The cut-turn
+/// resume is that job's one relauncher and keeps its own bound and ledger, so
+/// advancement never claims it: a sibling's completion re-deriving the job to
+/// `pending` must not start a second, unbounded relaunch path.
+pub async fn job_head_cut_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    job_id: &str,
+) -> DbResult<bool> {
+    let mut next = crate::storage::query_opt_text_conn(
+        conn,
+        "SELECT COALESCE(j.current_turn_id,
+                        (SELECT t.id FROM turns t WHERE t.job_id = j.id
+                          ORDER BY t.created_at DESC, t.sequence DESC LIMIT 1))
+           FROM jobs j WHERE j.id = ?1",
+        (job_id,),
+    )
+    .await?;
+    for _ in 0..REFUSED_LINKS {
+        let Some(turn_id) = next.take() else {
+            return Ok(false);
+        };
+        let mut rows = conn
+            .query(
+                "SELECT COALESCE(end_reason, ''), predecessor_id FROM turns WHERE id = ?1",
+                (turn_id.as_str(),),
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(false);
+        };
+        let (reason, predecessor) = (row.text(0)?, row.opt_text(1)?);
+        drop(rows);
+        match reason.parse::<cairn_domain::TurnEndReason>() {
+            Ok(cairn_domain::TurnEndReason::LaunchRefused) => next = predecessor,
+            Ok(reason) => return Ok(reason.is_cut()),
+            Err(_) => return Ok(false),
+        }
+    }
+    Ok(false)
 }
 
 /// Whether `job_id` waits on an active supply hold.

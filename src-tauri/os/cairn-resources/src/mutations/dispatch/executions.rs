@@ -156,6 +156,7 @@ pub(super) async fn dispatch(
     item: &ChangeItem,
     dry_run: bool,
     resource: &CairnResource,
+    applied_data: &mut Option<serde_json::Value>,
 ) -> ResourceMutationResult<Option<String>> {
     let mut adjustments = Vec::new();
     let summary = match (resource, item.mode) {
@@ -282,8 +283,30 @@ pub(super) async fn dispatch(
                     format!("{}; starts from {}", outcome.uri, original.start),
                     "the original issue is resolved and was not reopened",
                 );
+                let receipt = cairn_core::issues::filing_receipt::look_up(
+                    orch,
+                    &outcome.project_key,
+                    &outcome.issue_id,
+                    std::slice::from_ref(&original.issue_id),
+                )
+                .await;
+                let mut data = serde_json::json!({
+                    "projectKey": outcome.project_key,
+                    "number": outcome.number,
+                    "uri": outcome.uri,
+                    "receipt": receipt.data(),
+                });
+                if let Some(execution) = &outcome.execution {
+                    data["execution"] = execution.clone();
+                }
+                *applied_data = Some(data);
+                let mut summary = format!("{adjustment}\n{}", outcome.summary);
+                if let Some(fragment) = receipt.fragment() {
+                    summary.push('\n');
+                    summary.push_str(&fragment);
+                }
                 return Ok(Some(cairn_common::adjustment::with_summary(
-                    format!("{adjustment}\n{}", outcome.summary),
+                    summary,
                     &adjustments,
                 )));
             }

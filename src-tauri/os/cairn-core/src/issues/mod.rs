@@ -4,7 +4,9 @@ pub mod comments;
 pub mod criteria;
 pub mod crud;
 pub mod delete;
+pub mod duplicates;
 pub mod endorsement;
+pub mod filing_receipt;
 pub mod relations;
 pub mod status;
 

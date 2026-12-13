@@ -620,9 +620,9 @@ async fn only_a_given_up_resume_is_told_and_a_permanent_one_tells_nobody() {
     give_up(&db, "turn-e", "child-job", "child-session", false).await;
     let child = standing(&db).await.remove(0);
     assert!(
-        child.render(NOW).contains(
-            "Cairn's automatic resume after that restart gave up: nothing could start it"
-        ),
+        child
+            .render(NOW)
+            .contains("Cairn's automatic resume of that turn gave up: nothing could start it"),
         "{}",
         child.render(NOW)
     );

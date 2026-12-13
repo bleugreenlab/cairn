@@ -172,6 +172,18 @@ async fn every_selection_and_delete_seeks() {
         !plan.iter().any(|line| crate::storage::plan_has_sort(line)),
         "{plan:#?}"
     );
+    assert_seeks(
+        &db,
+        FILING_LOOKUP_WALK,
+        2,
+        "idx_issue_filing_lookups_replied",
+    )
+    .await;
+    let plan = query_plan(&db, FILING_LOOKUP_WALK, 2).await;
+    assert!(
+        !plan.iter().any(|line| crate::storage::plan_has_sort(line)),
+        "{plan:#?}"
+    );
     for walk in [SETTLED_WAIT_WALK, UNSTAMPED_WAIT_WALK] {
         assert_seeks(&db, walk, 3, "idx_agent_waits_settled").await;
         let plan = query_plan(&db, walk, 3).await;
@@ -3252,6 +3264,16 @@ async fn seed_past_age(db: &LocalDb, eviction: Eviction) {
         }
         Eviction::ObjectGrantEvents => insert_grant_events(db, "old", 1, NOW - 15 * DAY_S).await,
         Eviction::SearchReads => insert_search_reads(db, 1, days(31)).await,
+        Eviction::FilingLookups => {
+            seed_owners(db).await;
+            db.execute(
+                "INSERT INTO issue_filing_lookups (issue_id, outcome, gate, elapsed_ms, replied_at)
+                 VALUES ('i', 'shown', 'g', 1, ?1)",
+                (days(181),),
+            )
+            .await
+            .unwrap();
+        }
         Eviction::OutboundCalls => {
             db.execute(
                 "INSERT INTO outbound_calls (created_at, principal, initiation, slot, provider, credential_ref, outcome, duration_ms)
@@ -3943,6 +3965,11 @@ const ONE_PER_PARENT_IN_USE: &[(&str, &str, &str)] = &[
         "events",
         "message_streams",
         "a stream names one final event; SET NULL on that one row",
+    ),
+    (
+        "issue_filing_lookups",
+        "issue_filing_candidates",
+        "a filing receipt names at most three candidates",
     ),
 ];
 

@@ -1,6 +1,7 @@
 //! A running job whose turn ended without finished work and that nothing owns
-//! must be continued once on its warm process, or reported once when it cannot
-//! be, and every shape with an owner must be left alone (cairn/6189).
+//! is reported once when this host cannot tell whether its provider lives, a
+//! warm one is left to the cut-turn resume, and every shape with an owner is
+//! left alone (cairn/6189).
 //!
 //! The rows are seeded directly, which is what lets each owner be added or
 //! removed one at a time. The Codex reader path that produces the shape is
@@ -15,7 +16,6 @@ use crate::storage::{LocalDb, RowExt};
 
 const NOW: i64 = 10_000;
 const ENDED: i64 = 1_000;
-const CHILD_NODE: &str = "cairn://p/proj/2/1/builder";
 const CHILD_KEY: &str = "child-unowned:cairn://p/proj/2/1/builder";
 
 fn episode(end_reason: &str) -> Episode {
@@ -36,7 +36,7 @@ fn alive() -> Liveness {
 }
 
 #[test]
-fn the_decision_continues_only_an_unowned_failure_on_a_warm_process() {
+fn the_decision_reports_only_an_unowned_failure_whose_liveness_is_unknown() {
     // Every other ending has its own owner, or none is owed.
     for reason in [
         "",
@@ -57,10 +57,20 @@ fn the_decision_continues_only_an_unowned_failure_on_a_warm_process() {
     assert_eq!(decide(&completed, &alive(), false, NOW), Decision::Leave);
 
     let failure = episode("provider_failure");
+    let unknown = Liveness::Unknown { since: ENDED };
     assert_eq!(
-        decide(&failure, &alive(), false, ENDED + UNOWNED_GRACE_SECS - 1),
+        decide(&failure, &unknown, false, ENDED + UNOWNED_GRACE_SECS - 1),
         Decision::Leave,
         "a fresh turn end belongs to whatever acts on it"
+    );
+    assert_eq!(
+        decide(&failure, &unknown, false, NOW),
+        Decision::Report(Cause::LivenessUnknown { since: ENDED })
+    );
+    assert_eq!(
+        decide(&failure, &alive(), false, NOW),
+        Decision::Leave,
+        "a warm process is the cut-turn resume's to continue"
     );
 }
 
@@ -175,7 +185,7 @@ async fn migrated() -> LocalDb {
 }
 
 #[tokio::test]
-async fn a_warm_idle_job_whose_provider_failed_its_turn_is_continued() {
+async fn a_warm_idle_job_whose_provider_failed_its_turn_is_left_to_the_cut_turn_resume() {
     for reason in ["provider_failure", "crash"] {
         let db = migrated().await;
         seed(&db).await;
@@ -192,19 +202,7 @@ async fn a_warm_idle_job_whose_provider_failed_its_turn_is_continued() {
         .await;
         let processes = AgentProcessState::default();
         warm(&processes);
-        let found = unowned_jobs(&processes, &db, &HashSet::new(), NOW)
-            .await
-            .unwrap();
-        assert_eq!(found.len(), 1, "{reason}");
-        assert_eq!(found[0].job_id, "child-job");
-        assert_eq!(found[0].episode.turn_id, "t1");
-        assert_eq!(found[0].child_node_uri.as_deref(), Some(CHILD_NODE));
-        assert_eq!(
-            found[0].decision,
-            Decision::Resume {
-                run_id: "run-1".into()
-            }
-        );
+        assert_eq!(decisions(&db, &processes).await, vec![], "{reason}");
     }
 }
 
@@ -264,13 +262,14 @@ async fn every_owner_of_the_next_transition_suppresses_recovery() {
             "UPDATE turns SET state='complete', end_reason='artifact_handoff' WHERE id='t1';",
         ),
     ];
+    // With no process and a live run the specimen is reported, so each owner
+    // must be what silences it.
     for (owner, sql) in owners {
         let db = migrated().await;
         seed(&db).await;
         failed_turn(&db).await;
         db.execute_script(*sql).await.unwrap();
         let processes = AgentProcessState::default();
-        warm(&processes);
         assert_eq!(decisions(&db, &processes).await, vec![], "{owner}");
     }
 
@@ -279,12 +278,13 @@ async fn every_owner_of_the_next_transition_suppresses_recovery() {
     seed(&db).await;
     failed_turn(&db).await;
     let processes = AgentProcessState::default();
-    warm(&processes);
+    assert_eq!(decisions(&db, &processes).await.len(), 1, "the specimen");
     let claimed = HashSet::from(["child-job".to_string()]);
     assert!(unowned_jobs(&processes, &db, &claimed, NOW)
         .await
         .unwrap()
         .is_empty());
+    warm(&processes);
     assert!(processes.begin_turn("run-1", "other"));
     assert_eq!(decisions(&db, &processes).await, vec![]);
 }
@@ -306,68 +306,11 @@ async fn liveness_is_read_from_the_process_not_from_the_run_row() {
         .unwrap();
     assert_eq!(decisions(&db, &AgentProcessState::default()).await, vec![]);
 
-    // A warm process outranks a run row that reads crashed: the specimen as
-    // current main records it.
+    // A warm process outranks a run row that reads crashed, and is the
+    // cut-turn resume's to continue.
     let processes = AgentProcessState::default();
     warm(&processes);
-    assert_eq!(
-        decisions(&db, &processes).await,
-        vec![Decision::Resume {
-            run_id: "run-1".into()
-        }]
-    );
-}
-
-#[tokio::test]
-async fn the_retry_chain_bounds_continuations_and_a_failed_dispatch_is_not_retried() {
-    // Three automatic retries, each failed by the provider: the budget is spent.
-    let db = migrated().await;
-    seed(&db).await;
-    failed_turn(&db).await;
-    for (seq, id, predecessor) in [(2, "r1", "t1"), (3, "r2", "r1"), (4, "r3", "r2")] {
-        turn(
-            &db,
-            id,
-            seq,
-            "interrupted",
-            "retry",
-            Some("provider_failure"),
-            true,
-            Some(predecessor),
-        )
-        .await;
-    }
-    let processes = AgentProcessState::default();
-    warm(&processes);
-    let found = unowned_jobs(&processes, &db, &HashSet::new(), NOW)
-        .await
-        .unwrap();
-    assert_eq!(found[0].episode.turn_id, "r3");
-    assert_eq!(found[0].episode.retries, 3);
-    assert_eq!(found[0].decision, Decision::Report(Cause::BudgetSpent));
-
-    // A continuation that was claimed and abandoned before it started: the
-    // failed turn stays the episode, and it is reported rather than reclaimed.
-    let db = migrated().await;
-    seed(&db).await;
-    failed_turn(&db).await;
-    turn(
-        &db,
-        "r1",
-        2,
-        "interrupted",
-        "retry",
-        None,
-        false,
-        Some("t1"),
-    )
-    .await;
-    let found = unowned_jobs(&processes, &db, &HashSet::new(), NOW)
-        .await
-        .unwrap();
-    assert_eq!(found[0].episode.turn_id, "t1");
-    assert!(found[0].episode.dispatch_failed);
-    assert_eq!(found[0].decision, Decision::Report(Cause::DispatchFailed));
+    assert_eq!(decisions(&db, &processes).await, vec![]);
 }
 
 fn orchestrator(db: LocalDb) -> Orchestrator {
@@ -425,10 +368,6 @@ async fn an_unknowable_child_is_reported_to_its_parent_once_and_withdrawn_when_i
     let db = orch.db.local.clone();
 
     let first = run_sweep(&orch).await;
-    assert!(
-        first.resumed.is_empty(),
-        "nothing launches beside an unknown provider"
-    );
     assert_eq!(
         first.reported,
         vec![("child-job".to_string(), vec!["parent-job".to_string()])]
@@ -483,7 +422,7 @@ async fn an_unknowable_child_is_reported_to_its_parent_once_and_withdrawn_when_i
     .await
     .unwrap();
     let moved = run_sweep(&orch).await;
-    assert!(moved.reported.is_empty() && moved.resumed.is_empty());
+    assert!(moved.reported.is_empty());
     assert_eq!(
         db.query_opt_i64(
             "SELECT COUNT(*) FROM attention_pushes
@@ -497,11 +436,10 @@ async fn an_unknowable_child_is_reported_to_its_parent_once_and_withdrawn_when_i
     );
 }
 
-/// Repeated sweeps over a warm, unowned job claim at most one continuation for
-/// the episode, whether or not its launch takes, and a launch that does not
-/// take is reported once rather than retried.
+/// The sweep never relaunches a warm job: that is the cut-turn resume's one
+/// relaunch path, and a second would double its bound.
 #[tokio::test(flavor = "multi_thread")]
-async fn repeated_sweeps_claim_one_continuation_per_episode() {
+async fn the_sweep_never_relaunches_a_warm_job() {
     let db = migrated().await;
     seed(&db).await;
     failed_turn(&db).await;
@@ -510,7 +448,8 @@ async fn repeated_sweeps_claim_one_continuation_per_episode() {
     let db = orch.db.local.clone();
 
     for _ in 0..3 {
-        run_sweep(&orch).await;
+        let sweep = run_sweep(&orch).await;
+        assert!(sweep.reported.is_empty());
     }
     let successors = db
         .query_all(
@@ -520,13 +459,6 @@ async fn repeated_sweeps_claim_one_continuation_per_episode() {
         )
         .await
         .unwrap();
-    assert_eq!(successors, vec!["retry".to_string()]);
-    let reports = child_unowned_pushes(&db).await;
-    assert!(
-        reports.len() <= 1,
-        "a failed dispatch is reported at most once: {reports:?}"
-    );
-    if let Some((_, _, fingerprint)) = reports.first() {
-        assert_eq!(fingerprint, "t1:dispatch_failed");
-    }
+    assert!(successors.is_empty(), "{successors:?}");
+    assert!(child_unowned_pushes(&db).await.is_empty());
 }

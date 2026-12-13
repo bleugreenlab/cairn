@@ -3307,7 +3307,9 @@ async fn a_resume_that_never_places_is_given_up_with_its_reason_and_one_notice()
     match crate::execution::delegation::runtime::operator_park::latest_park(&db, "jt").await {
         Some(crate::execution::delegation::runtime::operator_park::ParkStanding::Parked(park)) => {
             assert!(
-                park.stopped().starts_with("cut off by a host restart"),
+                park.stopped()
+                    .starts_with("cut off, and Cairn gave up resuming it")
+                    && park.stopped().contains("(a host restart cut its turn; "),
                 "{}",
                 park.stopped()
             )
@@ -3334,7 +3336,7 @@ async fn a_resume_that_never_places_is_given_up_with_its_reason_and_one_notice()
 }
 /// Spawner node `spawner` on issue `number`, and its delegated sub-agent task
 /// `task`, cut by an orderly shutdown as [`seed_shutdown_cut`] leaves a job.
-async fn seed_delegated_task_cut(db: &LocalDb, spawner: &str, number: i64, task: &str) {
+pub async fn seed_delegated_task_cut(db: &LocalDb, spawner: &str, number: i64, task: &str) {
     seed_node_job(db, spawner, number, "active").await;
     let packets = serde_json::json!([{
         "id": format!("pkt-{task}"),

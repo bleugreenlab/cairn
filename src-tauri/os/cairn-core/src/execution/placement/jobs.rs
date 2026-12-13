@@ -222,7 +222,10 @@ pub(super) async fn run_job(
     let work = async {
         match lease.kind.as_str() {
             "insertion" | "rescore" => work(orch, &lease, slice_deadline.clone()).await,
-            "overlap" | "premise" => super::overlap::work(orch, &lease, slice_deadline.clone())
+            "overlap" => super::overlap::skip(orch, &lease, "filing_overlap_retired")
+                .await
+                .map(Step::Done),
+            "premise" => super::overlap::work(orch, &lease, slice_deadline.clone())
                 .await
                 .map(Step::Done),
             other => Err(format!("Unknown queue placement job kind: {other}")),
@@ -333,7 +336,7 @@ async fn slice_ran_out(
     lease: &Lease,
 ) -> Result<(bool, String, Retry), String> {
     let progress = current_progress(orch, lease).await?;
-    let overlap = matches!(lease.kind.as_str(), "overlap" | "premise");
+    let overlap = lease.kind == "premise";
     if overlap {
         let (db, held) = (orch.db.local.clone(), lease.clone());
         cairn_common::task::to_completion(async move {
@@ -823,9 +826,6 @@ pub(super) async fn sweep_within(
 ) -> Result<Vec<tokio::task::JoinHandle<()>>, String> {
     if let Err(error) = super::overlap::catch_up_premises(orch).await {
         log::warn!("merge premise catch-up deferred: {error}");
-    }
-    if let Err(error) = super::overlap::reconcile_notes(orch).await {
-        log::warn!("overlap note reconciliation deferred: {error}");
     }
     super::passive::publish_pending_summaries(orch).await?;
     reconcile_contexts(orch).await?;

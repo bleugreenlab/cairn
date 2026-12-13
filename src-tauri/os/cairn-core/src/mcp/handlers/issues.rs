@@ -622,6 +622,10 @@ pub struct IssuePatchFields {
     /// `merged`/`closed` are accepted at the URI layer; callers validate before
     /// setting this. `None` leaves the resolution untouched.
     pub status: Option<String>,
+    /// Close as a duplicate of this issue number of the same project, recorded
+    /// with the closure ([`crate::issues::duplicates`]). Callers set `status`
+    /// to `closed` with it.
+    pub duplicate_of: Option<i32>,
     /// Re-parenting. `None` leaves parent untouched; `Some(None)` orphans the
     /// issue (clears both parent columns); `Some(Some(uri))` adopts under the
     /// given canonical issue or thread URI. The URI is resolved to the edge it
@@ -961,9 +965,31 @@ pub async fn update_issue_by_project_number(
     };
 
     let title_set = patch.title.is_some();
+    let patch_duplicate_of = patch.duplicate_of;
     let description_set = patch.description.is_some();
     let labels_changed = patch.labels.is_some();
     let status = patch.status.clone();
+
+    // The owner a duplicate closure names, as an issue id, resolved before
+    // anything is written so a missing owner refuses the whole patch.
+    let duplicate_of = match patch.duplicate_of {
+        Some(owner_num) => Some(
+            crate::issues::relations::issue_id_for_project_number(
+                &owning_db,
+                &ctx.project_key,
+                owner_num,
+            )
+            .await
+            .map_err(|e| format!("Failed to resolve issue: {e}"))?
+            .ok_or_else(|| {
+                format!(
+                    "duplicate_of names {}/{owner_num}, which does not exist; nothing was changed.",
+                    ctx.project_key
+                )
+            })?,
+        ),
+        None => None,
+    };
 
     // A resolution is checked before any field of this write is applied. The
     // resolution itself is applied last (see below), so checking it there too
@@ -983,6 +1009,7 @@ pub async fn update_issue_by_project_number(
             orch,
             &issue_id,
             status,
+            duplicate_of.as_deref(),
             crate::issues::status::ResolutionActor::Agent,
         )
         .await
@@ -1043,8 +1070,16 @@ pub async fn update_issue_by_project_number(
     // Apply a resolution change last so update_status's own sync/emit carries the
     // final issue state; the field sync above would otherwise overwrite it with a
     // stale (pre-resolution) snapshot.
-    let update = match status.as_deref() {
-        Some(status) => crate::issues::status::update_status(
+    let update = match (status.as_deref(), duplicate_of.as_deref()) {
+        (Some(_), Some(owner_id)) => crate::issues::status::close_as_duplicate(
+            orch,
+            &issue.id,
+            owner_id,
+            crate::issues::status::ResolutionActor::Agent,
+        )
+        .await
+        .map_err(|refusal| refusal.to_string())?,
+        (Some(status), None) => crate::issues::status::update_status(
             orch,
             &issue.id,
             status,
@@ -1052,7 +1087,7 @@ pub async fn update_issue_by_project_number(
         )
         .await
         .map_err(|refusal| refusal.to_string())?,
-        None => crate::issues::status::StatusUpdate::default(),
+        (None, _) => crate::issues::status::StatusUpdate::default(),
     };
 
     let mut reply = format!(
@@ -1061,6 +1096,12 @@ pub async fn update_issue_by_project_number(
         issue.number,
         status.map(|s| format!(" (status={s})")).unwrap_or_default()
     );
+    if let Some(owner_num) = patch_duplicate_of {
+        reply.push_str(&format!(
+            "\nClosed as a duplicate of {}/{owner_num}.",
+            ctx.project_key
+        ));
+    }
     if let Some(adjustment) = text_edited.and_then(|edited| edited.adjustment) {
         reply.push('\n');
         reply.push_str(&adjustment.to_string());
@@ -1237,6 +1278,7 @@ mod tests {
                 description: None,
                 labels: None,
                 status: None,
+                duplicate_of: None,
                 parent: Some(Some("cairn://p/proj/1".to_string())),
                 text_edit: None,
                 description_section: None,
@@ -1271,6 +1313,7 @@ mod tests {
                 description: None,
                 labels: None,
                 status: None,
+                duplicate_of: None,
                 parent: Some(None),
                 text_edit: None,
                 description_section: None,

@@ -1101,7 +1101,8 @@ async fn release_unlaunched_dependency_unblock(
         Box::pin(async move {
             let released = conn
                 .execute(
-                    "UPDATE turns SET end_reason = 'launch_refused', updated_at = ?3
+                    "UPDATE turns SET end_reason = 'launch_refused', updated_at = ?3,
+                            failure_reason = 'the resume its finished tasks owed did not launch'
                       WHERE id = ?1 AND start_reason = 'dependency_unblock' AND end_reason IS NULL
                         AND id = (SELECT current_turn_id FROM jobs WHERE id = ?2)
                         AND NOT EXISTS (SELECT 1 FROM provider_limit_holds h

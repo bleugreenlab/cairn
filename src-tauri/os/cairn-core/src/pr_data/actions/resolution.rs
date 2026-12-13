@@ -1400,6 +1400,7 @@ async fn resolve_issue_for_pr(
         db,
         issue_id,
         resolution,
+        None,
         crate::issues::status::StopFailure::Escalates,
         response_run.as_deref(),
         expected_generation,
