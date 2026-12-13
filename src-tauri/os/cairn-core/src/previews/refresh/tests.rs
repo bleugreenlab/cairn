@@ -6,8 +6,8 @@ use super::*;
 use crate::previews::seed::{SEED_DB, SEED_MANIFEST};
 
 const BUILD: &str = "build-main";
-const HIGH: Option<[f64; 3]> = Some([20.0, 18.0, 12.0]);
-const LOW: Option<[f64; 3]> = Some([3.0, 4.0, 6.0]);
+const HIGH: f64 = 0.95;
+const LOW: f64 = 0.25;
 const MINUTE: u64 = 60 * 1000;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
@@ -64,8 +64,8 @@ enum Window {
 struct Harness {
     root: tempfile::TempDir,
     now: Arc<AtomicU64>,
-    loads: Arc<Mutex<VecDeque<Option<[f64; 3]>>>>,
-    load_reads: Arc<AtomicUsize>,
+    utilizations: Arc<Mutex<VecDeque<f64>>>,
+    cpu_reads: Arc<AtomicUsize>,
     spawns: Arc<AtomicUsize>,
     events: Arc<Mutex<Vec<RunnerEvent>>>,
     window: Arc<Mutex<Window>>,
@@ -78,8 +78,8 @@ impl Harness {
     fn new(check_every: Duration) -> Self {
         let root = tempfile::tempdir().unwrap();
         let now = Arc::new(AtomicU64::new(noon()));
-        let loads = Arc::new(Mutex::new(VecDeque::new()));
-        let load_reads = Arc::new(AtomicUsize::new(0));
+        let utilizations = Arc::new(Mutex::new(VecDeque::new()));
+        let cpu_reads = Arc::new(AtomicUsize::new(0));
         let spawns = Arc::new(AtomicUsize::new(0));
         let events = Arc::new(Mutex::new(Vec::new()));
         let window = Arc::new(Mutex::new(Window::Completes));
@@ -96,16 +96,20 @@ impl Harness {
         let deps = RefreshDeps {
             build_id: BUILD.into(),
             check_every,
-            cores: 16,
             now_ms: {
                 let now = now.clone();
                 Box::new(move || now.load(Ordering::SeqCst))
             },
-            load: {
-                let (loads, reads) = (loads.clone(), load_reads.clone());
+            admission: {
+                let (utilizations, reads) = (utilizations.clone(), cpu_reads.clone());
                 Box::new(move || {
                     reads.fetch_add(1, Ordering::SeqCst);
-                    loads.lock().unwrap().pop_front().unwrap_or(LOW)
+                    let utilization = utilizations.lock().unwrap().pop_front().unwrap_or(LOW);
+                    Box::pin(std::future::ready(
+                        crate::pressure::load_admission::LoadAdmission::measured_for_test(
+                            utilization,
+                        ),
+                    ))
                 })
             },
             previews_root: {
@@ -166,8 +170,8 @@ impl Harness {
         Self {
             root,
             now,
-            loads,
-            load_reads,
+            utilizations,
+            cpu_reads,
             spawns,
             events,
             window,
@@ -238,24 +242,24 @@ fn the_log_rotation_margin_brackets_utc_midnight() {
 
 #[tokio::test]
 async fn a_loaded_host_postpones_the_refresh_until_it_cools() {
-    let mut h = Harness::new(SEED_LOAD_CHECK);
+    let mut h = Harness::new(SEED_CPU_CHECK);
     write_seed(
         &h.seeds().join("old"),
         &manifest(Some("older"), noon() - MINUTE, 1),
     );
-    h.loads.lock().unwrap().extend([HIGH, HIGH, LOW]);
+    h.utilizations.lock().unwrap().extend([HIGH, HIGH, LOW]);
 
     for _ in 0..2 {
         let outcome = h.check().await;
         assert!(
-            matches!(&outcome, CheckOutcome::Postponed(reason) if reason == "load 1m=20.0 5m=18.0 not under 16 cores"),
+            matches!(&outcome, CheckOutcome::Postponed(reason) if reason == "CPU aggregate 95.0% (maintenance bars: aggregate and P when measured 90%); aggregate saturated"),
             "{outcome:?}"
         );
         let status = h.state.status().unwrap();
         assert_eq!(status.owed_because, Some(OwedBecause::OtherBuild));
         assert_eq!(
             status.postponed.as_deref(),
-            Some("load 1m=20.0 5m=18.0 not under 16 cores")
+            Some("CPU aggregate 95.0% (maintenance bars: aggregate and P when measured 90%); aggregate saturated")
         );
         h.advance(5 * MINUTE);
     }
@@ -274,15 +278,15 @@ async fn a_loaded_host_postpones_the_refresh_until_it_cools() {
     );
 
     h.advance(5 * MINUTE);
-    let reads = h.load_reads.load(Ordering::SeqCst);
+    let reads = h.cpu_reads.load(Ordering::SeqCst);
     assert_eq!(h.check().await, CheckOutcome::NotOwed);
-    assert_eq!(h.load_reads.load(Ordering::SeqCst), reads);
+    assert_eq!(h.cpu_reads.load(Ordering::SeqCst), reads);
     assert_eq!(h.state.status().unwrap().owed_because, None);
 }
 
 #[tokio::test]
 async fn a_free_space_refusal_is_a_postponement_naming_the_floor() {
-    let mut h = Harness::new(SEED_LOAD_CHECK);
+    let mut h = Harness::new(SEED_CPU_CHECK);
     *h.window.lock().unwrap() = Window::Report(json!({
         "status": "aborted",
         "abortReason": "free-space gate refused (write headroom exhausted)",
@@ -309,7 +313,7 @@ async fn a_free_space_refusal_is_a_postponement_naming_the_floor() {
 
 #[tokio::test]
 async fn another_abort_fails_and_waits_an_hour() {
-    let mut h = Harness::new(SEED_LOAD_CHECK);
+    let mut h = Harness::new(SEED_CPU_CHECK);
     *h.window.lock().unwrap() = Window::Report(json!({
         "status": "aborted",
         "cloneStartUtc": "t",
@@ -331,7 +335,7 @@ async fn another_abort_fails_and_waits_an_hour() {
 
 #[tokio::test]
 async fn a_deadline_abort_reports_how_much_was_copied() {
-    let mut h = Harness::new(SEED_LOAD_CHECK);
+    let mut h = Harness::new(SEED_CPU_CHECK);
     write_seed(
         &h.seeds().join("old"),
         &manifest(Some("older"), noon() - MINUTE, 1_000),
@@ -365,7 +369,7 @@ async fn a_deadline_abort_reports_how_much_was_copied() {
 /// aborts must not leave a seed anything selects, before or after a restart.
 #[tokio::test]
 async fn a_complete_output_from_an_aborted_window_is_never_a_seed() {
-    let mut h = Harness::new(SEED_LOAD_CHECK);
+    let mut h = Harness::new(SEED_CPU_CHECK);
     let previous = h.seeds().join("previous");
     write_seed(&previous, &manifest(Some("older"), noon() - MINUTE, 1));
     *h.window.lock().unwrap() = Window::OutputThenAbort;
@@ -384,6 +388,34 @@ async fn a_complete_output_from_an_aborted_window_is_never_a_seed() {
     *h.window.lock().unwrap() = Window::Completes;
     assert_eq!(h.check().await, CheckOutcome::Refreshed);
     assert_eq!(h.spawns.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn only_structured_cpu_aborts_before_clone_creation_postpone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("report.json");
+    let reason = "CPU gate refused: aggregate 75.0%, P 100.0% (bar 90%)";
+    let outcome = |code: Option<&str>, clone_created: bool| {
+        let report = json!({
+            "status": "aborted",
+            "abortCode": code,
+            "abortReason": reason,
+            "cloneCreatedUtc": clone_created.then_some("t"),
+        });
+        std::fs::write(&path, report.to_string()).unwrap();
+        classify(WindowRun::Report(path.clone()), dir.path())
+    };
+    for code in ["cpu_performance", "cpu_aggregate", "cpu_unavailable"] {
+        assert!(
+            matches!(outcome(Some(code), false), Classified::Postponed(text) if text == reason)
+        );
+        assert!(
+            matches!(outcome(Some(code), true), Classified::Failed { reason: text, .. } if text == reason)
+        );
+    }
+    assert!(
+        matches!(outcome(None, false), Classified::Failed { reason: text, .. } if text == reason)
+    );
 }
 
 /// The arming sample adds the write headroom before any clone exists: a
@@ -407,7 +439,7 @@ async fn an_arming_free_space_refusal_postpones_and_a_mid_copy_one_fails() {
         }
         report
     };
-    let mut h = Harness::new(SEED_LOAD_CHECK);
+    let mut h = Harness::new(SEED_CPU_CHECK);
     *h.window.lock().unwrap() = Window::Report(refusal(false));
     assert_eq!(
         h.check().await,
@@ -421,21 +453,21 @@ async fn an_arming_free_space_refusal_postpones_and_a_mid_copy_one_fails() {
 }
 
 #[tokio::test]
-async fn nothing_owed_reads_no_load_and_spawns_nothing() {
-    let mut h = Harness::new(SEED_LOAD_CHECK);
+async fn nothing_owed_reads_no_cpu_and_spawns_nothing() {
+    let mut h = Harness::new(SEED_CPU_CHECK);
     write_seed(
         &h.seeds().join("current"),
         &manifest(Some(BUILD), noon() - MINUTE, 1),
     );
     assert_eq!(h.check().await, CheckOutcome::NotOwed);
-    assert_eq!(h.load_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(h.cpu_reads.load(Ordering::SeqCst), 0);
     assert_eq!(h.spawns.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
 async fn shutdown_ends_a_postponement_promptly() {
     let h = Harness::new(Duration::from_secs(3600));
-    h.loads.lock().unwrap().extend([HIGH; 8]);
+    h.utilizations.lock().unwrap().extend([HIGH; 8]);
     let (tx, mut shutdown) = watch::channel(false);
     let Harness { deps, state, .. } = h;
     let wait = refresh_when_host_allows(deps, &state, &mut shutdown);

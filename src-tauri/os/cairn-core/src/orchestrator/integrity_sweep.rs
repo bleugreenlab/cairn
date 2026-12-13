@@ -1,5 +1,5 @@
 //! When the weekly integrity sweep starts: once the cadence says it is due, and
-//! only when the host is not loaded.
+//! only when the host has CPU headroom.
 //!
 //! `PRAGMA integrity_check` reads the whole file in one statement, at about
 //! 65 MB/s (8 min 9 s over 31 GB at boot load on 2026-11-09). It cannot yield,
@@ -8,10 +8,9 @@
 //! what it costs everything else is when it runs. The startup gate's quiet
 //! signal never arrives on a working runner, so on its own it would start the
 //! sweep at the ten-minute deadline, in the middle of whatever the fleet is
-//! doing. The sweep therefore also waits for the host's own 1- and 5-minute
-//! load averages to fall under its core count
+//! doing. The sweep therefore also waits for measured CPU headroom
 //! ([`crate::pressure::load_admission`], shared with the preview seed
-//! refresh), looking again every [`SWEEP_LOAD_CHECK`]. A postponement is never
+//! refresh), looking again every [`SWEEP_CPU_CHECK`]. A postponement is never
 //! a skip: it records nothing, so the sweep stays due until it runs.
 
 use std::time::Duration;
@@ -19,14 +18,15 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::pressure::load_admission::{host_load_admission, LoadAdmission, PostponedLine};
+use crate::fleet::Fleet;
+use crate::pressure::load_admission::{host_cpu_admission, LoadAdmission, PostponedLine};
 use crate::storage::{
     integrity_sweep_due, integrity_sweep_since_last, run_integrity_sweep, DbResult,
     IntegritySweepOutcome, LocalDb,
 };
 
-/// How often a postponed sweep looks at the host's load again.
-pub(crate) const SWEEP_LOAD_CHECK: Duration = Duration::from_secs(5 * 60);
+/// How often a postponed sweep checks CPU headroom again.
+pub(crate) const SWEEP_CPU_CHECK: Duration = Duration::from_secs(5 * 60);
 
 /// Past this since the last sweep, a postponement line is a WARN: two
 /// cadences without verification means the host has not cooled down for a
@@ -47,16 +47,14 @@ pub(crate) enum SweepRun {
     },
 }
 
-/// Wait out the host's load, then sweep. The production entry point for both
+/// Wait for CPU headroom, then sweep. The production entry point for both
 /// startup schedules.
-pub(crate) async fn run(db: &LocalDb, mut shutdown: watch::Receiver<bool>) {
-    let cores = crate::pressure::load_admission::logical_cores();
+pub(crate) async fn run(db: &LocalDb, fleet: &Fleet, mut shutdown: watch::Receiver<bool>) {
     if let Err(error) = sweep_when_host_allows(
         db,
         &mut shutdown,
-        crate::pressure::platform::host_load_average,
-        cores,
-        SWEEP_LOAD_CHECK,
+        || host_cpu_admission(fleet),
+        SWEEP_CPU_CHECK,
     )
     .await
     {
@@ -64,15 +62,14 @@ pub(crate) async fn run(db: &LocalDb, mut shutdown: watch::Receiver<bool>) {
     }
 }
 
-/// The sweep's admission loop, over any load source and check interval.
+/// The sweep's admission loop, over any async admission source and check interval.
 ///
 /// Each check reads the cadence first, so a sweep that stopped being due
 /// while it waited (another process swept the same database) ends the wait.
-pub(crate) async fn sweep_when_host_allows(
+pub(crate) async fn sweep_when_host_allows<F: std::future::Future<Output = LoadAdmission>>(
     db: &LocalDb,
     shutdown: &mut watch::Receiver<bool>,
-    mut load: impl FnMut() -> Option<[f64; 3]>,
-    cores: usize,
+    mut sample: impl FnMut() -> F,
     check_every: Duration,
 ) -> DbResult<SweepRun> {
     let mut line = PostponedLine::default();
@@ -84,28 +81,24 @@ pub(crate) async fn sweep_when_host_allows(
         if !integrity_sweep_due(db).await? {
             return Ok(SweepRun::NotDue);
         }
-        match host_load_admission(load(), cores) {
-            LoadAdmission::Admit { one, five, limit } => {
-                log::info!(
-                    "integrity sweep started: load 1m={one:.1} 5m={five:.1} under {limit} cores \
-                     after {postponed_checks} postponed checks"
-                );
-                break;
-            }
-            LoadAdmission::AdmitNoLoadSignal => {
-                log::info!("integrity sweep started: host load unavailable");
-                break;
-            }
-            LoadAdmission::Postpone { one, five, limit } => {
-                postponed_checks += 1;
-                if line.due(Instant::now()) {
-                    log_postponed(db, postponed_checks == 1, one, five, limit, check_every).await;
-                }
-                tokio::select! {
-                    _ = shutdown.changed() => return Ok(SweepRun::ShutDown),
-                    _ = tokio::time::sleep(check_every) => {}
-                }
-            }
+        let admission = tokio::select! {
+            biased;
+            _ = shutdown.changed() => return Ok(SweepRun::ShutDown),
+            admission = sample() => admission,
+        };
+        let Some(reason) = admission.postponement() else {
+            log::info!(
+                "integrity sweep started: {admission}; after {postponed_checks} postponed checks"
+            );
+            break;
+        };
+        postponed_checks += 1;
+        if line.due(Instant::now()) {
+            log_postponed(db, postponed_checks == 1, &reason, check_every).await;
+        }
+        tokio::select! {
+            _ = shutdown.changed() => return Ok(SweepRun::ShutDown),
+            _ = tokio::time::sleep(check_every) => {}
         }
     }
     let outcome = run_integrity_sweep(db).await?;
@@ -115,15 +108,7 @@ pub(crate) async fn sweep_when_host_allows(
     })
 }
 
-async fn log_postponed(
-    db: &LocalDb,
-    first: bool,
-    one: f64,
-    five: f64,
-    limit: usize,
-    check_every: Duration,
-) {
-    let load = format!("load 1m={one:.1} 5m={five:.1} not under {limit} cores");
+async fn log_postponed(db: &LocalDb, first: bool, reason: &str, check_every: Duration) {
     let overdue = integrity_sweep_since_last(db)
         .await
         .ok()
@@ -131,17 +116,17 @@ async fn log_postponed(
         .filter(|since| *since > OVERDUE_AFTER);
     match overdue {
         Some(since) => log::warn!(
-            "integrity sweep {} days since its last run and still postponed: {load}; checking \
+            "integrity sweep {} days since its last run and still postponed: {reason}; checking \
              every {}s",
             since.as_secs() / (24 * 60 * 60),
             check_every.as_secs(),
         ),
         None if first => log::info!(
-            "integrity sweep due; postponed: {load}; checking every {}s",
+            "integrity sweep due; postponed: {reason}; checking every {}s",
             check_every.as_secs(),
         ),
         None => log::info!(
-            "integrity sweep still postponed: {load}; checking every {}s",
+            "integrity sweep still postponed: {reason}; checking every {}s",
             check_every.as_secs(),
         ),
     }
@@ -154,8 +139,8 @@ mod tests {
 
     use super::*;
 
-    const HIGH: Option<[f64; 3]> = Some([20.0, 18.0, 12.0]);
-    const LOW: Option<[f64; 3]> = Some([3.0, 4.0, 6.0]);
+    const HIGH: f64 = 0.95;
+    const LOW: f64 = 0.25;
 
     async fn due_db() -> LocalDb {
         let db =
@@ -179,8 +164,11 @@ mod tests {
         let run = sweep_when_host_allows(
             &db,
             &mut shutdown,
-            || script.pop_front().expect("no load check after admission"),
-            16,
+            || {
+                std::future::ready(LoadAdmission::measured_for_test(
+                    script.pop_front().expect("no CPU check after admission"),
+                ))
+            },
             Duration::from_millis(5),
         )
         .await
@@ -200,7 +188,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_sweep_that_is_not_due_reads_no_load() {
+    async fn a_sweep_that_is_not_due_reads_no_cpu() {
         let db = due_db().await;
         db.execute(
             "UPDATE integrity_sweep_state SET last_swept_at = unixepoch() WHERE id = 1",
@@ -215,9 +203,8 @@ mod tests {
             &mut shutdown,
             || {
                 reads.fetch_add(1, Ordering::Relaxed);
-                LOW
+                std::future::ready(LoadAdmission::measured_for_test(LOW))
             },
-            16,
             Duration::from_millis(5),
         )
         .await
@@ -227,11 +214,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_interrupts_an_in_flight_cpu_sample() {
+        let db = due_db().await;
+        let (tx, mut shutdown) = watch::channel(false);
+        let run = sweep_when_host_allows(
+            &db,
+            &mut shutdown,
+            || {
+                tx.send(true).unwrap();
+                std::future::pending()
+            },
+            Duration::from_secs(3600),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, SweepRun::ShutDown);
+    }
+
+    #[tokio::test]
     async fn shutdown_ends_a_postponement_promptly_and_records_nothing() {
         let db = due_db().await;
         let (tx, mut shutdown) = watch::channel(false);
-        let wait =
-            sweep_when_host_allows(&db, &mut shutdown, || HIGH, 16, Duration::from_secs(3600));
+        let wait = sweep_when_host_allows(
+            &db,
+            &mut shutdown,
+            || std::future::ready(LoadAdmission::measured_for_test(HIGH)),
+            Duration::from_secs(3600),
+        );
         let mut wait = std::pin::pin!(wait);
         tokio::select! {
             _ = &mut wait => panic!("a loaded host must not admit the sweep"),

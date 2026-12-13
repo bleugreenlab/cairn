@@ -1459,6 +1459,7 @@ dependencies = [
  "cairn-sandbox",
  "chrono",
  "chrono-tz",
+ "core-foundation 0.10.1",
  "iana-time-zone",
  "libc",
  "log",
@@ -1470,6 +1471,7 @@ dependencies = [
  "serde_yaml",
  "tempfile",
  "tokio",
+ "tracing",
  "windows-sys 0.59.0",
 ]
 

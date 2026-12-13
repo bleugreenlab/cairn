@@ -3,8 +3,8 @@
 //!
 //! A runner owes a refresh when no seed exists, when the newest was made by
 //! another build ([`SeedManifest::build_id`]), or when the newest is a day
-//! old ([`seed_refresh_owed`]). It looks every [`SEED_LOAD_CHECK`] and starts
-//! the census window only when the host's load admits it, by the rule the
+//! old ([`seed_refresh_owed`]). It looks every [`SEED_CPU_CHECK`] and starts
+//! the census window only when the host has CPU headroom, by the rule the
 //! integrity sweep uses ([`crate::pressure::load_admission`]). The window
 //! keeps every rule of its own (free space and write headroom throughout,
 //! one lease, deletion by its deadline), and a refusal from it is a
@@ -36,10 +36,10 @@ use super::lifecycle::newest_seed;
 use super::seed::{progress_path, SeedManifest, SeedProgress};
 use crate::fleet::runner_events::{RunnerEvent, RunnerEventKind};
 use crate::orchestrator::Orchestrator;
-use crate::pressure::load_admission::{host_load_admission, logical_cores, PostponedLine};
+use crate::pressure::load_admission::{host_cpu_admission, AdmissionFuture, PostponedLine};
 
 /// How often an owed refresh looks at the host again.
-pub const SEED_LOAD_CHECK: Duration = Duration::from_secs(5 * 60);
+pub const SEED_CPU_CHECK: Duration = Duration::from_secs(5 * 60);
 
 /// A seed this old is owed a refresh even when this build made it.
 pub const SEED_STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
@@ -235,9 +235,8 @@ pub(crate) type WindowFuture = Pin<Box<dyn Future<Output = WindowRun> + Send>>;
 pub(crate) struct RefreshDeps {
     pub build_id: String,
     pub check_every: Duration,
-    pub cores: usize,
     pub now_ms: Box<dyn Fn() -> u64 + Send + Sync>,
-    pub load: Box<dyn FnMut() -> Option<[f64; 3]> + Send>,
+    pub admission: Box<dyn FnMut() -> AdmissionFuture + Send>,
     pub previews_root: Box<dyn Fn() -> Result<PathBuf, String> + Send + Sync>,
     pub run_window: Box<dyn FnMut(WindowPlan) -> WindowFuture + Send>,
     pub record: Box<dyn Fn(RunnerEvent) + Send + Sync>,
@@ -272,10 +271,15 @@ pub(crate) async fn run(orch: Orchestrator, mut shutdown: watch::Receiver<bool>)
     };
     let deps = RefreshDeps {
         build_id: host.build_id.clone(),
-        check_every: SEED_LOAD_CHECK,
-        cores: logical_cores(),
+        check_every: SEED_CPU_CHECK,
         now_ms: Box::new(now_ms),
-        load: Box::new(crate::pressure::platform::host_load_average),
+        admission: {
+            let fleet = orch.fleet.clone();
+            Box::new(move || {
+                let fleet = fleet.clone();
+                Box::pin(async move { host_cpu_admission(&fleet).await })
+            })
+        },
         previews_root: {
             let orch = orch.clone();
             Box::new(move || super::lifecycle::previews_root_of(&orch))
@@ -303,6 +307,7 @@ pub(crate) async fn refresh_when_host_allows(
         // A window in flight is left to its own watchdog: dropping this
         // future does not kill it.
         tokio::select! {
+            biased;
             _ = shutdown.changed() => return,
             _ = check_once(&mut deps, state, &mut memory) => {}
         }
@@ -371,16 +376,16 @@ pub(crate) async fn check_once(
             "within 20 minutes of the runner's daily log rotation".into(),
         );
     }
-    let admission = host_load_admission((deps.load)(), deps.cores);
-    if let Some(load) = admission.postponement() {
-        return postponing(memory, load);
+    let admission = (deps.admission)().await;
+    if let Some(reason) = admission.postponement() {
+        return postponing(memory, reason);
     }
 
     let stamp = seed_stamp(now);
     let pending = root.join(PENDING_DIR).join(&stamp);
     let out = root.join("seeds").join(&stamp);
     log::info!(
-        "preview seed refresh started ({}): {admission:?}; writing {}",
+        "preview seed refresh started ({}): {admission}; writing {}",
         because.phrase(),
         pending.display()
     );
@@ -602,10 +607,10 @@ struct WindowReport {
     #[serde(default)]
     status: String,
     abort_reason: Option<String>,
+    abort_code: Option<String>,
     /// When the clone directory was made; absent while the window was still
     /// being admitted, including its arming sample.
     clone_created_utc: Option<String>,
-    cores: Option<f64>,
     #[serde(default)]
     samples: Vec<WindowSample>,
     limits: Option<WindowLimits>,
@@ -614,8 +619,6 @@ struct WindowReport {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WindowSample {
-    #[serde(default)]
-    load: Vec<f64>,
     free_bytes: Option<f64>,
     /// Whether the sample applied the write-headroom floor.
     #[serde(default)]
@@ -683,19 +686,14 @@ fn classify(run: WindowRun, out: &Path) -> Classified {
             }
         }
         "refused" => Classified::Postponed("another census window holds the lease".to_string()),
-        // preview-seed checks load only through its arming sample, so a load
-        // refusal always comes before any copying.
-        "aborted" if reason.contains("load gate refused") => {
-            let load = report
-                .samples
-                .last()
-                .filter(|sample| sample.load.len() >= 2)
-                .map(|sample| format!("load 1m={:.1} 5m={:.1}", sample.load[0], sample.load[1]))
-                .unwrap_or_else(|| "load".to_string());
-            let cores = report
-                .cores
-                .map_or(String::new(), |cores| format!(" not under {cores} cores"));
-            Classified::Postponed(format!("{load}{cores} at the window's admission"))
+        "aborted"
+            if report.clone_created_utc.is_none()
+                && matches!(
+                    report.abort_code.as_deref(),
+                    Some("cpu_unavailable" | "cpu_aggregate" | "cpu_performance")
+                ) =>
+        {
+            Classified::Postponed(reason)
         }
         "aborted"
             if reason.contains("free-space gate refused") && report.clone_created_utc.is_none() =>
@@ -905,7 +903,15 @@ fn prepare_kit(root: &Path, build_id: &str) -> Result<PathBuf, KitError> {
     if !helper.is_file() {
         let staged = kit.join(format!(".{HELPER_NAME}.{}", std::process::id()));
         let output = std::process::Command::new("cc")
-            .args(["-O2", "-Wall", "-Wextra"])
+            .args([
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-framework",
+                "IOKit",
+                "-framework",
+                "CoreFoundation",
+            ])
             .arg(kit.join(HELPER_SOURCE_NAME))
             .arg("-o")
             .arg(&staged)

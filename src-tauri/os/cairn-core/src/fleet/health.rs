@@ -964,6 +964,14 @@ impl Fleet {
             .capture_trailing(now, || self.telemetry_frame(now))
     }
 
+    /// The current colocated link's health, including independent machine samples.
+    pub(crate) fn colocated_maintenance_health(&self) -> Option<Arc<ExecutorSubstrateReport>> {
+        self.lock_connections()
+            .get(COLOCATED_EXECUTOR_ID)
+            .filter(|entry| entry.colocated)
+            .map(|entry| Arc::clone(&entry.health))
+    }
+
     pub(crate) async fn set_memory_diagnostic(
         &self,
         expected_generation: u64,

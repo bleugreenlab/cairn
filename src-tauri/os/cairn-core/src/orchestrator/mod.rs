@@ -3551,16 +3551,17 @@ impl Orchestrator {
         &self,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
-        integrity_sweep::run(&self.db.local, shutdown).await;
+        integrity_sweep::run(&self.db.local, &self.fleet, shutdown).await;
     }
 
     /// [`Self::run_integrity_sweep_when_host_allows`] on its own task.
     pub fn spawn_integrity_sweep(&self, shutdown: tokio::sync::watch::Receiver<bool>) {
         let db = self.db.local.clone();
-        cairn_common::task::spawn(async move { integrity_sweep::run(&db, shutdown).await });
+        let fleet = self.fleet.clone();
+        cairn_common::task::spawn(async move { integrity_sweep::run(&db, &fleet, shutdown).await });
     }
 
-    /// Refresh the preview seed whenever it is owed and the host's load admits
+    /// Refresh the preview seed whenever it is owed and the host has CPU headroom for
     /// it, for the life of the process (`previews::refresh`). Nothing runs on
     /// a runner that was not enabled as the installed production service.
     pub fn spawn_preview_seed_refresh(&self, shutdown: tokio::sync::watch::Receiver<bool>) {

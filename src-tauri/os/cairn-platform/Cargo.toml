@@ -20,7 +20,11 @@ serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
 mockall = { version = "0.13", optional = true }
 # `runtime_regions::hand_off_and_block` is the tree's one `block_in_place`.
-tokio = { version = "1", features = ["rt", "rt-multi-thread"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time"] }
+tracing = "0.1"
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+core-foundation = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading"] }
@@ -28,6 +32,7 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_
 [dev-dependencies]
 mockall = "0.13"
 tempfile = "3"
+tokio = { version = "1", features = ["macros"] }
 
 [features]
 test-utils = ["dep:mockall"]

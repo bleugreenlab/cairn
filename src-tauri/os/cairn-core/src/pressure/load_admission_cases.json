@@ -1,16 +1,143 @@
 [
-  { "why": "both averages under the cores admit", "load": [3, 4, 6], "cores": 16, "admits": true },
-  { "why": "just under the bar admits", "load": [15.9, 15.9, 1], "cores": 16, "admits": true },
-  { "why": "the 15-minute average does not count", "load": [15.9, 15.9, 40], "cores": 16, "admits": true },
-  { "why": "the 1-minute average at the bar refuses", "load": [16, 1, 1], "cores": 16, "admits": false },
-  { "why": "the 5-minute average at the bar refuses", "load": [1, 16, 1], "cores": 16, "admits": false },
-  { "why": "both over refuses", "load": [30, 30, 30], "cores": 16, "admits": false },
-  { "why": "the bar scales with the host", "load": [7.9, 7.9, 7.9], "cores": 8, "admits": true },
-  { "why": "the bar scales with the host", "load": [8, 2, 2], "cores": 8, "admits": false },
-  { "why": "zero cores is treated as one", "load": [0.5, 0.5, 0.5], "cores": 0, "admits": true },
-  { "why": "zero cores is treated as one", "load": [1, 0.5, 0.5], "cores": 0, "admits": false },
-  { "why": "an idle host admits", "load": [0, 0, 0], "cores": 16, "admits": true },
-  { "why": "a negative average is not a reading", "load": [-1, 1, 1], "cores": 16, "admits": false },
-  { "why": "a non-finite average is not a reading", "load": ["NaN", 1, 1], "cores": 16, "admits": false },
-  { "why": "a non-finite average is not a reading", "load": [1, "Infinity", 1], "cores": 16, "admits": false }
+  {
+    "why": "E-heavy healthy host",
+    "utilization": 0.475,
+    "clusters": {
+      "efficiencyUtilization": 1,
+      "performanceUtilization": 0.3,
+      "efficiencyLogicalCpus": 4,
+      "performanceLogicalCpus": 12
+    },
+    "load": [
+      69,
+      63,
+      61
+    ],
+    "reason": "admit"
+  },
+  {
+    "why": "P saturation masked by idle E cores",
+    "utilization": 0.75,
+    "clusters": {
+      "efficiencyUtilization": 0,
+      "performanceUtilization": 1,
+      "efficiencyLogicalCpus": 4,
+      "performanceLogicalCpus": 12
+    },
+    "reason": "cpu_performance"
+  },
+  {
+    "why": "aggregate alone",
+    "utilization": 0.93,
+    "clusters": {
+      "efficiencyUtilization": 1,
+      "performanceUtilization": 0.89,
+      "efficiencyLogicalCpus": 4,
+      "performanceLogicalCpus": 12
+    },
+    "reason": "cpu_aggregate"
+  },
+  {
+    "why": "just below both bars",
+    "utilization": 0.8999,
+    "clusters": {
+      "efficiencyUtilization": 0.8999,
+      "performanceUtilization": 0.8999,
+      "efficiencyLogicalCpus": 4,
+      "performanceLogicalCpus": 12
+    },
+    "reason": "admit"
+  },
+  {
+    "why": "exact aggregate bar",
+    "utilization": 0.9,
+    "reason": "cpu_aggregate"
+  },
+  {
+    "why": "exact P bar",
+    "utilization": 0.675,
+    "clusters": {
+      "efficiencyUtilization": 0,
+      "performanceUtilization": 0.9,
+      "efficiencyLogicalCpus": 4,
+      "performanceLogicalCpus": 12
+    },
+    "reason": "cpu_performance"
+  },
+  {
+    "why": "missing reading",
+    "utilization": null,
+    "reason": "cpu_unavailable"
+  },
+  {
+    "why": "non-finite reading",
+    "utilization": "NaN",
+    "reason": "cpu_unavailable"
+  },
+  {
+    "why": "negative fraction",
+    "utilization": -0.01,
+    "reason": "cpu_unavailable"
+  },
+  {
+    "why": "out of range",
+    "utilization": 1.01,
+    "reason": "cpu_unavailable"
+  },
+  {
+    "why": "invalid cluster fraction discarded",
+    "utilization": 0.5,
+    "clusters": {
+      "efficiencyUtilization": 1.01,
+      "performanceUtilization": 1,
+      "efficiencyLogicalCpus": 4,
+      "performanceLogicalCpus": 12
+    },
+    "reason": "admit"
+  },
+  {
+    "why": "invalid cluster counts discarded",
+    "utilization": 0.5,
+    "clusters": {
+      "efficiencyUtilization": 0,
+      "performanceUtilization": 1,
+      "efficiencyLogicalCpus": 0,
+      "performanceLogicalCpus": 12
+    },
+    "reason": "admit"
+  },
+  {
+    "why": "fresh CPU hold in hysteresis",
+    "utilization": 0.8,
+    "cpuHold": {
+      "value": 0.8,
+      "bar": 0.9
+    },
+    "reason": "cpu_hold"
+  },
+  {
+    "why": "fresh memory hold even without CPU reading",
+    "utilization": null,
+    "memoryHold": {
+      "value": 0.07,
+      "bar": 0.1
+    },
+    "reason": "memory_hold"
+  },
+  {
+    "why": "explicitly unsupported",
+    "utilization": null,
+    "unsupported": true,
+    "reason": "cpu_unsupported"
+  },
+  {
+    "why": "explicitly unsupported with a hold",
+    "utilization": null,
+    "unsupported": true,
+    "cpuHold": {
+      "value": 0.8,
+      "bar": 0.9
+    },
+    "reason": "cpu_hold"
+  }
 ]

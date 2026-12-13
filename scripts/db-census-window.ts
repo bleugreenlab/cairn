@@ -6,9 +6,9 @@
  */
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from "node:fs";
 import { rm, rmdir } from "node:fs/promises";
-import { availableParallelism, loadavg, platform, tmpdir } from "node:os";
+import { loadavg, platform, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
@@ -151,23 +151,153 @@ export class LifecycleTail {
   close() { closeSync(this.fd); }
 }
 
-export type Sample = { load: number[]; freeBytes: number };
+export type CpuClusters = {
+  efficiencyUtilization: number; performanceUtilization: number;
+  efficiencyLogicalCpus: number; performanceLogicalCpus: number;
+};
+type Hold = { value: number; bar: number };
+type CpuPolicyInput = {
+  utilization: unknown; clusters?: CpuClusters; cpuHold?: Hold; memoryHold?: Hold; unsupported?: boolean;
+};
+const CPU_BAR = 0.90;
+const fraction = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
+const cpuCount = (n: number) => Number.isSafeInteger(n) && n > 0;
+function validClusters(clusters?: CpuClusters): clusters is CpuClusters {
+  return !!clusters && fraction(clusters.efficiencyUtilization) && fraction(clusters.performanceUtilization)
+    && cpuCount(clusters.efficiencyLogicalCpus) && cpuCount(clusters.performanceLogicalCpus);
+}
 
-/** The host-load rule cairn-core's `pressure::load_admission` applies: the 1-
- * and 5-minute averages both finite, at least zero, and under the logical core
- * count (zero treated as one). Both read `load_admission_cases.json`. */
-export function loadAdmits(load: number[], cores: number) {
-  const limit = Math.max(1, Math.floor(cores));
-  return load.length >= 2 && load.slice(0, 2).every(n => Number.isFinite(n) && n >= 0 && n < limit);
+// Keep policy in sync with cairn-core's pressure::load_admission; both use the shared cases.
+export function cpuAdmission({ utilization, clusters, cpuHold, memoryHold, unsupported }: CpuPolicyInput) {
+  if (cpuHold) return "cpu_hold";
+  if (memoryHold) return "memory_hold";
+  if (unsupported) return "cpu_unsupported";
+  if (!fraction(utilization)) return "cpu_unavailable";
+  if (utilization >= CPU_BAR) return "cpu_aggregate";
+  if (validClusters(clusters) && clusters.performanceUtilization >= CPU_BAR) return "cpu_performance";
+  return "admit";
+}
+
+type CpuAbortCode = "cpu_unavailable" | "cpu_aggregate" | "cpu_performance";
+class CpuRefusal extends Error {
+  constructor(readonly code: CpuAbortCode, message: string) { super(message); }
+}
+
+const CPU_SOURCE = "mach-ticks";
+type CpuEvidence =
+  | { source: typeof CPU_SOURCE; utilization: number; windowMs: number; clusters?: CpuClusters }
+  | { source: typeof CPU_SOURCE; utilization: null; gap: string };
+const cpuGap = (gap: string): CpuEvidence => ({ source: CPU_SOURCE, utilization: null, gap });
+export type Sample = { load: number[]; freeBytes: number; cpu: CpuEvidence };
+
+type Ticks = [user: number, system: number, idle: number, nice: number];
+type CpuRow = { kind: "E" | "P"; ticks: Ticks };
+type Snapshot = { version: 1; aggregate: Ticks; perCpu: CpuRow[] | null };
+function validTicks(ticks: unknown): ticks is Ticks {
+  return Array.isArray(ticks) && ticks.length === 4
+    && ticks.every(n => Number.isSafeInteger(n) && n >= 0 && n <= 0xffff_ffff);
+}
+
+function parseSnapshot(stdout: string): Snapshot {
+  const raw = JSON.parse(stdout) as Partial<Snapshot> | null;
+  requireThat(raw?.version === 1 && validTicks(raw.aggregate), "invalid CPU counter snapshot");
+  requireThat(raw.perCpu === null || (Array.isArray(raw.perCpu)
+    && raw.perCpu.every(row => row && (row.kind === "E" || row.kind === "P") && validTicks(row.ticks))
+    && raw.perCpu.some(row => row.kind === "E") && raw.perCpu.some(row => row.kind === "P")), "invalid CPU cluster snapshot");
+  return { version: 1, aggregate: raw.aggregate, perCpu: raw.perCpu };
+}
+
+function delta(before: Ticks, after: Ticks) {
+  const [user, system, idle, nice] = after.map((n, i) => n - before[i]);
+  if (user < 0 || system < 0 || idle < 0 || nice < 0) return undefined;
+  const busy = user + system + nice;
+  return { busy, total: busy + idle };
+}
+
+const CPU_TIMING = { primeMs: 500, refreshMs: 1000, readTimeoutMs: 500, maxAgeMs: 2500 };
+
+export function cpuBetween(before: Snapshot, after: Snapshot, windowMs: number): CpuEvidence {
+  if (!(windowMs > 0 && windowMs <= CPU_TIMING.maxAgeMs)) return cpuGap("CPU counter window expired");
+  const aggregate = delta(before.aggregate, after.aggregate);
+  if (!aggregate?.total) return cpuGap("aggregate CPU counters reset or did not advance");
+  const evidence: CpuEvidence = { source: CPU_SOURCE, utilization: aggregate.busy / aggregate.total, windowMs };
+  const first = before.perCpu, last = after.perCpu;
+  if (first === null && last === null) return evidence;
+  if (!first || !last || first.length !== last.length) return cpuGap("CPU cluster maps do not match");
+  const sums = { E: { busy: 0, total: 0, cpus: 0 }, P: { busy: 0, total: 0, cpus: 0 } };
+  for (const [i, row] of last.entries()) {
+    if (row.kind !== first[i].kind) return cpuGap("CPU cluster maps do not match");
+    const change = delta(first[i].ticks, row.ticks);
+    if (!change) return cpuGap("per-CPU counters reset");
+    const sum = sums[row.kind];
+    sum.busy += change.busy;
+    sum.total += change.total;
+    sum.cpus++;
+  }
+  if (!sums.E.total || !sums.P.total) return cpuGap("CPU cluster counters did not advance");
+  return { ...evidence, clusters: {
+    efficiencyUtilization: sums.E.busy / sums.E.total, efficiencyLogicalCpus: sums.E.cpus,
+    performanceUtilization: sums.P.busy / sums.P.total, performanceLogicalCpus: sums.P.cpus,
+  } };
+}
+
+// Spawn the read-only helper independently of the safety/heartbeat loop. A
+// failed read breaks the consecutive baseline; stale evidence is not reused.
+export function cpuSampler(helper: string) {
+  const stop = new AbortController();
+  let previous: { at: number; snapshot: Snapshot } | undefined;
+  let latest = cpuGap("waiting for CPU counter baseline");
+  let measuredAt = -Infinity;
+  let pending = false;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const refresh = async () => {
+    if (pending || stop.signal.aborted) return;
+    pending = true;
+    try {
+      const at = performance.now();
+      const snapshot = await new Promise<Snapshot>((resolve, reject) => {
+        execFile(helper, ["--cpu-counters"], {
+          signal: stop.signal, timeout: CPU_TIMING.readTimeoutMs, killSignal: "SIGKILL", maxBuffer: 64 * 1024,
+        }, (error, stdout, stderr) => {
+          if (error) { reject(new Error(stderr.trim() || (error.killed ? "CPU counter read timed out" : error.message))); return; }
+          try { resolve(parseSnapshot(stdout)); } catch (e) { reject(e); }
+        });
+      });
+      if (stop.signal.aborted) return;
+      if (previous) latest = cpuBetween(previous.snapshot, snapshot, at - previous.at);
+      previous = { at, snapshot };
+      measuredAt = at;
+    } catch (e) {
+      previous = undefined;
+      latest = cpuGap(e instanceof Error ? e.message : String(e));
+    } finally {
+      pending = false;
+    }
+  };
+  return {
+    async start() {
+      await refresh();
+      if (previous && !stop.signal.aborted) {
+        await sleep(CPU_TIMING.primeMs);
+        await refresh();
+      }
+      if (!stop.signal.aborted) timer = setInterval(() => void refresh(), CPU_TIMING.refreshMs);
+    },
+    read(): CpuEvidence {
+      if (latest.utilization !== null && performance.now() - measuredAt > CPU_TIMING.maxAgeMs) return cpuGap("CPU sample expired");
+      return latest;
+    },
+    stop() {
+      if (timer) clearInterval(timer);
+      stop.abort();
+    },
+  };
 }
 
 export type Kind = "review-load" | "issue-projection" | "execution-placement" | "census" | "retention-archive" | "preview-seed";
-/** When a kind's load gate applies. A measurement kind keeps it for the whole
- * window, because a load spike makes its timings wrong. `preview-seed` checks
- * load only to be admitted: a spike mid-copy slows the copy without making the
- * seed wrong, and the deadline still bounds it. Free space and write headroom
- * are checked throughout for every kind. */
-export const LOAD_GATE: Record<Kind, "admission" | "throughout"> = {
+/** A CPU spike can spoil a timing measurement, but only slows a preview copy.
+ * Free space and write headroom are checked throughout for every kind. */
+export const CPU_GATE: Record<Kind, "admission" | "throughout"> = {
   "review-load": "throughout",
   "issue-projection": "throughout",
   "execution-placement": "throughout",
@@ -175,10 +305,25 @@ export const LOAD_GATE: Record<Kind, "admission" | "throughout"> = {
   "retention-archive": "throughout",
   "preview-seed": "admission",
 };
-function loadGate(kind: string) { return (LOAD_GATE as Record<string, "admission" | "throughout" | undefined>)[kind] ?? "throughout"; }
+function cpuGate(kind: string) { return (CPU_GATE as Record<string, "admission" | "throughout" | undefined>)[kind] ?? "throughout"; }
 
-export function checkSafety(sample: Sample, { writing = false, checkLoad = true, cores = availableParallelism() }: { writing?: boolean; checkLoad?: boolean; cores?: number } = {}) {
-  if (checkLoad) requireThat(loadAdmits(sample.load, cores), "load gate refused");
+export function checkSafety(sample: Sample, { writing = false, checkCpu = true }: { writing?: boolean; checkCpu?: boolean } = {}) {
+  if (checkCpu) {
+    const { cpu } = sample;
+    const code = cpuAdmission(cpu);
+    const bar = "90% aggregate and performance-cluster saturation bars";
+    if (code === "cpu_unavailable") {
+      throw new CpuRefusal(code, "CPU gate refused: current CPU utilization unavailable (" + ("gap" in cpu ? cpu.gap : "invalid sample") + "); " + bar);
+    }
+    if ((code === "cpu_aggregate" || code === "cpu_performance") && cpu.utilization !== null) {
+      const pct = (value: number) => (100 * value).toFixed(1) + "%";
+      const clusters = validClusters(cpu.clusters)
+        ? ", efficiency " + pct(cpu.clusters.efficiencyUtilization) + ", performance " + pct(cpu.clusters.performanceUtilization)
+        : "";
+      throw new CpuRefusal(code, "CPU gate refused: " + (code === "cpu_aggregate" ? "aggregate" : "performance cluster")
+        + " saturated (aggregate " + pct(cpu.utilization) + clusters + "); " + bar);
+    }
+  }
   requireThat(Number.isFinite(sample.freeBytes) && sample.freeBytes >= LIMITS.freeBytes + (writing ? LIMITS.writeHeadroomBytes : 0), "free-space gate refused (write headroom exhausted)");
 }
 export function acquireLease(path: string, token: string) {
@@ -389,7 +534,7 @@ export async function watchdog(journalPath: string, fixture: WatchdogDependencie
           record.cleanupGroupGone = true;
           if (record.role === "consumer") previous.consumerTerminal = record;
         }
-        atomicJson(j.report, { ...previous, processes, status: "aborted", abortReason: "independent watchdog: owner lost, unresponsive, or deadline reserve reached", checkpointObservationStatus: "owner lost; last known observations retained, recovery interval unresolved", deletionEndUtc: previous.deletionEndUtc ?? new Date().toISOString(), cloneElapsedMs: previous.cloneElapsedMs ?? (j.armed ? mono() - j.started : null), cleanupVerified: true, descendantsStopped: true });
+        atomicJson(j.report, { ...previous, processes, status: "aborted", abortCode: undefined, abortReason: "independent watchdog: owner lost, unresponsive, or deadline reserve reached", checkpointObservationStatus: "owner lost; last known observations retained, recovery interval unresolved", deletionEndUtc: previous.deletionEndUtc ?? new Date().toISOString(), cloneElapsedMs: previous.cloneElapsedMs ?? (j.armed ? mono() - j.started : null), cleanupVerified: true, descendantsStopped: true });
         releaseLease(j.lease, j.token);
         const final = JSON.parse(readFileSync(j.report, "utf8")) as Evidence;
         atomicJson(j.report, { ...final, leaseReleased: true });
@@ -431,7 +576,7 @@ async function worker(go: string, command: string[]) {
 }
 
 /** Test-only dependencies are never accepted by the command-line parser. */
-export type FixtureDependencies = { cores?: number; now?: () => number; spawn?: typeof spawn; groupAlive?: (pid: number) => boolean; platform?: () => string; sample?: () => Sample; validateConsumer?: (c: Config) => void; windowMs?: number; reserveMs?: number; watchdogMs?: number; root?: string; beforeDelete?: () => void; deleteClone?: (remove: () => Promise<void>) => Promise<void>; stopGroups?: (groups: number[]) => Promise<void> };
+export type FixtureDependencies = { now?: () => number; spawn?: typeof spawn; groupAlive?: (pid: number) => boolean; platform?: () => string; sample?: () => Sample; validateConsumer?: (c: Config) => void; windowMs?: number; reserveMs?: number; watchdogMs?: number; root?: string; beforeDelete?: () => void; deleteClone?: (remove: () => Promise<void>) => Promise<void>; stopGroups?: (groups: number[]) => Promise<void> };
 export async function runWindow(c: Config, fixture: FixtureDependencies = {}) {
   const windowMs = fixture.windowMs ?? LIMITS.windowMs;
   const reserveMs = fixture.reserveMs ?? LIMITS.reserveMs;
@@ -461,11 +606,10 @@ export async function runWindow(c: Config, fixture: FixtureDependencies = {}) {
   }
   const journalPath = join(lease, "journal.json");
   const j: Journal = { watchdogMs: fixture.watchdogMs ?? LIMITS.watchdogMs, token, parent: process.pid, lease, clone, report: c.report, heartbeat: mono(), started: mono(), startedUtc: new Date().toISOString(), groups: [], armed: false, done: false };
-  const cores = fixture.cores ?? availableParallelism();
-  const admissionOnly = loadGate(c.kind) === "admission";
-  // Set once the arming sample passes; an admission-only kind stops checking load then.
-  let loadAdmitted = false;
-  const report: Evidence = { version: 1, token, source: c.source, clone, approximate: true, transferThroughput: "not applicable (no transfer)", command: c.command, limits: LIMITS, cores, loadGate: loadGate(c.kind), samples: [], status: "preflight" };
+  const admissionOnly = cpuGate(c.kind) === "admission";
+  const sampler = fixture.sample ? undefined : cpuSampler(c.helper);
+  let cpuAdmitted = false;
+  const report: Evidence = { version: 1, token, source: c.source, clone, approximate: true, transferThroughput: "not applicable (no transfer)", command: c.command, limits: LIMITS, cpuGate: cpuGate(c.kind), samples: [], status: "preflight" };
   let tail: LifecycleTail | undefined;
   let wd: ChildProcess | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
@@ -475,10 +619,12 @@ export async function runWindow(c: Config, fixture: FixtureDependencies = {}) {
   const children: ChildProcess[] = [];
   const save = () => { j.heartbeat = mono(); report.checkpoints = monitor.evidence(); atomicJson(journalPath, j); atomicJson(c.report, report); };
   const sample = () => {
-    const fs = statfsSync(c.source);
-    const s = fixture.sample ? fixture.sample() : { load: loadavg(), freeBytes: Number(fs.bavail) * Number(fs.bsize) };
+    const s = fixture.sample?.() ?? (() => {
+      const fs = statfsSync(c.source);
+      return { load: loadavg(), freeBytes: Number(fs.bavail) * Number(fs.bsize), cpu: sampler!.read() };
+    })();
     (report.samples as unknown[]).push({ utc: new Date().toISOString(), elapsedMs: j.armed ? mono() - j.started : null, writing: j.armed && !j.deleted, ...s });
-    checkSafety(s, { writing: j.armed && !j.deleted, checkLoad: !(admissionOnly && loadAdmitted), cores });
+    checkSafety(s, { writing: j.armed && !j.deleted, checkCpu: !(admissionOnly && cpuAdmitted) });
   };
   const abort = (e: unknown) => { failure ??= e instanceof Error ? e : new Error(String(e)); };
   const throwIfFailed = () => { if (failure) throw failure; };
@@ -521,6 +667,12 @@ export async function runWindow(c: Config, fixture: FixtureDependencies = {}) {
       requireThat(!failure && performance.now() < readyDeadline, "watchdog not ready");
       await sleep(10);
     }
+    if (sampler) {
+      // Watchdog startup and counter priming each have their own time bound.
+      save();
+      await sampler.start();
+    }
+    throwIfFailed();
     sample();
     requireThat(!readdirSync(c.root).some(n => n.startsWith("cairn-snapshot-")), "another census clone exists");
     requireThat(statSync(c.source).dev === statSync(c.root).dev, "source and destination devices differ");
@@ -543,7 +695,7 @@ export async function runWindow(c: Config, fixture: FixtureDependencies = {}) {
     report.cloneStartUtc = j.startedUtc;
     report.status = "capturing"; save();
     sample();
-    loadAdmitted = true;
+    cpuAdmitted = true;
     mkdirSync(clone, { mode: 0o700 });
     // Arming sets cloneStartUtc before its own sample; this marks the clone as made.
     report.cloneCreatedUtc = new Date().toISOString();
@@ -607,6 +759,7 @@ export async function runWindow(c: Config, fixture: FixtureDependencies = {}) {
       report.deletionEndUtc = new Date(deletionUnixMs).toISOString();
       report.cloneElapsedMs = j.armed ? mono() - j.started : null;
       report.cleanupVerified = !existsSync(clone);
+      sampler?.stop();
       j.deleted = true; save();
       if (reapFailure) await (fixture.stopGroups ?? stopGroups)(j.groups);
       await Promise.all(children.map(child => child.exitCode !== null || child.signalCode !== null ? Promise.resolve() : new Promise<void>(r => child.once("exit", () => r()))));
@@ -634,6 +787,7 @@ export async function runWindow(c: Config, fixture: FixtureDependencies = {}) {
       report.checkpoints = monitor.evidence();
       report.status = failure ? "aborted" : "finalizing";
       report.abortReason = failure?.message;
+      report.abortCode = failure instanceof CpuRefusal ? failure.code : undefined;
       report.signal = signal;
       if (timer) { clearInterval(timer); timer = undefined; }
       j.done = true; save();
@@ -645,10 +799,12 @@ export async function runWindow(c: Config, fixture: FixtureDependencies = {}) {
       atomicJson(c.report, report);
     } catch (e) {
       abort(e); report.status = "cleanup-failed"; report.abortReason = failure?.message;
+      delete report.abortCode;
       atomicJson(c.report, report);
       // Do not disarm the independent watchdog after failed cleanup.
     } finally {
       if (timer) clearInterval(timer);
+      sampler?.stop();
       tail?.close();
       process.off("SIGINT", onInt); process.off("SIGTERM", onTerm);
     }

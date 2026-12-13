@@ -11500,6 +11500,10 @@ pub struct LearnedResourceEstimate {
 /// typed executor failures. The executor corrects wording in the item's human
 /// diagnostic body. An older executor can still supply the older wording in
 /// that body, but sends the same structured facts and receives the same requests.
+///
+/// Database maintenance uses existing CPU telemetry and a runner-local native
+/// fallback. It changes no executor telemetry, admission behavior or message,
+/// so older peers get nothing wrong.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 200;
 
 /// The version `build.rs` derived from the paragraphs above
@@ -21009,9 +21013,9 @@ pub struct CpuPressure {
     pub system: f64,
     pub logical_cores: usize,
     /// The same window split by core kind, on a machine whose kernel says
-    /// which logical CPU is which (macOS on Apple silicon). Context only:
-    /// nothing gates or prices on it, and the whole-host `utilization` above
-    /// stays the reading placement and the utilisation arm use. Absent where
+    /// which logical CPU is which (macOS on Apple silicon). Context only for
+    /// executor admission and placement, which use whole-host utilization.
+    /// Database maintenance also checks performance-cluster headroom. Absent where
     /// the map could not be read or did not agree with the kernel's own counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clusters: Option<CpuClusters>,

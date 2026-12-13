@@ -7920,6 +7920,55 @@ fn fleet_entry(
 }
 
 #[test]
+fn maintenance_reads_only_current_colocated_machine_samples() {
+    use cairn_common::executor_protocol::{CpuPressure, MachineSample};
+    use cairn_common::wire_vocabulary::Measurement;
+
+    let fleet = Fleet::default();
+    let (remote_id, mut remote) = fleet_entry("remote", "linux", 0, &[]);
+    Arc::make_mut(&mut remote.advertisement)
+        .identity
+        .display_name = COLOCATED_EXECUTOR_ID.into();
+    fleet.lock_connections().insert(remote_id, remote);
+    assert!(fleet.colocated_maintenance_health().is_none());
+
+    let (id, mut local) = fleet_entry(COLOCATED_EXECUTOR_ID, "linux", 0, &[]);
+    local.colocated = false;
+    fleet.lock_connections().insert(id.clone(), local);
+    assert!(fleet.colocated_maintenance_health().is_none());
+    fleet.lock_connections().get_mut(&id).unwrap().colocated = true;
+
+    let sample = MachineSample {
+        cpu: Measurement::measured(
+            NOW + 1,
+            CpuPressure {
+                utilization: 0.8,
+                user: 0.7,
+                system: 0.1,
+                logical_cores: 8,
+                clusters: None,
+            },
+        ),
+        ..Default::default()
+    };
+    assert!(!fleet.apply_machine_sample(&id, 0, sample.clone()));
+    assert!(fleet
+        .colocated_maintenance_health()
+        .unwrap()
+        .machine
+        .cpu
+        .value()
+        .is_none());
+    assert!(fleet.apply_machine_sample(&id, 1, sample.clone()));
+    assert_eq!(
+        fleet.colocated_maintenance_health().unwrap().machine.cpu,
+        sample.cpu
+    );
+    fleet.lock_connections().remove(&id);
+    assert!(fleet.colocated_maintenance_health().is_none());
+}
+
+#[test]
 fn inspection_preserves_placement_and_reach_history_per_executor() {
     use cairn_common::executor_protocol::{ReachOutcome, ReachVerdict};
 
