@@ -2345,9 +2345,11 @@ mod tests {
                 &confinement, Some(exit), output, std::time::SystemTime::now(),
                 fallback, cwd.to_str().unwrap(),
             );
-            let (crossing, credential, login) = split_host_denial(&confinement, classified);
+            let (crossing, credential, login, host_temp) =
+                split_host_denial(&confinement, classified, None);
             assert!(crossing.is_none());
             assert!(!credential);
+            assert!(host_temp.is_none(), "{output}");
             assert_eq!(login.map(|tool| tool.provider), Some("github"), "{output}");
         }
     }

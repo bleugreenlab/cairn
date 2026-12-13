@@ -1219,10 +1219,10 @@ mod tests {
                                     ("exact", WORDS.to_owned()),
                                     ("prefixed", format!("routing notice: {WORDS}")),
                                 ] {
-                                    cairn_attention::direct::settle_direct_conn(
+                                    cairn_attention::direct::settle_direct_for_job_conn(
                                         conn,
                                         "job-1",
-                                        "run-1",
+                                        Some("run-1"),
                                         "écho",
                                         &body,
                                         crate::models::DeliveryUrgency::Steer,
