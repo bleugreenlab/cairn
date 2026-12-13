@@ -58,6 +58,11 @@ pub struct LaneSnapshot {
     /// recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unverified: Option<Vec<String>>,
+    /// Applicable lanes answered by a pass on an earlier head with the same patch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credited: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credit_unread: Option<String>,
     /// Why the lanes could not be read when the resolution recorded them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unread: Option<String>,
@@ -121,6 +126,37 @@ pub struct JobAtResolution {
     pub status: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CarryCredit {
+    pub head: String,
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passed: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observation: Option<LaneObservation>,
+    pub carries: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub earlier_base: Option<String>,
+    pub carried_onto: String,
+}
+
+impl CarryCredit {
+    pub(super) fn verdict(&self) -> String {
+        verdict_with_counts(self.state.clone(), self.passed, self.failed, self.skipped)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EarlierReading {
+    pub head: String,
+    pub state: String,
+}
+
 /// One check lane as it stood at the resolution. `state` is the lane's
 /// [`NodeCheckState`](crate::execution::checks_status::NodeCheckState) word;
 /// `pending` and `running` mean the lane had no verdict yet, and
@@ -164,6 +200,10 @@ pub struct LaneAtResolution {
     /// before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_verdict: Option<NoVerdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credited_from: Option<CarryCredit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier_reading: Option<EarlierReading>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_own: Option<MainOwn>,
 }
@@ -360,13 +400,31 @@ impl LaneAtResolution {
         self.state == "failed" && self.no_verdict.is_none()
     }
 
+    fn seeks_carry_credit(&self) -> bool {
+        self.unverified() && self.earlier_reading.is_none()
+    }
+
     /// Whether the lane applied to the change and had no verdict of its own:
     /// a non-verdict that is main's own is not the branch's to answer.
     pub(crate) fn unverified(&self) -> bool {
-        self.applies_to_branch() && self.no_verdict.is_some() && self.main_own.is_none()
+        self.applies_to_branch()
+            && self.no_verdict.is_some()
+            && self.main_own.is_none()
+            && !self.credited()
+    }
+
+    pub(crate) fn credited(&self) -> bool {
+        self.credited_from.is_some()
     }
 
     fn verdict(&self) -> String {
+        if let Some(credit) = &self.credited_from {
+            return format!(
+                "no verdict on this head; judged on `{}` (same patch): {}",
+                short_head(&credit.head),
+                credit.verdict()
+            );
+        }
         let mut state = match (self.state.as_str(), self.cancelled_by.as_deref()) {
             ("pending" | "running", Some(attempt)) => format!(
                 "{}, no verdict; {CANCELLED_BY_RESOLUTION} (wave `{attempt}`)",
@@ -386,19 +444,24 @@ impl LaneAtResolution {
         {
             state.push_str(&format!(" ({kind})"));
         }
-        let counts = [
-            (self.passed, "passed"),
-            (self.failed, "failed"),
-            (self.skipped, "skipped"),
-        ]
+        verdict_with_counts(state, self.passed, self.failed, self.skipped)
+    }
+}
+
+fn verdict_with_counts(
+    state: String,
+    passed: Option<usize>,
+    failed: Option<usize>,
+    skipped: Option<usize>,
+) -> String {
+    let counts = [(passed, "passed"), (failed, "failed"), (skipped, "skipped")]
         .into_iter()
         .filter_map(|(count, label)| count.filter(|n| *n > 0).map(|n| format!("{n} {label}")))
         .collect::<Vec<_>>();
-        if counts.is_empty() {
-            state
-        } else {
-            format!("{state} ({})", counts.join(", "))
-        }
+    if counts.is_empty() {
+        state
+    } else {
+        format!("{state} ({})", counts.join(", "))
     }
 }
 
@@ -448,6 +511,8 @@ impl LaneSnapshot {
             landed_head: json_part(&value, "landedHead"),
             systematic_checks: json_list(&value, "systematicChecks"),
             unverified: json_part(&value, "unverified"),
+            credited: json_part(&value, "credited"),
+            credit_unread: json_part(&value, "creditUnread"),
             unread: json_part(&value, "unread"),
         }
     }
@@ -457,6 +522,14 @@ impl LaneSnapshot {
         self.systematic_checks
             .iter()
             .filter(|lane| lane.unverified())
+            .map(|lane| lane.name.clone())
+            .collect()
+    }
+
+    fn credited_lanes(&self) -> Vec<String> {
+        self.systematic_checks
+            .iter()
+            .filter(|lane| lane.credited())
             .map(|lane| lane.name.clone())
             .collect()
     }
@@ -600,7 +673,19 @@ pub fn render_resolution_provenance(
             .filter(|lane| lane.applies_to_branch() && lane.main_own.is_some())
             .map(|lane| lane.name.clone())
             .collect::<Vec<_>>();
-        if unverified.is_empty() && main_own.is_empty() {
+        let credited = snapshot.credited.as_deref().unwrap_or_default();
+        if !credited.is_empty() {
+            out.push_str(&format!(
+                "\n{} of {applicable} applicable branch lanes had no verdict or carry credit{}. Judged on earlier heads with the same patch: {}.\n",
+                unverified.len(),
+                if unverified.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", bounded_list(unverified))
+                },
+                bounded_list(credited)
+            ));
+        } else if unverified.is_empty() && main_own.is_empty() {
             out.push_str(&format!(
                 "\nEvery branch lane that applied ({applicable}) had a verdict at resolution.\n"
             ));
@@ -641,6 +726,8 @@ pub fn render_resolution_provenance(
                 bounded_list(&waiting)
             ));
         }
+    }
+    if !lanes.is_empty() {
         if let Some(attempt) = lanes.iter().find_map(|lane| lane.cancelled_by.as_deref()) {
             let cancelled = lanes
                 .iter()
@@ -659,6 +746,7 @@ pub fn render_resolution_provenance(
             let head = lane
                 .verified_on
                 .as_ref()
+                .filter(|_| !lane.credited())
                 .map(|verified| verified.head.as_str())
                 .or(snapshot.head.as_deref())
                 .map(|head| format!("`{}`", short_head(head)))
@@ -671,7 +759,10 @@ pub fn render_resolution_provenance(
                 "| {} | {} | {head} | {} |\n",
                 table_cell(&lane.name),
                 table_cell(&verdict),
-                table_cell(&LaneObservation::cell(lane.observation.as_ref()))
+                table_cell(&LaneObservation::cell(match &lane.credited_from {
+                    Some(credit) => credit.observation.as_ref(),
+                    None => lane.observation.as_ref(),
+                }))
             );
             // Rows give way before the failures and links do: whatever is
             // left out is counted, and every row shown is whole.
@@ -898,6 +989,11 @@ async fn execution_at_resolution(db: &LocalDb, owner_id: &str) -> Option<Executi
     })
 }
 
+struct LaneSnapshotContext<'a> {
+    wave: Option<&'a ReviewWaveAtResolution>,
+    agent_merge: bool,
+}
+
 async fn lane_snapshot_for_job(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -905,18 +1001,22 @@ async fn lane_snapshot_for_job(
     mr_id: &str,
     landed_source: Option<&str>,
     judged_source: Option<&str>,
-    wave: Option<&ReviewWaveAtResolution>,
+    context: LaneSnapshotContext<'_>,
 ) -> LaneSnapshot {
-    let recorded_head = db
+    let LaneSnapshotContext { wave, agent_merge } = context;
+    let recorded = db
         .query_opt(
-            "SELECT head_sha FROM merge_requests WHERE id = ?1",
+            "SELECT head_sha, project_id, source_branch FROM merge_requests WHERE id = ?1",
             (mr_id.to_string(),),
-            |row| row.opt_text(0),
+            |row| Ok((row.opt_text(0)?, row.text(1)?, row.text(2)?)),
         )
         .await
+        .map_err(|error| error.to_string());
+    let recorded_head = recorded
+        .as_ref()
         .ok()
-        .flatten()
-        .flatten();
+        .and_then(|row| row.as_ref())
+        .and_then(|(head, _, _)| head.clone());
     // The head a landing consumed outranks a cached PR head. Never the
     // recorded `merged_source_commit`: that is the cleanup coordinate, a
     // squash the landing moved the source onto, which no lane judged.
@@ -948,6 +1048,35 @@ async fn lane_snapshot_for_job(
         }
     };
     if snapshot.unread.is_none() {
+        if agent_merge {
+            if snapshot
+                .systematic_checks
+                .iter()
+                .any(LaneAtResolution::unverified)
+            {
+                let read = match (recorded, snapshot.head.as_deref()) {
+                    (Ok(Some((_, project, branch))), Some(head)) => {
+                        bounded_credit_read(
+                            CARRY_CREDIT_BOUND,
+                            credit_from_identical_heads(
+                                orch,
+                                db,
+                                job_id,
+                                &project,
+                                &branch,
+                                head,
+                                &mut snapshot.systematic_checks,
+                            ),
+                        )
+                        .await
+                    }
+                    (Err(reason), _) => Err(reason),
+                    _ => Err("the branch or its merged head was not recorded".to_string()),
+                };
+                snapshot.credit_unread = read.err();
+            }
+            snapshot.credited = Some(snapshot.credited_lanes());
+        }
         snapshot.unverified = Some(snapshot.unverified_lanes());
     }
     snapshot.landed_head = landed_head;
@@ -961,6 +1090,123 @@ async fn lane_snapshot_for_job(
 /// over eight days (16.4 s of 4,152; p99 4.0 s), so a bound that fires is a
 /// stuck projection rather than a slow one.
 pub(crate) const LANE_SNAPSHOT_BOUND: std::time::Duration = std::time::Duration::from_secs(20);
+
+// Credit is supplemental: allow about two p99 projection reads without
+// delaying the authoritative resolution behind an arbitrarily long chain.
+const CARRY_CREDIT_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn bounded_credit_read(
+    bound: std::time::Duration,
+    read: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<(), String> {
+    tokio::time::timeout(bound, read)
+        .await
+        .unwrap_or_else(|_| Err(format!("carry credit read exceeded {bound:?}")))
+}
+
+async fn credit_from_identical_heads(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    job_id: &str,
+    project_id: &str,
+    branch: &str,
+    head: &str,
+    lanes: &mut [LaneAtResolution],
+) -> Result<(), String> {
+    use crate::execution::{
+        checks_status::node_check_statuses_at_head, review_verdicts::proven_unchanged_predecessors,
+    };
+    let steps = proven_unchanged_predecessors(db, project_id, branch, head).await?;
+    let Some(first) = steps.first() else {
+        return Ok(());
+    };
+    for (index, step) in steps.iter().enumerate() {
+        let statuses = node_check_statuses_at_head(orch, job_id, &step.head)
+            .await
+            .ok_or_else(|| {
+                format!(
+                    "the check projection for {} could not be read",
+                    head_label(Some(&step.head))
+                )
+            })?;
+        let coordinate = CarryCoordinate {
+            head: &step.head,
+            carries: index + 1,
+            earlier_base: steps
+                .get(index + 1)
+                .map(|older| older.carried_onto.as_str()),
+            carried_onto: &first.carried_onto,
+        };
+        apply_carry_credit(lanes, &coordinate, &statuses);
+        for credit in lanes
+            .iter_mut()
+            .filter_map(|lane| lane.credited_from.as_mut())
+            .filter(|credit| credit.head == step.head)
+        {
+            let id = match &credit.observation {
+                Some(LaneObservation::Cited { id, .. }) => Some(id.as_str()),
+                _ => None,
+            };
+            credit.observation = Some(lane_observation(db, id, &credit.state).await);
+        }
+        if !lanes.iter().any(LaneAtResolution::seeks_carry_credit) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+struct CarryCoordinate<'a> {
+    head: &'a str,
+    carries: usize,
+    earlier_base: Option<&'a str>,
+    carried_onto: &'a str,
+}
+
+fn apply_carry_credit(
+    lanes: &mut [LaneAtResolution],
+    coordinate: &CarryCoordinate<'_>,
+    statuses: &[crate::execution::checks_status::NodeCheckStatus],
+) {
+    use crate::execution::checks_status::NodeCheckState;
+    for lane in lanes.iter_mut().filter(|lane| lane.seeks_carry_credit()) {
+        let Some(status) = statuses.iter().find(|status| status.name == lane.name) else {
+            continue;
+        };
+        let held = status.is_compile_held();
+        if !held && matches!(status.state, NodeCheckState::Pending | NodeCheckState::Running) {
+            continue;
+        }
+        if held || status.state != NodeCheckState::Passed {
+            lane.earlier_reading = Some(EarlierReading {
+                head: coordinate.head.to_string(),
+                state: if held {
+                    "held by a main compile break".to_string()
+                } else {
+                    status.state.settled_label().to_string()
+                },
+            });
+            continue;
+        }
+        lane.credited_from = Some(CarryCredit {
+            head: coordinate.head.to_string(),
+            state: "passed".to_string(),
+            passed: status.passed,
+            failed: status.failed,
+            skipped: status.skipped,
+            observation: status
+                .observation_id
+                .as_ref()
+                .map(|id| LaneObservation::Cited {
+                    id: id.clone(),
+                    uri: None,
+                }),
+            carries: coordinate.carries,
+            earlier_base: coordinate.earlier_base.map(str::to_string),
+            carried_onto: coordinate.carried_onto.to_string(),
+        });
+    }
+}
 
 /// `head` as an unread reason names it.
 fn head_label(head: Option<&str>) -> String {
@@ -1834,7 +2080,11 @@ async fn resolve_pr_node_in_context(
                 matches!(resolution, PrNodeResolution::Merge)
                     .then(|| pin.as_ref().and_then(|pin| pin.judged_source.as_deref()))
                     .flatten(),
-                wave_in_flight.as_ref(),
+                LaneSnapshotContext {
+                    wave: wave_in_flight.as_ref(),
+                    agent_merge: matches!(resolution, PrNodeResolution::Merge)
+                        && matches!(&resolver, Resolver::Performed(Some(actor)) if actor.actor_kind == "agent"),
+                },
             )
             .await;
             (wave_in_flight, lane_snapshot)
@@ -4653,6 +4903,125 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn carry_credit_keeps_nearest_passes_even_when_the_read_times_out() {
+        use crate::execution::checks_status::{test_status, NodeCheckState::*};
+        let mut snapshot = LaneSnapshot::parse(
+            r#"{"systematicChecks":[
+          {"name":"queued","state":"pending","when":"review","noVerdict":{"reason":"queued"}},
+          {"name":"never","state":"pending","when":"write","noVerdict":{"reason":"neverRan"}},
+          {"name":"ended","state":"unverified","when":"review","noVerdict":{"reason":"ended"}},
+          {"name":"red","state":"pending","when":"review","noVerdict":{"reason":"neverRan"}},
+          {"name":"held","state":"pending","when":"review","noVerdict":{"reason":"neverRan"}},
+          {"name":"inapplicable","state":"pending","when":"review","noVerdict":{"reason":"neverRan"}},
+          {"name":"unverified","state":"pending","when":"review","noVerdict":{"reason":"neverRan"}},
+          {"name":"pending","state":"pending","when":"review","noVerdict":{"reason":"neverRan"}},
+          {"name":"current","state":"passed","when":"review"},
+          {"name":"main-own","state":"unverified","when":"review","mainOwn":{"kind":"baseCompileHold"}}
+        ]}"#,
+        );
+        assert_eq!(snapshot.systematic_checks.len(), 10);
+        assert!(snapshot
+            .systematic_checks
+            .iter()
+            .all(|lane| !lane.credited()));
+        let status = |name, state| test_status(name, "advisory", "review", state);
+        let mut queued = status("queued", Passed);
+        queued.passed = Some(5);
+        queued.observation_id = Some("obs-pass".into());
+        let mut held = status("held", Passed);
+        held.failure_kind = Some(
+            crate::execution::checks::CheckFailureKind::BaseCompileHeld
+                .as_str()
+                .into(),
+        );
+        snapshot.credit_unread = bounded_credit_read(std::time::Duration::from_millis(10), async {
+            apply_carry_credit(
+                &mut snapshot.systematic_checks,
+                &CarryCoordinate {
+                    head: "near",
+                    carries: 1,
+                    earlier_base: Some("old"),
+                    carried_onto: "new",
+                },
+                &[
+                    queued,
+                    status("never", Passed),
+                    status("ended", Passed),
+                    status("red", Failed),
+                    held,
+                    status("inapplicable", NotApplicable),
+                    status("unverified", Unverified),
+                    status("pending", Pending),
+                    status("current", Passed),
+                    status("main-own", Passed),
+                ],
+            );
+            apply_carry_credit(
+                &mut snapshot.systematic_checks,
+                &CarryCoordinate {
+                    head: "far",
+                    carries: 2,
+                    earlier_base: None,
+                    carried_onto: "new",
+                },
+                &[
+                    status("queued", Passed),
+                    status("red", Passed),
+                    status("held", Passed),
+                    status("unverified", Passed),
+                    status("pending", Passed),
+                ],
+            );
+            std::future::pending().await
+        })
+        .await
+        .err();
+        assert_eq!(
+            snapshot.credit_unread.as_deref(),
+            Some("carry credit read exceeded 10ms")
+        );
+        let lane = &snapshot.systematic_checks[0];
+        let credit = lane.credited_from.as_ref().unwrap();
+        assert_eq!(lane.no_verdict, Some(NoVerdict::Queued));
+        assert_eq!(credit.head, "near");
+        assert_eq!(credit.passed, Some(5));
+        assert_eq!(
+            credit.observation,
+            Some(LaneObservation::Cited {
+                id: "obs-pass".into(),
+                uri: None
+            })
+        );
+        assert_eq!(
+            snapshot.systematic_checks[3]
+                .earlier_reading
+                .as_ref()
+                .unwrap()
+                .state,
+            "failed"
+        );
+        assert_eq!(
+            snapshot.unverified_lanes(),
+            ["red", "held", "inapplicable", "unverified"]
+        );
+        assert_eq!(snapshot.credited_lanes(), ["queued", "never", "ended", "pending"]);
+        snapshot.unverified = Some(snapshot.unverified_lanes());
+        snapshot.credited = Some(snapshot.credited_lanes());
+        assert_eq!(
+            LaneSnapshot::parse(&serde_json::to_string(&snapshot).unwrap()),
+            snapshot
+        );
+        let rendered =
+            render_resolution_provenance(&attribution_with(snapshot), &ProvenanceLinks::default());
+        assert!(
+            rendered.contains(
+                "no verdict on this head; judged on `near` (same patch): passed (5 passed)"
+            ),
+            "{rendered}"
+        );
+    }
+
     /// A review lane still waiting on the wave this resolution cancels is named
     /// as cancelled by it, with the wave's attempt. A lane no wave of this
     /// resolution was running still reads as having had no verdict yet, and
@@ -4662,6 +5031,8 @@ mod tests {
         use crate::execution::checks_status::{test_status, NodeCheckState};
         let mut snapshot = LaneSnapshot {
             unverified: None,
+            credited: None,
+            credit_unread: None,
             unread: None,
             landed_head: None,
             execution: None,
@@ -4706,6 +5077,8 @@ mod tests {
     fn the_lane_record_keeps_each_lanes_state_and_drops_its_detail() {
         let snapshot = LaneSnapshot {
             unverified: None,
+            credited: None,
+            credit_unread: None,
             unread: None,
             landed_head: None,
             execution: Some(ExecutionAtResolution {
@@ -4765,6 +5138,8 @@ mod tests {
     fn provenance_renders_the_lanes_as_a_table_with_links() {
         let attribution = attribution_with(LaneSnapshot {
             unverified: None,
+            credited: None,
+            credit_unread: None,
             unread: None,
             landed_head: None,
             execution: Some(ExecutionAtResolution {
@@ -4846,6 +5221,8 @@ mod tests {
             .collect::<Vec<_>>();
         let attribution = attribution_with(LaneSnapshot {
             unverified: None,
+            credited: None,
+            credit_unread: None,
             unread: None,
             landed_head: None,
             execution: Some(ExecutionAtResolution {
@@ -5124,6 +5501,8 @@ mod tests {
         lanes[3].observation = Some(lane_observation(&db, None, "pending").await);
         let snapshot = LaneSnapshot {
             unverified: None,
+            credited: None,
+            credit_unread: None,
             unread: None,
             landed_head: None,
             execution: None,

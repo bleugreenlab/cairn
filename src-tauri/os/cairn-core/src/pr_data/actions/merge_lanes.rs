@@ -7,7 +7,7 @@
 //! told to the operator (tenets 1359 and 1500).
 
 use super::resolution::{
-    short_head, LaneAtResolution, LaneObservation, LaneSnapshot, MainOwn, NoVerdict,
+    short_head, CarryCredit, LaneAtResolution, LaneObservation, LaneSnapshot, MainOwn, NoVerdict,
 };
 
 /// What the paragraph says beside the lanes themselves.
@@ -56,6 +56,22 @@ pub(super) fn merge_lanes_paragraph(
         .copied()
         .filter(|lane| lane.unverified())
         .collect::<Vec<_>>();
+    let mut groups: Vec<(&CarryCredit, Vec<(&str, &CarryCredit)>)> = Vec::new();
+    for lane in &applicable {
+        let Some(credit) = &lane.credited_from else {
+            continue;
+        };
+        let line = (lane.name.as_str(), credit);
+        match groups
+            .iter_mut()
+            .find(|(earlier, _)| earlier.head == credit.head)
+        {
+            Some((_, names)) => names.push(line),
+            None => groups.push((credit, vec![line])),
+        }
+    }
+    groups.sort_by_key(|(credit, _)| credit.carries);
+    let credited = groups.iter().map(|(_, names)| names.len()).sum::<usize>();
     // A red main does not account for is the branch's own.
     let red = applicable
         .iter()
@@ -73,22 +89,40 @@ pub(super) fn merge_lanes_paragraph(
     if applicable.is_empty() {
         return format!("Branch lanes: none applies to this change on {head}.");
     }
-    if unverified.is_empty() && red.is_empty() && main_own.is_empty() {
-        return format!(
+    let on_head = applicable.len() - unverified.len() - credited - main_own.len();
+    let all_answered = unverified.is_empty() && red.is_empty() && main_own.is_empty();
+    let mut out = if all_answered && credited == 0 {
+        format!(
             "Branch lanes: every lane that applies to this change ({}) had a verdict on {head}.",
             applicable.len()
+        )
+    } else if all_answered {
+        format!(
+            "Branch lanes: every lane that applies to this change ({}) had a verdict: {on_head} on {head}, {credited} judged on the same patch at earlier heads.",
+            applicable.len()
+        )
+    } else {
+        let mut summary = format!(
+            "Branch lanes on {head}: {} of {} that apply to this change had no verdict",
+            unverified.len(),
+            applicable.len()
         );
-    }
-    let mut out = format!(
-        "Branch lanes on {head}: {} of {} that apply to this change had no verdict",
-        unverified.len(),
-        applicable.len()
-    );
-    match red.len() {
-        0 => out.push('.'),
-        1 => out.push_str(", and 1 was red."),
-        n => out.push_str(&format!(", and {n} were red.")),
-    }
+        if credited > 0 {
+            summary.push_str(&format!(
+                ", {on_head} had a verdict on this head, and {credited} were judged on earlier heads with the same patch"
+            ));
+        }
+        match red.len() {
+            0 => summary.push('.'),
+            n if credited > 0 => {
+                let verb = if n == 1 { "was" } else { "were" };
+                summary.push_str(&format!("; {n} {verb} red on this head."));
+            }
+            1 => summary.push_str(", and 1 was red."),
+            n => summary.push_str(&format!(", and {n} were red.")),
+        }
+        summary
+    };
     for lane in &unverified {
         out.push_str(&format!("\n- {}: {}", lane.name, no_verdict_reason(lane)));
     }
@@ -101,12 +135,44 @@ pub(super) fn merge_lanes_paragraph(
     if !main_own.is_empty() {
         out.push_str(&format!("\nMain's own: {}.", main_own.join("; ")));
     }
+    for (credit, lanes) in groups {
+        let carry = if credit.carries == 1 {
+            "carry"
+        } else {
+            "carries"
+        };
+        let new_base = short_head(&credit.carried_onto);
+        let base = match credit.earlier_base.as_deref() {
+            Some(earlier) => format!("from `{}` onto `{new_base}`", short_head(earlier)),
+            None => format!("onto base `{new_base}`"),
+        };
+        out.push_str(&format!(
+            "
+Judged on `{}` (the patch stayed unchanged across {} recorded {carry} {base}):",
+            short_head(&credit.head),
+            credit.carries,
+        ));
+        for (name, credit) in lanes {
+            out.push_str(&format!(
+                "
+- {name}: {}{}",
+                credit.verdict(),
+                observation_suffix(credit.observation.as_ref()),
+            ));
+        }
+    }
     if let Some(practice) = tenet_line(&unverified, &red, context.repairs_main) {
         out.push('\n');
         out.push_str(&practice);
     }
     let mut closing = Vec::new();
-    if let Some(attempt) = unverified
+    if let Some(reason) = &snapshot.credit_unread {
+        closing.push(format!(
+            "Whether an earlier head with the same patch answered the remaining lanes could not be read ({}). The merge is unaffected.",
+            reason.trim_end_matches('.')
+        ));
+    }
+    if let Some(attempt) = applicable
         .iter()
         .find_map(|lane| lane.cancelled_by.as_deref())
     {
@@ -176,6 +242,13 @@ fn no_verdict_reason(lane: &LaneAtResolution) -> String {
         None => format!("{state}, no verdict"),
     };
     let reason = no_verdict_on_head(lane, in_wave);
+    if let Some(earlier) = &lane.earlier_reading {
+        return format!(
+            "{reason} (an earlier head with the same patch read {} on `{}`)",
+            earlier.state,
+            short_head(&earlier.head),
+        );
+    }
     // An older wave's reading is shown for provenance; it is not this head's.
     match (&lane.verified_on, lane.state.as_str()) {
         (Some(earlier), state) if !matches!(state, "pending" | "running") => format!(
@@ -193,13 +266,7 @@ fn no_verdict_on_head(lane: &LaneAtResolution, in_wave: impl Fn(&str) -> String)
         Some(NoVerdict::Ended {
             detail: Some(detail),
         }) if lane.state == "unverified" => {
-            let cited = match &lane.observation {
-                Some(LaneObservation::Cited { uri: Some(uri), .. }) => format!(" ({uri})"),
-                Some(LaneObservation::Cited { id, uri: None }) => {
-                    format!(" (observation `{id}`)")
-                }
-                _ => String::new(),
-            };
+            let cited = observation_suffix(lane.observation.as_ref());
             format!(
                 "unverified \u{2014} {}{cited}",
                 detail.trim_end_matches('.')
@@ -216,6 +283,14 @@ fn no_verdict_on_head(lane: &LaneAtResolution, in_wave: impl Fn(&str) -> String)
         Some(NoVerdict::Ended { detail: None }) => "ended without a verdict".to_string(),
         Some(NoVerdict::Unsupported { .. }) => "this build cannot run it".to_string(),
         None => "no verdict".to_string(),
+    }
+}
+
+fn observation_suffix(observation: Option<&LaneObservation>) -> String {
+    match observation {
+        Some(LaneObservation::Cited { uri: Some(uri), .. }) => format!(" ({uri})"),
+        Some(LaneObservation::Cited { id, uri: None }) => format!(" (observation `{id}`)"),
+        _ => String::new(),
     }
 }
 
@@ -297,6 +372,8 @@ mod tests {
             failure: None,
             cancelled_by: None,
             no_verdict,
+            credited_from: None,
+            earlier_reading: None,
             main_own: None,
         }
     }
@@ -330,16 +407,95 @@ mod tests {
         );
     }
 
-    /// A verdict kept across an unchanged replay is a verdict on the head.
-    #[test]
-    fn a_verdict_carried_from_an_unchanged_replay_counts() {
-        let mut carried = lane("rust-tests", "review", "passed", None);
-        carried.verified_on = Some(super::super::resolution::LaneHead {
-            head: "0123456789ab".to_string(),
+    fn credited(name: &str) -> LaneAtResolution {
+        let mut lane = lane(name, "review", "pending", Some(NoVerdict::NeverRan));
+        lane.credited_from = Some(CarryCredit {
+            head: "0123456789ab".into(),
+            state: "passed".into(),
+            passed: Some(3),
+            failed: None,
+            skipped: None,
+            observation: Some(LaneObservation::Cited {
+                id: "obs".into(),
+                uri: Some("cairn://p/cairn/check-observations/7".into()),
+            }),
+            carries: 1,
+            earlier_base: Some("old".into()),
+            carried_onto: "new".into(),
         });
-        let lanes = snapshot(vec![carried]);
-        assert!(merge_lanes_paragraph(Ok(&lanes), &AGENT)
-            .contains("every lane that applies to this change (1) had a verdict"));
+        lane
+    }
+
+    #[test]
+    fn credited_lanes_are_judged_on_an_earlier_head_not_the_merged_head() {
+        let mut lanes = vec![lane("rust-lint", "review", "passed", None)];
+        lanes.extend(
+            [
+                "frontend-tests",
+                "lint",
+                "rust-tests",
+                "uri-wasm",
+                "uri-wasm-inputs",
+                "workspace-hack",
+            ]
+            .map(credited),
+        );
+        lanes[1].cancelled_by = Some("att-1".into());
+        assert_eq!(
+            merge_lanes_paragraph(Ok(&snapshot(lanes)), &AGENT),
+            "Branch lanes: every lane that applies to this change (7) had a verdict: 1 on the merged head `060f1aee6d16`, 6 judged on the same patch at earlier heads.\n\
+             Judged on `0123456789ab` (the patch stayed unchanged across 1 recorded carry from `old` onto `new`):\n\
+             - frontend-tests: passed (3 passed) (cairn://p/cairn/check-observations/7)\n\
+             - lint: passed (3 passed) (cairn://p/cairn/check-observations/7)\n\
+             - rust-tests: passed (3 passed) (cairn://p/cairn/check-observations/7)\n\
+             - uri-wasm: passed (3 passed) (cairn://p/cairn/check-observations/7)\n\
+             - uri-wasm-inputs: passed (3 passed) (cairn://p/cairn/check-observations/7)\n\
+             - workspace-hack: passed (3 passed) (cairn://p/cairn/check-observations/7)\n\
+             This merge cancelled review wave `att-1`; main's cadence runs the suites on the new tip."
+        );
+    }
+
+    #[test]
+    fn only_uncredited_gaps_are_named_by_the_tenet() {
+        let mut far = credited("lint");
+        let credit = far.credited_from.as_mut().unwrap();
+        credit.head = "far".into();
+        credit.carries = 2;
+        credit.earlier_base = None;
+        let lanes = snapshot(vec![
+            far,
+            lane("typecheck", "review", "pending", Some(NoVerdict::NeverRan)),
+            credited("rust-tests"),
+        ]);
+        assert_eq!(
+            merge_lanes_paragraph(Ok(&lanes), &AGENT),
+            "Branch lanes on the merged head `060f1aee6d16`: 1 of 3 that apply to this change had no verdict, 0 had a verdict on this head, and 2 were judged on earlier heads with the same patch.\n\
+             - typecheck: never ran on this head\n\
+             Judged on `0123456789ab` (the patch stayed unchanged across 1 recorded carry from `old` onto `new`):\n\
+             - rust-tests: passed (3 passed) (cairn://p/cairn/check-observations/7)\n\
+             Judged on `far` (the patch stayed unchanged across 2 recorded carries onto base `new`):\n\
+             - lint: passed (3 passed) (cairn://p/cairn/check-observations/7)\n\
+             Merged without verdicts from: typecheck (tenet 1529: an agent merges a head only once each branch lane that applies has a verdict on it, and not over a red of its own).\n\
+             Lane detail: cairn://p/cairn/1/1/builder/checks"
+        );
+    }
+
+    #[test]
+    fn unread_credit_keeps_the_merged_head_reading() {
+        let mut lanes = snapshot(vec![lane(
+            "typecheck",
+            "review",
+            "pending",
+            Some(NoVerdict::NeverRan),
+        )]);
+        lanes.credit_unread = Some("carry credit read exceeded 10s".into());
+        assert_eq!(
+            merge_lanes_paragraph(Ok(&lanes), &AGENT),
+            "Branch lanes on the merged head `060f1aee6d16`: 1 of 1 that apply to this change had no verdict.\n\
+             - typecheck: never ran on this head\n\
+             Merged without verdicts from: typecheck (tenet 1529: an agent merges a head only once each branch lane that applies has a verdict on it, and not over a red of its own).\n\
+             Whether an earlier head with the same patch answered the remaining lanes could not be read (carry credit read exceeded 10s). The merge is unaffected. Lane detail: cairn://p/cairn/1/1/builder/checks"
+        );
     }
 
     #[test]

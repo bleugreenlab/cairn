@@ -23,7 +23,7 @@ const REPLAY_CHAIN_LIMIT: usize = 256;
 macro_rules! replay_predecessor {
     ($proof:literal) => {
         concat!(
-            "SELECT a.head_before FROM branch_advance_acceptances a
+            "SELECT a.head_before, a.base_commit FROM branch_advance_acceptances a
              WHERE a.project_id = ?1 AND a.branch = ?2 AND a.head_after = ?3
                AND a.status = 'accepted'
                AND a.head_before != a.head_after
@@ -50,6 +50,12 @@ const PROVEN_PREDECESSOR_SQL: &str = replay_predecessor!(
             AND c.outcome = 'unchanged')"
 );
 
+pub(crate) struct ReplayPredecessor {
+    pub(crate) head: String,
+    /// The base installed by the carry *from* this head.
+    pub(crate) carried_onto: String,
+}
+
 async fn walk_replays_conn(
     conn: &TrackedConnection,
     project_id: &str,
@@ -57,12 +63,13 @@ async fn walk_replays_conn(
     mut head: String,
     stop: Option<&str>,
     tolerance: ReplayTolerance,
-) -> Result<String, DbError> {
+) -> Result<Vec<ReplayPredecessor>, DbError> {
     let sql = match tolerance {
         ReplayTolerance::KeepsReviewWake => REPLAY_PREDECESSOR_SQL,
         ReplayTolerance::ProvenUnchanged => PROVEN_PREDECESSOR_SQL,
     };
     let mut seen = HashSet::from([head.clone()]);
+    let mut predecessors = Vec::new();
     for _ in 0..REPLAY_CHAIN_LIMIT {
         if stop == Some(head.as_str()) {
             break;
@@ -75,9 +82,13 @@ async fn walk_replays_conn(
         if !seen.insert(before.clone()) {
             break;
         }
+        predecessors.push(ReplayPredecessor {
+            head: before.clone(),
+            carried_onto: row.text(1)?,
+        });
         head = before;
     }
-    Ok(head)
+    Ok(predecessors)
 }
 
 async fn walk_replays(
@@ -87,7 +98,7 @@ async fn walk_replays(
     head: &str,
     stop: Option<&str>,
     tolerance: ReplayTolerance,
-) -> Result<String, String> {
+) -> Result<Vec<ReplayPredecessor>, String> {
     let (project_id, branch, head, stop) = (
         project_id.to_string(),
         branch.to_string(),
@@ -125,6 +136,30 @@ pub(crate) async fn replay_invariant_head(
         ReplayTolerance::KeepsReviewWake,
     )
     .await
+    .map(|steps| {
+        steps
+            .into_iter()
+            .last()
+            .map_or_else(|| head.to_string(), |step| step.head)
+    })
+}
+
+/// Earlier heads with the same patch, nearest first, proven by recorded carries.
+pub(crate) async fn proven_unchanged_predecessors(
+    db: &LocalDb,
+    project_id: &str,
+    branch: &str,
+    head: &str,
+) -> Result<Vec<ReplayPredecessor>, String> {
+    walk_replays(
+        db,
+        project_id,
+        branch,
+        head,
+        None,
+        ReplayTolerance::ProvenUnchanged,
+    )
+    .await
 }
 
 /// Whether a recorded review (or round anchor) at `before` applies to `head`.
@@ -135,16 +170,18 @@ pub async fn proven_unchanged_replay(
     before: &str,
     head: &str,
 ) -> Result<bool, String> {
-    Ok(walk_replays(
-        db,
-        project_id,
-        branch,
-        head,
-        Some(before),
-        ReplayTolerance::ProvenUnchanged,
-    )
-    .await?
-        == before)
+    Ok(head == before
+        || walk_replays(
+            db,
+            project_id,
+            branch,
+            head,
+            Some(before),
+            ReplayTolerance::ProvenUnchanged,
+        )
+        .await?
+        .last()
+        .is_some_and(|step| step.head == before))
 }
 
 #[derive(Debug)]
@@ -163,7 +200,9 @@ enum Gate {
 
 fn next_round(reviewer_node: &str, stopped: bool) -> String {
     if stopped {
-        format!("Review at {reviewer_node} has reached its round limit. Ask the issue's filer to grant another round, then file again.")
+        format!(
+            "Review at {reviewer_node} has reached its round limit. Ask the issue's filer to grant another round, then file again."
+        )
     } else {
         format!("Message {reviewer_node} for a review of this head, then file again.")
     }
@@ -350,10 +389,10 @@ pub async fn require_approval(
                 .map_err(|error| DbError::internal(error.to_string()))?;
             match data.get("verdict").and_then(serde_json::Value::as_str) {
                 Some("approved") => {
-                    let approved = walk_replays_conn(
+                    let approved = head == commit || walk_replays_conn(
                         conn, &project_id, &branch, head, Some(&commit),
                         ReplayTolerance::ProvenUnchanged,
-                    ).await? == commit;
+                    ).await?.last().is_some_and(|step| step.head == commit);
                     let approval = Approval { verdict_uri, version: row.i64(0)?, commit, reviewer_node };
                     Ok(if approved { Gate::Approved(approval) } else { Gate::Stale(approval, next) })
                 }
@@ -486,6 +525,24 @@ mod tests {
                      ('p','/store','b','R2','R3','unreadable','unavailable',5),
                      ('p','/store','other','R2','R4','unchanged',NULL,6);"
         ).await.unwrap();
+
+        let heads = |steps: Vec<ReplayPredecessor>| {
+            steps.into_iter().map(|step| step.head).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            heads(
+                proven_unchanged_predecessors(&db, "p", "b", "R2")
+                    .await
+                    .unwrap()
+            ),
+            ["R1", "A"]
+        );
+        for head in ["B", "R3", "R4"] {
+            assert!(proven_unchanged_predecessors(&db, "p", "b", head)
+                .await
+                .unwrap()
+                .is_empty());
+        }
 
         let exact = approval("A").await.unwrap();
         assert_eq!(exact.version, 1);
@@ -640,6 +697,33 @@ mod tests {
             }
             out
         };
+        db.execute_script(
+            "INSERT INTO branch_advance_acceptances
+               (id, project_id, store_path, branch, head_before, head_after, base_branch,
+                base_commit, captured_operation, dropped_commits_json, inherited_drops_json,
+                status, created_at)
+               VALUES('cycle','p','/store','b','R2','A','main','base','op','[]','[]','accepted',7);
+             INSERT INTO replay_comparisons
+               (project_id, store_path, bookmark, before_commit, after_commit, outcome, reason, observed_ms)
+               VALUES('p','/store','b','R2','A','unchanged',NULL,7),
+                     ('p','/store','b','R1','R2','changed',NULL,8);"
+        ).await.unwrap();
+        assert!(proven_unchanged_predecessors(&db, "p", "b", "R2")
+            .await
+            .unwrap()
+            .is_empty());
+        db.execute_script("DELETE FROM replay_comparisons WHERE outcome = 'changed';")
+            .await
+            .unwrap();
+        assert_eq!(
+            heads(
+                proven_unchanged_predecessors(&db, "p", "b", "R2")
+                    .await
+                    .unwrap()
+            ),
+            ["R1", "A"]
+        );
+
         let two_pairs = duplicate(&build, &["Builder", "Review", "Verdict"]);
         assert!(require_verdict_node(&db, &two_pairs).await.is_err());
         let two_reviews = duplicate(&build, &["Review", "Verdict"]);
