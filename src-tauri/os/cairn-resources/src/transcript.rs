@@ -2703,7 +2703,10 @@ mod tests {
         }
     }
 
-    async fn assert_turn_view_does_not_restore_abandoned_suffix(db: &LocalDb, tied: &str) {
+    async fn assert_turn_view_does_not_restore_abandoned_suffix(
+        db: &LocalDb,
+        fixture: &cairn_core::internal::storage::history_pack::testing::FixtureEvents,
+    ) {
         use cairn_core::transcripts::history::{load_job_history, HistoryMode};
         db.execute_script(
             "INSERT INTO sessions(id,job_id,status,parent_session_id,created_at,updated_at)
@@ -2718,12 +2721,16 @@ mod tests {
         let audit = load_job_history(db, "job-1", HistoryMode::Audit)
             .await
             .unwrap();
-        let cut = audit.iter().position(|event| event.id == tied).unwrap();
-        let suffix: Vec<&str> = audit[cut..]
-            .iter()
-            .filter(|event| event.id != "corrected")
-            .map(|event| event.id.as_str())
-            .collect();
+        // The same-second restored row displays after the cut but reserved
+        // its sequence before it, so it is not part of the abandoned suffix.
+        let suffix = [
+            &fixture.tied,
+            &fixture.read_result,
+            &fixture.degraded,
+            &fixture.undecodable,
+            &fixture.second_run,
+            &fixture.second_session,
+        ];
         db.execute(
             "INSERT INTO message_replacements
              (id,job_id,idempotency_key,request_payload,expected_history_revision,send_generation,
@@ -2733,7 +2740,7 @@ mod tests {
              VALUES ('op','job-1','key','{}',0,0,'delivery',0,'turn-1','sess-1','{}',
                      ?1,0,?2,'installed','sess-3','turn-3','corrected',1,30,?3,'run-3')",
             params![
-                tied,
+                fixture.tied.as_str(),
                 serde_json::to_string(&suffix).unwrap(),
                 serde_json::json!({"kind":"cold","reason":"fixture","seed":""}).to_string(),
             ],
@@ -2749,11 +2756,11 @@ mod tests {
         let rows = finish_turn_rows(db, "job-1", "turn-1", gathered)
             .await
             .unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].data, audit[0].data);
+        let retained: Vec<_> = rows.iter().map(|event| event.sequence).collect();
+        assert_eq!(retained, [1, 2]);
         assert!(turn_event_rows(db, "turn-1").await.unwrap().len() > rows.len());
         // Single-event detail stays the labelled audit view of the physical row.
-        let abandoned = &audit[cut];
+        let abandoned = audit.iter().find(|event| event.id == fixture.tied).unwrap();
         let detail = render_single_event(db, &abandoned.run_id, abandoned.sequence, Ok(None))
             .await
             .unwrap();
@@ -2768,7 +2775,7 @@ mod tests {
         use cairn_core::transcripts::history::{load_job_history_reporting, HistoryMode};
         let db = cairn_core::internal::storage::migrated_test_db("stream-prefix-parity").await;
         let fixture = seed_fixture_execution(&db, "other-job-history").await;
-        assert_turn_view_does_not_restore_abandoned_suffix(&db, &fixture.tied).await;
+        assert_turn_view_does_not_restore_abandoned_suffix(&db, &fixture).await;
         db.execute_script(
             "INSERT INTO jobs(id,execution_id,project_id,status,current_session_id,created_at,updated_at)
              VALUES ('stream-job','exec-1','p','complete','stream-session',30,30);

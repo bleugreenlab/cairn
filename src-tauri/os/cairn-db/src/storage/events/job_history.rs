@@ -3,7 +3,7 @@
 //! The one full-source reader of a job's transcript. Active mode applies the
 //! replacement journal (`message_replacements::project_events`); Audit returns
 //! every physical row. Windowed UI reads apply the same projection page by page
-//! through `message_replacements::active_layout`.
+//! through `message_replacements::positioned_layout`.
 use std::collections::HashMap;
 
 use crate::models::Event;
@@ -17,6 +17,8 @@ pub use crate::storage::message_replacements::HistoryMode;
 pub struct LoadedJobHistory {
     pub replacements: Vec<HistoryReplacement>,
     pub events: Vec<Event>,
+    /// Stored job-run ordinals, independent of the history's display order.
+    pub run_sequences: HashMap<String, i64>,
     pub reconstruction: HashMap<String, Reconstruction>,
     /// Original physical insertion coordinates, preserved by history packs.
     /// Derived carrier items inherit their carrier's coordinate.
@@ -101,13 +103,18 @@ async fn load_job_history_paged(
 ) -> DbResult<LoadedJobHistory> {
     let page_rows = page_rows.max(1);
     let changes = installed_history(db, job_id).await?;
-    let run_ids = db
+    let runs = db
         .query_all(
-            "SELECT id FROM runs WHERE job_id = ?1 ORDER BY created_at ASC, rowid ASC",
+            "SELECT id, run_seq FROM runs WHERE job_id = ?1 ORDER BY created_at ASC, rowid ASC",
             (job_id.to_string(),),
-            |row| row.text(0),
+            |row| Ok((row.text(0)?, row.opt_i64(1)?)),
         )
         .await?;
+    let run_ids: Vec<_> = runs.iter().map(|(id, _)| id.clone()).collect();
+    let run_sequences = runs
+        .into_iter()
+        .filter_map(|(id, seq)| Some((id, seq?)))
+        .collect();
     let mut reader = HistoryReader::new(db);
     reader.prime_runs(&run_ids).await?;
     let mut ordered = Vec::new();
@@ -149,7 +156,7 @@ async fn load_job_history_paged(
             "active history changed while it was being read; retry".into(),
         ));
     }
-    let events = project_events(ordered, &changes, mode)?;
+    let events = project_events(ordered, &changes, mode, &run_sequences)?;
     // Item rows are derived views of one immutable carrier and inherit its proof.
     for event in &events {
         if reconstruction.contains_key(&event.id) {
@@ -181,6 +188,7 @@ async fn load_job_history_paged(
     }
     Ok(LoadedJobHistory {
         replacements: changes,
+        run_sequences,
         events,
         reconstruction,
         source_rowids,
@@ -203,7 +211,7 @@ mod tests {
         Option<Vec<u8>>,
     );
 
-    /// Three runs whose ids sort differently from their creation order, one run
+    /// Three runs whose stored numbers disagree with creation order, one run
     /// several pages long with `created_at` running against insertion order and
     /// with ties, a zstd row, and a quarantined row.
     async fn paged_history_fixture() -> LocalDb {
@@ -211,7 +219,8 @@ mod tests {
         seed_chain(&db, "/nonexistent/job-history", None).await;
         db.execute_script(
             "INSERT INTO runs(id, job_id, status, created_at, updated_at) VALUES ('run-c','job','exited',2,2);
-             INSERT INTO runs(id, job_id, status, created_at, updated_at) VALUES ('run-a','job','exited',3,3);",
+             INSERT INTO runs(id, status, created_at, updated_at) VALUES ('run-a','exited',1,3);
+             UPDATE runs SET job_id = 'job' WHERE id = 'run-a';",
         )
         .await
         .unwrap();
@@ -330,6 +339,8 @@ mod tests {
 
         assert_eq!(comparable(&paged.events), comparable(&unpaged.events));
         assert_eq!(paged.source_rowids, unpaged.source_rowids);
+        assert_eq!(paged.run_sequences, unpaged.run_sequences);
+        assert!(paged.run_sequences["run-a"] > paged.run_sequences["run-c"]);
         assert!(paged
             .events
             .iter()
@@ -341,8 +352,8 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "r-plain", "r-zstd", "r-secret", "c-8", "c-9", "c-6", "c-7", "c-4", "c-5", "c-2",
-                "c-3", "c-0", "c-1", "a-0", "a-1"
+                "r-plain", "r-zstd", "r-secret", "a-0", "a-1", "c-8", "c-9", "c-6", "c-7", "c-4",
+                "c-5", "c-2", "c-3", "c-0", "c-1"
             ]
         );
         assert!(paged.events[1].data.contains("from the archive"));

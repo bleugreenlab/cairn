@@ -10,15 +10,16 @@ use cairn_db::storage::events::history::{
     sort_chat_order, BodyProjection, EventFilter, HistoryError, HistoryReader,
 };
 use cairn_db::storage::message_replacements::{
-    active_layout, derived_item_id, effects_notice_event, effects_notice_id, installed_history,
-    installed_revision, retained_carrier_items, ActiveLayout, HistoryReplacement, JournalRejected,
+    derived_item_id, effects_notice_event, effects_notice_id, installed_history,
+    installed_revision, positioned_layout, retained_carrier_items, HistoryReplacement,
+    JournalPosition, JournalRejected, SuffixPlacement,
 };
 use cairn_db::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_db::turso::{params, Row, Value};
 use cairn_domain::{CodexRetryTerminal, Event, Prompt, Run, RunStatus, TurnEndReason};
 use cairn_models::continuation::tool_call_summary;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 
@@ -355,9 +356,9 @@ pub async fn locate_job_event(
 #[derive(Default)]
 struct ActiveWindowHistory {
     revision: i64,
-    hidden: HashSet<String>,
-    /// From this sequence on, a run's rows are abandoned, late completions too.
-    abandoned_from: std::collections::HashMap<String, i64>,
+    relocated: HashSet<String>,
+    suffix: SuffixPlacement,
+    run_sequences: HashMap<String, i64>,
     slots: Vec<PlacedSlot>,
 }
 
@@ -391,11 +392,11 @@ impl ActiveWindowHistory {
     }
 
     fn hides_at(&self, event_id: &str, run_id: &str, sequence: i64) -> bool {
-        self.hidden.contains(event_id)
-            || self
-                .abandoned_from
-                .get(run_id)
-                .is_some_and(|from| sequence >= *from)
+        self.relocated.contains(event_id)
+            || self.run_sequences.get(run_id).is_some_and(|&run_seq| {
+                self.suffix
+                    .hides(event_id, JournalPosition { run_seq, sequence })
+            })
     }
 
     fn hides(&self, event: &Event) -> bool {
@@ -415,9 +416,8 @@ impl ActiveWindowHistory {
     fn slot_showing(&self, event_id: &str) -> Option<&PlacedSlot> {
         self.correction_slot(event_id).or_else(|| {
             self.slots.iter().find(|slot| {
-                ((0..usize::try_from(slot.retained_items).unwrap_or(0))
+                (0..usize::try_from(slot.retained_items).unwrap_or(0))
                     .any(|ordinal| derived_item_id(&slot.slot_event_id, ordinal) == event_id)
-                    && !self.hidden.contains(event_id))
                     || slot
                         .notices
                         .iter()
@@ -461,7 +461,6 @@ impl PlacedSlot {
     async fn rows(
         &self,
         reader: &mut HistoryReader<'_>,
-        hidden: &HashSet<String>,
     ) -> Result<Vec<(LogicalPosition, Event)>, CairnError> {
         let mut rows = Vec::new();
         if self.retained_items > 0 {
@@ -471,9 +470,7 @@ impl PlacedSlot {
                 .into_iter()
                 .enumerate()
             {
-                if !hidden.contains(&item.id) {
-                    rows.push((self.logical(ordinal as i64), item));
-                }
+                rows.push((self.logical(ordinal as i64), item));
             }
         }
         for (index, notice) in self.notices.iter().enumerate() {
@@ -528,11 +525,6 @@ async fn resolve_active_history(
     if replacements.is_empty() {
         return Ok(Ok(ActiveWindowHistory::default()));
     }
-    let layout = match active_layout(&replacements) {
-        Ok(layout) => layout,
-        Err(DbError::Row(reason)) => return Ok(Err(JournalRejected::new(None, reason))),
-        Err(error) => return Err(CairnError::from(error)),
-    };
     let wanted: HashSet<String> = replacements
         .iter()
         .flat_map(|change| {
@@ -548,17 +540,27 @@ async fn resolve_active_history(
         })
         .collect();
     let located = locate_job_events(db, reader, job_runs, wanted).await?;
-    Ok(place_journal(&replacements, layout, &located, job_runs))
+    Ok(place_journal(&replacements, &located, job_runs))
 }
 
-/// Place a structurally valid layout on the job's rows, refusing a journal the
-/// rows contradict.
+/// Resolve the shared journal layout to indexed transcript slots.
 fn place_journal(
     replacements: &[HistoryReplacement],
-    layout: ActiveLayout,
     located: &std::collections::HashMap<String, (String, i64)>,
     job_runs: &[JobRun],
 ) -> Result<ActiveWindowHistory, JournalRejected> {
+    let run_sequences: HashMap<_, _> = job_runs
+        .iter()
+        .map(|run| (run.id.clone(), run.ordinal))
+        .collect();
+    let physical = |id: &str| {
+        let (run, sequence) = located.get(id)?;
+        Some(JournalPosition {
+            run_seq: *run_sequences.get(run)?,
+            sequence: *sequence,
+        })
+    };
+    let (layout, suffix) = positioned_layout(replacements, physical)?;
     let place = |operation_id: Option<&str>,
                  event_id: &str|
      -> Result<(String, TranscriptPosition), JournalRejected> {
@@ -569,11 +571,7 @@ fn place_journal(
             )
         };
         let (run_id, sequence) = located.get(event_id).ok_or_else(absent)?;
-        let ordinal = job_runs
-            .iter()
-            .find(|run| &run.id == run_id)
-            .map(|run| run.ordinal)
-            .ok_or_else(absent)?;
+        let ordinal = *run_sequences.get(run_id).ok_or_else(absent)?;
         Ok((
             run_id.clone(),
             TranscriptPosition {
@@ -583,47 +581,6 @@ fn place_journal(
         ))
     };
 
-    // `project_events` hides, per edit, every row of a run the suffix touches
-    // from the cut on, so a late completion of an abandoned run stays audit-only.
-    // The explicit suffix may begin earlier, at the context boundary.
-    let mut abandoned_from: std::collections::HashMap<String, i64> =
-        std::collections::HashMap::new();
-    for change in replacements {
-        let operation = Some(change.operation_id.as_str());
-        let (_, cut) = place(operation, &change.cut_event_id)?;
-        let (_, context) = place(operation, &change.context_event_id)?;
-        if context > cut
-            || !change
-                .abandoned_event_ids
-                .iter()
-                .any(|id| id == &change.context_event_id)
-        {
-            return Err(JournalRejected::new(
-                operation,
-                "replacement context boundary is absent or after its cut",
-            ));
-        }
-        for event_id in &change.abandoned_event_ids {
-            let (run_id, position) = place(operation, event_id)?;
-            if position < context {
-                return Err(JournalRejected::new(
-                    operation,
-                    format!("replacement suffix names {event_id}, which sits before its context boundary"),
-                ));
-            }
-            // Rows of a run older than the cut's sit before the cut, so only
-            // their explicit ids are abandoned.
-            let from = match position.run_seq.cmp(&cut.run_seq) {
-                std::cmp::Ordering::Less => continue,
-                std::cmp::Ordering::Equal => cut.sequence,
-                std::cmp::Ordering::Greater => i64::MIN,
-            };
-            abandoned_from
-                .entry(run_id)
-                .and_modify(|current| *current = (*current).min(from))
-                .or_insert(from);
-        }
-    }
     let correction_of: std::collections::HashMap<&str, &str> = replacements
         .iter()
         .map(|change| {
@@ -633,27 +590,12 @@ fn place_journal(
             )
         })
         .collect();
-    for event_id in &layout.replacement_event_ids {
-        place(None, event_id)?;
-    }
-
     let mut slots = Vec::with_capacity(layout.slots.len());
     for slot in &layout.slots {
         let (slot_run_id, position) = place(None, &slot.slot_event_id)?;
         let corrected = match &slot.corrected_event_id {
             Some(event_id) => {
-                let (run_id, at) = place(None, event_id)?;
-                // A correction is stored in a fresh run. One inside an abandoned
-                // run's tail would take its own reply down with the suffix.
-                if abandoned_from
-                    .get(&run_id)
-                    .is_some_and(|from| at.sequence >= *from)
-                {
-                    return Err(JournalRejected::new(
-                        None,
-                        format!("correction {event_id} shares a run with an abandoned suffix"),
-                    ));
-                }
+                let (run_id, _) = place(None, event_id)?;
                 Some((event_id.clone(), run_id))
             }
             None => None,
@@ -684,8 +626,9 @@ fn place_journal(
     }
     Ok(ActiveWindowHistory {
         revision: layout.revision,
-        hidden: layout.hidden,
-        abandoned_from,
+        relocated: layout.relocated,
+        suffix,
+        run_sequences,
         slots,
     })
 }
@@ -889,7 +832,7 @@ async fn load_transcript_page(
             && older.is_none_or(|floor| slot.position >= floor)
             && before.is_none_or(|ceiling| slot.position < ceiling);
         if covered {
-            for (logical, event) in slot.rows(reader, &history.hidden).await? {
+            for (logical, event) in slot.rows(reader).await? {
                 page.push((logical, true, event));
             }
         }
@@ -4002,7 +3945,7 @@ mod tests {
     /// sess-1/run-1: A, its answer, a bundled carrier B whose second item is the
     /// edited message, and B's answer. The replacement session sess-2 (a
     /// rotation of sess-1) holds the correction C and its answer in run-2.
-    async fn seed_replaced_history(db: &LocalDb) {
+    async fn seed_replacement_lineage(db: &LocalDb) {
         seed_job_run(db, "sess-1").await;
         db.execute_script(
             "INSERT INTO sessions(id,job_id,status,created_at,updated_at) VALUES ('sess-1','job-1','closed',1,1);
@@ -4015,6 +3958,10 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    async fn seed_replaced_history(db: &LocalDb) {
+        seed_replacement_lineage(db).await;
         let carrier = json!({
             "eventType": "attention:briefing",
             "content": "two messages",
@@ -4057,6 +4004,94 @@ mod tests {
             &message("assistant", "c"),
         )
         .await;
+    }
+
+    async fn seed_inverted_opening_replacement(db: &LocalDb) {
+        seed_replacement_lineage(db).await;
+        insert_row(
+            db,
+            "boundary",
+            "run-1",
+            "sess-1",
+            0,
+            &message("system:session_boundary", ""),
+        )
+        .await;
+        insert_row(
+            db,
+            "seed",
+            "run-1",
+            "sess-1",
+            1,
+            &message("user:seed", "retained"),
+        )
+        .await;
+        insert_row(
+            db,
+            "original",
+            "run-1",
+            "sess-1",
+            2,
+            &message("user", "typo"),
+        )
+        .await;
+        insert_row(
+            db,
+            "correction",
+            "run-2",
+            "sess-2",
+            0,
+            &message("user", "fixed"),
+        )
+        .await;
+        db.execute_script(
+            "UPDATE events SET timestamp = 4, created_at = 4 WHERE id = 'boundary';
+             INSERT INTO message_replacements
+             (id,job_id,idempotency_key,request_payload,expected_history_revision,send_generation,
+              target_delivery_id,target_revision,captured_turn_id,old_session_id,replacement_payload,
+              cut_event_id,cut_item_ordinal,abandoned_event_ids,continuation,stage,new_session_id,
+              new_turn_id,new_run_id,replacement_event_id,installed_revision,created_at)
+             VALUES ('op-1','job-1','key','{}',0,0,'delivery',0,'turn','sess-1','{}',
+                     'original',0,'[\"original\"]','{}','installed','sess-2','turn-2',
+                     'run-2','correction',1,5);"
+        ).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_inverted_opening_boundary_stays_visible_in_every_history_reader() {
+        use cairn_db::storage::events::job_history::{load_job_history, HistoryMode};
+
+        let db = cairn_db::storage::migrated_test_db("transcript-inverted-opening.db").await;
+        seed_inverted_opening_replacement(&db).await;
+        let mut request = TranscriptWindow::Tail { limit: 1 };
+        let mut pane_ids = Vec::new();
+        loop {
+            let window = page(&db, request).await;
+            assert_eq!(window.history_revision, 1);
+            assert_eq!(window.history_notice, None);
+            pane_ids.extend(window.events.into_iter().rev().map(|event| event.id));
+            let Some(position) = window.older else { break };
+            request = TranscriptWindow::Before { position, limit: 1 };
+        }
+        pane_ids.reverse();
+        assert_eq!(pane_ids, ["boundary", "seed", "correction"]);
+        assert_eq!(
+            locate_job_event(&db, "job-1", "correction").await.unwrap(),
+            Some(position(1, 2))
+        );
+        assert_eq!(
+            locate_job_event(&db, "job-1", "original").await.unwrap(),
+            None
+        );
+
+        let full = load_job_history(&db, "job-1", HistoryMode::Active)
+            .await
+            .unwrap();
+        let mut full_ids: Vec<_> = full.into_iter().map(|event| event.id).collect();
+        assert_eq!(full_ids, ["seed", "correction", "boundary"]);
+        pane_ids.sort_unstable();
+        full_ids.sort_unstable();
+        assert_eq!(pane_ids, full_ids);
     }
 
     async fn install_replacement(db: &LocalDb, cut_item_ordinal: i64, corrected: &str) {

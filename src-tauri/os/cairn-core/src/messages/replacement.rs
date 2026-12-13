@@ -744,7 +744,15 @@ fn drive(
     // The successor's run exists before installation only as this id, so a
     // process prepared now is attributed to the run that will deliver it.
     let successor_run_id = cairn_common::ids::mint_child(&operation.job_id);
-    let continuation = prepare(orch, db, operation, &predecessor, &successor_run_id)?;
+    let correction_id = cairn_common::ids::mint_child(&successor_run_id);
+    let continuation = prepare(
+        orch,
+        db,
+        operation,
+        &predecessor,
+        &successor_run_id,
+        &correction_id,
+    )?;
     release_predecessor(orch, operation)?;
     let prepared = load_operation(db, &operation.id)
         .map_err(|error| Failure::Code("install_failed", error))?;
@@ -761,6 +769,7 @@ fn drive(
                 &text,
                 &continuation,
                 &successor_run_id,
+                &correction_id,
             )
             .await
         })
@@ -861,6 +870,7 @@ fn prepare(
     operation: &ReplacementOperation,
     predecessor: &Session,
     successor_run_id: &str,
+    correction_id: &str,
 ) -> Result<ReplacementContinuation, Failure> {
     let history = {
         let db = db.clone();
@@ -891,19 +901,58 @@ fn prepare(
                 "the target event is not in active history".into(),
             )
         })?;
-    let abandoned: Vec<String> = history.events[cut..]
+    let unavailable =
+        |error: journal::JournalRejected| Failure::Code("history_unavailable", error.to_string());
+    let positions: std::collections::HashMap<_, _> = history
+        .events
         .iter()
-        .map(|event| event.id.clone())
-        .filter(|id| !journal::is_derived_row_id(id, &history.replacements))
+        .filter(|event| !journal::is_derived_row_id(&event.id, &history.replacements))
+        .filter_map(|event| {
+            Some((
+                event.id.as_str(),
+                journal::JournalPosition::of_event(event, &history.run_sequences)?,
+            ))
+        })
         .collect();
+    let context = positions
+        .get(context_event_id.as_str())
+        .copied()
+        .ok_or_else(|| {
+            unavailable(journal::JournalRejected::new(
+                Some(&operation.id),
+                format!("no stored position for context boundary {context_event_id}"),
+            ))
+        })?;
+    let proposal = journal::HistoryReplacement {
+        operation_id: operation.id.clone(),
+        revision: operation.expected_history_revision + 1,
+        cut_event_id: operation.cut_event_id.clone(),
+        cut_item_ordinal: operation.cut_item_ordinal,
+        context_event_id: context_event_id.clone(),
+        abandoned_event_ids: journal::suffix_ids(
+            &history.events,
+            &history.run_sequences,
+            &history.replacements,
+            &operation.id,
+            context,
+        )
+        .map_err(unavailable)?,
+        replacement_event_id: correction_id.to_string(),
+        effects_notice: None,
+    };
+    journal::place_suffix(&proposal, |id| positions.get(id).copied()).map_err(unavailable)?;
+    let abandoned = proposal.abandoned_event_ids;
     let notice = {
         let db = db.clone();
         let job_id = operation.job_id.clone();
         let source = history.events.clone();
+        let suffix = abandoned.clone();
         run_db_blocking(move || async move {
-            crate::messages::replacement_effects::collect_effects_notice(&db, &job_id, &source, cut)
-                .await
-                .map_err(|error| error.to_string())
+            crate::messages::replacement_effects::collect_effects_notice(
+                &db, &job_id, &source, &suffix,
+            )
+            .await
+            .map_err(|error| error.to_string())
         })
         .map_err(|error| Failure::Code("effects_unavailable", error))?
     };

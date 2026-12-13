@@ -127,6 +127,7 @@ pub(crate) async fn install(
     text: &str,
     continuation: &ReplacementContinuation,
     run_id: &str,
+    event_id: &str,
 ) -> Result<Result<Installed, ReplacementConflict>, String> {
     let operation = operation.clone();
     let predecessor = predecessor.clone();
@@ -140,7 +141,7 @@ pub(crate) async fn install(
     let start_mode = continuation.start_mode();
     let turn_id = ids::mint_child(&operation.job_id);
     let run_id = run_id.to_string();
-    let event_id = ids::mint_child(&run_id);
+    let event_id = event_id.to_string();
     let delivery_id = ids::mint_child(&operation.target_delivery_id);
     db.write(move |conn| {
         let operation = operation.clone();

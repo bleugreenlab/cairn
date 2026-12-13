@@ -84,6 +84,117 @@ async fn an_answered_message_is_replaced_once_and_the_launch_adopts_the_installe
     assert_adopted_once(&db, &prompts, job, &installed).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn editing_an_opening_message_keeps_the_late_boundary_and_seed() {
+    use cairn_core::internal::mcp::handlers::read::batch::testing::read_batch_envelope;
+    use cairn_core::runs::queries::restart_resume_tests::{seed_node_job, seed_turn};
+    use cairn_core::runs::queries::{list_job_transcript_window, TranscriptWindow};
+    use cairn_db::storage::events::job_history::{load_job_history, HistoryMode};
+    use cairn_db::turso::params;
+
+    let job = "edit-inverted-opening";
+    let run = "r-edit-inverted-opening";
+    let session = "s-edit-inverted-opening";
+    let turn = "turn-edit-inverted-opening";
+    let (orch, db, prompts, _starts, _backend) =
+        host_recording("replacement-inverted-opening", false).await;
+    seed_node_job(&db, job, 1, "active").await;
+    seed_turn(&db, turn, job, Some(run), 1, "complete", "initial", None).await;
+    let seed = format!("e-{turn}");
+    db.execute(
+        "UPDATE events SET event_type = 'user:seed', timestamp = 100, created_at = 100 WHERE id = ?1",
+        params![seed.as_str()],
+    ).await.unwrap();
+    db.execute(
+        "INSERT INTO events (id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,created_at)
+         VALUES ('opening-boundary',?1,?2,?3,0,104,'system:session_boundary',?4,104)",
+        params![run, session, turn, r#"{"raw":{"kind":"provider_change","fromBackend":"previous-provider","toBackend":"claude"}}"#],
+    ).await.unwrap();
+    let (original, sequence) = deliver_operator_source(
+        &orch,
+        &db,
+        job,
+        run,
+        session,
+        turn,
+        cairn_db::operator_deliveries::OperatorSource {
+            text: TYPO.into(),
+            generated: String::new(),
+            attachment_uris: Vec::new(),
+        },
+    )
+    .await;
+    assert_eq!(sequence, 2);
+    db.execute(
+        "UPDATE events SET timestamp = 101, created_at = 101 WHERE id = ?1",
+        params![original.as_str()],
+    )
+    .await
+    .unwrap();
+    let audit = load_job_history(&db, job, HistoryMode::Audit)
+        .await
+        .unwrap();
+    assert_eq!(
+        audit
+            .iter()
+            .map(|event| event.id.as_str())
+            .collect::<Vec<_>>(),
+        [seed.as_str(), original.as_str(), "opening-boundary"]
+    );
+
+    let outcome = replace(&orch, edit_request(&orch, job, "k").await)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.stage, ReplacementStage::Installed, "{outcome:?}");
+    let installed = operations(&db, job).await.remove(0);
+    assert_eq!(installed.abandoned_event_ids, [original.as_str()]);
+    assert_ne!(installed.new_run_id.as_deref(), Some(run));
+    assert_adopted_once(&db, &prompts, job, &installed).await;
+    let correction = installed.replacement_event_id.as_deref().unwrap();
+
+    let pane = list_job_transcript_window(&db, job, TranscriptWindow::Tail { limit: 20 })
+        .await
+        .unwrap();
+    assert_eq!(pane.history_notice, None);
+    let active = load_job_history(&db, job, HistoryMode::Active)
+        .await
+        .unwrap();
+    for rows in [&pane.events, &active] {
+        for id in ["opening-boundary", seed.as_str(), correction] {
+            assert_eq!(
+                rows.iter().filter(|event| event.id == id).count(),
+                1,
+                "{id}"
+            );
+        }
+        assert!(!rows.iter().any(|event| event.id == original));
+    }
+
+    // The digest omits boundary prose and collapses seeds to markers. The
+    // projection assertions distinguish the retained seed from the launch seed.
+    let chat = read_batch_envelope(
+        &orch,
+        serde_json::json!(["cairn://p/p/1/1/builder/chat?messages=full"]),
+    )
+    .await;
+    assert!(chat.text.contains(CORRECTED), "{}", chat.text);
+    assert!(!chat.text.contains(TYPO), "{}", chat.text);
+    let opening = read_batch_envelope(
+        &orch,
+        serde_json::json!(["cairn://p/p/1/1/builder/chat/turn/1"]),
+    )
+    .await;
+    assert!(
+        opening
+            .text
+            .contains("Session changed provider from previous-provider to claude"),
+        "{}",
+        opening.text
+    );
+    assert!(!opening.text.contains(TYPO), "{}", opening.text);
+}
+
 /// The host dies after the install transaction commits and before the installed
 /// turn is admitted. The next boot leaves the pre-allocated run to its claim and
 /// launches the installed turn exactly once: no rewind replay, no second

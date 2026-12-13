@@ -228,26 +228,23 @@ fn category(item: &Value) -> EffectCategory {
 }
 
 /// The source includes all automatic successors through the settled head.
-/// Calls before the exclusive cut remain relevant when their results occur
-/// after it (or are still unresolved). Read-only tools and pure streaming
+/// The snapshot identifies affected events, regardless of display order.
+/// Retained calls still matter when their results are abandoned or unresolved.
+/// Read-only tools and pure streaming
 /// contribute nothing. Durable write receipts take precedence over lost replies.
 pub async fn collect_effects_notice(
     db: &LocalDb,
     job_id: &str,
     source: &[Event],
-    cut: usize,
+    suffix_ids: &[String],
 ) -> DbResult<EffectsNotice> {
-    if cut > source.len() {
-        return Err(crate::storage::DbError::Row(
-            "effects cut is outside source history".into(),
-        ));
-    }
+    let suffix: std::collections::HashSet<_> = suffix_ids.iter().map(String::as_str).collect();
     let mut calls = BTreeMap::new();
     let mut results = BTreeMap::new();
     let mut completed_before = BTreeSet::new();
     let mut run_ids = BTreeSet::new();
-    for (index, event) in source.iter().enumerate() {
-        let in_suffix = index >= cut;
+    for event in source {
+        let in_suffix = suffix.contains(event.id.as_str());
         if in_suffix {
             run_ids.insert(event.run_id.clone());
         }
@@ -432,7 +429,7 @@ mod tests {
             }))
             .unwrap()
         };
-        let source = vec![
+        let mut source = vec![
             event(
                 "call",
                 "assistant",
@@ -460,7 +457,9 @@ mod tests {
                 }]}),
             ),
         ];
-        let notice = collect_effects_notice(&db, "job", &source, 1)
+        // The result can sort before the cut by timestamp and still be abandoned.
+        source.swap(1, 2);
+        let notice = collect_effects_notice(&db, "job", &source, &["cut".into(), "result".into()])
             .await
             .unwrap();
         let text = notice.context().unwrap();
@@ -468,7 +467,7 @@ mod tests {
         assert!(text.contains("Commits: 1 applied."));
         assert!(text.contains("Continuing child job ID: 12345678-1234-1234-1234-123456789def."));
         assert!(!text.contains("SECRET_CANARY"));
-        assert!(collect_effects_notice(&db, "job", &source, 3)
+        assert!(collect_effects_notice(&db, "job", &source, &[])
             .await
             .unwrap()
             .context()
@@ -488,7 +487,7 @@ mod tests {
         ] {
             let late = vec![
                 source[0].clone(),
-                source[1].clone(),
+                source[2].clone(),
                 event(
                     "late",
                     "tool_result",
@@ -498,7 +497,9 @@ mod tests {
                     }),
                 ),
             ];
-            let notice = collect_effects_notice(&db, "job", &late, 1).await.unwrap();
+            let notice = collect_effects_notice(&db, "job", &late, &[late[2].id.clone()])
+                .await
+                .unwrap();
             assert_eq!(notice.counts[&EffectCategory::Resources][&expected], 1);
             let text = notice.context().unwrap();
             assert!(!text.contains("applied"));
@@ -512,7 +513,7 @@ mod tests {
                 "content":"SECRET_CANARY", "thinking":"SECRET_CANARY"
             }),
         )];
-        let notice = collect_effects_notice(&db, "job", &thought, 0)
+        let notice = collect_effects_notice(&db, "job", &thought, &[thought[0].id.clone()])
             .await
             .unwrap();
         assert!(notice.context().is_none());
@@ -532,9 +533,10 @@ mod tests {
                 "toolUses":[{"id":"run-1","name":"mcp__cairn__run"}]
             }),
         )];
-        let owned = collect_effects_notice(&db, "job", &process_source, 0)
-            .await
-            .unwrap();
+        let owned =
+            collect_effects_notice(&db, "job", &process_source, &[process_source[0].id.clone()])
+                .await
+                .unwrap();
         assert!(owned.blocks_admission);
         db.execute(
             "INSERT INTO run_batch_detached VALUES (?1,\'parked\',NULL)",
@@ -542,9 +544,10 @@ mod tests {
         )
         .await
         .unwrap();
-        let detached = collect_effects_notice(&db, "job", &process_source, 0)
-            .await
-            .unwrap();
+        let detached =
+            collect_effects_notice(&db, "job", &process_source, &[process_source[0].id.clone()])
+                .await
+                .unwrap();
         assert!(!detached.blocks_admission);
         assert!(detached.continuing_batch_ids.contains(batch_id));
     }

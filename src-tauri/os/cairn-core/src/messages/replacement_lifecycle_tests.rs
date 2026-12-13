@@ -163,6 +163,43 @@ pub async fn answer_operator_source(
     turn: &str,
     source: cairn_db::operator_deliveries::OperatorSource,
 ) {
+    let (_, sequence) = deliver_operator_source(orch, db, job, run, session, turn, source).await;
+    let now = chrono::Utc::now().timestamp();
+    db.execute(
+        "INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,parent_tool_use_id,created_at)
+         VALUES('answer-' || ?1,?2,?3,?4,?5 + 1,?6,'assistant',?7,NULL,?6)",
+        params![
+            job,
+            run,
+            session,
+            turn,
+            i64::from(sequence),
+            now + 1,
+            serde_json::json!({ "content": ABANDONED_ANSWER }).to_string()
+        ],
+    )
+    .await
+    .unwrap();
+
+    orch.process_state
+        .register_process(
+            run.to_string(),
+            RunHandle::test_handle(Some(session), Some(job)),
+        )
+        .unwrap();
+    orch.process_state.transition_to_warm(run);
+}
+
+/// Record a real operator delivery without synthesizing an answer.
+pub async fn deliver_operator_source(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    job: &str,
+    run: &str,
+    session: &str,
+    turn: &str,
+    source: cairn_db::operator_deliveries::OperatorSource,
+) -> (String, i32) {
     let (sender, job_id) = (orch.clone(), job.to_string());
     let message = tokio::task::spawn_blocking(move || {
         crate::messages::queued::enqueue_idempotent_attributed(
@@ -190,36 +227,13 @@ pub async fn answer_operator_source(
     )
     .await
     .expect("the delivery is recorded");
-    let now = chrono::Utc::now().timestamp();
     db.execute(
         "UPDATE events SET turn_id = ?1 WHERE id = ?2",
         params![turn, event.id.as_str()],
     )
     .await
     .unwrap();
-    db.execute(
-        "INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,parent_tool_use_id,created_at)
-         VALUES('answer-' || ?1,?2,?3,?4,?5 + 1,?6,'assistant',?7,NULL,?6)",
-        params![
-            job,
-            run,
-            session,
-            turn,
-            i64::from(event.sequence),
-            now + 1,
-            serde_json::json!({ "content": ABANDONED_ANSWER }).to_string()
-        ],
-    )
-    .await
-    .unwrap();
-
-    orch.process_state
-        .register_process(
-            run.to_string(),
-            RunHandle::test_handle(Some(session), Some(job)),
-        )
-        .unwrap();
-    orch.process_state.transition_to_warm(run);
+    (event.id, event.sequence)
 }
 
 pub async fn edit_request(orch: &Orchestrator, job: &str, key: &str) -> ReplaceRequest {

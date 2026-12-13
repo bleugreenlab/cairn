@@ -137,9 +137,15 @@ async fn replacement_effects(
     let source = load_job_history(db, "job-change", HistoryMode::Active)
         .await
         .unwrap();
-    cairn_core::messages::replacement_effects::collect_effects_notice(db, "job-change", &source, 0)
-        .await
-        .unwrap()
+    let suffix: Vec<_> = source.iter().map(|event| event.id.clone()).collect();
+    cairn_core::messages::replacement_effects::collect_effects_notice(
+        db,
+        "job-change",
+        &source,
+        &suffix,
+    )
+    .await
+    .unwrap()
 }
 
 async fn stopped_result(db: &LocalDb, tool_use_id: &str) -> String {

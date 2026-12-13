@@ -39,16 +39,15 @@ mod tests {
             audit.reconstruction[&fixture.undecodable],
             Reconstruction::Undecodable
         );
-        let cut = audit
-            .events
-            .iter()
-            .position(|event| event.id == fixture.tied)
-            .unwrap();
-        let suffix: Vec<&str> = audit.events[cut..]
-            .iter()
-            .filter(|event| event.id != "corrected")
-            .map(|event| event.id.as_str())
-            .collect();
+        // The restored row displays after the cut but has an earlier sequence.
+        let suffix = [
+            &fixture.tied,
+            &fixture.read_result,
+            &fixture.degraded,
+            &fixture.undecodable,
+            &fixture.second_run,
+            &fixture.second_session,
+        ];
         let suffix = serde_json::to_string(&suffix).unwrap();
         db.execute(
             "INSERT INTO message_replacements
@@ -71,11 +70,19 @@ mod tests {
                 .iter()
                 .map(|event| event.id.as_str())
                 .collect::<Vec<_>>(),
-            vec![fixture.plain.as_str(), "corrected"]
+            [
+                fixture.plain.as_str(),
+                "corrected",
+                fixture.restored.as_str()
+            ]
         );
         assert_eq!(
             active.reconstruction[&fixture.plain],
             Reconstruction::Stored
+        );
+        assert_eq!(
+            active.reconstruction[&fixture.restored],
+            audit.reconstruction[&fixture.restored]
         );
         let after = load_job_history(&db, "job-1", HistoryMode::Audit)
             .await
@@ -105,7 +112,11 @@ mod tests {
                 .iter()
                 .map(|event| event.id.as_str())
                 .collect::<Vec<_>>(),
-            vec![fixture.plain.as_str(), "corrected"]
+            [
+                fixture.plain.as_str(),
+                "corrected",
+                fixture.restored.as_str()
+            ]
         );
         let late_audit = load_job_history(&db, "job-1", HistoryMode::Audit)
             .await

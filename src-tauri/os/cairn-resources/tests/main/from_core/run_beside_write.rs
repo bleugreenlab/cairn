@@ -149,11 +149,12 @@ async fn a_sibling_write_of_another_file_lands_and_the_batch_publishes_onto_it()
         }]}).to_string()
     }))
     .unwrap()];
+    let suffix = ["batch-call".to_string()];
     let continuing = cairn_core::messages::replacement_effects::collect_effects_notice(
         &orch.db.local,
         FEATURE_JOB,
         &source,
-        0,
+        &suffix,
     )
     .await
     .unwrap();
@@ -184,7 +185,7 @@ async fn a_sibling_write_of_another_file_lands_and_the_batch_publishes_onto_it()
         &orch.db.local,
         FEATURE_JOB,
         &source,
-        0,
+        &suffix,
     )
     .await
     .unwrap();

@@ -3,7 +3,7 @@
 //! Projection happens before grouping or pairing tool results. Search and audit
 //! readers deliberately keep the physical events; automatic context must select
 //! Active explicitly. A missing cut or replacement is an error, not a tip resume.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -75,6 +75,133 @@ impl std::fmt::Display for JournalRejected {
     }
 }
 
+/// The journal clock, independent of the display traversal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct JournalPosition {
+    pub run_seq: i64,
+    pub sequence: i64,
+}
+
+impl JournalPosition {
+    pub fn of_event(
+        event: &crate::models::Event,
+        run_sequences: &HashMap<String, i64>,
+    ) -> Option<Self> {
+        Some(Self {
+            run_seq: *run_sequences.get(&event.run_id)?,
+            sequence: i64::from(event.sequence),
+        })
+    }
+}
+
+/// Select the stored rows in an active snapshot. Derived rows have no
+/// physical identity in the journal, even when they inherit a coordinate.
+pub fn suffix_ids(
+    events: &[crate::models::Event],
+    run_sequences: &HashMap<String, i64>,
+    installed: &[HistoryReplacement],
+    operation_id: &str,
+    context: JournalPosition,
+) -> Result<Vec<String>, JournalRejected> {
+    let mut suffix = Vec::new();
+    for event in events {
+        if is_derived_row_id(&event.id, installed) {
+            continue;
+        }
+        let position = JournalPosition::of_event(event, run_sequences).ok_or_else(|| {
+            JournalRejected::new(
+                Some(operation_id),
+                format!("no stored position for {}", event.id),
+            )
+        })?;
+        if position >= context {
+            suffix.push((position, event.id.clone()));
+        }
+    }
+    suffix.sort_unstable();
+    Ok(suffix.into_iter().map(|(_, id)| id).collect())
+}
+
+#[derive(Debug, Default)]
+pub struct SuffixPlacement {
+    explicit: HashSet<String>,
+    abandoned_from: HashMap<i64, i64>,
+}
+
+impl SuffixPlacement {
+    pub fn hides(&self, id: &str, position: JournalPosition) -> bool {
+        self.explicit.contains(id)
+            || self
+                .abandoned_from
+                .get(&position.run_seq)
+                .is_some_and(|from| position.sequence >= *from)
+    }
+
+    fn extend(&mut self, other: Self) {
+        self.explicit.extend(other.explicit);
+        for (run, from) in other.abandoned_from {
+            self.abandoned_from
+                .entry(run)
+                .and_modify(|current| *current = (*current).min(from))
+                .or_insert(from);
+        }
+    }
+}
+
+/// Validate the immutable snapshot. The correction need not exist yet;
+/// only the installed layout requires its physical coordinate.
+pub fn place_suffix(
+    change: &HistoryReplacement,
+    position: impl Fn(&str) -> Option<JournalPosition>,
+) -> Result<SuffixPlacement, JournalRejected> {
+    let reject = |reason| JournalRejected::new(Some(&change.operation_id), reason);
+    let place = |id: &str| {
+        position(id).ok_or_else(|| {
+            reject(format!(
+                "replacement history has no stored position for {id}"
+            ))
+        })
+    };
+    let cut = place(&change.cut_event_id)?;
+    let context = place(&change.context_event_id)?;
+    if context > cut {
+        return Err(reject(
+            "replacement context boundary is after its cut".into(),
+        ));
+    }
+    let mut placement = SuffixPlacement::default();
+    for id in &change.abandoned_event_ids {
+        if id == &change.replacement_event_id {
+            return Err(reject(format!(
+                "replacement suffix names its own correction {id}"
+            )));
+        }
+        if !placement.explicit.insert(id.clone()) {
+            return Err(reject(format!("replacement suffix repeats {id}")));
+        }
+        let at = place(id)?;
+        if at < context {
+            return Err(reject(format!(
+                "replacement suffix names {id}, which sits before its context boundary"
+            )));
+        }
+        let from = match at.run_seq.cmp(&cut.run_seq) {
+            std::cmp::Ordering::Less => continue,
+            std::cmp::Ordering::Equal => cut.sequence,
+            std::cmp::Ordering::Greater => i64::MIN,
+        };
+        placement.abandoned_from.insert(at.run_seq, from);
+    }
+    for boundary in [&change.cut_event_id, &change.context_event_id] {
+        if !placement.explicit.contains(boundary) {
+            return Err(reject(format!(
+                "replacement suffix omits boundary {boundary}"
+            )));
+        }
+    }
+    Ok(placement)
+}
+
 const INSTALLED_HISTORY: &str = "SELECT id, installed_revision, cut_event_id, cut_item_ordinal,
         abandoned_event_ids, replacement_event_id,
         COALESCE(context_cut_event_id, cut_event_id), effects_notice
@@ -132,148 +259,65 @@ pub async fn installed_revision(db: &LocalDb, job_id: &str) -> DbResult<i64> {
         .unwrap_or(0))
 }
 
-/// Project a complete, reconstructed job history in deterministic source order.
-/// The physical corrected event is moved to the original logical position.
-/// No stored event, timestamp, sequence, or author record is rewritten.
-pub fn project_history<T: Clone>(
-    rows: Vec<T>,
-    replacements: &[HistoryReplacement],
-    mode: HistoryMode,
-    id: impl Fn(&T) -> &str,
-) -> DbResult<Vec<T>> {
-    project_history_with_prefix(rows, replacements, mode, id, |_, _, change| {
-        if change.cut_item_ordinal != 0 {
-            return Err(DbError::Row(
-                "item boundary requires a structured source projection".into(),
-            ));
-        }
-        Ok(Vec::new())
-    })
-}
-
-fn project_history_with_prefix<T: Clone>(
-    rows: Vec<T>,
-    replacements: &[HistoryReplacement],
-    mode: HistoryMode,
-    id: impl Fn(&T) -> &str,
-    // The derived rows that precede the correction in its slot, given the cut
-    // row and the correction: retained carrier items, then the effects notice.
-    prefix: impl Fn(&T, &T, &HistoryReplacement) -> DbResult<Vec<T>>,
-) -> DbResult<Vec<T>> {
-    if mode == HistoryMode::Audit || replacements.is_empty() {
-        return Ok(rows);
-    }
-    let mut unique = HashSet::new();
-    if rows
-        .iter()
-        .any(|row| id(row).is_empty() || !unique.insert(id(row).to_string()))
-    {
-        return Err(DbError::Row(
-            "replacement history has ambiguous event identities".into(),
-        ));
-    }
-    let mut active = rows;
-    let mut previous_revision = 0;
-    for (index, change) in replacements.iter().enumerate() {
-        if change
-            .abandoned_event_ids
-            .iter()
-            .any(|abandoned| is_derived_row_id(abandoned, &replacements[..index]))
-        {
-            return Err(DbError::Row(
-                "replacement suffix names a derived row, not a stored event".into(),
-            ));
-        }
-        if change.revision != previous_revision + 1 || change.cut_item_ordinal < 0 {
-            return Err(DbError::Row(
-                "replacement history has an unsupported or missing boundary".into(),
-            ));
-        }
-        previous_revision = change.revision;
-        let cut = active
-            .iter()
-            .position(|row| id(row) == change.cut_event_id)
-            .ok_or_else(|| DbError::Row("replacement cut is absent from active history".into()))?;
-        // Abandonment may start before the cut, at the context boundary, never
-        // earlier; the correction still takes the cut's slot.
-        let context = active
-            .iter()
-            .position(|row| id(row) == change.context_event_id)
-            .filter(|context| *context <= cut)
-            .ok_or_else(|| {
-                DbError::Row("replacement context boundary is absent or after its cut".into())
-            })?;
-        let corrected = active
-            .iter()
-            .find(|row| id(row) == change.replacement_event_id)
-            .cloned()
-            .ok_or_else(|| DbError::Row("replacement event is absent from history".into()))?;
-        let suffix: HashSet<&str> = change
-            .abandoned_event_ids
-            .iter()
-            .map(String::as_str)
-            .collect();
-        if suffix.len() != change.abandoned_event_ids.len()
-            || !suffix.contains(change.cut_event_id.as_str())
-            || !suffix.contains(change.context_event_id.as_str())
-            || suffix.contains(change.replacement_event_id.as_str())
-            || active[..context].iter().any(|row| suffix.contains(id(row)))
-        {
-            return Err(DbError::Row(
-                "replacement suffix does not match its exclusive cut".into(),
-            ));
-        }
-        let present: HashSet<&str> = active.iter().map(&id).collect();
-        if suffix.iter().any(|event| !present.contains(event)) {
-            return Err(DbError::Row(
-                "replacement suffix history is incomplete".into(),
-            ));
-        }
-        let retained_items = prefix(&active[cut], &corrected, change)?;
-        let mut projected = Vec::with_capacity(active.len() + retained_items.len());
-        for (index, row) in active.into_iter().enumerate() {
-            if index == cut {
-                projected.extend(retained_items.iter().cloned());
-                projected.push(corrected.clone());
-            }
-            if !suffix.contains(id(&row)) && id(&row) != change.replacement_event_id {
-                projected.push(row);
-            }
-        }
-        active = projected;
-    }
-    Ok(active)
-}
-
-/// Active event selection, including partial attention-push carriers. Derived
-/// prefix rows name their immutable source coordinate; audit retains the carrier.
+/// Project a complete, reconstructed history in the caller's display order.
+/// A correction takes its cut's display slot without changing its stored address.
 pub fn project_events(
     rows: Vec<crate::models::Event>,
     replacements: &[HistoryReplacement],
     mode: HistoryMode,
+    run_sequences: &HashMap<String, i64>,
 ) -> DbResult<Vec<crate::models::Event>> {
-    let effective = if mode == HistoryMode::Active {
-        expanded_history_replacements(&rows, replacements)?
-    } else {
-        replacements.to_vec()
-    };
-    project_history_with_prefix(
-        rows,
-        &effective,
-        mode,
-        |event| event.id.as_str(),
-        |event, corrected, change| {
-            let mut rows = retained_carrier_items(event, change.cut_item_ordinal)?;
-            if let Some(notice) = change.effects_notice.as_deref() {
-                rows.push(effects_notice_event(
-                    corrected,
-                    &change.operation_id,
-                    notice,
-                ));
-            }
-            Ok(rows)
-        },
-    )
+    if mode == HistoryMode::Audit || replacements.is_empty() {
+        return Ok(rows);
+    }
+    let mut source = HashMap::new();
+    for event in &rows {
+        if event.id.is_empty() || source.insert(event.id.as_str(), event).is_some() {
+            return Err(DbError::Row(
+                "replacement history has ambiguous event identities".into(),
+            ));
+        }
+        if JournalPosition::of_event(event, run_sequences).is_none() {
+            return Err(DbError::Row(format!("no stored position for {}", event.id)));
+        }
+    }
+    let position = |id: &str| JournalPosition::of_event(source.get(id)?, run_sequences);
+    let (layout, suffix) = positioned_layout(replacements, position)
+        .map_err(|error| DbError::Row(error.to_string()))?;
+    let corrections: HashMap<_, _> = replacements
+        .iter()
+        .map(|change| {
+            (
+                change.operation_id.as_str(),
+                change.replacement_event_id.as_str(),
+            )
+        })
+        .collect();
+    let mut slots = HashMap::new();
+    for slot in layout.slots {
+        let mut prefix =
+            retained_carrier_items(source[slot.slot_event_id.as_str()], slot.retained_items)?;
+        for (operation, notice) in &slot.effects_notices {
+            let corrected = source[corrections[operation.as_str()]];
+            prefix.push(effects_notice_event(corrected, operation, notice));
+        }
+        if let Some(id) = &slot.corrected_event_id {
+            prefix.push(source[id.as_str()].clone());
+        }
+        slots.insert(slot.slot_event_id, prefix);
+    }
+    let mut active = Vec::with_capacity(rows.len());
+    for row in rows {
+        if let Some(prefix) = slots.remove(&row.id) {
+            active.extend(prefix);
+        }
+        let at =
+            JournalPosition::of_event(&row, run_sequences).expect("run coordinates checked above");
+        if !layout.relocated.contains(&row.id) && !suffix.hides(&row.id, at) {
+            active.push(row);
+        }
+    }
+    Ok(active)
 }
 
 /// The identity of an operation's derived effects-notice row.
@@ -329,43 +373,6 @@ pub fn effects_notice_event(
     })
     .to_string();
     row
-}
-
-/// Expand immutable suffix snapshots with late events from their abandoned
-/// runs. Supply complete audit source in canonical order, not a paged window.
-/// This is shared by history projection, UI layout, and watcher catch-up.
-pub fn expanded_history_replacements(
-    rows: &[crate::models::Event],
-    replacements: &[HistoryReplacement],
-) -> DbResult<Vec<HistoryReplacement>> {
-    let mut effective = replacements.to_vec();
-    for change in &mut effective {
-        let Some(cut) = rows
-            .iter()
-            .position(|event| event.id == change.cut_event_id)
-        else {
-            return Err(DbError::Row(
-                "replacement cut is absent from source history".into(),
-            ));
-        };
-        let suffix: HashSet<&str> = change
-            .abandoned_event_ids
-            .iter()
-            .map(String::as_str)
-            .collect();
-        let abandoned_runs: HashSet<&str> = rows
-            .iter()
-            .filter(|event| suffix.contains(event.id.as_str()))
-            .map(|event| event.run_id.as_str())
-            .collect();
-        let mut ids: HashSet<String> = change.abandoned_event_ids.iter().cloned().collect();
-        for event in &rows[cut..] {
-            if abandoned_runs.contains(event.run_id.as_str()) && ids.insert(event.id.clone()) {
-                change.abandoned_event_ids.push(event.id.clone());
-            }
-        }
-    }
-    Ok(effective)
 }
 
 /// SQL predicate: run `run` (a `runs` row alias) was launched at or after the
@@ -475,69 +482,59 @@ pub struct LogicalSlot {
     pub effects_notices: Vec<(String, String)>,
 }
 
-/// The active projection described independently of any page: which physical
-/// rows are hidden and which slots host relocated or derived rows. A windowed
-/// reader applies it to whatever page it reads, so a cut or correction outside
-/// the page still shapes the page. Equal to [`project_events`] over a complete
-/// ordered history; that function also proves suffix completeness and order,
-/// which needs the whole history.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Display slots shared by full and windowed readers, independent of paging.
+#[derive(Debug, Default)]
 pub struct ActiveLayout {
-    /// Installed revisions are contiguous from 1, so this is their count.
     pub revision: i64,
-    /// Every abandoned row and every correction's physical row.
-    pub hidden: HashSet<String>,
+    /// Correction sources are not rendered at their physical addresses.
+    pub relocated: HashSet<String>,
     pub slots: Vec<LogicalSlot>,
-    /// Every correction ever installed. Each must exist, visible or not: a
-    /// journal naming an absent correction must never silently hide a suffix.
-    pub replacement_event_ids: Vec<String>,
 }
 
-impl ActiveLayout {
-    pub fn slot_of_correction(&self, event_id: &str) -> Option<&LogicalSlot> {
-        self.slots
-            .iter()
-            .find(|slot| slot.corrected_event_id.as_deref() == Some(event_id))
-    }
-}
-
-pub fn active_layout(replacements: &[HistoryReplacement]) -> DbResult<ActiveLayout> {
+/// Prove the journal against physical event coordinates, then describe the
+/// display slots. A correction is moved, not abandoned, at its source.
+pub fn positioned_layout(
+    replacements: &[HistoryReplacement],
+    position: impl Fn(&str) -> Option<JournalPosition>,
+) -> Result<(ActiveLayout, SuffixPlacement), JournalRejected> {
+    let mut suffix = SuffixPlacement::default();
     let mut layout = ActiveLayout::default();
+    let stored = |id: &str| {
+        if is_derived_row_id(id, replacements) {
+            None
+        } else {
+            position(id)
+        }
+    };
     for change in replacements {
+        let reject = |reason| JournalRejected::new(Some(&change.operation_id), reason);
         if change.revision != layout.revision + 1 || change.cut_item_ordinal < 0 {
-            return Err(DbError::Row(
+            return Err(reject(
                 "replacement history has an unsupported or missing boundary".into(),
             ));
         }
-        layout.revision = change.revision;
-        let suffix: HashSet<&str> = change
-            .abandoned_event_ids
-            .iter()
-            .map(String::as_str)
-            .collect();
-        if suffix.len() != change.abandoned_event_ids.len()
-            || !suffix.contains(change.cut_event_id.as_str())
-            || suffix.contains(change.replacement_event_id.as_str())
-            || layout.hidden.contains(&change.replacement_event_id)
-        {
-            return Err(DbError::Row(
-                "replacement suffix does not match its exclusive cut".into(),
-            ));
+        let placed = place_suffix(change, stored)?;
+        for id in &placed.explicit {
+            if stored(id).is_some_and(|at| suffix.hides(id, at)) {
+                return Err(reject(format!(
+                    "replacement suffix names {id}, which is already abandoned"
+                )));
+            }
         }
+        let correction = &change.replacement_event_id;
+        let at = stored(correction)
+            .ok_or_else(|| reject(format!("no stored position for correction {correction}")))?;
+        if suffix.hides(correction, at) || !layout.relocated.insert(correction.clone()) {
+            return Err(reject(format!(
+                "correction {correction} is not a new active event"
+            )));
+        }
+        layout.revision = change.revision;
         let slot = match layout.slots.iter().position(|slot| {
             slot.corrected_event_id.as_deref() == Some(change.cut_event_id.as_str())
         }) {
             Some(chained) if change.cut_item_ordinal == 0 => chained,
-            Some(_) => {
-                return Err(DbError::Row(
-                    "a correction has no individual items to cut".into(),
-                ))
-            }
-            None if layout.hidden.contains(&change.cut_event_id) => {
-                return Err(DbError::Row(
-                    "replacement cut is absent from active history".into(),
-                ))
-            }
+            Some(_) => return Err(reject("a correction has no individual items to cut".into())),
             None => {
                 layout.slots.push(LogicalSlot {
                     slot_event_id: change.cut_event_id.clone(),
@@ -552,7 +549,7 @@ pub fn active_layout(replacements: &[HistoryReplacement]) -> DbResult<ActiveLayo
             if other
                 .corrected_event_id
                 .as_deref()
-                .is_some_and(|id| suffix.contains(id))
+                .is_some_and(|id| placed.explicit.contains(id))
             {
                 other.corrected_event_id = None;
             }
@@ -563,15 +560,23 @@ pub fn active_layout(replacements: &[HistoryReplacement]) -> DbResult<ActiveLayo
                 .effects_notices
                 .push((change.operation_id.clone(), notice.clone()));
         }
-        layout
-            .hidden
-            .extend(change.abandoned_event_ids.iter().cloned());
-        layout.hidden.insert(change.replacement_event_id.clone());
-        layout
-            .replacement_event_ids
-            .push(change.replacement_event_id.clone());
+        suffix.extend(placed);
     }
-    Ok(layout)
+    let surviving: HashSet<_> = layout
+        .slots
+        .iter()
+        .filter_map(|slot| slot.corrected_event_id.as_deref())
+        .collect();
+    for change in replacements {
+        let id = &change.replacement_event_id;
+        if surviving.contains(id.as_str()) && stored(id).is_some_and(|at| suffix.hides(id, at)) {
+            return Err(JournalRejected::new(
+                Some(&change.operation_id),
+                format!("correction {id} shares a run with an abandoned suffix"),
+            ));
+        }
+    }
+    Ok((layout, suffix))
 }
 
 /// A non-queue operator ingress uses this in the transaction accepting its send.
@@ -1875,11 +1880,124 @@ mod tests {
     /// row a late row of the abandoned run.
     fn event(id: &str, kind: &str, content: &str) -> crate::models::Event {
         serde_json::from_value(serde_json::json!({
-            "id": id, "runId": format!("run-{}", &id[..1]), "sequence": 1, "timestamp": 1,
+            "id": id, "runId": format!("run-{}", &id[..1]),
+            "sequence": if id.ends_with("-answer") { 2 } else { 1 }, "timestamp": 1,
             "eventType": kind, "data": serde_json::json!({"content": content}).to_string(),
             "createdAt": 1,
         }))
         .unwrap()
+    }
+
+    fn exchange_rows(ids: &[&str]) -> Vec<crate::models::Event> {
+        ids.iter().map(|id| event(id, "user", id)).collect()
+    }
+
+    fn ids(rows: &[crate::models::Event]) -> Vec<&str> {
+        rows.iter().map(|event| event.id.as_str()).collect()
+    }
+
+    fn exchange_position(rows: &[crate::models::Event], id: &str) -> Option<JournalPosition> {
+        JournalPosition::of_event(rows.iter().find(|row| row.id == id)?, &exchange_sequences())
+    }
+
+    fn exchange_sequences() -> HashMap<String, i64> {
+        ('A'..='E')
+            .enumerate()
+            .map(|(index, run)| (format!("run-{run}"), index as i64 + 1))
+            .collect()
+    }
+
+    #[test]
+    fn a_late_timestamp_does_not_put_a_retained_boundary_in_the_suffix() {
+        let mut seed = event("A-seed", "user", "seed");
+        seed.sequence = 1;
+        seed.timestamp = 1000;
+        seed.created_at = seed.timestamp;
+        let mut message = event("A-message", "user", "original");
+        message.sequence = 2;
+        message.timestamp = 1001;
+        message.created_at = message.timestamp;
+        let mut boundary = event("A-boundary", "system:session_boundary", "boundary");
+        boundary.sequence = 0;
+        boundary.timestamp = 1004;
+        boundary.created_at = boundary.timestamp;
+        let corrected = event("B-correction", "user", "correction");
+        let runs = exchange_sequences();
+        let mut rows = vec![seed, message, boundary];
+        let mut change = edit(1, "A-message", &[], "B-correction");
+        let context = JournalPosition {
+            run_seq: 1,
+            sequence: 2,
+        };
+        change.abandoned_event_ids =
+            suffix_ids(&rows, &runs, &[], &change.operation_id, context).unwrap();
+        assert_eq!(change.abandoned_event_ids, ["A-message"]);
+        let position =
+            |id: &str| JournalPosition::of_event(rows.iter().find(|row| row.id == id)?, &runs);
+        assert!(place_suffix(&change, position).is_ok());
+        let mut bad = change.clone();
+        bad.abandoned_event_ids.push("A-boundary".into());
+        let rejected = place_suffix(&bad, position).unwrap_err();
+        assert_eq!(rejected.operation_id.as_deref(), Some("op-1"));
+        assert!(rejected.reason.contains("before its context boundary"));
+
+        rows.push(corrected);
+        let active = project_events(
+            rows.clone(),
+            std::slice::from_ref(&change),
+            HistoryMode::Active,
+            &runs,
+        )
+        .unwrap();
+        assert_eq!(ids(&active), ["A-seed", "B-correction", "A-boundary"]);
+        assert_eq!(
+            ids(&project_events(rows.clone(), &[change], HistoryMode::Audit, &runs).unwrap()),
+            ids(&rows)
+        );
+    }
+
+    #[test]
+    fn late_rows_follow_touched_run_numbers_not_display_order() {
+        let mut rows = exchange_rows(&[
+            "D-late",
+            "D-named",
+            "A-keep",
+            "A-context",
+            "B-cut",
+            "B-prefix",
+            "B-late",
+            "C-untouched",
+            "E-correction",
+        ]);
+        rows[4].sequence = 2;
+        rows[6].sequence = 3;
+        let runs = exchange_sequences();
+        let mut change = edit(
+            1,
+            "B-cut",
+            &["A-context", "B-cut", "D-named"],
+            "E-correction",
+        );
+        change.context_event_id = "A-context".into();
+        let active = project_events(
+            rows.clone(),
+            std::slice::from_ref(&change),
+            HistoryMode::Active,
+            &runs,
+        )
+        .unwrap();
+        assert_eq!(
+            ids(&active),
+            ["A-keep", "E-correction", "B-prefix", "C-untouched"]
+        );
+
+        // Relocation cannot rescue a correction stored in an abandoned tail.
+        rows[8].run_id = "run-D".into();
+        rows[8].sequence = 4;
+        let error = project_events(rows, &[change], HistoryMode::Active, &runs).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("shares a run with an abandoned suffix"));
     }
 
     /// Each operation's notice precedes its correction in the original slot, and
@@ -1900,7 +2018,8 @@ mod tests {
         let mut second = edit(2, "C", &["C", "C-answer"], "D");
         second.effects_notice = Some("NOTICE_TWO".into());
         let changes = [first, second];
-        let active = project_events(rows, &changes, HistoryMode::Active).unwrap();
+        let active =
+            project_events(rows, &changes, HistoryMode::Active, &exchange_sequences()).unwrap();
         let ids: Vec<&str> = active.iter().map(|event| event.id.as_str()).collect();
         assert_eq!(ids, vec!["A", "op-1:effects", "op-2:effects", "D"]);
         assert_eq!(active[1].event_type, "system:message");
@@ -1924,7 +2043,9 @@ mod tests {
             event("D-answer", "assistant", "abandoned by the third"),
             event("E", "user", "third fix"),
         ];
-        let active_before = project_events(rows.clone(), &changes, HistoryMode::Active).unwrap();
+        let runs = exchange_sequences();
+        let active_before =
+            project_events(rows.clone(), &changes, HistoryMode::Active, &runs).unwrap();
         let before: Vec<&str> = active_before
             .iter()
             .map(|event| event.id.as_str())
@@ -1942,18 +2063,24 @@ mod tests {
             ]
         );
         // The preparer's snapshot from the context boundary through the head.
-        let span: Vec<String> = active_before[1..active_before.len() - 1]
-            .iter()
-            .map(|event| event.id.clone())
-            .filter(|id| !is_derived_row_id(id, &changes))
-            .collect();
+        let span = suffix_ids(
+            &active_before[..active_before.len() - 1],
+            &runs,
+            &changes,
+            "op-3",
+            JournalPosition {
+                run_seq: 1,
+                sequence: 2,
+            },
+        )
+        .unwrap();
         assert_eq!(span, vec!["A-answer", "D", "D-answer"]);
         let mut third = edit(3, "D", &[], "E");
         third.abandoned_event_ids = span;
         third.context_event_id = "A-answer".into();
         let mut chained = changes.to_vec();
         chained.push(third);
-        let ids: Vec<String> = project_events(rows.clone(), &chained, HistoryMode::Active)
+        let ids: Vec<String> = project_events(rows.clone(), &chained, HistoryMode::Active, &runs)
             .unwrap()
             .into_iter()
             .map(|event| event.id)
@@ -1962,9 +2089,10 @@ mod tests {
         // A journal naming a derived row is refused rather than dropping it.
         let mut corrupt = chained.clone();
         corrupt[2].abandoned_event_ids.push("op-1:effects".into());
-        assert!(project_events(rows, &corrupt, HistoryMode::Active).is_err());
+        assert!(project_events(rows, &corrupt, HistoryMode::Active, &runs).is_err());
 
-        let layout = active_layout(&changes).unwrap();
+        let rows = exchange_rows(&["A", "B", "B-answer", "C", "C-answer", "D"]);
+        let (layout, _) = positioned_layout(&changes, |id| exchange_position(&rows, id)).unwrap();
         assert_eq!(
             layout.slots[0].effects_notices,
             vec![
@@ -1979,53 +2107,60 @@ mod tests {
     /// correction takes the cut's own slot.
     #[test]
     fn a_spanning_assistant_is_abandoned_while_the_correction_keeps_the_cut_slot() {
-        let rows = vec![
+        let mut rows = exchange_rows(&[
             "A",
             "A-answer",
-            "spanning",
-            "tool-result",
+            "A-spanning",
+            "A-result",
             "B",
             "B-answer",
             "C",
-        ];
-        let mut change = edit(1, "B", &["spanning", "B", "B-answer"], "C");
-        change.context_event_id = "spanning".into();
-        let active = project_history(rows.clone(), &[change.clone()], HistoryMode::Active, |id| {
-            *id
-        })
+        ]);
+        rows[2].sequence = 3;
+        rows[3].sequence = 4;
+        let runs = exchange_sequences();
+        let mut change = edit(1, "B", &["A-spanning", "B", "B-answer"], "C");
+        change.context_event_id = "A-spanning".into();
+        let active = project_events(
+            rows.clone(),
+            std::slice::from_ref(&change),
+            HistoryMode::Active,
+            &runs,
+        )
         .unwrap();
-        assert_eq!(active, vec!["A", "A-answer", "tool-result", "C"]);
+        assert_eq!(ids(&active), ["A", "A-answer", "A-result", "C"]);
         assert_eq!(
-            project_history(rows.clone(), &[change.clone()], HistoryMode::Audit, |id| {
-                *id
-            })
-            .unwrap(),
-            rows
+            ids(&project_events(
+                rows.clone(),
+                std::slice::from_ref(&change),
+                HistoryMode::Audit,
+                &runs
+            )
+            .unwrap()),
+            ids(&rows)
         );
-        // Nothing before the context boundary may be abandoned, and the
-        // boundary itself must be part of what was abandoned.
         let mut early = change.clone();
         early.abandoned_event_ids.push("A-answer".into());
-        assert!(project_history(rows.clone(), &[early], HistoryMode::Active, |id| *id).is_err());
-        let mut unrecorded = change;
-        unrecorded.abandoned_event_ids.retain(|id| id != "spanning");
-        assert!(project_history(rows, &[unrecorded], HistoryMode::Active, |id| *id).is_err());
+        assert!(project_events(rows.clone(), &[early], HistoryMode::Active, &runs).is_err());
+        change.abandoned_event_ids.retain(|id| id != "A-spanning");
+        assert!(project_events(rows, &[change], HistoryMode::Active, &runs).is_err());
     }
 
     #[test]
     fn repeated_edits_compose_at_original_position_without_resurrection() {
-        let rows = vec![
+        let rows = exchange_rows(&[
             "A", "A-answer", "B", "B-answer", "C", "C-answer", "D", "D-answer",
-        ];
-        let edits = vec![
+        ]);
+        let edits = [
             edit(1, "B", &["B", "B-answer"], "C"),
             edit(2, "C", &["C", "C-answer"], "D"),
         ];
-        let active = project_history(rows.clone(), &edits, HistoryMode::Active, |id| *id).unwrap();
-        assert_eq!(active, vec!["A", "A-answer", "D", "D-answer"]);
+        let runs = exchange_sequences();
+        let active = project_events(rows.clone(), &edits, HistoryMode::Active, &runs).unwrap();
+        assert_eq!(ids(&active), ["A", "A-answer", "D", "D-answer"]);
         assert_eq!(
-            project_history(rows.clone(), &edits, HistoryMode::Audit, |id| *id).unwrap(),
-            rows
+            ids(&project_events(rows.clone(), &edits, HistoryMode::Audit, &runs).unwrap()),
+            ids(&rows)
         );
     }
 
@@ -2035,7 +2170,9 @@ mod tests {
         second.cut_item_ordinal = 0;
         let mut first = edit(1, "B", &["B", "B-answer"], "C");
         first.cut_item_ordinal = 2;
-        let layout = active_layout(&[first, second]).unwrap();
+        let rows = exchange_rows(&["A", "B", "B-answer", "C", "C-answer", "D"]);
+        let (layout, suffix) =
+            positioned_layout(&[first, second], |id| exchange_position(&rows, id)).unwrap();
         assert_eq!(layout.revision, 2);
         assert_eq!(
             layout.slots,
@@ -2046,19 +2183,30 @@ mod tests {
                 effects_notices: Vec::new(),
             }]
         );
-        for hidden in ["B", "B-answer", "C", "C-answer", "D"] {
-            assert!(layout.hidden.contains(hidden), "{hidden}");
+        for hidden in ["B", "B-answer", "C", "C-answer"] {
+            assert!(
+                suffix.hides(hidden, exchange_position(&rows, hidden).unwrap()),
+                "{hidden}"
+            );
         }
-        assert_eq!(layout.replacement_event_ids, vec!["C", "D"]);
+        assert!(!suffix.hides("D", exchange_position(&rows, "D").unwrap()));
+        assert!(layout.relocated.contains("D"));
     }
 
     #[test]
     fn layout_fails_closed_on_a_gap_or_a_cut_that_is_no_longer_active() {
-        assert!(active_layout(&[edit(2, "B", &["B"], "C")]).is_err());
-        assert!(
-            active_layout(&[edit(1, "B", &["B", "x"], "C"), edit(2, "x", &["x"], "D"),]).is_err()
-        );
-        assert!(active_layout(&[edit(1, "B", &["A"], "C")]).is_err());
+        let rows = exchange_rows(&["A", "B", "B-answer", "C", "D"]);
+        let position = |id: &str| exchange_position(&rows, id);
+        assert!(positioned_layout(&[edit(2, "B", &["B"], "C")], position).is_err());
+        assert!(positioned_layout(
+            &[
+                edit(1, "B", &["B", "B-answer"], "C"),
+                edit(2, "B-answer", &["B-answer"], "D"),
+            ],
+            position
+        )
+        .is_err());
+        assert!(positioned_layout(&[edit(1, "B", &["A"], "C")], position).is_err());
     }
 
     #[test]
@@ -2076,7 +2224,7 @@ mod tests {
             }))
             .unwrap()
         }
-        let rows = vec![
+        let mut rows = vec![
             event("A", "old", 1, serde_json::json!({"content":"safe earlier"})),
             event(
                 "bundle",
@@ -2120,17 +2268,76 @@ mod tests {
         ];
         let mut change = edit(1, "bundle", &["bundle", "answer"], "corrected");
         change.cut_item_ordinal = 1;
-        let active = project_events(rows.clone(), &[change], HistoryMode::Active).unwrap();
+        change.effects_notice = Some("prior effects".into());
+        let runs = HashMap::from([
+            ("old".to_string(), 1),
+            ("new".to_string(), 2),
+            ("next".to_string(), 3),
+        ]);
+        let active = project_events(
+            rows.clone(),
+            std::slice::from_ref(&change),
+            HistoryMode::Active,
+            &runs,
+        )
+        .unwrap();
+        assert_eq!(
+            suffix_ids(
+                &active,
+                &runs,
+                std::slice::from_ref(&change),
+                "next",
+                JournalPosition {
+                    run_seq: 1,
+                    sequence: 2
+                }
+            )
+            .unwrap(),
+            ["corrected", "new-answer"]
+        );
         assert_eq!(
             active
                 .iter()
                 .map(|event| event.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["A", "bundle:item:0", "corrected", "new-answer"]
+            vec![
+                "A",
+                "bundle:item:0",
+                "op-1:effects",
+                "corrected",
+                "new-answer"
+            ]
         );
         assert!(active[1].data.contains("safe individual"));
         assert!(!active.iter().any(|event| event.data.contains("ABANDONED_")));
-        assert!(project_events(rows, &[], HistoryMode::Audit)
+        let mut next = edit(2, "A", &[], "latest");
+        next.abandoned_event_ids = suffix_ids(
+            &active,
+            &runs,
+            std::slice::from_ref(&change),
+            &next.operation_id,
+            JournalPosition {
+                run_seq: 1,
+                sequence: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(next.abandoned_event_ids, ["A", "corrected", "new-answer"]);
+        rows.push(event(
+            "latest",
+            "next",
+            0,
+            serde_json::json!({"content":"latest"}),
+        ));
+        let crossed =
+            project_events(rows.clone(), &[change, next], HistoryMode::Active, &runs).unwrap();
+        // A whole-row suffix abandons stored events, not an earlier edit's
+        // independent carrier items or effects notice. Those remain in their
+        // original display slot even when its correction is abandoned.
+        assert_eq!(ids(&crossed), ["latest", "bundle:item:0", "op-1:effects"]);
+        let notice: serde_json::Value = serde_json::from_str(&crossed[2].data).unwrap();
+        assert_eq!(notice["raw"]["source_event_id"], "corrected");
+        assert!(project_events(rows, &[], HistoryMode::Audit, &runs)
             .unwrap()
             .iter()
             .any(|event| event.data.contains("ABANDONED_LATE_CANARY")));
@@ -2144,7 +2351,16 @@ mod tests {
             vec!["A", "B", "answer"],
             vec!["B", "B", "answer", "C"],
         ] {
-            assert!(project_history(rows, &edits, HistoryMode::Active, |id| *id).is_err());
+            let mut rows = exchange_rows(&rows);
+            for row in &mut rows {
+                if row.id == "answer" {
+                    row.run_id = "run-B".into();
+                    row.sequence = 2;
+                }
+            }
+            assert!(
+                project_events(rows, &edits, HistoryMode::Active, &exchange_sequences()).is_err()
+            );
         }
     }
 }
