@@ -251,7 +251,8 @@ pub enum Claim {
         issue_number: Option<i64>,
     },
     /// Cairn is resolving the issue named for an earlier round's settlement
-    /// and has not applied it yet. The next refresh of the PR finishes it.
+    /// and has not applied it yet. A refresh of the PR, a filing that meets
+    /// it, or the sweep after startup recovery finishes it.
     Settling {
         issue_id: String,
         project_key: Option<String>,
@@ -440,12 +441,34 @@ pub const RESERVATION_LOST: &str = "this filing no longer holds the pull request
 /// the execution comes into existence. A reservation that is no longer this
 /// execution's (taken over after it expired, or released) refuses with
 /// [`RESERVATION_LOST`], which rolls the insert back, so only the filing
-/// holding the reservation ever starts a round.
+/// holding the reservation ever starts a round. A reservation whose issue was
+/// resolved after the filing checked it was open (by Cairn finishing an
+/// earlier round's settlement on it, or by anyone) refuses with
+/// [`RESERVED_ISSUE_RESOLVED`]: an execution held on a resolved issue never
+/// starts, and the round must not move to it.
 pub async fn settle_claim_conn(
     conn: &TrackedConnection,
     id: &str,
     execution_id: &str,
 ) -> DbResult<()> {
+    let resolved = {
+        let mut rows = conn
+            .query(
+                "SELECT i.merged_at IS NOT NULL OR i.closed_at IS NOT NULL \
+                        OR i.done_at IS NOT NULL \
+                   FROM upstream_contributions c JOIN issues i ON i.id = c.claim_issue_id \
+                  WHERE c.id = ?1 AND c.claim_execution_id = ?2",
+                (id.to_string(), execution_id.to_string()),
+            )
+            .await?;
+        match rows.next().await? {
+            Some(r) => r.i64(0)? != 0,
+            None => false,
+        }
+    };
+    if resolved {
+        return Err(DbError::internal(RESERVED_ISSUE_RESOLVED));
+    }
     let settled = conn
         .execute(
             PROMOTE_RESERVATION,
@@ -457,6 +480,12 @@ pub async fn settle_claim_conn(
     }
     Ok(())
 }
+
+/// The refusal a launch meets when its reservation's issue was resolved
+/// before the execution existed.
+pub const RESERVED_ISSUE_RESOLVED: &str = "the filing issue was resolved before its execution \
+     existed, and an execution on a resolved issue never starts, so none was started. File a new \
+     issue with `execution.contribution` to steward the pull request.";
 
 /// [`settle_claim_conn`] in a transaction of its own, for a reservation whose
 /// execution is inserted elsewhere. Returns whether the reservation was still
@@ -742,6 +771,24 @@ pub async fn untold_settlements(
         ),
         (contribution_id.to_string(),),
         settlement_row,
+    )
+    .await
+}
+
+/// Every contribution with a settlement Cairn still owes: an intent not
+/// applied, or an applied settlement whose filer has not been told. Read by
+/// the sweep after startup recovery.
+pub async fn owed(db: &LocalDb) -> DbResult<Vec<ContributionRow>> {
+    db.query_all(
+        format!(
+            "SELECT {COLUMNS} FROM upstream_contributions c WHERE EXISTS (\
+               SELECT 1 FROM upstream_contribution_settlements s \
+                WHERE s.contribution_id = c.id \
+                  AND (s.applied_at_ms IS NULL OR s.filer_told_at_ms IS NULL)) \
+             ORDER BY c.created_at_ms, c.id"
+        ),
+        (),
+        row,
     )
     .await
 }

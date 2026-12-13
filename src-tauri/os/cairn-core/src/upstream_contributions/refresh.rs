@@ -21,14 +21,17 @@
 //! meanwhile. A steward that is `failed` when the PR settles is left as it is
 //! and recorded so, and its filer is told.
 //!
-//! Every refresh finishes the PR's pending settlements and tells every untold
-//! filer, of any round, before anything else depends on GitHub: a notice that
-//! failed goes out on the next refresh, keyed by its settlement so a repeat
-//! is never delivered twice. A filing refuses to reserve the PR while a
-//! settlement is pending, and a new round never writes an earlier round's
-//! settlement, so a PR reopened upstream and filed again keeps its earlier
-//! settlement and notice, and its next settlement resolves its new steward
-//! and tells that filer. A completed round is never a resolution: between
+//! Finishing a pending settlement and telling an untold filer need no GitHub
+//! read, so three parties do both, of any round: every refresh, before
+//! anything else depends on GitHub; a filing whose claim a pending
+//! settlement refuses, which then claims once more ([`claim_for_filing`]);
+//! and a sweep once startup recovery is done ([`spawn_owed_settlements`]),
+//! which covers every intent and notice a stopped process left. A notice is
+//! keyed by its settlement, so a repeat is never delivered twice. The store
+//! still refuses to reserve the PR while a settlement is pending, and a new
+//! round never writes an earlier round's settlement, so a PR reopened
+//! upstream and filed again keeps its earlier settlement and notice, and its
+//! next settlement resolves its new steward and tells that filer. A completed round is never a resolution: between
 //! rounds the issue reads `complete` and the PR stays open. A refresh that
 //! sees the PR's head at an `unconfirmed` update's pushed head settles that
 //! update `done`.
@@ -228,10 +231,24 @@ pub(crate) async fn apply_cairn_resolution_conn(
         Resolution::Merged => return Ok(()),
     };
     for intent in store::held_intents_conn(conn, issue_id).await? {
-        // The intent was read in this transaction, so it applies.
         if intent.status == status && attempt_is_live(&intent.holder) {
-            store::apply_settlement_conn(conn, &intent.settlement_id, &intent.holder, at_ms)
-                .await?;
+            // The intent was read in this write transaction, held by
+            // `holder` and unapplied, and only the live attempt `holder`
+            // changes it, so this applies it. Were it ever not to, the
+            // issue must not resolve without its settlement: the attempt
+            // would release the intent and the next finish would drop it as
+            // someone else's resolution, losing Cairn's record and the
+            // filer's notice. Failing rolls the resolving write back and
+            // leaves the intent pending.
+            if !store::apply_settlement_conn(conn, &intent.settlement_id, &intent.holder, at_ms)
+                .await?
+            {
+                return Err(cairn_db::storage::DbError::internal(format!(
+                    "upstream contribution settlement {} was not applied by the write \
+                     resolving {issue_id}",
+                    intent.settlement_id
+                )));
+            }
         }
     }
     Ok(())
@@ -503,6 +520,160 @@ async fn finish_held<S: Steward>(
     resolved
 }
 
+/// How a filing's claim came out once the settlements refusing it were
+/// finished.
+#[derive(Debug)]
+pub(crate) enum ClaimOutcome {
+    /// The store's answer, after finishing any pending settlement that
+    /// refused the first claim; `unfinished` says why finishing failed.
+    Claimed {
+        claim: store::Claim,
+        unfinished: Option<String>,
+    },
+    /// Finishing an earlier round's settlement resolved the filing issue
+    /// itself to `status`. An execution filed on a resolved issue never
+    /// starts, so nothing was claimed.
+    FilingIssueResolved { status: String },
+}
+
+/// Claim `pr` for `execution_id` on the filing's database, finishing what
+/// refuses it: see [`claim_round`].
+pub(crate) async fn claim_for_filing(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    pr: &store::ImportedPr,
+    execution_id: &str,
+) -> Result<ClaimOutcome, String> {
+    claim_round(&OrchSteward { orch, db }, db, pr, execution_id).await
+}
+
+/// Claim `pr` for `execution_id`. A claim refused by a pending settlement
+/// finishes the PR's pending settlements here, which needs no GitHub read,
+/// and claims once more; a second refusal is returned as it is. The stored
+/// state is not re-resolved: the filer has just read the PR open, which is
+/// newer than any settled state on the row. Every call then tells the untold
+/// filers of the PR's applied settlements, of any round; a notice that fails
+/// is logged and left for the next filing, read or boot.
+async fn claim_round<S: Steward>(
+    steward: &S,
+    db: &LocalDb,
+    pr: &store::ImportedPr,
+    execution_id: &str,
+) -> Result<ClaimOutcome, String> {
+    let claim = store::claim(db, pr, execution_id).await.map_err(db_error)?;
+    // `pr.id` names the row only when the claim created it.
+    let row = store::find_by_pr(db, &pr.project_id, &pr.upstream_full_name, pr.pr_number)
+        .await
+        .map_err(db_error);
+    let outcome = match (claim, &row) {
+        (store::Claim::Settling { .. }, Ok(Some(row))) => {
+            finish_then_claim(steward, db, row, pr, execution_id).await?
+        }
+        (claim @ store::Claim::Settling { .. }, Ok(None)) => ClaimOutcome::Claimed {
+            claim,
+            unfinished: Some("the contribution's record was not found".into()),
+        },
+        (claim @ store::Claim::Settling { .. }, Err(error)) => ClaimOutcome::Claimed {
+            claim,
+            unfinished: Some(error.clone()),
+        },
+        (claim, _) => ClaimOutcome::Claimed {
+            claim,
+            unfinished: None,
+        },
+    };
+    if let Ok(Some(row)) = &row {
+        if let Err(error) = tell_filers(steward, db, row).await {
+            log::warn!(
+                "a filing of {}#{} could not tell every filer owed a notice: {error}",
+                pr.upstream_full_name,
+                pr.pr_number
+            );
+        }
+    }
+    Ok(outcome)
+}
+
+/// Finish `row`'s pending settlements, each under its own issue's resolution
+/// hold, then claim once more, unless finishing resolved the filing issue.
+async fn finish_then_claim<S: Steward>(
+    steward: &S,
+    db: &LocalDb,
+    row: &ContributionRow,
+    pr: &store::ImportedPr,
+    execution_id: &str,
+) -> Result<ClaimOutcome, String> {
+    let on_filing_issue: Vec<String> = store::pending_settlements(db, &row.id)
+        .await
+        .map_err(db_error)?
+        .into_iter()
+        .filter(|settlement| settlement.issue_id == pr.filing_issue_id)
+        .map(|settlement| settlement.id)
+        .collect();
+    let unfinished = finish_pending(steward, db, row).await.err();
+    for settlement_id in &on_filing_issue {
+        let Some(settlement) = store::settlement(db, settlement_id)
+            .await
+            .map_err(db_error)?
+        else {
+            continue;
+        };
+        if settlement.applied_at_ms.is_some() && settlement.status != store::LEFT_UNRESOLVED {
+            return Ok(ClaimOutcome::FilingIssueResolved {
+                status: settlement.status,
+            });
+        }
+    }
+    let claim = store::claim(db, pr, execution_id).await.map_err(db_error)?;
+    Ok(ClaimOutcome::Claimed { claim, unfinished })
+}
+
+/// Once startup recovery is done, finish every pending settlement and tell
+/// every untold filer, of every PR on every database. Every intent and notice
+/// a stopped process left is followed by a boot, so this settles them even
+/// when no one files or reads again. No GitHub read; runs on one counted
+/// task, and an error is logged and skips only its row or database.
+pub fn spawn_owed_settlements(orch: &Orchestrator) {
+    let orch = orch.clone();
+    cairn_common::task::spawn(async move {
+        for db in orch.db.all_dbs().await {
+            let owed = match store::owed(&db).await {
+                Ok(owed) => owed,
+                Err(error) => {
+                    log::warn!(
+                        "upstream contribution settlements owed at startup were not read: {error}"
+                    );
+                    continue;
+                }
+            };
+            let steward = OrchSteward {
+                orch: &orch,
+                db: &db,
+            };
+            for row in owed {
+                if let Err(error) = settle_owed(&steward, &db, &row).await {
+                    log::warn!(
+                        "upstream contribution {}#{:?} still owes a settlement: {error}",
+                        row.upstream_full_name,
+                        row.pr_number
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// Finish `row`'s pending settlements and tell its untold filers.
+async fn settle_owed<S: Steward>(
+    steward: &S,
+    db: &LocalDb,
+    row: &ContributionRow,
+) -> Result<(), String> {
+    let finished = finish_pending(steward, db, row).await;
+    let told = tell_filers(steward, db, row).await;
+    finished.and(told)
+}
+
 /// The key of a settlement's notice: one notice per settlement, however
 /// often it is sent.
 fn notice_key(settlement: &ContributionSettlement) -> String {
@@ -579,7 +750,8 @@ mod tests {
     /// the way `issues::crud::resolve` does, applying a live attempt's intent
     /// in the resolving write. `stop_after_resolve` makes the next resolution
     /// land and then fail, as a daemon stopping right after it would;
-    /// `fail_tells` notices fail before one goes through. `claim_when_intended`
+    /// `fail_tells` notices fail before one goes through; `fail_resolve` makes
+    /// every resolution fail without resolving. `claim_when_intended`
     /// files a round of the PR the first time the issue's standing is read
     /// while a settlement is pending: between the intent and the resolution.
     struct Fake<'a> {
@@ -588,6 +760,7 @@ mod tests {
         resolved: RefCell<Vec<(String, String)>>,
         stop_after_resolve: Cell<bool>,
         fail_tells: Cell<u32>,
+        fail_resolve: Cell<bool>,
         told: RefCell<Vec<String>>,
         keys: RefCell<Vec<String>>,
         claim_when_intended: RefCell<Option<(store::ImportedPr, String)>>,
@@ -602,6 +775,7 @@ mod tests {
                 resolved: RefCell::default(),
                 stop_after_resolve: Cell::new(false),
                 fail_tells: Cell::new(0),
+                fail_resolve: Cell::new(false),
                 told: RefCell::default(),
                 keys: RefCell::default(),
                 claim_when_intended: RefCell::default(),
@@ -659,6 +833,9 @@ mod tests {
         }
 
         async fn resolve(&self, _hold: &(), issue_id: &str, status: &str) -> Result<(), String> {
+            if self.fail_resolve.get() {
+                return Err("the issue could not be resolved".into());
+            }
             self.resolved
                 .borrow_mut()
                 .push((issue_id.to_string(), status.to_string()));
@@ -1240,6 +1417,200 @@ mod tests {
             .await
             .unwrap());
         assert_eq!(round(&db, "execution-a").await.unwrap(), applied);
+    }
+
+    /// The claim a filing makes, as [`claim_round`] decides it.
+    async fn file_round(fake: &Fake<'_>, issue_id: &str, execution_id: &str) -> ClaimOutcome {
+        claim_round(fake, fake.db, &filed_from(issue_id, B_FILED), execution_id)
+            .await
+            .unwrap()
+    }
+
+    fn reserved(outcome: &ClaimOutcome) -> bool {
+        matches!(
+            outcome,
+            ClaimOutcome::Claimed {
+                claim: store::Claim::Reserved { .. },
+                unfinished: None
+            }
+        )
+    }
+
+    /// The issue's case: an intent left by a stopped daemon, the PR reopened,
+    /// and no one reads `issue-a`. The filing from `issue-b` finishes the
+    /// settlement and reserves the PR on this one call; the settlement keeps
+    /// its evidence and its filer is told once, here and never again.
+    #[tokio::test]
+    async fn a_filing_finishes_the_settlement_that_refuses_it_and_reserves() {
+        let (_root, db, _) = merged().await;
+        intended(&db, "a-stopped-daemon").await;
+        let fake = Fake::new(&db);
+        let outcome = file_round(&fake, "issue-b", "execution-b").await;
+        assert!(reserved(&outcome), "{outcome:?}");
+        assert_eq!(
+            *fake.resolved.borrow(),
+            vec![("issue-a".to_string(), "done".to_string())]
+        );
+        let a = round(&db, "execution-a").await.unwrap();
+        assert_eq!(
+            (
+                a.status.as_str(),
+                a.applied_at_ms.is_some(),
+                a.merged_sha.as_deref(),
+                a.observed_at_ms
+            ),
+            ("done", true, Some("m".repeat(40).as_str()), A_SETTLED)
+        );
+        assert_eq!(fake.told.borrow().len(), 1);
+        assert!(fake.told.borrow()[0].starts_with("issue-a done: "));
+        assert!(store::settle_claim(&db, "row", "execution-b")
+            .await
+            .unwrap());
+
+        let closed = observe(&db, ContributionState::Closed, B_SETTLED).await;
+        let second = Fake::new(&db);
+        settle(&second, &db, &closed, ContributionState::Closed)
+            .await
+            .unwrap();
+        assert_eq!(
+            *second.resolved.borrow(),
+            vec![("issue-b".to_string(), "closed".to_string())]
+        );
+        assert_eq!(second.told.borrow().len(), 1);
+        assert!(second.told.borrow()[0].starts_with("issue-b closed: "));
+        assert_eq!(round(&db, "execution-a").await.unwrap(), a);
+    }
+
+    /// As above with `issue-a` failed: the filing records that Cairn left it,
+    /// leaves its status, tells its filer once and reserves.
+    #[tokio::test]
+    async fn a_filing_records_a_failed_steward_and_reserves() {
+        let (_root, db, _) = merged().await;
+        intended(&db, "a-stopped-daemon").await;
+        let fake = Fake::new(&db);
+        fake.standing.set(Standing::Failed);
+        let outcome = file_round(&fake, "issue-b", "execution-b").await;
+        assert!(reserved(&outcome), "{outcome:?}");
+        assert!(fake.resolved.borrow().is_empty());
+        let a = round(&db, "execution-a").await.unwrap();
+        assert_eq!(
+            (a.status.as_str(), a.applied_at_ms.is_some()),
+            (store::LEFT_UNRESOLVED, true)
+        );
+        assert_eq!(fake.told.borrow().len(), 1);
+        assert!(fake.told.borrow()[0].starts_with("issue-a unresolved: "));
+    }
+
+    /// `issue-a`'s settlement is applied and its notice failed. With no read
+    /// of `issue-a`, the filing of the reopened PR tells that filer once,
+    /// under that settlement's key.
+    #[tokio::test]
+    async fn a_filing_sends_a_notice_owed_from_an_earlier_round() {
+        let (_root, db, row) = merged().await;
+        let first = Fake::new(&db);
+        first.fail_tells.set(1);
+        assert!(settle(&first, &db, &row, ContributionState::Merged)
+            .await
+            .is_err());
+        let fake = Fake::new(&db);
+        let outcome = file_round(&fake, "issue-b", "execution-b").await;
+        assert!(reserved(&outcome), "{outcome:?}");
+        assert!(fake.resolved.borrow().is_empty());
+        assert_eq!(
+            *fake.keys.borrow(),
+            vec!["upstream-contribution-settlement:row:execution-a".to_string()]
+        );
+        assert!(fake.told.borrow()[0].starts_with("issue-a done: "));
+        let again = Fake::new(&db);
+        file_round(&again, "issue-c", "execution-c").await;
+        assert!(again.told.borrow().is_empty());
+    }
+
+    /// A settlement the filing cannot finish refuses it with the reason, and
+    /// stays pending for the next filing, read or boot.
+    #[tokio::test]
+    async fn a_settlement_a_filing_cannot_finish_stays_pending() {
+        let (_root, db, _) = merged().await;
+        intended(&db, "a-stopped-daemon").await;
+        let fake = Fake::new(&db);
+        fake.fail_resolve.set(true);
+        let outcome = file_round(&fake, "issue-b", "execution-b").await;
+        assert!(
+            matches!(
+                &outcome,
+                ClaimOutcome::Claimed {
+                    claim: store::Claim::Settling { issue_id, .. },
+                    unfinished: Some(error),
+                } if issue_id == "issue-a" && error.contains("could not be resolved")
+            ),
+            "{outcome:?}"
+        );
+        let a = round(&db, "execution-a").await.unwrap();
+        assert_eq!((a.applied_at_ms, a.holder), (None, None));
+        assert!(fake.told.borrow().is_empty());
+
+        let retry = Fake::new(&db);
+        assert!(reserved(
+            &file_round(&retry, "issue-b", "execution-b").await
+        ));
+        assert_eq!(retry.told.borrow().len(), 1);
+    }
+
+    /// The pending settlement is on the filing issue itself. Finishing it
+    /// resolves that issue, so the filing claims nothing (an execution filed
+    /// on a resolved issue never starts): no reservation is left behind, the
+    /// settlement stands with its evidence, and its filer is told once.
+    #[tokio::test]
+    async fn a_filing_on_the_issue_its_settlement_resolves_claims_nothing() {
+        let (_root, db, _) = merged().await;
+        intended(&db, "a-stopped-daemon").await;
+        let fake = Fake::new(&db);
+        let outcome = file_round(&fake, "issue-a", "execution-a2").await;
+        assert!(
+            matches!(&outcome, ClaimOutcome::FilingIssueResolved { status } if status == "done"),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            *fake.resolved.borrow(),
+            vec![("issue-a".to_string(), "done".to_string())]
+        );
+        let a = round(&db, "execution-a").await.unwrap();
+        assert!(a.applied_at_ms.is_some() && a.filer_told_at_ms.is_some());
+        assert_eq!(fake.told.borrow().len(), 1);
+        let row = store::get(&db, "row").await.unwrap().unwrap();
+        assert_eq!(row.filing_issue_id.as_deref(), Some("issue-a"));
+        // Nothing holds the PR: another issue's filing reserves it at once.
+        let other = Fake::new(&db);
+        assert!(reserved(
+            &file_round(&other, "issue-b", "execution-b").await
+        ));
+        assert!(other.told.borrow().is_empty());
+        assert_eq!(round(&db, "execution-a").await.unwrap(), a);
+    }
+
+    /// What the boot sweep visits: a PR with a pending intent or an untold
+    /// applied settlement, and not one whose settlements are all told.
+    #[tokio::test]
+    async fn the_boot_sweep_visits_only_prs_owed_a_settlement() {
+        let (_root, db, row) = merged().await;
+        assert!(store::owed(&db).await.unwrap().is_empty());
+        intended(&db, "a-stopped-daemon").await;
+        assert_eq!(store::owed(&db).await.unwrap(), vec![row.clone()]);
+
+        let fake = Fake::new(&db);
+        fake.fail_tells.set(1);
+        assert!(settle_owed(&fake, &db, &row).await.is_err());
+        assert!(round(&db, "execution-a")
+            .await
+            .unwrap()
+            .applied_at_ms
+            .is_some());
+        assert_eq!(store::owed(&db).await.unwrap().len(), 1);
+
+        settle_owed(&fake, &db, &row).await.unwrap();
+        assert_eq!(fake.told.borrow().len(), 1);
+        assert_eq!(fake.resolved.borrow().len(), 1);
+        assert!(store::owed(&db).await.unwrap().is_empty());
     }
 
     /// A GitHub read begun before a filing read the PR reopened lands after

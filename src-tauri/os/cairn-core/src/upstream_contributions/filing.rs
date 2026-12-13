@@ -16,7 +16,9 @@
 //! steward to the filing's issue, and refuses the insert when the reservation
 //! is no longer the execution's (it expired and another filing took it over),
 //! so only the reservation's holder ever starts a round. A filing that fails
-//! drops its own reservation, and the steward never moved.
+//! drops its own reservation, and the steward never moved. A filing refused
+//! by an earlier round's pending settlement finishes that settlement and
+//! claims once more (`refresh::claim_for_filing`).
 
 use std::future::Future;
 use std::path::Path;
@@ -26,6 +28,7 @@ use cairn_common::protocol::CallbackRequest;
 use cairn_db::storage::upstream_contributions as store;
 
 use super::github::{self, ReadError, UpstreamPr};
+use super::refresh::ClaimOutcome;
 use crate::github::cli::{OriginRepo, UpstreamRepo};
 use crate::mcp::handlers::executions::{ExecutionFiling, StartedExecution};
 use crate::models::{BranchTarget, Continuity, ContributionTarget};
@@ -463,25 +466,37 @@ fn adopted_gate(request_uri: &str) -> Result<Vec<crate::routes::TriggerClause>, 
     )
 }
 
-/// Reserve `pr` for its filing issue and `execution_id`, then run `launch`,
-/// which starts that execution on the reserved row. The launch's insert
-/// settles the reservation, making the filing issue the steward, and is
-/// refused if the reservation is no longer its own. A launch that fails drops
-/// the reservation if this filing still holds it, leaving the steward as it
-/// was.
-async fn under_claim<T, Fut>(
+/// Reserve `pr` for its filing issue and `execution_id` through `claim`, then
+/// run `launch`, which starts that execution on the reserved row. The
+/// launch's insert settles the reservation, making the filing issue the
+/// steward, and is refused if the reservation is no longer its own. A launch
+/// that fails drops the reservation if this filing still holds it, leaving
+/// the steward as it was.
+async fn launch_claimed<T, Fut>(
     db: &LocalDb,
     pr: &store::ImportedPr,
     execution_id: &str,
+    claim: impl Future<Output = Result<ClaimOutcome, String>>,
     launch: impl FnOnce(store::ContributionRow) -> Fut,
 ) -> Result<T, String>
 where
     Fut: Future<Output = Result<T, String>>,
 {
     let name = format!("{}#{}", pr.upstream_full_name, pr.pr_number);
-    let claim = store::claim(db, pr, execution_id)
+    let (claim, unfinished) = match claim
         .await
-        .map_err(|error| format!("{name} could not be recorded ({error}). {NOTHING_FILED}"))?;
+        .map_err(|error| format!("{name} could not be recorded ({error}). {NOTHING_FILED}"))?
+    {
+        ClaimOutcome::Claimed { claim, unfinished } => (claim, unfinished),
+        ClaimOutcome::FilingIssueResolved { status } => {
+            return Err(format!(
+                "{name} settled upstream before it reopened, and Cairn has now resolved this \
+                 issue {status} for that earlier round, so an execution filed on it would never \
+                 start. File a new issue with `execution.contribution` to steward the reopened \
+                 PR. {NOTHING_FILED}"
+            ));
+        }
+    };
     let row = match claim {
         store::Claim::Reserved { row } => *row,
         store::Claim::Live { round } => {
@@ -522,11 +537,17 @@ where
                 (Some(key), Some(number)) => cairn_uri::build_issue_uri(&key, number as i32),
                 _ => "its earlier steward".to_string(),
             };
-            return Err(format!(
-                "{name} settled upstream before it reopened, and Cairn has not finished resolving \
-                 {steward} for that settlement. Reading {steward} finishes it within a minute; \
-                 file again after that. {NOTHING_FILED}"
-            ));
+            return Err(match unfinished {
+                Some(error) => format!(
+                    "{name} settled upstream before it reopened, and Cairn could not finish \
+                     resolving {steward} for that settlement ({error}). File again; the next \
+                     filing retries it. {NOTHING_FILED}"
+                ),
+                None => format!(
+                    "{name} settled upstream before it reopened, and Cairn is finishing \
+                     {steward}'s settlement now; file again. {NOTHING_FILED}"
+                ),
+            });
         }
     };
     let id = row.id.clone();
@@ -583,7 +604,8 @@ pub async fn file(
         observed_at_ms: chrono::Utc::now().timestamp_millis(),
     };
     let execution_id = ids::mint_child(&issue_id);
-    let mut started = under_claim(&db, &pr, &execution_id, |row| {
+    let claim = super::refresh::claim_for_filing(orch, &db, &pr, &execution_id);
+    let mut started = launch_claimed(&db, &pr, &execution_id, claim, |row| {
         let mut target = checked.target.clone();
         target.contribution_id = row.id;
         adopt_and_start(
@@ -907,6 +929,28 @@ mod tests {
         }
     }
 
+    /// [`launch_claimed`] on the store's own claim, which finishes nothing.
+    async fn under_claim<T, Fut>(
+        db: &LocalDb,
+        pr: &store::ImportedPr,
+        execution_id: &str,
+        launch: impl FnOnce(store::ContributionRow) -> Fut,
+    ) -> Result<T, String>
+    where
+        Fut: Future<Output = Result<T, String>>,
+    {
+        let claim = async {
+            store::claim(db, pr, execution_id)
+                .await
+                .map(|claim| ClaimOutcome::Claimed {
+                    claim,
+                    unfinished: None,
+                })
+                .map_err(|error| error.to_string())
+        };
+        launch_claimed(db, pr, execution_id, claim, launch).await
+    }
+
     /// The `filing_issue_id` column as stored.
     async fn steward(db: &LocalDb) -> Option<String> {
         store::get(db, "row")
@@ -1099,6 +1143,49 @@ mod tests {
         assert_eq!(live_executions(db).await, Some(1));
         assert_eq!(steward(db).await.as_deref(), Some("issue-c"));
         assert_eq!(committed(db).await.as_deref(), Some("issue-c"));
+    }
+
+    /// A filing passes the open-issue check and reserves, and then its issue
+    /// resolves before the launch (another finisher applying an earlier
+    /// round's settlement on it): the launch's insert is refused, so no
+    /// execution exists, the round stays where it was, the reservation is
+    /// dropped and another issue files at once.
+    #[tokio::test]
+    async fn a_filing_whose_issue_resolves_before_its_launch_starts_nothing() {
+        let (_root, db) = stewarded().await;
+        let db = &*db;
+        let refused = under_claim(db, &filed_from("issue-a"), "execution-a2", |_| async {
+            db.execute(
+                "UPDATE issues SET status='done', done_at=2 WHERE id='issue-a'",
+                (),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            start(db, "issue-a", "execution-a2", 2).await
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            refused.contains(store::RESERVED_ISSUE_RESOLVED)
+                && refused.contains("steward is as it was before this filing"),
+            "{refused}"
+        );
+        assert!(!execution_exists(db, "execution-a2").await);
+        let row = store::get(db, "row").await.unwrap().unwrap();
+        assert_eq!(row.filing_issue_id.as_deref(), Some("issue-a"));
+        // Within the reservation's lifetime: only a release reads Lost.
+        assert_eq!(
+            store::round_standing(db, "row", "execution-a2", 2)
+                .await
+                .unwrap(),
+            store::RoundStanding::Lost
+        );
+        under_claim(db, &filed_from("issue-b"), "execution-b", |_| async {
+            start(db, "issue-b", "execution-b", 2).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(committed(db).await.as_deref(), Some("issue-b"));
     }
 
     /// File `execution_id` from `issue` as one of two concurrent filings. Both
