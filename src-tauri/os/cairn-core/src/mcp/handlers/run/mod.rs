@@ -9379,6 +9379,7 @@ async fn run_host_batch(
     control.phase_done("prepare");
     let (interrupter, interrupt) = crate::responses::interruption();
     control.set_interrupter(interrupter);
+    control.prepared_for_steering.notify_one();
     let (task_orch, request_id) = (orch.clone(), control.request_id.clone());
     let mut handle = cairn_common::task::spawn(async move {
         run_host_items(&task_orch, batch, Some(&interrupt), Some(&request_id)).await
@@ -11080,6 +11081,7 @@ async fn run_routed_batch(
         return run_envelope(error, Vec::new());
     }
     control.begin_placement("waiting to be placed".to_string());
+    control.prepared_for_steering.notify_one();
     control.phase_done("prepare");
     let task_orch = orch.clone();
     let task_control = control.clone();
@@ -11945,6 +11947,9 @@ pub struct BatchControl {
     /// abandoned the batch first. Exactly one of the two wins.
     settle_gate: std::sync::atomic::AtomicU8,
     facts: std::sync::Mutex<BatchFacts>,
+    /// Preparation installed the execution facts needed to detach. The one
+    /// call owner may begin steering before placement grants a machine.
+    prepared_for_steering: tokio::sync::Notify,
     /// The verdict settlement reached, for a result that reaches its job as a
     /// notice rather than on its call.
     verdict: std::sync::Mutex<Option<String>>,
@@ -12153,6 +12158,7 @@ impl BatchControl {
                 verdict_only: false,
                 background: Background::Never,
             }),
+            prepared_for_steering: tokio::sync::Notify::new(),
             verdict: std::sync::Mutex::new(None),
             snapshot_attribution: Default::default(),
             interrupter: std::sync::Mutex::new(None),
@@ -13734,6 +13740,11 @@ pub(crate) struct InlineWait {
 }
 
 impl InlineWait {
+    fn steer(&self, message: &crate::messages::delivery::MessageRef) {
+        let _ = self.steered_by.set(message.clone());
+        self.steered.notify_one();
+    }
+
     /// Resolves once a steered message sets this wait aside, with that message.
     pub(crate) async fn steered(&self) -> crate::messages::delivery::MessageRef {
         loop {
@@ -13749,12 +13760,26 @@ impl InlineWait {
 pub(crate) struct OpenInlineWait {
     calls: std::sync::Arc<SteerableCalls>,
     key: String,
+    run_id: String,
     wait: std::sync::Arc<InlineWait>,
 }
 
 impl OpenInlineWait {
     /// Resolves once a steered message sets this wait aside, with that message.
-    pub(crate) async fn steered(&self) -> crate::messages::delivery::MessageRef {
+    pub(crate) async fn steered(
+        &self,
+        orch: &Orchestrator,
+        model_facing: bool,
+    ) -> crate::messages::delivery::MessageRef {
+        tokio::select! {
+            biased;
+            message = self.wait.steered() => return message,
+            pending = pending_steer_at_open(orch, &self.run_id), if model_facing => {
+                if let Some(message) = pending {
+                    self.wait.steer(&message);
+                }
+            }
+        }
         self.wait.steered().await
     }
 }
@@ -13801,6 +13826,7 @@ impl SteerableCalls {
         OpenInlineWait {
             calls: self.clone(),
             key,
+            run_id: run_id.to_string(),
             wait,
         }
     }
@@ -13870,8 +13896,7 @@ pub(crate) fn steer_open_calls(
         let (label, control) = match call {
             SteerableCall::Batch { label, control } => (label, control),
             SteerableCall::Wait(wait) => {
-                let _ = wait.steered_by.set(message.clone());
-                wait.steered.notify_one();
+                wait.steer(message);
                 match &wait.what {
                     InlineWaitKind::WaitFor { label } => steering.ended_waits.push(label.clone()),
                     InlineWaitKind::Tasks { addresses } => {
@@ -13903,6 +13928,24 @@ pub(crate) fn steer_open_calls(
         }
     }
     steering
+}
+
+/// Check after publishing the registration: a send missed by this read can
+/// already see the open call. Only check calls whose callback boundary can
+/// deliver the message to the model; programmatic replies cannot claim it.
+async fn pending_steer_at_open(
+    orch: &Orchestrator,
+    run_id: &str,
+) -> Option<crate::messages::delivery::MessageRef> {
+    match crate::messages::delivery::waiting_steered_message_for_run(orch, run_id).await {
+        Ok(found) => found.map(|(_, message)| message),
+        Err(error) => {
+            log::warn!(
+                "could not look for a steered message at call opening for run {run_id}: {error}"
+            );
+            None
+        }
+    }
 }
 
 /// Whether this call is one its turn issued itself, so a steered message
@@ -14947,20 +14990,43 @@ pub async fn answer_call(
             .and_then(|run_id| orch.process_state.get_current_turn_id(run_id)),
         answered: false,
     };
-    // A call its turn issued itself may be answered early for an escalated
-    // message ([`known_own_call`]). Reading the transcript to tell runs
-    // beside the call's first wait, so it never delays an answer.
-    let label = batch_label(&request.payload);
-    let open = |control: &std::sync::Arc<BatchControl>| {
-        if let Some(run_id) = request.run_id.as_deref() {
-            orch.steerable_calls.open(run_id, label.clone(), control);
+    let control = call.control.clone();
+    let turn_id = call.turn_id.clone();
+    let register = async {
+        let Some(run_id) = request.run_id.as_deref() else {
+            return;
+        };
+        if !known_own_call(orch, request) && !transcript_records_call(orch, request, turn_id).await
+        {
+            return;
+        }
+        control.prepared_for_steering.notified().await;
+        orch.steerable_calls
+            .open(run_id, batch_label(&request.payload), &control);
+        if !request.is_model_facing() {
+            return;
+        }
+        if let Some(message) = pending_steer_at_open(orch, run_id).await {
+            let _ = control.steer(&message);
         }
     };
-    let mut identifying = request.run_id.is_some() && !known_own_call(orch, request);
-    if request.run_id.is_some() && !identifying {
-        open(&call.control);
+    // Identification and the post-registration read run beside the same answer
+    // owner across grace. The answer wins when ready and drops unfinished
+    // registration work; neither lookup can hold the socket open.
+    let mut answer = std::pin::pin!(serve_batch_call(&mut call, orch, request, deadlines));
+    tokio::select! {
+        biased;
+        reply = &mut answer => reply,
+        () = register => answer.await,
     }
-    let mut identify = std::pin::pin!(transcript_records_call(orch, request, call.turn_id.clone()));
+}
+
+async fn serve_batch_call(
+    call: &mut CallAnswer,
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    deadlines: CallDeadlines,
+) -> String {
     let first = if deadlines.holds_past_grace() {
         deadlines.grace
     } else {
@@ -14973,7 +15039,6 @@ pub async fn answer_call(
         Waited(Option<Box<BatchAnswer>>),
         Background,
         Steered,
-        Identified(bool),
     }
     let control = call.control.clone();
     loop {
@@ -14982,7 +15047,6 @@ pub async fn answer_call(
             answer = call.wait_until(first) => FirstWait::Waited(answer.map(Box::new)),
             () = control.backgrounded.notified() => FirstWait::Background,
             () = control.steered.notified() => FirstWait::Steered,
-            own = &mut identify, if identifying => FirstWait::Identified(own),
         };
         match waited {
             FirstWait::Waited(Some(answer)) => return call.answer(*answer).await,
@@ -14993,18 +15057,7 @@ pub async fn answer_call(
                     return reply;
                 }
             }
-            FirstWait::Identified(own) => {
-                identifying = false;
-                if own {
-                    open(&call.control);
-                }
-            }
         }
-    }
-    // A first window shorter than the transcript read (tests use tens of
-    // milliseconds) still registers the call before it waits on.
-    if identifying && identify.await {
-        open(&call.control);
     }
     call.never_parks = cannot_resume_in_place(orch, request).await;
     if deadlines.holds_past_grace() && call.control.facts().may_park && call.never_parks {
@@ -18270,7 +18323,9 @@ pub mod host_batch_testing {
     }
 
     /// A `run` call from the fixture's live turn, bound to its tool call.
-    pub fn call_request(payload: serde_json::Value) -> McpCallbackRequest {
+    pub fn call_request(mut payload: serde_json::Value) -> McpCallbackRequest {
+        use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};
+        stamp_callback_origin(&mut payload, MODEL_FACING_ORIGIN);
         McpCallbackRequest {
             callback_id: None,
             answer_bound_ms: None,
@@ -21114,6 +21169,7 @@ pub(crate) mod host_batch_tests {
     ) {
         use crate::messages::delivery::nudge_job_for_urgency;
         use crate::messages::queued::DeliveryUrgency;
+        control.prepared_for_steering.notify_one();
         seed_open_run_call(orch).await;
         let request = call_request(declared_payload());
         let deadlines = CallDeadlines::new(
@@ -21322,6 +21378,7 @@ pub(crate) mod host_batch_tests {
             seed_open_run_call(&orch).await;
             let control = BatchControl::new(false);
             control.begin_placement(waiting.to_string());
+            control.prepared_for_steering.notify_one();
             let (tx, rx) = tokio::sync::oneshot::channel();
             let call = spawn_claude_call(&orch, &control, rx);
             eventually(Duration::from_secs(3), || held_row(&orch))
@@ -21368,6 +21425,336 @@ pub(crate) mod host_batch_tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pending_steer_answers_the_next_claude_batch_before_placement() {
+        use crate::messages::delivery::{nudge_job_for_urgency, NudgeOutcome};
+        use crate::messages::queued::DeliveryUrgency;
+        use cairn_common::executor_protocol::ExecutorMessage;
+
+        let orch = env().await;
+        as_claude_session(&orch);
+        let message =
+            crate::mcp::handlers::durable_suspend::testing::seed_direct(&orch, "steer").await;
+        assert_eq!(
+            nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Steer).unwrap(),
+            NudgeOutcome::QueuedForActiveTurn
+        );
+
+        let mut frames = orch.fleet.attach_reported_machine_for_test("exec-a", &[]);
+        let control = BatchControl::new(false);
+        let (mut settlement, batch) = real_placement_batch(&orch).await;
+        settlement.commit_msg = None;
+        let mut placement = test_placement(false);
+        placement
+            .template
+            .request_id
+            .clone_from(&control.request_id);
+        placement.template.project_id = "p".into();
+        placement.template.repository = RepositoryLocator::ColocatedPath {
+            project_id: "p".into(),
+            repository_id: "repo".into(),
+            absolute_path: "/repo".into(),
+        };
+        placement.template.executor = Some(named("exec-a"));
+        placement.template.wait_horizon_unix_ms = u64::MAX;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let live = detached::LiveBatch::claim(&control);
+        let batch_task = cairn_common::task::spawn({
+            let (orch, control) = (orch.clone(), control.clone());
+            async move {
+                let _live = live;
+                let deadlines = CallDeadlines::new(
+                    tokio::time::Instant::now(),
+                    ms(100),
+                    ms(200),
+                    ms(60_000),
+                    Some(ms(600_000)),
+                );
+                let envelope =
+                    run_routed_batch(&orch, settlement, placement, batch, &control, deadlines)
+                        .await;
+                tx.send(BatchAnswer::from_envelope(envelope)).ok().unwrap();
+            }
+        });
+        // Withhold the executor claim until the callback has answered.
+        let entry_id = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let ExecutorMessage::Offer { entry_id, .. } = frames.recv().await.unwrap() {
+                    break entry_id;
+                }
+            }
+        })
+        .await
+        .expect("the real batch reaches placement");
+        assert!(orch.steerable_calls.of_run("run-1").is_empty());
+        seed_open_run_call(&orch).await;
+        let call = spawn_claude_call(&orch, &control, rx);
+
+        let reply = tokio::time::timeout(Duration::from_secs(10), call)
+            .await
+            .expect("the earlier message sets aside the call without a second nudge")
+            .unwrap();
+        let text = envelope_text(&reply);
+        let handle = control.handle();
+        for phrase in [
+            handle.as_str(),
+            "keeps its place in the queue",
+            "as a notice when the batch settles",
+            &message.from,
+            "Running it again",
+        ] {
+            assert!(text.contains(phrase), "{text}");
+        }
+        assert!(!batch_task.is_finished());
+        assert_eq!(run_batch_notices(&orch).await, 0);
+        let mut budget = crate::dispatch::ReminderBudget::UNBOUNDED;
+        let reminders =
+            crate::dispatch::deliver_at_tool_boundary(&orch, "run-1", "job-1", &mut budget);
+        assert_eq!(
+            reminders
+                .iter()
+                .filter(|body| body.contains("stop waiting, the plan changed"))
+                .count(),
+            1,
+            "{reminders:?}"
+        );
+        assert!(!control.stop_placement.is_stopped());
+        assert!(!batch_task.is_finished());
+
+        orch.fleet
+            .handle_executor_message("exec-a", 1, ExecutorMessage::Claim { entry_id });
+        let grant = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let ExecutorMessage::Granted { request, .. } = frames.recv().await.unwrap() {
+                    break request;
+                }
+            }
+        })
+        .await
+        .expect("the same queued batch receives a grant");
+        assert_eq!(grant.request_id, control.request_id);
+        let output = json!([{
+            "header": "true", "body": "the suite passed", "succeeded": true, "suspended": false,
+            "exitCode": 0, "startedAtUnixMs": 1, "finishedAtUnixMs": 2, "durationMs": 1
+        }]);
+        orch.fleet.handle_executor_message(
+            "exec-a",
+            1,
+            ExecutorMessage::Result {
+                request_id: grant.request_id.clone(),
+                attempt_id: grant.attempt_id.clone(),
+                outcome: CellOutcome::Completed {
+                    request_id: grant.request_id,
+                    attempt_id: grant.attempt_id,
+                    exit_code: Some(0),
+                    output: output.to_string(),
+                    timed_out: false,
+                    metadata: serde_json::from_value(json!({
+                        "slotId": "probe", "cellEpoch": 1,
+                        "startedAtUnixMs": 1, "finishedAtUnixMs": 2
+                    }))
+                    .unwrap(),
+                    mutation_delta: None,
+                    sandbox_denials: Vec::new(),
+                    tracked_modifications: None,
+                    node_scratch: None,
+                },
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(10), batch_task)
+            .await
+            .unwrap()
+            .unwrap();
+        eventually(Duration::from_secs(10), || async {
+            (run_batch_notices(&orch).await == 1).then_some(())
+        })
+        .await
+        .expect("the original batch reports once");
+        assert_eq!(
+            detached_state(&orch, &control.request_id).await.as_deref(),
+            Some("settled")
+        );
+        let stored = orch
+            .db
+            .local
+            .query_text(
+                "SELECT output FROM run_batch_detached WHERE request_id=?1",
+                (control.request_id.clone(),),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.contains("the suite passed"), "{stored}");
+        while let Ok(frame) = frames.try_recv() {
+            assert!(
+                !matches!(frame, ExecutorMessage::Granted { .. }),
+                "{frame:?}"
+            );
+        }
+        assert_eq!(successor_turns(&orch).await, 0);
+        assert_eq!(tool_results_for_the_call(&orch).await, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_steer_during_preparation_waits_for_authoritative_host_facts() {
+        use crate::messages::delivery::{nudge_job_for_urgency, NudgeOutcome};
+        use crate::messages::queued::DeliveryUrgency;
+        for may_park in [false, true] {
+            let orch = env().await;
+            let control = BatchControl::new(false);
+            let request = call_request(declared_payload());
+            let deadlines = CallDeadlines::new(
+                tokio::time::Instant::now(),
+                ms(500),
+                ms(200),
+                ms(60_000),
+                Some(ms(600_000)),
+            );
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut call =
+                std::pin::pin!(answer_call(&orch, &request, deadlines, control.clone(), rx));
+            tokio::select! {
+                biased;
+                reply = &mut call => panic!("preparation is blocked: {reply}"),
+                () = std::future::ready(()) => {}
+            }
+            let message =
+                crate::mcp::handlers::durable_suspend::testing::seed_direct(&orch, "steer").await;
+            assert_eq!(
+                nudge_job_for_urgency(&orch, "job-1", DeliveryUrgency::Steer).unwrap(),
+                NudgeOutcome::QueuedForActiveTurn
+            );
+            control.set_facts(BatchFacts {
+                store_lock: None,
+                host: true,
+                may_park,
+                verdict_only: false,
+                background: Background::Never,
+            });
+            let (interrupter, items) = crate::responses::interruption();
+            control.set_interrupter(interrupter);
+            let record_guard = control.record_gate.lock().await;
+            control.prepared_for_steering.notify_one();
+            // Poll registration with both signals possible before the answer
+            // owner takes either. There is only one receiver to detach.
+            tokio::select! {
+                biased;
+                reply = &mut call => panic!("the first registration poll cannot answer: {reply}"),
+                () = std::future::ready(()) => {}
+            }
+            let steering = steer_open_calls(&orch, "run-1", &message);
+            drop(record_guard);
+            if may_park {
+                assert_eq!(steering.detached, vec![control.handle()]);
+                let reply = tokio::time::timeout(Duration::from_secs(10), call)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    envelope_text(&reply),
+                    detached::steered_answer_text(&control.handle(), &message.from)
+                );
+                assert!(items.fired().is_none());
+                assert!(control.begin_settling());
+                deliver_and_expect_one_notice(&orch, &control.request_id, tx, "host result").await;
+            } else {
+                assert_eq!(steering.kept[0].why, UNSTEERED_CAPPED_HOST_BATCH);
+                assert!(steering.detached.is_empty());
+                assert!(control.steered_by().is_none());
+                tx.send(batch_answer("host result")).ok().unwrap();
+                assert_eq!(envelope_text(&call.await), "host result");
+                assert_eq!(run_batch_notices(&orch).await, 0);
+            }
+            assert!(orch.steerable_calls.of_run("run-1").is_empty());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pending_nonsteering_messages_and_notice_wakes_leave_a_batch_inline() {
+        use crate::messages::delivery::nudge_job_for_urgency;
+        use crate::messages::queued::{enqueue_async, Delivery};
+        let orch = env().await;
+        let db = &orch.db.local;
+        for urgency in [Delivery::Queue, Delivery::Passive] {
+            enqueue_async(db, "job-1", "not a steer", urgency)
+                .await
+                .unwrap();
+        }
+        seed_open_run_call(&orch).await;
+        let request = call_request(declared_payload());
+        let control = BatchControl::new(false);
+        control.prepared_for_steering.notify_one();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let call = cairn_common::task::spawn({
+            let (orch, control) = (orch.clone(), control.clone());
+            async move {
+                let deadlines = CallDeadlines::new(
+                    tokio::time::Instant::now(),
+                    ms(100),
+                    ms(200),
+                    ms(60_000),
+                    Some(ms(600_000)),
+                );
+                answer_call(&orch, &request, deadlines, control, rx).await
+            }
+        });
+        eventually(Duration::from_secs(5), || held_row(&orch))
+            .await
+            .expect("the batch remains held on the socket after registration");
+        // A wake at this urgency with no steered message behind it must not
+        // be mistaken for steering, even with other pending rows.
+        nudge_job_for_urgency(&orch, "job-1", Delivery::Steer).unwrap();
+        assert!(control.steered_by().is_none());
+        assert!(!call.is_finished());
+        assert!(tx.send(batch_answer("ordinary answer")).is_ok());
+        assert_eq!(envelope_text(&call.await.unwrap()), "ordinary answer");
+        assert_eq!(run_batch_notices(&orch).await, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pending_steer_does_not_take_a_codex_scripts_batch_result() {
+        let orch = env().await;
+        carried_by_codex(&orch).await;
+        crate::mcp::handlers::durable_suspend::testing::seed_direct(&orch, "steer").await;
+
+        let request = McpCallbackRequest {
+            payload: declared_payload(),
+            tool_use_id: None,
+            ..call_request(json!({}))
+        };
+        assert!(known_own_call(&orch, &request));
+        assert!(!request.is_model_facing());
+        let control = BatchControl::new(false);
+        control.prepared_for_steering.notify_one();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let call = cairn_common::task::spawn({
+            let (orch, control) = (orch.clone(), control.clone());
+            async move {
+                let deadlines = CallDeadlines::new(
+                    tokio::time::Instant::now(),
+                    ms(100),
+                    ms(200),
+                    ms(60_000),
+                    Some(ms(600_000)),
+                );
+                answer_call(&orch, &request, deadlines, control, rx).await
+            }
+        });
+        eventually(Duration::from_secs(5), || {
+            detached_state(&orch, &control.request_id)
+        })
+        .await
+        .expect("past grace the unparkable call has its durable batch row");
+        assert!(control.steered_by().is_none());
+        assert!(!call.is_finished());
+        assert!(tx.send(batch_answer("the script's real result")).is_ok());
+        assert_eq!(
+            envelope_text(&call.await.unwrap()),
+            "the script's real result"
+        );
+        assert!(pending_steer_at_open(&orch, "run-1").await.is_some());
+        assert_eq!(run_batch_notices(&orch).await, 0);
+    }
+
     /// A `cairn.run` from @cairn/sdk nested in a shell item is not a call its
     /// turn issued: nothing in the transcript records it, so an escalation
     /// leaves it to its script and answers nothing early.
@@ -21376,6 +21763,7 @@ pub(crate) mod host_batch_tests {
         let orch = env().await;
         as_claude_session(&orch);
         let control = BatchControl::new(false);
+        control.prepared_for_steering.notify_one();
         let (_tx, rx) = tokio::sync::oneshot::channel();
         let call = spawn_claude_call(&orch, &control, rx);
         eventually(Duration::from_secs(3), || held_row(&orch)).await;
@@ -21598,13 +21986,13 @@ pub(crate) mod host_batch_tests {
             vec!["cairn://p/prj/1/1/builder/task/probe".to_string()]
         );
         for open in [&wait, &tasks] {
-            let message = tokio::time::timeout(Duration::from_secs(1), open.steered())
+            let message = tokio::time::timeout(Duration::from_secs(1), open.steered(&orch, true))
                 .await
                 .expect("the wait is told at once");
             assert_eq!(message.message_id, "msg-1");
         }
         assert!(
-            tokio::time::timeout(ms(100), other_run.steered())
+            tokio::time::timeout(ms(100), other_run.steered(&orch, true))
                 .await
                 .is_err(),
             "another run's wait is not reached"

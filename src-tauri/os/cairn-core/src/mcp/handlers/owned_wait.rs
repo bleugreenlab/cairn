@@ -302,7 +302,7 @@ async fn serve_owned_wait(
     });
     let steered = async {
         match &steerable {
-            Some(open) => open.steered().await,
+            Some(open) => open.steered(orch, request.is_model_facing()).await,
             None => std::future::pending().await,
         }
     };
@@ -2450,6 +2450,56 @@ mod tests {
         assert!(
             pending.is_err(),
             "the node's own `dev` is still running; the project terminal's exit is not its exit"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pending_steer_ends_an_inline_terminal_wait_without_stopping_it() {
+        use crate::mcp::handlers::{
+            durable_suspend::testing::seed_direct, run::host_batch_testing,
+        };
+        let orch = host_batch_testing::env().await;
+        let db = &orch.db.local;
+        db.execute(
+            "INSERT INTO job_terminals (id,job_id,session_id,command,status,created_at,slug)
+             VALUES ('live-terminal','job-1','terminal-session','test','running',1,'probe')",
+            (),
+        )
+        .await
+        .unwrap();
+        let message = seed_direct(&orch, "steer").await;
+        let wait = WaitFor::Terminal {
+            kind: super::super::run::TerminalWaitKind::Terminal,
+            reference: "cairn:~/terminal/probe".into(),
+            on: TerminalWaitEvent::Exit,
+            phrase: None,
+        };
+        let request = host_batch_testing::call_request(serde_json::json!({}));
+        let reply = tokio::time::timeout(
+            Duration::from_secs(5),
+            handle_owned_wait(&orch, &request, &wait, &[]),
+        )
+        .await
+        .expect("the inline wait answers before the terminal exits");
+        assert_eq!(
+            reply,
+            durable_suspend::superseded_by_message_result(&message)
+        );
+        assert_eq!(
+            db.query_text(
+                "SELECT status FROM job_terminals WHERE id='live-terminal'",
+                ()
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some("running")
+        );
+        assert_eq!(
+            db.query_opt_i64("SELECT COUNT(*) FROM agent_waits", ())
+                .await
+                .unwrap(),
+            Some(0)
         );
     }
 

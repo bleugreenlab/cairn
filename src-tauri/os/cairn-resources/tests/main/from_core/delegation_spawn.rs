@@ -56,6 +56,7 @@ async fn a_task_delegates_a_grandchild_under_itself_on_its_branch() {
         &orch,
         SpawnTaskPacketsInput {
             run_id: Some("run-task"),
+            model_facing: true,
             cwd: "/tmp",
             payloads: &[explore_payload("budgeted reminder")],
             parent_tool_use_id: Some("tool-write"),

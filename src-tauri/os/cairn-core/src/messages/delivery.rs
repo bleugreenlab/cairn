@@ -2187,6 +2187,29 @@ fn steer_self_suspension(
     }))
 }
 
+/// Find the oldest pending steer for a run's job without consuming it.
+pub(crate) async fn waiting_steered_message_for_run(
+    orch: &Orchestrator,
+    run_id: &str,
+) -> Result<Option<(String, MessageRef)>, String> {
+    let db = owning_db_for_run(&orch.db, run_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(job_id) = db
+        .query_opt_text(
+            "SELECT job_id FROM runs WHERE id = ?1",
+            (run_id.to_string(),),
+        )
+        .await
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    Ok(waiting_steered_message(&db, &job_id)
+        .await?
+        .map(|message| (job_id, message)))
+}
+
 /// Deliver a steered message that reached `run_id`'s turn while it was in the
 /// call that has just parked it (tenet 1439).
 ///
@@ -2197,23 +2220,9 @@ fn steer_self_suspension(
 /// with no steered message waiting for its job does nothing.
 pub fn steer_park_for_waiting_message(orch: &Orchestrator, run_id: &str) {
     let found = run_db_blocking({
-        let dbs = orch.db.clone();
+        let orch = orch.clone();
         let run_id = run_id.to_string();
-        move || async move {
-            let db = owning_db_for_run(&dbs, &run_id)
-                .await
-                .map_err(|error| error.to_string())?;
-            let Some(job_id) = db
-                .query_opt_text("SELECT job_id FROM runs WHERE id = ?1", (run_id.clone(),))
-                .await
-                .map_err(|error| error.to_string())?
-            else {
-                return Ok(None);
-            };
-            Ok(waiting_steered_message(&db, &job_id)
-                .await?
-                .map(|message| (job_id, message)))
-        }
+        move || async move { waiting_steered_message_for_run(&orch, &run_id).await }
     });
     let (job_id, message) = match found {
         Ok(Some(found)) => found,

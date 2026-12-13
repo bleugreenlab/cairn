@@ -552,6 +552,7 @@ pub async fn spawn_task_packets_within(
             &execution_db,
             materialized,
             inline_budget,
+            input.model_facing,
         )
         .await
     };
@@ -1011,6 +1012,7 @@ pub async fn spawn_call_packets(
         &db,
         materialized,
         INLINE_DURABLE_WAIT_BUDGET,
+        input.model_facing,
     )
     .await
 }
@@ -1174,6 +1176,7 @@ async fn wait_for_tasks_completion(
     db: &LocalDb,
     materialized: Vec<MaterializedTask>,
     budget: Duration,
+    model_facing: bool,
 ) -> CallbackResponse {
     // Subscribe before the first read so a completion between the read and the
     // wait is not missed.
@@ -1212,7 +1215,7 @@ async fn wait_for_tasks_completion(
             Some(open) => tokio::select! {
                 biased;
                 settled = tokio::time::timeout_at(deadline, &mut all_settled) => Ok(settled),
-                message = open.steered() => Err(message),
+                message = open.steered(orch, model_facing) => Err(message),
             },
             None => Ok(tokio::time::timeout_at(deadline, &mut all_settled).await),
         };
@@ -1542,6 +1545,7 @@ pub async fn spawn_workflow_packets(
         &db,
         materialized,
         INLINE_DURABLE_WAIT_BUDGET,
+        input.model_facing,
     )
     .await
 }
@@ -1711,6 +1715,7 @@ pub mod unstarted_child_testing {
                 payloads,
                 parent_tool_use_id: Some("tool-write"),
                 background: false,
+                model_facing: true,
             },
             budget,
         )
@@ -2224,6 +2229,53 @@ pub mod unstarted_child_tests {
         assert_eq!(successor_count(&orch).await, 0, "T1 was never claimed");
         assert_ne!(text(&orch, head).await.as_deref(), Some("T1"));
     }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pending_composer_steer_ends_a_task_wait_and_the_child_reports_once() {
+        use crate::messages::queued::{enqueue_async, Delivery};
+
+        let (orch, executor) = parent_fixture("queued-steer-task.db").await;
+        let _process = register_parent_process(&orch);
+        enqueue_async(
+            &orch.db.local,
+            "j-parent",
+            "change of plan",
+            Delivery::Steer,
+        )
+        .await
+        .unwrap();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            spawn(
+                &orch,
+                &[explore_payload("map the fleet")],
+                Duration::from_secs(60),
+            ),
+        )
+        .await
+        .expect("the pending steer releases the blocking append");
+        assert!(outcome.refused.is_empty());
+        let task = &outcome.spawned[0];
+        let response = outcome.response.unwrap().result;
+        assert!(response.contains("still running"), "{response}");
+        assert!(response.contains("as a notice"), "{response}");
+        assert_eq!(*executor.started.lock().unwrap(), vec![task.job_id.clone()]);
+        assert_eq!(successor_count(&orch).await, 0);
+        assert!(!task_has_settled(&orch.db.local, &task.job_id).await);
+
+        exhaust_launch_admission(&orch, &task.job_id);
+        let notices =
+            "SELECT COUNT(*) FROM attention_pushes WHERE recipient='j-parent' AND key='tasks:T1:wait'";
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while count(&orch, notices).await == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the dispatched child reports its result by notice");
+        assert_eq!(count(&orch, notices).await, 1);
+        assert_eq!(successor_count(&orch).await, 0);
+    }
+
     /// An unknown agent creates nothing: every task in the batch is refused,
     /// no packet is written, and no job exists.
     #[tokio::test]
@@ -2277,6 +2329,7 @@ pub mod unstarted_child_tests {
                 payloads: &[explore_payload("Explore")],
                 parent_tool_use_id: Some("tool-write"),
                 background: true,
+                model_facing: true,
             },
             Duration::from_millis(200),
         )
@@ -2417,6 +2470,7 @@ pub mod unstarted_child_tests {
                 payloads: &[explore_payload("first"), explore_payload("second")],
                 parent_tool_use_id: Some("tool-write"),
                 background: true,
+                model_facing: true,
             },
             Duration::from_millis(200),
         )
@@ -2506,6 +2560,7 @@ pub mod unstarted_child_tests {
                 payloads: &[explore_payload(description)],
                 parent_tool_use_id: Some("tool-write"),
                 background: true,
+                model_facing: true,
             },
             Duration::from_millis(200),
         )
@@ -2793,6 +2848,7 @@ pub mod unstarted_child_tests {
                         payloads: &payloads,
                         parent_tool_use_id: None,
                         background: true,
+                        model_facing: false,
                     },
                     Duration::from_millis(200),
                 )
@@ -2976,6 +3032,7 @@ mod journal_replay_tests {
                 payloads: &payloads,
                 parent_tool_use_id: Some("tu"),
                 background: true,
+                model_facing: false,
             },
         )
         .await;
@@ -3019,6 +3076,7 @@ mod journal_replay_tests {
                 payloads: &payloads,
                 parent_tool_use_id: Some("tu"),
                 background: true,
+                model_facing: false,
             },
         )
         .await;

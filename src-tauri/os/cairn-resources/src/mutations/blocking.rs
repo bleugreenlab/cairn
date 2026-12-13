@@ -598,6 +598,7 @@ async fn run_calls_group(
         orch,
         SpawnCallPacketsInput {
             run_id: request.run_id.as_deref(),
+            model_facing: request.is_model_facing(),
             payloads: &calls,
             parent_tool_use_id,
             background: background.unwrap_or(false),
@@ -717,6 +718,7 @@ async fn run_self_task_spawn(
         orch,
         SpawnTaskPacketsInput {
             run_id: request.run_id.as_deref(),
+            model_facing: request.is_model_facing(),
             cwd: &request.cwd,
             payloads: &payloads,
             parent_tool_use_id,

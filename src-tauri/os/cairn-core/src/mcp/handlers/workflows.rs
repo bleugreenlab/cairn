@@ -86,6 +86,7 @@ pub(crate) async fn invoke_workflow(
         orch,
         SpawnWorkflowPacketsInput {
             run_id: request.run_id.as_deref(),
+            model_facing: request.is_model_facing(),
             workflow_id: &workflow_id,
             script_path: workflow.script_path.clone(),
             output_schema: workflow.output.clone(),

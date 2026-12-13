@@ -118,6 +118,8 @@ pub struct DelegatedCallPayload {
 
 pub struct SpawnCallPacketsInput<'a> {
     pub run_id: Option<&'a str>,
+    /// Whether the reply reaches the model at a tool boundary.
+    pub model_facing: bool,
     pub payloads: &'a [DelegatedCallPayload],
     pub parent_tool_use_id: Option<&'a str>,
     pub background: bool,
@@ -129,6 +131,7 @@ pub struct SpawnCallPacketsInput<'a> {
 /// to wake the caller with the workflow's output artifact.
 pub struct SpawnWorkflowPacketsInput<'a> {
     pub(crate) run_id: Option<&'a str>,
+    pub(crate) model_facing: bool,
     pub(crate) workflow_id: &'a str,
     /// Absolute path to the workflow's resolved script entry.
     pub(crate) script_path: std::path::PathBuf,
@@ -144,6 +147,8 @@ pub struct SpawnWorkflowPacketsInput<'a> {
 
 pub struct SpawnTaskPacketsInput<'a> {
     pub run_id: Option<&'a str>,
+    /// Whether the reply reaches the model at a tool boundary.
+    pub model_facing: bool,
     pub cwd: &'a str,
     pub payloads: &'a [DelegatedTaskPayload],
     /// The originating tool call's provider id, persisted as each packet's (and
