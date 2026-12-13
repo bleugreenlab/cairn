@@ -538,8 +538,15 @@ pub async fn prune_wakes(
 /// `older_than_ms`. A queued or delivering receipt is never pruned: it still
 /// owes a delivery, or is bound to one being settled.
 pub async fn prune_receipts(db: &LocalDb, older_than_ms: i64, batch: i64) -> DbResult<u64> {
+    // A named request stays subscribable long after the ordinary receipt
+    // window. Keep its dedupe receipt for as long as the recipient job exists.
     db.execute(
-        "DELETE FROM delivery_receipts WHERE id IN (SELECT id FROM delivery_receipts WHERE state IN ('delivered','withdrawn','dropped') AND settled_at<?1 ORDER BY settled_at LIMIT ?2)",
+        "DELETE FROM delivery_receipts WHERE id IN (
+            SELECT id FROM delivery_receipts r
+            WHERE state IN ('delivered','withdrawn','dropped') AND settled_at<?1
+              AND (fact_key NOT GLOB 'request_settled:*'
+                   OR NOT EXISTS (SELECT 1 FROM jobs WHERE id=r.recipient_id))
+            ORDER BY settled_at LIMIT ?2)",
         params![older_than_ms, batch],
     )
     .await

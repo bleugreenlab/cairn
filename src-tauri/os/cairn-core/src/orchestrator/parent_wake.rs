@@ -74,9 +74,9 @@ pub(crate) async fn queue_passive_parent_push(
 ///
 /// A closed thread accrues nothing: dormancy is checked before anything is
 /// persisted, so reopening does not surface a backlog. A job that has never
-/// run takes the direct-message launch path, launched with the message as its
-/// prompt; a launch that cannot happen yet fails, and the caller keeps the
-/// receipts owed for its next attempt.
+/// run normally takes the direct-message launch path. A request settlement
+/// instead queues a keyed direct even for a job with no run: a launch prompt
+/// cannot atomically retain its delivery receipt.
 pub(crate) async fn deliver_direct(
     orch: &Orchestrator,
     request: DeliveryRequest<'_>,
@@ -95,7 +95,7 @@ pub(crate) async fn deliver_direct(
         Err(error) => return DeliveryOutcome::Failed(error),
     };
     let receipts = request.receipts.to_vec();
-    let Some(run_id) = run else {
+    if run.is_none() && !request.request_settlement {
         if request.urgency == crate::messages::queued::DeliveryUrgency::Passive {
             return DeliveryOutcome::Refused(
                 "it has never run, so no next run exists for a passive line to ride along with"
@@ -142,7 +142,7 @@ pub(crate) async fn deliver_direct(
             }
             Err(error) => DeliveryOutcome::Failed(format!("could not launch job {short}: {error}")),
         };
-    };
+    }
     let message_id = request
         .message_id
         .map(str::to_owned)
@@ -152,7 +152,7 @@ pub(crate) async fn deliver_direct(
         .write(|conn| {
             let (job, run, message_id, receipts) = (
                 job_id.to_string(),
-                run_id.clone(),
+                run.clone(),
                 message_id.clone(),
                 receipts.clone(),
             );
@@ -162,10 +162,10 @@ pub(crate) async fn deliver_direct(
             let input = request.input_message_id.map(str::to_owned);
             let urgency = request.urgency;
             Box::pin(async move {
-                let (push_id, _) = cairn_attention::direct::settle_direct_conn(
+                let (push_id, _) = cairn_attention::direct::settle_direct_for_job_conn(
                     conn,
                     &job,
-                    &run,
+                    run.as_deref(),
                     &sender,
                     &content,
                     urgency,

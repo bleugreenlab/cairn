@@ -249,15 +249,23 @@ pub(super) async fn list_subscriptions_for_job_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<Vec<WakeSubscription>> {
+    let thread = cairn_db::lineage::session_thread_id_conn(conn, job_id).await?;
+    let scope = cairn_db::storage::requests::settlement_watch_job_scope();
     let mut rows = conn
         .query(
-            "SELECT id, job_id, source_kind, source_ref, fact_kinds_json, state,
+            format!(
+                "SELECT id, job_id, source_kind, source_ref, fact_kinds_json, state,
                     mute_until_kind, mute_until_ref, created_by, created_at, updated_at,
                     one_shot, match_phrase
              FROM wake_subscriptions
-             WHERE job_id = ?1
-             ORDER BY created_at ASC, id ASC",
-            params![job_id],
+             WHERE job_id = ?1 OR ({scope} AND source_kind='condition' AND fact_kinds_json=?3)
+             ORDER BY created_at ASC, id ASC"
+            ),
+            params![
+                job_id,
+                thread.as_deref(),
+                cairn_db::storage::requests::SETTLEMENT_FACT_KINDS
+            ],
         )
         .await?;
     let mut subscriptions = Vec::new();
@@ -1539,15 +1547,39 @@ pub async fn settle_receipts_conn(
 ) -> DbResult<()> {
     let now = receipt_now_ms();
     for id in receipt_ids {
-        conn.execute(
-            "UPDATE delivery_receipts
+        let mut rows = conn
+            .query(
+                "UPDATE delivery_receipts
                 SET state = 'delivered', delivered_job_id = ?2,
                     message_id = COALESCE(?3, message_id), push_id = COALESCE(?4, push_id),
                     updated_at = ?5, settled_at = ?5
-              WHERE id = ?1 AND state IN ('queued', 'delivering')",
-            cairn_db::turso::params![id.as_str(), delivered_job_id, message_id, push_id, now],
-        )
-        .await?;
+              WHERE id = ?1 AND state IN ('queued', 'delivering')
+              RETURNING fact_key, reasons_json",
+                cairn_db::turso::params![id.as_str(), delivered_job_id, message_id, push_id, now],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            continue;
+        };
+        let reasons = row
+            .text(0)?
+            .starts_with("request_settled:")
+            .then(|| row.text(1))
+            .transpose()?;
+        // Finish the UPDATE before inserting the ledger row on this connection.
+        while rows.next().await?.is_some() {}
+        drop(rows);
+        if let Some(reasons) = reasons {
+            use super::recipients::{Reached, Reason};
+            let reached: Vec<Reached> = serde_json::from_str(&reasons).map_err(|error| {
+                crate::storage::DbError::Row(format!("receipt reasons: {error}"))
+            })?;
+            for reason in reached {
+                if let Reason::Subscription { id, .. } = reason.reason {
+                    cairn_db::storage::requests::record_watch_fire_conn(conn, &id, now).await?;
+                }
+            }
+        }
     }
     Ok(())
 }

@@ -357,11 +357,13 @@ pub async fn insert_system_direct_push_with_key_conn(
 /// the `messages` row under `message_id` and its `direct:` push, each only if
 /// absent. A settlement re-driven after a crash, or after a partial commit in
 /// another database, writes nothing twice. Returns the push id and its wake.
+/// Queue a deterministic direct for a job, even before it has its first run.
+/// The run is provenance; the push and message are addressed to the job.
 #[allow(clippy::too_many_arguments)]
-pub async fn settle_direct_conn(
+pub async fn settle_direct_for_job_conn(
     conn: &cairn_db::storage::TrackedConnection,
     recipient_job_id: &str,
-    recipient_run_id: &str,
+    recipient_run_id: Option<&str>,
     sender_name: &str,
     content: &str,
     urgency: DeliveryUrgency,
@@ -381,7 +383,7 @@ pub async fn settle_direct_conn(
             content,
             urgency,
             recipient_job_id,
-            Some(recipient_run_id),
+            recipient_run_id,
             wake,
             now,
             cause,

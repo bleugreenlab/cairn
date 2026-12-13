@@ -619,7 +619,7 @@ pub(super) async fn read_request(
     id: &str,
     params: &[QueryParam],
 ) -> Result<String, String> {
-    use cairn_db::storage::address_numbers::{resolve, with_legacy_line, Numbered};
+    use cairn_db::storage::address_numbers::with_legacy_line;
     let output_only = match params.iter().find(|param| param.key == "section") {
         None => false,
         Some(param) if param.value == "output" => true,
@@ -645,7 +645,7 @@ pub(super) async fn read_request(
     }
     let unreadable = |error: String| format!("Unable to read operator request '{id}': {error}");
     let missing = || format!("Operator request '{id}' does not exist");
-    let resolved = resolve(&orch.db.local, Numbered::OperatorRequest, None, id)
+    let resolved = operator_requests::resolve_address(orch, id)
         .await
         .map_err(|error| unreadable(error.to_string()))?
         .ok_or_else(missing)?;

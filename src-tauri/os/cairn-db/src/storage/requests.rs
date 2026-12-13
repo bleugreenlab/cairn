@@ -329,6 +329,307 @@ async fn enqueue(
     conn.execute("INSERT INTO request_outbox(id,request_id,kind,destination,payload_json,created_at) VALUES(?1,?2,?3,?4,?5,?6)",params![id(),request,kind,destination,encode(&payload)?,now]).await?;
     Ok(())
 }
+
+pub const FACT_KIND_REQUEST_SETTLED: &str = "request_settled";
+pub const SETTLEMENT_FACT_KINDS: &str = r#"["request_settled"]"#;
+const WATCH_FILED: &str = "request_subscription_filed";
+const WATCH_FIRED: &str = "request_subscription_fired";
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettlementOutcome {
+    Done,
+    Failed,
+    Declined,
+    Withdrawn,
+    Inconclusive,
+}
+
+impl SettlementOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Declined => "declined",
+            Self::Withdrawn => "withdrawn",
+            Self::Inconclusive => "inconclusive",
+        }
+    }
+
+    fn reported(outcome: &RequestAttemptOutcome) -> Self {
+        match outcome {
+            RequestAttemptOutcome::Done => Self::Done,
+            RequestAttemptOutcome::Inconclusive => Self::Inconclusive,
+            _ => Self::Failed,
+        }
+    }
+}
+
+/// The whole watcher-facing projection. An attempt identity stays the same
+/// when later evidence fences an already reported actor.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct RequestSettlement {
+    pub uri: String,
+    pub outcome: SettlementOutcome,
+    attempt_id: Option<String>,
+}
+
+impl RequestSettlement {
+    pub fn fact_key(&self) -> String {
+        let uri = &self.uri;
+        match self.attempt_id.as_deref() {
+            Some(attempt) => format!("{FACT_KIND_REQUEST_SETTLED}:{uri}:attempt:{attempt}"),
+            None => format!(
+                "{FACT_KIND_REQUEST_SETTLED}:{uri}:request:{}",
+                self.outcome.as_str()
+            ),
+        }
+    }
+}
+
+/// Project the currently settled member, not a historical attempt on an open
+/// member, and never another member's attempt just because they share a card.
+async fn current_settlement(
+    conn: &TrackedConnection,
+    request: &str,
+    uri: String,
+) -> DbResult<Option<RequestSettlement>> {
+    let mut rows = conn
+        .query(
+            "SELECT r.state, r.fulfilled_by_attempt, a.id,
+                COALESCE((SELECT json_extract(receipt.report_json, '$.outcome')
+                          FROM request_report_receipts receipt
+                          WHERE receipt.attempt_id=a.id AND receipt.claim_id<>''
+                          ORDER BY receipt.rowid LIMIT 1), a.outcome)
+         FROM requests r LEFT JOIN request_attempts a ON a.id=r.current_attempt
+         WHERE r.id=?1",
+            params![request],
+        )
+        .await?;
+    let row = rows
+        .next()
+        .await?
+        .ok_or_else(|| error("request not found"))?;
+    let (outcome, attempt_id) = match row.text(0)?.as_str() {
+        "declined" => (SettlementOutcome::Declined, None),
+        "withdrawn" => (SettlementOutcome::Withdrawn, None),
+        "done" => (
+            SettlementOutcome::Done,
+            row.opt_text(1)?.or(row.opt_text(2)?),
+        ),
+        "failed" => match row.opt_text(3)? {
+            Some(outcome) => (
+                SettlementOutcome::reported(&word(&outcome)?),
+                row.opt_text(2)?,
+            ),
+            None => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    Ok(Some(RequestSettlement {
+        uri,
+        outcome,
+        attempt_id,
+    }))
+}
+
+async fn enqueue_settlement(
+    conn: &TrackedConnection,
+    request: &str,
+    settlement: &RequestSettlement,
+    now: i64,
+) -> DbResult<()> {
+    enqueue(
+        conn,
+        request,
+        FACT_KIND_REQUEST_SETTLED,
+        None,
+        json!(settlement),
+        now,
+    )
+    .await
+}
+
+/// SQL scope for request watches: the job plus prior sessions of its thread.
+/// Bind ?1 to the job and ?2 to its session thread ID (NULL for ordinary jobs).
+pub fn settlement_watch_job_scope() -> String {
+    format!(
+        "(job_id=?1 OR job_id IN (SELECT j.id FROM jobs j WHERE j.thread_id=?2 AND {}))",
+        crate::lineage::SESSION_JOB_SHAPE
+    )
+}
+
+/// Pin each watch to its first edge in the transaction that observes it.
+/// Registration also takes the exclusive writer slot, so a later registration
+/// on a reopened member cannot be picked up by a retry of an older edge.
+async fn assign_settlement(
+    conn: &TrackedConnection,
+    request: &str,
+    settlement: &RequestSettlement,
+    now: i64,
+) -> DbResult<()> {
+    let assigned = conn
+        .execute(
+            "UPDATE wake_subscriptions SET request_settlement_key=?1
+         WHERE source_kind='condition' AND source_ref=?2 AND fact_kinds_json=?3
+           AND state='active' AND one_shot=1 AND request_settlement_key IS NULL",
+            params![
+                settlement.fact_key(),
+                settlement.uri.as_str(),
+                SETTLEMENT_FACT_KINDS
+            ],
+        )
+        .await?;
+    if assigned > 0 {
+        enqueue_settlement(conn, request, settlement, now).await?;
+    }
+    Ok(())
+}
+
+async fn assign_reported_settlement(
+    conn: &TrackedConnection,
+    acceptance: &RequestAcceptance,
+    outcome: SettlementOutcome,
+    now: i64,
+) -> DbResult<()> {
+    for request in &acceptance.request_ids {
+        let settlement = RequestSettlement {
+            uri: request_uri_conn(conn, request).await?,
+            outcome,
+            attempt_id: Some(acceptance.attempt_id.clone()),
+        };
+        assign_settlement(conn, request, &settlement, now).await?;
+    }
+    Ok(())
+}
+
+pub async fn subscribe_settlement(
+    db: &LocalDb,
+    job: &str,
+    request: &str,
+    created_by: &str,
+    runner_incarnation: &str,
+    now_ms: i64,
+) -> DbResult<()> {
+    let (job, request, created_by, runner_incarnation) = (
+        job.to_owned(),
+        request.to_owned(),
+        created_by.to_owned(),
+        runner_incarnation.to_owned(),
+    );
+    db.exclusive(move |conn| {
+        let (job, request, created_by, runner_incarnation) = (
+            job.clone(), request.clone(), created_by.clone(), runner_incarnation.clone(),
+        );
+        Box::pin(async move {
+            let uri = request_uri_conn(conn, &request).await?;
+            let settlement = current_settlement(conn, &request, uri.clone()).await?;
+            let key = settlement.as_ref().map(RequestSettlement::fact_key);
+            let thread = crate::lineage::session_thread_id_conn(conn, &job).await?;
+            let (recipient_kind, recipient_id) = thread.as_deref()
+                .map_or(("job", job.as_str()), |thread| ("thread", thread));
+            if let Some(key) = &key {
+                let mut receipts = conn.query(
+                    "SELECT 1 FROM delivery_receipts WHERE fact_key=?1
+                     AND recipient_kind=?2 AND recipient_id=?3
+                     AND (wake_id IS NOT NULL OR state IN ('delivered','withdrawn','dropped'))",
+                    params![key.as_str(), recipient_kind, recipient_id],
+                ).await?;
+                if receipts.next().await?.is_some() {
+                    return Ok(());
+                }
+            }
+            let scope = settlement_watch_job_scope();
+            let mut existing = conn.query(
+                format!("SELECT 1 FROM wake_subscriptions WHERE {scope} AND source_kind='condition'
+                         AND source_ref=?3 AND fact_kinds_json=?4 LIMIT 1"),
+                params![job.as_str(), thread.as_deref(), uri.as_str(), SETTLEMENT_FACT_KINDS],
+            ).await?;
+            if existing.next().await?.is_some() {
+                return Ok(());
+            }
+            drop(existing);
+            let subscription = id();
+            let now = now_ms / 1000;
+            let inserted = conn.execute(
+                "INSERT INTO wake_subscriptions
+                 (id,job_id,source_kind,source_ref,fact_kinds_json,state,created_by,
+                  created_at,updated_at,one_shot,request_settlement_key)
+                 VALUES (?1,?2,'condition',?3,?4,'active',?5,?6,?6,1,?7)
+                 ON CONFLICT DO NOTHING",
+                params![subscription.as_str(),job.as_str(),uri.as_str(),SETTLEMENT_FACT_KINDS,
+                        created_by.as_str(),now,key.as_deref()],
+            ).await?;
+            if inserted == 0 {
+                return Ok(());
+            }
+            conn.execute(
+                "INSERT INTO runner_events(id, runner_incarnation, kind, occurred_at_ms, detail_json)
+                 SELECT ?1, ?2, ?3, ?4, json_object('subscription_id', ?5, 'project_id', project_id)
+                 FROM jobs WHERE id=?6",
+                params![format!("{WATCH_FILED}:{subscription}"), runner_incarnation.as_str(),
+                        WATCH_FILED, now_ms, subscription.as_str(), job.as_str()],
+            ).await?;
+            if let Some(settlement) = settlement {
+                enqueue_settlement(conn, &request, &settlement, now).await?;
+            }
+            Ok(())
+        })
+    }).await
+}
+
+pub async fn unsubscribe_settlement(db: &LocalDb, job: &str, uri: &str) -> DbResult<u64> {
+    let (job, uri) = (job.to_owned(), uri.to_owned());
+    db.exclusive(move |conn| {
+        let (job, uri) = (job.clone(), uri.clone());
+        Box::pin(async move {
+            let thread = crate::lineage::session_thread_id_conn(conn, &job).await?;
+            let scope = settlement_watch_job_scope();
+            conn.execute(
+                format!(
+                    "DELETE FROM wake_subscriptions WHERE {scope} AND source_kind='condition'
+                         AND source_ref=?3 AND fact_kinds_json=?4"
+                ),
+                params![
+                    job.as_str(),
+                    thread.as_deref(),
+                    uri.as_str(),
+                    SETTLEMENT_FACT_KINDS
+                ],
+            )
+            .await
+            .map_err(Into::into)
+        })
+    })
+    .await
+}
+
+/// Record a fire in the delivery receipt transaction; a retry or a later
+/// launch of the already queued wake must not increment the cohort.
+pub async fn record_watch_fire_conn(
+    conn: &TrackedConnection,
+    subscription_id: &str,
+    now_ms: i64,
+) -> DbResult<()> {
+    conn.execute(
+        "INSERT INTO runner_events(id, runner_incarnation, kind, occurred_at_ms, detail_json)
+         SELECT ?1, COALESCE(f.runner_incarnation, 'install-local'), ?2, ?3,
+                json_object('subscription_id', s.id, 'project_id', j.project_id)
+         FROM wake_subscriptions s JOIN jobs j ON j.id=s.job_id
+         LEFT JOIN runner_events f ON f.id=?4
+         WHERE s.id=?5 ON CONFLICT DO NOTHING",
+        params![
+            format!("{WATCH_FIRED}:{subscription_id}"),
+            WATCH_FIRED,
+            now_ms,
+            format!("{WATCH_FILED}:{subscription_id}"),
+            subscription_id
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
 /// Whose outcome a transition is. Only an outcome is delivered to anyone:
 /// filing, refreshed facts, an acceptance and a claim are `changed` intents
 /// alone, which a waiting call and the app read, and wake nobody.
@@ -663,6 +964,11 @@ async fn recompute(conn: &TrackedConnection, cohort: &str, now: i64) -> DbResult
             params![m.as_str(), state, now],
         )
         .await?;
+        if !matches!(r.state, RequestState::Done | RequestState::Withdrawn) && state != "open" {
+            if let Some(settlement) = current_settlement(conn, m, r.uri).await? {
+                assign_settlement(conn, m, &settlement, now).await?;
+            }
+        }
     }
     conn.execute(
         "UPDATE request_cohorts SET revision=revision+1,state=?2,updated_at=?3 WHERE id=?1",
@@ -1809,6 +2115,7 @@ async fn supply_conn(
         params![a.cohort_id.clone(), a.accepted_at],
     )
     .await?;
+    assign_reported_settlement(conn, a, SettlementOutcome::Done, a.accepted_at).await?;
     changed_many(conn, &a.request_ids, Told::Settled, a.accepted_at).await?;
     get_conn(conn, first)
         .await?
@@ -1916,6 +2223,11 @@ pub async fn decline_request(
             conn.execute("UPDATE requests SET state='declined',report_json=?2,updated_at=?3 WHERE id=?1",params![m.clone(),report.clone(),now]).await?;
         }
         conn.execute("UPDATE request_cohorts SET state='declined',updated_at=?2 WHERE id=?1",params![r.cohort_id,now]).await?;
+        for m in &r.member_request_ids {
+            let uri = request_uri_conn(conn, m).await?;
+            let settlement = RequestSettlement { uri, outcome: SettlementOutcome::Declined, attempt_id: None };
+            assign_settlement(conn, m, &settlement, now).await?;
+        }
         changed_many(conn,&r.member_request_ids,Told::Settled,now).await?;
         get_conn(conn,request).await?.ok_or_else(||error("request missing"))
     }) }).await
@@ -2723,6 +3035,13 @@ pub async fn report_request_conn(
     let told = if a.outcome.is_some() {
         Told::Nobody
     } else {
+        assign_reported_settlement(
+            conn,
+            &a.acceptance,
+            SettlementOutcome::reported(&outcome),
+            now,
+        )
+        .await?;
         Told::Settled
     };
     changed_many(conn, &a.acceptance.request_ids, told, now).await?;
@@ -2969,6 +3288,7 @@ async fn fail_unclaimed_request_conn(
     }
     reopen(conn, &a, now).await?;
     wake_pending_chains(conn, a.acceptance.kind, now).await?;
+    assign_reported_settlement(conn, &a.acceptance, SettlementOutcome::Failed, now).await?;
     changed_many(conn, &a.acceptance.request_ids, Told::Settled, now).await?;
     attempt_conn(conn, event)
         .await?
@@ -5016,6 +5336,120 @@ mod tests {
         assert_eq!(card.member_request_ids.len(), 2);
         card
     }
+    async fn watch_edges(db: &LocalDb) -> Vec<(String, RequestSettlement)> {
+        pending_outbox(db, 200)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|intent| intent.kind == FACT_KIND_REQUEST_SETTLED)
+            .map(|intent| {
+                (
+                    intent.request_id,
+                    serde_json::from_value(intent.payload).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn exact_member_watch_pins_first_report_not_older_cohort_edges() {
+        let db = db().await;
+        db.execute(super::super::TEST_PROJECT_SQL, ())
+            .await
+            .unwrap();
+        db.execute_script(
+            "INSERT INTO jobs(id,project_id,node_name,status,created_at,updated_at)
+             VALUES ('early','project','early','running',1,1),
+                    ('late','project','late','running',1,1);",
+        )
+        .await
+        .unwrap();
+        let card = two_member_cohort(&db).await;
+        let member = &card.member_request_ids[1];
+        subscribe_settlement(&db, "early", member, "agent", "fixture", 7_000)
+            .await
+            .unwrap();
+        let filing = db.query_one(
+            "SELECT occurred_at_ms, json_extract(detail_json, '$.project_id') FROM runner_events
+             WHERE kind='request_subscription_filed'",
+            (),
+            |row| Ok((row.i64(0)?, row.text(1)?)),
+        ).await.unwrap();
+        assert_eq!(filing, (7_000, "project".into()));
+        assert!(watch_edges(&db).await.is_empty());
+        let mut a = envelope(&db, member).await;
+        a.accepted_at = 8;
+        let accepted = accept_request(&db, &a).await.unwrap();
+        assert!(watch_edges(&db).await.is_empty());
+        fail_unclaimed_request(
+            &db,
+            &accepted.authorization_event_id,
+            &a,
+            "new-failure",
+            json!({"canary":"REPORT_CANARY","stdout":"OUTPUT_CANARY"}),
+            9,
+        )
+        .await
+        .unwrap();
+        let pinned = watch_edges(&db).await;
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(&pinned[0].0, member);
+        assert_eq!(pinned[0].1.outcome.as_str(), "failed");
+        assert_eq!(
+            pinned[0].1.attempt_id.as_deref(),
+            Some(a.attempt_id.as_str())
+        );
+        let payload = serde_json::to_string(&pinned[0].1).unwrap();
+        assert!(!payload.contains("CANARY"));
+        subscribe_settlement(&db, "late", member, "agent", "fixture", 9_000)
+            .await
+            .unwrap();
+        let key = db
+            .query_one(
+                "SELECT request_settlement_key FROM wake_subscriptions WHERE job_id='late'",
+                (),
+                |row| row.opt_text(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            key, None,
+            "an older edge cannot satisfy a late watch on a reopened request"
+        );
+
+        let mut b = envelope(&db, member).await;
+        b.accepted_at = 10;
+        let accepted = accept_request(&db, &b).await.unwrap();
+        claim_request(&db, &accepted.authorization_event_id, &b, "new-claim", 11)
+            .await
+            .unwrap();
+        assert_eq!(
+            watch_edges(&db).await.len(),
+            1,
+            "acting is not a settlement"
+        );
+        report_request(
+            &db,
+            &b.attempt_id,
+            "new-claim",
+            "uncertain-report",
+            RequestAttemptOutcome::Inconclusive,
+            json!({"canary":"REPORT_CANARY"}),
+            false,
+            12,
+        )
+        .await
+        .unwrap();
+        let pinned = watch_edges(&db).await;
+        assert_eq!(pinned.len(), 2);
+        assert_eq!(&pinned[1].0, member);
+        assert_eq!(pinned[1].1.outcome.as_str(), "inconclusive");
+        assert_eq!(
+            pinned[1].1.attempt_id.as_deref(),
+            Some(b.attempt_id.as_str())
+        );
+    }
+
     #[tokio::test]
     async fn multi_member_outcomes_wake_each_filer_once_and_acceptance_wakes_nobody() {
         for transition in [
@@ -5028,6 +5462,21 @@ mod tests {
             let db = db().await;
             let card = two_member_cohort(&db).await;
             let members = card.member_request_ids.clone();
+            db.execute(super::super::TEST_PROJECT_SQL, ())
+                .await
+                .unwrap();
+            db.execute(
+                "INSERT INTO jobs(id,project_id,node_name,status,created_at,updated_at)
+                 VALUES ('watch','project','watch','running',1,1)",
+                (),
+            )
+            .await
+            .unwrap();
+            let named = &members[1];
+            subscribe_settlement(&db, "watch", named, "agent", "fixture", 9_000)
+                .await
+                .unwrap();
+            assert!(watch_edges(&db).await.is_empty());
             if transition == "declined" {
                 let before = wake_ids(&db).await;
                 let (operator, appearance) = proof();
@@ -5044,6 +5493,10 @@ mod tests {
                 .await
                 .unwrap();
                 assert_new_wakes(&db, &before, 1, &members, &["a", "b"]).await;
+                let edges = watch_edges(&db).await;
+                assert_eq!(edges.len(), 1);
+                assert_eq!(&edges[0].0, named);
+                assert_eq!(edges[0].1.outcome.as_str(), "declined");
                 continue;
             }
             let mut a = envelope(&db, &card.id).await;
@@ -5051,6 +5504,10 @@ mod tests {
             let before = wake_ids(&db).await;
             let accepted = accept_request(&db, &a).await.unwrap();
             assert_new_wakes(&db, &before, 0, &members, &["a", "b"]).await;
+            assert!(
+                watch_edges(&db).await.is_empty(),
+                "acceptance is not a settlement"
+            );
             if transition == "accepted" {
                 continue;
             }
@@ -5114,6 +5571,14 @@ mod tests {
             .await
             .unwrap();
             assert_new_wakes(&db, &before_claim, 1, &members, &["a", "b"]).await;
+            let edges = watch_edges(&db).await;
+            assert_eq!(edges.len(), 1);
+            assert_eq!(&edges[0].0, named);
+            assert_eq!(edges[0].1.outcome.as_str(), transition);
+            assert_eq!(
+                edges[0].1.attempt_id.as_deref(),
+                Some(a.attempt_id.as_str())
+            );
             let after = wake_ids(&db).await;
             report_request(
                 &db,
@@ -5548,6 +6013,24 @@ mod tests {
     /// still acting, and declined. Every row survives as it was, the retention
     /// and decline triggers still hold, and the new kind, its one-live-request
     /// index and the `thread_birth` intent are admitted.
+    // These historical migration fixtures use today's request writers to seed
+    // old request tables. Supply the unrelated wake column without changing
+    // the request outbox schema that the migrations under test operate on.
+    async fn add_settlement_watch_column(db: &LocalDb) {
+        db.exclusive(|conn| {
+            Box::pin(async move {
+                conn.execute(
+                    "ALTER TABLE wake_subscriptions ADD COLUMN request_settlement_key TEXT",
+                    (),
+                )
+                .await?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn create_thread_migration_keeps_existing_requests_and_attempts() {
         let temp = tempfile::tempdir().unwrap();
@@ -5570,6 +6053,8 @@ mod tests {
             .copied()
             .collect::<Vec<_>>();
         MigrationRunner::new(prior).run(&db).await.unwrap();
+
+        add_settlement_watch_column(&db).await;
 
         let keyed = |key: &str| {
             let mut filing = input(RequestKind::Rebuild, "cairn://p/cairn/1", None);
@@ -5659,6 +6144,13 @@ mod tests {
         thread.target_identity = "create_thread:p:-:latency".into();
         thread.coalescing_key = Some("create_thread:p:-:latency".into());
         let filed = file_thread_request(&db, &thread, 6).await.unwrap();
+        // Restore the historical schema so the real migration adds the column.
+        db.execute(
+            "ALTER TABLE wake_subscriptions DROP COLUMN request_settlement_key",
+            (),
+        )
+        .await
+        .unwrap();
         let later = TURSO_MIGRATIONS
             .iter()
             .filter(|m| m.version() > migration.version() && !early(m))
@@ -6460,6 +6952,8 @@ mod tests {
             .copied()
             .collect::<Vec<_>>();
         MigrationRunner::new(prior).run(&db).await.unwrap();
+
+        add_settlement_watch_column(&db).await;
 
         // A rebuild finished through the store, plus a receipt in the wire that
         // still carried the `covered` key.

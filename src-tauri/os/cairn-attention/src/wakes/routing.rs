@@ -263,6 +263,32 @@ async fn route_targeted(
 
 const MUTE_PIERCED: &str = "[Interrupt wake pierced mute] ";
 
+/// Route an operator-request settlement only to watches assigned to this
+/// exact fact. An error leaves the outbox edge owed.
+pub async fn route_request_settlement(
+    runtime: &AttentionRuntime,
+    event: &WakeEvent,
+) -> Result<WakeRouteAction, String> {
+    let (WakeSource::Condition { reference }, WakeDelivery::Broadcast { message }, Some(key)) =
+        (&event.source, &event.delivery, &event.fact_key)
+    else {
+        return Err("Request settlement requires a keyed condition broadcast".into());
+    };
+    let audience = FactAudience::new(&event.fact_kind, Wake::Wake, Wake::Wake);
+    let source = SourceRef {
+        kind: event.source.kind().to_string(),
+        reference: Some(reference.clone()),
+    };
+    let candidates = super::recipients::resolve_request_settlement_recipients(
+        &runtime.private_db,
+        audience,
+        source,
+        key.clone(),
+    )
+    .await?;
+    route_broadcast_candidates(runtime, event, message, candidates, true).await
+}
+
 async fn route_broadcast(
     runtime: &AttentionRuntime,
     event: &WakeEvent,
@@ -276,17 +302,32 @@ async fn route_broadcast(
     let candidates =
         super::recipients::resolve_recipients(runtime.host.clone(), &runtime.private_db, &audience)
             .await?;
-    if candidates.is_empty() {
-        return Ok(WakeRouteAction::Dropped);
-    }
+    route_broadcast_candidates(runtime, event, message, candidates, false).await
+}
+
+async fn route_broadcast_candidates(
+    runtime: &AttentionRuntime,
+    event: &WakeEvent,
+    message: &str,
+    candidates: Vec<Candidate>,
+    request_settlement: bool,
+) -> Result<WakeRouteAction, String> {
     let mut delivered = false;
     let mut suppressed = false;
+    let mut retry = None;
     for candidate in candidates {
-        match route_broadcast_to(runtime, event, message, &candidate).await? {
-            WakeRouteAction::Delivered => delivered = true,
-            WakeRouteAction::Suppressed => suppressed = true,
-            WakeRouteAction::Dropped => {}
+        match route_broadcast_to(runtime, event, message, &candidate, request_settlement).await {
+            Ok(WakeRouteAction::Delivered) => delivered = true,
+            Ok(WakeRouteAction::Suppressed) => suppressed = true,
+            Ok(WakeRouteAction::Dropped) => {}
+            Err(error) if request_settlement => {
+                retry.get_or_insert(error);
+            }
+            Err(error) => return Err(error),
         }
+    }
+    if let Some(error) = retry {
+        return Err(error);
     }
     Ok(if delivered {
         WakeRouteAction::Delivered
@@ -302,6 +343,7 @@ async fn route_broadcast_to(
     event: &WakeEvent,
     message: &str,
     candidate: &Candidate,
+    request_settlement: bool,
 ) -> Result<WakeRouteAction, String> {
     let one_shots = one_shot_ids(runtime, candidate).await?;
     // How loudly: a candidate reached only through muted rows hears an
@@ -325,24 +367,67 @@ async fn route_broadcast_to(
     } else {
         (event.urgency, None, WakeRouteAction::Delivered)
     };
-    let Some(job_id) = broadcast_job(runtime, &candidate.recipient).await? else {
-        return Ok(WakeRouteAction::Dropped);
+    // Inspect the receipt before screening a settlement recipient. Once the
+    // wake was durable, a later refusal must not prevent spending the watch.
+    let settlement_receipt = if request_settlement {
+        let fact_key = event.fact_key.as_deref().expect("validated settlement key");
+        let receipt = broadcast_receipt(runtime, fact_key, candidate).await?;
+        match receipt.state.as_str() {
+            receipt_state::DELIVERED => {
+                consume_one_shots(runtime, &one_shots).await?;
+                return Ok(action);
+            }
+            receipt_state::DROPPED => {
+                consume_one_shots(runtime, &one_shots).await?;
+                return Ok(WakeRouteAction::Dropped);
+            }
+            receipt_state::WITHDRAWN => return Ok(WakeRouteAction::Dropped),
+            _ => Some(receipt),
+        }
+    } else {
+        None
     };
-    if let Some(action) = recipient_screen(runtime, &job_id, &one_shots).await? {
-        return Ok(action);
-    }
+    let job_id = if let Some(receipt) = &settlement_receipt {
+        match request_settlement_job(runtime, &candidate.recipient).await? {
+            Ok(job_id) => job_id,
+            Err(why) => {
+                super::store::close_receipts(
+                    &runtime.private_db,
+                    std::slice::from_ref(&receipt.id),
+                    receipt_state::DROPPED,
+                    why,
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+                consume_one_shots(runtime, &one_shots).await?;
+                return Ok(WakeRouteAction::Dropped);
+            }
+        }
+    } else {
+        let Some(job_id) = broadcast_job(runtime, &candidate.recipient).await? else {
+            return Ok(WakeRouteAction::Dropped);
+        };
+        if let Some(action) = recipient_screen(runtime, &job_id, &one_shots).await? {
+            return Ok(action);
+        }
+        job_id
+    };
     let message = format_message_with_prefix(prefix, message);
     let mut request = DeliveryRequest::new(&job_id, &message, urgency, wake_cause(&event.source));
     request.operator_message_id = operator_message_id(event);
+    request.request_settlement = request_settlement;
     let outcome = match event.fact_key.as_deref() {
         Some(fact_key) => {
-            let Some(receipt) =
-                broadcast_receipt(runtime, fact_key, candidate, event.source.reference()).await?
-            else {
-                // Already delivered: the same fact routed again (another
-                // caller, a retry) is one message per recipient.
-                return Ok(WakeRouteAction::Delivered);
+            let receipt = match settlement_receipt {
+                Some(receipt) => receipt,
+                None => broadcast_receipt(runtime, fact_key, candidate).await?,
             };
+            if !matches!(
+                receipt.state.as_str(),
+                receipt_state::QUEUED | receipt_state::DELIVERING
+            ) {
+                return Ok(WakeRouteAction::Delivered);
+            }
             let message_id = receipt.message_id.clone().unwrap_or_else(|| {
                 super::store::delivery_message_id(&candidate.recipient, &[fact_key])
             });
@@ -359,7 +444,16 @@ async fn route_broadcast_to(
             request.message_id = Some(&message_id);
             request.receipts = &receipts;
             let outcome = runtime.host.deliver(request).await;
-            if let DeliveryOutcome::Refused(why) = &outcome {
+            if request_settlement {
+                match &outcome {
+                    DeliveryOutcome::Refused(why) | DeliveryOutcome::Failed(why) => {
+                        return Err(format!("Request settlement to {job_id}: {why}"));
+                    }
+                    DeliveryOutcome::Persisted { .. } | DeliveryOutcome::Launched { .. } => {
+                        require_delivered_receipt(runtime, receipt).await?;
+                    }
+                }
+            } else if let DeliveryOutcome::Refused(why) = &outcome {
                 super::store::close_receipts(
                     &runtime.private_db,
                     &receipts,
@@ -389,32 +483,27 @@ async fn route_broadcast_to(
     }
 }
 
-/// The receipt a keyed broadcast owes `candidate`, or `None` when it was
-/// already delivered (or will never be). A receipt bound to a message that a
-/// failed attempt left unsettled is returned so it re-settles that message.
+/// Inspect or mint the receipt owed to one stable recipient of a keyed
+/// broadcast. A retry of a bound receipt re-settles its same message.
 async fn broadcast_receipt(
     runtime: &AttentionRuntime,
     fact_key: &str,
     candidate: &Candidate,
-    reference: Option<&str>,
-) -> Result<Option<super::store::Receipt>, String> {
+) -> Result<super::store::Receipt, String> {
     let fact_key = fact_key.to_string();
     let candidate = candidate.clone();
-    let project_id = None::<String>;
-    let _ = reference;
     let write = runtime
         .private_db
         .write(move |conn| {
             let fact_key = fact_key.clone();
             let candidate = candidate.clone();
-            let project_id = project_id.clone();
             Box::pin(async move {
                 super::store::upsert_receipt_conn(
                     conn,
                     &NewReceipt {
                         fact_key: &fact_key,
                         candidate: &candidate,
-                        project_id: project_id.as_deref(),
+                        project_id: None,
                         fact_row_id: None,
                         fact_json: None,
                     },
@@ -425,12 +514,70 @@ async fn broadcast_receipt(
         .await
         .map_err(|error| error.to_string())?;
     Ok(match write {
-        ReceiptWrite::Inserted(receipt) | ReceiptWrite::Raised(receipt) => Some(receipt),
-        ReceiptWrite::Consumed(receipt) if receipt.state == receipt_state::DELIVERING => {
-            Some(receipt)
-        }
-        ReceiptWrite::Consumed(_) => None,
+        ReceiptWrite::Inserted(receipt)
+        | ReceiptWrite::Raised(receipt)
+        | ReceiptWrite::Consumed(receipt) => receipt,
     })
+}
+
+/// Some hosts acknowledge the message commit before confirming a receipt in
+/// a separate database. Do not spend the watch if that second write failed.
+async fn require_delivered_receipt(
+    runtime: &AttentionRuntime,
+    receipt: super::store::Receipt,
+) -> Result<(), String> {
+    let state = runtime
+        .private_db
+        .read(move |conn| {
+            let receipt = receipt.clone();
+            Box::pin(async move {
+                super::store::receipt_conn(conn, &receipt.fact_key, &receipt.recipient)
+                    .await
+                    .map(|receipt| receipt.map(|receipt| receipt.state))
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    if state.as_deref() == Some(receipt_state::DELIVERED) {
+        Ok(())
+    } else {
+        Err("Request settlement delivery receipt has not committed".into())
+    }
+}
+
+/// Unlike a live broadcast, a durable outbox must distinguish "not yet"
+/// (including a failed read) from a permanently unavailable recipient.
+async fn request_settlement_job(
+    runtime: &AttentionRuntime,
+    recipient: &StableRecipient,
+) -> Result<Result<String, &'static str>, String> {
+    use super::recipients::deliverable_job_conn;
+
+    let db = match recipient {
+        StableRecipient::Thread(_) => runtime.private_db.clone(),
+        StableRecipient::Job(job_id) => runtime.host.database_for_job(job_id).await?,
+    };
+    let recipient = recipient.clone();
+    let host = runtime.host.clone();
+    let job = db
+        .write(move |conn| {
+            let host = host.clone();
+            let recipient = recipient.clone();
+            Box::pin(async move {
+                let job = deliverable_job_conn(host.clone(), conn, &recipient, true).await?;
+                Ok(match job {
+                    Ok(job_id) if host.job_issue_is_resolved(conn, &job_id).await? => {
+                        Ok(Err("the recipient's issue is resolved"))
+                    }
+                    Ok(job_id) => Ok(Ok(job_id)),
+                    Err(why) if why.is_reversible() => Err(why.describe()),
+                    Err(why) => Ok(Err(why.describe())),
+                })
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    job.map_err(str::to_owned)
 }
 
 /// The job a broadcast to `recipient` lands on: a thread's newest session, or

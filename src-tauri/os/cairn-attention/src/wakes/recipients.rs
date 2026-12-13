@@ -320,7 +320,7 @@ pub async fn resolve_recipients_conn(
                 .map(|issue| (cairn_uri::canonicalize_uri_identity(uri), issue.issue_id)),
             _ => None,
         };
-        let subscribed = subscriptions_conn(conn, source, audience).await?;
+        let subscribed = subscriptions_conn(conn, source, audience, None).await?;
         let subscribed_recipients: BTreeSet<StableRecipient> = subscribed.keys().cloned().collect();
         for (recipient, offers) in subscribed {
             for (reason, level) in offers {
@@ -416,6 +416,30 @@ pub async fn resolve_recipients_conn(
     Ok(found)
 }
 
+pub(super) async fn resolve_request_settlement_recipients(
+    db: &LocalDb,
+    audience: FactAudience,
+    source: SourceRef,
+    key: String,
+) -> Result<Vec<Candidate>, String> {
+    db.read(move |conn| {
+        let (audience, source, key) = (audience.clone(), source.clone(), key.clone());
+        Box::pin(async move {
+            let mut found = Audience::default();
+            for (recipient, offers) in
+                subscriptions_conn(conn, &source, &audience, Some(&key)).await?
+            {
+                for (reason, level) in offers {
+                    found.offer(recipient.clone(), reason, level);
+                }
+            }
+            Ok(found.into_candidates())
+        })
+    })
+    .await
+    .map_err(|error| format!("Failed to resolve request settlement recipients: {error}"))
+}
+
 /// The persisted subscriptions on `source` that admit the fact's kind, grouped
 /// by stable recipient. Each recipient's best matching ordinary row decides
 /// its offer; each pending phrase is also a reason to deliver a terminal exit.
@@ -428,25 +452,39 @@ async fn subscriptions_conn(
     conn: &TrackedConnection,
     source: &SourceRef,
     audience: &FactAudience,
+    request_settlement_key: Option<&str>,
 ) -> DbResult<BTreeMap<StableRecipient, Vec<(Reason, Wake)>>> {
     let standing_watch = i64::from(unscoped_row_is_a_standing_watch(&source.kind));
     let reference = source
         .reference
         .as_deref()
         .map(cairn_uri::canonicalize_uri_identity);
-    let mut rows = conn
-        .query(
-            "SELECT id, job_id, source_kind, source_ref, fact_kinds_json, state,
-                    mute_until_kind, mute_until_ref, created_by, created_at, updated_at,
-                    one_shot, match_phrase
-             FROM wake_subscriptions
-             WHERE source_kind = ?1 AND job_id IS NOT NULL
-               AND (COALESCE(source_ref, '') = COALESCE(?2, '')
-                    OR (?3 = 1 AND source_ref IS NULL))
-             ORDER BY job_id ASC, created_at ASC, id ASC",
+    let selection = "SELECT id, job_id, source_kind, source_ref, fact_kinds_json, state,
+                            mute_until_kind, mute_until_ref, created_by, created_at, updated_at,
+                            one_shot, match_phrase
+                     FROM wake_subscriptions
+                     WHERE source_kind = ?1 AND job_id IS NOT NULL
+                       AND (COALESCE(source_ref, '') = COALESCE(?2, '')
+                            OR (?3 = 1 AND source_ref IS NULL))";
+    let order = "ORDER BY job_id ASC, created_at ASC, id ASC";
+    let mut rows = if let Some(key) = request_settlement_key {
+        conn.query(
+            format!("{selection} AND request_settlement_key = ?4 {order}"),
+            params![
+                source.kind.as_str(),
+                reference.as_deref(),
+                standing_watch,
+                key
+            ],
+        )
+        .await?
+    } else {
+        conn.query(
+            format!("{selection} {order}"),
             params![source.kind.as_str(), reference.as_deref(), standing_watch],
         )
-        .await?;
+        .await?
+    };
     let mut by_job: BTreeMap<String, Vec<WakeSubscription>> = BTreeMap::new();
     while let Some(row) = rows.next().await? {
         let subscription = subscription_from_row(&row)?;
@@ -458,8 +496,9 @@ async fn subscriptions_conn(
     drop(rows);
     let mut by_recipient: BTreeMap<StableRecipient, Vec<WakeSubscription>> = BTreeMap::new();
     for (job, subscriptions) in by_job {
+        let recipient = stable_recipient_for_job_conn(conn, &job).await?;
         by_recipient
-            .entry(stable_recipient_for_job_conn(conn, &job).await?)
+            .entry(recipient)
             .or_default()
             .extend(subscriptions);
     }
@@ -469,18 +508,29 @@ async fn subscriptions_conn(
             let (phrases, ordinary): (Vec<_>, Vec<_>) = subscriptions
                 .into_iter()
                 .partition(|sub| sub.match_phrase.is_some());
-            let best = best_matching_subscription(
-                ordinary,
-                &source.kind,
-                reference.as_deref(),
-                &audience.fact_kind,
-            );
+            // Every assigned watch is a reason to deliver the settlement once.
+            // Ordinary broadcasts still take only the best matching row.
+            let matching_rows: Vec<_> = if request_settlement_key.is_some() {
+                ordinary
+                    .into_iter()
+                    .filter(|sub| subscription_accepts_fact(sub, &audience.fact_kind))
+                    .collect()
+            } else {
+                best_matching_subscription(
+                    ordinary,
+                    &source.kind,
+                    reference.as_deref(),
+                    &audience.fact_kind,
+                )
+                .into_iter()
+                .collect()
+            };
             let exit =
                 source.kind == SOURCE_KIND_PROCESS && audience.fact_kind == FACT_KIND_TERMINAL_EXIT;
             let matching_phrases = phrases
                 .into_iter()
                 .filter(|sub| exit && subscription_accepts_fact(sub, &audience.fact_kind));
-            let mut matching = best.into_iter().chain(matching_phrases).peekable();
+            let mut matching = matching_rows.into_iter().chain(matching_phrases).peekable();
             matching.peek()?;
             let offers = matching
                 .filter_map(|subscription| {
@@ -608,19 +658,12 @@ pub async fn stable_recipient_for_job_conn(
     conn: &TrackedConnection,
     job_id: &str,
 ) -> DbResult<StableRecipient> {
-    let mut rows = conn
-        .query(
-            format!(
-                "SELECT j.thread_id FROM jobs j WHERE j.id = ?1 AND j.thread_id IS NOT NULL AND {} LIMIT 1",
-                cairn_db::lineage::SESSION_JOB_SHAPE
-            ),
-            params![job_id],
-        )
-        .await?;
-    Ok(match rows.next().await? {
-        Some(row) => StableRecipient::Thread(row.text(0)?),
-        None => StableRecipient::Job(job_id.to_string()),
-    })
+    Ok(
+        match cairn_db::lineage::session_thread_id_conn(conn, job_id).await? {
+            Some(thread_id) => StableRecipient::Thread(thread_id),
+            None => StableRecipient::Job(job_id.to_string()),
+        },
+    )
 }
 
 /// [`stable_recipient_for_job_conn`] as its own read.

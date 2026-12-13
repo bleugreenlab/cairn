@@ -1519,6 +1519,20 @@ pub(super) async fn render_job_wakes(
                 out.push('\n');
                 continue;
             }
+            if let (Some([fact]), Some(reference)) =
+                (sub.fact_kinds.as_deref(), sub.source_ref.as_deref())
+            {
+                if sub.source_kind == "condition"
+                    && fact == cairn_core::operator_requests::FACT_KIND_REQUEST_SETTLED
+                {
+                    out.push_str(&format!(
+                        "- `{}` requests `{reference}` (one-shot) created_by={}\n",
+                        sub.state.as_str(),
+                        sub.created_by
+                    ));
+                    continue;
+                }
+            }
             let facts = sub
                 .fact_kinds
                 .as_ref()

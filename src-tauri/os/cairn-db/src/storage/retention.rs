@@ -334,7 +334,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned_by(
         "runner_events",
         "cairn-core fleet::runner_events",
-        "14 days or 200,000 rows",
+        "14 days or 200,000 rows; request subscription adoption events: 30 days",
     ),
     keep("backup_instance", MARKER),
     owned_by(
@@ -355,7 +355,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned_by(
         "delivery_receipts",
         "cairn-db storage::fact_log::prune_receipts",
-        "settled receipts past the fact log's default retention, in every open database",
+        "settled receipts past the fact log's default retention; request settlement receipts last for the recipient job",
     ),
     owned_by(
         "page_calls",

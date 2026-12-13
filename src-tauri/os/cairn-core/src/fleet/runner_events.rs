@@ -1289,10 +1289,16 @@ async fn sweep_and_record(
 ) -> DbResult<()> {
     let mut gaps = Vec::new();
     let age_horizon = now_ms.saturating_sub(retention.max_age_ms) as i64;
+    // A one-shot measure reads a complete fourteen-day adoption cohort
+    // after that window closes. Its two small event kinds survive journal
+    // storms and have margin for a delayed observation.
+    let adoption_horizon = now_ms.saturating_sub(30 * 24 * 60 * 60 * 1_000) as i64;
     let aged = db
         .execute(
-            "DELETE FROM runner_events WHERE occurred_at_ms < ?1",
-            (age_horizon,),
+            "DELETE FROM runner_events WHERE occurred_at_ms < ?1
+             AND (kind NOT IN ('request_subscription_filed','request_subscription_fired')
+                  OR occurred_at_ms < ?2)",
+            (age_horizon, adoption_horizon),
         )
         .await?;
     if aged > 0 {
@@ -1302,6 +1308,7 @@ async fn sweep_and_record(
     let boundary = db
         .query_opt(
             "SELECT occurred_at_ms, id FROM runner_events
+             WHERE kind NOT IN ('request_subscription_filed','request_subscription_fired')
              ORDER BY occurred_at_ms DESC, id DESC LIMIT 1 OFFSET ?1",
             (retention.max_rows as i64,),
             |row| Ok((row.i64(0)?, row.text(1)?)),
@@ -1311,7 +1318,8 @@ async fn sweep_and_record(
         let capped = db
             .execute(
                 "DELETE FROM runner_events
-                 WHERE occurred_at_ms < ?1 OR (occurred_at_ms = ?1 AND id <= ?2)",
+                 WHERE (occurred_at_ms < ?1 OR (occurred_at_ms = ?1 AND id <= ?2))
+                   AND kind NOT IN ('request_subscription_filed','request_subscription_fired')",
                 (horizon, id),
             )
             .await?;

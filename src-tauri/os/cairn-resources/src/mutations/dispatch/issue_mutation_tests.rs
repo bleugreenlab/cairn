@@ -220,6 +220,279 @@ async fn checks_wake_rows(orch: &Orchestrator) -> Vec<(String, Option<String>, S
     .collect()
 }
 
+async fn file_unrelated_run_request(
+    orch: &Orchestrator,
+) -> cairn_common::requests::OperatorRequest {
+    use cairn_common::identity::PrincipalRef;
+    use cairn_common::requests::{RequestContribution, RequestKind};
+    use cairn_db::storage::requests::{file_request, NormalizedRequest};
+
+    let origin = "cairn://p/cairn/999";
+    let home = "cairn://p/cairn/999/1/builder";
+    file_request(
+        &orch.db.local,
+        &NormalizedRequest {
+            workspace_id: "default".into(),
+            kind: RequestKind::FencedCommand,
+            target: Some("command-canary".into()),
+            target_identity: "watch-fixture".into(),
+            coalescing_key: None,
+            contribution: RequestContribution {
+                id: String::new(),
+                request_id: String::new(),
+                origin_uri: origin.into(),
+                run_id: "unrelated-filer".into(),
+                principal: PrincipalRef::Agent {
+                    node: home.into(),
+                    run_id: Some("unrelated-filer".into()),
+                },
+                wake_destination: home.into(),
+                owner_uri: origin.into(),
+                answered_by_call: false,
+                rationale: "rationale-canary".into(),
+                waiting: vec![],
+                requirements: Default::default(),
+                minimum_target: None,
+                normalized_target: serde_json::json!({}),
+                active: true,
+                satisfied_by_attempt: None,
+                created_at: 1,
+                withdrawal: None,
+            },
+        },
+        1,
+    )
+    .await
+    .unwrap()
+    .request
+}
+
+#[tokio::test]
+async fn request_watch_preview_aliases_listing_and_cancellation_share_one_address() {
+    use serde_json::json;
+
+    let orch = seeded_orch().await;
+    let (target, _, _) = seed_checks_node(&orch, false).await;
+    let filed = file_unrelated_run_request(&orch).await;
+    let alias = format!("cairn://requests/{}", filed.id);
+    let subscribe = |filter| {
+        change_item(
+            &target,
+            ChangeMode::Append,
+            Some(json!({"subscribe": filter})),
+        )
+    };
+    let cancel = change_item(
+        &target,
+        ChangeMode::Delete,
+        Some(json!({"unsubscribe": {"kind": "requests", "ref": alias}})),
+    );
+
+    for invalid in [
+        json!({"kind": "requests"}),
+        json!({"kind": "requests", "ref": "cairn://requests"}),
+        json!({"kind": "requests", "ref": "cairn://requests/99999"}),
+        json!({"kind": "requests", "ref": "cairn://p/cairn/1"}),
+        json!({"kind": "requests", "ref": format!("{}?format=json", filed.uri)}),
+        json!({"kind": "requests", "ref": filed.uri, "on": null}),
+        json!({"kind": "requests", "ref": filed.uri, "factKinds": []}),
+    ] {
+        let item = subscribe(invalid);
+        assert!(preview(&orch, &item).await.is_err());
+        assert!(apply(&orch, &item).await.is_err());
+    }
+
+    let numbered = subscribe(json!({"kind": "requests", "ref": filed.uri}));
+    let legacy = subscribe(json!({"kind": "requests", "ref": alias}));
+    assert!(preview(&orch, &legacy).await.unwrap().contains(&filed.uri));
+    assert!(checks_wake_rows(&orch).await.is_empty());
+    apply(&orch, &legacy).await.unwrap();
+    apply(&orch, &numbered).await.unwrap();
+    assert_eq!(
+        checks_wake_rows(&orch).await,
+        vec![("condition".into(), Some(filed.uri.clone()), "active".into())]
+    );
+    let read = crate::read::produce_cairn_resource(&orch, &request(), &target).await;
+    assert!(!read.failed, "{}", read.content);
+    assert!(read
+        .content
+        .contains(&format!("requests `{}` (one-shot)", filed.uri)));
+    assert!(!read.content.contains("canary"));
+    let other = subscribe(json!({
+        "kind": "condition", "ref": filed.uri, "factKinds": ["unrelated_condition"]
+    }));
+    apply(&orch, &other).await.unwrap();
+    assert!(preview(&orch, &cancel).await.unwrap().contains(&filed.uri));
+    assert_eq!(checks_wake_rows(&orch).await.len(), 2);
+    assert_eq!(
+        apply(&orch, &cancel).await.unwrap(),
+        "Unsubscribed 1 wake subscription(s)"
+    );
+    assert_eq!(
+        apply(&orch, &cancel).await.unwrap(),
+        "Unsubscribed 0 wake subscription(s)"
+    );
+    assert_eq!(
+        checks_wake_rows(&orch).await,
+        vec![("condition".into(), Some(filed.uri.clone()), "active".into())]
+    );
+}
+
+async fn withdraw_unrelated_run_request(
+    db: &cairn_db::storage::LocalDb,
+    request: &cairn_common::requests::OperatorRequest,
+    at: i64,
+) {
+    use cairn_db::storage::requests::{withdraw_selected_request, WithdrawalSelection};
+
+    let origin = request.requesters[0].origin_uri.as_str();
+    withdraw_selected_request(
+        db,
+        &request.id,
+        WithdrawalSelection {
+            origin: origin.into(),
+            contribution_ids: request
+                .requesters
+                .iter()
+                .filter(|c| c.active && c.request_id == request.id && c.origin_uri == origin)
+                .map(|c| c.id.clone())
+                .collect(),
+            attribution: cairn_common::requests::RequestWithdrawal {
+                withdrawer_uri: origin.into(),
+                withdrawer_home: None,
+                reason: None,
+                at,
+            },
+            parent: None,
+            interrupted: None,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn request_watch_delivers_one_redacted_notice_before_or_after_settlement() {
+    use cairn_core::internal::storage::RowExt;
+    use cairn_core::operator_requests::drain_request_outbox;
+    use serde_json::json;
+
+    for subscribe_first in [true, false] {
+        let orch = seeded_orch().await;
+        let (target, _, _) = seed_checks_node(&orch, false).await;
+        let filed = file_unrelated_run_request(&orch).await;
+        let subscribe = change_item(
+            &target,
+            ChangeMode::Append,
+            Some(json!({"subscribe": {"kind": "requests", "ref": filed.uri}})),
+        );
+        if subscribe_first {
+            apply(&orch, &subscribe).await.unwrap();
+        }
+        withdraw_unrelated_run_request(&orch.db.local, &filed, 2).await;
+        if !subscribe_first {
+            // The transition outbox has already drained when the watch is armed.
+            drain_request_outbox(&orch).await.unwrap();
+            apply(&orch, &subscribe).await.unwrap();
+        }
+        drain_request_outbox(&orch).await.unwrap();
+        assert!(
+            checks_wake_rows(&orch).await.is_empty(),
+            "one-shot consumed"
+        );
+
+        apply(&orch, &subscribe).await.unwrap();
+        drain_request_outbox(&orch).await.unwrap();
+        assert!(checks_wake_rows(&orch).await.is_empty(), "no replay watch");
+        let messages = orch
+            .db
+            .local
+            .query_all(
+                "SELECT m.content FROM messages m JOIN message_recipients r ON r.message_id=m.id
+                 WHERE r.recipient_job_id='job-checks'",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            messages,
+            vec![format!("Request settled: {} withdrawn", filed.uri)]
+        );
+    }
+}
+
+#[tokio::test]
+async fn request_watch_follows_thread_session_rotation() {
+    use cairn_core::internal::storage::RowExt;
+    use cairn_core::operator_requests::drain_request_outbox;
+    use serde_json::json;
+
+    let orch = seeded_orch().await;
+    seed_checks_node(&orch, true).await;
+    let add_session = |id: &'static str, at: i64| {
+        orch.db.local.execute_script(format!(
+            "INSERT INTO jobs(id, project_id, thread_id, status, uri_segment, node_name, created_at, updated_at)
+             SELECT '{id}', project_id, id, 'idle', 'thread', 'thread', {at}, {at}
+             FROM threads WHERE id='t-checks';"
+        ))
+    };
+    add_session("session-a", 2).await.unwrap();
+    let filed = file_unrelated_run_request(&orch).await;
+    let target = "cairn://p/cairn/checks-home/wakes";
+    let filter = json!({"kind": "requests", "ref": filed.uri});
+    let subscribe = change_item(
+        target,
+        ChangeMode::Append,
+        Some(json!({"subscribe": filter})),
+    );
+    apply(&orch, &subscribe).await.unwrap();
+
+    orch.db
+        .local
+        .execute_script("UPDATE jobs SET status='complete' WHERE id='session-a';")
+        .await
+        .unwrap();
+    add_session("session-b", 3).await.unwrap();
+    apply(&orch, &subscribe).await.unwrap();
+    let subscriptions = cairn_core::internal::orchestrator::wakes::list_subscriptions_for_job(
+        &orch.db.local,
+        "session-b",
+    )
+    .await
+    .unwrap();
+    let pending: Vec<_> = subscriptions
+        .iter()
+        .filter(|sub| sub.source_ref.as_deref() == Some(filed.uri.as_str()))
+        .collect();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].job_id, "session-a");
+
+    withdraw_unrelated_run_request(&orch.db.local, &filed, 4).await;
+    drain_request_outbox(&orch).await.unwrap();
+    apply(&orch, &subscribe).await.unwrap();
+    drain_request_outbox(&orch).await.unwrap();
+    let messages = orch
+        .db
+        .local
+        .query_all(
+            "SELECT r.recipient_job_id, m.content FROM messages m
+         JOIN message_recipients r ON r.message_id=m.id
+         WHERE r.recipient_job_id IN ('session-a','session-b')",
+            (),
+            |row| Ok((row.text(0)?, row.text(1)?)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        messages,
+        vec![(
+            "session-b".to_owned(),
+            format!("Request settled: {} withdrawn", filed.uri)
+        )]
+    );
+}
+
 /// `subscribe`, `mute`, `unmute` and `unsubscribe` all resolve the `checks`
 /// alias to the one stored `condition` row, so a pending checks wake can be
 /// cancelled and a checks mute removed, and the read advertises that. Nothing

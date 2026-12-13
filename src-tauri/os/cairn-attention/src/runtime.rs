@@ -101,6 +101,10 @@ pub struct DeliveryRequest<'a> {
     pub message_id: Option<&'a str>,
     /// Receipts in the runtime's private database this delivery settles.
     pub receipts: &'a [String],
+    /// Queue the deterministic delivery even when the recipient has no run.
+    /// Launching with an in-memory prompt cannot settle an outbox receipt
+    /// atomically.
+    pub request_settlement: bool,
 }
 
 impl<'a> DeliveryRequest<'a> {
@@ -120,6 +124,7 @@ impl<'a> DeliveryRequest<'a> {
             input_message_id: None,
             message_id: None,
             receipts: &[],
+            request_settlement: false,
         }
     }
 }

@@ -238,6 +238,122 @@ async fn resolved_issue_drops_wake_and_spends_its_one_shot() {
 }
 
 #[tokio::test]
+async fn request_settlement_replay_spends_only_durably_delivered_assigned_watches() {
+    let (runtime, host) = fixture().await;
+    let db = &host.db;
+    const KEY: &str = "request_settled:cairn://requests/1:done";
+    db.execute_script(
+        "INSERT INTO wake_subscriptions
+            (id,job_id,source_kind,source_ref,fact_kinds_json,state,created_by,created_at,updated_at,one_shot,request_settlement_key)
+         VALUES
+            ('assigned','active','condition','cairn://requests/1','[\"request_settled\"]','active','agent',1,1,1,'request_settled:cairn://requests/1:done'),
+            ('later','job','condition','cairn://requests/1','[\"request_settled\"]','active','agent',1,1,1,NULL),
+            ('permanent','resolved','condition','cairn://requests/1','[\"request_settled\"]','active','agent',1,1,1,'request_settled:cairn://requests/1:done');
+         INSERT INTO runner_events(id,runner_incarnation,kind,occurred_at_ms,detail_json)
+         VALUES ('request_subscription_filed:assigned','fixture','request_subscription_filed',1000,
+                 '{\"subscription_id\":\"assigned\",\"project_id\":\"p\"}');",
+    ).await.unwrap();
+    let event = WakeEvent {
+        source: WakeSource::Condition {
+            reference: "cairn://requests/1".into(),
+        },
+        fact_kind: "request_settled".into(),
+        detail_uri: None,
+        delivery: WakeDelivery::Broadcast {
+            message: "done".into(),
+        },
+        urgency: DeliveryUrgency::Queue,
+        muted: MutedDelivery::Drop,
+        fact_key: Some(KEY.into()),
+    };
+    // The mock accepts the message but has not committed the receipt. This
+    // simulates a failure between delivery and acknowledgement.
+    assert!(route_request_settlement(&runtime, &event).await.is_err());
+    assert_eq!(*host.delivered.lock().unwrap(), ["active"]);
+    assert_eq!(
+        count(
+            db,
+            "SELECT count(*) FROM wake_subscriptions WHERE id='assigned'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            db,
+            "SELECT count(*) FROM wake_subscriptions WHERE id='permanent'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            db,
+            "SELECT count(*) FROM runner_events WHERE kind='request_subscription_fired'"
+        )
+        .await,
+        0
+    );
+    db.write(|conn| {
+        Box::pin(async move {
+            let receipt = receipt_conn(conn, KEY, &StableRecipient::Job("active".into()))
+                .await?
+                .unwrap();
+            let message = receipt.message_id.unwrap();
+            let (push, _) = crate::direct::settle_direct_for_job_conn(
+                conn,
+                "active",
+                None,
+                "system",
+                "done",
+                DeliveryUrgency::Queue,
+                &message,
+                None,
+                cairn_domain::WakeCause::System,
+            )
+            .await?;
+            settle_receipts_conn(conn, &[receipt.id], "active", Some(&message), Some(&push)).await
+        })
+    })
+    .await
+    .unwrap();
+    // The durable delivery won, but the watch was not yet consumed.
+    assert_eq!(
+        route_request_settlement(&runtime, &event).await.unwrap(),
+        WakeRouteAction::Delivered
+    );
+    assert_eq!(
+        route_request_settlement(&runtime, &event).await.unwrap(),
+        WakeRouteAction::Dropped
+    );
+    assert_eq!(*host.delivered.lock().unwrap(), ["active"]);
+    assert_eq!(
+        count(
+            db,
+            "SELECT count(*) FROM wake_subscriptions WHERE id='assigned'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            db,
+            "SELECT count(*) FROM wake_subscriptions WHERE id='later'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            db,
+            "SELECT count(*) FROM runner_events WHERE kind='request_subscription_fired'"
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
 async fn scheduled_occurrence_survives_failed_nudge_without_duplicate_delivery() {
     let (runtime, host) = fixture().await;
     let schedule = create_wake_schedule(&host.db, "thread", 300_000, "check later", "agent")

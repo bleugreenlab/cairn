@@ -64,10 +64,10 @@ pub(super) async fn dispatch(
             summary
         }
         CairnResource::Request { id } => {
-            use cairn_db::storage::address_numbers::{legacy_adjustment, resolve, Numbered};
+            use cairn_db::storage::address_numbers::legacy_adjustment;
             let input = WithdrawalInput::parse(payload)
                 .map_err(|error| build_failure(index, item, error))?;
-            let resolved = resolve(&orch.db.local, Numbered::OperatorRequest, None, id)
+            let resolved = cairn_core::operator_requests::resolve_address(orch, id)
                 .await
                 .map_err(|error| build_failure(index, item, error))?
                 .ok_or_else(|| {

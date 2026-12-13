@@ -193,11 +193,54 @@ async fn headline_index(orch: &Orchestrator, key: &str) -> Option<HeadlineIndex>
     None
 }
 
-async fn lookup(orch: &Orchestrator, segment: &str) -> Result<Option<OperatorRequest>, String> {
-    use cairn_db::storage::address_numbers::{resolve, Numbered};
+pub use store::FACT_KIND_REQUEST_SETTLED;
 
-    let Some(resolved) = resolve(&orch.db.local, Numbered::OperatorRequest, None, segment).await?
-    else {
+pub async fn resolve_address(
+    orch: &Orchestrator,
+    segment: &str,
+) -> Result<Option<cairn_db::storage::address_numbers::Resolved>, String> {
+    use cairn_db::storage::address_numbers::{resolve, Numbered};
+    resolve(&orch.db.local, Numbered::OperatorRequest, None, segment).await
+}
+
+pub async fn subscribe_settlement(
+    orch: &Orchestrator,
+    job_id: &str,
+    request_id: &str,
+    created_by: &str,
+) -> Result<(), String> {
+    store::subscribe_settlement(
+        &orch.db.local,
+        job_id,
+        request_id,
+        created_by,
+        orch.fleet.runner_incarnation().unwrap_or("install-local"),
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    delivery::kick();
+    Ok(())
+}
+
+pub async fn unsubscribe_settlement(
+    orch: &Orchestrator,
+    job_id: &str,
+    request_uri: &str,
+) -> Result<usize, String> {
+    store::unsubscribe_settlement(&orch.db.local, job_id, request_uri)
+        .await
+        .map(|count| count as usize)
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(feature = "test-utils")]
+pub async fn drain_request_outbox(orch: &Orchestrator) -> Result<usize, String> {
+    delivery::drain_once(orch).await
+}
+
+async fn lookup(orch: &Orchestrator, segment: &str) -> Result<Option<OperatorRequest>, String> {
+    let Some(resolved) = resolve_address(orch, segment).await? else {
         return Ok(None);
     };
     store::get_request(&orch.db.local, &resolved.id)

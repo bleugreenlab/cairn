@@ -71,3 +71,30 @@ pub fn route_condition_event(
 pub async fn route_wake(orch: &Orchestrator, event: WakeEvent) -> Result<WakeRouteAction, String> {
     cairn_attention::wakes::route_wake(&crate::attention_host::runtime(orch), event).await
 }
+
+pub(crate) async fn route_request_settlement(
+    orch: &Orchestrator,
+    settlement: cairn_db::storage::requests::RequestSettlement,
+) -> Result<(), String> {
+    let fact_key = settlement.fact_key();
+    let uri = settlement.uri;
+    let event = WakeEvent {
+        source: WakeSource::Condition {
+            reference: uri.clone(),
+        },
+        fact_kind: cairn_db::storage::requests::FACT_KIND_REQUEST_SETTLED.to_string(),
+        detail_uri: Some(uri.clone()),
+        delivery: WakeDelivery::Broadcast {
+            message: format!("Request settled: {uri} {}", settlement.outcome.as_str()),
+        },
+        urgency: DeliveryUrgency::Queue,
+        muted: MutedDelivery::Drop,
+        fact_key: Some(fact_key),
+    };
+    cairn_attention::wakes::routing::route_request_settlement(
+        &crate::attention_host::runtime(orch),
+        &event,
+    )
+    .await
+    .map(|_| ())
+}

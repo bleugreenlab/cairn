@@ -95,6 +95,22 @@ pub async fn is_dormant_thread_session(db: &crate::storage::LocalDb, job_id: &st
 
 pub const SESSION_JOB_SHAPE: &str = "j.parent_job_id IS NULL AND j.uri_segment = 'thread'";
 
+pub async fn session_thread_id_conn(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+) -> crate::storage::DbResult<Option<String>> {
+    let mut rows = conn
+        .query(
+            format!("SELECT j.thread_id FROM jobs j WHERE j.id=?1 AND j.thread_id IS NOT NULL AND {SESSION_JOB_SHAPE}"),
+            params![job_id],
+        )
+        .await?;
+    match rows.next().await? {
+        Some(row) => Ok(Some(row.text(0)?)),
+        None => Ok(None),
+    }
+}
+
 /// Who a job's own attention (its questions, its failed turns) is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReportingLine {

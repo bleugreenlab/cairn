@@ -108,6 +108,12 @@ async fn deliver(orch: &Orchestrator, intent: &RequestOutbox) -> Result<(), Stri
             crate::execution::gates::sweep::notify_gate_evidence_changed();
             Ok(())
         }
+        requests::FACT_KIND_REQUEST_SETTLED => {
+            let settlement: requests::RequestSettlement =
+                serde_json::from_value(intent.payload.clone())
+                    .map_err(|error| error.to_string())?;
+            crate::orchestrator::wakes::route_request_settlement(orch, settlement).await
+        }
         "wake" => deliver_wake(orch, intent).await,
         "reference" => match intent
             .payload
@@ -924,6 +930,275 @@ mod tests {
             )
             .await,
             1
+        );
+    }
+
+    async fn file_watch_fixture(
+        db: &LocalDb,
+        fixture: &str,
+        origin: &str,
+    ) -> cairn_common::requests::OperatorRequest {
+        use cairn_common::{
+            identity::PrincipalRef,
+            requests::{RequestContribution, RequestKind},
+        };
+        requests::file_request(
+            db,
+            &requests::NormalizedRequest {
+                workspace_id: "default".into(),
+                kind: RequestKind::FencedCommand,
+                target: Some("COMMAND_CANARY".into()),
+                target_identity: fixture.into(),
+                coalescing_key: Some(fixture.into()),
+                contribution: RequestContribution {
+                    id: String::new(),
+                    request_id: String::new(),
+                    origin_uri: origin.into(),
+                    run_id: "filer-run".into(),
+                    principal: PrincipalRef::Agent {
+                        node: "cairn://p/proj/99/1/builder".into(),
+                        run_id: Some("filer-run".into()),
+                    },
+                    wake_destination: "cairn://p/proj/99/1/builder".into(),
+                    owner_uri: "cairn://p/proj/99".into(),
+                    answered_by_call: false,
+                    rationale: "RATIONALE_CANARY".into(),
+                    waiting: vec![],
+                    requirements: Default::default(),
+                    minimum_target: None,
+                    normalized_target: json!({}),
+                    active: true,
+                    satisfied_by_attempt: None,
+                    created_at: 1,
+                    withdrawal: None,
+                },
+            },
+            1,
+        )
+        .await
+        .unwrap()
+        .request
+    }
+
+    async fn withdraw_watch_fixture(
+        db: &LocalDb,
+        request: &cairn_common::requests::OperatorRequest,
+        origin: &str,
+        at: i64,
+    ) -> cairn_common::requests::OperatorRequest {
+        requests::withdraw_selected_request(
+            db,
+            &request.id,
+            requests::WithdrawalSelection {
+                origin: origin.into(),
+                contribution_ids: request
+                    .requesters
+                    .iter()
+                    .filter(|c| c.active && c.request_id == request.id && c.origin_uri == origin)
+                    .map(|c| c.id.clone())
+                    .collect(),
+                attribution: cairn_common::requests::RequestWithdrawal {
+                    withdrawer_uri: origin.into(),
+                    withdrawer_home: None,
+                    reason: None,
+                    at,
+                },
+                parent: None,
+                interrupted: None,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn request_settlement_restarts_before_delivery_and_after_sink_commit() {
+        let (_temp, db) = test_db().await;
+        insert_run(&db, "filer-run").await;
+        db.execute_script(
+            "INSERT INTO jobs(id,project_id,issue_id,node_name,status,created_at,updated_at)
+             VALUES('watch-job','project-1','issue-1','watcher','running',1,1);",
+        )
+        .await
+        .unwrap();
+
+        let origin = "cairn://p/proj/99";
+        let other = "cairn://p/proj/98";
+        let armed = file_watch_fixture(&db, "armed", origin).await;
+        let second_contribution = file_watch_fixture(&db, "armed", other).await;
+        assert_eq!(armed.id, second_contribution.id);
+        let immediate = file_watch_fixture(&db, "immediate", origin).await;
+        let cancelled = file_watch_fixture(&db, "cancelled", origin).await;
+        let pending = file_watch_fixture(&db, "pending", origin).await;
+
+        let start_ms = chrono::Utc::now().timestamp_millis();
+        for request in [&armed, &cancelled, &pending] {
+            // An identical filing is one watch, not two lifecycle entries.
+            for _ in 0..2 {
+                requests::subscribe_settlement(
+                    &db,
+                    "watch-job",
+                    &request.id,
+                    "agent",
+                    "fixture",
+                    start_ms,
+                )
+                .await
+                .unwrap();
+            }
+        }
+        requests::unsubscribe_settlement(&db, "watch-job", &cancelled.uri)
+            .await
+            .unwrap();
+        let partial = withdraw_watch_fixture(&db, &second_contribution, other, 3).await;
+        assert_eq!(partial.state, cairn_common::requests::RequestState::Open);
+        assert!(!requests::pending_outbox(&db, 200)
+            .await
+            .unwrap()
+            .iter()
+            .any(|intent| intent.request_id == armed.id
+                && intent.kind == requests::FACT_KIND_REQUEST_SETTLED));
+        for request in [&armed, &immediate, &cancelled] {
+            let current = requests::get_request(&db, &request.id)
+                .await
+                .unwrap()
+                .unwrap();
+            withdraw_watch_fixture(&db, &current, origin, 3).await;
+        }
+        requests::subscribe_settlement(
+            &db,
+            "watch-job",
+            &immediate.id,
+            "agent",
+            "fixture",
+            start_ms,
+        )
+        .await
+        .unwrap();
+        let filed = db
+            .query_all(
+                "SELECT occurred_at_ms, detail_json FROM runner_events WHERE kind='request_subscription_filed'",
+                (),
+                |row| Ok((row.i64(0)?, row.text(1)?)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(filed.len(), 4, "filing events before restart: {filed:?}");
+
+        // The issue's node has no run yet. Queue its direct before trying to
+        // continue it. Fail only the post-delivery consumption of that watch.
+        db.execute_batch(&format!(
+            "CREATE TRIGGER fail_consumption BEFORE DELETE ON wake_subscriptions
+             WHEN OLD.source_ref='{}' BEGIN SELECT RAISE(ABORT, 'fixture crash'); END;",
+            armed.uri
+        ))
+        .await
+        .unwrap();
+        let boot = orchestrator_for_delivery(Arc::new(LocalDb::open(db.path()).await.unwrap()));
+        drain_once(&boot).await.unwrap();
+        assert_eq!(
+            count_one(
+                &db,
+                "SELECT COUNT(*) FROM wake_subscriptions WHERE source_ref=?1",
+                &armed.uri
+            )
+            .await,
+            1
+        );
+        assert!(requests::pending_outbox(&db, 200)
+            .await
+            .unwrap()
+            .iter()
+            .any(|intent| intent.request_id == armed.id
+                && intent.kind == requests::FACT_KIND_REQUEST_SETTLED));
+        let expected = format!("Request settled: {} withdrawn", armed.uri);
+        assert_eq!(
+            count_one(
+                &db,
+                "SELECT COUNT(*) FROM messages WHERE content=?1",
+                &expected
+            )
+            .await,
+            1
+        );
+        db.execute_batch("DROP TRIGGER fail_consumption;")
+            .await
+            .unwrap();
+        let boot = orchestrator_for_delivery(Arc::new(LocalDb::open(db.path()).await.unwrap()));
+        drain_once(&boot).await.unwrap();
+        assert_eq!(
+            count_one(
+                &db,
+                "SELECT COUNT(*) FROM wake_subscriptions WHERE source_ref=?1",
+                &armed.uri
+            )
+            .await,
+            0
+        );
+        assert_eq!(
+            count_one(
+                &db,
+                "SELECT COUNT(*) FROM messages WHERE content=?1",
+                &expected
+            )
+            .await,
+            1
+        );
+
+        requests::subscribe_settlement(&db, "watch-job", &armed.id, "agent", "fixture", start_ms)
+            .await
+            .unwrap();
+        assert_eq!(
+            count_one(
+                &db,
+                "SELECT COUNT(*) FROM wake_subscriptions WHERE source_ref=?1",
+                &armed.uri
+            )
+            .await,
+            0
+        );
+        let contents = db
+            .query_all(
+                "SELECT content FROM messages WHERE content LIKE ?1 ORDER BY content",
+                ("Request settled:%",),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap();
+        let mut expected = vec![
+            expected,
+            format!("Request settled: {} withdrawn", immediate.uri),
+        ];
+        expected.sort();
+        assert_eq!(contents, expected);
+        let cohort = db
+            .query_one(
+                r#"WITH filed AS (
+  SELECT json_extract(detail_json, '$.subscription_id') AS subscription_id,
+         json_extract(detail_json, '$.project_id') AS project_id
+  FROM runner_events
+  WHERE kind='request_subscription_filed' AND occurred_at_ms >= ?1 AND occurred_at_ms < ?2
+)
+SELECT COUNT(DISTINCT filed.subscription_id) AS filed,
+       COUNT(DISTINCT CASE WHEN fire.id IS NOT NULL THEN filed.subscription_id END) AS fired
+FROM filed
+LEFT JOIN runner_events fire
+  ON fire.id='request_subscription_fired:' || filed.subscription_id
+ AND fire.occurred_at_ms < ?2
+WHERE filed.project_id=?3"#,
+                (
+                    start_ms,
+                    chrono::Utc::now().timestamp_millis() + 1_000,
+                    "project-1",
+                ),
+                |row| Ok((row.i64(0)?, row.i64(1)?)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            cohort,
+            (4, 2),
+            "cancelled and still-pending watches count only as filings"
         );
     }
 

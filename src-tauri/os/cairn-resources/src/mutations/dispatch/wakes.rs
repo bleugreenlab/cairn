@@ -7,6 +7,7 @@ use cairn_core::internal::resource_support::home::{
     is_home_relative_target, resolve_home_relative_against,
 };
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_core::operator_requests;
 use cairn_uri::CairnResource;
 
 pub(super) async fn dispatch(
@@ -214,6 +215,22 @@ pub(super) async fn dispatch(
                         *exec_seq, node_id,
                     )
                     .await?
+                } else if filter.kind == "requests" {
+                    let address = resolve_request_watch(orch, index, item, &filter).await?;
+                    if dry_run {
+                        format!("Would subscribe to request settlement: {}", address.uri)
+                    } else {
+                        operator_requests::subscribe_settlement(
+                            orch,
+                            &job_id,
+                            &address.id,
+                            created_by,
+                        )
+                        .await
+                        .map_err(|error| build_failure(index, item, error))?;
+                        announce_subscription_change(orch);
+                        format!("Subscribed to request settlement: {}", address.uri)
+                    }
                 } else if filter.kind == "rebuild" {
                     subscribe_rebuild_wake(
                         orch, index, item, &job_id, &filter, created_by, dry_run, project,
@@ -566,6 +583,21 @@ pub(super) async fn dispatch(
                     node_id,
                 )
                 .await?;
+                if filter.kind == "requests" {
+                    let address = resolve_request_watch(orch, index, item, &filter).await?;
+                    if dry_run {
+                        return Ok(Some(format!(
+                            "Would unsubscribe from request settlement: {}",
+                            address.uri
+                        )));
+                    }
+                    let count =
+                        operator_requests::unsubscribe_settlement(orch, &job_id, &address.uri)
+                            .await
+                            .map_err(|error| build_failure(index, item, error))?;
+                    announce_subscription_change(orch);
+                    return Ok(Some(format!("Unsubscribed {count} wake subscription(s)")));
+                }
                 let db = orch.db.for_project(project).await;
                 if filter.kind == "terminal" {
                     use cairn_core::internal::mcp::handlers::terminal_ref::{
@@ -659,6 +691,49 @@ pub(super) fn parse_schedule_reference(
 ) -> ResourceMutationResult<Option<String>> {
     Ok(parse_home_wake_reference(index, item, value, field)?
         .and_then(|(kind, id)| matches!(kind, HomeWakeKind::Schedule).then_some(id)))
+}
+
+struct RequestWatchAddress {
+    id: String,
+    uri: String,
+}
+
+async fn resolve_request_watch(
+    orch: &Orchestrator,
+    index: usize,
+    item: &ChangeItem,
+    filter: &WakeFilterPayload,
+) -> ResourceMutationResult<RequestWatchAddress> {
+    let Some(CairnResource::Request { id }) = filter
+        .reference
+        .as_deref()
+        .filter(|reference| !reference.contains(['?', '#']))
+        .and_then(cairn_uri::parse_uri)
+    else {
+        return Err(build_failure(
+            index,
+            item,
+            "a request watch requires ref: cairn://requests/N without filters",
+        ));
+    };
+    let resolved = operator_requests::resolve_address(orch, &id)
+        .await
+        .map_err(|error| build_failure(index, item, error))?
+        .ok_or_else(|| {
+            build_failure(
+                index,
+                item,
+                format!("Operator request '{id}' does not exist"),
+            )
+        })?;
+    let uri = CairnResource::Request {
+        id: resolved.number.to_string(),
+    }
+    .to_uri();
+    Ok(RequestWatchAddress {
+        id: resolved.id,
+        uri,
+    })
 }
 
 /// Refuse in a preview exactly what apply refuses: every stored-subscription
@@ -1227,6 +1302,25 @@ pub(super) fn parse_wake_filter(
         .filter(|value| !value.is_empty())
         .ok_or_else(|| build_failure(index, item, format!("payload.{field}.kind is required")))?
         .to_string();
+    if kind == "requests" {
+        if !matches!(field, "subscribe" | "unsubscribe") {
+            return Err(build_failure(
+                index,
+                item,
+                "request watches support subscribe or unsubscribe only",
+            ));
+        }
+        if let Some(key) = obj
+            .keys()
+            .find(|key| !matches!(key.as_str(), "kind" | "ref"))
+        {
+            return Err(build_failure(
+                index,
+                item,
+                format!("request watches do not accept '{key}'; use only kind and ref"),
+            ));
+        }
+    }
     let reference = obj
         .get("ref")
         .or_else(|| obj.get("sourceRef"))
@@ -1264,6 +1358,17 @@ pub(super) fn parse_wake_filter(
                 .collect::<ResourceMutationResult<Vec<_>>>()
         })
         .transpose()?;
+    if fact_kinds.as_ref().is_some_and(|kinds| {
+        kinds
+            .iter()
+            .any(|kind| kind == operator_requests::FACT_KIND_REQUEST_SETTLED)
+    }) {
+        return Err(build_failure(
+            index,
+            item,
+            "request settlement uses kind:\"requests\" with ref: cairn://requests/N",
+        ));
+    }
     let on = obj
         .get("on")
         .and_then(|value| value.as_str())
