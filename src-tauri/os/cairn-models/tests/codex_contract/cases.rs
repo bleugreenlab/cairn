@@ -545,6 +545,118 @@ pub fn interrupt_does_not_continue_an_active_goal(env: &ContractEnv) -> CaseResu
     env.no_egress(c)
 }
 
+/// A goal set paused while its turn runs stays paused, does not abort the
+/// turn, and the turn's own end starts no continuation. Cairn's artifact
+/// handoff relies on all three: it pauses the goal when the terminal write arms
+/// the boundary, while the turn still runs, and Codex then ends that turn by
+/// itself. The control proves the same kind of turn end does continue a goal
+/// left active, so the silence means something.
+pub fn a_goal_paused_mid_turn_is_not_continued_at_its_end(env: &ContractEnv) -> CaseResult {
+    use crate::fake_responses::Gate;
+    let c = Check("a_goal_paused_mid_turn_is_not_continued_at_its_end");
+    let mcp = fixture_mcp();
+    let client = c.setup(env.launch(Some(&mcp), None), "starting the app-server")?;
+    let mut session = c.ok(env.open(&client, Open::new().mcp(mcp)), "opening a thread")?;
+    let mut stream = env.stream(&client);
+    let thread = session.thread_id.clone();
+    let in_thread = |method: &'static str| {
+        let thread = thread.clone();
+        move |message: &Value| {
+            thread_of(message) == Some(thread.as_str()) && method_of(message) == Some(method)
+        }
+    };
+
+    c.ok(
+        session.control().set_goal(
+            Some("Keep working until the goal is marked complete"),
+            Some(GoalStatus::Paused),
+            None,
+        ),
+        "setting a paused goal before the first turn",
+    )?;
+    // The held request keeps the turn running until the gate opens; then it
+    // answers normally and the turn ends by itself.
+    let gate = Gate::default();
+    env.fake
+        .queue([Mode::Held(gate.clone(), Box::new(Mode::Normal))]);
+    let turn = c.ok(session.turn("say hi"), "starting the held turn")?;
+    c.ok(
+        session
+            .control()
+            .set_goal(None, Some(GoalStatus::Active), None),
+        "activating the goal mid-turn",
+    )?;
+    let paused = c.ok(
+        session
+            .control()
+            .set_goal(None, Some(GoalStatus::Paused), None),
+        "pausing the goal mid-turn",
+    )?;
+    c.that(paused.status == GoalStatus::Paused, || {
+        format!("the mid-turn pause answered {:?}", paused.status)
+    })?;
+    gate.open();
+    let done = c.some(
+        stream.until(TURN, turn_completed(&turn)),
+        "turn/completed once the held request is answered",
+    )?;
+    c.that(
+        completed_status(&done) == Some(ProviderTurnStatus::Completed),
+        || format!("a pause must not abort the running turn; it ended {done}"),
+    )?;
+    let continued = stream.until(NO_GOAL_CONTINUATION_WAIT, in_thread("turn/started"));
+    c.that(continued.is_none(), || {
+        format!(
+            "Codex continued a goal paused mid-turn ({continued:?}), so the artifact \
+             handoff's pause at the terminal write no longer fences the provider's \
+             continuation; revisit arm_terminal_handoff"
+        )
+    })?;
+    let goal = c.ok(
+        session.control().get_goal(),
+        "reading the goal after the turn end",
+    )?;
+    c.that(
+        goal.as_ref().map(|goal| goal.status) == Some(GoalStatus::Paused),
+        || format!("the turn's end must not undo the pause: the goal reads {goal:?}"),
+    )?;
+
+    let gate = Gate::default();
+    env.fake.queue([
+        Mode::Held(gate.clone(), Box::new(Mode::Normal)),
+        Mode::Tool {
+            needle: "update_goal",
+            arguments: r#"{"status":"complete"}"#,
+        },
+        Mode::Normal,
+    ]);
+    let turn = c.ok(
+        session.turn("say hi again"),
+        "starting the second held turn",
+    )?;
+    c.ok(
+        session
+            .control()
+            .set_goal(None, Some(GoalStatus::Active), None),
+        "activating the goal during the second turn",
+    )?;
+    gate.open();
+    c.some(
+        stream.until(TURN, turn_completed(&turn)),
+        "the second turn ending by itself",
+    )?;
+    c.some(
+        stream.until(TURN, in_thread("turn/started")),
+        "a goal turn after a turn that ended under an active goal",
+    )?;
+    goal_reaches(c, &mut stream, &thread, GoalStatus::Complete)?;
+    c.ok(
+        reconcile_goal(&client, &thread, None, true),
+        "reconcile_goal clearing the goal",
+    )?;
+    env.no_egress(c)
+}
+
 pub fn objectiveless_goal_set_on_goalless_thread(env: &ContractEnv) -> CaseResult {
     let c = Check("objectiveless_goal_set_on_goalless_thread");
     let mcp = fixture_mcp();

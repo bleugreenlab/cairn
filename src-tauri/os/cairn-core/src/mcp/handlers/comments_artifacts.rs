@@ -1537,7 +1537,7 @@ fn arm_terminal_interrupt_for_job(orch: &Orchestrator, job_id: &str) {
     let run_id = active_run_id_for_job(orch, job_id);
 
     if let Some(run_id) = run_id {
-        if !orch.process_state.arm_terminal_tool(&run_id) {
+        if !crate::backends::stdin::arm_terminal_handoff(&orch.process_state, &run_id) {
             log::warn!(
                 "Failed to arm terminal interrupt for output artifact job {} run {}",
                 job_id,
@@ -2663,6 +2663,133 @@ mod capture_tests {
                 Ok(())
             })
         }).await.unwrap();
+    }
+
+    /// The terminal write through the handler itself, on a Codex run: it arms
+    /// the boundary and pauses the goal under the boundary's own claim before
+    /// it returns. A thread with no goal is sent no status, and a refused pause
+    /// still stores the write and arms the boundary, which pauses again.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(jj)]
+    async fn a_terminal_write_pauses_the_codex_goal_before_it_returns() {
+        use crate::agent_process::process::{GoalPause, RunHandle};
+        for (goal, fail_pause) in [
+            (Some("active"), false),
+            (None, false),
+            (Some("active"), true),
+        ] {
+            let (orch, db) = orch_with_db().await;
+            seed_call(&db, "j-call", "r-call", Some(score_contract())).await;
+            db.execute(
+                "UPDATE jobs SET uri_segment = 'caller' WHERE id = 'j-call'",
+                (),
+            )
+            .await
+            .unwrap();
+            let (control, requests, _) =
+                crate::backends::codex::fake_goal_control_for_test(goal, fail_pause, "p2", "p1");
+            let mut handle = RunHandle::new(
+                Arc::new(std::sync::Mutex::new(None)),
+                Arc::new(std::sync::Mutex::new(Some(control))),
+                None,
+                Some("j-call".into()),
+            );
+            handle.backend = Some("codex".into());
+            orch.process_state
+                .processes
+                .lock()
+                .unwrap()
+                .register("r-call".into(), handle);
+            let request = crate::mcp::types::McpCallbackRequest {
+                answer_bound_ms: None,
+                thread_id: None,
+                cwd: std::env::temp_dir().to_string_lossy().to_string(),
+                run_id: Some("r-call".to_string()),
+                tool: "write".to_string(),
+                payload: json!({}),
+                tool_use_id: None,
+                origin: None,
+                callback_id: None,
+            };
+
+            super::write_artifact_change(
+                &orch,
+                &request,
+                "prj",
+                7,
+                1,
+                "caller",
+                None,
+                Some("return"),
+                &json!({"score": 7}),
+                false,
+                false,
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("goal {goal:?}, fail {fail_pause}: {error}"));
+
+            let case = format!("goal {goal:?}, pause refused {fail_pause}");
+            assert!(orch.process_state.terminal_tool_armed("r-call"), "{case}");
+            assert_eq!(artifact_count(&db, "j-call").await, 1, "{case}");
+            let sent: Vec<String> = requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| {
+                    let method = request["method"].as_str().unwrap_or_default();
+                    match request["params"]["status"].as_str() {
+                        Some(status) => format!("{method} {status}"),
+                        None => method.to_string(),
+                    }
+                })
+                .collect();
+            let observed =
+                crate::backends::stdin::inspect_goal(&orch.process_state, "r-call").unwrap();
+            match (goal, fail_pause) {
+                (Some(_), false) => {
+                    assert_eq!(
+                        sent,
+                        ["thread/goal/get", "thread/goal/set paused"],
+                        "{case}"
+                    );
+                    let observed = observed.expect("the goal is still there");
+                    assert_eq!(
+                        serde_json::to_value(observed.status).unwrap(),
+                        json!("paused")
+                    );
+                    assert!(
+                        matches!(observed.claim, Some(GoalPause::Interrupted)),
+                        "the pause stakes the boundary's own claim: {:?}",
+                        observed.claim
+                    );
+                }
+                (None, _) => {
+                    assert_eq!(sent, ["thread/goal/get"], "{case}: no status is set");
+                    assert!(observed.is_none(), "{case}");
+                }
+                (Some(_), true) => {
+                    // A refused status write is followed by the client's own
+                    // read of what the provider holds; nothing else is set.
+                    assert_eq!(
+                        sent[..2],
+                        ["thread/goal/get", "thread/goal/set paused"],
+                        "{case}"
+                    );
+                    assert!(
+                        sent[2..].iter().all(|request| request == "thread/goal/get"),
+                        "{case}: {sent:?}"
+                    );
+                    let observed = observed.expect("the goal is still there");
+                    assert_eq!(
+                        serde_json::to_value(observed.status).unwrap(),
+                        json!("active"),
+                        "{case}: the refused pause left it for the boundary"
+                    );
+                    assert!(observed.claim.is_none(), "{case}: {:?}", observed.claim);
+                }
+            }
+        }
     }
 
     async fn artifact_count(db: &LocalDb, job_id: &str) -> i64 {

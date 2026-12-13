@@ -66,6 +66,28 @@ fn admit_native_goal_turn(
         return Err("Codex reader lost its process registration before admission".to_string());
     }
     let current = orch.process_state.get_current_turn_id(run_id);
+    // A warm follow-up can be delivered while the reader still holds a goal
+    // start queued from before it. Binding that start to the follow-up's
+    // running turn would hand the turn to a provider turn that already ended.
+    let delivered = match crate::backends::stdin::delivery_receipt(&orch.process_state, run_id) {
+        Some(cairn_models::interface::rewind::DeliveryReceipt::Codex { turn_id, .. }) => {
+            Some(turn_id)
+        }
+        _ => None,
+    };
+    if let (Some(current_turn), Some(delivered)) = (current.as_deref(), delivered.as_deref()) {
+        if crate::execution::jobs::goal_start_superseded_by_delivery(
+            db.clone(),
+            current_turn,
+            delivered,
+            provider_turn_id,
+        )? {
+            return Ok(Some(GoalTurnAdmission::Deferred {
+                predecessor_turn_id: current_turn.to_string(),
+                fence: GoalTurnFence::Superseded,
+            }));
+        }
+    }
     let admission = crate::execution::jobs::admit_codex_goal_turn(
         orch,
         db.clone(),
@@ -121,8 +143,10 @@ fn admit_native_goal_turn(
         }
         crate::execution::jobs::CodexGoalTurnAdmission::Deferred {
             predecessor_turn_id,
+            fence,
         } => GoalTurnAdmission::Deferred {
             predecessor_turn_id,
+            fence,
         },
     }))
 }
@@ -2831,63 +2855,167 @@ mod tests {
         );
     }
     #[tokio::test(flavor = "multi_thread")]
-    async fn handoff_terminal_accounts_predecessor_once_without_touching_native_successor() {
-        for (successor, finish_successor) in [(false, false), (true, false), (true, true)] {
-            let (db, orch) = persistent_codex_turn("codex-late-handoff-accounting", "").await;
-            assert!(orch.process_state.arm_terminal_tool("r"));
-            let usage = |id: &str, last: u32, total: u32| {
-                json!({
-                    "method": "thread/tokenUsage/updated",
-                    "params": {"turnId": id, "tokenUsage": {
-                        "last": {"inputTokens":last, "outputTokens":1, "totalTokens":last+1},
-                        "total": {"inputTokens":total, "outputTokens":total/10}
-                    }}
-                })
-            };
-            let mut notifications = vec![
-                usage("p1", 100, 100),
-                json!({"method":"item/completed","params":{"turnId":"p1","item":{
-                    "type":"mcpToolCall","id":"return-1","server":"cairn","tool":"write",
-                    "status":"completed","result":{"content":[]}
-                }}}),
-            ];
-            if successor {
-                notifications.extend([
-                    json!({"method":"turn/started","params":{"turn":{"id":"p2"}}}),
-                    usage("p2", 10, 130),
-                    json!({"method":"item/agentMessage/delta","params":{"turnId":"p2","delta":"successor buffer"}}),
-                ]);
-            }
-            // This older P total arrives after S's newer total. Its baseline
-            // belongs to P; it must neither charge S nor rewind S's baseline.
-            notifications.push(usage("p1", 20, 120));
-            notifications.extend([
+    async fn handoff_terminal_accounts_predecessor_once() {
+        let (db, orch) = persistent_codex_turn("codex-late-handoff-accounting", "").await;
+        assert!(orch.process_state.arm_terminal_tool("r"));
+        // This older total arrives after a newer one; it must not rewind the
+        // predecessor's baseline, and frames after the turn end charge nothing.
+        read_notifications(
+            &orch,
+            &db,
+            vec![
+                token_usage("p1", 100, 100),
+                terminal_write_completed(),
+                token_usage("p1", 20, 120),
                 aborted("interrupted"),
                 aborted("interrupted"),
                 json!({"method":"turn/completed","params":{"turn":{"id":"p1","status":"completed"}}}),
                 json!({"method":"error","params":{"turnId":"p1","message":"capacity exceeded","willRetry":false}}),
-                usage("p1", 999, 999),
-            ]);
-            if successor && !finish_successor {
-                // S's stream spans P's late frames. Had any of them finalized
-                // it, this tail would open a second assistant event.
-                notifications.push(json!({"method":"item/agentMessage/delta","params":{"turnId":"p2","delta":" successor tail"}}));
-            }
-            if finish_successor {
-                notifications.extend([
-                    usage("p2", 10, 140),
-                    json!({"method":"turn/completed","params":{"turn":{"id":"p2","status":"completed"}}}),
-                ]);
-            }
-            read_notifications(&orch, &db, notifications);
+                token_usage("p1", 999, 999),
+            ],
+        );
+        assert_eq!(
+            turn_row(&db).await.as_deref(),
+            Some("complete/artifact_handoff")
+        );
+        assert_eq!(db.query_opt_i64(
+            "SELECT COUNT(*) FROM events WHERE turn_id='t' AND event_type LIKE 'result:%' AND input_tokens=120",
+            (),
+        ).await.unwrap(), Some(1));
+        assert_eq!(
+            db.query_opt_i64(
+                "SELECT COUNT(*) FROM events WHERE event_type LIKE 'result:%'",
+                (),
+            )
+            .await
+            .unwrap(),
+            Some(1),
+            "replay must not insert another result"
+        );
+        assert_eq!(
+            text(&db, "SELECT status FROM runs WHERE id='r'")
+                .await
+                .as_deref(),
+            Some("live")
+        );
+        assert_eq!(
+            db.query_opt_i64("SELECT COUNT(*) FROM provider_limit_holds", ())
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            orch.get_context_token_state("s").await.unwrap().used_tokens,
+            101
+        );
+        assert_eq!(orch.process_state.get_current_turn_id("r"), None);
+    }
+    fn token_usage(turn: &str, last: u32, total: u32) -> Value {
+        json!({
+            "method": "thread/tokenUsage/updated",
+            "params": {"turnId": turn, "tokenUsage": {
+                "last": {"inputTokens":last, "outputTokens":1, "totalTokens":last+1},
+                "total": {"inputTokens":total, "outputTokens":total/10}
+            }}
+        })
+    }
+    fn terminal_write_completed() -> Value {
+        json!({"method":"item/completed","params":{"turnId":"p1","item":{
+            "type":"mcpToolCall","id":"return-1","server":"cairn","tool":"write",
+            "status":"completed","result":{"content":[]}
+        }}})
+    }
+    /// Replace run `r`'s control with a Codex control over a provider whose
+    /// goal starts `active` and takes every status it is set to. Returns the
+    /// requests the control sends.
+    fn register_goal_provider(orch: &Orchestrator) -> Arc<Mutex<Vec<Value>>> {
+        let (control, requests, _) =
+            crate::backends::codex::fake_goal_control_for_test(Some("active"), false, "p3", "p1");
+        let mut handle = crate::agent_process::process::RunHandle::new(
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(Some(control))),
+            Some("s".into()),
+            Some("j".into()),
+        );
+        handle.backend = Some("codex".into());
+        handle.begin_turn("t");
+        orch.process_state
+            .processes
+            .lock()
+            .unwrap()
+            .register("r".into(), handle);
+        orch.process_state.set_current_turn_id("r", Some("t"));
+        requests
+    }
+    fn sent_methods(requests: &Mutex<Vec<Value>>) -> Vec<String> {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| {
+                let method = request["method"].as_str().unwrap_or_default();
+                match request["params"]["status"].as_str() {
+                    Some(status) => format!("{method} {status}"),
+                    None => method.to_string(),
+                }
+            })
+            .collect()
+    }
+    /// The order runs met in production: Codex ends the turn that wrote the
+    /// terminal artifact by itself and starts its goal continuation before
+    /// Cairn's reader reaches the boundary. The pause staked when the write
+    /// armed the handoff is already in place, and the continuation that
+    /// arrives anyway is fenced: it never becomes a Cairn turn.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_goal_continuation_racing_the_terminal_handoff_never_becomes_work() {
+        for successor_end in [
+            json!({"method":"turn/aborted","params":{"turnId":"p2","reason":"interrupted"}}),
+            json!({"method":"turn/completed","params":{"turn":{"id":"p2","status":"completed"}}}),
+        ] {
+            let (db, orch) = persistent_codex_turn("codex-handoff-goal-race", "").await;
+            let requests = register_goal_provider(&orch);
+            assert!(crate::backends::stdin::arm_terminal_handoff(
+                &orch.process_state,
+                "r"
+            ));
+            assert_eq!(
+                sent_methods(&requests),
+                ["thread/goal/get", "thread/goal/set paused"],
+                "arming the handoff pauses the goal before the write's result is returned"
+            );
+            read_notifications(
+                &orch,
+                &db,
+                vec![
+                    token_usage("p1", 100, 100),
+                    terminal_write_completed(),
+                    json!({"method":"turn/completed","params":{"turn":{"id":"p1","status":"completed"}}}),
+                    json!({"method":"turn/started","params":{"turn":{"id":"p2"}}}),
+                    token_usage("p2", 10, 110),
+                    json!({"method":"item/agentMessage/delta","params":{"turnId":"p2","delta":"continuing the goal"}}),
+                    successor_end.clone(),
+                ],
+            );
             assert_eq!(
                 turn_row(&db).await.as_deref(),
                 Some("complete/artifact_handoff")
             );
-            assert_eq!(db.query_opt_i64(
-                "SELECT COUNT(*) FROM events WHERE turn_id='t' AND event_type LIKE 'result:%' AND input_tokens=120",
-                (),
-            ).await.unwrap(), Some(1));
+            assert_eq!(
+                db.query_opt_i64("SELECT COUNT(*) FROM turns", ())
+                    .await
+                    .unwrap(),
+                Some(1),
+                "the continuation mints no Cairn turn ({successor_end})"
+            );
+            assert_eq!(
+                db.query_opt_i64(
+                    "SELECT COUNT(*) FROM events WHERE event_type='system:codex_goal_turn_started'",
+                    (),
+                )
+                .await
+                .unwrap(),
+                Some(0)
+            );
             assert_eq!(
                 db.query_opt_i64(
                     "SELECT COUNT(*) FROM events WHERE event_type LIKE 'result:%'",
@@ -2895,53 +3023,55 @@ mod tests {
                 )
                 .await
                 .unwrap(),
-                Some(if finish_successor { 2 } else { 1 }),
-                "replay must not insert another result or charge S"
+                Some(1),
+                "the fenced continuation's end records no result"
             );
             assert_eq!(
-                text(&db, "SELECT status FROM runs WHERE id='r'")
+                db.query_opt_i64(
+                    "SELECT COUNT(*) FROM events WHERE json_extract(data,'$.content') LIKE '%continuing the goal%'",
+                    (),
+                )
+                .await
+                .unwrap(),
+                Some(0),
+                "the fenced continuation's output is not transcribed"
+            );
+            assert_eq!(orch.process_state.get_current_turn_id("r"), None);
+            assert_eq!(
+                db.query_opt_i64(
+                    "SELECT COUNT(*) FROM codex_watchdog_leases WHERE provider_turn_id='p2'",
+                    (),
+                )
+                .await
+                .unwrap(),
+                Some(0),
+                "no watchdog lease is armed for the fenced continuation"
+            );
+            assert_ne!(
+                text(&db, "SELECT status FROM jobs WHERE id='j'")
                     .await
                     .as_deref(),
-                Some("live")
+                Some("running"),
+                "the fenced continuation does not revive the handed-off job"
             );
-            assert_eq!(
-                db.query_opt_i64("SELECT COUNT(*) FROM provider_limit_holds", ())
-                    .await
-                    .unwrap(),
-                Some(0)
+            let sent = requests.lock().unwrap().clone();
+            assert!(
+                sent.iter()
+                    .any(|request| request["method"] == "turn/interrupt"
+                        && request.to_string().contains("\"p2\"")),
+                "the continuation gets an exact interrupt: {sent:?}"
             );
-            let gauge = orch.get_context_token_state("s").await.unwrap();
-            assert_eq!(gauge.used_tokens, if successor { 11 } else { 101 });
-            if finish_successor {
-                assert_eq!(db.query_opt_i64(
-                    "SELECT input_tokens FROM events WHERE event_type='result:success' AND turn_id!='t'", (),
-                ).await.unwrap(), Some(20), "S gets only its two 10-token responses");
-                assert_eq!(orch.process_state.get_current_turn_id("r"), None);
-            } else if successor {
-                let owner = orch
-                    .process_state
-                    .capture_process_identity("r")
-                    .and_then(|id| orch.process_state.capture_turn_owner_for_identity(&id))
-                    .unwrap();
-                assert_ne!(owner.turn_id(), "t");
-                assert_eq!(text(&db, "SELECT state FROM turns WHERE id=(SELECT current_turn_id FROM jobs WHERE id='j')")
-                    .await.as_deref(), Some("running"));
-                // The stream closing under live S finalizes S's partial message
-                // once; late P frames must not have split it beforehand.
-                assert_eq!(db.query_opt_i64(
-                    "SELECT COUNT(*) FROM events WHERE event_type='assistant' AND json_extract(data,'$.content') LIKE '%successor%'", (),
-                ).await.unwrap(), Some(1), "late P must not finalize S's stream");
-                assert_eq!(db.query_opt_i64(
-                    "SELECT COUNT(*) FROM events WHERE event_type='assistant' AND json_extract(data,'$.content') LIKE 'successor buffer%successor tail'", (),
-                ).await.unwrap(), Some(1), "S's one message carries both halves");
-            } else {
-                assert_eq!(orch.process_state.get_current_turn_id("r"), None);
-            }
+            assert!(
+                sent.iter().all(|request| request["method"] != "turn/start"
+                    && request["params"]["status"] != "active"),
+                "nothing reactivates the goal or starts a turn: {sent:?}"
+            );
         }
     }
     #[tokio::test(flavor = "multi_thread")]
-    async fn terminal_boundary_settles_before_native_successor_and_cannot_replay() {
+    async fn a_native_successor_after_the_terminal_handoff_is_fenced() {
         let (db, orch) = persistent_codex_turn("codex-terminal-boundary-owner", "").await;
+        let requests = register_goal_provider(&orch);
         let identity = orch.process_state.capture_process_identity("r").unwrap();
         let owner = orch
             .process_state
@@ -2964,22 +3094,121 @@ mod tests {
             turn_row(&db).await.as_deref(),
             Some("complete/artifact_handoff")
         );
-        let Some(GoalTurnAdmission::Admitted { owner: successor }) =
-            admit_native_goal_turn(&orch, &db, "r", Some("s"), "p2", &identity).unwrap()
-        else {
-            panic!("native successor must be admitted after the handoff");
-        };
-        assert_ne!(successor.turn_id(), owner.turn_id());
+        for _replay in 0..2 {
+            let Some(GoalTurnAdmission::Deferred {
+                predecessor_turn_id,
+                fence,
+            }) = admit_native_goal_turn(&orch, &db, "r", Some("s"), "p2", &identity).unwrap()
+            else {
+                panic!("a native successor after the handoff must be fenced");
+            };
+            assert_eq!(predecessor_turn_id, "t");
+            assert_eq!(fence, GoalTurnFence::ArtifactHandoff);
+        }
         assert!(!runtime.host.artifact_handoff(&identity, Some(&owner)));
-        assert!(orch.process_state.is_turn_owner_current(&successor));
         assert_eq!(
-            text(
-                &db,
-                &format!("SELECT state FROM turns WHERE id='{}'", successor.turn_id())
+            db.query_opt_i64("SELECT COUNT(*) FROM turns", ())
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            sent_methods(&requests)
+                .iter()
+                .filter(|method| *method == "turn/interrupt")
+                .count(),
+            2,
+            "each fenced start reasserts the pause and interrupts exactly that turn"
+        );
+    }
+    /// The handoff's process goes warm before its reader drains, so a follow-up
+    /// can be delivered while the goal start P2 from before it is still
+    /// queued. P2 must neither take the follow-up's running turn nor pause the
+    /// goal or interrupt anything the follow-up's P3 now owns; P3's own start
+    /// still binds the follow-up turn.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_goal_start_cannot_take_a_follow_up_delivered_after_the_handoff() {
+        let (db, orch) = persistent_codex_turn("codex-handoff-follow-up-race", "").await;
+        let requests = register_goal_provider(&orch);
+        let identity = orch.process_state.capture_process_identity("r").unwrap();
+        let owner = orch
+            .process_state
+            .capture_turn_owner_for_identity(&identity)
+            .unwrap();
+        let runtime = CodexBackend::session_runtime(
+            &orch,
+            "r",
+            Some("s".into()),
+            db.clone(),
+            Arc::new(AppServerClient::for_test_scripted(
+                vec![],
+                Arc::new(Mutex::new(Vec::new())),
+            )),
+            None,
+            None,
+        );
+        assert!(runtime.host.artifact_handoff(&identity, Some(&owner)));
+
+        // The operator's follow-up: its own running Cairn turn, delivered as P3.
+        db.execute_script(
+            "INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,started_at,updated_at)
+               VALUES('t2','s','r','j',2,'running','message',2,2,2);
+             UPDATE jobs SET current_turn_id='t2', status='running' WHERE id='j';",
+        )
+        .await
+        .unwrap();
+        assert!(orch.process_state.begin_turn("r", "t2"));
+        orch.process_state.set_current_turn_id("r", Some("t2"));
+        crate::backends::stdin::send_user_message(
+            &orch.process_state,
+            "r",
+            &crate::agent_process::stdin::MessageContent::text("one more thing"),
+            "s",
+            None,
+            cairn_models::interface::session::InputAuthor::Operator,
+        )
+        .unwrap();
+        let sent_before = requests.lock().unwrap().len();
+
+        let identity = orch.process_state.capture_process_identity("r").unwrap();
+        for _replay in 0..2 {
+            let Some(GoalTurnAdmission::Deferred {
+                predecessor_turn_id,
+                fence,
+            }) = admit_native_goal_turn(&orch, &db, "r", Some("s"), "p2", &identity).unwrap()
+            else {
+                panic!("the stale goal start must not take the follow-up's turn");
+            };
+            assert_eq!(predecessor_turn_id, "t2");
+            assert_eq!(fence, GoalTurnFence::Superseded);
+        }
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            sent_before,
+            "the stale start pauses nothing and interrupts nothing: {:?}",
+            &requests.lock().unwrap()[sent_before..]
+        );
+        assert_eq!(
+            db.query_opt_i64(
+                "SELECT COUNT(*) FROM events WHERE id='codex-goal-turn:p2'",
+                (),
             )
             .await
-            .as_deref(),
-            Some("running")
+            .unwrap(),
+            Some(0)
+        );
+
+        let Some(GoalTurnAdmission::Admitted { owner }) =
+            admit_native_goal_turn(&orch, &db, "r", Some("s"), "p3", &identity).unwrap()
+        else {
+            panic!("the delivered turn's own start binds the follow-up");
+        };
+        assert_eq!(owner.turn_id(), "t2");
+        assert_eq!(
+            db.query_opt_i64("SELECT COUNT(*) FROM turns", ())
+                .await
+                .unwrap(),
+            Some(2)
         );
     }
     /// A terminal tool's handoff still completes as a handoff.

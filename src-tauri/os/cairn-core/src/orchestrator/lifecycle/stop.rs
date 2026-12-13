@@ -1775,7 +1775,7 @@ pub(crate) fn retain_resolution_responses(
                 .unwrap()
                 .insert(revoked.run.clone(), Some(resolution));
             // Until then the cancelled run retains only its response transport.
-            orch.process_state.arm_terminal_tool(&revoked.run);
+            crate::backends::stdin::arm_terminal_handoff(&orch.process_state, &revoked.run);
             continue;
         }
         if !runs.iter().any(|run| run.run == revoked.run) {

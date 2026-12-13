@@ -12,6 +12,7 @@ mod codex_goal_admission_tests {
     use crate::db::DbState;
     use crate::services::testing::TestServicesBuilder;
     use crate::storage::{migrated_test_db, SearchIndex};
+    use cairn_session::backends::codex::runtime::GoalTurnFence;
 
     fn test_orchestrator(db: Arc<LocalDb>) -> Orchestrator {
         let root = tempfile::tempdir().unwrap().keep();
@@ -204,17 +205,130 @@ mod codex_goal_admission_tests {
             )
             .unwrap(),
             CodexGoalTurnAdmission::Deferred {
-                predecessor_turn_id: "t0".to_string()
+                predecessor_turn_id: "t0".to_string(),
+                fence: GoalTurnFence::UserStop,
             }
         );
         assert_eq!(event_count(&db, "system:codex_goal_turn_started").await, 0);
     }
 
+    async fn turn_count(db: &LocalDb) -> Option<i64> {
+        db.query_opt_i64("SELECT COUNT(*) FROM turns", ())
+            .await
+            .unwrap()
+    }
+
+    /// A warm process whose turn Cairn settled points at no turn, so these
+    /// successors reach admission through the job's head.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_goal_turn_after_a_handoff_or_stop_head_is_fenced_without_a_turn() {
+        for (state, end_reason, fence) in [
+            (
+                "complete",
+                "artifact_handoff",
+                GoalTurnFence::ArtifactHandoff,
+            ),
+            ("interrupted", "user_stop", GoalTurnFence::UserStop),
+        ] {
+            let db = seeded_db().await;
+            db.execute(
+                "UPDATE turns SET state=?1, end_reason=?2 WHERE id='t0'",
+                (state, end_reason),
+            )
+            .await
+            .unwrap();
+            let orch = test_orchestrator(db.clone());
+            for current in [None, Some("t0")] {
+                assert_eq!(
+                    admit_codex_goal_turn(
+                        &orch,
+                        db.clone(),
+                        "r",
+                        "s",
+                        "j",
+                        "provider-late",
+                        current
+                    )
+                    .unwrap(),
+                    CodexGoalTurnAdmission::Deferred {
+                        predecessor_turn_id: "t0".to_string(),
+                        fence,
+                    },
+                    "{end_reason} with current turn {current:?}"
+                );
+            }
+            assert_eq!(event_count(&db, "system:codex_goal_turn_started").await, 0);
+            assert_eq!(turn_count(&db).await, Some(1), "{end_reason} mints no turn");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_goal_turn_on_an_ended_job_is_fenced_and_on_an_idle_one_admitted() {
+        for status in ["complete", "failed", "cancelled"] {
+            let db = seeded_db().await;
+            db.execute("UPDATE turns SET state='complete' WHERE id='t0'", ())
+                .await
+                .unwrap();
+            db.execute("UPDATE jobs SET status=?1 WHERE id='j'", (status,))
+                .await
+                .unwrap();
+            let orch = test_orchestrator(db.clone());
+            for current in [None, Some("t0")] {
+                assert_eq!(
+                    admit_codex_goal_turn(
+                        &orch,
+                        db.clone(),
+                        "r",
+                        "s",
+                        "j",
+                        "provider-late",
+                        current
+                    )
+                    .unwrap(),
+                    CodexGoalTurnAdmission::Deferred {
+                        predecessor_turn_id: "t0".to_string(),
+                        fence: GoalTurnFence::JobEnded,
+                    },
+                    "job {status} with current turn {current:?}"
+                );
+            }
+            assert_eq!(event_count(&db, "system:codex_goal_turn_started").await, 0);
+            assert_eq!(
+                db.query_opt_text("SELECT status FROM jobs WHERE id='j'", ())
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(status),
+                "a fenced turn leaves the job as it was"
+            );
+            assert_eq!(turn_count(&db).await, Some(1));
+        }
+        // A delegated task waiting on its own child goes idle between turns;
+        // its goal continuation is the task's next turn.
+        for status in ["idle", "blocked"] {
+            let db = seeded_db().await;
+            db.execute("UPDATE turns SET state='complete' WHERE id='t0'", ())
+                .await
+                .unwrap();
+            db.execute("UPDATE jobs SET status=?1 WHERE id='j'", (status,))
+                .await
+                .unwrap();
+            let orch = test_orchestrator(db.clone());
+            let admission =
+                admit_codex_goal_turn(&orch, db.clone(), "r", "s", "j", "provider-next", None)
+                    .unwrap();
+            assert!(
+                matches!(admission, CodexGoalTurnAdmission::Admitted(ref turn) if turn != "t0"),
+                "job {status}: {admission:?}"
+            );
+        }
+    }
+
     /// A watchdog-cut turn (`interrupted/watchdog_recovery`) does not fence a
     /// provider goal turn. Recovery continues the job itself, but should Codex
     /// start a goal turn after the cut one (once Cairn's successor goes idle,
-    /// say), it is admitted as a successor exactly as after `complete`; only an
-    /// operator's `user_stop` defers it.
+    /// say), it is admitted as a successor exactly as after `complete`; only a
+    /// `user_stop` or `artifact_handoff` predecessor, or an ended job, fences it.
     #[tokio::test(flavor = "current_thread")]
     async fn a_goal_turn_after_a_watchdog_cut_turn_is_admitted() {
         let db = seeded_db().await;
@@ -1513,7 +1627,88 @@ fn launch_identity_disagreements(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CodexGoalTurnAdmission {
     Admitted(String),
-    Deferred { predecessor_turn_id: String },
+    Deferred {
+        predecessor_turn_id: String,
+        fence: cairn_session::backends::codex::runtime::GoalTurnFence,
+    },
+}
+
+/// Why a provider goal turn following the terminal `predecessor_id` must be
+/// fenced rather than admitted as the job's continuation, if it must.
+///
+/// A goal continuation belongs to a job that is still working: a predecessor
+/// that ended in a Stop or a handoff of its terminal artifact, or a job that
+/// has ended, leaves nothing to continue. Such a successor is the
+/// provider acting on a goal it began continuing before Cairn's pause reached
+/// it, or a notification replayed after the job settled. When the job runs
+/// again, its own admission starts the Cairn turn and reactivates the goal.
+async fn terminal_predecessor_fence_conn(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+    predecessor_id: &str,
+) -> DbResult<Option<cairn_session::backends::codex::runtime::GoalTurnFence>> {
+    use cairn_session::backends::codex::runtime::GoalTurnFence;
+    let mut rows = conn
+        .query(
+            "SELECT end_reason FROM turns WHERE id = ?1",
+            (predecessor_id,),
+        )
+        .await?;
+    let end_reason = match rows.next().await? {
+        Some(row) => row.opt_text(0)?,
+        None => None,
+    };
+    drop(rows);
+    match end_reason.as_deref() {
+        Some("user_stop") => return Ok(Some(GoalTurnFence::UserStop)),
+        Some("artifact_handoff") => return Ok(Some(GoalTurnFence::ArtifactHandoff)),
+        _ => {}
+    }
+    let mut rows = conn
+        .query("SELECT status FROM jobs WHERE id = ?1", (job_id,))
+        .await?;
+    let status = match rows.next().await? {
+        Some(row) => Some(row.text(0)?),
+        None => None,
+    };
+    Ok(
+        matches!(status.as_deref(), Some("complete" | "failed" | "cancelled"))
+            .then_some(GoalTurnFence::JobEnded),
+    )
+}
+
+/// Whether a provider start for `provider_turn_id` is a stale native start
+/// queued behind Cairn's own delivery: the running Cairn turn
+/// `current_turn_id` has a delivered provider turn `delivered_turn_id`, a
+/// different one whose start no admission has bound yet. Codex runs one turn
+/// per thread, so a start that arrives while the delivered turn's own start is
+/// still queued was begun before that delivery. A replayed start that is
+/// already bound is never stale: its binding answers it.
+pub(crate) fn goal_start_superseded_by_delivery(
+    db: Arc<LocalDb>,
+    current_turn_id: &str,
+    delivered_turn_id: &str,
+    provider_turn_id: &str,
+) -> Result<bool, String> {
+    if delivered_turn_id == provider_turn_id {
+        return Ok(false);
+    }
+    let (current, delivered, incoming) = (
+        current_turn_id.to_string(),
+        format!("codex-goal-turn:{delivered_turn_id}"),
+        format!("codex-goal-turn:{provider_turn_id}"),
+    );
+    run_db(async move {
+        db.query_opt_i64(
+            "SELECT (SELECT state FROM turns WHERE id = ?1) = 'running'
+                AND NOT EXISTS (SELECT 1 FROM events WHERE id = ?2)
+                AND NOT EXISTS (SELECT 1 FROM events WHERE id = ?3)",
+            (current, delivered, incoming),
+        )
+        .await
+        .map(|stale| stale == Some(1))
+        .map_err(|error| error.to_string())
+    })
 }
 
 /// The refusal [`admit_codex_goal_turn`] returns for a provider turn on a run
@@ -1598,7 +1793,7 @@ pub(crate) fn admit_codex_goal_turn(
                     let turn_id = if let Some(current_turn_id) = current_turn_id {
                         let mut rows = conn
                             .query(
-                                "SELECT session_id, job_id, run_id, state, end_reason FROM turns WHERE id = ?1",
+                                "SELECT session_id, job_id, run_id, state FROM turns WHERE id = ?1",
                                 (current_turn_id.as_str(),),
                             )
                             .await?;
@@ -1629,25 +1824,27 @@ pub(crate) fn admit_codex_goal_turn(
                             if durable_wait_owns_turn_conn(conn, &job_id, &current_turn_id).await? {
                                 return Ok(CodexGoalTurnAdmission::Deferred {
                                     predecessor_turn_id: current_turn_id,
+                                    fence: cairn_session::backends::codex::runtime::GoalTurnFence::DurableWait,
                                 });
                             }
                             let state: TurnState = state
                                 .parse()
                                 .map_err(|error: String| db_internal(error))?;
-                            let end_reason = row.opt_text(4)?;
-                            if state.is_terminal() && end_reason.as_deref() == Some("user_stop") {
-                                // Stop terminalizes the Cairn turn before pausing and
-                                // interrupting the provider under its stdin lock. A
-                                // provider successor already in flight can therefore
-                                // arrive while the process still points at that
-                                // terminal turn. It belongs to the stopped goal, not
-                                // to a new continuation: fence it exactly like a
-                                // durable suspension instead of crashing the run.
-                                return Ok(CodexGoalTurnAdmission::Deferred {
-                                    predecessor_turn_id: current_turn_id,
-                                });
-                            }
+                            // Stop terminalizes the Cairn turn before pausing and
+                            // interrupting the provider under its stdin lock, so a
+                            // provider successor already in flight can arrive while
+                            // the process still points at that terminal turn. It
+                            // belongs to the stopped goal, not to a continuation.
                             if state.is_terminal() {
+                                if let Some(fence) =
+                                    terminal_predecessor_fence_conn(conn, &job_id, &current_turn_id)
+                                        .await?
+                                {
+                                    return Ok(CodexGoalTurnAdmission::Deferred {
+                                        predecessor_turn_id: current_turn_id,
+                                        fence,
+                                    });
+                                }
                                 let new_turn_id = ids::mint_child(&job_id);
                                 create_successor_turn_conn(
                                     conn,
@@ -1686,6 +1883,7 @@ pub(crate) fn admit_codex_goal_turn(
                         if durable_wait_owns_turn_conn(conn, &job_id, &head.id).await? {
                             return Ok(CodexGoalTurnAdmission::Deferred {
                                 predecessor_turn_id: head.id,
+                                fence: cairn_session::backends::codex::runtime::GoalTurnFence::DurableWait,
                             });
                         }
                         if !head.state.is_terminal() {
@@ -1693,6 +1891,16 @@ pub(crate) fn admit_codex_goal_turn(
                                 "Codex goal continuation conflicts with non-terminal turn {} without durable suspension ownership",
                                 head.id
                             )));
+                        }
+                        // A warm process whose turn Cairn settled has no current
+                        // turn, so a successor after a handoff or a Stop lands here.
+                        if let Some(fence) =
+                            terminal_predecessor_fence_conn(conn, &job_id, &head.id).await?
+                        {
+                            return Ok(CodexGoalTurnAdmission::Deferred {
+                                predecessor_turn_id: head.id,
+                                fence,
+                            });
                         }
                         let new_turn_id = ids::mint_child(&job_id);
                         create_successor_turn_conn(

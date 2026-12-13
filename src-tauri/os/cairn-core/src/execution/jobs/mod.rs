@@ -133,7 +133,9 @@ pub use snapshots::deliver_queued_messages_for_test;
 pub(crate) use snapshots::queued_transcript_event;
 #[cfg(test)]
 pub(crate) use snapshots::{store_attention_push_event, AttentionDelivery};
-pub(crate) use turns::{admit_codex_goal_turn, CodexGoalTurnAdmission};
+pub(crate) use turns::{
+    admit_codex_goal_turn, goal_start_superseded_by_delivery, CodexGoalTurnAdmission,
+};
 // Delegation reaches the host-execution invariant here: a job that arrives at
 // delegation with no execution gets one carrying its OWN agent, not an empty
 // agents map.

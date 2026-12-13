@@ -8454,7 +8454,8 @@ mod tests {
                 )
                 .unwrap(),
                 crate::execution::jobs::CodexGoalTurnAdmission::Deferred {
-                    predecessor_turn_id: "pred-turn".to_string()
+                    predecessor_turn_id: "pred-turn".to_string(),
+                    fence: cairn_session::backends::codex::runtime::GoalTurnFence::DurableWait,
                 }
             );
         }

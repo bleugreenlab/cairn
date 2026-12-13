@@ -72,6 +72,30 @@ pub(crate) fn pause_goal_for_durable_wait(
     }
 }
 
+/// End the run's turn at its next tool boundary, and pause its native goal now.
+///
+/// The flag makes the boundary interrupt the turn. The pause cannot wait for
+/// that boundary: Codex receives the tool's result first, and a turn that ends
+/// on its own under an active goal is continued by the provider at once. The
+/// claim is the one the boundary's own interrupt stakes, so the goal lifts when
+/// the job next runs. A failed pause is logged and left to the boundary, which
+/// pauses again before interrupting. `false` when the run has no process.
+pub(crate) fn arm_terminal_handoff(process_state: &AgentProcessState, run_id: &str) -> bool {
+    if !process_state.arm_terminal_tool(run_id) {
+        return false;
+    }
+    match with_session_control(process_state, run_id, |control, claim| {
+        super::codex::pause_app_server_goal_for_handoff(control, claim)
+    }) {
+        Ok(_) => {}
+        Err(error) if no_live_session(&error) => {}
+        Err(error) => log::warn!(
+            "Could not pause the native goal of run {run_id} at its terminal handoff; the tool boundary pauses it: {error}"
+        ),
+    }
+    true
+}
+
 pub(crate) fn restore_goal_after_failed_durable_wait(
     process_state: &AgentProcessState,
     run_id: &str,

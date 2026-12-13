@@ -3,9 +3,49 @@ use cairn_models::types::usage::ProviderUsageSnapshot;
 
 /// Host admission of a provider-initiated turn, after the host reconciles its job.
 pub enum GoalTurnAdmission {
-    Admitted { owner: ProcessTurnOwner },
+    Admitted {
+        owner: ProcessTurnOwner,
+    },
     Ignored,
-    Deferred { predecessor_turn_id: String },
+    Deferred {
+        predecessor_turn_id: String,
+        fence: GoalTurnFence,
+    },
+}
+
+/// Why a provider-started goal turn is fenced instead of admitted as the job's
+/// continuation. A fenced turn gets no Cairn turn: the host reasserts the goal
+/// pause and interrupts exactly that provider turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoalTurnFence {
+    /// A durable wait owns the predecessor; its resolution starts the successor.
+    DurableWait,
+    /// The predecessor ended in an operator Stop.
+    UserStop,
+    /// The predecessor ended by handing off the terminal artifact.
+    ArtifactHandoff,
+    /// Cairn has explicitly started a newer provider turn for the running
+    /// Cairn turn and has not yet bound its start: this start was queued
+    /// before that delivery, and the provider has already left it. Nothing is
+    /// paused or interrupted, since either would reach the delivered turn.
+    Superseded,
+    /// The job has ended (complete, failed or cancelled), so nothing may
+    /// continue it. An idle or blocked job is not fenced: a delegated task
+    /// that waits on its own child goes idle between turns, and its goal
+    /// continuation is what carries it forward.
+    JobEnded,
+}
+
+impl GoalTurnFence {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::DurableWait => "behind a durable wait on",
+            Self::UserStop => "after an operator stop of",
+            Self::ArtifactHandoff => "after the artifact handoff that ended",
+            Self::Superseded => "superseded by an explicitly delivered turn of",
+            Self::JobEnded => "on a job that has ended, after",
+        }
+    }
 }
 
 pub trait CodexHost: Send + Sync {
@@ -1877,9 +1917,11 @@ impl CodexRuntime {
                             match host.host.admit_goal_turn(turn_id, &registration) {
                                 Ok(Some(GoalTurnAdmission::Deferred {
                                     predecessor_turn_id,
+                                    fence,
                                 })) => {
                                     log::info!(
-                                        "Deferring Codex native goal turn {turn_id} behind non-terminal Cairn turn {predecessor_turn_id}"
+                                        "Fencing Codex native goal turn {turn_id} {} Cairn turn {predecessor_turn_id}",
+                                        fence.describe()
                                     );
                                     claim_deferred_goal_turn(&mut deferred_goal_turns, turn_id);
                                     continue;

@@ -222,6 +222,68 @@ pub(crate) fn scripted_owned_goal_stdin_for_test(
     (Box::new(stdin), requests, current_turn_id)
 }
 
+/// A Codex control over a provider whose goal starts as `goal` (`None`: the
+/// thread has no goal) and takes every status it is set to, unless
+/// `fail_pause` refuses a set to `paused`. A `turn/start` answers with
+/// `delivered_turn`. Every request is recorded.
+#[cfg(test)]
+pub(crate) fn fake_goal_control_for_test(
+    goal: Option<&'static str>,
+    fail_pause: bool,
+    delivered_turn: &'static str,
+    provider_turn_id: &str,
+) -> ScriptedStdinFixture {
+    use serde_json::json;
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let status = std::sync::Mutex::new(goal.map(str::to_string));
+    let goal_reply = |status: &Option<String>| match status {
+        Some(status) => json!({"result": {"goal": {
+            "threadId": "native-thread",
+            "objective": "finish assigned issue",
+            "status": status,
+            "tokenBudget": null,
+            "tokensUsed": 0,
+            "timeUsedSeconds": 0,
+            "createdAt": 1,
+            "updatedAt": 2
+        }}}),
+        None => json!({"result": {"goal": null}}),
+    };
+    let client = std::sync::Arc::new(
+        cairn_models::codex::app_server::AppServerClient::for_test_responding(
+            move |request| match request["method"].as_str() {
+                Some("thread/goal/get") => Ok(goal_reply(&status.lock().unwrap())),
+                Some("thread/goal/set") => {
+                    let next = request["params"]["status"].as_str();
+                    if fail_pause && next == Some("paused") {
+                        return Err("scripted pause refusal".to_string());
+                    }
+                    let mut current = status.lock().unwrap();
+                    if let Some(next) = next {
+                        *current = Some(next.to_string());
+                    }
+                    Ok(goal_reply(&current))
+                }
+                Some("turn/start") => Ok(json!({"result": {"turn": {"id": delivered_turn}}})),
+                _ => Ok(serde_json::Value::Null),
+            },
+            requests.clone(),
+        ),
+    );
+    let current_turn_id =
+        std::sync::Arc::new(std::sync::Mutex::new(Some(provider_turn_id.to_string())));
+    let stdin = cairn_models::session::codex::CodexControl::new(
+        client,
+        "native-thread".to_string(),
+        "/tmp/project".to_string(),
+        None,
+        None,
+        None,
+        current_turn_id.clone(),
+    );
+    (Box::new(stdin), requests, current_turn_id)
+}
+
 #[cfg(test)]
 pub(crate) fn scripted_durable_wait_stdin_for_test(
     thread_id: &str,
@@ -636,6 +698,23 @@ fn pause_goal(
     set_goal_status(app_stdin, goal::GoalStatus::Paused)?;
     claim.stake(intent);
     Ok(())
+}
+
+/// Pause a native goal because the turn ends at its next tool boundary. The
+/// pause lands while the turn still runs, so the provider's own turn end finds
+/// nothing to continue; the boundary's interrupt is what ends the turn.
+pub(crate) fn pause_app_server_goal_for_handoff(
+    stdin: &mut dyn crate::agent_process::process::SessionControl,
+    claim: &mut GoalPauseClaim,
+) -> Result<bool, String> {
+    let Some(app_stdin) = stdin
+        .as_any_mut()
+        .downcast_mut::<cairn_models::session::codex::CodexControl>()
+    else {
+        return Ok(false);
+    };
+    pause_goal(app_stdin, claim, PauseIntent::Stake(GoalPause::Interrupted))?;
+    Ok(true)
 }
 
 pub(crate) fn pause_app_server_goal_for_durable_wait(
