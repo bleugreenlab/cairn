@@ -13,8 +13,31 @@ pub(super) struct SessionTranscriptHost {
     pub(super) session_id: Option<String>,
     pub(super) run_db: Arc<LocalDb>,
 }
+/// The provider returns its normalized result text, not Cairn's read envelope.
+/// Join by the provider call id inside the run and persist metadata separately
+/// from the result string used by Raw and by transcript replay.
+pub(super) fn attach_read_sections(orch: &Orchestrator, event: &mut EventInsert) {
+    if event.event_type != "tool_result" {
+        return;
+    }
+    let Ok(serde_json::Value::Object(mut data)) = serde_json::from_str(&event.data) else {
+        return;
+    };
+    let Some(call_id) = data.get("toolUseId").and_then(serde_json::Value::as_str) else {
+        return;
+    };
+    if let Some(sections) = orch
+        .process_state
+        .take_read_sections(&event.run_id, call_id)
+    {
+        data.insert("readSections".to_owned(), serde_json::json!(sections));
+        event.data = serde_json::Value::Object(data).to_string();
+    }
+}
+
 impl TranscriptHost for SessionTranscriptHost {
-    fn insert_event(&self, event: EventInsert) -> Result<bool, String> {
+    fn insert_event(&self, mut event: EventInsert) -> Result<bool, String> {
+        attach_read_sections(&self.orch, &mut event);
         let reports_init = event.event_type == "system:init"
             && event.parent_tool_use_id.is_none()
             && cairn_db::storage::events::columns::reported_model(&event.data).is_some();
@@ -120,6 +143,69 @@ impl TranscriptHost for SessionTranscriptHost {
 mod alias_tests {
     use super::*;
     use crate::orchestrator::models::testing::{bare_orchestrator, seed_alias_session};
+
+    #[tokio::test]
+    async fn read_sections_persist_without_changing_the_tool_result() {
+        use cairn_common::read::{BodyFormat, ReadSectionFormat};
+        use cairn_session::agent_process::process::RunHandle;
+
+        let orch = bare_orchestrator().await;
+        seed_alias_session(&orch, "opus", "opus", "claude").await;
+        let run_id = "opus-run";
+        orch.process_state.processes.lock().unwrap().register(
+            run_id.into(),
+            RunHandle::test_handle(Some("opus-session"), None),
+        );
+        let result = "=== cairn://db?sql=SELECT 1 AS id ===\nid\n1";
+        let sections = vec![ReadSectionFormat {
+            uri: "cairn://db?sql=SELECT 1 AS id".into(),
+            body_format: BodyFormat::Rows,
+            frame_lines: Some(3),
+        }];
+        orch.process_state
+            .remember_read_sections(run_id, "call", sections.clone());
+        let host = SessionTranscriptHost {
+            run_db: orch.db.local.clone(),
+            emitter: orch.services.emitter.clone(),
+            run_id: run_id.into(),
+            session_id: Some("opus-session".into()),
+            orch: orch.clone(),
+        };
+        let now = chrono::Utc::now().timestamp() as i32;
+        let insert = EventInsert {
+            id: "read-result".into(),
+            run_id: run_id.into(),
+            session_id: Some("opus-session".into()),
+            timestamp: now,
+            selected_model: None,
+            created_at: now,
+            event_type: "tool_result".into(),
+            data: serde_json::json!({"eventType": "tool_result", "toolUseId": "call", "toolResult": result}).to_string(),
+            parent_tool_use_id: None,
+            input_tokens: None,
+            cache_read_tokens: None,
+            cache_create_tokens: None,
+            output_tokens: None,
+            thinking_tokens: None,
+            turn_id: None,
+            cost_usd: None,
+        };
+        assert!(host.insert_event(insert).unwrap());
+        let stored = cairn_session::runs::queries::load_event_by_id(
+            orch.db.local.clone(),
+            run_id,
+            "read-result",
+        )
+        .unwrap()
+        .unwrap();
+        let data: serde_json::Value = serde_json::from_str(&stored.data).unwrap();
+        assert_eq!(data["toolResult"], result);
+        assert_eq!(data["readSections"], serde_json::json!(sections));
+        assert!(orch
+            .process_state
+            .take_read_sections(run_id, "call")
+            .is_none());
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn committed_init_resolves_and_refreshes_a_cached_alias() {

@@ -1668,6 +1668,7 @@ mod tests {
             "file:src?grep=x",
             kind,
             cairn_common::read::NaturalUnit::Match,
+            cairn_common::read::BodyFormat::Text,
         );
         meta.match_count = matches;
         meta.file_count = files;
@@ -1708,12 +1709,14 @@ mod tests {
             "cairn:~/browser?screenshot",
             SegmentKind::Image,
             cairn_common::read::NaturalUnit::Line,
+            cairn_common::read::BodyFormat::Image,
         );
         shot.image_count = 1;
         let file = SegmentMeta::new(
             "file:a.rs",
             SegmentKind::File,
             cairn_common::read::NaturalUnit::Line,
+            cairn_common::read::BodyFormat::Text,
         );
         let mut last = shot.clone();
         last.uri = "file:b.png".to_string();

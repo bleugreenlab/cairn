@@ -144,7 +144,12 @@ type Read = (String, Box<dyn Fn(&dyn TokenMeter)>);
 fn segment(uri: &str, body: &str) -> ReadSegment {
     ReadSegment::text(
         body.to_string(),
-        SegmentMeta::new(uri, SegmentKind::File, NaturalUnit::Line),
+        SegmentMeta::new(
+            uri,
+            SegmentKind::File,
+            NaturalUnit::Line,
+            cairn_common::read::BodyFormat::Text,
+        ),
     )
 }
 

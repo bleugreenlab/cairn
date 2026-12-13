@@ -19,6 +19,28 @@ use serde::{Deserialize, Serialize};
 
 use crate::security::Sanitizer;
 
+/// Presentation of a read body, independent of its target and paging unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BodyFormat {
+    Markdown,
+    Rows,
+    Diff,
+    Log,
+    Matches,
+    Text,
+    Image,
+}
+
+/// The presentation of one section in a stored read result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadSectionFormat {
+    pub uri: String,
+    pub body_format: BodyFormat,
+    pub frame_lines: Option<usize>,
+}
+
 /// The unit a segment windows by: a file/web read pages by line, a grep pages by
 /// match, a glob `files_with_matches` read pages by file, a pushdown collection
 /// (`/issues`, `/messages`) pages by record, and chat digests page by turn.
@@ -483,6 +505,10 @@ pub struct KeyInfo {
 /// the frontend.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SegmentMeta {
+    pub body_format: BodyFormat,
+    /// Lines in the finished frame (header and body), excluding shared affordances.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_lines: Option<usize>,
     pub uri: String,
     pub kind: SegmentKind,
     pub natural_unit: NaturalUnit,
@@ -588,8 +614,15 @@ fn is_zero(count: &usize) -> bool {
 
 impl SegmentMeta {
     /// A metadata skeleton for `uri`/`kind` with everything else zeroed.
-    pub fn new(uri: impl Into<String>, kind: SegmentKind, natural_unit: NaturalUnit) -> Self {
+    pub fn new(
+        uri: impl Into<String>,
+        kind: SegmentKind,
+        natural_unit: NaturalUnit,
+        body_format: BodyFormat,
+    ) -> Self {
         Self {
+            body_format,
+            frame_lines: None,
             uri: uri.into(),
             kind,
             natural_unit,

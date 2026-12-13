@@ -426,28 +426,26 @@ fn insert_transcript_event(
     let now = chrono::Utc::now().timestamp() as i32;
     let event = event.observed();
     let data = event.to_event_json();
-    insert_event_emit(
-        run_db.clone(),
-        &orch.services.emitter,
-        EventInsert {
-            selected_model: None,
-            id: Uuid::new_v4().to_string(),
-            run_id: run_id.to_string(),
-            session_id: Some(session_id.to_string()),
-            timestamp: now,
-            event_type: event.event_type.clone(),
-            data,
-            parent_tool_use_id: event.parent_tool_use_id.clone(),
-            created_at: now,
-            input_tokens: counts.input,
-            cache_read_tokens: counts.cache_read,
-            cache_create_tokens: counts.cache_create,
-            output_tokens: counts.output,
-            thinking_tokens: counts.thinking,
-            turn_id: turn_id.map(str::to_string),
-            cost_usd,
-        },
-    )?;
+    let mut insert = EventInsert {
+        selected_model: None,
+        id: Uuid::new_v4().to_string(),
+        run_id: run_id.to_string(),
+        session_id: Some(session_id.to_string()),
+        timestamp: now,
+        event_type: event.event_type.clone(),
+        data,
+        parent_tool_use_id: event.parent_tool_use_id.clone(),
+        created_at: now,
+        input_tokens: counts.input,
+        cache_read_tokens: counts.cache_read,
+        cache_create_tokens: counts.cache_create,
+        output_tokens: counts.output,
+        thinking_tokens: counts.thinking,
+        turn_id: turn_id.map(str::to_string),
+        cost_usd,
+    };
+    super::super::transcript_host::attach_read_sections(orch, &mut insert);
+    insert_event_emit(run_db.clone(), &orch.services.emitter, insert)?;
     Ok(())
 }
 

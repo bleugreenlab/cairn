@@ -30,6 +30,7 @@ use super::node::{
 use super::progress::read_node_progress;
 use super::rebase::read_node_rebase;
 use super::symbols::{read_node_symbols, read_project_symbols};
+use cairn_common::read::BodyFormat;
 use cairn_core::internal::resource_support::affordance::affordance_for_kind;
 use cairn_core::internal::resource_support::affordance::affordance_spec_for_kind;
 use cairn_core::internal::resource_support::affordance::render_affordance;
@@ -410,6 +411,11 @@ async fn produce_schema_overview(
         }
     };
     RenderedResource {
+        body_format: if wants_json(params) {
+            BodyFormat::Text
+        } else {
+            BodyFormat::Markdown
+        },
         content: overview.body,
         natural_unit: NaturalUnit::Record,
         unit_noun: Some("tables"),
@@ -479,6 +485,11 @@ async fn produce_sql_resource(
             let elapsed = Some(read.elapsed);
             let page = read.value;
             RenderedResource {
+                body_format: if json {
+                    BodyFormat::Text
+                } else {
+                    BodyFormat::Rows
+                },
                 content: page.body,
                 natural_unit: NaturalUnit::Record,
                 unit_noun: Some("rows"),
@@ -1017,7 +1028,7 @@ async fn produce_thread_db_schema_resource(
         Err(error) => return RenderedResource::failed(error, affordance),
     };
     match cairn_core::internal::resource_support::sql_schema::render_source(&db).await {
-        Ok(source) => RenderedResource::line(source, affordance, None, None),
+        Ok(source) => RenderedResource::line(BodyFormat::Text, source, affordance, None, None),
         Err(error) => RenderedResource::failed(
             format!("Failed to inspect database schema: {error}"),
             affordance,
@@ -1085,6 +1096,7 @@ async fn produce_dev_db_sql_resource(
 
     if find_query_value(params, "sql").is_none() {
         return RenderedResource::line(
+            BodyFormat::Markdown,
             dev_instances::render_listing().await,
             affordance,
             None,
@@ -1114,7 +1126,7 @@ async fn produce_dev_db_sql_resource(
     )
     .await
     {
-        Ok(body) => RenderedResource::line(body, affordance, None, None),
+        Ok(body) => RenderedResource::line(BodyFormat::Markdown, body, affordance, None, None),
         Err(error) => RenderedResource::failed(error, affordance),
     }
 }
@@ -1123,6 +1135,7 @@ async fn produce_dev_db_sql_resource(
 /// dev instances and the available sub-tools (db, pid).
 async fn produce_dev_collection_resource(affordance: Option<Affordance>) -> RenderedResource {
     RenderedResource::line(
+        BodyFormat::Markdown,
         super::dev_instances::render_collection().await,
         affordance,
         None,
@@ -1138,7 +1151,7 @@ async fn produce_dev_pid_resource(
     affordance: Option<Affordance>,
 ) -> RenderedResource {
     match super::dev_instances::render_pids(find_query_value(params, "at")).await {
-        Ok(body) => RenderedResource::line(body, affordance, None, None),
+        Ok(body) => RenderedResource::line(BodyFormat::Markdown, body, affordance, None, None),
         Err(error) => RenderedResource::failed(error, affordance),
     }
 }
@@ -1602,7 +1615,7 @@ pub async fn produce_cairn_resource(
         )
         .await;
         return match content {
-            Ok(body) => RenderedResource::line(body, None, None, None),
+            Ok(body) => RenderedResource::line(BodyFormat::Markdown, body, None, None, None),
             Err(error) => RenderedResource::failed(error, affordance),
         };
     }
@@ -1697,7 +1710,7 @@ pub async fn produce_cairn_resource(
             )
             .await;
             return match body {
-                Ok(body) => RenderedResource::line(body, None, None, None),
+                Ok(body) => RenderedResource::line(BodyFormat::Markdown, body, None, None, None),
                 Err(error) => RenderedResource::failed(error, None),
             };
         }
@@ -1720,7 +1733,7 @@ pub async fn produce_cairn_resource(
             )
             .await;
             return match body {
-                Ok(body) => RenderedResource::line(body, None, None, None),
+                Ok(body) => RenderedResource::line(BodyFormat::Markdown, body, None, None, None),
                 Err(error) => RenderedResource::failed(error, None),
             };
         }
@@ -2167,7 +2180,8 @@ pub async fn produce_cairn_resource(
                         Ok(screenshot) => screenshot,
                         Err(error) => return RenderedResource::failed(error, affordance),
                     };
-                let mut rendered = RenderedResource::line(header, affordance, None, None);
+                let mut rendered =
+                    RenderedResource::line(BodyFormat::Image, header, affordance, None, None);
                 if let Some(image) = image {
                     rendered.images.push(image);
                 }
@@ -2193,6 +2207,7 @@ pub async fn produce_cairn_resource(
         .await
         {
             Ok(page) => RenderedResource {
+                body_format: BodyFormat::Markdown,
                 content: page.body,
                 natural_unit: NaturalUnit::Record,
                 unit_noun: Some("issues"),
@@ -2237,6 +2252,7 @@ pub async fn produce_cairn_resource(
             raw => (raw as usize).min(total_turns),
         };
         return RenderedResource::turns(
+            BodyFormat::Markdown,
             content,
             shown_turns,
             resolved_offset,
@@ -2270,7 +2286,7 @@ pub async fn produce_cairn_resource(
     // page the view continues in records, so a budget cut can never resume a
     // line count's worth of records further on.
     if let Some(page) = search_page {
-        return RenderedResource::record(page, affordance);
+        return RenderedResource::record(BodyFormat::Markdown, page, affordance);
     }
     if renderer_pages {
         let body_params = strip_params(&split.params, &["char_offset"]);
@@ -2285,7 +2301,17 @@ pub async fn produce_cairn_resource(
                             .prelude_lines
                             .map(|lines| lines + MIGRATED_ANNOTATION_LINES);
                     }
-                    RenderedResource::record(page, affordance)
+                    RenderedResource::record(
+                        if wants_json(&body_params) {
+                            BodyFormat::Text
+                        } else if matches!(resource, CairnResource::ProjectVcsLog { .. }) {
+                            BodyFormat::Log
+                        } else {
+                            BodyFormat::Markdown
+                        },
+                        page,
+                        affordance,
+                    )
                 }
                 Err(error) => RenderedResource::failed(error, affordance),
             };
@@ -2299,6 +2325,13 @@ pub async fn produce_cairn_resource(
         strip_params(&split.params, &["offset", "char_offset"])
     } else {
         strip_params(&split.params, &["offset", "limit", "char_offset"])
+    };
+    let body_format = if wants_json(&body_params) {
+        BodyFormat::Text
+    } else if matches!(resource, CairnResource::ProjectVcsDiff { .. }) {
+        BodyFormat::Diff
+    } else {
+        BodyFormat::Markdown
     };
     let mut content = match materialized_body {
         Some(results) => results,
@@ -2320,6 +2353,7 @@ pub async fn produce_cairn_resource(
         content = apply_line_char_offset(&content, line_offset, char_offset);
     }
     RenderedResource::line(
+        body_format,
         content,
         affordance,
         view_offset,
@@ -2662,7 +2696,8 @@ fn image_resource(
     uri: String,
     affordance: Option<Affordance>,
 ) -> RenderedResource {
-    let mut rendered = RenderedResource::line(String::new(), affordance, None, None);
+    let mut rendered =
+        RenderedResource::line(BodyFormat::Image, String::new(), affordance, None, None);
     rendered.images.push(ImageBlock::stored(
         fetched.media_type,
         base64::engine::general_purpose::STANDARD.encode(fetched.bytes),
@@ -5649,6 +5684,7 @@ mod tests {
             "cairn://p/prj/1/1/node/plan?format=json",
             SegmentKind::Resource,
             NaturalUnit::Line,
+            cairn_common::read::BodyFormat::Text,
         );
         meta.total_units = Some(1);
         meta.shown_units = 1;
@@ -5822,7 +5858,7 @@ mod tests {
                 "a failed read returned as successful content",
             ),
             (
-                r"RenderedResource::line\(\s*(?:error|refusal|err|e|message)\b",
+                r"RenderedResource::line\(\s*BodyFormat::\w+,\s*(?:error|refusal|err|e|message)\b",
                 "an error given to the line pager",
             ),
             (
@@ -6858,6 +6894,7 @@ line2', X'0001020AFF', 2.5),
             "cairn://db?sql=SELECT id FROM db_projection_rows ORDER BY id&limit=0&format=json",
             SegmentKind::Resource,
             NaturalUnit::Record,
+            cairn_common::read::BodyFormat::Text,
         );
         meta.shown_units = 0;
         meta.total_units = page.total_units;
@@ -6890,8 +6927,12 @@ line2', X'0001020AFF', 2.5),
             callback_id: None,
         };
         let rendered = produce_cairn_resource(orch, &request, uri).await;
-        let mut meta =
-            cairn_common::read::SegmentMeta::new(uri, SegmentKind::Resource, rendered.natural_unit);
+        let mut meta = cairn_common::read::SegmentMeta::new(
+            uri,
+            SegmentKind::Resource,
+            rendered.natural_unit,
+            rendered.body_format,
+        );
         meta.total_units = rendered.total_units;
         meta.shown_units = rendered.shown_units.unwrap_or(0);
         meta.offset = rendered.offset.unwrap_or(0).max(0) as usize;

@@ -968,7 +968,12 @@ pub(crate) fn produce_archived_file_segment(
             let src = String::from_utf8_lossy(bytes);
             let lang = crate::symbols::engine::lang_for_path(path);
             let rendered = crate::symbols::search::search_text(rel_path, &src, lang, &pattern);
-            let mut meta = SegmentMeta::new(uri, SegmentKind::Grep, NaturalUnit::Match);
+            let mut meta = SegmentMeta::new(
+                uri,
+                SegmentKind::Grep,
+                NaturalUnit::Match,
+                cairn_common::read::BodyFormat::Matches,
+            );
             meta.match_count = Some(rendered.matches);
             meta.file_count = None;
             Ok(ReadSegment::text(rendered.body, meta))
@@ -977,7 +982,12 @@ pub(crate) fn produce_archived_file_segment(
             let src = String::from_utf8_lossy(bytes);
             let lang = crate::symbols::engine::lang_for_path(path);
             let rendered = crate::symbols::outline::outline_text_rendered(&src, lang);
-            let mut meta = SegmentMeta::new(uri, SegmentKind::Grep, NaturalUnit::Match);
+            let mut meta = SegmentMeta::new(
+                uri,
+                SegmentKind::Grep,
+                NaturalUnit::Match,
+                cairn_common::read::BodyFormat::Matches,
+            );
             meta.match_count = Some(rendered.matches);
             meta.file_count = None;
             Ok(ReadSegment::text(rendered.body, meta))
@@ -1014,10 +1024,9 @@ pub(crate) fn produce_archived_file_segment(
                 Ok(window) => window,
                 Err(error) => return Ok(error_segment(uri, error)),
             };
-            let mut meta = SegmentMeta::new(uri, SegmentKind::Grep, NaturalUnit::Match);
             // Mirrors the live producer's single-file grep arm: no file dimension
             // except under `files_with_matches`, whose body is the file list.
-            window.write_meta(&mut meta, effective_mode == "files_with_matches");
+            let meta = window.segment_meta(uri, effective_mode == "files_with_matches");
             Ok(ReadSegment::text(window.body, meta))
         }
         ReadProjection::None => {
@@ -1026,7 +1035,12 @@ pub(crate) fn produce_archived_file_segment(
                     base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
                 let mut segment = ReadSegment::text(
                     String::new(),
-                    SegmentMeta::new(uri, SegmentKind::Image, NaturalUnit::Line),
+                    SegmentMeta::new(
+                        uri,
+                        SegmentKind::Image,
+                        NaturalUnit::Line,
+                        cairn_common::read::BodyFormat::Image,
+                    ),
                 );
                 segment.images.push(ImageBlock::inline(mime_type, data));
                 Ok(segment)
@@ -1035,12 +1049,22 @@ pub(crate) fn produce_archived_file_segment(
                     summary.map_err(|error| format!("Failed to render MAT file: {error}"))?;
                 Ok(ReadSegment::text(
                     body,
-                    SegmentMeta::new(uri, SegmentKind::File, NaturalUnit::Line),
+                    SegmentMeta::new(
+                        uri,
+                        SegmentKind::File,
+                        NaturalUnit::Line,
+                        file_body_format(path),
+                    ),
                 ))
             } else {
                 let response = render_text_from_bytes(bytes, offset, limit, char_offset)
                     .map_err(|error| format!("Failed to render archived read: {error}"))?;
-                let mut meta = SegmentMeta::new(uri, SegmentKind::File, NaturalUnit::Line);
+                let mut meta = SegmentMeta::new(
+                    uri,
+                    SegmentKind::File,
+                    NaturalUnit::Line,
+                    file_body_format(path),
+                );
                 meta.total_units = Some(response.total_lines);
                 meta.shown_units = response.shown_lines;
                 meta.offset = response.offset;
@@ -1613,8 +1637,9 @@ pub(crate) async fn produce_file_segment_with(
     } else {
         None
     };
-    let segment_meta = |uri: String, kind: SegmentKind, unit: NaturalUnit| {
-        let mut meta = SegmentMeta::new(uri, kind, unit);
+    let file_format = file_body_format(std::path::Path::new(&resolved_target.full_path));
+    let segment_meta = |uri: String, kind: SegmentKind, unit: NaturalUnit, format| {
+        let mut meta = SegmentMeta::new(uri, kind, unit, format);
         meta.revision = revision_label.clone();
         meta
     };
@@ -1663,7 +1688,12 @@ pub(crate) async fn produce_file_segment_with(
                 Ok(projection) => projection,
                 Err(error) => return Produced::Segment(error_segment(uri, error)),
             };
-            let mut meta = segment_meta(uri, SegmentKind::Glob, NaturalUnit::File);
+            let mut meta = segment_meta(
+                uri,
+                SegmentKind::Glob,
+                NaturalUnit::File,
+                cairn_common::read::BodyFormat::Text,
+            );
             // `[N files]` describes a body that *is* the file list, so only
             // `files_with_matches` carries it; a `count` tally or `content` dump
             // reports no suffix. The count is the projection's own, so a pattern
@@ -1780,15 +1810,13 @@ pub(crate) async fn produce_file_segment_with(
                 Ok(window) => window,
                 Err(error) => return Produced::Segment(error_segment(uri, error)),
             };
-            let mut meta = segment_meta(uri, SegmentKind::Grep, NaturalUnit::Match);
             // A `content`/`count` body over one named file has no useful file
             // dimension — the caller named the file. A `files_with_matches` body
             // *is* the file dimension, so it always reports one, and a match is
             // never rendered as a bare filename with no count beside it.
-            window.write_meta(
-                &mut meta,
-                !single_file || effective_mode == "files_with_matches",
-            );
+            let mut meta =
+                window.segment_meta(uri, !single_file || effective_mode == "files_with_matches");
+            meta.revision = revision_label.clone();
             meta.adjustments
                 .extend(window_note.map(|note| note.to_string()));
             Produced::Segment(ReadSegment::text(window.body, meta))
@@ -1827,7 +1855,12 @@ pub(crate) async fn produce_file_segment_with(
                     target.is_dir(),
                 )
             };
-            let mut meta = segment_meta(uri, SegmentKind::Grep, NaturalUnit::Match);
+            let mut meta = segment_meta(
+                uri,
+                SegmentKind::Grep,
+                NaturalUnit::Match,
+                cairn_common::read::BodyFormat::Matches,
+            );
             meta.match_count = Some(rendered.matches);
             if is_directory {
                 meta.file_count = Some(rendered.files);
@@ -1860,7 +1893,12 @@ pub(crate) async fn produce_file_segment_with(
                     target.is_dir(),
                 )
             };
-            let mut meta = segment_meta(uri, SegmentKind::Grep, NaturalUnit::Match);
+            let mut meta = segment_meta(
+                uri,
+                SegmentKind::Grep,
+                NaturalUnit::Match,
+                cairn_common::read::BodyFormat::Matches,
+            );
             meta.match_count = Some(rendered.matches);
             if is_directory {
                 meta.file_count = Some(rendered.files);
@@ -1906,7 +1944,12 @@ pub(crate) async fn produce_file_segment_with(
                 };
                 return Produced::Segment(ReadSegment::text(
                     body,
-                    segment_meta(uri, SegmentKind::Directory, NaturalUnit::Line),
+                    segment_meta(
+                        uri,
+                        SegmentKind::Directory,
+                        NaturalUnit::Line,
+                        cairn_common::read::BodyFormat::Text,
+                    ),
                 ));
             }
 
@@ -1937,7 +1980,12 @@ pub(crate) async fn produce_file_segment_with(
                     base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
                 let mut segment = ReadSegment::text(
                     String::new(),
-                    segment_meta(uri, SegmentKind::Image, NaturalUnit::Line),
+                    segment_meta(
+                        uri,
+                        SegmentKind::Image,
+                        NaturalUnit::Line,
+                        cairn_common::read::BodyFormat::Image,
+                    ),
                 );
                 segment.images.push(ImageBlock::inline(mime_type, data));
                 return Produced::Segment(segment);
@@ -1973,7 +2021,12 @@ pub(crate) async fn produce_file_segment_with(
                 return match summary {
                     Ok(body) => Produced::Segment(ReadSegment::text(
                         body,
-                        segment_meta(uri, SegmentKind::File, NaturalUnit::Line),
+                        segment_meta(
+                            uri,
+                            SegmentKind::File,
+                            NaturalUnit::Line,
+                            cairn_common::read::BodyFormat::Text,
+                        ),
                     )),
                     Err(error) => Produced::Segment(error_segment(
                         uri,
@@ -2003,7 +2056,7 @@ pub(crate) async fn produce_file_segment_with(
                 None
             };
 
-            let mut meta = segment_meta(uri, SegmentKind::File, NaturalUnit::Line);
+            let mut meta = segment_meta(uri, SegmentKind::File, NaturalUnit::Line, file_format);
             meta.total_units = Some(response.total_lines);
             meta.shown_units = response.shown_lines;
             meta.offset = response.offset;
@@ -2174,6 +2227,20 @@ fn format_file_size(bytes: u64) -> String {
         format!("{:.1} KB", bytes as f64 / 1024.0)
     } else {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn file_body_format(path: &std::path::Path) -> cairn_common::read::BodyFormat {
+    use cairn_common::read::BodyFormat;
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some(ext)
+            if ["md", "markdown", "mdx"]
+                .iter()
+                .any(|value| ext.eq_ignore_ascii_case(value)) =>
+        {
+            BodyFormat::Markdown
+        }
+        _ => BodyFormat::Text,
     }
 }
 

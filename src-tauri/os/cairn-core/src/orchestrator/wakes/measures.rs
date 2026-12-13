@@ -1576,7 +1576,12 @@ async fn run_measure_read(
             text: rendered.content.trim().to_string(),
         };
     }
-    let mut meta = SegmentMeta::new(uri, SegmentKind::Resource, rendered.natural_unit);
+    let mut meta = SegmentMeta::new(
+        uri,
+        SegmentKind::Resource,
+        rendered.natural_unit,
+        rendered.body_format,
+    );
     meta.total_units = rendered.total_units;
     meta.shown_units = rendered.shown_units.unwrap_or(0);
     meta.offset = rendered.offset.unwrap_or(0).max(0) as usize;

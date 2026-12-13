@@ -66,7 +66,12 @@ pub(crate) fn grep_segment(
         payload.head_limit,
     );
     let (match_count, file_count) = body_counts(&body, output_mode, &payload.pattern);
-    let mut meta = SegmentMeta::new(uri, SegmentKind::Grep, NaturalUnit::Match);
+    let mut meta = SegmentMeta::new(
+        uri,
+        SegmentKind::Grep,
+        NaturalUnit::Match,
+        cairn_common::read::BodyFormat::Matches,
+    );
     meta.match_count = match_count;
     meta.file_count = (output_mode == "files_with_matches").then_some(file_count);
     ReadSegment::text(body, meta)

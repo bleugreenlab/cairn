@@ -822,7 +822,12 @@ mod tests {
             affordance: None,
             images: Vec::new(),
             history: None,
-            meta: SegmentMeta::new(uri, SegmentKind::Resource, NaturalUnit::Line),
+            meta: SegmentMeta::new(
+                uri,
+                SegmentKind::Resource,
+                NaturalUnit::Line,
+                cairn_common::read::BodyFormat::Text,
+            ),
         };
         let opened_uri = format!("{}?offset=3", kept[1].1);
         crate::mcp::handlers::read::batch::mark_opened_results(

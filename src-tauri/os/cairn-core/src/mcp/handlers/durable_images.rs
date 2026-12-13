@@ -242,7 +242,12 @@ mod tests {
     fn image_segment(target: &str, data: &str) -> ReadSegment {
         let mut segment = ReadSegment::text(
             String::new(),
-            SegmentMeta::new(target, SegmentKind::Image, NaturalUnit::Line),
+            SegmentMeta::new(
+                target,
+                SegmentKind::Image,
+                NaturalUnit::Line,
+                cairn_common::read::BodyFormat::Image,
+            ),
         );
         segment.images.push(ImageBlock::inline("image/png", data));
         segment

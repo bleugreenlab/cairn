@@ -265,6 +265,7 @@ mod tests {
             "cairn://p/cairn/issues",
             SegmentKind::Resource,
             NaturalUnit::Record,
+            cairn_common::read::BodyFormat::Text,
         );
         meta.shown_units = 1;
         meta.total_units = Some(20);

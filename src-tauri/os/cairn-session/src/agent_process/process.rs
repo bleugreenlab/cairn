@@ -360,6 +360,7 @@ pub struct RunHandle {
     /// re-dispatched context. Compaction keeps the live process (and this set)
     /// up, which is exactly why the pointer must stay reachable one read away.
     seen_affordances: Arc<Mutex<HashSet<u64>>>,
+    read_sections: Arc<Mutex<HashMap<String, Vec<cairn_common::read::ReadSectionFormat>>>>,
     /// Generation-fenced capacity claim held for this physical process. It is
     /// retained while the process is starting, active, awaiting its host, and
     /// warm; terminal lifecycle paths consume it exactly once.
@@ -440,6 +441,7 @@ impl RunHandle {
             owns_turn_loop: false,
             pending_suspend: Arc::new(Mutex::new(None)),
             seen_affordances: Arc::new(Mutex::new(HashSet::new())),
+            read_sections: Arc::new(Mutex::new(HashMap::new())),
             admission_claim: None,
             leader: None,
             pooled_thread: None,
@@ -1892,6 +1894,40 @@ impl AgentProcessState {
             })
             .map(|(run_id, _)| run_id.clone());
         result
+    }
+
+    /// Join a model-facing read callback with the provider's tool-result event.
+    /// Pending metadata lives with the process attachment, not in model content.
+    pub fn remember_read_sections(
+        &self,
+        run_id: &str,
+        tool_use_id: &str,
+        sections: Vec<cairn_common::read::ReadSectionFormat>,
+    ) {
+        let Ok(processes) = self.processes.lock() else {
+            return;
+        };
+        let Some(process) = processes.get(run_id) else {
+            return;
+        };
+        let Ok(mut pending) = process.read_sections.lock() else {
+            return;
+        };
+        if pending.len() == MAX_TRACKED_CALLBACKS_PER_TURN {
+            pending.clear();
+        }
+        pending.insert(tool_use_id.to_owned(), sections);
+    }
+
+    pub fn take_read_sections(
+        &self,
+        run_id: &str,
+        tool_use_id: &str,
+    ) -> Option<Vec<cairn_common::read::ReadSectionFormat>> {
+        let processes = self.processes.lock().ok()?;
+        let process = processes.get(run_id)?;
+        let sections = process.read_sections.lock().ok()?.remove(tool_use_id);
+        sections
     }
 
     /// Record which affordance-block content hashes have already been shown this

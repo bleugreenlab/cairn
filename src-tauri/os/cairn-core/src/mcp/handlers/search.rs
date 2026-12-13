@@ -3,7 +3,7 @@
 use crate::mcp::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
 use cairn_common::query::QueryParam;
-use cairn_common::read::SegmentMeta;
+use cairn_common::read::{BodyFormat, NaturalUnit, SegmentKind, SegmentMeta};
 use cairn_symbols::search_util::{
     build_glob_matcher, order_grep_lines, render_grep_lines, render_grep_rows, GrepLine,
 };
@@ -845,13 +845,22 @@ impl GrepWindow {
     /// `file_dimension` is whether this target has a file count worth reporting:
     /// a grep over one named file (or one materialized body) does not — the
     /// caller already named it.
-    pub(crate) fn write_meta(&self, meta: &mut SegmentMeta, file_dimension: bool) {
+    pub const BODY_FORMAT: BodyFormat = BodyFormat::Matches;
+
+    pub(crate) fn segment_meta(&self, uri: impl Into<String>, file_dimension: bool) -> SegmentMeta {
+        let mut meta = SegmentMeta::new(
+            uri,
+            SegmentKind::Grep,
+            NaturalUnit::Match,
+            Self::BODY_FORMAT,
+        );
         meta.match_count = self.match_count;
         meta.file_count = file_dimension.then_some(self.file_count);
         meta.total_units = Some(self.total_units);
         meta.unit_noun = Some(self.unit_noun.to_string());
         meta.grep_shown = self.shown;
         meta.unit_ends = Some(self.unit_ends.clone());
+        meta
     }
 }
 

@@ -351,7 +351,12 @@ pub fn mixed_render_targets(sections: &[MixedSection]) -> String {
                 .expect("produce archived file segment"),
             MixedSection::Resource(uri, body) => ReadSegment::text(
                 *body,
-                SegmentMeta::new(*uri, SegmentKind::Resource, NaturalUnit::Line),
+                SegmentMeta::new(
+                    *uri,
+                    SegmentKind::Resource,
+                    NaturalUnit::Line,
+                    cairn_common::read::BodyFormat::Text,
+                ),
             ),
             MixedSection::PromotedImage(target, bytes, uri) => {
                 let mut segment = renderer

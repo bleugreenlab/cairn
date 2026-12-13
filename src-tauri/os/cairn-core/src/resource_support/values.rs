@@ -1,7 +1,7 @@
 //! Values that cross the resource surface: what a read produces, what a
 //! write reports, and the seed and question shapes the engine passes through it.
 
-use cairn_common::read::{Affordance, ImageBlock, NaturalUnit};
+use cairn_common::read::{Affordance, BodyFormat, ImageBlock, NaturalUnit};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -19,6 +19,7 @@ use cairn_tokenize::{count, Family};
 /// - `Record` collections (`/issues`, `/messages`) are already item-windowed by
 ///   the producer (SQL/cursor pushdown); the view must not re-window by lines.
 pub struct RenderedResource {
+    pub body_format: BodyFormat,
     pub content: String,
     pub natural_unit: NaturalUnit,
     pub unit_noun: Option<&'static str>,
@@ -65,12 +66,14 @@ pub struct RenderedResource {
 impl RenderedResource {
     /// A `Line`-unit result the view windows by `offset`/`limit`.
     pub fn line(
+        body_format: BodyFormat,
         content: String,
         affordance: Option<Affordance>,
         offset: Option<i64>,
         limit: Option<usize>,
     ) -> Self {
         Self {
+            body_format,
             content,
             natural_unit: NaturalUnit::Line,
             unit_noun: None,
@@ -99,7 +102,7 @@ impl RenderedResource {
     pub fn failed(error: String, affordance: Option<Affordance>) -> Self {
         Self {
             failed: true,
-            ..Self::line(error, affordance, None, None)
+            ..Self::line(BodyFormat::Text, error, affordance, None, None)
         }
     }
 
@@ -123,6 +126,7 @@ impl RenderedResource {
         affordance: Option<Affordance>,
     ) -> Self {
         Self {
+            body_format: crate::mcp::handlers::search::GrepWindow::BODY_FORMAT,
             content: window.body,
             natural_unit: NaturalUnit::Match,
             unit_noun: Some(window.unit_noun),
@@ -147,8 +151,13 @@ impl RenderedResource {
 
     /// A page of records the renderer paged itself with its own
     /// `offset`/`limit`. The view continues it in records, never in lines.
-    pub fn record(page: RecordPage, affordance: Option<Affordance>) -> Self {
+    pub fn record(
+        body_format: BodyFormat,
+        page: RecordPage,
+        affordance: Option<Affordance>,
+    ) -> Self {
         Self {
+            body_format,
             content: page.body,
             natural_unit: NaturalUnit::Record,
             unit_noun: Some(page.noun),
@@ -173,6 +182,7 @@ impl RenderedResource {
 
     /// A chat digest result: the producer already applied turn offset/limit.
     pub fn turns(
+        body_format: BodyFormat,
         content: String,
         shown_units: usize,
         offset: usize,
@@ -181,6 +191,7 @@ impl RenderedResource {
         affordance: Option<Affordance>,
     ) -> Self {
         Self {
+            body_format,
             natural_unit: NaturalUnit::Turn,
             unit_noun: Some("turns"),
             total_units: Some(total_units),

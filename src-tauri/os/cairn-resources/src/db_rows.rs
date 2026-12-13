@@ -14,6 +14,7 @@
 use cairn_common::adjustment::Adjustment;
 use cairn_common::contract::ChangeMode;
 use cairn_common::query::QueryParam;
+use cairn_common::read::BodyFormat;
 use cairn_common::read::{
     ActionSpec, Affordance, AffordanceSpec, KeyInfo, NaturalUnit, SegmentKind,
 };
@@ -1400,7 +1401,8 @@ pub(crate) async fn produce(
     affordance: Option<Affordance>,
     limits: ReadLimits,
 ) -> RenderedResource {
-    let line = |content: String, affordance: Option<Affordance>| RenderedResource {
+    let line = |body_format, content: String, affordance: Option<Affordance>| RenderedResource {
+        body_format,
         content,
         natural_unit: NaturalUnit::Line,
         unit_noun: None,
@@ -1422,7 +1424,11 @@ pub(crate) async fn produce(
         notes: Vec::new(),
     };
     if table == RESERVED_TABLE_SEGMENT {
-        return line(reserved_table_segment_refusal(&store.root), affordance);
+        return line(
+            BodyFormat::Text,
+            reserved_table_segment_refusal(&store.root),
+            affordance,
+        );
     }
     if let Some(table) = cairn_db::storage::names_protected_table(table) {
         return RenderedResource::failed(
@@ -1434,9 +1440,10 @@ pub(crate) async fn produce(
     }
     let shape = match load_shape(store.db, table).await {
         Ok(Some(shape)) => shape,
-        Ok(None) => return line(no_table(&store.root, table), affordance),
+        Ok(None) => return line(BodyFormat::Text, no_table(&store.root, table), affordance),
         Err(error) => {
             return line(
+                BodyFormat::Text,
                 format!("Failed to inspect table `{table}`: {error}"),
                 affordance,
             )
@@ -1456,11 +1463,19 @@ pub(crate) async fn produce(
                 affordance,
                 ..rendered
             },
-            Err(error) => line(error, affordance),
+            Err(error) => line(BodyFormat::Text, error, affordance),
         },
         Some(pk) => match read_row(store, &shape, pk, params, limits).await {
-            Ok(body) => line(body, affordance),
-            Err(error) => line(error, affordance),
+            Ok(body) => line(
+                if find_query_value(params, "format") == Some("json") {
+                    BodyFormat::Text
+                } else {
+                    BodyFormat::Markdown
+                },
+                body,
+                affordance,
+            ),
+            Err(error) => line(BodyFormat::Text, error, affordance),
         },
     }
 }
@@ -1580,6 +1595,10 @@ async fn read_collection(
         }
     };
     Ok(RenderedResource {
+        body_format: match query.format {
+            RowFormat::Json => BodyFormat::Text,
+            RowFormat::Markdown => BodyFormat::Markdown,
+        },
         content,
         natural_unit: NaturalUnit::Record,
         unit_noun: Some("rows"),

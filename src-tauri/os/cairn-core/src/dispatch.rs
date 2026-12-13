@@ -1126,10 +1126,32 @@ async fn serve_tool(
     for report in output.reports(request.run_id.as_deref(), Some(&request.tool)) {
         report.log();
     }
-    match &final_delivery {
+    let output = match &final_delivery {
         Some(slot) => hold_to_limit(orch, request, slot.limit, output).await,
         None => output,
+    };
+    if request.tool == "read_batch" && request.is_model_facing() {
+        if let (Some(run_id), Some(tool_use_id), Ok(envelope)) = (
+            request.run_id.as_deref(),
+            request.tool_use_id.as_deref(),
+            serde_json::from_str::<cairn_common::read::ReadBatchEnvelope>(&output.content),
+        ) {
+            let sections: Vec<_> = envelope
+                .segments
+                .into_iter()
+                .map(|segment| cairn_common::read::ReadSectionFormat {
+                    uri: segment.uri,
+                    body_format: segment.body_format,
+                    frame_lines: segment.frame_lines,
+                })
+                .collect();
+            if !sections.is_empty() {
+                orch.process_state
+                    .remember_read_sections(run_id, tool_use_id, sections);
+            }
+        }
     }
+    output
 }
 
 /// Override a pooled Codex call's `run_id` from its `thread_id` (CAIRN-2549).

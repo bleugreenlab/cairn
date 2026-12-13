@@ -31,7 +31,12 @@ use cairn_common::read::{
 pub fn error_segment(uri: impl Into<String>, message: impl Into<String>) -> ReadSegment {
     ReadSegment::text(
         message.into(),
-        SegmentMeta::new(uri, SegmentKind::Error, NaturalUnit::Line),
+        SegmentMeta::new(
+            uri,
+            SegmentKind::Error,
+            NaturalUnit::Line,
+            cairn_common::read::BodyFormat::Text,
+        ),
     )
 }
 
@@ -2089,6 +2094,7 @@ fn compose<'t>(
             text.push('\n');
         }
         let start = text.len();
+        rendered.meta.frame_lines = Some(rendered.text.split('\n').count());
         text.push_str(&rendered.text);
         for image in &mut rendered.images {
             image.at = image.at.filter(|_| index != last).map(|at| start + at);
@@ -2133,6 +2139,7 @@ mod tests {
             "cairn://db?sql=x",
             SegmentKind::Resource,
             NaturalUnit::Record,
+            cairn_common::read::BodyFormat::Rows,
         );
         meta.unit_noun = Some("rows".into());
         meta.total_units = Some(3201);
@@ -2164,10 +2171,40 @@ mod tests {
     }
 
     fn file_seg(uri: &str, numbered_body: &str, total: usize, offset: usize) -> ReadSegment {
-        let mut meta = SegmentMeta::new(uri, SegmentKind::File, NaturalUnit::Line);
+        let mut meta = SegmentMeta::new(
+            uri,
+            SegmentKind::File,
+            NaturalUnit::Line,
+            cairn_common::read::BodyFormat::Text,
+        );
         meta.total_units = Some(total);
         meta.offset = offset;
         ReadSegment::text(numbered_body, meta)
+    }
+
+    #[test]
+    fn body_format_is_only_metadata() {
+        let mut segment = ReadSegment::text(
+            "id\tstatus\n1\tactive",
+            SegmentMeta::new(
+                "cairn://db?sql=SELECT id, status FROM issues",
+                SegmentKind::Resource,
+                NaturalUnit::Record,
+                cairn_common::read::BodyFormat::Rows,
+            ),
+        );
+        let tagged = assemble(vec![segment.clone()], ReadBudget::Whole, &BYTE_METER);
+        segment.meta.body_format = cairn_common::read::BodyFormat::Text;
+        let old = assemble(vec![segment], ReadBudget::Whole, &BYTE_METER);
+        assert_eq!(tagged.text, old.text);
+        assert_eq!(
+            tagged.segments[0].body_format,
+            cairn_common::read::BodyFormat::Rows
+        );
+        assert_eq!(
+            old.segments[0].body_format,
+            cairn_common::read::BodyFormat::Text
+        );
     }
 
     /// An offset past the end of a short body is said in words, never as an
@@ -2179,6 +2216,7 @@ mod tests {
             "cairn://p/X/vcs/ancestry?offset=1470&limit=14",
             SegmentKind::Resource,
             NaturalUnit::Line,
+            cairn_common::read::BodyFormat::Text,
         );
         meta.total_units = Some(window.total);
         meta.offset = window.offset;
@@ -2271,7 +2309,12 @@ mod tests {
     fn image_seg(uri: &str, stored: Option<&str>) -> ReadSegment {
         let mut seg = ReadSegment::text(
             String::new(),
-            SegmentMeta::new(uri, SegmentKind::Image, NaturalUnit::Line),
+            SegmentMeta::new(
+                uri,
+                SegmentKind::Image,
+                NaturalUnit::Line,
+                cairn_common::read::BodyFormat::Image,
+            ),
         );
         let mut image = ImageBlock::inline("image/png", "b64");
         image.uri = stored.map(str::to_string);
@@ -2390,7 +2433,12 @@ mod tests {
     #[test]
     fn a_windowed_grep_says_so_in_its_header_and_footer() {
         let uri = "file:src?grep=needle&head_limit=8";
-        let mut meta = SegmentMeta::new(uri, SegmentKind::Grep, NaturalUnit::Match);
+        let mut meta = SegmentMeta::new(
+            uri,
+            SegmentKind::Grep,
+            NaturalUnit::Match,
+            cairn_common::read::BodyFormat::Matches,
+        );
         meta.match_count = Some(23);
         meta.file_count = Some(6);
         meta.total_units = Some(23);
@@ -2426,6 +2474,7 @@ mod tests {
             "file:src?grep=needle",
             SegmentKind::Grep,
             NaturalUnit::Match,
+            cairn_common::read::BodyFormat::Matches,
         );
         meta.match_count = Some(23);
         meta.file_count = Some(6);
@@ -2478,7 +2527,12 @@ mod tests {
         assert_eq!(line.meta.continuation, continuation(&line.text));
 
         let grep_meta = |uri: &str| {
-            let mut meta = SegmentMeta::new(uri, SegmentKind::Grep, NaturalUnit::Match);
+            let mut meta = SegmentMeta::new(
+                uri,
+                SegmentKind::Grep,
+                NaturalUnit::Match,
+                cairn_common::read::BodyFormat::Matches,
+            );
             meta.match_count = Some(200);
             meta.file_count = Some(1);
             meta.total_units = Some(200);
@@ -2597,8 +2651,12 @@ mod tests {
 
     #[test]
     fn grep_single_file_suffix_omits_files() {
-        let mut meta =
-            SegmentMeta::new("file:a.rs?grep=foo", SegmentKind::Grep, NaturalUnit::Match);
+        let mut meta = SegmentMeta::new(
+            "file:a.rs?grep=foo",
+            SegmentKind::Grep,
+            NaturalUnit::Match,
+            cairn_common::read::BodyFormat::Matches,
+        );
         meta.match_count = Some(3);
         meta.file_count = None;
         let r = render_segment(ReadSegment::text("a.rs:1:foo", meta), 10_000);
@@ -2641,6 +2699,7 @@ mod tests {
             "file:src?glob=**/[abc].rs",
             SegmentKind::Glob,
             NaturalUnit::File,
+            cairn_common::read::BodyFormat::Text,
         );
         meta.file_count = Some(2);
         let r = render_segment(ReadSegment::text("a.rs", meta), 10_000);
@@ -2657,7 +2716,12 @@ mod tests {
         noun: Option<&str>,
         offset: usize,
     ) -> ReadSegment {
-        let mut meta = SegmentMeta::new(uri, SegmentKind::Resource, NaturalUnit::Record);
+        let mut meta = SegmentMeta::new(
+            uri,
+            SegmentKind::Resource,
+            NaturalUnit::Record,
+            cairn_common::read::BodyFormat::Text,
+        );
         meta.total_units = total;
         meta.shown_units = shown;
         meta.unit_noun = noun.map(str::to_string);
@@ -3025,7 +3089,12 @@ mod tests {
             })
             .collect();
         let body = format!("# Collection\n\n{}", records.join("\n"));
-        let mut meta = SegmentMeta::new(uri, SegmentKind::Resource, NaturalUnit::Record);
+        let mut meta = SegmentMeta::new(
+            uri,
+            SegmentKind::Resource,
+            NaturalUnit::Record,
+            cairn_common::read::BodyFormat::Text,
+        );
         meta.total_units = counted.then_some(total);
         meta.more_records = !counted && end < total;
         meta.shown_units = end - offset;
@@ -3072,7 +3141,12 @@ mod tests {
             ));
             ends.push(rows.len());
         }
-        let mut meta = SegmentMeta::new(uri, SegmentKind::Grep, NaturalUnit::Match);
+        let mut meta = SegmentMeta::new(
+            uri,
+            SegmentKind::Grep,
+            NaturalUnit::Match,
+            cairn_common::read::BodyFormat::Matches,
+        );
         meta.match_count = Some(total);
         meta.total_units = Some(total);
         meta.unit_noun = Some("matches".to_string());
@@ -3093,7 +3167,12 @@ mod tests {
             target_query_usize(uri, "offset").map(|offset| offset as i64),
             limit,
         );
-        let mut meta = SegmentMeta::new(uri, SegmentKind::Resource, NaturalUnit::Line);
+        let mut meta = SegmentMeta::new(
+            uri,
+            SegmentKind::Resource,
+            NaturalUnit::Line,
+            cairn_common::read::BodyFormat::Text,
+        );
         meta.total_units = Some(window.total);
         meta.shown_units = window.shown;
         meta.offset = window.offset;
@@ -3232,6 +3311,7 @@ mod tests {
             "cairn://p/X/messages",
             SegmentKind::Resource,
             NaturalUnit::Record,
+            cairn_common::read::BodyFormat::Text,
         );
         meta.total_units = Some(2);
         meta.shown_units = 2;
@@ -3262,6 +3342,7 @@ mod tests {
             "cairn://p/CAIRN/1/1/builder/chat?offset=1&limit=1",
             SegmentKind::Resource,
             NaturalUnit::Turn,
+            cairn_common::read::BodyFormat::Text,
         );
         meta.total_units = Some(3);
         meta.shown_units = 1;
@@ -3309,6 +3390,7 @@ mod tests {
             "cairn://p/CAIRN/1/1/planner/questions/q-1?offset=1&limit=1",
             SegmentKind::Resource,
             NaturalUnit::Line,
+            cairn_common::read::BodyFormat::Text,
         );
         meta.total_units = Some(w.total);
         meta.shown_units = w.shown;
@@ -3591,7 +3673,12 @@ mod tests {
             "commits": commits,
         }))
         .unwrap();
-        let mut meta = SegmentMeta::new(uri, SegmentKind::Resource, NaturalUnit::Line);
+        let mut meta = SegmentMeta::new(
+            uri,
+            SegmentKind::Resource,
+            NaturalUnit::Line,
+            cairn_common::read::BodyFormat::Text,
+        );
         meta.total_units = Some(json.lines().count());
         (ReadSegment::text(json.clone(), meta), json)
     }
@@ -3628,7 +3715,12 @@ mod tests {
             "{{\"body\":\"{}\"}}",
             "x".repeat(WHOLE_RUN_ITEM_BYTE_CEILING + 1)
         );
-        let mut meta = SegmentMeta::new("cairn://p/X/1", SegmentKind::Resource, NaturalUnit::Line);
+        let mut meta = SegmentMeta::new(
+            "cairn://p/X/1",
+            SegmentKind::Resource,
+            NaturalUnit::Line,
+            cairn_common::read::BodyFormat::Text,
+        );
         meta.total_units = Some(1);
         let big = ReadSegment::text(json.clone(), meta.clone());
         let small = ReadSegment::text("small body", meta);

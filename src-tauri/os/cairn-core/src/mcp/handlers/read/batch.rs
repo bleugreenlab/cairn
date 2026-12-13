@@ -931,15 +931,19 @@ async fn produce_web_segment(
                         Ok(result) => result,
                         Err(error) => return error_segment(target, error),
                     };
-                let mut meta = SegmentMeta::new(target, SegmentKind::Grep, NaturalUnit::Match);
-                window.write_meta(&mut meta, false);
+                let meta = window.segment_meta(target, false);
                 return ReadSegment {
                     affordance: Some(affordance),
                     ..ReadSegment::text(window.body, meta)
                 };
             }
             let window = view::window_text_lines(&markdown, offset, limit);
-            let mut meta = SegmentMeta::new(target, SegmentKind::Web, NaturalUnit::Line);
+            let mut meta = SegmentMeta::new(
+                target,
+                SegmentKind::Web,
+                NaturalUnit::Line,
+                cairn_common::read::BodyFormat::Markdown,
+            );
             meta.total_units = Some(window.total);
             meta.shown_units = window.shown;
             meta.offset = window.offset;
@@ -1106,13 +1110,14 @@ async fn produce_resource_segment_at(
     // each as an MCP image content block.
     let images = rendered.images;
 
+    let format = rendered.body_format;
     let mut segment = match rendered.natural_unit {
         NaturalUnit::Match => {
             // Universal grep already paginated the body by head_limit, so the
             // view must not re-window it. Emit a Grep segment; the view renders
             // the `[N matches]` header and the grep continue footer. A single
             // rendered body has no file dimension, so file_count stays None.
-            let mut meta = SegmentMeta::new(target, SegmentKind::Grep, NaturalUnit::Match);
+            let mut meta = SegmentMeta::new(target, SegmentKind::Grep, NaturalUnit::Match, format);
             meta.match_count = rendered.match_count;
             meta.file_count = None;
             // What the window elided, so a capped grep over a resource body is
@@ -1133,7 +1138,8 @@ async fn produce_resource_segment_at(
             // Body is already item-windowed by the producer; report item counts
             // and an item offset, and let the view render the header/footer
             // without re-windowing.
-            let mut meta = SegmentMeta::new(target, SegmentKind::Resource, NaturalUnit::Record);
+            let mut meta =
+                SegmentMeta::new(target, SegmentKind::Resource, NaturalUnit::Record, format);
             meta.total_units = rendered.total_units;
             meta.shown_units = rendered
                 .shown_units
@@ -1154,7 +1160,8 @@ async fn produce_resource_segment_at(
             }
         }
         NaturalUnit::Turn => {
-            let mut meta = SegmentMeta::new(target, SegmentKind::Resource, NaturalUnit::Turn);
+            let mut meta =
+                SegmentMeta::new(target, SegmentKind::Resource, NaturalUnit::Turn, format);
             meta.total_units = rendered.total_units;
             meta.shown_units = rendered
                 .shown_units
@@ -1175,7 +1182,8 @@ async fn produce_resource_segment_at(
         _ => {
             let window =
                 view::window_text_lines(&rendered.content, rendered.offset, rendered.limit);
-            let mut meta = SegmentMeta::new(target, SegmentKind::Resource, NaturalUnit::Line);
+            let mut meta =
+                SegmentMeta::new(target, SegmentKind::Resource, NaturalUnit::Line, format);
             meta.total_units = Some(window.total);
             meta.shown_units = window.shown;
             meta.offset = window.offset;
@@ -1280,14 +1288,18 @@ async fn produce_terminal_segment(
             Err(error) => return error_segment(target, error),
         };
         let content = prepend_terminal_banner(banner.as_deref(), window.body.clone());
-        let mut meta = SegmentMeta::new(target, SegmentKind::Grep, NaturalUnit::Match);
-        window.write_meta(&mut meta, false);
+        let meta = window.segment_meta(target, false);
         return ReadSegment::text(content, meta);
     }
 
     let window = view::window_text_lines(&rendered, offset, limit);
     let body = prepend_terminal_banner(banner.as_deref(), window.body);
-    let mut meta = SegmentMeta::new(target, SegmentKind::Resource, NaturalUnit::Line);
+    let mut meta = SegmentMeta::new(
+        target,
+        SegmentKind::Resource,
+        NaturalUnit::Line,
+        cairn_common::read::BodyFormat::Text,
+    );
     meta.total_units = Some(window.total);
     meta.offset = window.offset;
     meta.limit = limit;
@@ -1605,7 +1617,12 @@ mod tests {
             .map(|i| format!("{:>6}\tline {i}", i))
             .collect::<Vec<_>>()
             .join("\n");
-        let mut meta = SegmentMeta::new(uri, SegmentKind::File, NaturalUnit::Line);
+        let mut meta = SegmentMeta::new(
+            uri,
+            SegmentKind::File,
+            NaturalUnit::Line,
+            cairn_common::read::BodyFormat::Text,
+        );
         meta.total_units = Some(lines);
         ReadSegment::text(body, meta)
     }
