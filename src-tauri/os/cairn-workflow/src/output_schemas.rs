@@ -5,12 +5,18 @@
 
 use std::path::Path;
 
+/// Branch-bound verdict contract for a recipe's terminal artifact.
+pub const REVIEW_VERDICT_PRESET: &str = "review-verdict";
+
 fn embedded_preset_schema(schema_name: &str) -> Option<&'static str> {
     match schema_name {
         "document" => Some(include_str!("../../../resources/schemas/document.json")),
         "plan" => Some(include_str!("../../../resources/schemas/plan.json")),
         "tasklist" => Some(include_str!("../../../resources/schemas/tasklist.json")),
         "review" => Some(include_str!("../../../resources/schemas/review.json")),
+        REVIEW_VERDICT_PRESET => Some(include_str!(
+            "../../../resources/schemas/review-verdict.json"
+        )),
         "checklist" => Some(include_str!("../../../resources/schemas/checklist.json")),
         "implementation" => Some(include_str!(
             "../../../resources/schemas/implementation.json"
@@ -22,7 +28,7 @@ fn embedded_preset_schema(schema_name: &str) -> Option<&'static str> {
     }
 }
 
-/// List of preset schema names.
+/// Preset schema names offered for standalone output contracts.
 ///
 /// `preset-schema-names.json` at the crate root publishes this list to the
 /// frontend, which offers it as the run dialog's preset choices; a test below
@@ -83,6 +89,12 @@ pub fn resolve_output_schema(
     output_schema: &crate::models::OutputSchema,
 ) -> Result<serde_json::Value, String> {
     match output_schema {
+        // A verdict is meaningful only as a recipe's terminal output. It is not
+        // a standalone run or delegation choice, and its schema cannot be
+        // replaced by a host's schema-directory override.
+        crate::models::OutputSchema::Preset(name) if name == REVIEW_VERDICT_PRESET => {
+            load_embedded_preset_schema(name)
+        }
         crate::models::OutputSchema::Preset(name) => {
             if !is_preset_schema(name) {
                 return Err(format!(
@@ -123,10 +135,8 @@ mod tests {
 
     #[test]
     fn every_listed_preset_resolves_from_the_embedded_registry() {
-        // The name list and the embedded registry are two halves of one answer.
-        // A name on the list with nothing behind it resolves to an error at
-        // write time, and a schema behind a name that is not listed is refused
-        // by name before it is ever read.
+        // A standalone choice with no embedded schema could resolve on one
+        // host but fail on another at write time.
         for name in PRESET_SCHEMAS {
             let schema = resolve_output_schema(
                 None,

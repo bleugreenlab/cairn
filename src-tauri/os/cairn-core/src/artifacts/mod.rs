@@ -1,6 +1,7 @@
 //! Artifact query operations.
 
 pub mod queries;
+pub(crate) mod review_anchor;
 
 use crate::orchestrator::Orchestrator;
 use crate::storage::{DbError, RowExt};
@@ -23,7 +24,7 @@ pub(crate) async fn written_at_commit(
     }
 }
 
-async fn resolve_written_at_commit(
+pub(crate) async fn resolve_written_at_commit(
     orch: &Orchestrator,
     db: &crate::storage::LocalDb,
     job_id: &str,

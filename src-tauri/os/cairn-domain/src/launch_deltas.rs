@@ -712,7 +712,8 @@ mod tests {
         let recipe = recipe_of(&overrides);
 
         assert!(node_named(recipe, "Review").is_none());
-        assert_eq!(recipe.nodes.len(), snapshot.recipe.nodes.len() - 1);
+        assert!(node_named(recipe, "Verdict").is_none());
+        assert_eq!(recipe.nodes.len(), snapshot.recipe.nodes.len() - 2);
         // Everything the review hung off is untouched: the PR still ships.
         assert!(node_named(recipe, "PR").is_some());
         assert!(has_edge(recipe, "Builder", "PR", RecipeEdgeType::Control));

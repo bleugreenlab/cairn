@@ -461,6 +461,7 @@ fn start_prepared_turn(
     if !reserved {
         return start_turn(orch, turn_id, run_id);
     }
+    anchor_review_turn(orch, &db, turn_id)?;
     let change = run_db({
         let turn_id = turn_id.to_string();
         async move { Ok(crate::notify::turn_db_change_for_id(&db, &turn_id, "update").await) }
@@ -1792,6 +1793,16 @@ pub(crate) fn admit_codex_goal_turn(
     Ok(turn_id)
 }
 
+pub(super) fn anchor_review_turn(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    turn_id: &str,
+) -> Result<(), String> {
+    run_db_borrowed(crate::artifacts::review_anchor::at_turn_start(
+        orch, db, turn_id,
+    ))
+}
+
 /// Flip a job's pending turn to `running` and wire it to `run_id`. Resolves the
 /// run's owning database (fail-closed via `owning_db_for_run`) so a team job's
 /// turn lands in its synced replica, then emits the scoped `turns` db-change.
@@ -1858,6 +1869,7 @@ pub fn start_turn(orch: &Orchestrator, turn_id: &str, run_id: &str) -> Result<()
             Ok((db, session_id, job_id))
         }
     })?;
+    anchor_review_turn(orch, &db, turn_id)?;
     let change = run_db({
         let db = db.clone();
         let turn_id = turn_id.to_string();

@@ -67,6 +67,8 @@ pub mod recipe_resolution;
 pub mod report_resolution;
 pub(crate) mod resolution_cleanups;
 pub(crate) mod review_rounds;
+pub(crate) mod review_verdict_delivery;
+pub mod review_verdicts;
 pub mod routing;
 pub mod scheduler;
 pub mod seeding;

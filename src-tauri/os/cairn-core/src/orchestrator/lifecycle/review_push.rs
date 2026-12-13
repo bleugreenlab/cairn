@@ -2,6 +2,10 @@
 //! plus the turn-end attention/checks emitters shared by finalize and warm
 //! transition. Sliced verbatim from the former `lifecycle.rs`.
 
+#[cfg(test)]
+pub(super) use crate::execution::review_verdicts::REPLAY_PREDECESSOR_SQL;
+
+use crate::execution::review_verdicts::replay_invariant_head;
 use crate::orchestrator::Orchestrator;
 use crate::storage::{run_db_blocking, DbError, RowExt};
 
@@ -2034,80 +2038,6 @@ async fn open_pr_review_arm(
         }
     };
     Ok(Some((content_ref, fingerprint)))
-}
-
-/// How far [`replay_invariant_head`] walks back. Each step is one replay since
-/// the branch's last authored head; past the bound the walk stops where it is,
-/// which can only re-fire a review, never suppress one.
-const REPLAY_CHAIN_LIMIT: usize = 256;
-
-/// [`replay_invariant_head`]'s step: the head an accepted base-advance install
-/// into `?3` started from, unless that replay's comparison found the branch's
-/// own patch changed. The `status = 'accepted'` term must stay spelled as the
-/// partial index `idx_branch_advance_acceptances_replayed_head` spells it, or
-/// Turso stops substituting it and the step scans the project's journal.
-pub(super) const REPLAY_PREDECESSOR_SQL: &str = "SELECT a.head_before
-       FROM branch_advance_acceptances a
-      WHERE a.project_id = ?1 AND a.branch = ?2 AND a.head_after = ?3
-        AND a.status = 'accepted'
-        AND a.head_before != a.head_after
-        AND NOT EXISTS (
-          SELECT 1 FROM replay_comparisons c
-           WHERE c.project_id = ?1 AND c.bookmark = ?2
-             AND c.before_commit = a.head_before AND c.after_commit = a.head_after
-             AND c.outcome = 'changed')
-      ORDER BY a.created_at, a.id
-      LIMIT 1";
-
-/// The head an open PR was last reviewable at: `head`, walked back through
-/// every accepted base-advance replay of `branch` that kept the branch's own
-/// patch, to the head its owner last produced.
-///
-/// `merge_requests.head_sha` follows every accepted head, replays included, so
-/// keying the review on it re-woke every watcher of every open PR on each base
-/// advance. A replay leaves the change under review where it was by the same
-/// rule that keeps an in-flight review wave running
-/// (`BranchAdvance::supersedes_review`): only a comparison that found the own
-/// patch `changed` supersedes it. An `unchanged` or `unreadable` comparison, a
-/// merge-mode catch-up (which records none), and a replay whose comparison has
-/// not been recorded yet all keep the earlier head. A later `changed` record
-/// moves the identity forward then, which is the re-fire that change deserves.
-/// A commit the owner seals, an origin take and a rebuild install no
-/// acceptance row, so the walk stops at them and they re-fire.
-async fn replay_invariant_head(
-    db: &crate::storage::LocalDb,
-    project_id: &str,
-    branch: &str,
-    head: &str,
-) -> Result<String, String> {
-    let (project_id, branch, head) = (project_id.to_string(), branch.to_string(), head.to_string());
-    db.read(|conn| {
-        let (project_id, branch, head) = (project_id.clone(), branch.clone(), head.clone());
-        Box::pin(async move {
-            let mut seen = std::collections::HashSet::from([head.clone()]);
-            let mut current = head;
-            for _ in 0..REPLAY_CHAIN_LIMIT {
-                let mut rows = conn
-                    .query(
-                        REPLAY_PREDECESSOR_SQL,
-                        (project_id.as_str(), branch.as_str(), current.as_str()),
-                    )
-                    .await?;
-                let before = match rows.next().await? {
-                    Some(row) => row.text(0)?,
-                    None => break,
-                };
-                drop(rows);
-                if !seen.insert(before.clone()) {
-                    break;
-                }
-                current = before;
-            }
-            Ok::<_, DbError>(current)
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())
 }
 
 /// The producing job's create-pr or unconfirmed output artifact, resolved to its

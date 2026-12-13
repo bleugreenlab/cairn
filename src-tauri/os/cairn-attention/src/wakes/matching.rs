@@ -25,8 +25,46 @@ pub async fn mute_downgrade(
     if requested != Wake::Wake {
         return Ok(requested);
     }
-    let muted = matching_subscription(db, recipient_job_id, source_kind, source_ref, fact_kind)
-        .await?
+    let recipient_job_id = recipient_job_id.to_string();
+    let source_kind = source_kind.to_string();
+    let source_ref = source_ref.map(str::to_string);
+    let fact_kind = fact_kind.to_string();
+    db.read(|conn| {
+        let recipient_job_id = recipient_job_id.clone();
+        let source_kind = source_kind.clone();
+        let source_ref = source_ref.clone();
+        let fact_kind = fact_kind.clone();
+        Box::pin(async move {
+            mute_downgrade_conn(
+                conn,
+                &recipient_job_id,
+                &source_kind,
+                source_ref.as_deref(),
+                &fact_kind,
+                requested,
+            )
+            .await
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// Apply the same source mute rule inside the transaction that stores the push.
+pub async fn mute_downgrade_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    recipient_job_id: &str,
+    source_kind: &str,
+    source_ref: Option<&str>,
+    fact_kind: &str,
+    requested: Wake,
+) -> crate::storage::DbResult<Wake> {
+    if requested != Wake::Wake {
+        return Ok(requested);
+    }
+    let subscriptions =
+        super::store::list_subscriptions_for_job_conn(conn, recipient_job_id).await?;
+    let muted = best_matching_subscription(subscriptions, source_kind, source_ref, fact_kind)
         .is_some_and(|sub| sub.state == WakeSubscriptionState::Muted);
     Ok(if muted { Wake::Passive } else { requested })
 }

@@ -195,6 +195,7 @@ pub struct ResolvedArtifactContract {
     pub terminal_has_schema: bool,
     /// Names of the `context-self` living docs this node declares.
     pub context_self_names: Vec<String>,
+    recipe_terminal: bool,
 }
 
 impl ResolvedArtifactContract {
@@ -306,12 +307,14 @@ pub async fn resolve_artifact_contract(
         .flatten()
         .unwrap_or_default();
 
+    let mut recipe_terminal = false;
     let mut terminal_policy = ConfirmPolicy::Auto;
     let mut terminal_schema: Option<crate::models::OutputSchema> = None;
     let mut terminal_name: Option<String> = None;
     let mut self_targets: Vec<crate::models::OutputSchemaInfo> = Vec::new();
     if let (Some(node_id), Some(execution_id)) = (node_id.as_deref(), execution_id.as_deref()) {
         if let Some(info) = resolve_artifact_schema(orch, node_id, execution_id).await {
+            recipe_terminal = true;
             terminal_policy = info.confirm_policy;
             terminal_name = info.artifact_name;
             terminal_schema = Some(info.schema);
@@ -357,6 +360,7 @@ pub async fn resolve_artifact_contract(
         terminal_name,
         terminal_has_schema,
         context_self_names,
+        recipe_terminal,
     }
 }
 
@@ -500,8 +504,7 @@ pub async fn preview_artifact_change(
     )
     .await?;
     let contract = resolve_artifact_contract(orch, &job_id, task_name, artifact_name).await;
-    let (artifact_type, output_name) =
-        resolve_artifact_identity(orch, &job_id, artifact_name).await;
+    let (artifact_type, output_name) = artifact_identity(&contract, artifact_name)?;
     if is_create_pr_identity(artifact_name, &output_name, &artifact_type) {
         crate::pr_data::actions::ensure_pr_artifact_writable(
             orch,
@@ -609,8 +612,7 @@ pub async fn write_artifact_change(
     // keeps the patch-base load and the store on the same `(job_id, output_name)`
     // chain. For a single-artifact node the addressed name equals the resolved
     // type, so identity is unchanged.
-    let (artifact_type, output_name) =
-        resolve_artifact_identity(orch, &job_id, artifact_name).await;
+    let (artifact_type, output_name) = artifact_identity(&contract, artifact_name)?;
     refuse_generic_page(Some(&artifact_type))?;
 
     // A profile generation's profile is Cairn's to write, rendered from its
@@ -1619,29 +1621,32 @@ fn refuse_generic_page(artifact_type: Option<&str>) -> Result<(), String> {
 /// per-name version chain (`output_name`) and labels the row (`artifact_type`).
 /// When the caller used the generic `/artifact` alias (no name), fall back to the
 /// node's terminal contract name.
-async fn resolve_artifact_identity(
-    orch: &Orchestrator,
-    job_id: &str,
+fn artifact_identity(
+    contract: &ResolvedArtifactContract,
     artifact_name: Option<&str>,
-) -> (String, String) {
-    if let Some(name) = artifact_name {
-        return (name.to_string(), name.to_string());
-    }
-    let fallback = resolve_terminal_artifact_name(orch, job_id)
-        .await
-        .unwrap_or_else(|| "document".to_string());
-    (fallback.clone(), fallback)
-}
+) -> Result<(String, String), String> {
+    use crate::execution::review_rounds::VERDICT_TYPE;
 
-/// The node's terminal (context-out) artifact name, for the generic `/artifact`
-/// alias fallback.
-async fn resolve_terminal_artifact_name(orch: &Orchestrator, job_id: &str) -> Option<String> {
-    let (node_id, execution_id) = job_node_execution(orch, job_id).await.ok().flatten()?;
-    let node_id = node_id?;
-    let execution_id = execution_id?;
-    resolve_artifact_schema(orch, &node_id, &execution_id)
-        .await
-        .and_then(|info| info.artifact_name)
+    let name = artifact_name
+        .or_else(|| {
+            contract
+                .recipe_terminal
+                .then_some(contract.terminal_name.as_deref())
+                .flatten()
+        })
+        .unwrap_or("document");
+    if contract.recipe_terminal
+        && contract.addressed == AddressedArtifact::Terminal
+        && matches!(&contract.validation_schema, Some(crate::models::OutputSchema::Preset(preset)) if preset == VERDICT_TYPE)
+    {
+        return Ok((VERDICT_TYPE.to_string(), name.to_string()));
+    }
+    if name == VERDICT_TYPE {
+        return Err(
+            "The review-verdict type is reserved for a recipe's verdict output.".to_string(),
+        );
+    }
+    Ok((name.to_string(), name.to_string()))
 }
 
 /// The job whose authenticated agent run made this request, or `None` when no
@@ -1677,39 +1682,79 @@ pub(crate) async fn store_artifact(
     let output_name = output_name.to_string();
     let written_by_job_id = written_by_job_id.map(str::to_string);
     let db = crate::execution::routing::owning_db_for_job(&orch.db, &job_id).await?;
-    let written_at_commit = crate::artifacts::written_at_commit(orch, &db, &job_id).await;
-    db.write(|conn| {
-        let written_at_commit = written_at_commit.clone();
-        let written_by_job_id = written_by_job_id.clone();
-        let job_id = job_id.clone();
-        let data_json = data_json.clone();
-        let artifact_type = artifact_type.clone();
-        let output_name = output_name.clone();
-        Box::pin(async move {
-            let stored = insert_next_artifact_version(
-                conn,
+    let review = if artifact_type == crate::execution::review_rounds::VERDICT_TYPE {
+        let schema = cairn_workflow::output_schemas::load_embedded_preset_schema(&artifact_type)?;
+        let value = serde_json::from_str(&data_json).map_err(|error| error.to_string())?;
+        validate_against_schema(&schema, &value)?;
+        Some(
+            crate::artifacts::review_anchor::prepare_write(
+                orch,
+                &db,
                 &job_id,
-                &artifact_type,
                 &output_name,
-                &data_json,
-                confirmed,
-                written_at_commit.as_deref(),
                 written_by_job_id.as_deref(),
             )
-            .await?;
-            if report_handoff {
-                crate::execution::report_resolution::note_confirmed_conn(
+            .await?,
+        )
+    } else {
+        None
+    };
+    let written_at_commit = match &review {
+        Some(review) => Some(review.head.clone()),
+        None => crate::artifacts::written_at_commit(orch, &db, &job_id).await,
+    };
+    let (stored, delivery) = db
+        .write(|conn| {
+            let review = review.clone();
+            let written_at_commit = written_at_commit.clone();
+            let written_by_job_id = written_by_job_id.clone();
+            let job_id = job_id.clone();
+            let data_json = data_json.clone();
+            let artifact_type = artifact_type.clone();
+            let output_name = output_name.clone();
+            Box::pin(async move {
+                if let Some(review) = &review {
+                    review.advance_conn(conn, &job_id).await?;
+                }
+                let stored = insert_next_artifact_version(
                     conn,
-                    &stored.artifact_id,
-                    crate::execution::report_resolution::DoneVia::Handoff,
+                    &job_id,
+                    &artifact_type,
+                    &output_name,
+                    &data_json,
+                    confirmed,
+                    written_at_commit.as_deref(),
+                    written_by_job_id.as_deref(),
                 )
                 .await?;
-            }
-            Ok(stored)
+                if report_handoff {
+                    crate::execution::report_resolution::note_confirmed_conn(
+                        conn,
+                        &stored.artifact_id,
+                        crate::execution::report_resolution::DoneVia::Handoff,
+                    )
+                    .await?;
+                }
+                let delivery = if review.is_some() {
+                    Some(
+                        crate::execution::review_verdict_delivery::record_conn(
+                            conn,
+                            &stored.artifact_id,
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                };
+                Ok((stored, delivery))
+            })
         })
-    })
-    .await
-    .map_err(|e| format!("Failed to store artifact: {}", e))
+        .await
+        .map_err(|e| format!("Failed to store artifact: {}", e))?;
+    if let Some(delivery) = delivery {
+        delivery.notify(orch).await;
+    }
+    Ok(stored)
 }
 
 /// Append versions to a job's artifact chains in one write, outside the write
@@ -2563,6 +2608,255 @@ mod capture_tests {
             .unwrap();
         assert_eq!(commit, None);
         assert_eq!(artifact_count(&db, "j-call").await, 7);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(jj)]
+    async fn verdict_keeps_its_round_anchor_across_turns_and_requires_a_committed_head() {
+        use crate::execution::review_rounds::{settle_conn, Rounds, VERDICT_TYPE};
+        use crate::orchestrator::attention_push::Wake;
+
+        let (orch, db) = orch_with_db().await;
+        seed_call(&db, "review", "review-run", None).await;
+        let checkout = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(checkout.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "test@cairn.local"]);
+        git(&["config", "user.name", "Cairn Test"]);
+        let commit = |subject: &str| {
+            git(&["commit", "--allow-empty", "-q", "-m", subject]);
+            git(&["rev-parse", "HEAD"])
+        };
+        let a = commit("round-one");
+        let b = commit("builder changed after task wait");
+        let c = commit("builder changed after verdict");
+        let d = commit("proven replay");
+        let e = commit("unreadable replay");
+        let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+        let store = crate::jj::project_store_dir(&orch.config_dir, checkout.path());
+        crate::jj::ensure_project_store(&jj, &store, checkout.path()).unwrap();
+        crate::jj::create_bookmark_at(&jj, &store, "builder-branch", &a).unwrap();
+        db.execute(
+            "UPDATE projects SET repo_path = ?1 WHERE id = 'p'",
+            params![checkout.path().to_str().unwrap()],
+        )
+        .await
+        .unwrap();
+
+        let mut recipe = crate::models::RecipeFile::from_yaml(include_str!(
+            "../../../../../packs/core/recipes/build.yaml"
+        ))
+        .unwrap()
+        .into_recipe(Some("default".into()), None);
+        let reviewer = recipe
+            .nodes
+            .iter_mut()
+            .find(|node| node.name == "Review")
+            .unwrap();
+        reviewer.agent_config.as_mut().unwrap().rounds = None;
+        let reviewer_id = reviewer.id.clone();
+        let snapshot = crate::models::ExecutionSnapshot::new(
+            crate::models::RecipeSnapshot {
+                id: recipe.id,
+                name: recipe.name,
+                description: recipe.description,
+                trigger: recipe.trigger,
+                nodes: recipe.nodes,
+                edges: recipe.edges,
+            },
+            Default::default(),
+            Default::default(),
+            crate::models::TriggerContext {
+                issue_id: Some("i".into()),
+                project_id: "p".into(),
+                trigger_type: crate::models::TriggerType::Manual,
+                event_payload: None,
+                initiated_via: None,
+            },
+        )
+        .to_json()
+        .unwrap();
+        db.execute(
+            "UPDATE executions SET snapshot = ?1 WHERE id = 'e'",
+            params![snapshot],
+        )
+        .await
+        .unwrap();
+        db.execute_script(format!(
+            "INSERT INTO jobs(id, execution_id, issue_id, project_id, branch, status, uri_segment, created_at, updated_at)
+                VALUES('builder','e','i','p','builder-branch','idle','builder',1,1);
+             UPDATE jobs SET recipe_node_id = '{reviewer_id}', parent_job_id = 'builder',
+                branch = 'builder-branch', uri_segment = 'review' WHERE id = 'review';"
+        )).await.unwrap();
+
+        let start = |sequence: i64, reason: &'static str| {
+            let db = db.clone();
+            let orch = &orch;
+            async move {
+                let turn = format!("turn-{sequence}");
+                db.execute(
+                    "INSERT INTO turns(id,session_id,job_id,sequence,state,start_reason,created_at,updated_at)
+                     VALUES(?1,'session','review',?2,'pending',?3,1,1)",
+                    params![turn.as_str(), sequence, reason],
+                ).await.unwrap();
+                crate::execution::jobs::start_turn(orch, &turn, "review-run").unwrap();
+            }
+        };
+        let anchor = || {
+            db.query_one(
+                "SELECT review_anchor_round, review_anchor_head FROM jobs WHERE id = 'review'",
+                (),
+                |row| Ok((row.i64(0)?, row.text(1)?)),
+            )
+        };
+        let store_verdict = |payload: serde_json::Value| {
+            super::store_artifact(
+                &orch,
+                "review",
+                VERDICT_TYPE,
+                "verdict",
+                payload.to_string(),
+                true,
+                false,
+                Some("review"),
+            )
+        };
+        let approval = json!({"verdict":"approved","notes":format!("Earlier SHA: {a}")});
+
+        start(1, "initial").await;
+        assert_eq!(anchor().await.unwrap(), (1, a.clone()));
+        for bad in [
+            json!({"verdict":"approved","commit":a}),
+            json!({"verdict":"approved","head":a}),
+            json!({"verdict":"changes_requested"}),
+            json!({"verdict":"changes_requested","findings":[]}),
+        ] {
+            assert!(store_verdict(bad)
+                .await
+                .err()
+                .unwrap()
+                .contains("does not match its schema"));
+        }
+        db.execute(
+            "UPDATE turns SET state = 'completed' WHERE id = 'turn-1'",
+            (),
+        )
+        .await
+        .unwrap();
+        crate::jj::set_bookmark_at(&jj, &store, "builder-branch", &b).unwrap();
+        start(2, "follow_up").await; // task return, no round request
+        assert_eq!(anchor().await.unwrap(), (1, a.clone()));
+        let refusal = store_verdict(approval.clone())
+            .await
+            .err()
+            .expect("moved head must be refused");
+        for evidence in [a.as_str(), b.as_str(), "builder changed after task wait"] {
+            assert!(refusal.contains(evidence), "{refusal}");
+        }
+        assert_eq!(artifact_count(&db, "review").await, 0);
+        assert_eq!(anchor().await.unwrap(), (1, b.clone()));
+        let stored = store_verdict(approval.clone()).await.unwrap();
+        let stamp = db
+            .query_one(
+                "SELECT written_at_commit, written_by_job_id FROM artifacts WHERE id = ?1",
+                params![stored.artifact_id],
+                |row| Ok((row.text(0)?, row.text(1)?)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stamp, (b.clone(), "review".to_string()));
+        db.execute(
+            "UPDATE turns SET state = 'completed' WHERE id = 'turn-2'",
+            (),
+        )
+        .await
+        .unwrap();
+
+        crate::jj::set_bookmark_at(&jj, &store, "builder-branch", &c).unwrap();
+        start(3, "follow_up").await; // system notice, also not a round request
+        assert_eq!(anchor().await.unwrap(), (1, b));
+        db.execute(
+            "UPDATE turns SET state = 'completed' WHERE id = 'turn-3'",
+            (),
+        )
+        .await
+        .unwrap();
+        let outcome = db
+            .write(|conn| {
+                Box::pin(
+                    async move { settle_conn(conn, Some("builder"), "review", Wake::Wake).await },
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(outcome, Rounds::UnboundedStarted { round: 2 });
+        start(4, "follow_up").await;
+        assert_eq!(anchor().await.unwrap(), (2, c.clone()));
+
+        db.execute_script(format!(
+            "INSERT INTO branch_advance_acceptances
+                (id, project_id, store_path, branch, head_before, head_after, base_branch,
+                 base_commit, captured_operation, dropped_commits_json, inherited_drops_json, status, created_at)
+             VALUES('r1','p','/store','builder-branch','{c}','{d}','main','base','op','[]','[]','accepted',3),
+                   ('r2','p','/store','builder-branch','{d}','{e}','main','base','op','[]','[]','accepted',4);
+             INSERT INTO replay_comparisons
+                (project_id, store_path, bookmark, before_commit, after_commit, outcome, reason, observed_ms)
+             VALUES('p','/store','builder-branch','{c}','{d}','unchanged',NULL,3),
+                   ('p','/store','builder-branch','{d}','{e}','unreadable','unavailable',4);"
+        )).await.unwrap();
+        crate::jj::set_bookmark_at(&jj, &store, "builder-branch", &d).unwrap();
+        let replayed = store_verdict(approval.clone()).await.unwrap();
+        assert_eq!(replayed.version, 2);
+        assert_eq!(anchor().await.unwrap(), (2, d));
+        crate::jj::set_bookmark_at(&jj, &store, "builder-branch", &e).unwrap();
+        let unreadable = store_verdict(approval.clone()).await.err().unwrap();
+        assert!(unreadable.contains("unreadable replay"), "{unreadable}");
+
+        db.execute("UPDATE jobs SET branch = 'missing' WHERE id = 'review'", ())
+            .await
+            .unwrap();
+        let refusal = store_verdict(approval.clone()).await.err().unwrap();
+        assert!(
+            refusal.contains("could not resolve the head of `missing`"),
+            "{refusal}"
+        );
+        assert_eq!(artifact_count(&db, "review").await, 2);
+
+        db.execute("UPDATE jobs SET rounds_run = 3 WHERE id = 'review'", ())
+            .await
+            .unwrap();
+        start(5, "follow_up").await;
+        db.execute(
+            "UPDATE jobs SET branch = 'builder-branch' WHERE id = 'review'",
+            (),
+        )
+        .await
+        .unwrap();
+        let refusal = store_verdict(approval.clone()).await.err().unwrap();
+        assert!(refusal.contains(&format!("Review `{e}`")), "{refusal}");
+        assert_eq!(artifact_count(&db, "review").await, 2);
+        assert_eq!(anchor().await.unwrap(), (3, e.clone()));
+        let stored = store_verdict(approval).await.unwrap();
+        let stamp = db
+            .query_opt_text(
+                "SELECT written_at_commit FROM artifacts WHERE id = ?1",
+                params![stored.artifact_id],
+            )
+            .await
+            .unwrap();
+        assert_eq!(stamp.as_deref(), Some(e.as_str()));
     }
 
     #[tokio::test]

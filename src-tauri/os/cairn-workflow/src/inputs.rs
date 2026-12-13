@@ -706,11 +706,11 @@ async fn resolve_ctx_out_target_schema(
             let Some(cfg) = target.artifact_config.as_ref() else {
                 return Ok(None);
             };
-            let Some(schema) = cfg.schema.clone() else {
+            let Some(schema) = cfg.schema.as_ref() else {
                 return Ok(None);
             };
             Ok(Some(OutputSchemaInfo {
-                schema: OutputSchema::Custom(schema),
+                schema: artifact_node_output_schema(schema),
                 artifact_name: Some(cfg.name.clone()).filter(|n| !n.is_empty()),
                 confirm_policy: cfg.confirm_policy,
                 tool_name: None,
@@ -739,6 +739,13 @@ async fn resolve_ctx_out_target_schema(
             Ok(None)
         }
         _ => Ok(None),
+    }
+}
+
+fn artifact_node_output_schema(schema: &serde_json::Value) -> OutputSchema {
+    match schema {
+        serde_json::Value::String(preset) => OutputSchema::Preset(preset.clone()),
+        inline => OutputSchema::Custom(inline.clone()),
     }
 }
 
@@ -804,9 +811,9 @@ pub fn resolve_ctx_self_schemas_with_snapshot(
         .filter_map(|edge| {
             let target = node_map.get(edge.target_node_id.as_str())?;
             let cfg = target.artifact_config.as_ref()?;
-            let schema = cfg.schema.clone()?;
+            let schema = cfg.schema.as_ref()?;
             Some(OutputSchemaInfo {
-                schema: OutputSchema::Custom(schema),
+                schema: artifact_node_output_schema(schema),
                 artifact_name: Some(cfg.name.clone()).filter(|n| !n.is_empty()),
                 // ctx-self living docs are always auto-confirm; they never gate.
                 confirm_policy: crate::models::ConfirmPolicy::Auto,
@@ -1333,6 +1340,44 @@ mod port_model_tests {
         assert_eq!(info.artifact_name.as_deref(), Some("plan"));
         assert_eq!(info.confirm_policy, ConfirmPolicy::User);
         assert!(matches!(info.schema, OutputSchema::Custom(_)));
+
+        let build = cairn_domain::RecipeFile::from_yaml(include_str!(
+            "../../../packs/core/recipes/build.yaml"
+        ))
+        .unwrap()
+        .into_recipe(None, None);
+        let reviewer_id = build
+            .nodes
+            .iter()
+            .find(|node| {
+                node.agent_config
+                    .as_ref()
+                    .and_then(|cfg| cfg.agent_config_id.as_deref())
+                    == Some("pr-review")
+            })
+            .expect("build reviewer")
+            .id
+            .clone();
+        let snap = snapshot(build.nodes, build.edges);
+        let verdict = db
+            .read(move |conn| {
+                let snap = snap.clone();
+                let reviewer_id = reviewer_id.clone();
+                Box::pin(async move {
+                    find_downstream_artifact_schema_with_snapshot_conn(conn, &snap, &reviewer_id)
+                        .await
+                })
+            })
+            .await
+            .unwrap()
+            .expect("build reviewer has a terminal contract");
+        assert_eq!(verdict.artifact_name.as_deref(), Some("verdict"));
+        assert_eq!(verdict.confirm_policy, ConfirmPolicy::Auto);
+        assert!(matches!(&verdict.schema, OutputSchema::Preset(name) if name == "review-verdict"));
+        let schema = crate::output_schemas::resolve_output_schema(None, &verdict.schema).unwrap();
+        assert!(!crate::output_schemas::is_preset_schema("review-verdict"));
+        assert_eq!(schema["required"], serde_json::json!(["verdict"]));
+        assert_eq!(schema["additionalProperties"], false);
     }
 
     #[tokio::test]

@@ -5254,7 +5254,9 @@ fn continue_job_launch_locked_inner(
         let process_identity = reused_process_identity
             .as_ref()
             .ok_or_else(|| format!("warm process {run_id} disappeared before turn attachment"))?;
-        if !retry_turn_prestarted {
+        if retry_turn_prestarted {
+            super::turns::anchor_review_turn(orch, &owning_db, &turn_id)?;
+        } else {
             start_turn(orch, &turn_id, &run_id)?;
         }
         pending_launch_turn.run_id = Some(

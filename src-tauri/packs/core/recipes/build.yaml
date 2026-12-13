@@ -77,6 +77,14 @@ nodes:
     constraints:
       sameBandAs: builder-1
       differentMakerFrom: builder-1
+- id: verdict-1
+  type: artifact
+  name: Verdict
+  position: 190@1130
+  config:
+    artifactType: verdict
+    schema: review-verdict
+    confirmPolicy: auto
 edges:
 - from: trigger-1@control-out
   to: planner-1@control-in
@@ -104,4 +112,7 @@ edges:
   type: control
 - from: plan-1@context-out
   to: review-1@context-ref
+  type: context
+- from: review-1@context-out
+  to: verdict-1@context-in
   type: context

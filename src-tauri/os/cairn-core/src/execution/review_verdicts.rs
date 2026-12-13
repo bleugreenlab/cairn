@@ -1,0 +1,440 @@
+//! Commit-bound review approval and the replay evidence it can inherit.
+
+use std::{collections::HashSet, path::Path, time::Duration};
+
+use crate::storage::{DbError, LocalDb, RowExt};
+use cairn_db::storage::TrackedConnection;
+
+use super::review_rounds::VERDICT_TYPE;
+
+#[derive(Clone, Copy)]
+pub(crate) enum ReplayTolerance {
+    /// No evidence of a changed patch is enough to avoid waking a watcher.
+    KeepsReviewWake,
+    /// Only an affirmative comparison carries a review to a different SHA.
+    ProvenUnchanged,
+}
+
+// Past the bound, wake deduplication may re-fire and approval cannot transfer.
+const REPLAY_CHAIN_LIMIT: usize = 256;
+
+// Keep the accepted predicate spelled as the partial index spells it, so each
+// step seeks by head rather than scanning the branch-advance journal.
+macro_rules! replay_predecessor {
+    ($proof:literal) => {
+        concat!(
+            "SELECT a.head_before FROM branch_advance_acceptances a
+             WHERE a.project_id = ?1 AND a.branch = ?2 AND a.head_after = ?3
+               AND a.status = 'accepted'
+               AND a.head_before != a.head_after
+               AND NOT EXISTS (
+                   SELECT 1 FROM replay_comparisons c
+                    WHERE c.project_id = ?1 AND c.bookmark = ?2
+                      AND c.before_commit = a.head_before AND c.after_commit = a.head_after
+                      AND c.outcome = 'changed')",
+            $proof,
+            " ORDER BY a.created_at, a.id LIMIT 1"
+        )
+    };
+}
+
+pub(crate) const REPLAY_PREDECESSOR_SQL: &str = replay_predecessor!("");
+// The acceptance stores a canonicalized path, while comparison telemetry
+// stores the spelling it was passed. The project, branch and immutable commit
+// pair identify the proof across both records.
+const PROVEN_PREDECESSOR_SQL: &str = replay_predecessor!(
+    " AND EXISTS (
+         SELECT 1 FROM replay_comparisons c
+          WHERE c.project_id = ?1 AND c.bookmark = ?2
+            AND c.before_commit = a.head_before AND c.after_commit = a.head_after
+            AND c.outcome = 'unchanged')"
+);
+
+async fn walk_replays_conn(
+    conn: &TrackedConnection,
+    project_id: &str,
+    branch: &str,
+    mut head: String,
+    stop: Option<&str>,
+    tolerance: ReplayTolerance,
+) -> Result<String, DbError> {
+    let sql = match tolerance {
+        ReplayTolerance::KeepsReviewWake => REPLAY_PREDECESSOR_SQL,
+        ReplayTolerance::ProvenUnchanged => PROVEN_PREDECESSOR_SQL,
+    };
+    let mut seen = HashSet::from([head.clone()]);
+    for _ in 0..REPLAY_CHAIN_LIMIT {
+        if stop == Some(head.as_str()) {
+            break;
+        }
+        let mut rows = conn.query(sql, (project_id, branch, head.as_str())).await?;
+        let Some(row) = rows.next().await? else {
+            break;
+        };
+        let before = row.text(0)?;
+        if !seen.insert(before.clone()) {
+            break;
+        }
+        head = before;
+    }
+    Ok(head)
+}
+
+async fn walk_replays(
+    db: &LocalDb,
+    project_id: &str,
+    branch: &str,
+    head: &str,
+    stop: Option<&str>,
+    tolerance: ReplayTolerance,
+) -> Result<String, String> {
+    let (project_id, branch, head, stop) = (
+        project_id.to_string(),
+        branch.to_string(),
+        head.to_string(),
+        stop.map(str::to_string),
+    );
+    db.read(|conn| {
+        let (project_id, branch, head, stop) = (
+            project_id.clone(),
+            branch.clone(),
+            head.clone(),
+            stop.clone(),
+        );
+        Box::pin(async move {
+            walk_replays_conn(conn, &project_id, &branch, head, stop.as_deref(), tolerance).await
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// The last head that would have woken reviewers for this branch.
+pub(crate) async fn replay_invariant_head(
+    db: &LocalDb,
+    project_id: &str,
+    branch: &str,
+    head: &str,
+) -> Result<String, String> {
+    walk_replays(
+        db,
+        project_id,
+        branch,
+        head,
+        None,
+        ReplayTolerance::KeepsReviewWake,
+    )
+    .await
+}
+
+/// Whether a recorded review (or round anchor) at `before` applies to `head`.
+pub async fn proven_unchanged_replay(
+    db: &LocalDb,
+    project_id: &str,
+    branch: &str,
+    before: &str,
+    head: &str,
+) -> Result<bool, String> {
+    Ok(walk_replays(
+        db,
+        project_id,
+        branch,
+        head,
+        Some(before),
+        ReplayTolerance::ProvenUnchanged,
+    )
+    .await?
+        == before)
+}
+
+#[derive(Debug)]
+pub struct Approval {
+    pub verdict_uri: String,
+    pub version: i64,
+    pub commit: String,
+    pub reviewer_node: String,
+}
+
+enum Gate {
+    Approved(Approval),
+    Refused(String),
+    Stale(Approval, String),
+}
+
+fn next_round(reviewer_node: &str, stopped: bool) -> String {
+    if stopped {
+        format!("Review at {reviewer_node} has reached its round limit. Ask the issue's filer to grant another round, then file again.")
+    } else {
+        format!("Message {reviewer_node} for a review of this head, then file again.")
+    }
+}
+
+async fn missing_verdict(
+    conn: &TrackedConnection,
+    execution_id: &str,
+    head: &str,
+) -> Result<Gate, DbError> {
+    if let Some(snapshot) =
+        cairn_workflow::inputs::load_execution_snapshot_conn(conn, execution_id).await?
+    {
+        for node in &snapshot.recipe.nodes {
+            let contract = super::jobs::find_downstream_artifact_schema_with_snapshot_conn(
+                conn, &snapshot, &node.id,
+            )
+            .await?;
+            if !matches!(contract.map(|contract| contract.schema), Some(crate::models::OutputSchema::Preset(preset)) if preset == VERDICT_TYPE)
+            {
+                continue;
+            }
+            let mut rows = conn
+                .query(
+                    "SELECT id, rounds_stopped_at IS NOT NULL FROM jobs
+                  WHERE execution_id = ?1 AND recipe_node_id = ?2
+                  ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    (execution_id, node.id.as_str()),
+                )
+                .await?;
+            let next = if let Some(row) = rows.next().await? {
+                let reviewer_node =
+                    crate::jobs::queries::home_uri_for_job_conn(conn, &row.text(0)?)
+                        .await?
+                        .unwrap_or_else(|| node.name.clone());
+                next_round(&reviewer_node, row.i64(1)? != 0)
+            } else {
+                format!("Hand off to the recipe's {} node and wait for it to review this head, then file again.", node.name)
+            };
+            return Ok(Gate::Refused(format!(
+                "No review verdict was recorded for head `{head}`. {next} Nothing was filed."
+            )));
+        }
+    }
+    Ok(Gate::Refused(format!(
+        "This execution has no review verdict or recipe reviewer for head `{head}`. Use a recipe such as build that produces a review verdict. Nothing was filed."
+    )))
+}
+
+/// Require the latest verdict in the execution to approve this exact head, or
+/// a predecessor reached only through accepted and proven-unchanged replays.
+pub async fn require_approval(
+    db: &LocalDb,
+    store: &Path,
+    execution_id: &str,
+    project_id: &str,
+    branch: &str,
+    head: &str,
+) -> Result<Approval, String> {
+    let (execution_id, project_id, branch, requested_head) = (
+        execution_id.to_string(),
+        project_id.to_string(),
+        branch.to_string(),
+        head.to_string(),
+    );
+    let gate = db.read(|conn| {
+        let (execution_id, project_id, branch, head) = (
+            execution_id.clone(), project_id.clone(), branch.clone(), requested_head.clone(),
+        );
+        Box::pin(async move {
+            let mut rows = conn.query(
+                "SELECT a.version, a.written_at_commit, a.output_name, a.data, j.id,
+                        j.rounds_stopped_at IS NOT NULL, j.recipe_node_id
+                   FROM jobs j JOIN artifacts a ON a.job_id = j.id
+                  WHERE j.execution_id = ?1 AND j.project_id = ?2 AND a.artifact_type = ?3
+                    AND a.written_by_job_id = j.id
+                  ORDER BY a.created_at DESC, a.version DESC, a.rowid DESC LIMIT 1",
+                (execution_id.as_str(), project_id.as_str(), VERDICT_TYPE),
+            ).await?;
+            let Some(row) = rows.next().await? else {
+                return missing_verdict(conn, &execution_id, &head).await;
+            };
+            drop(rows);
+            let job_id = row.text(4)?;
+            let output_name = row.opt_text(2)?;
+            let declared_output = match row.opt_text(6)? {
+                Some(node_id) => {
+                    super::review_rounds::verdict_output_conn(conn, &node_id, &execution_id).await?
+                }
+                None => None,
+            };
+            if declared_output.is_none() || declared_output != output_name {
+                return Err(DbError::internal(format!(
+                    "Review node {job_id} does not declare the stored verdict output"
+                )));
+            }
+            let reviewer_node = crate::jobs::queries::home_uri_for_job_conn(conn, &job_id)
+                .await?
+                .ok_or_else(|| DbError::internal(format!("Review node {job_id} has no URI")))?;
+            let verdict_uri = crate::embeddings::resources::artifact_embed_uri_at(
+                &reviewer_node, output_name.as_deref(), VERDICT_TYPE,
+            );
+            let next = next_round(&reviewer_node, row.i64(5)? != 0);
+            let Some(commit) = row.opt_text(1)?.filter(|commit| !commit.is_empty()) else {
+                return Ok(Gate::Refused(format!(
+                    "Review verdict {verdict_uri} has no recorded commit for head `{head}`. {next} Nothing was filed."
+                )));
+            };
+            let data: serde_json::Value = serde_json::from_str(&row.text(3)?)
+                .map_err(|error| DbError::internal(error.to_string()))?;
+            match data.get("verdict").and_then(serde_json::Value::as_str) {
+                Some("approved") => {
+                    let approved = walk_replays_conn(
+                        conn, &project_id, &branch, head, Some(&commit),
+                        ReplayTolerance::ProvenUnchanged,
+                    ).await? == commit;
+                    let approval = Approval { verdict_uri, version: row.i64(0)?, commit, reviewer_node };
+                    Ok(if approved { Gate::Approved(approval) } else { Gate::Stale(approval, next) })
+                }
+                Some("changes_requested") => {
+                    let findings = data.get("findings").and_then(serde_json::Value::as_array)
+                        .map_or(0, Vec::len);
+                    Ok(Gate::Refused(format!(
+                        "The latest review requested changes at `{commit}` ({findings} open findings; {verdict_uri}); head `{head}` is not approved. {next} Nothing was filed."
+                    )))
+                }
+                _ => Err(DbError::internal(format!("Unrecognized verdict at {verdict_uri}"))),
+            }
+        })
+    })
+    .await
+    .map_err(|error| format!("Could not verify approval of head `{head}`: {error}. Nothing was filed."))?;
+    match gate {
+        Gate::Approved(approval) => Ok(approval),
+        Gate::Refused(reason) => Err(reason),
+        Gate::Stale(approval, next) => {
+            let count = cairn_vcs::history::ancestry(
+                store,
+                &approval.commit,
+                head,
+                1000,
+                Duration::from_secs(2),
+            )
+            .await
+            .ok()
+            .map(|ancestry| {
+                format!(
+                    "{} commits in the reviewed-to-current range",
+                    ancestry.ahead
+                )
+            });
+            let count = count.as_deref().unwrap_or("commit count unavailable");
+            Err(format!(
+                "The latest review approved `{}`, not head `{head}` ({count}; {}). {next} Nothing was filed.",
+                approval.commit, approval.verdict_uri
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn approval_requires_the_latest_verdict_and_proof_for_each_replay() {
+        let db = crate::storage::migrated_test_db("review-approval.db").await;
+        let recipe = crate::models::RecipeFile::from_yaml(include_str!(
+            "../../../../packs/core/recipes/build.yaml"
+        ))
+        .unwrap()
+        .into_recipe(Some("default".into()), None);
+        let reviewer_id = recipe
+            .nodes
+            .iter()
+            .find(|node| {
+                node.agent_config
+                    .as_ref()
+                    .and_then(|config| config.agent_config_id.as_deref())
+                    == Some("pr-review")
+            })
+            .unwrap()
+            .id
+            .clone();
+        let snapshot = crate::models::ExecutionSnapshot::new(
+            crate::models::RecipeSnapshot {
+                id: recipe.id,
+                name: recipe.name,
+                description: recipe.description,
+                trigger: recipe.trigger,
+                nodes: recipe.nodes,
+                edges: recipe.edges,
+            },
+            Default::default(),
+            Default::default(),
+            crate::models::TriggerContext {
+                issue_id: Some("i".into()),
+                project_id: "p".into(),
+                trigger_type: crate::models::TriggerType::Manual,
+                event_payload: None,
+                initiated_via: None,
+            },
+        )
+        .to_json()
+        .unwrap()
+        .replace('\'', "''");
+        db.execute_script(format!(
+            "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
+               VALUES('p','default','P','proj','/nonexistent','1','1');
+             INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+               VALUES('i','p',7,'I','active',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq,snapshot)
+               VALUES('e','build','i','p','running',1,1,'{snapshot}');
+             INSERT INTO jobs(id,execution_id,recipe_node_id,issue_id,project_id,node_name,uri_segment,status,created_at,updated_at)
+               VALUES('review','e','{reviewer_id}','i','p','Review','review','idle',1,1);
+             INSERT INTO artifacts(id, job_id, artifact_type, schema_version, data, version, output_name, created_at, updated_at, written_at_commit)
+               VALUES('legacy','review','review',1,'{{\"approval\":\"approve\"}}',1,'review',9,9,'A'),
+                     ('unattributed','review','review-verdict',1,'{{\"verdict\":\"approved\"}}',9,'old-verdict',9,9,'A');
+             UPDATE artifacts SET written_by_job_id = 'review' WHERE id = 'legacy';"
+        ))
+        .await
+        .unwrap();
+        let approval = |head| require_approval(&db, Path::new("/nonexistent"), "e", "p", "b", head);
+        let missing = approval("A").await.unwrap_err();
+        assert!(missing.contains("No review verdict was recorded"));
+        assert!(missing.contains("cairn://p/proj/7/1/review"));
+
+        db.execute_script(
+            "INSERT INTO artifacts(id, job_id, artifact_type, schema_version, data, version, output_name, created_at, updated_at, written_at_commit)
+               VALUES('v1','review','review-verdict',1,'{\"verdict\":\"approved\"}',1,'verdict',2,2,'A');
+             UPDATE artifacts SET written_by_job_id = 'review' WHERE id = 'v1';
+             INSERT INTO branch_advance_acceptances
+               (id, project_id, store_path, branch, head_before, head_after, base_branch,
+                base_commit, captured_operation, dropped_commits_json, inherited_drops_json,
+                status, created_at)
+               VALUES('a1','p','/store','b','A','R1','main','base','op','[]','[]','accepted',3),
+                     ('a2','p','/store','b','R1','R2','main','base','op','[]','[]','accepted',4),
+                     ('a3','p','/store','b','R2','R3','main','base','op','[]','[]','accepted',5),
+                     ('a4','p','/store','b','R2','R4','main','base','op','[]','[]','accepted',6);
+             INSERT INTO replay_comparisons
+               (project_id, store_path, bookmark, before_commit, after_commit, outcome, reason, observed_ms)
+               VALUES('p','/store','b','A','R1','unchanged',NULL,3),
+                     ('p','/store-alias','b','R1','R2','unchanged',NULL,4),
+                     ('p','/store','b','R2','R3','unreadable','unavailable',5),
+                     ('p','/store','other','R2','R4','unchanged',NULL,6);"
+        ).await.unwrap();
+
+        let exact = approval("A").await.unwrap();
+        assert_eq!(exact.version, 1);
+        assert_eq!(exact.verdict_uri, "cairn://p/proj/7/1/review/verdict");
+        assert_eq!(approval("R2").await.unwrap().commit, "A");
+        assert!(proven_unchanged_replay(&db, "p", "b", "R1", "R2")
+            .await
+            .unwrap());
+        assert!(!proven_unchanged_replay(&db, "p", "b", "A", "R3")
+            .await
+            .unwrap());
+        for head in ["B", "R3", "R4"] {
+            let refused = approval(head).await.unwrap_err();
+            assert!(refused.contains(&format!("approved `A`, not head `{head}`")));
+        }
+
+        db.execute_script(
+            "INSERT INTO artifacts(id, job_id, artifact_type, schema_version, data, version, output_name, created_at, updated_at, written_at_commit)
+               VALUES('v2','review','review-verdict',1,'{\"verdict\":\"changes_requested\",\"findings\":[{\"summary\":\"Fix it\",\"detail\":\"An open finding\"}]}',2,'verdict',2,2,'R2');
+             UPDATE artifacts SET written_by_job_id = 'review' WHERE id = 'v2';
+             UPDATE jobs SET rounds_stopped_at = 7 WHERE id = 'review';"
+        ).await.unwrap();
+        let refused = approval("R2").await.unwrap_err();
+        assert!(refused.contains("requested changes at `R2`"));
+        assert!(refused.contains("1 open findings"));
+        assert!(refused.contains("filer to grant another round"));
+    }
+}

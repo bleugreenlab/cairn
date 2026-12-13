@@ -239,27 +239,32 @@ pub async fn list_subscriptions_for_job(
     let job_id = job_id.to_string();
     db.read(|conn| {
         let job_id = job_id.clone();
-        Box::pin(async move {
-            let mut rows = conn
-                .query(
-                    "SELECT id, job_id, source_kind, source_ref, fact_kinds_json, state,
-                            mute_until_kind, mute_until_ref, created_by, created_at, updated_at,
-                            one_shot, match_phrase
-                     FROM wake_subscriptions
-                     WHERE job_id = ?1
-                     ORDER BY created_at ASC, id ASC",
-                    params![job_id.as_str()],
-                )
-                .await?;
-            let mut subscriptions = Vec::new();
-            while let Some(row) = rows.next().await? {
-                subscriptions.push(subscription_from_row(&row)?);
-            }
-            Ok(subscriptions)
-        })
+        Box::pin(async move { list_subscriptions_for_job_conn(conn, &job_id).await })
     })
     .await
     .map_err(|error| format!("Failed to list wake subscriptions: {error}"))
+}
+
+pub(super) async fn list_subscriptions_for_job_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    job_id: &str,
+) -> DbResult<Vec<WakeSubscription>> {
+    let mut rows = conn
+        .query(
+            "SELECT id, job_id, source_kind, source_ref, fact_kinds_json, state,
+                    mute_until_kind, mute_until_ref, created_by, created_at, updated_at,
+                    one_shot, match_phrase
+             FROM wake_subscriptions
+             WHERE job_id = ?1
+             ORDER BY created_at ASC, id ASC",
+            params![job_id],
+        )
+        .await?;
+    let mut subscriptions = Vec::new();
+    while let Some(row) = rows.next().await? {
+        subscriptions.push(subscription_from_row(&row)?);
+    }
+    Ok(subscriptions)
 }
 
 async fn exact_subscription(

@@ -5423,17 +5423,21 @@ mod tests {
         db.execute_script(format!(
             "UPDATE projects SET repo_path='{repo}' WHERE id='{project}';
              INSERT INTO jobs (id, parent_job_id, execution_id, issue_id, project_id, node_name, agent_config_id, status, created_at, updated_at, uri_segment)
-               VALUES ('explore-task-job','{builder}','thread-child-execution','thread-child-issue','{project}','Explore','explore','running',1,1,'explore');
+               VALUES
+               ('explore-task-job','{builder}','thread-child-execution','thread-child-issue','{project}','Review task','pr-review','running',1,1,'explore'),
+               ('recipe-review-job','{builder}','thread-child-execution','thread-child-issue','{project}','Review','pr-review','running',1,1,'review');
              INSERT INTO sessions(id, job_id, backend, status, sequence, created_at, updated_at) VALUES
                ('s-thread','{thread}','claude','open',1,1,1),
                ('s-task','{task}','claude','open',1,1,1),
                ('s-builder','{builder}','claude','open',1,1,1),
-               ('s-explore','explore-task-job','claude','open',1,1,1);
+               ('s-explore','explore-task-job','claude','open',1,1,1),
+               ('s-review','recipe-review-job','claude','open',1,1,1);
              INSERT INTO runs(id, project_id, job_id, issue_id, session_id, status, created_at, updated_at) VALUES
                ('r-thread','{project}','{thread}',NULL,'s-thread','running',1,1),
                ('r-task','{project}','{task}',NULL,'s-task','running',1,1),
                ('r-builder','{project}','{builder}','thread-child-issue','s-builder','running',1,1),
-               ('r-explore','{project}','explore-task-job','thread-child-issue','s-explore','running',1,1);",
+               ('r-explore','{project}','explore-task-job','thread-child-issue','s-explore','running',1,1),
+               ('r-review','{project}','recipe-review-job','thread-child-issue','s-review','running',1,1);",
             repo = project.path().display(),
             project = fixture.project_id,
             thread = fixture.session_job_id,
@@ -5453,7 +5457,7 @@ mod tests {
         let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/core/agents");
         let agents_dir = orch.config_dir.join("agents");
         std::fs::create_dir_all(&agents_dir).unwrap();
-        for id in ["explore", "build", "thread"] {
+        for id in ["pr-review", "build", "thread"] {
             std::fs::copy(
                 shipped.join(format!("{id}.md")),
                 agents_dir.join(format!("{id}.md")),
@@ -5462,45 +5466,68 @@ mod tests {
         }
 
         let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let prompt_for = |run_id: &str, session_id: &str, agent_id: &str| {
-            let agent = cairn_config::agents::get_agent(
-                &cairn_config::library::LibraryRoots::workspace(&orch.config_dir),
-                agent_id,
-            )
-            .unwrap()
-            .unwrap()
-            .agent_config(fixture.project_id);
-            TEST_SESSION_BACKEND.with(|slot| {
-                *slot.borrow_mut() = Some(Box::new(CapturingClaudeBackend {
-                    identity: Arc::new(std::sync::Mutex::new(None)),
-                    prompts: Some(prompts.clone()),
-                    messages: None,
-                }));
-            });
-            start_agent_session(
-                &orch,
-                run_id,
-                "hello",
-                SessionStart::New {
-                    session_id: session_id.to_string(),
-                },
-                Some(Model::new("opus")),
-                None,
-                Some(&agent),
-                None,
-                false,
-                false,
-                None,
-                None,
-                cairn_models::interface::session::InputAuthor::Operator,
-            )
-            .unwrap_or_else(|error| panic!("{run_id} reaches the capturing backend: {error}"));
-            prompts.lock().unwrap().pop().unwrap()
+        let prompt_for =
+            |run_id: &str,
+             session_id: &str,
+             agent_id: &str,
+             output: Option<&crate::models::OutputSchemaInfo>| {
+                let agent = cairn_config::agents::get_agent(
+                    &cairn_config::library::LibraryRoots::workspace(&orch.config_dir),
+                    agent_id,
+                )
+                .unwrap()
+                .unwrap()
+                .agent_config(fixture.project_id);
+                TEST_SESSION_BACKEND.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(CapturingClaudeBackend {
+                        identity: Arc::new(std::sync::Mutex::new(None)),
+                        prompts: Some(prompts.clone()),
+                        messages: None,
+                    }));
+                });
+                start_agent_session(
+                    &orch,
+                    run_id,
+                    "hello",
+                    SessionStart::New {
+                        session_id: session_id.to_string(),
+                    },
+                    Some(Model::new("opus")),
+                    None,
+                    Some(&agent),
+                    output,
+                    false,
+                    false,
+                    None,
+                    None,
+                    cairn_models::interface::session::InputAuthor::Operator,
+                )
+                .unwrap_or_else(|error| panic!("{run_id} reaches the capturing backend: {error}"));
+                prompts.lock().unwrap().pop().unwrap()
+            };
+        let thread = prompt_for("r-thread", "s-thread", "thread", None);
+        let builder = prompt_for("r-builder", "s-builder", "build", None);
+        let build_task = prompt_for("r-task", "s-task", "build", None);
+        let task_output = crate::models::OutputSchemaInfo {
+            schema: crate::models::OutputSchema::Preset("return".to_string()),
+            artifact_name: Some("result".to_string()),
+            confirm_policy: crate::models::ConfirmPolicy::Auto,
+            tool_name: None,
+            description: None,
         };
-        let thread = prompt_for("r-thread", "s-thread", "thread");
-        let builder = prompt_for("r-builder", "s-builder", "build");
-        let build_task = prompt_for("r-task", "s-task", "build");
-        let explore = prompt_for("r-explore", "s-explore", "explore");
+        let review_output = crate::models::OutputSchemaInfo {
+            schema: crate::models::OutputSchema::Preset(
+                crate::output_schemas::REVIEW_VERDICT_PRESET.to_string(),
+            ),
+            artifact_name: Some("verdict".to_string()),
+            ..task_output.clone()
+        };
+        let explore = prompt_for("r-explore", "s-explore", "pr-review", Some(&task_output));
+        let review = prompt_for("r-review", "s-review", "pr-review", Some(&review_output));
+        assert!(explore.contains("write it with the `write` verb to `cairn:~/result`"));
+        assert!(!explore.contains("write it with the `write` verb to `cairn:~/verdict`"));
+        assert!(review.contains("write it with the `write` verb to `cairn:~/verdict`"));
+        assert!(review.contains("changes_requested"));
 
         let has = |prompt: &str, section: &str| prompt.contains(&format!("\n## {section}\n"));
         for (label, prompt, threads, authoring) in [

@@ -837,8 +837,8 @@ pub struct ArtifactNodeConfig {
     /// is the legacy key, still accepted when deserializing old snapshots.
     #[serde(alias = "artifactType")]
     pub name: String,
-    /// Full JSON Schema for the artifact payload. `None` for a pure
-    /// literal-content node.
+    /// Inline JSON Schema for the artifact payload, or a preset name.
+    /// `None` for a pure literal-content node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<serde_json::Value>,
     /// How this artifact's confirm gate resolves when it is a producer's terminal

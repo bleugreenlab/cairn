@@ -1,0 +1,35 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict"],
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["approved", "changes_requested"],
+      "description": "Commit-bound review verdict: approved or changes_requested"
+    },
+    "findings": {
+      "type": "array",
+      "description": "Findings in priority order. Each needs summary and detail strings and can include a location string. Required and non-empty for changes_requested.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["summary", "detail"],
+        "properties": {
+          "summary": { "type": "string" },
+          "detail": { "type": "string" },
+          "location": { "type": "string" }
+        }
+      }
+    },
+    "notes": {
+      "type": "string",
+      "description": "Residual observations worth keeping"
+    }
+  },
+  "if": { "properties": { "verdict": { "const": "changes_requested" } } },
+  "then": {
+    "required": ["findings"],
+    "properties": { "findings": { "minItems": 1 } }
+  }
+}

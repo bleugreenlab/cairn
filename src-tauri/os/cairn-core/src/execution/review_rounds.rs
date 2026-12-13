@@ -42,8 +42,8 @@
 //! from inside the execution stops review again and the filer hears again.
 //! `jobs.rounds_granted` counts these requests.
 //!
-//! A node without a `rounds` bound is untouched, and so is a review that ends
-//! within its bound.
+//! Verdict producers count rounds even without a bound. Only bounded nodes
+//! stop or restart under the stopping rule.
 
 use crate::orchestrator::attention_push::Wake;
 use crate::storage::{DbResult, RowExt, TrackedConnection};
@@ -57,6 +57,8 @@ pub(crate) enum Rounds {
     Untouched,
     /// The message starts round `round` of the `of` the node may run.
     Started { round: i64, of: i64 },
+    /// The message starts a round on a verdict producer without a bound.
+    UnboundedStarted { round: i64 },
     /// The message joins a round an earlier message already asked for.
     Joined,
     /// Review has stopped after `rounds` rounds, so the message did not wake
@@ -77,6 +79,9 @@ impl Rounds {
             Rounds::Untouched | Rounds::Joined => None,
             Rounds::Started { round, of } => Some(format!(
                 "This starts review round {round} of {of} on this execution."
+            )),
+            Rounds::UnboundedStarted { round } => Some(format!(
+                "This starts review round {round} on this execution."
             )),
             Rounds::Stopped { rounds, now: true } => Some(format!(
                 "Review has stopped: the reviewer has run {rounds} rounds on this execution, \
@@ -118,10 +123,12 @@ struct Node {
     execution_id: Option<String>,
     /// The node's `rounds` bound, when it has one.
     bound: Option<i64>,
+    produces_verdict: bool,
     rounds_run: i64,
     rounds_allowed: Option<i64>,
     stopped: bool,
     has_run: bool,
+    anchored_round: Option<i64>,
 }
 
 async fn node(conn: &TrackedConnection, job_id: &str) -> DbResult<Option<Node>> {
@@ -129,7 +136,8 @@ async fn node(conn: &TrackedConnection, job_id: &str) -> DbResult<Option<Node>> 
         .query(
             "SELECT j.execution_id, j.recipe_node_id, e.snapshot, j.rounds_run, j.rounds_allowed,
                     j.rounds_stopped_at IS NOT NULL,
-                    EXISTS (SELECT 1 FROM turns t WHERE t.job_id = j.id)
+                    EXISTS (SELECT 1 FROM turns t WHERE t.job_id = j.id),
+                    j.review_anchor_round
                FROM jobs j LEFT JOIN executions e ON e.id = j.execution_id
               WHERE j.id = ?1",
             params![job_id],
@@ -140,15 +148,47 @@ async fn node(conn: &TrackedConnection, job_id: &str) -> DbResult<Option<Node>> 
     };
     let recipe_node_id = row.opt_text(1)?;
     let snapshot = row.opt_text(2)?;
+    let execution_id = row.opt_text(0)?;
+    let produces_verdict = match (
+        recipe_node_id.as_deref(),
+        execution_id.as_deref(),
+        snapshot.as_deref(),
+    ) {
+        (Some(node_id), Some(execution_id), Some(snapshot)) if snapshot.contains(VERDICT_TYPE) => {
+            verdict_output_conn(conn, node_id, execution_id)
+                .await?
+                .is_some()
+        }
+        _ => false,
+    };
     Ok(Some(Node {
-        execution_id: row.opt_text(0)?,
+        execution_id,
         bound: recipe_node_id
-            .zip(snapshot)
-            .and_then(|(node_id, snapshot)| node_bound(&snapshot, &node_id)),
+            .as_deref()
+            .zip(snapshot.as_deref())
+            .and_then(|(node_id, snapshot)| node_bound(snapshot, node_id)),
+        produces_verdict,
         rounds_run: row.opt_i64(3)?.unwrap_or(1),
         rounds_allowed: row.opt_i64(4)?,
         stopped: row.i64(5)? != 0,
         has_run: row.i64(6)? != 0,
+        anchored_round: row.opt_i64(7)?,
+    }))
+}
+
+pub(crate) use cairn_workflow::output_schemas::REVIEW_VERDICT_PRESET as VERDICT_TYPE;
+
+/// Use the same terminal contract that supplies the launch prompt and write schema.
+pub(crate) async fn verdict_output_conn(
+    conn: &TrackedConnection,
+    node_id: &str,
+    execution_id: &str,
+) -> DbResult<Option<String>> {
+    let contract =
+        super::jobs::find_downstream_artifact_schema_conn(conn, node_id, execution_id).await?;
+    Ok(contract.and_then(|contract| match contract.schema {
+        crate::models::OutputSchema::Preset(name) if name == VERDICT_TYPE => contract.artifact_name,
+        _ => None,
     }))
 }
 
@@ -192,12 +232,12 @@ pub(crate) async fn settle_conn(
     let same_execution =
         |a: &Node, b: &Node| a.execution_id.is_some() && a.execution_id == b.execution_id;
 
-    if let Some(bound) = recipient.bound {
+    if recipient.bound.is_some() || recipient.produces_verdict {
         let from_inside = sender
             .as_ref()
             .is_some_and(|sender| same_execution(sender, &recipient));
         return if from_inside {
-            ask_for_round(conn, recipient_job_id, &recipient, bound, planned).await
+            ask_for_round(conn, recipient_job_id, &recipient, planned).await
         } else if recipient.stopped && planned.wakes_idle() {
             grant_round(conn, recipient_job_id, &recipient).await
         } else {
@@ -226,12 +266,14 @@ async fn ask_for_round(
     conn: &TrackedConnection,
     job_id: &str,
     node: &Node,
-    bound: i64,
     planned: Wake,
 ) -> DbResult<Rounds> {
     // A message that wakes nothing asks for nothing, and one sent before the
     // node's first turn is read in round 1.
-    if !planned.wakes_idle() || !node.has_run {
+    if !planned.wakes_idle()
+        || !node.has_run
+        || (node.produces_verdict && node.anchored_round.is_none())
+    {
         return Ok(Rounds::Untouched);
     }
     if node.stopped {
@@ -240,19 +282,30 @@ async fn ask_for_round(
             now: false,
         });
     }
-    if round_already_asked(conn, job_id).await? {
+    let pending_round = if node.produces_verdict {
+        // Direct system notices can wake a turn without asking for a round.
+        // Only a request not yet anchored makes later messages join it.
+        node.anchored_round
+            .is_some_and(|round| round < node.rounds_run)
+    } else {
+        round_already_asked(conn, job_id).await?
+    };
+    if pending_round {
         return Ok(Rounds::Joined);
     }
-    let allowed = node.rounds_allowed.unwrap_or(bound);
+    let allowed = node.bound.map(|bound| node.rounds_allowed.unwrap_or(bound));
     let now = chrono::Utc::now().timestamp();
-    if node.rounds_run < allowed {
+    if allowed.is_none_or(|allowed| node.rounds_run < allowed) {
         let round = node.rounds_run + 1;
         conn.execute(
             "UPDATE jobs SET rounds_run = ?1, updated_at = ?2 WHERE id = ?3",
             params![round, now, job_id],
         )
         .await?;
-        return Ok(Rounds::Started { round, of: allowed });
+        return Ok(match allowed {
+            Some(of) => Rounds::Started { round, of },
+            None => Rounds::UnboundedStarted { round },
+        });
     }
     conn.execute(
         "UPDATE jobs SET rounds_run = ?1, rounds_stopped_at = ?2, updated_at = ?2 WHERE id = ?3",
