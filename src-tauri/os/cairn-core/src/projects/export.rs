@@ -2287,7 +2287,15 @@ mod tests {
                       ('theirs', 'project-other', 'b', 's', 'm', '[]', 1);
              INSERT INTO token_forecast_labels(issue_id, answerer_version, question_version, status, source, labeled_at)
                VALUES ('issue-delete', 'a', 'q', 'labelled', 'filing', 1),
-                      ('issue-other', 'a', 'q', 'labelled', 'filing', 1);",
+                      ('issue-other', 'a', 'q', 'labelled', 'filing', 1);
+             INSERT INTO metrics (id, project_id, name, owner_name, source_kind, created_by,
+                 created_at_ms, updated_at_ms, alert_coverage_started_at_ms)
+               VALUES (101, 'project-delete', 'pulse', 'owner', 'push', 'agent', 1000, 1000, 2000),
+                      (102, 'project-other', 'pulse', 'owner', 'push', 'agent', 1000, 1000, 3000);
+             INSERT INTO metric_alert_events (id, metric_id, transition, reading_id,
+                 reading_at_ms, recorded_at_ms, generation, alert_op, alert_threshold, alert_consecutive)
+               VALUES (1, 101, 'onset', 11, 3000, 4000, 1, '>', 5.0, 1),
+                      (2, 102, 'onset', 12, 3000, 4000, 1, '>', 5.0, 1);",
         )
         .await
         .unwrap();
@@ -2307,6 +2315,11 @@ mod tests {
         assert_eq!(ids("run_batch_requests", "request_id"), [json!("ours")]);
         assert_eq!(ids("write_check_waves", "id"), [json!("ours")]);
         assert_eq!(ids("branch_conflict_episodes", "id"), [json!("ours")]);
+        assert_eq!(
+            ids("metrics", "alert_coverage_started_at_ms"),
+            [json!(2000)]
+        );
+        assert_eq!(ids("metric_alert_events", "reading_id"), [json!(11)]);
         assert_eq!(
             ids("token_forecast_labels", "issue_id"),
             [json!("issue-delete")]

@@ -148,6 +148,13 @@ async fn every_selection_and_delete_seeks() {
     assert_seeks(&db, METRIC_READING_WALK, 2, "idx_metric_readings_at").await;
     assert_seeks(
         &db,
+        METRIC_ALERT_EVENT_WALK,
+        2,
+        "idx_metric_alert_events_recorded",
+    )
+    .await;
+    assert_seeks(
+        &db,
         OBJECT_GRANT_EVENT_WALK,
         2,
         "idx_object_grant_events_occurred",
@@ -3229,6 +3236,20 @@ async fn seed_past_age(db: &LocalDb, eviction: Eviction) {
             .await
             .unwrap();
         }
+        Eviction::OldMetricAlertEvents => {
+            seed_owners(db).await;
+            let cutoff = metric_history_cutoff_ms(NOW);
+            let older = cutoff - 1;
+            db.execute_script(format!(
+                "INSERT INTO metrics (id,project_id,name,owner_name,source_kind,created_by,created_at_ms,updated_at_ms)
+                     VALUES (1,'p','old.metric','gone','push','user',{older},{older});
+                 INSERT INTO metric_alert_events (id,metric_id,transition,reading_id,reading_at_ms,recorded_at_ms,generation,alert_op,alert_threshold,alert_consecutive)
+                     VALUES (1,1,'onset',10,{older},{older},1,'>',1,1),
+                            (2,1,'recovery',11,{older},{cutoff},1,'>',1,1);"
+            ))
+            .await
+            .unwrap();
+        }
         Eviction::ObjectGrantEvents => insert_grant_events(db, "old", 1, NOW - 15 * DAY_S).await,
         Eviction::SearchReads => insert_search_reads(db, 1, days(31)).await,
         Eviction::OutboundCalls => {
@@ -3332,6 +3353,13 @@ async fn every_eviction_removes_rows_past_its_age() {
         let (_temp, db) = private_db().await;
         seed_past_age(&db, eviction).await;
         let report = run(&db, UNBOUNDED, &[eviction]).await;
+        if eviction == Eviction::OldMetricAlertEvents {
+            let kept = db
+                .query_all("SELECT id FROM metric_alert_events", (), |row| row.i64(0))
+                .await
+                .unwrap();
+            assert_eq!(kept, [2], "keep a transition exactly at the cutoff");
+        }
         let rule = &report.rules[0];
         if rule.error.is_some() || rule.rows == 0 {
             paper.push(format!("{}: {report}", eviction.name()));

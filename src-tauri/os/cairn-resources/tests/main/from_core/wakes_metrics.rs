@@ -189,6 +189,123 @@ async fn an_sql_metric_is_checked_when_defined_and_read_as_its_owner_on_schedule
     assert_eq!(item["latestAttempt"]["status"], "failed");
 }
 
+#[tokio::test]
+async fn metric_projection_bounds_trends_and_seeks_past_reading_ties() {
+    let (orch, db) = fixture("metrics-projection.db").await;
+    let request = thread_read_request("run-exec");
+    let owner = Actor::Thread {
+        id: "t-exec".into(),
+        name: "execution".into(),
+    };
+    for name in ["alpha", "beta", "empty"] {
+        define_metric(
+            &orch,
+            &request,
+            "p",
+            &owner,
+            sql_definition(name, "SELECT 1"),
+            false,
+        )
+        .await
+        .unwrap();
+    }
+    db.execute_script(
+        "WITH RECURSIVE samples(i) AS (
+            SELECT 1 UNION ALL SELECT i + 1 FROM samples WHERE i < 25
+         )
+         INSERT INTO metric_readings(metric_id, generation, status, at_ms, recorded_at_ms, value, n, error)
+         SELECT id, generation, CASE WHEN i = 25 THEN 'failed' ELSE 'ok' END,
+                1234, 1234, CASE WHEN i < 25 THEN i END,
+                CASE WHEN i = 24 THEN 0 END, CASE WHEN i = 25 THEN 'bad read' END
+         FROM metrics CROSS JOIN samples WHERE name = 'alpha';
+         INSERT INTO metric_readings(metric_id, generation, status, at_ms, recorded_at_ms, value)
+         SELECT id, generation, 'ok', 1234, 1234, 100 FROM metrics WHERE name = 'beta';",
+    ).await.unwrap();
+
+    async fn read(orch: &Orchestrator, suffix: &str) -> serde_json::Value {
+        let raw = orch
+            .resources()
+            .read_resource(
+                orch,
+                &thread_read_request("run-exec"),
+                &format!("cairn://p/p/metrics{suffix}"),
+            )
+            .await;
+        serde_json::from_str(
+            raw.lines()
+                .find(|line| line.starts_with('{'))
+                .unwrap_or(&raw),
+        )
+        .unwrap_or_else(|error| panic!("{error}: {raw}"))
+    }
+
+    let default = read(&orch, "?format=json").await;
+    assert!(default["metrics"][0].get("trend").is_none());
+
+    let page = read(&orch, "?format=json&limit=2&trend=true").await;
+    assert_eq!(page["after"], "beta");
+    let alpha = &page["metrics"][0];
+    let trend = alpha["trend"].as_array().unwrap();
+    assert_eq!(alpha["ownerUri"], "cairn://p/p/execution");
+    assert_eq!(trend.len(), 24);
+    assert_eq!(trend[0]["status"], "failed");
+    assert_eq!(trend[1]["n"], 0);
+    assert_eq!(trend[23]["value"], 2.0);
+    let beta = page["metrics"][1]["trend"].as_array().unwrap();
+    assert_eq!(beta.len(), 1);
+    assert_eq!(beta[0]["value"], 100.0);
+
+    let next = read(&orch, "?format=json&limit=2&after=beta&trend=true").await;
+    assert!(next["after"].is_null());
+    assert_eq!(next["metrics"][0]["trend"], serde_json::json!([]));
+
+    let range =
+        "/alpha?format=json&since=1970-01-01T00:00:01.234Z&until=1970-01-01T00:00:01.235Z&limit=2";
+    let latest = read(&orch, range).await;
+    let cursor = latest["cursor"].as_str().unwrap();
+    let older = read(&orch, &format!("{range}&cursor={cursor}")).await;
+    assert_eq!(older["readings"][0]["value"], 23.0);
+    assert_eq!(older["readings"][1]["value"], 22.0);
+
+    // Retired metrics still expose their recorded events, without inventing a
+    // current rule. Ties are resolved by event ID, independent of chart range.
+    db.execute_script(
+        "UPDATE metrics SET status = 'retired', retired_at_ms = 9999 WHERE name = 'beta';
+         WITH RECURSIVE events(i) AS (
+            SELECT 1 UNION ALL SELECT i + 1 FROM events WHERE i < 51
+         )
+         INSERT INTO metric_alert_events(metric_id, transition, reading_id, reading_at_ms,
+             recorded_at_ms, generation, alert_op, alert_threshold, alert_consecutive)
+         SELECT id, 'onset', i, 1234, created_at_ms + 1, generation, '>', 100, 2
+         FROM metrics CROSS JOIN events WHERE name = 'beta';",
+    )
+    .await
+    .unwrap();
+    let item = read(
+        &orch,
+        "/beta?format=json&alerts=true&since=2099-01-01T00:00:00Z",
+    )
+    .await;
+    assert_eq!(item["status"], "retired");
+    assert!(item["alert"].is_null());
+    assert_eq!(item["readings"], serde_json::json!([]));
+    assert!(item["alerts"]["coverageStartedAtMs"].is_number());
+    let events = item["alerts"]["events"].as_array().unwrap();
+    assert_eq!(events.len(), 50);
+    assert_eq!(events[0]["readingId"], 51);
+    assert_eq!(events[0]["transition"], "onset");
+    assert_eq!(events[0]["rule"]["threshold"], 100.0);
+    let cursor = item["alerts"]["cursor"].as_str().unwrap();
+    let next = read(
+        &orch,
+        &format!("/beta?format=json&alerts=true&alert_cursor={cursor}"),
+    )
+    .await;
+    assert_eq!(next["alerts"]["events"].as_array().unwrap().len(), 1);
+    assert_eq!(next["alerts"]["events"][0]["readingId"], 1);
+    assert!(next["alerts"]["cursor"].is_null());
+}
+
 /// A thread's service pushes as its owning thread by stable id: after the
 /// owner is renamed and another thread takes its old name, the service can
 /// push only to its own thread's metric, never to the new namesake's.
@@ -557,6 +674,20 @@ mod pending_validation {
             "{refusal}"
         );
         insert_pending(&db, "later.count", sql).await;
+        async fn projection(orch: &Orchestrator) -> serde_json::Value {
+            let raw = read(
+                orch,
+                "cairn://p/p/metrics/later.count?format=json&predictions=true",
+            )
+            .await;
+            serde_json::from_str(
+                raw.lines()
+                    .find(|line| line.starts_with('{'))
+                    .unwrap_or(&raw),
+            )
+            .unwrap_or_else(|error| panic!("{error}: {raw}"))
+        }
+
         let edits = criteria::payload::parse_success(&serde_json::json!([
             {"metric":"later.count","comparison":">=","threshold":1,"within":"14d","starts":"merge"}
         ]))
@@ -568,6 +699,18 @@ mod pending_validation {
             validation(&db, "later.count").await,
             ("pending".into(), None)
         );
+        let pending = projection(&orch).await;
+        assert_eq!(pending["validation"], "pending");
+        assert_eq!(pending["validationIssue"], "cairn://p/p/7");
+        assert_eq!(pending["predictions"]["items"].as_array().unwrap().len(), 1);
+        let prediction = &pending["predictions"]["items"][0];
+        assert_eq!(prediction["issueUri"], "cairn://p/p/7");
+        assert_eq!(prediction["issueTitle"], "Adds later");
+        assert_eq!(prediction["state"], "pending_baseline");
+        assert_eq!(prediction["spec"]["starts"], "merge");
+        assert!(prediction["startAtMs"].is_null());
+        assert!(prediction["freeze"].is_null());
+
         assert!(admit(&db, now_ms()).await.unwrap().started.is_empty());
         assert!(readings(&db).await.is_empty());
         for uri in ["cairn://p/p/metrics", "cairn://p/p/metrics/later.count"] {
@@ -627,6 +770,14 @@ mod pending_validation {
         assert_eq!(db.query_opt_i64(
             "SELECT COUNT(*) FROM issue_criteria WHERE state = 'judging' AND baseline_value = 3", (),
         ).await.unwrap(), Some(1));
+        let observed = projection(&orch).await;
+        let prediction = &observed["predictions"]["items"][0];
+        assert_eq!(prediction["state"], "judging");
+        assert_eq!(prediction["freeze"]["startKind"], "merge");
+        assert!(prediction["startAtMs"].is_number());
+        assert_eq!(prediction["startAtMs"], prediction["freeze"]["frozenAtMs"]);
+        assert_eq!(prediction["baseline"]["value"], 3.0);
+        assert!(prediction["judgedValue"].is_null());
         assert!(owner_messages(&db).await.is_empty());
     }
 

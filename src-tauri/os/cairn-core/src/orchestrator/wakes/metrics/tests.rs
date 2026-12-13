@@ -232,6 +232,11 @@ async fn the_alert_fires_once_recovers_once_and_never_repeats() {
     let recovery = "execution.queue-wait-p95 recovered: 540 seconds, no longer above 600 seconds. cairn://p/p/metrics/execution.queue-wait-p95";
     let messages = alert_messages(&db).await;
     assert_eq!(messages.len(), 6);
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM metric_alert_events").await,
+        2,
+        "the ledger records transitions, not deliveries"
+    );
     for (_, wake, content) in &messages[3..] {
         assert_eq!((wake.as_str(), content.as_str()), ("passive", recovery));
     }

@@ -154,21 +154,18 @@ pub struct AlertState {
     pub evidence_at_ms: Option<i64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Transition {
-    /// The rule started holding: one waking message per recipient.
-    Onset,
-    /// It stopped holding: one passive line per recipient.
-    Recovery,
-}
+text_enum!(Transition { Onset => "onset", Recovery => "recovery" });
 
-impl Transition {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Onset => "onset",
-            Self::Recovery => "recovery",
-        }
-    }
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlertEvent {
+    pub id: i64,
+    pub metric_id: i64,
+    pub transition: Transition,
+    pub reading_id: i64,
+    pub reading_at_ms: i64,
+    pub recorded_at_ms: i64,
+    pub generation: i64,
+    pub rule: AlertRule,
 }
 
 /// What one successful reading does to an alert, and the transition it
@@ -249,9 +246,20 @@ pub struct Metric {
     pub lease_until_ms: Option<i64>,
     pub alert: Option<AlertRule>,
     pub alert_state: AlertState,
+    alert_coverage_started_at_ms: Option<i64>,
 }
 
 impl Metric {
+    /// Earliest transition record time covered by the retained ledger.
+    /// A metric may already be firing at this boundary.
+    pub fn alert_coverage_start_ms(&self, now_ms: i64) -> i64 {
+        self.alert_coverage_started_at_ms
+            .unwrap_or(self.created_at_ms)
+            .max(super::retention::metric_history_cutoff_ms(
+                now_ms.div_euclid(1_000),
+            ))
+    }
+
     /// How far behind its due time an SQL metric is at `now_ms`, if it is.
     pub fn overdue_ms(&self, now_ms: i64) -> Option<i64> {
         if self.status != MetricStatus::Active || self.current_attempt_id.is_some() {
@@ -277,7 +285,7 @@ pub const METRIC_COLUMNS: &str = "id, project_id, name, owner_thread_id, owner_n
      unavailable_since_ms, generation, created_by, created_at_ms, updated_at_ms, retired_at_ms, \
      scheduled_due_at_ms, next_due_at_ms, last_started_at_ms, current_attempt_id, lease_until_ms, \
      alert_op, alert_threshold, alert_consecutive, alert_recipients, alert_streak, alerting, \
-     alert_evidence_at_ms";
+     alert_evidence_at_ms, alert_coverage_started_at_ms";
 
 pub fn metric_from_row(row: &Row) -> DbResult<Metric> {
     let alert = match row.opt_text(25)? {
@@ -286,11 +294,7 @@ pub fn metric_from_row(row: &Row) -> DbResult<Metric> {
             op: AlertOp::parse(&op)?,
             threshold: row.f64(26)?,
             consecutive: row.i64(27)?,
-            recipients: row
-                .opt_text(28)?
-                .map(|json| serde_json::from_str::<Vec<String>>(&json))
-                .transpose()
-                .map_err(|error| DbError::Row(format!("metric alert_recipients: {error}")))?,
+            recipients: parse_recipients(row, 28)?,
         }),
     };
     Ok(Metric {
@@ -325,6 +329,7 @@ pub fn metric_from_row(row: &Row) -> DbResult<Metric> {
             alerting: row.i64(30)? != 0,
             evidence_at_ms: row.opt_i64(31)?,
         },
+        alert_coverage_started_at_ms: row.opt_i64(32)?,
     })
 }
 
@@ -453,6 +458,13 @@ pub struct NewMetric {
     pub validation: Validation,
     pub alert: Option<AlertRule>,
     pub created_by: String,
+}
+
+fn parse_recipients(row: &Row, column: usize) -> DbResult<Option<Vec<String>>> {
+    row.opt_text(column)?
+        .map(|json| serde_json::from_str(&json))
+        .transpose()
+        .map_err(|error| DbError::Row(format!("metric alert_recipients: {error}")))
 }
 
 fn recipients_json(alert: Option<&AlertRule>) -> Option<String> {
@@ -933,6 +945,26 @@ async fn apply_evidence_conn(
         .await?;
         metric.alert_state = state;
     }
+    if let Some(transition) = transition {
+        conn.execute(
+            "INSERT INTO metric_alert_events (metric_id, transition, reading_id, reading_at_ms, \
+             recorded_at_ms, generation, alert_op, alert_threshold, alert_consecutive, alert_recipients) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                metric.id,
+                transition.as_str(),
+                reading.id,
+                reading.at_ms,
+                reading.completed_at_ms.unwrap_or(reading.recorded_at_ms),
+                reading.generation,
+                rule.op.as_str(),
+                rule.threshold,
+                rule.consecutive,
+                recipients_json(Some(rule)),
+            ],
+        )
+        .await?;
+    }
     Ok(transition)
 }
 
@@ -1176,6 +1208,35 @@ pub async fn latest_conn(
     .await
 }
 
+/// Recent attempts for one collection page. Each branch seeks into the
+/// metric/observed-time index and stops at its own limit.
+pub async fn recent_for_metrics_conn(
+    conn: &TrackedConnection,
+    ids: &[i64],
+) -> DbResult<Vec<Reading>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let selects = ids
+        .iter()
+        .map(|_| {
+            format!(
+                "SELECT * FROM (SELECT {READING_COLUMNS} FROM metric_readings {LATEST_READING_TREND})"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    all(
+        conn,
+        &format!("{selects} ORDER BY metric_id, at_ms DESC, id DESC"),
+        ids.iter().copied().map(Value::from).collect(),
+        reading_from_row,
+    )
+    .await
+}
+
+const LATEST_READING_TREND: &str = "WHERE metric_id = ? ORDER BY at_ms DESC, id DESC LIMIT 24";
+
 /// One page of a metric's history, newest first. `until` is exclusive and
 /// `since` inclusive (observed time); `before` is the keyset cursor, the
 /// `(at_ms, id)` of the last row the previous page showed. The cursor is a
@@ -1188,6 +1249,17 @@ pub struct HistoryPage {
     pub limit: i64,
 }
 
+impl HistoryPage {
+    fn upper_bound(&self) -> Option<(i64, i64)> {
+        Some(match (self.before, self.until_ms) {
+            (Some((at, id)), Some(until)) if at < until => (at, id),
+            (Some(_), Some(until)) | (None, Some(until)) => (until.checked_sub(1)?, i64::MAX),
+            (Some((at, id)), None) => (at, id),
+            (None, None) => (i64::MAX, i64::MAX),
+        })
+    }
+}
+
 pub const HISTORY: &str = "WHERE metric_id = ?1 AND at_ms >= ?2 AND at_ms <= ?3 \
      AND NOT (at_ms = ?3 AND id >= ?4) ORDER BY at_ms DESC, id DESC LIMIT ?5";
 
@@ -1196,12 +1268,8 @@ pub async fn history_conn(
     metric_id: i64,
     page: &HistoryPage,
 ) -> DbResult<Vec<Reading>> {
-    // `until` is exclusive: the last instant shown is one millisecond before.
-    let (upper, upper_id) = match (page.before, page.until_ms) {
-        (Some((at, id)), Some(until)) if at < until => (at, id),
-        (Some(_), Some(until)) | (None, Some(until)) => (until - 1, i64::MAX),
-        (Some((at, id)), None) => (at, id),
-        (None, None) => (i64::MAX, i64::MAX),
+    let Some((upper, upper_id)) = page.upper_bound() else {
+        return Ok(Vec::new());
     };
     all(
         conn,
@@ -1214,6 +1282,53 @@ pub async fn history_conn(
             page.limit.into(),
         ],
         reading_from_row,
+    )
+    .await
+}
+
+/// Retained transitions for a previously authorized metric, newest first.
+/// The range and keyset cursor are over transition record time, not the
+/// triggering reading's observed time.
+pub async fn alert_history_conn(
+    conn: &TrackedConnection,
+    metric_id: i64,
+    page: &HistoryPage,
+) -> DbResult<Vec<AlertEvent>> {
+    let Some((upper, upper_id)) = page.upper_bound() else {
+        return Ok(Vec::new());
+    };
+    all(
+        conn,
+        "SELECT id, metric_id, transition, reading_id, reading_at_ms, recorded_at_ms, \
+         generation, alert_op, alert_threshold, alert_consecutive, alert_recipients \
+         FROM metric_alert_events WHERE metric_id = ?1 \
+         AND recorded_at_ms >= ?2 AND recorded_at_ms <= ?3 \
+         AND NOT (recorded_at_ms = ?3 AND id >= ?4) \
+         ORDER BY recorded_at_ms DESC, id DESC LIMIT ?5",
+        vec![
+            metric_id.into(),
+            page.since_ms.unwrap_or(i64::MIN).into(),
+            upper.into(),
+            upper_id.into(),
+            page.limit.clamp(0, 201).into(),
+        ],
+        |row| {
+            Ok(AlertEvent {
+                id: row.i64(0)?,
+                metric_id: row.i64(1)?,
+                transition: Transition::parse(&row.text(2)?)?,
+                reading_id: row.i64(3)?,
+                reading_at_ms: row.i64(4)?,
+                recorded_at_ms: row.i64(5)?,
+                generation: row.i64(6)?,
+                rule: AlertRule {
+                    op: AlertOp::parse(&row.text(7)?)?,
+                    threshold: row.f64(8)?,
+                    consecutive: row.i64(9)?,
+                    recipients: parse_recipients(row, 10)?,
+                },
+            })
+        },
     )
     .await
 }

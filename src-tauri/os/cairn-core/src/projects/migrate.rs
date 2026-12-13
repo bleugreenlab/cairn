@@ -200,6 +200,7 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     // After threads: a metric names its owner thread (SET NULL on delete).
     spec("metrics", "project_id = ?1"),
     spec("metric_readings", "metric_id IN (SELECT id FROM metrics WHERE project_id = ?1)"),
+    spec("metric_alert_events", "metric_id IN (SELECT id FROM metrics WHERE project_id = ?1)"),
     spec("upstream_contributions", "project_id = ?1"),
     spec(
         "upstream_contribution_acts",

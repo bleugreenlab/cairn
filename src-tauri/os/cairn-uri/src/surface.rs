@@ -27,6 +27,15 @@ pub enum Surface {
     ProjectIssues {
         project: String,
     },
+    /// The project's metrics catalog.
+    ProjectMetrics {
+        project: String,
+    },
+    /// The readings, alerts, and predictions for a project metric.
+    ProjectMetric {
+        project: String,
+        name: String,
+    },
     /// The project's thread list.
     ProjectThreads {
         project: String,
@@ -293,6 +302,13 @@ impl CairnResource {
             | Self::ProjectIssues { project } => Surface::ProjectIssues {
                 project: project.clone(),
             },
+            Self::ProjectMetrics { project } => Surface::ProjectMetrics {
+                project: project.clone(),
+            },
+            Self::ProjectMetric { project, name } => Surface::ProjectMetric {
+                project: project.clone(),
+                name: name.clone(),
+            },
             Self::ProjectThreads { project } => Surface::ProjectThreads {
                 project: project.clone(),
             },
@@ -353,8 +369,6 @@ impl CairnResource {
             | Self::ProjectVcsBlame { .. }
             | Self::ProjectBrowserNetworkRequest { .. }
             | Self::ProjectPreviews { .. }
-            | Self::ProjectMetrics { .. }
-            | Self::ProjectMetric { .. }
             | Self::ProjectSymbols { .. }
             | Self::ProjectSearch { .. }
             | Self::ProjectReferences { .. }

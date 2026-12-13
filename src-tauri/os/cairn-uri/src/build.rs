@@ -401,7 +401,11 @@ pub fn build_project_metrics_uri(project: &str) -> String {
 }
 
 pub fn build_project_metric_uri(project: &str, name: &str) -> String {
-    format!("{}/{name}", build_project_metrics_uri(project))
+    format!(
+        "{}/{}",
+        build_project_metrics_uri(project),
+        encode_path_segment(name)
+    )
 }
 
 pub fn build_issue_executions_uri(project: &str, number: i32) -> String {

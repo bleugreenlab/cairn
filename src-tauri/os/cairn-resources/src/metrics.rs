@@ -7,11 +7,14 @@
 use cairn_common::query::QueryParam;
 use cairn_core::internal::clock::stamp;
 use cairn_core::internal::orchestrator::wakes::metrics::{
-    self as metrics, describe_cadence, format_value, metric_uri, ListFilter, MetricView,
+    self as metrics, describe_cadence, format_value, metric_uri, DetailPage, ListFilter,
+    MetricDetail, MetricView,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_db::storage::criteria::MetricCriterion;
 use cairn_db::storage::metrics::{
-    HistoryPage, Metric, MetricStatus, Reading, ReadingStatus, SourceKind, Validation,
+    AlertEvent, AlertRule, HistoryPage, Metric, MetricStatus, Reading, ReadingStatus, SourceKind,
+    Validation,
 };
 use serde_json::{json, Value};
 use std::fmt::Write as _;
@@ -20,6 +23,7 @@ const LIST_DEFAULT: i64 = 50;
 const LIST_MAX: i64 = 200;
 const HISTORY_DEFAULT: i64 = 50;
 const HISTORY_MAX: i64 = 1_000;
+const LEDGER_PAGE_SIZE: usize = 50;
 
 fn refuse_unknown(params: &[QueryParam], known: &[&str], what: &str) -> Result<(), String> {
     match params
@@ -49,6 +53,15 @@ fn wants_json(params: &[QueryParam]) -> Result<bool, String> {
         Some(other) => Err(format!(
             "Unsupported format `{other}`: expected format=json, or omit format for Markdown"
         )),
+    }
+}
+
+fn json_opt_in(params: &[QueryParam], key: &str, json: bool) -> Result<bool, String> {
+    match value_of(params, key) {
+        None | Some("false") => Ok(false),
+        Some("" | "true") if json => Ok(true),
+        Some("" | "true") => Err(format!("{key} requires format=json")),
+        Some(_) => Err(format!("{key} expects true or false")),
     }
 }
 
@@ -201,6 +214,81 @@ fn reading_json(reading: &Reading) -> Value {
     })
 }
 
+fn rule_json(rule: &AlertRule) -> Value {
+    json!({
+        "comparison": rule.op.as_str(),
+        "threshold": rule.threshold,
+        "consecutive": rule.consecutive,
+        "recipientThreadIds": rule.recipients,
+    })
+}
+
+fn alert_event_json(event: &AlertEvent) -> Value {
+    json!({
+        "id": event.id,
+        "transition": event.transition.as_str(),
+        "readingId": event.reading_id,
+        "readingAtMs": event.reading_at_ms,
+        "recordedAtMs": event.recorded_at_ms,
+        "generation": event.generation,
+        "rule": rule_json(&event.rule),
+    })
+}
+
+fn prediction_json(project: &str, item: &MetricCriterion) -> Result<Value, String> {
+    let criterion = &item.criterion;
+    let issue_number = i32::try_from(item.issue_number)
+        .ok()
+        .filter(|number| *number > 0)
+        .ok_or_else(|| format!("prediction {} has an invalid issue number", criterion.id))?;
+    let spec = criterion.spec;
+    Ok(json!({
+        "id": criterion.id,
+        "issueNumber": item.issue_number,
+        "issueTitle": item.issue_title,
+        "issueUri": cairn_uri::build_issue_uri(project, issue_number),
+        "createdAtMs": criterion.created_at_ms,
+        "spec": {
+            "comparison": spec.comparison.as_str(),
+            "threshold": spec.threshold,
+            "withinSeconds": spec.within_seconds,
+            "starts": spec.starts.as_str(),
+            "minN": spec.min_n,
+            "confidence": spec.confidence,
+        },
+        "filed": {
+            "comparison": criterion.first_comparison.as_str(),
+            "threshold": criterion.first_threshold,
+            "withinSeconds": criterion.first_within_seconds,
+        },
+        "movedSinceFiling": criterion.moved_since_filing(),
+        "freeze": criterion.freeze.as_ref().map(|freeze| json!({
+            "frozenAtMs": freeze.frozen_at_ms,
+            "mergeCommit": freeze.merge_commit,
+            "baseCommit": freeze.base_commit,
+            "liveAtRaw": freeze.live_at_raw,
+            "startKind": freeze.start_kind.map(|kind| kind.as_str()),
+        })),
+        "startAtMs": criterion.start_at_ms,
+        "deadlineAtMs": criterion.deadline_at_ms,
+        "metricGeneration": criterion.metric_generation,
+        "state": criterion.state.as_str(),
+        "reason": criterion.reason,
+        "baseline": criterion.baseline.as_ref().map(|baseline| json!({
+            "fromMs": baseline.from_ms,
+            "toMs": baseline.to_ms,
+            "value": baseline.value,
+            "readings": baseline.readings,
+            "failed": baseline.failed,
+            "atMs": baseline.at_ms,
+        })),
+        "judgedValue": criterion.judged_value,
+        "judgedReadings": criterion.judged_readings,
+        "judgedFailed": criterion.judged_failed,
+        "verdictAtMs": criterion.verdict_at_ms,
+    }))
+}
+
 fn metric_json(project: &str, view: &MetricView, now: i64) -> Value {
     let metric = &view.metric;
     json!({
@@ -208,6 +296,7 @@ fn metric_json(project: &str, view: &MetricView, now: i64) -> Value {
         "id": metric.id,
         "name": metric.name,
         "owner": view.owner_name,
+        "ownerUri": view.owner_uri,
         "ownerThreadId": metric.owner_thread_id,
         "status": metric.status.as_str(),
         "unavailableSinceMs": metric.unavailable_since_ms,
@@ -228,12 +317,7 @@ fn metric_json(project: &str, view: &MetricView, now: i64) -> Value {
         "lastStartedAtMs": metric.last_started_at_ms,
         "overdueMs": metric.overdue_ms(now),
         "late": metric.is_late(now),
-        "alert": metric.alert.as_ref().map(|rule| json!({
-            "comparison": rule.op.as_str(),
-            "threshold": rule.threshold,
-            "consecutive": rule.consecutive,
-            "recipientThreadIds": rule.recipients,
-        })),
+        "alert": metric.alert.as_ref().map(rule_json),
         "alerting": metric.alert_state.alerting,
         "streak": metric.alert_state.streak,
         "alertEvidenceAtMs": metric.alert_state.evidence_at_ms,
@@ -250,13 +334,15 @@ async fn read_list(
     what: &str,
 ) -> Result<String, String> {
     let known: &[&str] = if owner.is_some() {
-        &["alerting", "after", "limit", "format"]
+        &["alerting", "after", "limit", "format", "trend"]
     } else {
-        &["owner", "alerting", "after", "limit", "format"]
+        &["owner", "alerting", "after", "limit", "format", "trend"]
     };
     refuse_unknown(params, known, what)?;
     let json = wants_json(params)?;
+    let trend = json_opt_in(params, "trend", json)?;
     let filter = ListFilter {
+        trend,
         owner: owner.or_else(|| value_of(params, "owner").map(str::to_string)),
         alerting: value_of(params, "alerting").is_some_and(|value| value != "false"),
         after: value_of(params, "after").map(str::to_string),
@@ -269,7 +355,13 @@ async fn read_list(
         .flatten();
     if json {
         return Ok(json!({
-            "metrics": views.iter().map(|view| metric_json(project, view, now)).collect::<Vec<_>>(),
+            "metrics": views.iter().map(|view| {
+                let mut row = metric_json(project, view, now);
+                if trend {
+                    row["trend"] = view.trend.iter().map(reading_json).collect::<Vec<_>>().into();
+                }
+                row
+            }).collect::<Vec<_>>(),
             "after": next,
         })
         .to_string());
@@ -339,19 +431,53 @@ pub(crate) fn read_node_metrics(project: &str) -> String {
     )
 }
 
-fn history_page(params: &[QueryParam]) -> Result<HistoryPage, String> {
-    let before = match value_of(params, "cursor") {
-        None => None,
-        Some(raw) => {
-            let (at, id) = raw
-                .split_once('.')
-                .and_then(|(at, id)| Some((at.parse::<i64>().ok()?, id.parse::<i64>().ok()?)))
+fn parse_cursor(params: &[QueryParam], key: &str) -> Result<Option<(i64, i64)>, String> {
+    value_of(params, key)
+        .map(|raw| {
+            raw.split_once('.')
+                .and_then(|(at, id)| Some((at.parse().ok()?, id.parse().ok()?)))
                 .ok_or_else(|| {
-                    format!("invalid cursor `{raw}`: use the one a page's continue line gives")
-                })?;
-            Some((at, id))
-        }
-    };
+                    format!("invalid {key} `{raw}`: use the cursor from the preceding page")
+                })
+        })
+        .transpose()
+}
+
+fn ledger_page(
+    params: &[QueryParam],
+    flag: &str,
+    key: &str,
+    json: bool,
+) -> Result<Option<HistoryPage>, String> {
+    if json_opt_in(params, flag, json)? {
+        Ok(Some(HistoryPage {
+            before: parse_cursor(params, key)?,
+            limit: LEDGER_PAGE_SIZE as i64 + 1,
+            ..HistoryPage::default()
+        }))
+    } else if value_of(params, key).is_some() {
+        Err(format!("{key} requires {flag}=true with format=json"))
+    } else {
+        Ok(None)
+    }
+}
+
+fn finish_page<T>(
+    rows: &mut Vec<T>,
+    shown: usize,
+    key: impl FnOnce(&T) -> (i64, i64),
+) -> Option<String> {
+    if rows.len() <= shown {
+        return None;
+    }
+    rows.truncate(shown);
+    rows.last().map(|row| {
+        let (at, id) = key(row);
+        format!("{at}.{id}")
+    })
+}
+
+fn history_page(params: &[QueryParam]) -> Result<HistoryPage, String> {
     Ok(HistoryPage {
         since_ms: value_of(params, "since")
             .map(|raw| rfc3339_ms("since", raw))
@@ -359,7 +485,7 @@ fn history_page(params: &[QueryParam]) -> Result<HistoryPage, String> {
         until_ms: value_of(params, "until")
             .map(|raw| rfc3339_ms("until", raw))
             .transpose()?,
-        before,
+        before: parse_cursor(params, "cursor")?,
         limit: limit(params, HISTORY_DEFAULT, HISTORY_MAX)? + 1,
     })
 }
@@ -373,27 +499,59 @@ pub(crate) async fn read_metric(
 ) -> Result<String, String> {
     refuse_unknown(
         params,
-        &["since", "until", "limit", "cursor", "format"],
+        &[
+            "since",
+            "until",
+            "limit",
+            "cursor",
+            "format",
+            "alerts",
+            "alert_cursor",
+            "predictions",
+            "prediction_cursor",
+        ],
         "a metric",
     )?;
     let json = wants_json(params)?;
-    let page = history_page(params)?;
-    let shown = (page.limit - 1) as usize;
-    let (view, mut history) = metrics::metric_detail(orch, project, name, page).await?;
-    let more = history.len() > shown;
-    history.truncate(shown);
-    let cursor = more
-        .then(|| {
-            history
-                .last()
-                .map(|reading| format!("{}.{}", reading.at_ms, reading.id))
-        })
-        .flatten();
+    let readings = history_page(params)?;
+    let shown = (readings.limit - 1) as usize;
+    let page = DetailPage {
+        readings,
+        alerts: ledger_page(params, "alerts", "alert_cursor", json)?,
+        predictions: ledger_page(params, "predictions", "prediction_cursor", json)?,
+    };
+    let MetricDetail {
+        view,
+        readings: mut history,
+        alerts,
+        predictions,
+    } = metrics::metric_detail(orch, project, name, page).await?;
+    let cursor = finish_page(&mut history, shown, |row| (row.at_ms, row.id));
     let now = metrics::now_ms();
     if json {
         let mut document = metric_json(project, &view, now);
         document["readings"] = history.iter().map(reading_json).collect::<Vec<_>>().into();
         document["cursor"] = cursor.into();
+        if let Some(mut events) = alerts {
+            let cursor = finish_page(&mut events, LEDGER_PAGE_SIZE, |event| {
+                (event.recorded_at_ms, event.id)
+            });
+            document["alerts"] = json!({
+                "events": events.iter().map(alert_event_json).collect::<Vec<_>>(),
+                "cursor": cursor,
+                "coverageStartedAtMs": view.metric.alert_coverage_start_ms(now),
+            });
+        }
+        if let Some(mut items) = predictions {
+            let cursor = finish_page(&mut items, LEDGER_PAGE_SIZE, |item| {
+                (item.criterion.created_at_ms, item.criterion.id)
+            });
+            let items = items
+                .iter()
+                .map(|item| prediction_json(project, item))
+                .collect::<Result<Vec<_>, _>>()?;
+            document["predictions"] = json!({ "items": items, "cursor": cursor });
+        }
         return Ok(document.to_string());
     }
     Ok(render_metric(

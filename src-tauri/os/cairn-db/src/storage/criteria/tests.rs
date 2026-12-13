@@ -278,6 +278,93 @@ async fn a_criterion_moves_once_and_keeps_what_was_first_filed() {
     );
 }
 
+#[tokio::test]
+async fn metric_predictions_page_stored_criteria_by_project_and_name() {
+    let db = seeded("criteria-reverse.db").await;
+    db.execute_script(
+        "INSERT INTO projects (id,workspace_id,name,key,repo_path,created_at,updated_at)
+             VALUES ('q','w','Q','other','/tmp/q',1,1);
+         INSERT INTO issues (id,project_id,number,title,created_at,updated_at) VALUES
+             ('merge','p',2,'Merge verdict',1,1),
+             ('live','p',3,'Live verdict',1,1),
+             ('revision','p',4,'Revision verdict',1,1),
+             ('waiting','p',5,'Waiting for start',1,1),
+             ('foreign','q',1,'Foreign prediction',1,1);
+         INSERT INTO issue_criteria
+             (id,project_id,issue_id,metric_name,metric_id,created_by,created_at_ms,updated_at_ms,
+              comparison,threshold,within_seconds,starts,first_comparison,first_threshold,
+              first_within_seconds,state)
+         VALUES
+             (1,'p','i','harness.refused',NULL,'agent',11,11,'<=',1,3600,'live','<=',1,3600,'pending_baseline'),
+             (2,'p','merge','harness.refused',7,'agent',12,12,'<=',1,3600,'merge','<=',1,3600,'met'),
+             (3,'p','live','harness.refused',7,'agent',12,12,'<=',1,3600,'live','<=',1,3600,'missed'),
+             (4,'p','revision','harness.refused',7,'agent',12,12,'<=',1,3600,'revision','<',0,7200,'insufficient'),
+             (5,'p','waiting','harness.refused',NULL,'agent',10,10,'<=',1,3600,'live','<=',1,3600,'awaiting_start'),
+             (6,'q','foreign','harness.refused',NULL,'agent',12,12,'<=',1,3600,'live','<=',1,3600,'open'),
+             (7,'p','i','harness.other',NULL,'agent',12,12,'<=',1,3600,'live','<=',1,3600,'open');
+         UPDATE issue_criteria SET frozen_at_ms = 20, merge_commit = 'head', base_commit = 'base',
+             deadline_at_ms = 22 WHERE id BETWEEN 2 AND 5;
+         UPDATE issue_criteria SET start_kind = 'merge', start_at_ms = 20 WHERE id = 2;
+         UPDATE issue_criteria SET start_kind = 'runner_boot', start_at_ms = 21 WHERE id = 3;
+         UPDATE issue_criteria SET start_kind = 'revision', reason = 'no readings',
+             verdict_at_ms = 23, judged_readings = 0, judged_failed = 2, edit_count = 1,
+             baseline_from_ms = 1, baseline_to_ms = 20, baseline_at_ms = 21,
+             baseline_value = 2, baseline_readings = 3, baseline_failed = 1 WHERE id = 4;",
+    )
+    .await
+    .unwrap();
+
+    write(&db, |conn| {
+        Box::pin(async move {
+            let mut before = None;
+            let mut found = Vec::new();
+            loop {
+                let page = metric_criteria_conn(conn, "p", "harness.refused", before, 2).await?;
+                assert!(page.len() <= 2);
+                let Some(last) = page.last() else { break };
+                before = Some((last.criterion.created_at_ms, last.criterion.id));
+                for row in page {
+                    assert_eq!(
+                        Some(&row.criterion),
+                        criterion_conn(conn, row.criterion.id).await?.as_ref()
+                    );
+                    found.push(row);
+                }
+                assert!(found.len() <= 5, "paging repeated or admitted foreign rows");
+            }
+            assert_eq!(
+                found
+                    .iter()
+                    .map(|row| (
+                        row.criterion.id,
+                        row.issue_number,
+                        row.issue_title.as_str(),
+                        row.criterion.state
+                    ))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (4, 4, "Revision verdict", CriterionState::Insufficient),
+                    (3, 3, "Live verdict", CriterionState::Missed),
+                    (2, 2, "Merge verdict", CriterionState::Met),
+                    (1, 1, "one", CriterionState::PendingBaseline),
+                    (5, 5, "Waiting for start", CriterionState::AwaitingStart),
+                ]
+            );
+            let revision = &found[0].criterion;
+            assert!(revision.moved_since_filing());
+            assert_eq!(revision.start_at_ms, None);
+            assert_eq!(
+                revision.freeze.as_ref().unwrap().start_kind,
+                Some(StartKind::Revision)
+            );
+            assert_eq!(found[3].criterion.metric_id, None);
+            assert_eq!(found[4].criterion.start_at_ms, None);
+            Ok(())
+        })
+    })
+    .await;
+}
+
 async fn assert_plan(db: &LocalDb, sql: &str, binds: usize, index: &str) {
     let binds = (0..binds).map(|_| Value::Integer(1)).collect();
     let plan = query_plan(db, sql, binds).await;

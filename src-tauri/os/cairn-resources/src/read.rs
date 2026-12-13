@@ -2267,7 +2267,11 @@ pub async fn produce_cairn_resource(
     // window), and never re-window by `limit`.
     let renderer_owns_params = matches!(
         resource,
-        CairnResource::Changed { .. } | CairnResource::NodeProgress { .. }
+        CairnResource::Changed { .. }
+            | CairnResource::NodeProgress { .. }
+            | CairnResource::ProjectMetrics { .. }
+            | CairnResource::ThreadMetrics { .. }
+            | CairnResource::ProjectMetric { .. }
     );
 
     // Browser ?console/?network/?interactive reads consume `limit` as a

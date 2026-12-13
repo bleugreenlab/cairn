@@ -77,6 +77,11 @@ const REVISION: KeySpec = KeySpec::new(
 
 const LIST_PROJECTIONS: &[ProjectionSpec] = &[
     ProjectionSpec {
+        key: "trend",
+        values:
+            "true with format=json: up to 24 recent attempts per metric on the page, newest first",
+    },
+    ProjectionSpec {
         key: "owner",
         values: "a thread URI: only the metrics it owns",
     },
@@ -99,6 +104,22 @@ const LIST_PROJECTIONS: &[ProjectionSpec] = &[
 ];
 
 const ITEM_PROJECTIONS: &[ProjectionSpec] = &[
+    ProjectionSpec {
+        key: "alerts",
+        values: "true with format=json: recorded alert transitions and coverage, 50 per page newest first",
+    },
+    ProjectionSpec {
+        key: "alert_cursor",
+        values: "the alert ledger cursor from the preceding page, ordered by transition record time and ID",
+    },
+    ProjectionSpec {
+        key: "predictions",
+        values: "true with format=json: issue success criteria for this metric, 50 per page newest first",
+    },
+    ProjectionSpec {
+        key: "prediction_cursor",
+        values: "the prediction ledger cursor from the preceding page, ordered by criterion filing time and ID",
+    },
     ProjectionSpec {
         key: "since",
         values: "readings observed at or after this RFC 3339 time",

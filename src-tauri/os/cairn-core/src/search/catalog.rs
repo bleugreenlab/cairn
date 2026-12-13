@@ -244,7 +244,12 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
     never(
         "Metrics",
         Reason::Derived,
-        &["metrics", "metric_readings", "issue_criteria"],
+        &[
+            "metrics",
+            "metric_readings",
+            "metric_alert_events",
+            "issue_criteria",
+        ],
     ),
     never(
         "Terminal output",

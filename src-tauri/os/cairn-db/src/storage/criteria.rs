@@ -312,6 +312,53 @@ pub async fn issue_criteria_for_display_conn(
     .await
 }
 
+/// A stored criterion and the issue that filed it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MetricCriterion {
+    pub criterion: Criterion,
+    pub issue_number: i64,
+    pub issue_title: String,
+}
+
+/// One page of a project's predictions for a metric, newest filings first.
+/// Use the last returned `(created_at_ms, id)` as the exclusive next cursor.
+/// Names, not metric IDs, also find predictions awaiting their first reading.
+pub async fn metric_criteria_conn(
+    conn: &TrackedConnection,
+    project_id: &str,
+    metric_name: &str,
+    before: Option<(i64, i64)>,
+    limit: i64,
+) -> DbResult<Vec<MetricCriterion>> {
+    if limit <= 0 {
+        return Ok(Vec::new());
+    }
+    let (before_ms, before_id) = before.map_or((None, None), |(ms, id)| (Some(ms), Some(id)));
+    let mut rows = conn
+        .query(
+            &format!(
+                "SELECT {CRITERION_COLUMNS}, issue_number, issue_title FROM issue_criteria
+                 JOIN (SELECT id AS linked_id, project_id AS linked_project,
+                              number AS issue_number, title AS issue_title FROM issues)
+                   ON linked_id = issue_id AND linked_project = project_id
+                 WHERE project_id = ?1 AND metric_name = ?2
+                   AND (?3 IS NULL OR created_at_ms < ?3 OR (created_at_ms = ?3 AND id < ?4))
+                 ORDER BY created_at_ms DESC, id DESC LIMIT ?5"
+            ),
+            params![project_id, metric_name, before_ms, before_id, limit],
+        )
+        .await?;
+    let mut page = Vec::new();
+    while let Some(row) = rows.next().await? {
+        page.push(MetricCriterion {
+            criterion: criterion_from_row(&row)?,
+            issue_number: row.i64(44)?,
+            issue_title: row.text(45)?,
+        });
+    }
+    Ok(page)
+}
+
 pub async fn issue_metric_conn(
     conn: &TrackedConnection,
     issue_id: &str,

@@ -331,6 +331,7 @@ const OPERATIONAL: &[&str] = &[
     "prepared_runtime_calls",
     // A copied definition would be read on schedule by the preview's runner
     // and alert its copied threads.
+    "metric_alert_events",
     "metric_readings",
     "metrics",
     // A copied criterion would be judged by the preview's scheduler and

@@ -36,6 +36,17 @@ fn each_address_opens_the_view_the_app_has_for_it() {
     for (uri, expected) in [
         ("cairn://p/cairn", Surface::ProjectIssues { project: p() }),
         (
+            "cairn://p/cairn/metrics",
+            Surface::ProjectMetrics { project: p() },
+        ),
+        (
+            "cairn://p/cairn/metrics/write%2Estalls",
+            Surface::ProjectMetric {
+                project: p(),
+                name: "write.stalls".into(),
+            },
+        ),
+        (
             "cairn://p/cairn/messages",
             Surface::ProjectIssues { project: p() },
         ),

@@ -686,7 +686,7 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         }),
         [PROJECT_SCOPE, project, "metrics", name] => Some(CairnResource::ProjectMetric {
             project: canonical_project(project),
-            name: (*name).to_string(),
+            name: decode_path_segment(name).ok()?,
         }),
         [PROJECT_SCOPE, project, "threads"] => Some(CairnResource::ProjectThreads {
             project: canonical_project(project),

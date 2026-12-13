@@ -300,6 +300,188 @@ async fn an_attempt_finishes_once_and_late_or_fenced_results_commit_nothing() {
 }
 
 #[tokio::test]
+async fn alert_ledger_rolls_back_and_pages_tied_transitions() {
+    let db = seeded("metrics-alert-ledger.db").await;
+    let mut new = new_metric("execution.pulse", SourceKind::Push);
+    let mut original_rule = rule(AlertOp::Gt, 600.0, 1);
+    original_rule.recipients = Some(Vec::new());
+    new.alert = Some(original_rule.clone());
+    let id = insert(&db, new).await.unwrap();
+    let read = |page: HistoryPage| {
+        let db = &db;
+        async move {
+            db.read(move |conn| {
+                let page = page.clone();
+                Box::pin(async move { alert_history_conn(conn, id, &page).await })
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let page = HistoryPage {
+        limit: 1,
+        ..HistoryPage::default()
+    };
+
+    let push = |value, n, at_ms, now_ms, rollback| {
+        let db = &db;
+        async move {
+            db.exclusive(move |conn| {
+                Box::pin(async move {
+                    let metric = metric_by_id_conn(conn, id).await?.unwrap();
+                    let reading = Push {
+                        value,
+                        n,
+                        at_ms: Some(at_ms),
+                        revision: None,
+                    };
+                    let result = accept_push_conn(conn, &metric, &reading, now_ms)
+                        .await?
+                        .unwrap();
+                    if rollback {
+                        return Err(DbError::Internal("test rollback".into()));
+                    }
+                    Ok(result)
+                })
+            })
+            .await
+        }
+    };
+    assert!(push(700.0, None, NOW, NOW + 1, true).await.is_err());
+    assert!(read(page.clone()).await.is_empty());
+    assert_eq!(metric(&db, id).await.alert_state, AlertState::default());
+    assert_eq!(
+        db.query_all("SELECT id FROM metric_readings", (), |row| row.i64(0))
+            .await
+            .unwrap(),
+        Vec::<i64>::new()
+    );
+
+    let onset = push(700.0, None, NOW, NOW + 1, false).await.unwrap();
+    assert_eq!(onset.transition, Some(Transition::Onset));
+    let recovery = push(100.0, None, NOW, NOW + 1, false).await.unwrap();
+    assert_eq!(recovery.transition, Some(Transition::Recovery));
+    assert_eq!(
+        push(700.0, Some(0), NOW + 60_001, NOW + 60_002, false)
+            .await
+            .unwrap()
+            .transition,
+        None
+    );
+    assert_eq!(
+        push(700.0, None, NOW - 1, NOW + 60_003, false)
+            .await
+            .unwrap()
+            .transition,
+        None
+    );
+
+    // Replacing the rule must not rewrite its snapshots; retirement must
+    // leave history readable.
+    db.write(move |conn| {
+        Box::pin(async move {
+            let metric = metric_by_id_conn(conn, id).await?.unwrap();
+            let change = MetricChange {
+                alert: Some(Some(rule(AlertOp::Lt, 50.0, 2))),
+                ..MetricChange::default()
+            };
+            let changed = apply_change_conn(conn, &metric, &change, NOW + 61_000).await?;
+            assert!(retire_conn(conn, &changed, NOW + 62_000).await?);
+            Ok(())
+        })
+    })
+    .await
+    .unwrap();
+
+    let recent = &read(page.clone()).await[0];
+    assert_eq!(recent.transition, Transition::Recovery);
+    assert_eq!(recent.reading_id, recovery.reading.id);
+    assert_eq!(recent.recorded_at_ms, NOW + 1);
+    assert_eq!(recent.reading_at_ms, NOW);
+    assert_eq!(recent.rule, original_rule);
+    let older = &read(HistoryPage {
+        before: Some((recent.recorded_at_ms, recent.id)),
+        ..page.clone()
+    })
+    .await[0];
+    assert_eq!(older.transition, Transition::Onset);
+    assert_eq!(older.reading_id, onset.reading.id);
+    assert_eq!(older.generation, onset.reading.generation);
+    assert_eq!(older.rule, original_rule);
+    assert!(read(HistoryPage {
+        before: Some((older.recorded_at_ms, older.id)),
+        ..page.clone()
+    })
+    .await
+    .is_empty());
+    assert!(read(HistoryPage {
+        until_ms: Some(NOW + 1),
+        ..page
+    })
+    .await
+    .is_empty());
+    assert_eq!(metric(&db, id).await.alert_coverage_start_ms(NOW + 2), NOW);
+}
+
+#[tokio::test]
+async fn alert_ledger_migration_preserves_firing_state_without_inventing_an_onset() {
+    use crate::storage::{MigrationRunner, TURSO_MIGRATIONS};
+
+    let temp = tempfile::tempdir().unwrap();
+    let db = LocalDb::open_unsynced_for_test(temp.path().join("pre-alert-ledger.db"))
+        .await
+        .unwrap();
+    let (ledger, before): (Vec<_>, Vec<_>) = TURSO_MIGRATIONS
+        .iter()
+        .copied()
+        .partition(|migration| migration.name() == "metric_alert_events");
+    assert_eq!(ledger.len(), 1);
+    MigrationRunner::new(before).run(&db).await.unwrap();
+    db.execute_script(
+        "INSERT INTO projects (id,workspace_id,name,key,repo_path,created_at,updated_at)
+             VALUES ('p','default','P','p','/tmp/p',1,1);
+         INSERT INTO metrics (id,project_id,name,owner_name,source_kind,created_by,created_at_ms,
+             updated_at_ms,alert_op,alert_threshold,alert_consecutive,alert_streak,alerting,
+             alert_evidence_at_ms)
+             VALUES (1,'p','pulse','owner','push','agent',1000,2000,'>',1,1,1,1,2000);",
+    )
+    .await
+    .unwrap();
+    MigrationRunner::new(ledger).run(&db).await.unwrap();
+
+    let metric = metric(&db, 1).await;
+    assert!(metric.alert_state.alerting);
+    assert_eq!(metric.alert_state.evidence_at_ms, Some(2_000));
+    let start = metric.alert_coverage_start_ms(metric.created_at_ms);
+    assert!(start > 2_000);
+    let year_ms = crate::storage::retention::METRIC_READING_AGE_S * 1_000;
+    assert_eq!(
+        metric.alert_coverage_start_ms(start + year_ms + 1_000),
+        start + 1_000
+    );
+    db.write(move |conn| {
+        let metric = metric.clone();
+        Box::pin(async move {
+            let page = HistoryPage {
+                limit: 1,
+                ..HistoryPage::default()
+            };
+            assert!(alert_history_conn(conn, 1, &page).await?.is_empty());
+            let change = MetricChange {
+                alert: Some(None),
+                ..MetricChange::default()
+            };
+            let removed = apply_change_conn(conn, &metric, &change, start + 1).await?;
+            assert!(!removed.alert_state.alerting);
+            assert!(alert_history_conn(conn, 1, &page).await?.is_empty());
+            Ok(())
+        })
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn names_are_unique_and_definitions_are_capped_per_source() {
     let db = seeded("metrics-names.db").await;
     insert(&db, new_metric("a", SourceKind::Push))
