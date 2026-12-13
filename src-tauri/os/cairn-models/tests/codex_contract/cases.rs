@@ -430,6 +430,121 @@ pub fn goal_set_pause_reactivate_clear(env: &ContractEnv) -> CaseResult {
     env.no_egress(c)
 }
 
+/// How long a thread interrupted under an active goal is watched for a turn it
+/// starts by itself. Codex starts a goal continuation as soon as the aborted
+/// turn's task is torn down, well inside this; the bound exists only because
+/// the absence of a turn cannot be awaited.
+const NO_GOAL_CONTINUATION_WAIT: Duration = Duration::from_secs(10);
+
+/// Codex does not continue an active goal after `turn/interrupt`: the goal
+/// stays Active and the thread stays idle. Cairn's watchdog recovery relies on
+/// it, continuing every interrupted job with a successor turn of its own; were
+/// Codex to start a goal turn too, the two would race. The control at the end
+/// proves the same thread does continue its goal when idled through the path
+/// Codex supports (a goal set active on an idle thread), so the silence means
+/// something.
+pub fn interrupt_does_not_continue_an_active_goal(env: &ContractEnv) -> CaseResult {
+    use cairn_models::interface::session::{
+        ExactTurnInterrupt, ExactTurnInterruptError, InterruptCause,
+    };
+    let c = Check("interrupt_does_not_continue_an_active_goal");
+    let mcp = fixture_mcp();
+    let client = c.setup(env.launch(Some(&mcp), None), "starting the app-server")?;
+    let mut session = c.ok(env.open(&client, Open::new().mcp(mcp)), "opening a thread")?;
+    let mut stream = env.stream(&client);
+    let thread = session.thread_id.clone();
+
+    c.ok(
+        session.control().set_goal(
+            Some("Keep working until the goal is marked complete"),
+            Some(GoalStatus::Paused),
+            None,
+        ),
+        "setting a paused goal before the first turn",
+    )?;
+    env.fake.queue([Mode::Slow]);
+    let turn = c.ok(session.turn("count slowly"), "starting the slow turn")?;
+    c.some(
+        stream.until(TURN, |message| {
+            thread_of(message) == Some(thread.as_str())
+                && method_of(message) == Some("item/agentMessage/delta")
+        }),
+        "the slow turn streaming",
+    )?;
+    // The thread is busy, so activating the goal starts nothing yet.
+    c.ok(
+        session
+            .control()
+            .set_goal(None, Some(GoalStatus::Active), None),
+        "activating the goal mid-turn",
+    )?;
+
+    match session
+        .control()
+        .interrupt_exact_and_wait(&turn, InterruptCause::WatchdogPostTool)
+    {
+        Ok(
+            ExactTurnInterrupt::Acknowledged { .. } | ExactTurnInterrupt::AlreadyTerminal { .. },
+        )
+        | Err(ExactTurnInterruptError::Unacknowledged(_)) => {}
+        Err(error) => return Err(c.fail(format!("the exact interrupt failed: {error}"))),
+    }
+    let done = c.some(
+        stream.until(Duration::from_secs(20), turn_completed(&turn)),
+        "turn/completed after the interrupt",
+    )?;
+    c.that(
+        completed_status(&done) == Some(ProviderTurnStatus::Interrupted),
+        || format!("the interrupted turn ended {done}"),
+    )?;
+
+    let continued = stream.until(NO_GOAL_CONTINUATION_WAIT, |message| {
+        thread_of(message) == Some(thread.as_str()) && method_of(message) == Some("turn/started")
+    });
+    c.that(continued.is_none(), || {
+        format!(
+            "Codex now continues an active goal after turn/interrupt ({continued:?}), so a \
+             watchdog recovery's successor turn would race a provider goal turn; revisit \
+             recover_provider_watchdog's continuation"
+        )
+    })?;
+    let goal = c.ok(
+        session.control().get_goal(),
+        "reading the goal after the interrupt",
+    )?;
+    c.that(
+        goal.as_ref().map(|goal| goal.status) == Some(GoalStatus::Active),
+        || format!("the stall must not be a pause: the goal reads {goal:?}"),
+    )?;
+
+    env.fake.queue([
+        Mode::Tool {
+            needle: "update_goal",
+            arguments: r#"{"status":"complete"}"#,
+        },
+        Mode::Normal,
+    ]);
+    c.ok(
+        session
+            .control()
+            .set_goal(None, Some(GoalStatus::Active), None),
+        "setting the goal active on the idle thread",
+    )?;
+    c.some(
+        stream.until(TURN, |message| {
+            thread_of(message) == Some(thread.as_str())
+                && method_of(message) == Some("turn/started")
+        }),
+        "a goal turn once the goal is set active on the idle thread",
+    )?;
+    goal_reaches(c, &mut stream, &thread, GoalStatus::Complete)?;
+    c.ok(
+        reconcile_goal(&client, &thread, None, true),
+        "reconcile_goal clearing the goal",
+    )?;
+    env.no_egress(c)
+}
+
 pub fn objectiveless_goal_set_on_goalless_thread(env: &ContractEnv) -> CaseResult {
     let c = Check("objectiveless_goal_set_on_goalless_thread");
     let mcp = fixture_mcp();

@@ -376,8 +376,9 @@ fn job_is_still_live(db: Arc<LocalDb>, job_id: &str) -> Result<bool, String> {
     })
 }
 
-/// Recompute the job of the turn `identity`'s claim names, once no recovery
-/// holds that claim, when the watchdog's interrupt cut that turn off.
+/// Recompute the job of `identity`'s run, once no recovery holds a claim on
+/// its run and session, when the latest turn there is one the watchdog's
+/// interrupt cut off.
 ///
 /// While a recovery holds its claim on a watchdog-cut turn, the status
 /// projection reads the turn as live work (`TurnFacts::live` in
@@ -389,13 +390,14 @@ fn job_is_still_live(db: Arc<LocalDb>, job_id: &str) -> Result<bool, String> {
 /// settles it: `idle`, `blocked` or `complete`, as the turn's own completion
 /// would have.
 ///
-/// A lease that names a provider's turn rather than a Cairn turn (Codex,
-/// which continues its own goal) never matches, so this never recomputes one.
-/// Nor does a cut turn the job has moved past: the turn must still be the
-/// job's work head (`cairn_db::job_head`, which steps back past launches
-/// refused before any process received them). A successor started since (by
-/// a message, the operator, or a restart's resume) owns the job's status, and
-/// recomputing it here would sweep its execution for nothing.
+/// Keyed on the run and session rather than the lease's turn id, because a
+/// Codex lease names the provider's turn, which no `turns` row carries. The
+/// status projection holds a cut turn by the same rule. Nor does it recompute
+/// a cut turn the job has moved past: the turn must still be the job's work
+/// head (`cairn_db::job_head`, which steps back past launches refused before
+/// any process received them). A successor started since (by a message, the
+/// operator, or a restart's resume) owns the job's status, and recomputing it
+/// here would sweep its execution for nothing.
 ///
 /// Returns what it did, or `None` when it could not say (the read or the
 /// recompute failed): a give-up notice is ready for its filer only on an
@@ -411,30 +413,30 @@ fn settle_job_released_by_recovery(
             db.read(|conn| {
                 let identity = identity.clone();
                 Box::pin(async move {
-                    let Some(job_id) = crate::storage::query_opt_text_conn(
-                        conn,
-                        "SELECT t.job_id FROM turns t
-                         WHERE t.id = ?1 AND t.run_id = ?2 AND t.session_id = ?3
-                           AND t.state = 'interrupted' AND t.end_reason = 'watchdog_recovery'
-                           AND NOT EXISTS (
-                             SELECT 1 FROM codex_watchdog_leases w
-                             WHERE w.run_id = ?2 AND w.session_id = ?3
-                               AND w.provider_turn_id = ?1 AND w.state = 'recovery_claimed'
-                           )",
-                        cairn_db::turso::params![
-                            identity.provider_turn_id.as_str(),
-                            identity.run_id.as_str(),
-                            identity.session_id.as_str()
-                        ],
-                    )
-                    .await?
-                    else {
+                    let mut rows = conn
+                        .query(
+                            "SELECT t.id, t.job_id FROM turns t
+                             WHERE t.run_id = ?1 AND t.session_id = ?2
+                               AND t.state = 'interrupted' AND t.end_reason = 'watchdog_recovery'
+                               AND NOT EXISTS (
+                                 SELECT 1 FROM codex_watchdog_leases w
+                                 WHERE w.run_id = ?1 AND w.session_id = ?2
+                                   AND w.state = 'recovery_claimed'
+                               )
+                             ORDER BY t.sequence DESC LIMIT 1",
+                            cairn_db::turso::params![
+                                identity.run_id.as_str(),
+                                identity.session_id.as_str()
+                            ],
+                        )
+                        .await?;
+                    let Some(row) = rows.next().await? else {
                         return Ok(None);
                     };
+                    let (cut_turn_id, job_id) = (row.text(0)?, row.text(1)?);
+                    drop(rows);
                     let head = cairn_db::job_head::work_head_turn_conn(conn, &job_id).await?;
-                    Ok(head
-                        .filter(|head| head.id == identity.provider_turn_id)
-                        .map(|_| job_id))
+                    Ok(head.filter(|head| head.id == cut_turn_id).map(|_| job_id))
                 })
             })
             .await
@@ -731,12 +733,6 @@ fn recover_claimed_watchdog_turn(
         && !settled_without_successor
     {
         use cairn_models::interface::session::{ExactTurnInterrupt, ExactTurnInterruptError};
-        // Read before the interrupt. A provider that continues its own goal is
-        // re-armed after it and preserved when it is uncertain; a session
-        // without one is continued by a successor turn, and nothing but this
-        // recovery would ever end it if it were preserved.
-        let provider_continues =
-            crate::backends::stdin::provider_continues_goal(&orch.process_state, &identity.run_id);
         match crate::backends::stdin::interrupt_exact_turn(
             &orch.process_state,
             &identity.run_id,
@@ -759,7 +755,6 @@ fn recover_claimed_watchdog_turn(
                     Some(reason),
                     Some(serde_json::json!({
                         "provider_turn_id": identity.provider_turn_id,
-                        "continuation": if provider_continues { "provider_goal" } else { "successor_turn" },
                         "observation": format!("{outcome:?}")
                     })),
                     now,
@@ -767,63 +762,9 @@ fn recover_claimed_watchdog_turn(
                 if !recovery_claim_is_owned(db.clone(), identity, claimed_at)? {
                     return Ok(ProviderWatchdogRecovery::LostClaim);
                 }
-                if !provider_continues {
-                    return continue_after_exact_interrupt(
-                        orch, db, identity, claimed_at, &target, outcome, now,
-                    );
-                }
-                match crate::execution::jobs::goal_intent_for_run(orch, &identity.run_id).and_then(
-                    |intent| {
-                        crate::backends::stdin::reactivate_goal(
-                            &orch.process_state,
-                            &identity.run_id,
-                            None,
-                            crate::execution::jobs::JobRunnable::Unknown,
-                            intent,
-                        )
-                    },
-                ) {
-                    Err(error) => {
-                        let reason = "post_tool_goal_reactivation_failed";
-                        record_lifecycle(
-                            db.clone(),
-                            identity,
-                            WatchdogLifecycleKind::TerminalizationFailed,
-                            Some(reason),
-                            Some(serde_json::json!({ "error": error })),
-                            now,
-                        );
-                        // The interrupt already ended the exact turn; only the
-                        // goal's status is unknown. A failed read of it is
-                        // uncertainty, not proof the provider thread is dead, so
-                        // it must not spend recovery budget or kill the session.
-                        give_up_recovery(
-                            db,
-                            identity,
-                            claimed_at,
-                            reason,
-                            Some(&target),
-                            None,
-                            now,
-                        )?;
-                        return Ok(ProviderWatchdogRecovery::PreservedUncertain {
-                            reason: reason.to_string(),
-                        });
-                    }
-                    Ok(outcome) => {
-                        let reason = match &outcome {
-                            crate::backends::stdin::GoalReactivationResult::StillPaused {
-                                ..
-                            } => "post_tool_goal_continuation_held",
-                            _ => "post_tool_goal_continuation_rearmed",
-                        };
-                        finish_recovery(db, identity, claimed_at, reason, None, now)?;
-                        return Ok(ProviderWatchdogRecovery::Recovered {
-                            reason: reason.to_string(),
-                            successor: None,
-                        });
-                    }
-                }
+                return continue_after_exact_interrupt(
+                    orch, db, identity, claimed_at, &target, outcome, now,
+                );
             }
             Err(ExactTurnInterruptError::TargetAdvanced(error)) => {
                 let reason = "post_tool_interrupt_target_advanced";
@@ -860,26 +801,19 @@ fn recover_claimed_watchdog_turn(
                     Some(reason),
                     Some(serde_json::json!({
                         "error": error.to_string(),
-                        "fallback": if provider_continues { "preserve" } else { "end_process" }
+                        "fallback": "end_process"
                     })),
                     now,
                 );
-                if provider_continues {
-                    // A missing interrupt acknowledgement is uncertainty, not
-                    // proof that the provider thread is dead. Preserve the live
-                    // process, session, and native thread so an operator
-                    // continuation can retry it without forfeiting native
-                    // context.
-                    give_up_recovery(db, identity, claimed_at, reason, Some(&target), None, now)?;
-                    return Ok(ProviderWatchdogRecovery::PreservedUncertain {
-                        reason: reason.to_string(),
-                    });
-                }
-                // Nothing continues a session without its own goal, so it is
-                // ended below like any silent provider. The control took the
-                // interrupt's cause back, so a late abort from the old process
-                // is not read as this recovery's, and the kill fences its
-                // reader before the successor starts.
+                // Nothing but this recovery would ever continue the job: no
+                // provider resumes a turn left in doubt, and a Codex goal does
+                // not continue after an interrupt (pinned by the codex-contract
+                // case `interrupt_does_not_continue_an_active_goal`). So the
+                // process is ended below like any silent provider's, and the
+                // successor resumes the same native session. The control took
+                // the interrupt's cause back, so a late abort from the old
+                // process is not read as this recovery's, and the kill fences
+                // its reader before the successor starts.
             }
         }
     }
@@ -1189,6 +1123,7 @@ fn recover_claimed_watchdog_turn(
             Some(ResumeContext {
                 suppress_user_event: true,
                 suppress_self_suspend_note: true,
+                leave_goal_untouched: true,
                 ..ResumeContext::default()
             }),
             launch_guard,
@@ -1272,9 +1207,13 @@ fn recover_claimed_watchdog_turn(
     )
 }
 
-/// Continue a job whose provider does not continue its own goal after an
-/// exact interrupt ended the watched turn: a successor turn on the same
-/// session, which the run's warm process serves.
+/// Continue a job after an exact interrupt ended the watched turn: a successor
+/// turn on the same session, which the run's warm process serves. This is the
+/// only continuation for every provider. It makes no goal call: a Codex goal
+/// set active on the idle thread would start a provider turn racing this
+/// successor. For the same reason the successor's delivery leaves the goal as
+/// it stands (`ResumeContext::leave_goal_untouched`): a paused goal stays
+/// paused, as it was before the cut.
 fn continue_after_exact_interrupt(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
@@ -1418,6 +1357,7 @@ fn launch_recovery_successor(
         Some(ResumeContext {
             suppress_user_event: true,
             suppress_self_suspend_note: true,
+            leave_goal_untouched: true,
             ..ResumeContext::default()
         }),
         launch_guard,
@@ -2093,6 +2033,7 @@ pub(crate) fn sweep_stranded_watchdog_jobs(orch: &Orchestrator) -> usize {
             Some(ResumeContext {
                 suppress_user_event: true,
                 suppress_self_suspend_note: true,
+                leave_goal_untouched: true,
                 ..ResumeContext::default()
             }),
             guard,

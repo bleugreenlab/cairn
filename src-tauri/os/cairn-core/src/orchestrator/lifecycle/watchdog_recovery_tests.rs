@@ -14,9 +14,11 @@ use crate::runs::watchdog_ledger::{
 use crate::storage::{migrated_test_db, RowExt, TEST_PROJECT_SQL};
 use std::sync::{Arc, Mutex};
 
+/// A post-tool lease whose provider turn the thread has already moved past
+/// names nothing to interrupt: recovery sends no request and stands down.
 #[tokio::test(flavor = "multi_thread")]
-async fn post_tool_hang_interrupts_only_the_lease_and_rearms_the_goal() {
-    let db = migrated_test_db("post-tool-goal-continuation").await;
+async fn post_tool_lease_on_an_advanced_provider_turn_interrupts_nothing() {
+    let db = migrated_test_db("post-tool-advanced-provider-turn").await;
     db.execute_batch(&format!(
         "{TEST_PROJECT_SQL}
          INSERT INTO jobs (id, project_id, status, current_session_id, created_at, updated_at)
@@ -74,301 +76,6 @@ async fn post_tool_hang_interrupts_only_the_lease_and_rearms_the_goal() {
         }
     );
     assert!(requests.lock().unwrap().is_empty());
-
-    let retry = WatchdogIdentity {
-        generation: "generation-retry".into(),
-        ..identity.clone()
-    };
-    arm_watchdog(
-        &orch.db.local,
-        NewWatchdogLease {
-            identity: retry.clone(),
-            runner_boot_id: "boot".into(),
-            phase: WatchdogPhase::PostToolContinuation,
-            phase_deadline_at: 350,
-            now: 310,
-        },
-        "post-tool-silence-retry".into(),
-    )
-    .await
-    .unwrap();
-    let (process_stdin, process_turn, _fixture) =
-        crate::backends::codex::process_active_stdin_for_test(
-            "native-thread",
-            "provider-turn",
-            Some("aborted"),
-        );
-    let mut process_handle = RunHandle::new(
-        Arc::new(Mutex::new(None)),
-        Arc::new(Mutex::new(Some(process_stdin))),
-        Some("session".into()),
-        Some("job".into()),
-    );
-    process_handle.backend = Some("codex".into());
-    orch.process_state
-        .processes
-        .lock()
-        .unwrap()
-        .register("run".into(), process_handle);
-    let recovery = recover_provider_watchdog(&orch, &retry, 400);
-    let lifecycle = list_watchdog_lifecycle(&orch.db.local, &retry)
-        .await
-        .unwrap();
-    assert_eq!(
-        recovery,
-        Ok(ProviderWatchdogRecovery::Recovered {
-            reason: "post_tool_goal_continuation_rearmed".into(),
-            successor: None,
-        }),
-        "requests: {:?}; lifecycle: {:?}",
-        requests.lock().unwrap(),
-        lifecycle
-    );
-
-    assert_eq!(
-        orch.db
-            .local
-            .query_opt(
-                "SELECT status, backend_id FROM sessions WHERE id = 'session'",
-                (),
-                |row| Ok((row.text(0)?, row.opt_text(1)?)),
-            )
-            .await
-            .unwrap(),
-        Some(("open".into(), Some("native-thread".into())))
-    );
-    assert_eq!(*process_turn.lock().unwrap(), None);
-    assert_eq!(
-        list_watchdog_lifecycle(&orch.db.local, &retry)
-            .await
-            .unwrap()
-            .into_iter()
-            .filter(|event| event.kind == WatchdogLifecycleKind::SuccessorReserved)
-            .count(),
-        0,
-        "provider-goal recovery must not spend synthetic-successor budget"
-    );
-
-    let completion_race = WatchdogIdentity {
-        generation: "generation-completion-race".into(),
-        ..identity
-    };
-    arm_watchdog(
-        &orch.db.local,
-        NewWatchdogLease {
-            identity: completion_race.clone(),
-            runner_boot_id: "boot".into(),
-            phase: WatchdogPhase::PostToolContinuation,
-            phase_deadline_at: 450,
-            now: 410,
-        },
-        "post-tool-completion-race".into(),
-    )
-    .await
-    .unwrap();
-    let (completion_stdin, completion_turn, _completion_fixture) =
-        crate::backends::codex::process_active_stdin_for_test(
-            "native-thread",
-            "provider-turn",
-            Some("completed"),
-        );
-    let mut completion_handle = RunHandle::new(
-        Arc::new(Mutex::new(None)),
-        Arc::new(Mutex::new(Some(completion_stdin))),
-        Some("session".into()),
-        Some("job".into()),
-    );
-    completion_handle.backend = Some("codex".into());
-    orch.process_state
-        .processes
-        .lock()
-        .unwrap()
-        .register("run".into(), completion_handle);
-    assert_eq!(
-        recover_provider_watchdog(&orch, &completion_race, 500).unwrap(),
-        ProviderWatchdogRecovery::Recovered {
-            reason: "post_tool_goal_continuation_rearmed".into(),
-            successor: None,
-        }
-    );
-    assert_eq!(*completion_turn.lock().unwrap(), None);
-    assert_eq!(session_status(&orch).await, "open");
-    assert_eq!(
-        list_watchdog_lifecycle(&orch.db.local, &completion_race)
-            .await
-            .unwrap()
-            .into_iter()
-            .filter(|event| event.kind == WatchdogLifecycleKind::SuccessorReserved)
-            .count(),
-        0
-    );
-    assert_eq!(
-        give_up_notices(&orch).await,
-        Vec::new(),
-        "a re-armed goal is recovery that worked, and says nothing"
-    );
-}
-
-/// The interrupt is acknowledged, so the only unknown left is the goal's
-/// status. A `thread/goal/get` that cannot answer is uncertainty about that
-/// status, not evidence the provider thread is dead: recovery must preserve the
-/// live process and session and spend no automatic recovery budget.
-#[tokio::test(flavor = "multi_thread")]
-async fn failed_goal_read_after_acknowledged_interrupt_preserves_the_session() {
-    let db = migrated_test_db("post-tool-goal-read-failure").await;
-    db.execute_batch(&format!(
-        "{TEST_PROJECT_SQL}
-         INSERT INTO jobs (id, project_id, status, current_session_id, created_at, updated_at)
-           VALUES ('job', 'project', 'running', 'session', 1, 1);
-         INSERT INTO sessions (id, job_id, backend, backend_id, status, sequence, created_at, updated_at)
-           VALUES ('session', 'job', 'codex', 'native-thread', 'open', 1, 1, 1);
-         INSERT INTO runs (id, job_id, session_id, status, created_at, updated_at)
-           VALUES ('run', 'job', 'session', 'live', 1, 1);
-         INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, start_reason, created_at, updated_at)
-           VALUES ('turn', 'job', 'session', 'run', 1, 'running', 'initial', 1, 1);
-         UPDATE jobs SET current_turn_id = 'turn' WHERE id = 'job';"
-    ))
-    .await
-    .unwrap();
-    let identity = WatchdogIdentity {
-        run_id: "run".into(),
-        session_id: "session".into(),
-        provider_turn_id: "provider-turn".into(),
-        generation: "generation".into(),
-    };
-    arm_watchdog(
-        &db,
-        NewWatchdogLease {
-            identity: identity.clone(),
-            runner_boot_id: "boot".into(),
-            phase: WatchdogPhase::PostToolContinuation,
-            phase_deadline_at: 150,
-            now: 100,
-        },
-        "post-tool-silence".into(),
-    )
-    .await
-    .unwrap();
-    let orch = test_orchestrator(db);
-
-    // The provider acknowledges the interrupt by ending the exact turn, then
-    // answers the goal read with a JSON-RPC error.
-    let provider_turn = Arc::new(Mutex::new(Some("provider-turn".to_string())));
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let observed_turn = provider_turn.clone();
-    let client = Arc::new(
-        cairn_models::codex::app_server::AppServerClient::for_test_responding(
-            move |request| match request["method"].as_str() {
-                Some("turn/interrupt") => {
-                    *observed_turn.lock().unwrap() = None;
-                    Ok(serde_json::json!({ "result": {} }))
-                }
-                method => Ok(serde_json::json!({ "error": {
-                    "code": -32601,
-                    "message": format!("fixture has no reply for {}", method.unwrap_or("?")),
-                } })),
-            },
-            requests.clone(),
-        ),
-    );
-    let control = cairn_models::session::codex::CodexControl::new(
-        client,
-        "native-thread".to_string(),
-        "/tmp/project".to_string(),
-        None,
-        None,
-        None,
-        provider_turn.clone(),
-    );
-    let mut handle = RunHandle::new(
-        Arc::new(Mutex::new(None)),
-        Arc::new(Mutex::new(Some(Box::new(control)))),
-        Some("session".into()),
-        Some("job".into()),
-    );
-    handle.backend = Some("codex".into());
-    orch.process_state
-        .processes
-        .lock()
-        .unwrap()
-        .register("run".into(), handle);
-    orch.process_state.set_current_turn_id("run", Some("turn"));
-
-    let recovery = recover_provider_watchdog(&orch, &identity, 300);
-    let lifecycle = list_watchdog_lifecycle(&orch.db.local, &identity)
-        .await
-        .unwrap();
-    assert_eq!(
-        recovery,
-        Ok(ProviderWatchdogRecovery::PreservedUncertain {
-            reason: "post_tool_goal_reactivation_failed".into(),
-        }),
-        "requests: {:?}; lifecycle: {:?}",
-        requests.lock().unwrap(),
-        lifecycle
-    );
-    assert_eq!(
-        requests
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|request| request["method"].as_str().unwrap().to_string())
-            .collect::<Vec<_>>(),
-        vec!["turn/interrupt", "thread/goal/get"]
-    );
-    assert_eq!(*provider_turn.lock().unwrap(), None);
-
-    let reasons = lifecycle
-        .iter()
-        .map(|event| (event.kind, event.reason.as_deref()))
-        .collect::<Vec<_>>();
-    assert!(
-        reasons.contains(&(
-            WatchdogLifecycleKind::TerminalizationSucceeded,
-            Some("post_tool_interrupt_acknowledged")
-        )),
-        "{lifecycle:?}"
-    );
-    let failure = lifecycle
-        .iter()
-        .find(|event| event.reason.as_deref() == Some("post_tool_goal_reactivation_failed"))
-        .expect("goal read failure is recorded");
-    assert_eq!(failure.kind, WatchdogLifecycleKind::TerminalizationFailed);
-    assert!(
-        failure
-            .details_json
-            .as_deref()
-            .and_then(|details| serde_json::from_str::<serde_json::Value>(details).ok())
-            .and_then(|details| details["error"].as_str().map(str::to_owned))
-            .is_some_and(|error| error.contains("thread/goal/get")),
-        "the provider error stays on the record: {failure:?}"
-    );
-
-    // The automatic recovery budget is the job's count of reserved successors.
-    let reservations = orch
-        .db
-        .local
-        .query_opt(
-            "SELECT COUNT(*) FROM codex_watchdog_lifecycle lifecycle
-             JOIN runs ON runs.id = lifecycle.run_id
-             WHERE runs.job_id = 'job' AND lifecycle.kind = 'successor_reserved'",
-            (),
-            |row| Ok(row.get::<i64>(0)?),
-        )
-        .await
-        .unwrap();
-    assert_eq!(reservations, Some(0), "{lifecycle:?}");
-    assert!(orch.process_state.has_process("run") == Some(true));
-    assert_eq!(session_status(&orch).await, "open");
-    assert_eq!(
-        orch.db
-            .local
-            .query_opt("SELECT status FROM runs WHERE id = 'run'", (), |row| row
-                .text(0))
-            .await
-            .unwrap(),
-        Some("live".into())
-    );
 }
 
 /// The run's watchdog hears that Cairn settled a turn as soon as the turn is
@@ -2065,10 +1772,6 @@ impl InterruptRun {
             self.lifecycle.iter().any(|event| {
                 event.kind == WatchdogLifecycleKind::TerminalizationSucceeded
                     && event.reason.as_deref() == Some("post_tool_interrupt_acknowledged")
-                    && event
-                        .details_json
-                        .as_deref()
-                        .is_some_and(|details| details.contains("successor_turn"))
             }),
             "{state}"
         );
@@ -3045,13 +2748,112 @@ async fn a_provider_still_serving_the_turn_is_killed_under_a_settled_cairn_turn(
     );
 }
 
-/// A Codex run whose app-server answers `turn/interrupt` only after the
-/// interrupted turn's abort has been handled by the real completion path, with
-/// whatever cause the client recorded for it: the cairn/4634 specimen's
-/// ordering, where the provider's abort beat the teardown's kill and finalize.
-fn register_codex_process_aborting_on_interrupt(
+/// What a scripted Codex app-server does with `turn/interrupt`.
+#[derive(Clone, Copy, Debug)]
+enum CodexInterruptReply {
+    /// The cairn/4634 specimen's ordering: the abort is handled by the real
+    /// completion path, with whatever cause the client recorded, before the
+    /// interrupt returns. The specimen's job was a builder node, which
+    /// recompute then derived `blocked` with its create-pr still owed; this
+    /// node-less fixture writes that status directly.
+    AbortsBeforeReturning,
+    /// The reader takes `turn/completed` off the wire on its own thread: the
+    /// control's in-flight turn clears, which acknowledges the interrupt, and
+    /// the real completion path settles the turn and recomputes the job.
+    EndsTurnOnReader,
+    /// Answers the request but never ends the turn.
+    NeverEndsTurn,
+}
+
+/// The native goal a scripted Codex thread reports.
+#[derive(Clone, Copy, Debug)]
+enum CodexGoal {
+    None,
+    Active,
+    Paused,
+    Complete,
+}
+
+impl CodexGoal {
+    fn status(self) -> Option<&'static str> {
+        match self {
+            CodexGoal::None => None,
+            CodexGoal::Active => Some("active"),
+            CodexGoal::Paused => Some("paused"),
+            CodexGoal::Complete => Some("complete"),
+        }
+    }
+}
+
+fn codex_goal_json(status: Option<&str>) -> serde_json::Value {
+    match status {
+        None => serde_json::Value::Null,
+        Some(status) => serde_json::json!({
+            "threadId": "native-thread",
+            "objective": "finish the job",
+            "status": status,
+            "tokenBudget": null,
+            "tokensUsed": 0,
+            "timeUsedSeconds": 0,
+            "createdAt": 1,
+            "updatedAt": 2
+        }),
+    }
+}
+
+/// A scripted Codex app-server registered as run `run`'s live process.
+struct ScriptedCodexProcess {
+    /// Every request the control sent, in order.
+    requests: Arc<Mutex<Vec<serde_json::Value>>>,
+    reader: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
+}
+
+impl ScriptedCodexProcess {
+    fn methods(&self) -> Vec<String> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| request["method"].as_str().unwrap_or("?").to_string())
+            .collect()
+    }
+
+    fn count(&self, method: &str) -> usize {
+        self.methods().iter().filter(|sent| *sent == method).count()
+    }
+
+    /// Wait for the reader's completion, if the interrupt started one.
+    fn join_reader(&self) {
+        if let Some(reader) = self.reader.lock().unwrap().take() {
+            reader.join().expect("the reader's completion");
+        }
+    }
+
+    /// A queued successor is delivered after recovery returns, so wait for its
+    /// `turn/start`, then a moment more for a duplicate to show.
+    async fn await_turn_starts(&self, expected: usize) {
+        let started = std::time::Instant::now();
+        while self.count("turn/start") < expected {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "no successor turn was started: {:?}",
+                self.methods()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+/// Register a Codex app-server for run `run`, serving provider turn
+/// `provider-turn` (Cairn's `turn`). It answers `turn/interrupt` as `reply`
+/// says, `thread/goal/get` with `goal`, `thread/goal/set` by recording the
+/// status it was sent, and `turn/start` with a fresh provider turn.
+fn register_codex_process(
     orch: &Orchestrator,
-) -> Arc<Mutex<Vec<serde_json::Value>>> {
+    goal: CodexGoal,
+    reply: CodexInterruptReply,
+) -> ScriptedCodexProcess {
     use crate::agent_process::completion::{
         ProviderInterruption, SessionLifetime, SessionTurnCompletion, SessionTurnOutcome,
     };
@@ -3059,27 +2861,14 @@ fn register_codex_process_aborting_on_interrupt(
     use cairn_models::codex::app_server::AppServerClient;
     use cairn_session::agent_process::completion::TurnFailureDisposition;
 
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let client_slot: Arc<std::sync::OnceLock<std::sync::Weak<AppServerClient>>> = Arc::default();
-    let slot = client_slot.clone();
-    let aborting = orch.clone();
-    let client = Arc::new(AppServerClient::for_test_responding(
-        move |request| {
-            if request["method"] != "turn/interrupt" {
-                return Ok(serde_json::json!({ "error": {
-                    "code": -32601,
-                    "message": format!("fixture has no reply for {}", request["method"]),
-                } }));
-            }
-            let turn_id = request["params"]["turnId"].as_str().unwrap().to_string();
-            let cause = slot
-                .get()
-                .and_then(std::sync::Weak::upgrade)
-                .and_then(|client| client.take_interrupt_cause(&turn_id));
+    let settle =
+        |orch: &Orchestrator,
+         turn_id: String,
+         cause: Option<cairn_models::interface::session::InterruptCause>| {
             apply_codex_turn_completion(
-                &aborting,
-                &aborting.db.local,
-                &aborting.services.emitter,
+                orch,
+                &orch.db.local,
+                &orch.services.emitter,
                 "run",
                 Some("session"),
                 SessionTurnCompletion {
@@ -3093,30 +2882,81 @@ fn register_codex_process_aborting_on_interrupt(
                 },
                 CodexTurnContext {
                     accounting_only: false,
-                    process_identity: aborting
-                        .process_state
-                        .capture_process_identity("run")
-                        .unwrap(),
-                    owner: aborting
+                    process_identity: orch.process_state.capture_process_identity("run").unwrap(),
+                    owner: orch
                         .process_state
                         .get_current_turn_id("run")
-                        .and_then(|id| aborting.process_state.capture_turn_owner("run", &id)),
+                        .and_then(|id| orch.process_state.capture_turn_owner("run", &id)),
                     failure_disposition: TurnFailureDisposition::Unhandled,
                     fatal_cause: None,
                 },
             );
-            // The specimen's job was a builder node: once its turn settled,
-            // recompute derived it Blocked, its create-pr still owed. This
-            // node-less fixture writes that projection directly.
-            let db = aborting.db.local.clone();
-            crate::storage::run_db_blocking(move || async move {
-                db.execute("UPDATE jobs SET status = 'blocked' WHERE id = 'job'", ())
-                    .await
-                    .map(|_| ())
-                    .map_err(|error| error.to_string())
-            })
-            .unwrap();
-            Ok(serde_json::json!({ "result": {} }))
+        };
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let reader: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
+    let provider_turn = Arc::new(Mutex::new(Some("provider-turn".to_string())));
+    let goal_status = Mutex::new(goal.status().map(str::to_string));
+    let started_turns = std::sync::atomic::AtomicUsize::new(0);
+    let client_slot: Arc<std::sync::OnceLock<std::sync::Weak<AppServerClient>>> = Arc::default();
+    let slot = client_slot.clone();
+    let provider = orch.clone();
+    let reader_slot = reader.clone();
+    let in_flight = provider_turn.clone();
+    let client = Arc::new(AppServerClient::for_test_responding(
+        move |request| match request["method"].as_str() {
+            Some("turn/interrupt") => {
+                let turn_id = request["params"]["turnId"].as_str().unwrap().to_string();
+                let cause = slot
+                    .get()
+                    .and_then(std::sync::Weak::upgrade)
+                    .and_then(|client| client.take_interrupt_cause(&turn_id));
+                match reply {
+                    CodexInterruptReply::AbortsBeforeReturning => {
+                        settle(&provider, turn_id, cause);
+                        let db = provider.db.local.clone();
+                        crate::storage::run_db_blocking(move || async move {
+                            db.execute("UPDATE jobs SET status = 'blocked' WHERE id = 'job'", ())
+                                .await
+                                .map(|_| ())
+                                .map_err(|error| error.to_string())
+                        })
+                        .unwrap();
+                    }
+                    CodexInterruptReply::EndsTurnOnReader => {
+                        let orch = provider.clone();
+                        let in_flight = in_flight.clone();
+                        *reader_slot.lock().unwrap() = Some(std::thread::spawn(move || {
+                            *in_flight.lock().unwrap() = None;
+                            settle(&orch, turn_id, cause);
+                        }));
+                    }
+                    CodexInterruptReply::NeverEndsTurn => {}
+                }
+                Ok(serde_json::json!({ "result": {} }))
+            }
+            Some("thread/goal/get") => Ok(serde_json::json!({ "result": {
+                "goal": codex_goal_json(goal_status.lock().unwrap().as_deref()),
+            } })),
+            Some("thread/goal/set") => {
+                let mut status = goal_status.lock().unwrap();
+                if let Some(sent) = request["params"]["status"].as_str() {
+                    *status = Some(sent.to_string());
+                }
+                Ok(serde_json::json!({ "result": {
+                    "goal": codex_goal_json(Some(status.as_deref().unwrap_or("active"))),
+                } }))
+            }
+            Some("turn/start") => {
+                let index = started_turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(serde_json::json!({ "result": {
+                    "turn": { "id": format!("provider-successor-{index}") },
+                } }))
+            }
+            method => Ok(serde_json::json!({ "error": {
+                "code": -32601,
+                "message": format!("fixture has no reply for {}", method.unwrap_or("?")),
+            } })),
         },
         requests.clone(),
     ));
@@ -3128,7 +2968,7 @@ fn register_codex_process_aborting_on_interrupt(
         None,
         None,
         None,
-        Arc::new(Mutex::new(Some("provider-turn".to_string()))),
+        provider_turn,
     );
     let mut handle = RunHandle::new(
         Arc::new(Mutex::new(None)),
@@ -3143,7 +2983,7 @@ fn register_codex_process_aborting_on_interrupt(
         .unwrap()
         .register("run".into(), handle);
     orch.process_state.set_current_turn_id("run", Some("turn"));
-    requests
+    ScriptedCodexProcess { requests, reader }
 }
 
 /// The cairn/4634 specimen, replayed. A turn's lease sat in `provider_progress`
@@ -3193,17 +3033,16 @@ async fn a_watchdog_kill_whose_abort_lands_first_is_not_mistaken_for_a_completio
     .await
     .unwrap();
     let orch = test_orchestrator(db);
-    let requests = register_codex_process_aborting_on_interrupt(&orch);
+    let process = register_codex_process(
+        &orch,
+        CodexGoal::None,
+        CodexInterruptReply::AbortsBeforeReturning,
+    );
 
     let recovery = recover_provider_watchdog(&orch, &identity, 425);
 
     assert_eq!(
-        requests
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|request| request["method"] == "turn/interrupt")
-            .count(),
+        process.count("turn/interrupt"),
         1,
         "the teardown interrupted the provider turn once"
     );
@@ -3325,6 +3164,285 @@ async fn a_watchdog_kill_whose_abort_lands_first_is_not_mistaken_for_a_completio
             .await
             .unwrap(),
         Some(1)
+    );
+}
+
+/// A live Codex run whose lease, naming the provider's turn `provider-turn`
+/// rather than Cairn's `turn`, expired in `PostToolContinuation`.
+async fn codex_post_tool_fixture(
+    name: &str,
+    goal: CodexGoal,
+    reply: CodexInterruptReply,
+) -> (Orchestrator, WatchdogIdentity, ScriptedCodexProcess) {
+    let db = migrated_test_db(name).await;
+    db.execute_batch(&format!(
+        "{TEST_PROJECT_SQL}
+         INSERT INTO jobs (id, project_id, status, current_session_id, created_at, updated_at)
+           VALUES ('job', 'project', 'running', 'session', 1, 1);
+         INSERT INTO sessions (id, job_id, backend, backend_id, status, sequence, created_at, updated_at)
+           VALUES ('session', 'job', 'codex', 'native-thread', 'open', 1, 1, 1);
+         INSERT INTO runs (id, job_id, session_id, status, created_at, updated_at)
+           VALUES ('run', 'job', 'session', 'live', 1, 1);
+         INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, start_reason, created_at, updated_at)
+           VALUES ('turn', 'job', 'session', 'run', 1, 'running', 'initial', 1, 1);
+         UPDATE jobs SET current_turn_id = 'turn' WHERE id = 'job';"
+    ))
+    .await
+    .unwrap();
+    let identity = WatchdogIdentity {
+        run_id: "run".into(),
+        session_id: "session".into(),
+        provider_turn_id: "provider-turn".into(),
+        generation: "generation".into(),
+    };
+    arm_watchdog(
+        &db,
+        NewWatchdogLease {
+            identity: identity.clone(),
+            runner_boot_id: "boot".into(),
+            phase: WatchdogPhase::PostToolContinuation,
+            phase_deadline_at: 150,
+            now: 100,
+        },
+        "post-tool-silence".into(),
+    )
+    .await
+    .unwrap();
+    let orch = test_orchestrator(db);
+    let process = register_codex_process(&orch, goal, reply);
+    (orch, identity, process)
+}
+
+async fn new_turns(orch: &Orchestrator) -> (i64, Option<String>, Option<String>) {
+    orch.db
+        .local
+        .query_opt(
+            "SELECT COUNT(*), MIN(id), MIN(session_id) FROM turns WHERE job_id = 'job' AND id != 'turn'",
+            (),
+            |row| Ok((row.get::<i64>(0)?, row.opt_text(1)?, row.opt_text(2)?)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn session_row(orch: &Orchestrator) -> Option<(String, Option<String>)> {
+    orch.db
+        .local
+        .query_opt(
+            "SELECT status, backend_id FROM sessions WHERE id = 'session'",
+            (),
+            |row| Ok((row.text(0)?, row.opt_text(1)?)),
+        )
+        .await
+        .unwrap()
+}
+
+/// Codex does not continue its goal after `turn/interrupt` (the codex-contract
+/// case `interrupt_does_not_continue_an_active_goal`), so whatever the goal's
+/// state, Complete included, recovery continues the job in one successor turn
+/// on the warm process. Recovery makes no goal call of its own. Nothing writes
+/// the job's status by hand. The real turn-end
+/// recompute runs, and the claim holds the cut turn live although the lease
+/// names the provider's turn rather than Cairn's.
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_post_tool_interrupt_continues_the_job_whatever_its_goal() {
+    for goal in [
+        CodexGoal::Active,
+        CodexGoal::Paused,
+        CodexGoal::None,
+        CodexGoal::Complete,
+    ] {
+        let (orch, identity, process) = codex_post_tool_fixture(
+            &format!("watchdog-codex-post-tool-{goal:?}"),
+            goal,
+            CodexInterruptReply::EndsTurnOnReader,
+        )
+        .await;
+
+        let recovery = recover_provider_watchdog(&orch, &identity, 300);
+        process.join_reader();
+        let lifecycle = list_watchdog_lifecycle(&orch.db.local, &identity)
+            .await
+            .unwrap();
+        let state = format!(
+            "{goal:?}: recovery={recovery:?}; lifecycle={:?}",
+            lifecycle
+                .iter()
+                .map(|event| (event.kind, event.reason.as_deref()))
+                .collect::<Vec<_>>()
+        );
+        let successor_turn = match &recovery {
+            Ok(
+                ProviderWatchdogRecovery::Recovered {
+                    reason,
+                    successor: Some((run, turn)),
+                }
+                | ProviderWatchdogRecovery::Queued {
+                    reason,
+                    successor: (run, turn),
+                },
+            ) if reason == "post_tool_interrupt_successor" => {
+                assert_eq!(
+                    run, "run",
+                    "the successor runs on the warm process: {state}"
+                );
+                turn.clone()
+            }
+            _ => panic!("recovery must continue the job in a successor: {state}"),
+        };
+        process.await_turn_starts(1).await;
+        let methods = process.methods();
+        let state = format!("{state}; requests={methods:?}");
+
+        assert_eq!(
+            methods.first().map(String::as_str),
+            Some("turn/interrupt"),
+            "{state}"
+        );
+        assert_eq!(process.count("turn/start"), 1, "{state}");
+        // The goal is only read, once, by the reader's warm park; the claim
+        // holds the job `running`, so the park neither pauses it as it would
+        // an idle job's nor, the turn being watchdog-cut, lifts a pause.
+        // Neither recovery nor its successor's delivery touches it: a goal set
+        // active while the thread is idle (before the successor's turn, or
+        // after a short one) starts a provider turn of its own (codex-contract
+        // `interrupt_does_not_continue_an_active_goal`). A paused goal stays
+        // paused, as it was before the cut.
+        assert_eq!(
+            methods,
+            ["turn/interrupt", "thread/goal/get", "turn/start"],
+            "{state}"
+        );
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt(
+                    "SELECT state, end_reason FROM turns WHERE id = 'turn'",
+                    (),
+                    |row| Ok((row.text(0)?, row.opt_text(1)?)),
+                )
+                .await
+                .unwrap(),
+            Some(("interrupted".into(), Some("watchdog_recovery".into()))),
+            "{state}"
+        );
+        assert_eq!(
+            new_turns(&orch).await,
+            (1, Some(successor_turn.clone()), Some("session".into())),
+            "exactly one successor, on the same session: {state}"
+        );
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt(
+                    "SELECT status, current_turn_id FROM jobs WHERE id = 'job'",
+                    (),
+                    |row| Ok((row.text(0)?, row.opt_text(1)?)),
+                )
+                .await
+                .unwrap(),
+            Some(("running".into(), Some(successor_turn))),
+            "{state}"
+        );
+        assert_eq!(
+            lifecycle
+                .iter()
+                .filter(|event| event.kind == WatchdogLifecycleKind::SuccessorReserved)
+                .count(),
+            1,
+            "{state}"
+        );
+        assert_eq!(
+            session_row(&orch).await,
+            Some(("open".into(), Some("native-thread".into()))),
+            "{state}"
+        );
+        assert_eq!(orch.process_state.has_process("run"), Some(true), "{state}");
+
+        // A repeated recovery of the same lease mints nothing more.
+        assert_eq!(
+            recover_provider_watchdog(&orch, &identity, 900),
+            Ok(ProviderWatchdogRecovery::LostClaim),
+            "{state}"
+        );
+        assert_eq!(new_turns(&orch).await.0, 1, "{state}");
+        assert_eq!(process.count("turn/start"), 1, "{state}");
+    }
+}
+
+/// A Codex interrupt that is answered but never ends the turn leaves the
+/// provider in doubt, and nothing but recovery would ever continue the job:
+/// recovery ends the process like any silent provider's, and the successor
+/// resumes the same native session.
+#[tokio::test(flavor = "multi_thread")]
+async fn unacknowledged_codex_post_tool_interrupt_ends_the_process_and_continues_the_job() {
+    let (orch, identity, process) = codex_post_tool_fixture(
+        "watchdog-codex-post-tool-ack-timeout",
+        CodexGoal::Active,
+        CodexInterruptReply::NeverEndsTurn,
+    )
+    .await;
+
+    let recovery = recover_provider_watchdog(&orch, &identity, 300);
+    let lifecycle = list_watchdog_lifecycle(&orch.db.local, &identity)
+        .await
+        .unwrap();
+    let state = format!(
+        "recovery={recovery:?}; requests={:?}; lifecycle={lifecycle:?}",
+        process.methods()
+    );
+    assert!(
+        lifecycle.iter().any(|event| {
+            event.kind == WatchdogLifecycleKind::TerminalizationFailed
+                && event.reason.as_deref() == Some("post_tool_interrupt_ack_timeout")
+                && event
+                    .details_json
+                    .as_deref()
+                    .is_some_and(|details| details.contains("end_process"))
+        }),
+        "{state}"
+    );
+    match &recovery {
+        Ok(
+            ProviderWatchdogRecovery::Queued { reason, .. }
+            | ProviderWatchdogRecovery::Recovered {
+                reason,
+                successor: Some(_),
+            },
+        ) if reason == "provider_silence_recovery" => {}
+        _ => panic!("recovery must end the process and continue the job: {state}"),
+    }
+    assert_eq!(process.count("thread/goal/get"), 0, "{state}");
+    assert_eq!(process.count("thread/goal/set"), 0, "{state}");
+    assert_eq!(
+        orch.process_state.has_process("run"),
+        Some(false),
+        "{state}"
+    );
+    assert_eq!(
+        orch.db
+            .local
+            .query_opt(
+                "SELECT status, exit_reason FROM runs WHERE id = 'run'",
+                (),
+                |row| Ok((row.text(0)?, row.opt_text(1)?)),
+            )
+            .await
+            .unwrap(),
+        Some(("crashed".into(), Some("provider_silence_recovery".into()))),
+        "{state}"
+    );
+    assert_eq!(new_turns(&orch).await.0, 1, "{state}");
+    assert_eq!(
+        new_turns(&orch).await.2.as_deref(),
+        Some("session"),
+        "{state}"
+    );
+    assert_eq!(
+        session_row(&orch).await,
+        Some(("open".into(), Some("native-thread".into()))),
+        "{state}"
     );
 }
 

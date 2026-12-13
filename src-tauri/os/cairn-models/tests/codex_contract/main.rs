@@ -67,6 +67,7 @@ contract!(
     interrupt_after_completion_is_success,
     interrupt_mismatch_retries_found_id,
     goal_set_pause_reactivate_clear,
+    interrupt_does_not_continue_an_active_goal,
     objectiveless_goal_set_on_goalless_thread,
     resume_unknown_thread_falls_back,
     error_notification_fatal,

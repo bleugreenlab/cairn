@@ -210,13 +210,13 @@ mod codex_goal_admission_tests {
         assert_eq!(event_count(&db, "system:codex_goal_turn_started").await, 0);
     }
 
-    /// cairn/4634: the watchdog's post-tool interrupt leaves its turn
-    /// `interrupted/watchdog_recovery` and re-arms the provider's goal. The goal
-    /// turn that follows is the job's continuation, admitted as a successor
-    /// exactly as it was after the `complete` the interrupt used to write; only
-    /// an operator's `user_stop` defers it.
+    /// A watchdog-cut turn (`interrupted/watchdog_recovery`) does not fence a
+    /// provider goal turn. Recovery continues the job itself, but should Codex
+    /// start a goal turn after the cut one (once Cairn's successor goes idle,
+    /// say), it is admitted as a successor exactly as after `complete`; only an
+    /// operator's `user_stop` defers it.
     #[tokio::test(flavor = "current_thread")]
-    async fn a_goal_turn_after_a_watchdog_interrupt_is_admitted_as_the_continuation() {
+    async fn a_goal_turn_after_a_watchdog_cut_turn_is_admitted() {
         let db = seeded_db().await;
         db.execute(
             "UPDATE turns SET state='interrupted', end_reason='watchdog_recovery' WHERE id='t0'",

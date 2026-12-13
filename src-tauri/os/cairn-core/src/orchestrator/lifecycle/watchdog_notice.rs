@@ -87,15 +87,6 @@ fn reason_in_words(reason: &str, detail: Option<&str>) -> String {
             "the interrupted turn did not settle in time for a successor to start safely"
                 .to_string()
         }
-        "post_tool_goal_reactivation_failed" => {
-            "the provider's goal could not be read back after the interrupt".to_string()
-        }
-        "post_tool_interrupt_delivery_failed" => {
-            "the interrupt could not be delivered to the provider".to_string()
-        }
-        "post_tool_interrupt_ack_timeout" => {
-            "the provider never acknowledged the interrupt".to_string()
-        }
         "provider_silence_terminalization_failed" => {
             "the silent provider process could not be ended".to_string()
         }
@@ -574,9 +565,6 @@ mod tests {
             "provider_silence_successor_failed",
             "post_tool_interrupt_successor_failed",
             "post_tool_interrupt_settlement_pending",
-            "post_tool_goal_reactivation_failed",
-            "post_tool_interrupt_delivery_failed",
-            "post_tool_interrupt_ack_timeout",
             "provider_silence_terminalization_failed",
             crate::runs::outage::RUNNER_OUTAGE_RECOVERY,
             "watchdog_target_validation_failed",

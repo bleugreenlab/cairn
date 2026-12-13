@@ -158,15 +158,6 @@ pub(crate) fn take_answered_interrupt_cause(
     .flatten()
 }
 
-/// Whether the run's provider continues its job by itself once a turn ends
-/// (a Codex native goal). `false` with no live control.
-pub(crate) fn provider_continues_goal(process_state: &AgentProcessState, run_id: &str) -> bool {
-    with_session_control(process_state, run_id, |control, _claim| {
-        Ok(super::codex::app_server_continues_goal(control))
-    })
-    .unwrap_or(false)
-}
-
 /// Whether the run's provider is still serving `provider_turn_id`: `Some(false)`
 /// once its reader has observed that turn end. `None` when nothing here can
 /// answer: no process for the run, no control, or a provider that does not

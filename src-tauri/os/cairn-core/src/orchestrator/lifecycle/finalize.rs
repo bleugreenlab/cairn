@@ -201,7 +201,7 @@ fn finish_warm_transition(orch: &Orchestrator, run_id: &str, turn_id: Option<&st
         reduce_nodeless_delegated_child(orch, &job_id);
         settle_missing_return(orch, &job_id, run_id);
         settle_missing_handoff(orch, &job_id, run_id);
-        reconcile_warm_codex_goal_from_job(orch, run_id, &job_id);
+        reconcile_warm_codex_goal_from_job(orch, run_id, &job_id, turn_id);
         // Turn-end: the agent went idle. Emit a fact-driven event so any
         // in-flight `watch` learns the issue is actionable (or resolved)
         // without depending on the recompute sweep poke that this work
@@ -325,7 +325,29 @@ fn goal_reconciliation_for_job_status(status: &str) -> Option<GoalReconciliation
     }
 }
 
-fn reconcile_warm_codex_goal_from_job(orch: &Orchestrator, run_id: &str, job_id: &str) {
+/// Whether watchdog recovery cut `turn_id`. Recovery owns that job's
+/// continuation: its successor turn.
+fn watchdog_cut(orch: &Orchestrator, turn_id: &str) -> bool {
+    blocking_text_lookup(
+        orch,
+        turn_id,
+        "SELECT id FROM turns WHERE id = ?1 AND end_reason = 'watchdog_recovery'",
+        TextColumn::Optional,
+    )
+    .is_some()
+}
+
+/// A park after a watchdog cut never lifts a paused goal. Its job reads
+/// runnable only because recovery is about to start the successor turn, and a
+/// goal set active on the idle thread would start a provider turn racing that
+/// successor (codex-contract `interrupt_does_not_continue_an_active_goal`).
+/// The goal is still read, and an operator's goal-off intent still pauses it.
+fn reconcile_warm_codex_goal_from_job(
+    orch: &Orchestrator,
+    run_id: &str,
+    job_id: &str,
+    turn_id: Option<&str>,
+) {
     let Some(status) = blocking_text_lookup(
         orch,
         job_id,
@@ -339,7 +361,19 @@ fn reconcile_warm_codex_goal_from_job(orch: &Orchestrator, run_id: &str, job_id:
         log::error!("Cannot reconcile Codex goal for job {job_id}: unknown status {status}");
         return;
     };
+    let recovery_continues = goal_status == GoalReconciliation::Active
+        && turn_id.is_some_and(|turn| watchdog_cut(orch, turn));
     let reconciled = crate::execution::jobs::goal_intent_for_job(orch, job_id).and_then(|intent| {
+        if recovery_continues {
+            return crate::backends::stdin::reactivate_goal(
+                &orch.process_state,
+                run_id,
+                None,
+                crate::execution::jobs::JobRunnable::Unknown,
+                intent,
+            )
+            .map(drop);
+        }
         crate::backends::stdin::reconcile_goal(&orch.process_state, run_id, goal_status, intent)
     });
     if let Err(error) = reconciled {

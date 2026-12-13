@@ -2871,6 +2871,14 @@ pub struct ResumeContext {
     /// Typed operator attention that may reactivate a paused goal. Passive
     /// bookkeeping resumes leave this absent.
     pub goal_reactivation: Option<GoalReactivation>,
+    /// Deliver without reconciling the native goal, leaving it as it stands.
+    /// Set by watchdog recovery, whose successor must be the job's only
+    /// continuation: lifting a paused goal would set it active on a Codex
+    /// thread that is idle before this turn starts (or again, if the turn is
+    /// short, right after), and Codex then starts a goal turn of its own. A
+    /// paused goal stays as it was before the cut, and the warm park has
+    /// already applied the operator's goal intent.
+    pub leave_goal_untouched: bool,
     /// Reuse this pre-created, still-pending successor turn (an owned-wait
     /// resolution's `WaitResolved` turn, or a late permission answer's
     /// `permission_response` turn) instead of allocating a follow-up. It is
@@ -2921,6 +2929,8 @@ pub(crate) struct HeldContinuation {
     restart_target_turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     carried_thread_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    leave_goal_untouched: bool,
 }
 impl HeldContinuation {
     fn capture(
@@ -2960,6 +2970,7 @@ impl HeldContinuation {
             },
             restart_target_turn_id: c.restart_target_turn_id,
             carried_thread_message_id: c.carried_thread_message_id,
+            leave_goal_untouched: c.leave_goal_untouched,
         }
     }
 
@@ -3028,6 +3039,7 @@ pub(crate) fn resume_held_continuation(
             goal_reactivation,
             restart_target_turn_id: held.restart_target_turn_id,
             carried_thread_message_id: held.carried_thread_message_id,
+            leave_goal_untouched: held.leave_goal_untouched,
             ..Default::default()
         }),
         intent,
@@ -3115,6 +3127,7 @@ pub(crate) fn continue_automatic_retry(
             answers_open_tool_call: false,
             restart_target_turn_id: None,
             carried_thread_message_id: None,
+            leave_goal_untouched: false,
         }),
     )
 }
@@ -5374,36 +5387,41 @@ fn continue_job_launch_locked_inner(
                 })
             });
         let goal_intent = super::goal_intent_for_job(orch, job_id)?;
-        match crate::backends::stdin::reactivate_goal(
-            &orch.process_state,
-            &run_id,
-            reactivation.as_ref(),
-            job_runnable,
-            goal_intent,
-        )? {
-            crate::backends::stdin::GoalReactivationResult::Lifted { kind, id } => {
-                crate::messages::transcript::insert_goal_reactivated_sync(
-                    orch,
-                    &run_id,
-                    &session_id,
-                    &turn_id,
-                    kind,
-                    id.as_deref().unwrap_or(resume_id),
-                )?;
-            }
-            crate::backends::stdin::GoalReactivationResult::StillPaused { cause } => {
-                if let Some(trigger) = reactivation.as_ref() {
-                    crate::messages::transcript::insert_goal_release_refused_sync(
+        let leave_goal_untouched = prompt_resume
+            .as_ref()
+            .is_some_and(|context| context.leave_goal_untouched);
+        if !leave_goal_untouched {
+            match crate::backends::stdin::reactivate_goal(
+                &orch.process_state,
+                &run_id,
+                reactivation.as_ref(),
+                job_runnable,
+                goal_intent,
+            )? {
+                crate::backends::stdin::GoalReactivationResult::Lifted { kind, id } => {
+                    crate::messages::transcript::insert_goal_reactivated_sync(
                         orch,
                         &run_id,
                         &session_id,
                         &turn_id,
-                        trigger,
-                        &cause,
+                        kind,
+                        id.as_deref().unwrap_or(resume_id),
                     )?;
                 }
+                crate::backends::stdin::GoalReactivationResult::StillPaused { cause } => {
+                    if let Some(trigger) = reactivation.as_ref() {
+                        crate::messages::transcript::insert_goal_release_refused_sync(
+                            orch,
+                            &run_id,
+                            &session_id,
+                            &turn_id,
+                            trigger,
+                            &cause,
+                        )?;
+                    }
+                }
+                crate::backends::stdin::GoalReactivationResult::Active => {}
             }
-            crate::backends::stdin::GoalReactivationResult::Active => {}
         }
         crate::backends::stdin::send_user_message(
             &orch.process_state,

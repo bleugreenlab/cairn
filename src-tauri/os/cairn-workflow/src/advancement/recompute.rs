@@ -431,13 +431,15 @@ pub(super) async fn turn_facts_with(
     ))
 }
 
-/// Whether a watchdog recovery holds its claim on Cairn turn `turn_id`.
+/// Whether a watchdog recovery holds its claim on the run and session of Cairn
+/// turn `turn_id`, the job's watchdog-cut work head.
 ///
-/// A lease names the turn it watches by Cairn's turn id for a provider that
-/// Cairn continues with a successor turn after an exact interrupt (Claude,
-/// Antigravity). A Codex lease names the provider's own turn, which this never
-/// matches: Codex continues its own goal after the interrupt, and its
-/// recovery does not decide the job's next turn.
+/// Matched on the run and session, not on the turn the lease names: a Claude
+/// or Antigravity lease names Cairn's turn, a Codex lease the provider's own,
+/// and every provider's job is continued by the recovery's successor turn.
+/// The only caller asks about a head the watchdog cut, so the claim on its run
+/// and session is the recovery that cut it; a newer turn there would be the
+/// head instead.
 ///
 /// Whatever the run does meanwhile: a run that exits while the claim is held
 /// (a process that dies, or a runner restart) must not let its finalize
@@ -453,7 +455,6 @@ async fn watchdog_recovery_holds_turn(cache: &StatementCache<'_>, turn_id: &str)
             "SELECT 1 FROM turns t
                JOIN codex_watchdog_leases w
                  ON w.run_id = t.run_id AND w.session_id = t.session_id
-                AND w.provider_turn_id = t.id
               WHERE t.id = ?1 AND w.state = 'recovery_claimed'
               LIMIT 1",
             (turn_id,),
@@ -3752,6 +3753,51 @@ mod turn_facts_tests {
             .await
             .unwrap();
         }
+    }
+
+    /// A claimed recovery holds a watchdog-cut head live whatever turn its
+    /// lease names: a Codex lease names the provider's turn, which no `turns`
+    /// row carries. Released, the cut turn settles.
+    #[tokio::test]
+    async fn a_claim_on_the_cut_turns_run_holds_it_whatever_turn_the_lease_names() {
+        let db = facts_db().await;
+        db.write(|conn| {
+            Box::pin(async move {
+                insert_job(conn, "cut").await?;
+                conn.execute_batch(
+                    "INSERT INTO sessions(id,job_id,backend,status,sequence,created_at,updated_at)
+                       VALUES('cut-session','cut','codex','open',1,1,1);
+                     INSERT INTO runs(id,job_id,session_id,status,created_at,updated_at)
+                       VALUES('cut-run','cut','cut-session','live',1,1);
+                     INSERT INTO turns(id,job_id,session_id,run_id,state,start_reason,end_reason,
+                         sequence,created_at,updated_at,ended_at)
+                       VALUES('cut-a','cut','cut-session','cut-run','interrupted','initial',
+                         'watchdog_recovery',1,10,20,20);
+                     UPDATE jobs SET current_turn_id='cut-a' WHERE id='cut';
+                     INSERT INTO codex_watchdog_leases(run_id,session_id,provider_turn_id,generation,
+                         runner_boot_id,phase,phase_deadline_at,last_provider_progress_at,
+                         last_worker_heartbeat_at,armed_at,updated_at,state)
+                       VALUES('cut-run','cut-session','provider-turn','g','boot',
+                         'post_tool_continuation',15,10,10,10,30,'recovery_claimed');",
+                )
+                .await?;
+                let held = turn_facts(conn, "cut").await?;
+                assert!(held.awaiting_watchdog_recovery, "{held:?}");
+                assert!(held.live(), "{held:?}");
+
+                conn.execute(
+                    "UPDATE codex_watchdog_leases SET state='terminalized' WHERE run_id='cut-run'",
+                    (),
+                )
+                .await?;
+                let released = turn_facts(conn, "cut").await?;
+                assert!(!released.awaiting_watchdog_recovery, "{released:?}");
+                assert!(released.latest_turn_settled(), "{released:?}");
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
     }
 
     /// A pointer naming another job's turn and a chain of refused launches

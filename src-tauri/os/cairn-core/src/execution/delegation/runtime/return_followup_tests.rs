@@ -416,6 +416,94 @@ async fn a_task_cut_off_by_its_provider_is_still_asked_for_its_return() {
         "the re-prompt answers the turn that was cut off"
     );
 }
+/// A Codex task whose turn the watchdog cut off is continued by the recovery
+/// that cut it, whose claim holds the task `running`: the turn-end does not
+/// also ask for its return, which would give the task a second successor.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_reprompt_while_watchdog_recovery_holds_a_cut_codex_task() {
+    use crate::agent_process::completion::{
+        ProviderInterruption, SessionLifetime, SessionTurnCompletion, SessionTurnOutcome,
+    };
+    use crate::orchestrator::lifecycle::{apply_codex_turn_completion, CodexTurnContext};
+    use crate::runs::watchdog_ledger::{
+        arm_watchdog, claim_watchdog_recovery, NewWatchdogLease, WatchdogIdentity, WatchdogPhase,
+    };
+
+    let (orch, child, _requests) = spawn_and_park("return-followup-watchdog-cut.db").await;
+    open_codex_child_turn(&orch, &child).await;
+    say(&orch, "run-child", "child-turn-1", LAST_WORDS).await;
+    let identity = WatchdogIdentity {
+        run_id: "run-child".into(),
+        session_id: "session-child".into(),
+        provider_turn_id: "provider-child-1".into(),
+        generation: "generation".into(),
+    };
+    arm_watchdog(
+        &orch.db.local,
+        NewWatchdogLease {
+            identity: identity.clone(),
+            runner_boot_id: "boot".into(),
+            phase: WatchdogPhase::PostToolContinuation,
+            phase_deadline_at: 150,
+            now: 100,
+        },
+        "post-tool-silence".into(),
+    )
+    .await
+    .unwrap();
+    assert!(claim_watchdog_recovery(&orch.db.local, &identity, 300)
+        .await
+        .unwrap());
+
+    on_blocking_thread(&orch, |orch| {
+        apply_codex_turn_completion(
+            orch,
+            &orch.db.local,
+            &orch.services.emitter,
+            "run-child",
+            Some("session-child"),
+            SessionTurnCompletion {
+                outcome: SessionTurnOutcome::Interrupted(ProviderInterruption {
+                    provider_turn_id: Some("provider-child-1".into()),
+                    provider_reason: Some("interrupted".into()),
+                    cause: Some(cairn_models::interface::session::InterruptCause::WatchdogPostTool),
+                }),
+                usage: crate::agent_process::stream::TokenCounts::default(),
+                session_lifetime: SessionLifetime::Persistent,
+            },
+            CodexTurnContext {
+                fatal_cause: None,
+                accounting_only: false,
+                process_identity: orch
+                    .process_state
+                    .capture_process_identity("run-child")
+                    .unwrap(),
+                owner: orch
+                    .process_state
+                    .get_current_turn_id("run-child")
+                    .and_then(|id| orch.process_state.capture_turn_owner("run-child", &id)),
+                failure_disposition:
+                    cairn_session::agent_process::completion::TurnFailureDisposition::Unhandled,
+            },
+        );
+    })
+    .await;
+    assert_eq!(
+        text(
+            &orch,
+            "SELECT state || '/' || end_reason FROM turns WHERE id = 'child-turn-1'"
+        )
+        .await
+        .as_deref(),
+        Some("interrupted/watchdog_recovery")
+    );
+    assert_eq!(job_status(&orch, &child).await, "running");
+    assert_eq!(
+        reprompts(&orch, &child).await,
+        0,
+        "recovery, not the return follow-up, continues the cut task"
+    );
+}
 /// Retry expiry can be an interruption for the transcript, but it is not a
 /// truncated work turn that Cairn should ask to finish.
 #[tokio::test(flavor = "multi_thread")]
