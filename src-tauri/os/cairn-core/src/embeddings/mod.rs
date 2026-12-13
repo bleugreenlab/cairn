@@ -17,6 +17,7 @@ pub mod resource_text;
 pub mod resources;
 pub mod space;
 pub mod status;
+pub mod turn_index;
 pub mod turns;
 pub mod vector;
 pub mod vibe_axes;

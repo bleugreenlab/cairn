@@ -63,6 +63,7 @@ use std::time::{Duration, SystemTime};
 
 use super::embedder::{Corpus, Embed, EmbedFailure, Embedded, Lane, Purpose, VectorKey};
 use super::space::{Reconciled, SpaceKeeper, Trigger};
+use super::turn_index::{self, TurnIndex};
 use super::vector;
 use super::{extract_embeddable_text, truncate_chars, EMBED_TEXT_BUDGET};
 use crate::storage::events::history::{archived_run_sql, archived_session_sql, HistoryReader};
@@ -1679,7 +1680,8 @@ async fn upsert_turn_vector(
 /// comparable even at one width, so only the query's own space is read, and
 /// a switch degrades to "fewer semantic hits" until the sweep refills it,
 /// never to nonsense similarities.
-pub async fn load_vectors(
+#[cfg(test)]
+pub(crate) async fn load_vectors(
     db: &LocalDb,
     project_id: Option<&str>,
     key: &VectorKey,
@@ -1726,21 +1728,28 @@ pub struct ScoredTurn {
     pub similarity: f32,
 }
 
-/// Why the semantic lane gave nothing, when it could tell. `search_reads`
-/// records it, so a search answered from text alone says which path it took.
+/// Why the semantic lane gave nothing. A blended search answered from text
+/// alone says so in one line ([`Decline::line`]), and `search_reads` records
+/// which ([`Decline::as_str`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decline {
     /// No embedding offer has a credential on this device.
     Unconfigured,
-    /// The embedding gate is closed after provider failures.
-    Paused,
-    /// The query did not embed within [`QUERY_EMBED_TIMEOUT`].
-    Slow,
-    /// The scope holds no vectors in the query's space.
+    /// The embedding gate is closed after provider failures until `retry_at`.
+    Paused { retry_at: SystemTime },
+    /// The query did not embed within `bound` of the search starting.
+    Slow { bound: Duration },
+    /// The selected model's deployment is not ready to serve.
+    NotReady,
+    /// The resident index of the active space is still loading.
+    Warming,
+    /// The scope holds no vectors in the active space.
     NoVectors,
     /// No stored turn is positively similar to the query.
     NoMatch,
-    /// The embed, the vector load, or resolving the hits failed.
+    /// A filter the lane cannot express (`role=`, `in=title`) stood it down.
+    Filtered,
+    /// The embed, or resolving the hits, failed.
     Failed,
 }
 
@@ -1748,12 +1757,41 @@ impl Decline {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Unconfigured => "unconfigured",
-            Self::Paused => "paused",
-            Self::Slow => "slow",
+            Self::Paused { .. } => "paused",
+            Self::Slow { .. } => "slow",
+            Self::NotReady => "not_ready",
+            Self::Warming => "warming",
             Self::NoVectors => "no_vectors",
             Self::NoMatch => "no_match",
+            Self::Filtered => "filtered",
             Self::Failed => "failed",
         }
+    }
+
+    /// The line a blended search answered from text alone carries.
+    pub fn line(self) -> String {
+        let why = match self {
+            Self::Unconfigured => "no embedding model is configured on this device".to_string(),
+            Self::Paused { retry_at } => {
+                let at = retry_at
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_secs() as i64);
+                format!(
+                    "embedding is paused until {} after provider errors",
+                    crate::clock::stamp(at).unwrap_or_else(|| at.to_string())
+                )
+            }
+            Self::Slow { bound } => {
+                format!("the query did not embed within {} ms", bound.as_millis())
+            }
+            Self::NotReady => "the embedding model is not loaded yet".to_string(),
+            Self::Warming => "the turn vectors are still loading".to_string(),
+            Self::NoVectors => "nothing in this scope has been embedded yet".to_string(),
+            Self::NoMatch => "no embedded turn is similar to the query".to_string(),
+            Self::Filtered => "role= and in=title cannot be matched by meaning".to_string(),
+            Self::Failed => "embedding the query failed".to_string(),
+        };
+        format!("Lexical only: {why}.")
     }
 }
 
@@ -1763,10 +1801,10 @@ pub struct LaneTiming {
     /// When the query was handed to the embedder.
     pub embed_started: Option<std::time::Instant>,
     pub embed_ms: Option<u64>,
-    /// Time spent getting the resident vectors, across every read of them.
+    /// Taking the published index; a read never loads it.
     pub vector_load_ms: Option<u64>,
     pub scan_ms: Option<u64>,
-    /// Whether a read had to load the vectors, or wait on another load.
+    /// Whether the index of the active space was not yet loaded.
     pub cold: bool,
     /// Whether a background embedding request was in flight when the query
     /// was sent.
@@ -1791,26 +1829,23 @@ pub fn elapsed_ms(since: std::time::Instant) -> u64 {
     u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// How long a resident copy of the vectors is trusted before it is reloaded.
-///
-/// Matched to the sweep's idle cadence: a newly embedded turn becomes
-/// retrievable about as fast as it becomes embedded, and no faster, which is
-/// invisible to anyone searching.
-const CACHE_TTL_SECS: u64 = 60;
+/// How long the meaning lane of a blended search may take, from the moment
+/// the search starts: past it the text lane's answer is returned alone, with
+/// the line saying so. It bounds the query's embed, which is the only phase
+/// that waits on anything; the scan of the resident index is arithmetic.
+/// Set above the query embed's measured p99 on the live deployment.
+pub const SEMANTIC_DEADLINE: Duration = Duration::from_millis(400);
 
-/// Cache key standing for "every project".
-const ALL_PROJECTS: &str = "";
+/// How often the keeper reads the vectors stored since its index was built.
+const REFRESH_EVERY: Duration = Duration::from_secs(30);
 
-/// The longest a search waits for its query to embed before answering from
-/// text alone.
-///
-/// The lane is additive and interactive, while the door it embeds through is
-/// built for background consumers: the facet retries a transient failure
-/// inside the call (seconds of backoff, or up to three request timeouts), and
-/// a person typing into the palette should not wait out any of it. The embed
-/// still runs to the end on its blocking task, which settles the shared gate
-/// itself, so a search that stops waiting still records how it went.
-const QUERY_EMBED_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
+/// Every this many refreshes the keeper also checks which rows left
+/// `turn_embeddings` (about every ten minutes).
+const MEMBERSHIP_EVERY: u32 = 20;
+
+/// Query vectors remembered, newest first: a repeated query (paging, a
+/// palette re-render, a re-run) is neither embedded nor varied again.
+const QUERY_VECTORS: usize = 256;
 
 // This lane cannot tell you whether it found anything, and does not try.
 //
@@ -1829,30 +1864,27 @@ const QUERY_EMBED_TIMEOUT: std::time::Duration = std::time::Duration::from_milli
 //   are simply the same shape.
 //
 // So there is no threshold to tune, and the judgment is made where the evidence
-// exists: `crate::search` runs this lane only when the text index found
+// exists: `crate::search` uses this lane only when the text index found
 // something. A query whose words appear nowhere in the corpus gets silence,
 // which is both the honest answer and the one search already gave.
 
-struct CachedVectors {
-    loaded_at: std::time::Instant,
-    vectors: std::sync::Arc<Vec<TurnVector>>,
+/// The semantic lane's read side: the resident [`TurnIndex`] of the active
+/// space, the query vectors it has embedded, and the ranking of one against
+/// the other.
+///
+/// The index is loaded and kept current in the background
+/// ([`Self::spawn_keeper`]); a query reads the snapshot published when it
+/// starts and never waits on a load. Before the first load finishes, or while
+/// a switch of space reloads it, the lane declines with [`Decline::Warming`].
+pub struct SemanticSearch {
+    index: std::sync::RwLock<Option<Arc<TurnIndex>>>,
+    /// One refresh at a time.
+    refreshing: tokio::sync::Mutex<()>,
+    queries: std::sync::Mutex<std::collections::VecDeque<RememberedQuery>>,
 }
 
-/// The semantic lane's read side: embeds a query and ranks stored span vectors
-/// against it.
-///
-/// The vectors live resident because the corpus is both small enough to scan
-/// exhaustively and too large to re-read per query — the command palette
-/// searches as the operator types, and a workspace's vectors are tens of
-/// megabytes. Holding them makes each query pure arithmetic over a few tens of
-/// thousands of short vectors.
-pub struct SemanticSearch {
-    cache: tokio::sync::RwLock<HashMap<String, CachedVectors>>,
-    /// Serializes cache misses. Without it, two searches arriving after the TTL
-    /// lapses each load the whole corpus — tens of megabytes, twice — which a
-    /// fast typist reaches routinely through the debounced palette.
-    loading: tokio::sync::Mutex<()>,
-}
+/// A query's vector, by the space and the text it was embedded from.
+type RememberedQuery = (VectorKey, String, Arc<Vec<f32>>);
 
 impl Default for SemanticSearch {
     fn default() -> Self {
@@ -1863,208 +1895,259 @@ impl Default for SemanticSearch {
 impl SemanticSearch {
     pub fn new() -> Self {
         Self {
-            cache: tokio::sync::RwLock::new(HashMap::new()),
-            loading: tokio::sync::Mutex::new(()),
+            index: std::sync::RwLock::new(None),
+            refreshing: tokio::sync::Mutex::new(()),
+            queries: std::sync::Mutex::new(std::collections::VecDeque::new()),
         }
     }
 
-    /// Rank stored turns against `query`, embedded through `embedder`, best
-    /// first.
+    /// The published index, if one is loaded.
+    pub fn snapshot(&self) -> Option<Arc<TurnIndex>> {
+        self.index
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn publish(&self, index: Option<TurnIndex>) {
+        *self
+            .index
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = index.map(Arc::new);
+    }
+
+    /// Keep the index of the active space loaded and current for as long as
+    /// the process runs: a first load, a refresh every [`REFRESH_EVERY`], a
+    /// membership check every [`MEMBERSHIP_EVERY`] refreshes, and a full
+    /// reload whenever the space or its generation changes.
+    pub fn spawn_keeper(self: &Arc<Self>, keeper: Arc<SpaceKeeper>) {
+        let search = self.clone();
+        cairn_common::task::spawn(async move {
+            let mut refreshes: u32 = 0;
+            loop {
+                let space = keeper.embedder().active(Corpus::Turns);
+                let membership = refreshes % MEMBERSHIP_EVERY == MEMBERSHIP_EVERY - 1;
+                if let Err(error) = search
+                    .refresh(keeper.db(), space, keeper.generation(), membership)
+                    .await
+                {
+                    log::warn!("semantic search: refreshing the turn vectors failed: {error}");
+                }
+                refreshes = refreshes.wrapping_add(1);
+                tokio::time::sleep(REFRESH_EVERY).await;
+            }
+        });
+    }
+
+    /// Bring the published index up to date with `db` for `space` at
+    /// `generation`: load it whole when none is held for them, else append the
+    /// rows stored since, and with `membership` also drop the rows that left
+    /// and take any that appeared below the highest rowid held.
+    pub async fn refresh(
+        &self,
+        db: &LocalDb,
+        space: Option<VectorKey>,
+        generation: u64,
+        membership: bool,
+    ) -> DbResult<()> {
+        let _one = self.refreshing.lock().await;
+        let Some(space) = space else {
+            self.publish(None);
+            return Ok(());
+        };
+        let current = self
+            .snapshot()
+            .filter(|index| index.space() == &space && index.generation() == generation);
+        let Some(current) = current else {
+            // Another space's copy compares with nothing a query now embeds,
+            // so it goes before the new one is read: never two resident.
+            self.publish(None);
+            let started = std::time::Instant::now();
+            let index = turn_index::load(db, &space, generation).await?;
+            log::info!(
+                "semantic search: {} turn vectors of {} resident ({} MiB) after {} ms",
+                index.len(),
+                space.model,
+                index.vector_bytes() / (1024 * 1024),
+                elapsed_ms(started)
+            );
+            self.publish(Some(index));
+            return Ok(());
+        };
+        let added = turn_index::load_after(db, &space, current.high_water()).await?;
+        let mut next = (!added.is_empty()).then(|| current.with_rows(added));
+        if membership {
+            let base = next.as_ref().unwrap_or(&current);
+            let stored = turn_index::load_rowids(db, &space).await?;
+            let held = base.rowids();
+            let gone: HashSet<i64> = held.difference(&stored).copied().collect();
+            let mut appeared: Vec<i64> = stored.difference(&held).copied().collect();
+            if !gone.is_empty() || !appeared.is_empty() {
+                appeared.sort_unstable();
+                let mut updated = base.without(&gone);
+                updated.extend(turn_index::load_rows(db, &space, &appeared).await?);
+                next = Some(updated);
+            }
+        }
+        if let Some(next) = next {
+            self.publish(Some(next));
+        }
+        Ok(())
+    }
+
+    fn remembered(&self, space: &VectorKey, query: &str) -> Option<Arc<Vec<f32>>> {
+        let mut queries = self
+            .queries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let at = queries
+            .iter()
+            .position(|(held, text, _)| held == space && text == query)?;
+        let entry = queries.remove(at)?;
+        let vector = entry.2.clone();
+        queries.push_front(entry);
+        Some(vector)
+    }
+
+    fn remember(&self, space: &VectorKey, query: &str, vector: Arc<Vec<f32>>) {
+        let mut queries = self
+            .queries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queries.push_front((space.clone(), query.to_string(), vector));
+        queries.truncate(QUERY_VECTORS);
+    }
+
+    /// Rank stored turns against `query`, best first, within `project_id`
+    /// (every project when `None`).
     ///
-    /// Returns `None` whenever the lane cannot answer — no vectors stored yet,
-    /// embedding not configured or paused, or the query failing to embed.
-    /// Every one is the same instruction to the caller: serve the full-text
-    /// answer unchanged. The lane is additive, never required.
+    /// `Err` is the lane declining, and every decline is the same instruction
+    /// to the caller: serve the text answer unchanged, and say why. The query
+    /// is embedded once, before `deadline` or not at all; nothing here waits
+    /// on the index loading.
     ///
     /// It does NOT judge whether its answer is any good; it cannot. See the
     /// note on that above.
     ///
-    /// `top_k: None` returns every turn with a positive similarity.
-    ///
-    /// `timing` receives where the call spent its time and, on `None`, the
-    /// [`Decline`] when the lane could tell why.
+    /// `top_k: None` returns every turn with a positive similarity. `timing`
+    /// receives where the call spent its time and any decline.
     pub async fn rank_turns(
         &self,
         embedder: &dyn Embed,
-        db: &LocalDb,
         project_id: Option<&str>,
         query: &str,
         top_k: Option<usize>,
+        deadline: std::time::Instant,
         timing: &mut LaneTiming,
-    ) -> Option<Vec<ScoredTurn>> {
-        if query.trim().is_empty() || top_k == Some(0) {
-            return None;
+    ) -> Result<Vec<ScoredTurn>, Decline> {
+        let ranked = self
+            .rank(embedder, project_id, query, top_k, deadline, timing)
+            .await;
+        if let Err(decline) = ranked {
+            timing.decline = Some(decline);
         }
-        // Nothing to compare against in the active space: answer without
-        // sending the query anywhere.
-        if let Some(active) = embedder.active(Corpus::Turns) {
-            if active.dims.is_some() {
-                let Some(vectors) = self.vectors(db, project_id, &active, timing).await else {
-                    timing.decline = Some(Decline::Failed);
-                    return None;
-                };
-                if vectors.is_empty() {
-                    timing.decline = Some(Decline::NoVectors);
-                    return None;
-                }
-            }
-        }
+        ranked
+    }
 
-        // Asymmetric embedding is the validated retrieval win: the corpus is
-        // embedded as documents, the query as a query.
-        timing.background_in_flight = embedder.background_in_flight();
-        let embed_started = std::time::Instant::now();
-        timing.embed_started = Some(embed_started);
-        let embedding = embedder.embed(
-            Lane::Interactive,
-            Corpus::Turns,
-            Purpose::Query,
-            vec![query.to_string()],
-        );
-        let embedded = tokio::time::timeout(QUERY_EMBED_TIMEOUT, embedding).await;
-        timing.embed_ms = Some(elapsed_ms(embed_started));
-        let (query_vector, space) = match embedded {
-            Ok(Ok(mut embedded)) => {
-                let space = VectorKey {
+    async fn rank(
+        &self,
+        embedder: &dyn Embed,
+        project_id: Option<&str>,
+        query: &str,
+        top_k: Option<usize>,
+        deadline: std::time::Instant,
+        timing: &mut LaneTiming,
+    ) -> Result<Vec<ScoredTurn>, Decline> {
+        if query.trim().is_empty() || top_k == Some(0) {
+            return Ok(Vec::new());
+        }
+        let health = embedder.health();
+        let Some(active) = embedder.active(Corpus::Turns).filter(|_| health.configured) else {
+            return Err(Decline::Unconfigured);
+        };
+        if let Some(retry_at) = health.retry_at.filter(|at| *at > SystemTime::now()) {
+            return Err(Decline::Paused { retry_at });
+        }
+        let read = std::time::Instant::now();
+        let index = self.snapshot().filter(|index| index.serves(&active));
+        timing.vector_load_ms = Some(elapsed_ms(read));
+        let Some(index) = index else {
+            timing.cold = true;
+            return Err(Decline::Warming);
+        };
+        // Nothing to compare against: answer without sending the query.
+        if !index.holds(project_id) {
+            return Err(Decline::NoVectors);
+        }
+        let query_vector = match self.remembered(index.space(), query) {
+            Some(vector) => vector,
+            None => {
+                timing.background_in_flight = embedder.background_in_flight();
+                let started = std::time::Instant::now();
+                timing.embed_started = Some(started);
+                let within = deadline.saturating_duration_since(started);
+                // Asymmetric embedding is the validated retrieval win: the
+                // corpus is embedded as documents, the query as a query.
+                let embedded = if within.is_zero() {
+                    Err(EmbedFailure::TimedOut(within))
+                } else {
+                    embedder
+                        .embed_query(Corpus::Turns, query.to_string(), within)
+                        .await
+                };
+                timing.embed_ms = Some(elapsed_ms(started));
+                let mut embedded = embedded.map_err(|failure| {
+                    log::debug!("semantic search: the query did not embed: {failure}");
+                    match failure {
+                        EmbedFailure::Unconfigured => Decline::Unconfigured,
+                        EmbedFailure::Paused { retry_at } => Decline::Paused { retry_at },
+                        EmbedFailure::TimedOut(_) => Decline::Slow {
+                            bound: SEMANTIC_DEADLINE,
+                        },
+                        EmbedFailure::NotReady(_) => Decline::NotReady,
+                        EmbedFailure::Failed(_) | EmbedFailure::Rejected(_) => Decline::Failed,
+                    }
+                })?;
+                // The space moved between reading the index and the answer.
+                if !index.serves(&VectorKey {
                     model: embedded.model.clone(),
                     dims: Some(embedded.dims),
-                };
-                let Some(vector) = embedded.vectors.pop() else {
-                    timing.decline = Some(Decline::Failed);
-                    return None;
-                };
-                timing.query_vector = Some(QueryVector {
-                    values: vector.clone(),
-                    model: embedded.model.clone(),
-                    dims: embedded.dims,
-                });
-                (vector, space)
-            }
-            Ok(Err(failure)) => {
-                log::debug!("semantic search: embedding the query failed: {failure}");
-                timing.decline = Some(match failure {
-                    EmbedFailure::Unconfigured => Decline::Unconfigured,
-                    EmbedFailure::Paused { .. } => Decline::Paused,
-                    EmbedFailure::Failed(_) | EmbedFailure::Rejected(_) => Decline::Failed,
-                });
-                return None;
-            }
-            Err(_) => {
-                log::debug!(
-                    "semantic search: the query did not embed within {QUERY_EMBED_TIMEOUT:?}"
-                );
-                timing.decline = Some(Decline::Slow);
-                return None;
+                }) {
+                    return Err(Decline::Warming);
+                }
+                let vector = Arc::new(embedded.vectors.pop().ok_or(Decline::Failed)?);
+                self.remember(index.space(), query, vector.clone());
+                vector
             }
         };
-
-        // Compared only against the query's own space.
-        let Some(vectors) = self.vectors(db, project_id, &space, timing).await else {
-            timing.decline = Some(Decline::Failed);
-            return None;
-        };
-        let scan_started = std::time::Instant::now();
-        let mut scored: Vec<ScoredTurn> = vectors
-            .iter()
-            .filter(|turn| turn.embedding.len() == query_vector.len())
-            .filter_map(|turn| {
-                let similarity = vector::cosine_similarity(&query_vector, &turn.embedding);
-                // A negative cosine is actively opposed, never a candidate.
-                (similarity > 0.0).then(|| ScoredTurn {
-                    turn_id: turn.turn_id.clone(),
-                    session_id: turn.session_id.clone(),
-                    job_id: turn.job_id.clone(),
-                    sequence: turn.sequence,
-                    similarity,
-                })
-            })
-            .collect();
-        if scored.is_empty() {
-            timing.scan_ms = Some(elapsed_ms(scan_started));
-            timing.decline = Some(if vectors.is_empty() {
-                Decline::NoVectors
-            } else {
-                Decline::NoMatch
-            });
-            return None;
-        }
-        scored.sort_by(|a, b| {
-            b.similarity
-                .partial_cmp(&a.similarity)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.turn_id.cmp(&b.turn_id))
+        timing.query_vector = Some(QueryVector {
+            values: query_vector.as_ref().clone(),
+            model: index.space().model.clone(),
+            dims: query_vector.len() as u32,
         });
-        if let Some(top_k) = top_k {
-            scored.truncate(top_k);
+        let scan = std::time::Instant::now();
+        let project = project_id.map(str::to_string);
+        let scored = tokio::task::spawn_blocking(move || {
+            index.top(&query_vector, project.as_deref(), top_k)
+        })
+        .await
+        .map_err(|_| Decline::Failed)?;
+        timing.scan_ms = Some(elapsed_ms(scan));
+        if scored.is_empty() {
+            return Err(Decline::NoMatch);
         }
-        timing.scan_ms = Some(elapsed_ms(scan_started));
-        Some(scored)
+        Ok(scored)
     }
 
-    /// [`Self::resident`], with the time it took and whether it was cold
-    /// added to `timing`.
-    async fn vectors(
-        &self,
-        db: &LocalDb,
-        project_id: Option<&str>,
-        space: &VectorKey,
-        timing: &mut LaneTiming,
-    ) -> Option<std::sync::Arc<Vec<TurnVector>>> {
-        let started = std::time::Instant::now();
-        let resident = self.resident(db, project_id, space).await;
-        *timing.vector_load_ms.get_or_insert(0) += elapsed_ms(started);
-        let (vectors, cold) = resident?;
-        timing.cold |= cold;
-        Some(vectors)
-    }
-
-    /// The resident vectors for a scope in one space, reloading a stale or
-    /// absent copy, and whether this read was cold: it loaded them, or waited
-    /// while another read did. Keyed by the space as well as the project, so
-    /// a switch never serves the old model's copy.
-    async fn resident(
-        &self,
-        db: &LocalDb,
-        project_id: Option<&str>,
-        space: &VectorKey,
-    ) -> Option<(std::sync::Arc<Vec<TurnVector>>, bool)> {
-        let key = format!(
-            "{}\u{1f}{}\u{1f}{}",
-            project_id.unwrap_or(ALL_PROJECTS),
-            space.model,
-            space.dims.map_or(String::new(), |dims| dims.to_string())
-        );
-        if let Some(fresh) = self.cached(&key).await {
-            return Some((fresh, false));
-        }
-        // Whoever wins the race loads; the rest re-check and take that result.
-        let _guard = self.loading.lock().await;
-        if let Some(fresh) = self.cached(&key).await {
-            return Some((fresh, true));
-        }
-        let loaded = match load_vectors(db, project_id, space).await {
-            Ok(loaded) => std::sync::Arc::new(loaded),
-            Err(error) => {
-                log::debug!("semantic search: loading span vectors failed: {error}");
-                return None;
-            }
-        };
-        self.cache.write().await.insert(
-            key,
-            CachedVectors {
-                loaded_at: std::time::Instant::now(),
-                vectors: loaded.clone(),
-            },
-        );
-        Some((loaded, true))
-    }
-
-    /// The cached vectors for `key` if they are still within the TTL.
-    async fn cached(&self, key: &str) -> Option<std::sync::Arc<Vec<TurnVector>>> {
-        let cache = self.cache.read().await;
-        let entry = cache.get(key)?;
-        (entry.loaded_at.elapsed() < std::time::Duration::from_secs(CACHE_TTL_SECS))
-            .then(|| entry.vectors.clone())
+    /// A search over `db`'s vectors in `embedder`'s space, loaded.
+    #[cfg(test)]
+    pub(crate) async fn loaded(db: &LocalDb, embedder: &dyn Embed) -> Self {
+        let search = Self::new();
+        search
+            .refresh(db, embedder.active(Corpus::Turns), 0, false)
+            .await
+            .expect("the turn vectors load");
+        search
     }
 }
 
@@ -3062,13 +3145,14 @@ mod tests {
 
         // The ranker compares only within the query's space.
         let embedder = StubEmbed::new("m2", 3);
-        let ranked = SemanticSearch::new()
+        let ranked = SemanticSearch::loaded(&db, &embedder)
+            .await
             .rank_turns(
                 &embedder,
-                &db,
                 None,
                 "anything",
                 Some(5),
+                far_deadline(),
                 &mut LaneTiming::default(),
             )
             .await
@@ -3078,13 +3162,15 @@ mod tests {
             ["turn-new"]
         );
         // And the resident copy is per space: m1's search sees only m1.
-        let ranked = SemanticSearch::new()
+        let m1 = StubEmbed::new("m1", 3);
+        let ranked = SemanticSearch::loaded(&db, &m1)
+            .await
             .rank_turns(
-                &StubEmbed::new("m1", 3),
-                &db,
+                &m1,
                 None,
                 "anything",
                 Some(5),
+                far_deadline(),
                 &mut LaneTiming::default(),
             )
             .await
@@ -3095,8 +3181,13 @@ mod tests {
         );
     }
 
-    /// A ranking records where its time went, whether its read of the vectors
-    /// was cold, and why it gave nothing when it can tell.
+    fn far_deadline() -> std::time::Instant {
+        std::time::Instant::now() + Duration::from_secs(60)
+    }
+
+    /// A ranking records where its time went and why it gave nothing: it
+    /// declines while the index is not loaded rather than loading it, and
+    /// answers from the index once the keeper has.
     #[tokio::test(flavor = "current_thread")]
     async fn a_ranking_records_its_phases_and_why_it_declined() {
         let db = migrated_db().await;
@@ -3107,39 +3198,231 @@ mod tests {
         let embedder = StubEmbed::new("m2", 3);
         async fn rank(
             search: &SemanticSearch,
-            db: &LocalDb,
             embedder: &StubEmbed,
+            query: &str,
             timing: &mut LaneTiming,
-        ) -> Option<Vec<ScoredTurn>> {
+        ) -> Result<Vec<ScoredTurn>, Decline> {
             search
-                .rank_turns(embedder, db, None, "anything", Some(5), timing)
+                .rank_turns(embedder, None, query, Some(5), far_deadline(), timing)
                 .await
         }
 
-        let mut first = LaneTiming::default();
-        assert!(rank(&search, &db, &embedder, &mut first).await.is_some());
-        assert!(first.cold, "the first read loads the vectors");
-        assert!(first.embed_started.is_some());
-        assert!(first.embed_ms.is_some());
-        assert!(first.vector_load_ms.is_some());
-        assert!(first.scan_ms.is_some());
-        assert_eq!(first.decline, None);
+        let mut cold = LaneTiming::default();
+        assert_eq!(
+            rank(&search, &embedder, "anything", &mut cold).await,
+            Err(Decline::Warming)
+        );
+        assert!(cold.cold);
+        assert_eq!(cold.decline, Some(Decline::Warming));
+        assert_eq!(cold.embed_started, None, "nothing was sent");
 
+        search
+            .refresh(&db, embedder.active(Corpus::Turns), 0, false)
+            .await
+            .unwrap();
         let mut warm = LaneTiming::default();
-        assert!(rank(&search, &db, &embedder, &mut warm).await.is_some());
-        assert!(!warm.cold, "the second read is resident");
+        assert!(rank(&search, &embedder, "anything", &mut warm)
+            .await
+            .is_ok());
+        assert!(!warm.cold);
+        assert!(warm.embed_started.is_some());
+        assert!(warm.embed_ms.is_some());
+        assert!(warm.vector_load_ms.is_some());
+        assert!(warm.scan_ms.is_some());
+        assert_eq!(warm.decline, None);
+
+        // The same query again is not embedded again.
+        let sent = embedder.calls().len();
+        let mut again = LaneTiming::default();
+        assert!(rank(&search, &embedder, "anything", &mut again)
+            .await
+            .is_ok());
+        assert_eq!(embedder.calls().len(), sent);
+        assert_eq!(again.embed_started, None);
 
         embedder.set_paused(true);
         let mut paused = LaneTiming::default();
-        assert!(rank(&search, &db, &embedder, &mut paused).await.is_none());
-        assert_eq!(paused.decline, Some(Decline::Paused));
+        assert!(matches!(
+            rank(&search, &embedder, "anything else", &mut paused).await,
+            Err(Decline::Paused { .. })
+        ));
         assert_eq!(paused.scan_ms, None);
+        embedder.set_paused(false);
 
+        // A project with nothing embedded declines without sending.
+        let sent = embedder.calls().len();
         let mut empty = LaneTiming::default();
-        let other_space = StubEmbed::new("m3", 3);
-        assert!(rank(&search, &db, &other_space, &mut empty).await.is_none());
-        assert_eq!(empty.decline, Some(Decline::NoVectors));
-        assert_eq!(empty.embed_started, None, "nothing was sent");
+        assert_eq!(
+            search
+                .rank_turns(
+                    &embedder,
+                    Some("no-such-project"),
+                    "a third",
+                    Some(5),
+                    far_deadline(),
+                    &mut empty
+                )
+                .await,
+            Err(Decline::NoVectors)
+        );
+        assert_eq!(embedder.calls().len(), sent, "nothing was sent");
+
+        let mut unconfigured = LaneTiming::default();
+        assert_eq!(
+            rank(
+                &search,
+                &StubEmbed::unconfigured(),
+                "anything",
+                &mut unconfigured
+            )
+            .await,
+            Err(Decline::Unconfigured)
+        );
+    }
+
+    /// The keeper's refresh appends what was stored since, drops what left
+    /// `turn_embeddings`, and reloads whole when the space's generation
+    /// moves; a query in between reads the last snapshot, never a load.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_index_follows_the_table_and_a_reload_never_blocks_a_query() {
+        let db = migrated_db().await;
+        seed_project(&db).await;
+        for (turn, created) in [("turn-a", 100), ("turn-b", 200)] {
+            seed_turn(&db, turn, "complete", created, &[("assistant", turn)]).await;
+        }
+        seed_vector(&db, "turn-a", "m2", &[1.0, 0.0, 0.0]).await;
+        let embedder = StubEmbed::new("m2", 3);
+        let space = embedder.active(Corpus::Turns);
+        let search = SemanticSearch::loaded(&db, &embedder).await;
+        let held = |search: &SemanticSearch| search.snapshot().map(|index| index.len());
+        assert_eq!(held(&search), Some(1));
+
+        seed_vector(&db, "turn-b", "m2", &[0.0, 1.0, 0.0]).await;
+        search.refresh(&db, space.clone(), 0, false).await.unwrap();
+        assert_eq!(held(&search), Some(2), "new rows are appended");
+
+        db.execute("DELETE FROM turn_embeddings WHERE turn_id = 'turn-a'", ())
+            .await
+            .unwrap();
+        search.refresh(&db, space.clone(), 0, false).await.unwrap();
+        assert_eq!(
+            held(&search),
+            Some(2),
+            "only a membership check sees a row leave"
+        );
+        search.refresh(&db, space.clone(), 0, true).await.unwrap();
+        assert_eq!(held(&search), Some(1), "the evicted row is dropped");
+        assert!(!search
+            .snapshot()
+            .unwrap()
+            .rowids()
+            .contains(&rowid_of_vector(&db, "turn-a").await.unwrap_or(-1)));
+
+        // A refresh in flight holds the snapshot a query reads, not the
+        // query: with the refresh lock taken, a ranking still answers.
+        let guard = search.refreshing.lock().await;
+        let ranked = search
+            .rank_turns(
+                &embedder,
+                None,
+                "anything",
+                Some(5),
+                far_deadline(),
+                &mut LaneTiming::default(),
+            )
+            .await;
+        assert_eq!(
+            ranked
+                .unwrap()
+                .into_iter()
+                .map(|turn| turn.turn_id)
+                .collect::<Vec<_>>(),
+            ["turn-b"]
+        );
+        drop(guard);
+
+        let before = search.snapshot().unwrap();
+        search.refresh(&db, space, 1, false).await.unwrap();
+        let after = search.snapshot().unwrap();
+        assert_eq!(after.generation(), 1, "a new generation reloads whole");
+        assert!(!Arc::ptr_eq(&before, &after));
+    }
+
+    /// A [`StubEmbed`] whose every call takes `delay`.
+    struct SlowEmbed(StubEmbed, Duration);
+
+    #[async_trait::async_trait]
+    impl Embed for SlowEmbed {
+        async fn embed(
+            &self,
+            lane: Lane,
+            corpus: Corpus,
+            purpose: Purpose,
+            texts: Vec<String>,
+        ) -> Result<Embedded, EmbedFailure> {
+            tokio::time::sleep(self.1).await;
+            self.0.embed(lane, corpus, purpose, texts).await
+        }
+        fn active(&self, corpus: Corpus) -> Option<VectorKey> {
+            self.0.active(corpus)
+        }
+        fn space(&self) -> Option<super::super::embedder::EmbedSpace> {
+            self.0.space()
+        }
+        fn ready(&self) -> bool {
+            self.0.ready()
+        }
+        fn health(&self) -> super::super::embedder::EmbedHealth {
+            self.0.health()
+        }
+        fn reset_health(&self) {
+            self.0.reset_health()
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_slow_embed_returns_the_text_lane_within_the_deadline() {
+        let db = migrated_db().await;
+        seed_project(&db).await;
+        seed_turn(&db, "turn-a", "complete", 100, &[("assistant", "a")]).await;
+        seed_vector(&db, "turn-a", "m2", &[1.0, 0.0, 0.0]).await;
+        let slow = SlowEmbed(StubEmbed::new("m2", 3), Duration::from_secs(5));
+        let search = SemanticSearch::loaded(&db, &slow).await;
+        let started = std::time::Instant::now();
+        let mut timing = LaneTiming::default();
+        let ranked = search
+            .rank_turns(
+                &slow,
+                None,
+                "anything",
+                Some(5),
+                started + Duration::from_millis(100),
+                &mut timing,
+            )
+            .await;
+        assert_eq!(
+            ranked,
+            Err(Decline::Slow {
+                bound: SEMANTIC_DEADLINE
+            })
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(600),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(timing.decline.map(Decline::as_str), Some("slow"));
+        assert!(timing.embed_ms.is_some_and(|ms| ms >= 100));
+    }
+
+    async fn rowid_of_vector(db: &LocalDb, turn_id: &str) -> Option<i64> {
+        db.query_one(
+            "SELECT rowid FROM turn_embeddings WHERE turn_id = ?1",
+            params![turn_id],
+            |row| row.i64(0),
+        )
+        .await
+        .ok()
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3672,17 +3955,18 @@ mod tests {
             stopped_at,
             "history held"
         );
-        let ranked = SemanticSearch::new()
+        let ranked = SemanticSearch::loaded(&db, stub.as_ref())
+            .await
             .rank_turns(
                 stub.as_ref(),
-                &db,
                 None,
                 "what happened",
                 Some(3),
+                far_deadline(),
                 &mut LaneTiming::default(),
             )
             .await;
-        assert!(ranked.is_some_and(|turns| !turns.is_empty()));
+        assert!(ranked.is_ok_and(|turns| !turns.is_empty()));
         let query = stub.calls().pop().unwrap();
         assert_eq!(
             (query.lane, query.purpose),

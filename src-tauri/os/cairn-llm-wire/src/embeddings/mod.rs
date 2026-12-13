@@ -43,6 +43,20 @@ fn header_map(provider_name: &str, headers: &[(String, String)]) -> Result<Heade
     Ok(map)
 }
 
+/// The one client every embedding POST is sent on. Its connection pool is
+/// what lets a search's query reach a warm connection instead of paying a
+/// TCP and TLS handshake per embed; each request carries its own timeout.
+fn client() -> Result<&'static reqwest::Client, CompletionError> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let built = cairn_tls::client_builder()
+        .build()
+        .map_err(|error| CompletionError::Upstream(error.to_string()))?;
+    Ok(CLIENT.get_or_init(|| built))
+}
+
 /// One POST of `body` to `url`, answering the reply text of a 2xx.
 ///
 /// A non-2xx is [`CompletionError::Http`]: its status and `Retry-After` as
@@ -63,12 +77,9 @@ fn post(
     hint: fn(u16) -> Option<&'static str>,
     withdrawal: Option<&Withdrawal>,
 ) -> Result<String, CompletionError> {
-    let client = cairn_tls::client_builder()
-        .timeout(timeout)
-        .build()
-        .map_err(|error| CompletionError::Upstream(error.to_string()))?;
-    let request = client
+    let request = client()?
         .post(url)
+        .timeout(timeout)
         .headers(header_map(provider_name, headers).map_err(CompletionError::InvalidRequest)?)
         .json(body);
     let response = withdrawal::send(request, withdrawal).map_err(|error| match error {

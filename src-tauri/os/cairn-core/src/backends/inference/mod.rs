@@ -247,6 +247,20 @@ pub(crate) fn embed_route(
     Ok(embedding_target(route))
 }
 
+/// [`embed_route`] without the wait: where an embedding with `model` goes if a
+/// deployment is ready to take it now, and `None` if it is not. Asking still
+/// queues the request, so an unloaded model loads and a later call answers.
+/// Blocking.
+pub(crate) fn embed_route_now(
+    orch: &Orchestrator,
+    model: &str,
+) -> Result<Option<(EmbedRoute, String)>, String> {
+    match run_db_blocking(|| inference_route::ask(orch, model, VerbKind::Embed, "an embedding"))? {
+        inference_route::Asked::Ready(route) => Ok(Some(embedding_target(route))),
+        inference_route::Asked::Waiting { .. } => Ok(None),
+    }
+}
+
 /// The embeddings endpoint of a ready deployment, and the engine's own name
 /// for the model, which the embedding is sent under.
 fn embedding_target(route: inference_route::Route) -> (EmbedRoute, String) {

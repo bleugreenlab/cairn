@@ -19,10 +19,14 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use super::candidate_limit;
-use super::resource::{lexical, Names};
+use super::reads::SearchTiming;
+use super::resource::{fuse, lexical, semantic_places, Fusion, Names, Place};
+use super::{candidate_limit, semantic_applies};
+use crate::embeddings::embedder::VectorKey;
+use crate::embeddings::turn_index::{self, TurnIndex};
 use crate::models::{SearchContentType, SearchFilters};
 use crate::resource_support::paging::ReadLimits;
+use crate::storage::LocalDb;
 use cairn_db::storage::{SearchDocumentMeta, SearchIndex};
 
 /// The page a model-facing ranked read returns by default.
@@ -72,6 +76,10 @@ struct EvalQuery {
     /// When the search was run (RFC 3339). A document written later did not
     /// exist for its caller, so it takes no place in the ranking measured.
     asked: String,
+    /// cairn/9029's cases: the document the query was taken from (the later
+    /// duplicate whose title it is), which the searcher could not have found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    query_origin: Option<String>,
 }
 
 impl EvalQuery {
@@ -430,6 +438,265 @@ async fn write_fixture(index: &SearchIndex, names: &Names, set: &[EvalQuery], ou
     .expect("corpus written");
 }
 
+/// cairn/9029's 119 cases (`needed.json`), searched as their searchers had
+/// them: project scope, no kind filter (its mode P).
+fn needed_set() -> Vec<EvalQuery> {
+    let mut set: Vec<EvalQuery> =
+        serde_json::from_str(&data("needed.json")).expect("needed.json parses");
+    for case in &mut set {
+        case.kind = None;
+    }
+    set
+}
+
+/// Query vectors embedded as queries with the turns' model, by query text.
+#[derive(Deserialize)]
+struct QueryVectors {
+    model: String,
+    dims: u32,
+    vectors: HashMap<String, Vec<f32>>,
+}
+
+/// The wanted document's rank in `places` as the searcher saw them (only
+/// places that existed when they asked, never the query's own origin nor
+/// cairn/9029's records), within a page; and how many of the first ten are
+/// chat turns. `loose` also takes a sub-document of the wanted address, or a
+/// node's `/artifact` for its plan or report, as cairn/9029's scorer does.
+fn reading(query: &EvalQuery, places: &[Place], loose: bool) -> (Option<usize>, usize) {
+    let asked = query.asked_secs();
+    let origin = query
+        .query_origin
+        .as_deref()
+        .filter(|origin| !origin.ends_with("/chat"));
+    let seen: Vec<&Place> = places
+        .iter()
+        .filter(|place| secs(place.created_at()) <= asked)
+        .filter(|place| {
+            origin.is_none_or(|origin| {
+                place.uri() != origin && !place.uri().starts_with(&format!("{origin}/"))
+            })
+        })
+        .filter(|place| {
+            !place.uri().starts_with("cairn://p/cairn/9029/")
+                && place.uri() != "cairn://p/cairn/9029"
+        })
+        .take(PAGE)
+        .collect();
+    let hit = |uri: &str| {
+        query.wanted.iter().any(|wanted| {
+            uri == wanted
+                || (loose
+                    && (uri.starts_with(&format!("{wanted}/"))
+                        || wanted
+                            .rsplit_once('/')
+                            .is_some_and(|(node, _)| uri == format!("{node}/artifact"))))
+        })
+    };
+    let rank = seen
+        .iter()
+        .position(|place| hit(place.uri()))
+        .map(|position| position + 1);
+    let chat = seen
+        .iter()
+        .take(10)
+        .filter(|place| place.kind() == "chat_turn")
+        .count();
+    (rank, chat)
+}
+
+/// The rankings blended search is chosen between, by label.
+fn rankings() -> Vec<(&'static str, Option<Fusion>)> {
+    std::iter::once(("lexical", None))
+        .chain(
+            Fusion::ALL
+                .into_iter()
+                .map(|rule| (rule.label(), Some(rule))),
+        )
+        .collect()
+}
+
+/// One set ranked lexically and under every fusion rule against the resident
+/// turn index; each ranking's readings, in [`rankings`] order, per query.
+async fn rank_blended(
+    db: &LocalDb,
+    index: &SearchIndex,
+    names: &Names,
+    turns: &TurnIndex,
+    vectors: &QueryVectors,
+    set: &[EvalQuery],
+    loose: bool,
+) -> Vec<Vec<(Option<usize>, usize)>> {
+    let mut out = Vec::with_capacity(set.len());
+    for query in set {
+        let filters = filters(query);
+        let ids = project_ids(names, &query.scope);
+        let (text, terms) = lexical(index, names, &query.query, filters.clone(), &ids)
+            .await
+            .expect("lexical search")
+            .into_parts();
+        let project = names
+            .projects
+            .iter()
+            .find(|(_, key)| query.scope != "workspace" && **key == query.scope)
+            .map(|(id, _)| id.clone());
+        let meaning = match vectors.vectors.get(query.query.trim()) {
+            Some(vector) if !text.is_empty() && semantic_applies(&filters) => {
+                let scored = turns.top(vector, project.as_deref(), filters.limit);
+                let mut timing = SearchTiming::starting_at(Instant::now());
+                semantic_places(
+                    db,
+                    index,
+                    names,
+                    &terms,
+                    scored,
+                    &filters,
+                    &ids,
+                    &mut timing,
+                )
+                .await
+            }
+            _ => Vec::new(),
+        };
+        let counted = terms.counted_mask();
+        out.push(
+            rankings()
+                .into_iter()
+                .map(|(_, rule)| {
+                    let places = match rule {
+                        None => text.clone(),
+                        Some(rule) => fuse(text.clone(), meaning.clone(), counted, rule),
+                    };
+                    reading(query, &places, loose)
+                })
+                .collect(),
+        );
+    }
+    out
+}
+
+/// The blended table for one set: each ranking's top-k counts, MRR, and the
+/// mean number of chat turns in the first ten.
+fn print_blended(name: &str, set: &[EvalQuery], readings: &[Vec<(Option<usize>, usize)>]) {
+    println!("\n{name} ({} queries)\n", set.len());
+    println!(
+        "| ranking | top 1 | top 3 | top 5 | top 10 | top 20 | MRR | chat turns in first 10 |"
+    );
+    println!("|---|---|---|---|---|---|---|---|");
+    for (column, (label, _)) in rankings().into_iter().enumerate() {
+        let ranks: Vec<Option<usize>> = readings.iter().map(|row| row[column].0).collect();
+        let within = |k: usize| {
+            ranks
+                .iter()
+                .filter(|rank| rank.is_some_and(|r| r <= k))
+                .count()
+        };
+        let mrr = ranks
+            .iter()
+            .map(|rank| rank.map_or(0.0, |r| 1.0 / r as f64))
+            .sum::<f64>()
+            / ranks.len().max(1) as f64;
+        let chat = readings.iter().map(|row| row[column].1).sum::<usize>() as f64
+            / readings.len().max(1) as f64;
+        println!(
+            "| {label} | {} | {} | {} | {} | {} | {mrr:.3} | {chat:.1} |",
+            within(1),
+            within(3),
+            within(5),
+            within(10),
+            within(20)
+        );
+    }
+    // Every query whose wanted document the provisional rule moved down.
+    for (query, row) in set.iter().zip(readings) {
+        let (lexical, blended) = (row[0].0, row[1].0);
+        if lexical.is_some_and(|l| blended.is_none_or(|b| b > l)) {
+            println!(
+                "down {} -> {} :: {}",
+                lexical.map_or("-".into(), |r| r.to_string()),
+                blended.map_or("-".into(), |r| r.to_string()),
+                query.query.chars().take(90).collect::<String>()
+            );
+        }
+    }
+}
+
+/// Blended search scored on a database clone: the resident turn index's
+/// load and scan cost, then both sets under every ranking. The clone is
+/// `CAIRN_MEASURE_DB` (the census window's `--kind search-eval` names it),
+/// the query vectors `CAIRN_SEARCH_EVAL_QUERY_VECTORS`.
+async fn blended_report(index: &SearchIndex, db_path: &str) {
+    let db = LocalDb::open(std::path::PathBuf::from(db_path))
+        .await
+        .expect("the clone opens");
+    let names = Names::load(&db).await.expect("names load");
+    let vectors: QueryVectors = serde_json::from_str(
+        &std::fs::read_to_string(
+            std::env::var("CAIRN_SEARCH_EVAL_QUERY_VECTORS")
+                .expect("CAIRN_SEARCH_EVAL_QUERY_VECTORS"),
+        )
+        .expect("query vectors"),
+    )
+    .expect("query vectors parse");
+    let space = VectorKey {
+        model: vectors.model.clone(),
+        dims: Some(vectors.dims),
+    };
+    let started = Instant::now();
+    let turns = turn_index::load(&db, &space, 0)
+        .await
+        .expect("the turn index loads");
+    println!(
+        "turn index: {} vectors of {} at {} dims, {} MiB, loaded in {} ms",
+        turns.len(),
+        space.model,
+        vectors.dims,
+        turns.vector_bytes() / (1024 * 1024),
+        started.elapsed().as_millis()
+    );
+    let started = Instant::now();
+    let rowids = turn_index::load_rowids(&db, &space).await.expect("rowids");
+    println!(
+        "membership check: {} rowids in {} ms",
+        rowids.len(),
+        started.elapsed().as_millis()
+    );
+
+    let (eval, needed) = (eval_set(), needed_set());
+    for (label, scoped) in [("project", true), ("workspace", false)] {
+        let mut millis: Vec<f64> = Vec::new();
+        for query in eval.iter().chain(&needed) {
+            let Some(vector) = vectors.vectors.get(query.query.trim()) else {
+                continue;
+            };
+            let project = names
+                .projects
+                .iter()
+                .find(|(_, key)| scoped && **key == query.scope)
+                .map(|(id, _)| id.clone());
+            let started = Instant::now();
+            std::hint::black_box(turns.top(vector, project.as_deref(), Some(200)));
+            millis.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        millis.sort_by(f64::total_cmp);
+        let at = |q: f64| millis[((millis.len() - 1) as f64 * q).round() as usize];
+        println!(
+            "scan at {label} scope: p50 {:.1} ms, p90 {:.1} ms over {}",
+            at(0.5),
+            at(0.9),
+            millis.len()
+        );
+    }
+
+    let readings = rank_blended(&db, index, &names, &turns, &vectors, &eval, false).await;
+    print_blended("queries.json", &eval, &readings);
+    let readings = rank_blended(&db, index, &names, &turns, &vectors, &needed, true).await;
+    print_blended(
+        "needed.json, as of each searcher's moment",
+        &needed,
+        &readings,
+    );
+}
+
 #[derive(Deserialize)]
 struct NamesFile {
     projects: HashMap<String, String>,
@@ -443,6 +710,12 @@ struct NamesFile {
 #[ignore = "ranks a live index snapshot named by CAIRN_SEARCH_EVAL_INDEX and CAIRN_SEARCH_EVAL_NAMES"]
 async fn live_ranking_report() {
     let index_dir = std::env::var("CAIRN_SEARCH_EVAL_INDEX").expect("CAIRN_SEARCH_EVAL_INDEX");
+    // Given a database clone, the blended rankings are scored instead.
+    if let Ok(db_path) = std::env::var("CAIRN_MEASURE_DB") {
+        let index = SearchIndex::open_or_create(&index_dir).expect("index opens");
+        blended_report(&index, &db_path).await;
+        return;
+    }
     let names_file: NamesFile = serde_json::from_str(
         &std::fs::read_to_string(std::env::var("CAIRN_SEARCH_EVAL_NAMES").expect("names"))
             .expect("names file"),

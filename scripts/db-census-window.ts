@@ -20,6 +20,12 @@ const FILES = ["cairn.db", "cairn.db-log", "cairn.db-wal"] as const;
 const PREFIX = "checkpoint_lifecycle ";
 const TEST = "channels::router::tests::review_load_timing_on_a_database_clone";
 const PROJECTION_TEST = "jobs::queries::tests::projection_cost_on_a_database_clone";
+/** The prebuilt `cairn_core` measurement test each such kind admits, and nothing else. */
+const CORE_TESTS: Record<string, string> = {
+  "issue-projection": PROJECTION_TEST,
+  // Blended search ranked on the clone's turn vectors (cairn/9033): reads only.
+  "search-eval": "search::eval::live_ranking_report",
+};
 type Event = { version: number; event: string; owner_id: string; unix_ms: number; phase: string; pass_id: string | null; started_unix_ms: number | null; elapsed_ms: number; log_bytes: number; outcome: string; in_engine: boolean };
 type Pass = { id: string; startedUtc: string; durationMs: number; logBytes: number; outcome: string; overlappingStart: boolean; lastMono: number };
 function requireThat(ok: unknown, reason: string): asserts ok { if (!ok) throw new Error(reason); }
@@ -294,8 +300,9 @@ export function cpuSampler(helper: string) {
   };
 }
 
-export type Kind = "review-load" | "issue-projection" | "execution-placement" | "census" | "retention-archive" | "preview-seed";
-/** A CPU spike can spoil a timing measurement, but only slows a preview copy.
+export type Kind = "review-load" | "issue-projection" | "execution-placement" | "census" | "retention-archive" | "preview-seed" | "search-eval";
+/** A CPU spike can spoil a timing measurement, but only slows a preview copy
+ * or a ranking evaluation, whose tables depend on the data and not the clock.
  * Free space and write headroom are checked throughout for every kind. */
 export const CPU_GATE: Record<Kind, "admission" | "throughout"> = {
   "review-load": "throughout",
@@ -304,6 +311,7 @@ export const CPU_GATE: Record<Kind, "admission" | "throughout"> = {
   census: "throughout",
   "retention-archive": "throughout",
   "preview-seed": "admission",
+  "search-eval": "admission",
 };
 function cpuGate(kind: string) { return (CPU_GATE as Record<string, "admission" | "throughout" | undefined>)[kind] ?? "throughout"; }
 
@@ -361,17 +369,17 @@ export function validateConsumer(c: Config) {
   requireThat(c.command.length > 0, "explicit consumer required");
   if (c.kind === "review-load") {
     requireThat(c.command.length === 5 && isAbsolute(c.command[0]) && c.command.slice(1).join(" ") === `--exact ${TEST} --ignored --nocapture`, "review-load requires the exact prebuilt five-pass test");
-  } else if (c.kind === "issue-projection") {
+  } else if (c.kind in CORE_TESTS) {
     const a = c.command;
-    requireThat(a.length === 5 && isAbsolute(a[0]) && /^cairn_core-[0-9a-f]+$/.test(basename(a[0])) && a.slice(1).join(" ") === `--exact ${PROJECTION_TEST} --ignored --nocapture`, "issue-projection requires the exact prebuilt cairn_core test and no additional arguments");
+    requireThat(a.length === 5 && isAbsolute(a[0]) && /^cairn_core-[0-9a-f]+$/.test(basename(a[0])) && a.slice(1).join(" ") === `--exact ${CORE_TESTS[c.kind]} --ignored --nocapture`, `${c.kind} requires the exact prebuilt cairn_core test and no additional arguments`);
     const binary = realpathSync(a[0]);
     const s = lstatSync(a[0]);
-    requireThat(s.isFile() && !s.isSymbolicLink() && (s.mode & 0o111) !== 0 && !inside(binary, c.root) && !inside(binary, c.source), "issue-projection binary must be executable and outside clone root and source");
+    requireThat(s.isFile() && !s.isSymbolicLink() && (s.mode & 0o111) !== 0 && !inside(binary, c.root) && !inside(binary, c.source), `${c.kind} binary must be executable and outside clone root and source`);
     // macOS capture admits a native 64-bit Mach-O, never a renamed shell script.
     const fd = openSync(binary, "r");
     try {
       const magic = Buffer.alloc(4);
-      requireThat(readSync(fd, magic, 0, 4, 0) === 4 && magic.equals(Buffer.from([0xcf, 0xfa, 0xed, 0xfe])), "issue-projection requires a prebuilt native macOS test binary");
+      requireThat(readSync(fd, magic, 0, 4, 0) === 4 && magic.equals(Buffer.from([0xcf, 0xfa, 0xed, 0xfe])), `${c.kind} requires a prebuilt native macOS test binary`);
     } finally { closeSync(fd); }
   } else if (c.kind === "execution-placement") {
     const a = c.command;
@@ -424,7 +432,7 @@ export function validateConsumer(c: Config) {
     requireThat(a.length === 6 && isAbsolute(a[0]) && basename(a[0]) === "cairn-orch" && existsSync(a[0]) && a[1] === "preview-seed" && a[2] === "--source" && a[3] === "{clone}" && a[4] === "--out", "preview-seed requires the prebuilt cairn-orch preview-seed --source {clone} --out SEED");
     const out = resolve(a[5]);
     requireThat(isAbsolute(a[5]) && !existsSync(out) && !inside(out, c.root) && !inside(out, c.source), "preview-seed output must be a new directory outside the clone root and source");
-  } else throw new Error("--kind must be review-load, issue-projection, execution-placement, census, retention-archive, migration or preview-seed");
+  } else throw new Error("--kind must be review-load, issue-projection, search-eval, execution-placement, census, retention-archive, migration or preview-seed");
 }
 
 /** The longest packed-history rehearsal: the window's 900 s, less its 60 s

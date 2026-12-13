@@ -19,6 +19,7 @@
 //!     cargo run --example verify_semantic_search --features internal-api \
 //!       -- <DB_PATH> "a paraphrase query" ["another"]
 
+use cairn_core::internal::embeddings::embedder::Corpus;
 use cairn_core::internal::embeddings::gateway_embedder;
 use cairn_core::internal::embeddings::turns::{
     embed_pending, pending_count, turn_excerpts, Scope, SemanticSearch, SWEEP_LIMIT,
@@ -123,23 +124,30 @@ async fn main() {
         .ok()
         .map(|path| SearchIndex::open_or_create(path).expect("open search index"));
 
-    let semantic = SemanticSearch::new();
+    let semantic = std::sync::Arc::new(SemanticSearch::new());
+    semantic
+        .refresh(&db, embedder.active(Corpus::Turns), 0, false)
+        .await
+        .expect("load the turn vectors");
     for query in queries {
         println!("=== {query} ===");
         let started = std::time::Instant::now();
-        let Some(scored) = semantic
+        let scored = match semantic
             .rank_turns(
                 embedder.as_ref(),
-                &db,
                 None,
                 query,
                 Some(15),
+                started + std::time::Duration::from_secs(30),
                 &mut Default::default(),
             )
             .await
-        else {
-            println!("  (no semantic match)\n");
-            continue;
+        {
+            Ok(scored) => scored,
+            Err(decline) => {
+                println!("  ({})\n", decline.line());
+                continue;
+            }
         };
         let elapsed = started.elapsed();
         let turn_ids: Vec<String> = scored.iter().map(|t| t.turn_id.clone()).collect();
@@ -168,9 +176,8 @@ async fn main() {
             None,
             ReadLimits::Paged,
             Some(SemanticLane {
-                search: &semantic,
-                embedder: embedder.as_ref(),
-                vectors: &db,
+                search: semantic.clone(),
+                embedder: embedder.clone(),
             }),
         )
         .await

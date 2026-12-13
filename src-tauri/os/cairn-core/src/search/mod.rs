@@ -47,7 +47,9 @@ pub(crate) fn validate_sql(sql: &str) -> Result<(), String> {
     sql::validate(sql)
 }
 
-use crate::embeddings::turns::{elapsed_ms, turn_excerpts, Decline, LaneTiming, SemanticSearch};
+use crate::embeddings::turns::{
+    elapsed_ms, turn_excerpts, Decline, LaneTiming, ScoredTurn, SemanticSearch, SEMANTIC_DEADLINE,
+};
 use crate::models::{SearchContentType, SearchFilters, SearchResult};
 use crate::resource_support::paging::ReadLimits;
 use crate::storage::{DbError, LocalDb, RowExt, SearchIndex, SearchIndexHit};
@@ -60,6 +62,7 @@ use cairn_uri::{
 };
 use reads::SearchTiming;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// A model-facing search's page when it names no `limit`.
@@ -105,17 +108,73 @@ const RRF_DAMPING: f64 = 60.0;
 /// the text index falls back to when it has no highlighted snippet.
 const EXCERPT_CHARS: usize = 150;
 
-/// The semantic lane's two dependencies at a search call site.
-///
-/// `vectors` is the PRIVATE database, which is not necessarily the database
-/// holding the rows a hit resolves against: span vectors live beside
-/// `resource_embeddings`, while a team project's transcripts live in its
-/// replica.
-pub struct SemanticLane<'a> {
-    pub search: &'a SemanticSearch,
-    /// Embeds the query.
-    pub embedder: &'a dyn crate::embeddings::Embed,
-    pub vectors: &'a LocalDb,
+/// The semantic lane's two dependencies at a search call site: the resident
+/// vectors (kept from the PRIVATE database, which is not necessarily the one
+/// a hit resolves against: a team project's transcripts live in its replica)
+/// and the door the query embeds through.
+pub struct SemanticLane {
+    pub search: Arc<SemanticSearch>,
+    pub embedder: Arc<dyn crate::embeddings::Embed>,
+}
+
+impl SemanticLane {
+    /// Start ranking `query` now, on a task of its own, so the query embeds
+    /// while the text index answers. `deadline` bounds the embed.
+    pub(crate) fn start(
+        &self,
+        query: &str,
+        project_id: Option<String>,
+        top_k: Option<usize>,
+        deadline: Instant,
+    ) -> PendingLane {
+        let (search, embedder) = (self.search.clone(), self.embedder.clone());
+        let query = query.to_string();
+        PendingLane(cairn_common::task::spawn(async move {
+            let mut timing = LaneTiming::default();
+            let ranked = search
+                .rank_turns(
+                    embedder.as_ref(),
+                    project_id.as_deref(),
+                    &query,
+                    top_k,
+                    deadline,
+                    &mut timing,
+                )
+                .await;
+            (ranked, timing)
+        }))
+    }
+}
+
+/// A semantic ranking under way.
+pub(crate) struct PendingLane(
+    tokio::task::JoinHandle<(Result<Vec<ScoredTurn>, Decline>, LaneTiming)>,
+);
+
+impl PendingLane {
+    /// Its ranking, with its phases taken into `timing`.
+    pub(crate) async fn finish(
+        self,
+        timing: &mut SearchTiming,
+    ) -> Result<Vec<ScoredTurn>, Decline> {
+        match self.0.await {
+            Ok((ranked, lane)) => {
+                timing.absorb(&lane);
+                ranked
+            }
+            Err(_) => {
+                timing.decline = Some(Decline::Failed);
+                Err(Decline::Failed)
+            }
+        }
+    }
+
+    /// The text lane found nothing, so the ranking is not wanted: the
+    /// relevance guard, which is not a decline. An embed already sent still
+    /// settles the gate on its own task.
+    pub(crate) fn abandon(self) {
+        self.0.abort();
+    }
 }
 
 /// Navigation coordinates for one hit's job.
@@ -233,7 +292,7 @@ pub async fn search_content_across(
     query: &str,
     filters: Option<SearchFilters>,
     limits: ReadLimits,
-    semantic: Option<SemanticLane<'_>>,
+    semantic: Option<SemanticLane>,
 ) -> Result<Vec<SearchResult>, String> {
     let limit = limits.limit(
         filters.as_ref().and_then(|f| f.limit),
@@ -246,21 +305,15 @@ pub async fn search_content_across(
             .await
             .map_err(|e| e.to_string())?;
         projects.push(String::new());
-        let lane = semantic.as_ref().map(|lane| SemanticLane {
-            search: lane.search,
-            embedder: lane.embedder,
-            vectors: lane.vectors,
-        });
         search_content_scoped(
             db,
             &dbs.search_index,
             query,
             filters.clone(),
             limits,
-            lane,
+            semantic,
             Some(&projects),
             &mut SearchTiming::starting_at(Instant::now()),
-            None,
         )
         .await
     }
@@ -295,7 +348,7 @@ pub async fn search_content(
     query: &str,
     filters: Option<SearchFilters>,
     limits: ReadLimits,
-    semantic: Option<SemanticLane<'_>>,
+    semantic: Option<SemanticLane>,
 ) -> Result<Vec<SearchResult>, String> {
     search_content_scoped(
         db,
@@ -306,7 +359,6 @@ pub async fn search_content(
         semantic,
         None,
         &mut SearchTiming::starting_at(Instant::now()),
-        None,
     )
     .await
 }
@@ -320,10 +372,9 @@ async fn search_content_scoped(
     query: &str,
     filters: Option<SearchFilters>,
     limits: ReadLimits,
-    semantic: Option<SemanticLane<'_>>,
+    semantic: Option<SemanticLane>,
     projects: Option<&[String]>,
     timing: &mut SearchTiming,
-    coverage: Option<&mut Option<thin::ThinReason>>,
 ) -> Result<Vec<SearchResult>, String> {
     // The background drain keeps the index current; a search never waits on
     // the index's operation gate.
@@ -335,6 +386,22 @@ async fn search_content_scoped(
         ..filters.clone()
     };
 
+    // The semantic lane starts first, so its query embeds while the text
+    // index answers; the one deadline is counted from the search's start.
+    let pending = match &semantic {
+        Some(lane) if semantic_applies(&filters) => Some(lane.start(
+            query,
+            filters.project_id.clone(),
+            depth,
+            timing.started() + SEMANTIC_DEADLINE,
+        )),
+        Some(_) => {
+            timing.decline = Some(Decline::Filtered);
+            None
+        }
+        None => None,
+    };
+
     let lexical_started = Instant::now();
     let hits = match projects {
         Some(projects) => index.search_in_projects(query, Some(candidates), projects),
@@ -343,10 +410,7 @@ async fn search_content_scoped(
     .map_err(|error| format!("Search failed: {error}"))?;
     timing.lexical_ms = Some(elapsed_ms(lexical_started));
 
-    if let Some(coverage) = coverage {
-        *coverage = resource::blended_coverage(db, index, query, filters.title_only, &hits).await;
-    }
-    // The semantic lane runs only when the text index found SOMETHING, and
+    // The semantic lane counts only when the text index found SOMETHING, and
     // only when transcripts are in scope at all.
     //
     // The first condition is the lane's relevance guard, and it lives here
@@ -358,15 +422,16 @@ async fn search_content_scoped(
     // question about work that happened matches something, while a nonsense
     // string or an identifier that appears nowhere matches nothing. Silence is
     // then the honest answer, and it is the answer search already gave.
-    let mut vector_hits = match semantic {
-        Some(lane) if semantic_applies(&filters) && !hits.is_empty() => {
-            semantic_hits(db, &lane, query, &filters, depth, timing).await
-        }
-        Some(_) if !semantic_applies(&filters) => {
-            timing.decline = Some(reads::FILTERED);
+    let mut vector_hits = match pending {
+        Some(pending) if hits.is_empty() => {
+            pending.abandon();
             Vec::new()
         }
-        _ => Vec::new(),
+        Some(pending) => match pending.finish(timing).await {
+            Ok(scored) => resolve_turns(db, scored, &filters, timing).await,
+            Err(_) => Vec::new(),
+        },
+        None => Vec::new(),
     };
 
     if let Some(projects) = projects {
@@ -415,40 +480,17 @@ async fn within_thread(
         .collect()
 }
 
-/// The semantic lane's contribution: transcript hits retrieved by vector
-/// similarity, in the shape the text index produces.
+/// The semantic lane's turns as transcript hits, in the shape the text index
+/// produces, holding to every filter the text query pushes into the index.
 ///
-/// Every failure is total, and the caller sees none: an empty result means
-/// search answers from the text index alone, which is the lane's whole
-/// contract. Why it was empty, when the lane can tell, goes to `timing`.
-///
-/// `limit` is the text lane's candidate depth; `None` takes every turn the
-/// query is positively similar to.
-async fn semantic_hits(
+/// A failure here is total, and the caller sees none beyond the decline it
+/// records: an empty result means search answers from the text index alone.
+pub(crate) async fn resolve_turns(
     db: &LocalDb,
-    lane: &SemanticLane<'_>,
-    query: &str,
+    scored: Vec<ScoredTurn>,
     filters: &SearchFilters,
-    limit: Option<usize>,
     timing: &mut SearchTiming,
 ) -> Vec<SearchIndexHit> {
-    let mut lane_timing = LaneTiming::default();
-    let scored = lane
-        .search
-        .rank_turns(
-            lane.embedder,
-            lane.vectors,
-            filters.project_id.as_deref(),
-            query,
-            limit,
-            &mut lane_timing,
-        )
-        .await;
-    timing.absorb(&lane_timing);
-    let Some(scored) = scored else {
-        return Vec::new();
-    };
-
     let resolve_started = Instant::now();
     let turn_ids: Vec<String> = scored.iter().map(|turn| turn.turn_id.clone()).collect();
     let coordinates = match load_turn_coordinates(db, &turn_ids).await {
@@ -456,7 +498,7 @@ async fn semantic_hits(
         Err(error) => {
             log::debug!("semantic search: resolving turn coordinates failed: {error}");
             timing.resolve_ms = Some(elapsed_ms(resolve_started));
-            timing.decline = Some(Decline::Failed.as_str());
+            timing.decline = Some(Decline::Failed);
             return Vec::new();
         }
     };

@@ -31,12 +31,8 @@ use std::time::{Duration, Instant};
 
 use cairn_db::turso::Value;
 
-use crate::embeddings::turns::{elapsed_ms, LaneTiming, QueryVector};
+use crate::embeddings::turns::{elapsed_ms, Decline, LaneTiming, QueryVector};
 use crate::storage::{DbResult, LocalDb, RowExt};
-
-/// The decline recorded when the read's filters (`role=`, `in=title`) are
-/// ones the semantic lane cannot express, so it never ran.
-pub(crate) const FILTERED: &str = "filtered";
 
 /// How many of a search's ranked results are kept. A search ranks at least
 /// this deep, whatever page it shows, so its later pages read from the record
@@ -68,8 +64,8 @@ pub(crate) struct SearchTiming {
     pub fuse_ms: Option<u64>,
     pub cold: bool,
     pub background_in_flight: bool,
-    /// Why the semantic lane gave nothing, when it could tell.
-    pub decline: Option<&'static str>,
+    /// Why the semantic lane gave nothing.
+    pub decline: Option<Decline>,
     /// The query's embedding, when the semantic lane embedded it.
     pub query_vector: Option<QueryVector>,
     pub(super) web: WebAudit,
@@ -106,8 +102,13 @@ impl SearchTiming {
         self.scan_ms = lane.scan_ms;
         self.cold = lane.cold;
         self.background_in_flight = lane.background_in_flight;
-        self.decline = lane.decline.map(|decline| decline.as_str());
+        self.decline = lane.decline;
         self.query_vector = lane.query_vector.clone();
+    }
+
+    /// When the read started: what the semantic deadline counts from.
+    pub(crate) fn started(&self) -> Instant {
+        self.started
     }
 
     /// Milliseconds since the read started.
@@ -700,7 +701,7 @@ async fn insert(db: &LocalDb, search: SearchRecord) -> DbResult<()> {
         ms(Some(search.total_ms)),
         Value::Integer(i64::from(timing.cold)),
         Value::Integer(i64::from(timing.background_in_flight)),
-        text(timing.decline.map(str::to_string)),
+        text(timing.decline.map(|decline| decline.as_str().to_string())),
         Value::Integer(i64::try_from(search.hits).unwrap_or(i64::MAX)),
         text(caller_of(search.run_id.as_deref())),
         text(search.run_id.clone()),

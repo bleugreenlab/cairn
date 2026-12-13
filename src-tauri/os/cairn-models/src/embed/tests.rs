@@ -563,6 +563,7 @@ fn a_cancelled_call_sends_no_further_sub_batch() {
             cancel: Some(&flaky.cancel),
         },
         &|_| panic!("a cancelled call does not wait to retry"),
+        super::ATTEMPTS,
     )
     .unwrap_err();
     assert_eq!(error, EmbedError::Completion(http(503, None)));
@@ -919,6 +920,7 @@ fn on_gateway_recording_sleeps(
             cancel: None,
         },
         &|wait| slept.borrow_mut().push(wait),
+        super::ATTEMPTS,
     );
     (result, slept.into_inner())
 }

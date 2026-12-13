@@ -21,10 +21,13 @@ use cairn_uri::{build_project_uri, build_thread_uri, parse_uri, CairnResource, N
 
 use super::grant::{self, SearchGrant};
 use super::reads::{self, Mode, SearchRecord, SearchTiming, StoredResult, STORED_DEPTH};
-use super::{candidate_limit, merge_adjacent_turns, SemanticLane, SPAN_ACCRUAL};
-use crate::embeddings::turns::elapsed_ms;
+use super::{
+    candidate_limit, merge_adjacent_turns, semantic_applies, SemanticLane, RRF_DAMPING,
+    SPAN_ACCRUAL, SPAN_TURN_GAP,
+};
+use crate::embeddings::turns::{elapsed_ms, Decline, ScoredTurn, SEMANTIC_DEADLINE};
 use crate::mcp::types::McpCallbackRequest;
-use crate::models::{SearchContentType, SearchFilters, SearchResult};
+use crate::models::{SearchContentType, SearchFilters};
 use crate::orchestrator::Orchestrator;
 use crate::resource_support::paging::{record_end, ReadLimits, RecordPage};
 use crate::storage::{LocalDb, RowExt};
@@ -635,7 +638,8 @@ async fn resolve_thread_ref(db: &LocalDb, scope: &Scope, raw: &str) -> Result<St
 
 /// One rendered hit: a document, a stretch of one conversation's turns, or
 /// an artifact across its versions.
-struct Place {
+#[derive(Clone)]
+pub(super) struct Place {
     uri: String,
     kind: String,
     created_at: i64,
@@ -650,6 +654,9 @@ struct Place {
     /// When the best match is in an artifact version older than its current
     /// one: that version's time.
     earlier_version: Option<i64>,
+    /// The job a conversation's place belongs to: what tells two stretches
+    /// of one conversation apart from stretches of two.
+    job_id: Option<String>,
 }
 
 struct Member<'a> {
@@ -671,6 +678,7 @@ impl Place {
             rank: member.hit.rank,
             matched: member.hit.matched,
             earlier_version: None,
+            job_id: member.row.job_id.clone(),
         }
     }
 
@@ -727,7 +735,27 @@ pub(super) struct Lexical {
 }
 
 #[cfg(test)]
+impl Place {
+    pub(super) fn uri(&self) -> &str {
+        &self.uri
+    }
+
+    pub(super) fn kind(&self) -> &str {
+        &self.kind
+    }
+
+    pub(super) fn created_at(&self) -> i64 {
+        self.created_at
+    }
+}
+
+#[cfg(test)]
 impl Lexical {
+    /// Its places, in rank order, and the words it searched for.
+    pub(super) fn into_parts(self) -> (Vec<Place>, QueryTerms) {
+        (self.places, self.terms)
+    }
+
     pub(super) fn uris(&self) -> impl Iterator<Item = &str> {
         self.places.iter().map(|place| place.uri.as_str())
     }
@@ -792,23 +820,6 @@ async fn lexical_places(
     Ok(places(hits, &rows, names, counted, &newest_versions))
 }
 
-/// Use the blended search's text candidates, before fusion, without a
-/// second index query or any change to the blended lane's ranking.
-pub(super) async fn blended_coverage(
-    db: &LocalDb,
-    index: &SearchIndex,
-    query: &str,
-    title_only: bool,
-    hits: &[SearchIndexHit],
-) -> Option<super::thin::ThinReason> {
-    let terms = index.query_terms(query, title_only).ok()?;
-    let names = Names::load(db).await.ok()?;
-    let places = lexical_places(index, &names, hits.to_vec(), terms.counted_mask())
-        .await
-        .ok()?;
-    super::thin::thin(&terms, places.iter().map(|place| place.matched))
-}
-
 /// The matching rule a lexical read applied, in a few words for its header:
 /// with two or more distinctive words, whether some place holds all of them
 /// (they rank first) or none does (the places holding most rank first); and
@@ -859,6 +870,25 @@ fn places(
     rows: &HashMap<String, SearchDocumentMeta>,
     names: &Names,
     counted: u64,
+    newest_versions: &HashMap<DocumentAddress, i64>,
+) -> Vec<Place> {
+    let mut out = gathered(hits, rows, names, newest_versions);
+    let covered = |place: &Place| (place.matched & counted).count_ones();
+    out.sort_by(|a, b| {
+        coverage_first(
+            (covered(a), a.rank, a.created_at),
+            (covered(b), b.rank, b.created_at),
+        )
+        .then(a.uri.cmp(&b.uri))
+    });
+    out
+}
+
+/// Index hits as places, unordered: see [`places`].
+fn gathered(
+    hits: Vec<SearchIndexHit>,
+    rows: &HashMap<String, SearchDocumentMeta>,
+    names: &Names,
     newest_versions: &HashMap<DocumentAddress, i64>,
 ) -> Vec<Place> {
     let mut out = Vec::new();
@@ -913,13 +943,68 @@ fn places(
             out.extend(Place::span(&span));
         }
     }
-    let covered = |place: &Place| (place.matched & counted).count_ones();
+    out
+}
+
+/// The query words `text` holds, as the index's analyzer reads both: bit `i`
+/// is word `i` of `terms`, and the query's last word matches as a prefix.
+fn matched_in(index: &SearchIndex, terms: &QueryTerms, text: &str) -> u64 {
+    let Ok(tokens) = index.analyze(text) else {
+        return 0;
+    };
+    terms
+        .terms
+        .iter()
+        .enumerate()
+        .filter(|(_, term)| {
+            tokens.iter().any(|token| {
+                *token == term.text || (term.prefix && token.starts_with(term.text.as_str()))
+            })
+        })
+        .fold(0, |mask, (bit, _)| mask | 1 << bit)
+}
+
+/// The semantic lane's turns as places, best first: each turn the place the
+/// text lane would give it, adjacent turns of one job merged the same way,
+/// each holding the query words its excerpt holds. A turn whose event the
+/// index has no row for has no address and is dropped, as a text hit would
+/// be.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn semantic_places(
+    db: &LocalDb,
+    index: &SearchIndex,
+    names: &Names,
+    terms: &QueryTerms,
+    scored: Vec<ScoredTurn>,
+    filters: &SearchFilters,
+    project_ids: &[String],
+    timing: &mut SearchTiming,
+) -> Vec<Place> {
+    let mut hits = super::resolve_turns(db, scored, filters, timing).await;
+    hits.retain(|hit| project_ids.contains(&hit.project_id));
+    let keys: Vec<String> = hits.iter().map(|hit| hit.key.clone()).collect();
+    let rows = match index.document_metadata(&keys).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            log::debug!("semantic search: reading the turns' metadata failed: {error}");
+            timing.decline = Some(Decline::Failed);
+            return Vec::new();
+        }
+    };
+    if let Some(thread_id) = filters.thread_id.as_deref() {
+        hits.retain(|hit| {
+            rows.get(&hit.key).and_then(|row| row.thread_id.as_deref()) == Some(thread_id)
+        });
+    }
+    for hit in &mut hits {
+        hit.matched = matched_in(index, terms, &hit.snippet);
+    }
+    let mut out = gathered(hits, &rows, names, &HashMap::new());
     out.sort_by(|a, b| {
-        coverage_first(
-            (covered(a), a.rank, a.created_at),
-            (covered(b), b.rank, b.created_at),
-        )
-        .then(a.uri.cmp(&b.uri))
+        b.rank
+            .total_cmp(&a.rank)
+            .then(b.created_at.cmp(&a.created_at))
+            .then(a.uri.cmp(&b.uri))
     });
     out
 }
@@ -1016,103 +1101,140 @@ pub fn issue_matches(
     Ok(IssueMatches { matches, terms })
 }
 
-/// A fused result as a place. An artifact row is its best-ranked matching
-/// version (`collapse_artifact_versions`); `newest` is that artifact's newest
-/// version's time, so it carries the same provenance as a text-lane place.
-fn semantic_place(result: SearchResult, newest: Option<i64>) -> Place {
-    let (created_at, earlier_version) = match result.content_type {
-        SearchContentType::Artifact => version_time(result.created_at, newest),
-        _ => (result.created_at, None),
-    };
-    Place {
-        uri: result.uri,
-        kind: result.content_type.public_kind().to_string(),
-        created_at,
-        role: String::new(),
-        turns: result
-            .turn_start
-            .zip(result.turn_end)
-            .map(|(start, end)| (i64::from(start), i64::from(end))),
-        matches: result.hit_count,
-        snippet: result.snippet,
-        rank: result.rank,
-        matched: 0,
-        earlier_version,
+/// Whether two places are the same stretch of one conversation, or the same
+/// document. Both lanes merge adjacent turns with the same rule but merge
+/// different turns, so two stretches of one job are one place when their
+/// ranges touch within the gap that built them.
+fn same_place(a: &Place, b: &Place) -> bool {
+    if a.uri == b.uri {
+        return true;
+    }
+    if a.kind != "chat_turn" || b.kind != "chat_turn" || a.job_id.is_none() || a.job_id != b.job_id
+    {
+        return false;
+    }
+    let gap = i64::from(SPAN_TURN_GAP);
+    match (a.turns, b.turns) {
+        (Some((a_start, a_end)), Some((b_start, b_end))) => {
+            b_start <= a_end + gap && a_start <= b_end + gap
+        }
+        _ => false,
     }
 }
 
-/// The newest version's time of each artifact `keys` names, by source key.
-async fn newest_by_key(
-    index: &SearchIndex,
-    rows: &HashMap<String, SearchDocumentMeta>,
-) -> Result<HashMap<String, i64>, String> {
-    let artifacts: Vec<DocumentAddress> = rows
-        .values()
-        .filter(|row| row.kind == "artifact")
-        .map(DocumentAddress::of)
-        .collect();
-    let newest = index
-        .newest_artifact_versions(&artifacts)
-        .await
-        .map_err(|error| format!("Search metadata lookup failed: {error}"))?;
-    Ok(rows
-        .iter()
-        .filter_map(|(key, row)| {
-            (row.kind == "artifact")
-                .then(|| {
-                    newest
-                        .get(&DocumentAddress::of(row))
-                        .map(|time| (key.clone(), *time))
-                })
-                .flatten()
-        })
-        .collect())
+/// How a blended read orders the text lane's places together with the
+/// semantic lane's. The lanes score in units that cannot be combined (word
+/// coverage and a Tantivy score against a cosine), so every rule works from
+/// coverage and positions. Which rule ships is measured, not assumed: the
+/// evaluation scores each against the text ranking alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Fusion {
+    /// Places holding every counted word first, in the text lane's order;
+    /// then reciprocal rank over both lanes' positions for everything else.
+    CoverageFirst,
+    /// Coverage tiers, most words first, with reciprocal rank inside each.
+    /// A place holding none of the words sits below every place holding
+    /// one, so it cannot reach a meaning-only match: a comparison point.
+    // The evaluation scores every candidate until the default is settled on
+    // one (cairn/9031's Change C), which deletes the others.
+    #[cfg_attr(not(test), allow(dead_code))]
+    CoverageTiers,
+    /// Reciprocal rank over both lanes' positions, nothing else.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Reciprocal,
 }
 
-/// The fused lanes' places (the text lane alone when `lane` is `None` or
-/// cannot answer), with each artifact's provenance as [`lexical`] gives it.
-#[allow(clippy::too_many_arguments)]
-async fn fused_places(
-    db: &LocalDb,
-    index: &SearchIndex,
-    query: &str,
-    filters: SearchFilters,
-    limits: ReadLimits,
-    lane: Option<SemanticLane<'_>>,
-    projects: &[String],
-    timing: &mut SearchTiming,
-    coverage: Option<&mut Option<super::thin::ThinReason>>,
-) -> Result<Vec<Place>, String> {
-    let results = super::search_content_scoped(
-        db,
-        index,
-        query,
-        Some(filters),
-        limits,
-        lane,
-        Some(projects),
-        timing,
-        coverage,
-    )
-    .await?;
-    let keys: Vec<String> = results
-        .iter()
-        .filter(|result| result.content_type == SearchContentType::Artifact)
-        .map(|result| cairn_db::storage::source_key(&result.content_type, &result.id))
-        .collect();
-    let rows = index
-        .document_metadata(&keys)
-        .await
-        .map_err(|error| format!("Search metadata lookup failed: {error}"))?;
-    let newest = newest_by_key(index, &rows).await?;
-    Ok(results
+#[cfg(test)]
+impl Fusion {
+    pub(super) const ALL: [Self; 3] = [Self::CoverageFirst, Self::CoverageTiers, Self::Reciprocal];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::CoverageFirst => "R1 coverage first",
+            Self::CoverageTiers => "R2 coverage tiers",
+            Self::Reciprocal => "R3 reciprocal rank",
+        }
+    }
+}
+
+/// The rule a blended read uses until the evaluation settles one.
+pub(super) const BLENDED: Fusion = Fusion::CoverageFirst;
+
+/// The text lane's places and the semantic lane's, in one order under
+/// `rule`. A place both found keeps the text lane's row: its excerpt is the
+/// passage that matched. With no semantic places the text order is returned
+/// as it came. Ties fall to the better single position, then to the text
+/// lane, then to the newer place and the address, so one corpus and one query
+/// always give one order.
+pub(super) fn fuse(
+    text: Vec<Place>,
+    meaning: Vec<Place>,
+    counted: u64,
+    rule: Fusion,
+) -> Vec<Place> {
+    if meaning.is_empty() {
+        return text;
+    }
+    struct Entry {
+        place: Place,
+        text: Option<usize>,
+        meaning: Option<usize>,
+    }
+    let mut entries: Vec<Entry> = text
         .into_iter()
-        .map(|result| {
-            let key = cairn_db::storage::source_key(&result.content_type, &result.id);
-            let newest = newest.get(&key).copied();
-            semantic_place(result, newest)
+        .enumerate()
+        .map(|(position, place)| Entry {
+            place,
+            text: Some(position),
+            meaning: None,
         })
-        .collect())
+        .collect();
+    for (position, place) in meaning.into_iter().enumerate() {
+        match entries
+            .iter_mut()
+            .find(|entry| entry.meaning.is_none() && same_place(&entry.place, &place))
+        {
+            Some(entry) => entry.meaning = Some(position),
+            None => entries.push(Entry {
+                place,
+                text: None,
+                meaning: Some(position),
+            }),
+        }
+    }
+    let reciprocal = |entry: &Entry| -> f64 {
+        [entry.text, entry.meaning]
+            .into_iter()
+            .flatten()
+            .map(|position| 1.0 / (RRF_DAMPING + position as f64 + 1.0))
+            .sum()
+    };
+    let covered = |entry: &Entry| (entry.place.matched & counted).count_ones();
+    let whole = |entry: &Entry| counted != 0 && covered(entry) == counted.count_ones();
+    let at = |position: Option<usize>| position.unwrap_or(usize::MAX);
+    let best = |entry: &Entry| at(entry.text).min(at(entry.meaning));
+    entries.sort_by(|a, b| {
+        let first = match rule {
+            Fusion::CoverageFirst => whole(b).cmp(&whole(a)).then_with(|| {
+                if whole(a) && whole(b) {
+                    at(a.text)
+                        .cmp(&at(b.text))
+                        .then(at(a.meaning).cmp(&at(b.meaning)))
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            }),
+            Fusion::CoverageTiers => covered(b).cmp(&covered(a)),
+            Fusion::Reciprocal => std::cmp::Ordering::Equal,
+        };
+        first
+            .then_with(|| reciprocal(b).total_cmp(&reciprocal(a)))
+            .then_with(|| best(a).cmp(&best(b)))
+            .then_with(|| a.text.is_none().cmp(&b.text.is_none()))
+            .then_with(|| b.place.created_at.cmp(&a.place.created_at))
+            .then_with(|| a.place.uri.cmp(&b.place.uri))
+    });
+    entries.into_iter().map(|entry| entry.place).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1168,42 +1290,71 @@ async fn ranked(
     let mut filters = index_filters(db, scope, &args, grant).await?;
     filters.exclude_keys = super::asking_turn_keys(orch, request).await;
 
-    let mut rule = None;
-    let mut thin = None;
     let mut timing = SearchTiming::starting_at(started);
-    let places = if semantic {
-        filters.limit = wanted;
-        let embedder = orch.embedder();
-        let lane = SemanticLane {
-            search: orch.semantic_search(),
-            embedder: embedder.as_ref(),
-            vectors: db,
-        };
-        fused_places(
-            db,
-            index,
-            query,
-            filters,
-            limits,
-            Some(lane),
-            &scope.project_ids,
-            &mut timing,
-            Some(&mut thin),
-        )
-        .await?
-    } else {
-        filters.limit = candidate_limit(&filters, wanted, limits);
-        let lexical_started = Instant::now();
-        let names = Names::load(db).await?;
-        let lexical = lexical(index, &names, query, filters, &scope.project_ids).await?;
-        timing.lexical_ms = Some(elapsed_ms(lexical_started));
-        rule = matching_rule(&lexical.terms, &lexical.places);
-        thin = super::thin::thin(
-            &lexical.terms,
-            lexical.places.iter().map(|place| place.matched),
-        );
-        lexical.places
+    filters.limit = candidate_limit(&filters, wanted, limits);
+    // Blended: the semantic lane starts first, so its query embeds while the
+    // text lane ranks, and one deadline from the read's start bounds it.
+    let pending = match (semantic, semantic_applies(&filters)) {
+        (true, true) => Some(
+            SemanticLane {
+                search: orch.semantic_search().clone(),
+                embedder: orch.embedder(),
+            }
+            .start(
+                query,
+                filters.project_id.clone(),
+                filters.limit,
+                started + SEMANTIC_DEADLINE,
+            ),
+        ),
+        (true, false) => {
+            timing.decline = Some(Decline::Filtered);
+            None
+        }
+        (false, _) => None,
     };
+    let lexical_started = Instant::now();
+    let names = Names::load(db).await?;
+    let lexical = lexical(index, &names, query, filters.clone(), &scope.project_ids).await?;
+    timing.lexical_ms = Some(elapsed_ms(lexical_started));
+    let rule = matching_rule(&lexical.terms, &lexical.places);
+    // Whether the text lane found little enough that the web is asked too:
+    // judged on the words, in either mode.
+    let thin = super::thin::thin(
+        &lexical.terms,
+        lexical.places.iter().map(|place| place.matched),
+    );
+    let counted = lexical.terms.counted_mask();
+    let places = match pending {
+        None => lexical.places,
+        // Nothing matched the words: the lane's relevance guard (see
+        // `super::search_content_scoped`), which is silence, not a decline.
+        Some(pending) if lexical.places.is_empty() => {
+            pending.abandon();
+            lexical.places
+        }
+        Some(pending) => match pending.finish(&mut timing).await {
+            Err(_) => lexical.places,
+            Ok(scored) => {
+                let meaning = semantic_places(
+                    db,
+                    index,
+                    &names,
+                    &lexical.terms,
+                    scored,
+                    &filters,
+                    &scope.project_ids,
+                    &mut timing,
+                )
+                .await;
+                let fuse_started = Instant::now();
+                let fused = fuse(lexical.places, meaning, counted, BLENDED);
+                timing.fuse_ms = Some(elapsed_ms(fuse_started));
+                fused
+            }
+        },
+    };
+    let lexical_only = timing.decline.filter(|_| semantic);
     let end = limit
         .map_or(places.len(), |limit| offset.saturating_add(limit))
         .min(places.len());
@@ -1218,6 +1369,7 @@ async fn ranked(
         offset,
         semantic,
         rule.as_deref(),
+        lexical_only,
         id,
         started,
     );
@@ -1349,7 +1501,9 @@ pub(super) fn canonical_filters(params: &[QueryParam], semantic: bool) -> String
 }
 
 /// The page's text, numbered from `offset + 1`, and the body line each hit
-/// ends on. `kept` is the search's id when it is kept.
+/// ends on. `lexical_only` is why a blended read answered from text alone,
+/// which a line under the header says; `kept` is the search's id when it is
+/// kept.
 #[allow(clippy::too_many_arguments)]
 fn render_places(
     query: &str,
@@ -1358,6 +1512,7 @@ fn render_places(
     offset: usize,
     semantic: bool,
     rule: Option<&str>,
+    lexical_only: Option<Decline>,
     kept: Option<i64>,
     started: Instant,
 ) -> (String, Vec<usize>) {
@@ -1373,6 +1528,10 @@ fn render_places(
         kept.map(|id| format!(" · kept at {}", cairn_uri::build_stored_search_uri(id)))
             .unwrap_or_default()
     );
+    if let Some(decline) = lexical_only {
+        out.push('\n');
+        out.push_str(&decline.line());
+    }
     let mut unit_ends = Vec::with_capacity(places.len());
     for (index, place) in places.iter().enumerate() {
         let index = offset + index;
@@ -1513,6 +1672,7 @@ mod local_time_tests {
             false,
             None,
             None,
+            None,
             Instant::now(),
         )
         .0
@@ -1601,23 +1761,8 @@ mod local_time_tests {
                 .await
                 .unwrap()
                 .places;
-            let fused = fused_places(
-                &db,
-                &index,
-                query,
-                filters(),
-                ReadLimits::Whole,
-                None,
-                &projects,
-                &mut SearchTiming::starting_at(Instant::now()),
-                None,
-            )
-            .await
-            .unwrap();
             assert_eq!(text.len(), 1, "{query}: one place");
-            assert_eq!(text[0].uri, fused[0].uri, "{query}");
-            assert_eq!(shape(text), expected, "{query}: text path");
-            assert_eq!(shape(fused), expected, "{query}: fused path");
+            assert_eq!(shape(text), expected, "{query}");
         }
     }
 
@@ -1710,9 +1855,171 @@ mod local_time_tests {
         assert_eq!(*hits, 1);
         assert_eq!(caller, &reads::caller_of(Some("run-bench")));
 
+        // Blended, with no resident index (and, here, possibly no credential):
+        // the text answer comes back as plain search gives it, under one line
+        // saying it is text only and why.
+        let hits = |body: &str| -> Vec<String> {
+            body.lines()
+                .filter(|line| {
+                    line.split_once(". ")
+                        .is_some_and(|(number, _)| number.parse::<usize>().is_ok())
+                })
+                .map(|line| line.split("   ").next().unwrap_or(line).to_string())
+                .collect()
+        };
+        let blended_params = [
+            params[0].clone(),
+            QueryParam {
+                key: "semantic".to_string(),
+                value: String::new(),
+            },
+        ];
+        let blended = page(&orch, &request, &resource, &blended_params)
+            .await
+            .unwrap();
+        assert!(
+            blended
+                .body
+                .lines()
+                .nth(1)
+                .is_some_and(|line| line.starts_with("Lexical only: ")),
+            "{}",
+            blended.body
+        );
+        assert_eq!(hits(&blended.body), hits(&read.body));
+
         db.execute_batch("DROP TABLE search_reads").await.unwrap();
         let read = page(&orch, &request, &resource, &params).await.unwrap();
         assert!(read.body.contains("cairn://p/a/7"), "{}", read.body);
+    }
+
+    /// A place for the fusion tests: `matched` is its query words (bit per
+    /// word), `turn` makes it one turn of job `j`.
+    fn place(uri: &str, matched: u64, turn: Option<i64>) -> Place {
+        Place {
+            uri: uri.to_string(),
+            kind: if turn.is_some() { "chat_turn" } else { "issue" }.to_string(),
+            created_at: 100,
+            role: String::new(),
+            turns: turn.map(|turn| (turn, turn)),
+            matches: 1,
+            snippet: String::new(),
+            rank: 1.0,
+            matched,
+            earlier_version: None,
+            job_id: turn.map(|_| "j".to_string()),
+        }
+    }
+
+    fn order(places: &[Place]) -> Vec<&str> {
+        places.iter().map(|place| place.uri.as_str()).collect()
+    }
+
+    /// Two words, bits 0 and 1.
+    const BOTH: u64 = 0b11;
+
+    #[test]
+    fn a_place_holding_every_word_stays_above_a_meaning_only_hit() {
+        let text = || vec![place("both", BOTH, None), place("one", 0b01, None)];
+        let meaning = || vec![place("near", 0, Some(40)), place("one", 0b01, None)];
+        assert_eq!(
+            order(&fuse(text(), meaning(), BOTH, Fusion::CoverageFirst)),
+            ["both", "one", "near"]
+        );
+        // A place both lanes found is one place, and keeps the text row.
+        assert_eq!(fuse(text(), meaning(), BOTH, Fusion::Reciprocal).len(), 3);
+        // With nothing from the meaning lane the text order is untouched.
+        assert_eq!(
+            order(&fuse(text(), Vec::new(), BOTH, Fusion::CoverageFirst)),
+            ["both", "one"]
+        );
+    }
+
+    #[test]
+    fn overlapping_stretches_of_one_conversation_are_one_place() {
+        let mut text = place("cairn://p/a/1/1/b/chat/turn/10", 0b01, Some(10));
+        text.turns = Some((10, 12));
+        let near = place("cairn://p/a/1/1/b/chat/turn/14", 0, Some(14));
+        let far = place("cairn://p/a/1/1/b/chat/turn/30", 0, Some(30));
+        assert!(same_place(&text, &near));
+        assert!(!same_place(&text, &far));
+        let mut other_job = near;
+        other_job.job_id = Some("k".to_string());
+        assert!(!same_place(&text, &other_job));
+    }
+
+    /// The operator's specimen: a two-word query whose wanted place holds
+    /// neither word, among places that each hold one (some of them turns the
+    /// meaning lane also finds). Blended, the wanted place is in the top
+    /// five; ranked by coverage tiers it falls below every one-word place,
+    /// which is why that rule is only a comparison.
+    #[test]
+    fn a_meaning_only_match_for_two_words_it_holds_neither_of_reaches_the_top_five() {
+        let text = || {
+            vec![
+                place("leading-1", 0b01, None),
+                place("searches-1", 0b10, None),
+                place("leading-turn", 0b01, Some(3)),
+                place("searches-turn", 0b10, Some(20)),
+                place("leading-2", 0b01, None),
+                place("searches-2", 0b10, None),
+                place("leading-3", 0b01, None),
+            ]
+        };
+        let meaning = || {
+            vec![
+                place("wanted", 0, Some(60)),
+                place("searches-turn", 0b10, Some(20)),
+                place("leading-turn", 0b01, Some(3)),
+                place("unrelated-turn", 0, Some(90)),
+            ]
+        };
+        let position = |rule| {
+            order(&fuse(text(), meaning(), BOTH, rule))
+                .iter()
+                .position(|uri| *uri == "wanted")
+                .unwrap()
+        };
+        assert!(position(BLENDED) < 5, "rank {}", position(BLENDED) + 1);
+        assert!(position(Fusion::Reciprocal) < 5);
+        assert_eq!(
+            position(Fusion::CoverageTiers),
+            7,
+            "below all seven one-word places"
+        );
+    }
+
+    #[test]
+    fn every_decline_reads_as_one_lexical_only_line() {
+        use crate::embeddings::turns::Decline;
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_797_000_000);
+        for decline in [
+            Decline::Unconfigured,
+            Decline::Paused { retry_at: at },
+            Decline::Slow {
+                bound: SEMANTIC_DEADLINE,
+            },
+            Decline::NotReady,
+            Decline::Warming,
+            Decline::NoVectors,
+            Decline::NoMatch,
+            Decline::Filtered,
+            Decline::Failed,
+        ] {
+            let line = decline.line();
+            assert!(
+                line.starts_with("Lexical only: ") && line.ends_with('.'),
+                "{line}"
+            );
+            assert!(!line.contains('\n'));
+        }
+        assert_eq!(
+            Decline::Slow {
+                bound: SEMANTIC_DEADLINE
+            }
+            .line(),
+            "Lexical only: the query did not embed within 400 ms."
+        );
     }
 
     #[test]

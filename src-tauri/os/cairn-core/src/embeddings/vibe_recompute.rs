@@ -496,7 +496,12 @@ async fn recompute(
                 tokio::time::sleep(budget.pause).await;
             }
             Err(EmbedFailure::Unconfigured) => return Ok(Outcome::Wait(IDLE_SECS)),
-            Err(EmbedFailure::Paused { .. } | EmbedFailure::Failed(_)) => {
+            Err(
+                EmbedFailure::Paused { .. }
+                | EmbedFailure::Failed(_)
+                | EmbedFailure::NotReady(_)
+                | EmbedFailure::TimedOut(_),
+            ) => {
                 return Ok(Outcome::Wait(gate_wait(embedder)));
             }
             // Refused as written: this offer will not embed these events, and

@@ -564,7 +564,12 @@ async fn process_batch(
         // position is built (nothing to fold).
         Err(EmbedFailure::Unconfigured) => {}
         // The gate has logged the outage once; this batch is dropped.
-        Err(failure @ (EmbedFailure::Paused { .. } | EmbedFailure::Failed(_))) => {
+        Err(
+            failure @ (EmbedFailure::Paused { .. }
+            | EmbedFailure::Failed(_)
+            | EmbedFailure::NotReady(_)
+            | EmbedFailure::TimedOut(_)),
+        ) => {
             log::debug!(
                 "embed: dropped a batch of {} job(s): {failure}",
                 targets.len()

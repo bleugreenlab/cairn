@@ -35,15 +35,27 @@
 //! Every call names its [`Lane`]: interactive when someone is waiting on it
 //! (a search query, a new turn, a filing's overlap check), background when
 //! nobody is (the history walks, the resource sweep, learning vibe axes,
-//! tenet evidence). The gate holds one queue of both. An interactive call is
-//! sent at once. A background call is cut into the requests the facet would
-//! send ([`cairn_models::embed::request_ranges`]), and each request waits
-//! until no interactive call is waiting or in flight and no other background
-//! request is in flight. So the provider never holds more than one
-//! background request, and an interactive call waits behind at most that
-//! one, however much history is left to embed. A slot is held until the
-//! request settles, not until its caller stops waiting: the provider is busy
-//! until then either way.
+//! tenet evidence). An interactive call is never queued on this side: it is
+//! admitted and sent at once, whatever is in flight. A background call is
+//! cut into the requests the facet would send
+//! ([`cairn_models::embed::request_ranges`]), and each request is admitted
+//! only while no interactive call is in flight and no other background
+//! request is. So the client never has more than one background request out,
+//! but an interactive call can still meet that one, and whatever it carries,
+//! queued ahead of it on the provider. Nothing here bounds that wait: a
+//! caller that cannot afford it bounds its own ([`Embed::embed_query`], which
+//! search calls with its deadline). A slot is held until the request settles,
+//! not until its caller stops waiting: the provider is busy until then
+//! either way.
+//!
+//! ## Queries
+//!
+//! [`Embed::embed_query`] is the interactive call with a deadline: one
+//! attempt, no retry, no wait for a model to load, and a request that times
+//! out at the deadline. A deployment that is not ready declines
+//! ([`EmbedFailure::NotReady`]); it never falls back to another model, since
+//! that would be another vector space. Neither a decline nor a deadline that
+//! ran out says the provider failed, so neither touches the gate.
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -155,6 +167,13 @@ pub enum EmbedFailure {
     /// The selected offer has no credential on this device. Nothing was sent
     /// and nothing is logged.
     Unconfigured,
+    /// A query found the selected model's deployment not ready to serve.
+    /// Nothing was sent; the gate is untouched.
+    NotReady(String),
+    /// A query did not embed within the deadline its caller gave. The gate
+    /// is untouched: a short deadline running out says nothing about the
+    /// provider's health.
+    TimedOut(Duration),
 }
 
 impl EmbedFailure {
@@ -176,6 +195,14 @@ impl fmt::Display for EmbedFailure {
             Self::Failed(error) => f.write_str(error),
             Self::Rejected(error) => write!(f, "the embedding request was refused: {error}"),
             Self::Unconfigured => f.write_str("no embedding provider is configured on this device"),
+            Self::NotReady(why) => write!(f, "the embedding model is not ready: {why}"),
+            Self::TimedOut(within) => {
+                write!(
+                    f,
+                    "the query did not embed within {} ms",
+                    within.as_millis()
+                )
+            }
         }
     }
 }
@@ -205,6 +232,22 @@ pub trait Embed: Send + Sync {
         purpose: Purpose,
         texts: Vec<String>,
     ) -> Result<Embedded, EmbedFailure>;
+    /// Embed one search query into `corpus` within `within`: interactive,
+    /// one attempt, no wait for a model to load. Past `within` it answers
+    /// [`EmbedFailure::TimedOut`].
+    async fn embed_query(
+        &self,
+        corpus: Corpus,
+        text: String,
+        within: Duration,
+    ) -> Result<Embedded, EmbedFailure> {
+        tokio::time::timeout(
+            within,
+            self.embed(Lane::Interactive, corpus, Purpose::Query, vec![text]),
+        )
+        .await
+        .unwrap_or(Err(EmbedFailure::TimedOut(within)))
+    }
     /// What `corpus` is stored as now; `None` when no offer is selected.
     fn active(&self, corpus: Corpus) -> Option<VectorKey>;
     /// The space the selected offer embeds into; `None` when the selection
@@ -244,6 +287,20 @@ pub trait EmbedSource: Send + Sync {
     fn offer(&self) -> Option<SelectedEmbedOffer>;
     /// Embed `request` on the selected offer. Blocking: it posts.
     fn embed(&self, request: &EmbedRequest) -> Result<Embeddings, EmbedError>;
+    /// Embed `request` once, within `within`, without waiting for the
+    /// offer's deployment to become ready. Blocking.
+    fn embed_once(&self, request: &EmbedRequest, within: Duration) -> Result<Embeddings, Once> {
+        let _ = within;
+        self.embed(request).map_err(Once::Failed)
+    }
+}
+
+/// Why [`EmbedSource::embed_once`] produced nothing.
+#[derive(Debug)]
+pub enum Once {
+    /// The deployment is not ready; nothing was sent.
+    NotReady(String),
+    Failed(EmbedError),
 }
 
 #[derive(Debug, Default)]
@@ -588,8 +645,71 @@ impl FacetEmbedder {
     }
 }
 
+/// How a query's one attempt went, on the gate: a deadline that ran out or a
+/// deployment not ready leaves it alone, and everything else settles as any
+/// request does.
+fn settle_once(
+    source: &dyn EmbedSource,
+    gate: &EmbedGate,
+    result: Result<Embeddings, Once>,
+    within: Duration,
+) -> Result<Embedded, EmbedFailure> {
+    match result {
+        Ok(embeddings) => settle(source, gate, Ok(embeddings)),
+        Err(Once::NotReady(why)) => Err(EmbedFailure::NotReady(why)),
+        Err(Once::Failed(EmbedError::Completion(CompletionError::Timeout))) => {
+            Err(EmbedFailure::TimedOut(within))
+        }
+        Err(Once::Failed(error)) => settle(source, gate, Err(error)),
+    }
+}
+
 #[async_trait]
 impl Embed for FacetEmbedder {
+    async fn embed_query(
+        &self,
+        corpus: Corpus,
+        text: String,
+        within: Duration,
+    ) -> Result<Embedded, EmbedFailure> {
+        let offer = self.source.offer();
+        let texts = capped(
+            vec![text],
+            text_budget(
+                offer.as_ref().map(|offer| &offer.capabilities),
+                Purpose::Query,
+            ),
+        )?;
+        if !self.source.configured() {
+            return Err(EmbedFailure::Unconfigured);
+        }
+        let slot = self.gate.admit(Lane::Interactive).await;
+        if let Some(retry_at) = self.gate.closed_until(SystemTime::now()) {
+            return Err(EmbedFailure::Paused { retry_at });
+        }
+        let request = EmbedRequest {
+            texts,
+            purpose: Purpose::Query,
+            width: corpus.width(),
+        };
+        let (source, gate) = (self.source.clone(), self.gate.clone());
+        let attempt = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let result = source.embed_once(&request, within);
+            settle_once(source.as_ref(), &gate, result, within)
+        });
+        // Resolving the route is bounded by nothing below this, so the
+        // caller's deadline is held here too; the attempt still settles the
+        // gate on its own task.
+        match tokio::time::timeout(within, attempt).await {
+            Ok(Ok(settled)) => settled,
+            Ok(Err(error)) => Err(EmbedFailure::Failed(format!(
+                "the embedding task failed: {error}"
+            ))),
+            Err(_) => Err(EmbedFailure::TimedOut(within)),
+        }
+    }
+
     async fn embed(
         &self,
         lane: Lane,
@@ -1373,6 +1493,61 @@ mod tests {
             }
             served
         }
+    }
+
+    /// A query meets a background request held on the provider: it is
+    /// admitted at once, its caller has an answer within the deadline, and a
+    /// deadline running out pauses nobody.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn background_embedding_cannot_hold_a_query_past_the_deadline() {
+        let (release, held) = std::sync::mpsc::channel();
+        let server = Arc::new(OneServer {
+            serving: Default::default(),
+            served: Default::default(),
+            background: Default::default(),
+            first: std::sync::Mutex::new(Some(held)),
+        });
+        let gate = Arc::new(EmbedGate::default());
+        let embedder = Arc::new(FacetEmbedder::new(server.clone(), gate.clone()));
+        let walk = {
+            let embedder = embedder.clone();
+            cairn_common::task::spawn(async move {
+                embedder
+                    .embed(
+                        Lane::Background,
+                        Corpus::Turns,
+                        Purpose::Document,
+                        vec!["t0".into(), "t1".into()],
+                    )
+                    .await
+            })
+        };
+        until(|| server.served.lock().unwrap().len() == 1).await;
+
+        let within = Duration::from_millis(200);
+        let started = std::time::Instant::now();
+        let answer = embedder
+            .embed_query(Corpus::Turns, "query".into(), within)
+            .await;
+        let waited = started.elapsed();
+        assert!(
+            matches!(answer, Err(EmbedFailure::TimedOut(bound)) if bound == within),
+            "{answer:?}"
+        );
+        assert!(
+            waited >= within && waited < within + Duration::from_millis(300),
+            "{waited:?}"
+        );
+        assert_eq!(
+            gate.closed_until(SystemTime::now()),
+            None,
+            "a deadline that ran out says nothing about the provider"
+        );
+
+        release.send(()).unwrap();
+        walk.await.unwrap().unwrap();
+        until(|| *gate.lanes.borrow() == Lanes::default()).await;
+        assert_eq!(gate.closed_until(SystemTime::now()), None);
     }
 
     async fn until(condition: impl Fn() -> bool) {

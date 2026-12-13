@@ -1287,6 +1287,13 @@ impl SearchIndex {
 
     /// The distinct words `query` searches for, as [`Self::search`] reads
     /// it: bit `i` of a hit's `matched` is word `i`.
+    /// The words the index's analyzer reads `text` as: what tells which of a
+    /// query's words a passage the index did not match (a semantic hit's
+    /// excerpt) holds.
+    pub fn analyze(&self, text: &str) -> DbResult<Vec<String>> {
+        self.tokenize(text)
+    }
+
     pub fn query_terms(&self, query: &str, title_only: bool) -> DbResult<QueryTerms> {
         let searcher = self.reader.searcher();
         self.terms_in(&searcher, query, &self.query_fields(title_only))
@@ -2018,11 +2025,6 @@ impl SearchIndex {
         })?;
         self.reader.reload()?;
         documents::rewrite_all(&metadata, rows).await
-    }
-
-    /// The words the index's analyzer reads `text` as.
-    pub fn analyze(&self, text: &str) -> DbResult<Vec<String>> {
-        self.tokenize(text)
     }
 }
 

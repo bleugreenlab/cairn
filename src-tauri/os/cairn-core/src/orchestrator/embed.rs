@@ -23,8 +23,8 @@
 
 use cairn_config::library::LibraryRoots;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use cairn_models::embed::{embed, gateway, openai};
 use cairn_models::interface::complete::CompletionError;
@@ -49,8 +49,137 @@ use crate::backends::custom::CustomProviderConfig;
 use crate::backends::launch::admit_route;
 use crate::backends::Admitted;
 use crate::credentials::{ApiProvider, ProviderAuth};
-use crate::embeddings::embedder::{EmbedSource, FacetEmbedder, SelectedEmbedOffer};
+use crate::embeddings::embedder::{EmbedSource, FacetEmbedder, Once, SelectedEmbedOffer};
 use crate::embeddings::Embed;
+
+/// How long the selected offer, as the catalog resolves it, is trusted. The
+/// door asks for it on every call and every search reads it; the catalog
+/// behind it is rebuilt from settings and provider records each time.
+const OFFER_TTL: Duration = Duration::from_secs(10);
+
+/// How long a search query's resolved route (endpoint, served name and
+/// credential) is trusted before it is resolved again, so a rotated token or a
+/// moved endpoint is picked up even when no call has failed on it.
+const QUERY_ROUTE_TTL: Duration = Duration::from_secs(300);
+
+/// One value resolved for one key (the embedding selection), resolved again
+/// when the key changes, when it ages past its TTL, or when [`Self::call`]
+/// finds the place it names gone.
+pub(crate) struct Resolved<R> {
+    ttl: Duration,
+    entry: Mutex<Option<(String, Instant, Arc<R>)>>,
+}
+
+impl<R> Resolved<R> {
+    pub(crate) fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            entry: Mutex::new(None),
+        }
+    }
+
+    fn entry(&self) -> std::sync::MutexGuard<'_, Option<(String, Instant, Arc<R>)>> {
+        self.entry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn current(&self, key: &str) -> Option<Arc<R>> {
+        self.entry()
+            .as_ref()
+            .filter(|(held, at, _)| held == key && at.elapsed() < self.ttl)
+            .map(|(_, _, value)| value.clone())
+    }
+
+    fn store(&self, key: &str, value: R) -> Arc<R> {
+        let value = Arc::new(value);
+        *self.entry() = Some((key.to_string(), Instant::now(), value.clone()));
+        value
+    }
+
+    /// The value for `key`, resolving it when none is held.
+    pub(crate) fn get<E>(
+        &self,
+        key: &str,
+        resolve: impl FnOnce() -> Result<R, E>,
+    ) -> Result<Arc<R>, E> {
+        match self.current(key) {
+            Some(value) => Ok(value),
+            None => Ok(self.store(key, resolve()?)),
+        }
+    }
+
+    /// `send` on the value for `key`. When it fails as `lost` says the place
+    /// the value named is gone (a refused connection, a withdrawn endpoint, a
+    /// rejected credential), the value is dropped, resolved once more and
+    /// sent on again; a value resolved for this very call is not resolved
+    /// twice.
+    pub(crate) fn call<T, E>(
+        &self,
+        key: &str,
+        resolve: impl Fn() -> Result<R, E>,
+        send: impl Fn(&R) -> Result<T, E>,
+        lost: impl Fn(&E) -> bool,
+    ) -> Result<T, E> {
+        let (value, fresh) = match self.current(key) {
+            Some(value) => (value, false),
+            None => (self.store(key, resolve()?), true),
+        };
+        match send(&value) {
+            Err(error) if lost(&error) => {
+                *self.entry() = None;
+                if fresh {
+                    return Err(error);
+                }
+                let value = self.store(key, resolve()?);
+                send(&value)
+            }
+            sent => sent,
+        }
+    }
+}
+
+/// Where a search query is embedded: the route, the name the engine is sent,
+/// what the offer declares, and the name its vectors are labelled with.
+pub(crate) struct QueryRoute {
+    route: EmbedRoute,
+    sent: String,
+    label: String,
+    capabilities: EmbeddingCapabilities,
+}
+
+/// What the embedding door keeps between calls.
+pub(crate) struct EmbedCaches {
+    offer: Resolved<Option<SelectedEmbedOffer>>,
+    query_route: Resolved<QueryRoute>,
+}
+
+impl Default for EmbedCaches {
+    fn default() -> Self {
+        Self {
+            offer: Resolved::new(OFFER_TTL),
+            query_route: Resolved::new(QUERY_ROUTE_TTL),
+        }
+    }
+}
+
+/// Whether a failed query attempt says its route is gone rather than that the
+/// provider failed on it: the connection was refused or cut, the deployment
+/// was withdrawn (stopped, or failed over to its standby), or the credential
+/// was rejected.
+fn route_lost(failure: &Once) -> bool {
+    matches!(
+        failure,
+        Once::Failed(EmbedError::Completion(
+            CompletionError::Unreachable(_)
+                | CompletionError::Withdrawn(_)
+                | CompletionError::Http {
+                    status: 401 | 403,
+                    ..
+                }
+        ))
+    )
+}
 
 /// The embedding model an unset `embeddingModel` means: the Cairn gateway's
 /// Cohere Embed v4.
@@ -192,25 +321,41 @@ impl EmbedSource for WorkspaceEmbedSource {
     }
 
     fn offer(&self) -> Option<SelectedEmbedOffer> {
+        let selection = self.selection();
+        let resolved = self
+            .orch
+            .embed_caches
+            .offer
+            .get(&selection, || Ok::<_, ()>(self.resolve_offer(&selection)))
+            .ok()?;
+        (*resolved).clone()
+    }
+
+    fn embed(&self, request: &EmbedRequest) -> Result<Embeddings, EmbedError> {
+        self.orch
+            .embed_blocking(&ModelScope::default(), &self.selection(), request)
+    }
+
+    fn embed_once(&self, request: &EmbedRequest, within: Duration) -> Result<Embeddings, Once> {
+        self.orch
+            .embed_query_once(&self.selection(), request, within)
+    }
+}
+
+impl WorkspaceEmbedSource {
+    fn resolve_offer(&self, selection: &str) -> Option<SelectedEmbedOffer> {
         let catalog = self.orch.catalog(&ModelScope::default()).ok()?;
         let probe = EmbedRequest {
             texts: Vec::new(),
             purpose: Purpose::Document,
             width: Width::Native,
         };
-        let (offer, capabilities) = catalog
-            .embedding_offer(Some(&self.selection()), &probe)
-            .ok()?;
+        let (offer, capabilities) = catalog.embedding_offer(Some(selection), &probe).ok()?;
         Some(SelectedEmbedOffer {
             provider: offer.provider,
             model: offer.model,
             capabilities,
         })
-    }
-
-    fn embed(&self, request: &EmbedRequest) -> Result<Embeddings, EmbedError> {
-        self.orch
-            .embed_blocking(&ModelScope::default(), &self.selection(), request)
     }
 }
 
@@ -491,6 +636,78 @@ impl Orchestrator {
         )?;
         embeddings.model = offer.model.clone();
         Ok((embeddings, admitted))
+    }
+
+    /// Embed a search query on `model` once, within `within`, on the route
+    /// [`EmbedCaches`] holds for it: no catalog, admission or route resolved
+    /// per call, and no wait for an inference deployment to load. One that is
+    /// not ready declines; nothing falls back to another model. Blocking.
+    fn embed_query_once(
+        &self,
+        model: &str,
+        request: &EmbedRequest,
+        within: Duration,
+    ) -> Result<Embeddings, Once> {
+        self.embed_caches.query_route.call(
+            model,
+            || self.resolve_query_route(model, request),
+            |route| {
+                cairn_models::embed::embed_once(
+                    self.models_runtime.complete.as_ref(),
+                    EmbedCall {
+                        route: &route.route,
+                        model: &route.sent,
+                        capabilities: &route.capabilities,
+                        request,
+                        timeout: within,
+                        cancel: None,
+                    },
+                )
+                .map(|mut embeddings| {
+                    embeddings.model = route.label.clone();
+                    embeddings
+                })
+                .map_err(Once::Failed)
+            },
+            route_lost,
+        )
+    }
+
+    /// Where a query on `model` goes now, admitted as any embedding is.
+    fn resolve_query_route(&self, model: &str, request: &EmbedRequest) -> Result<QueryRoute, Once> {
+        let scope = ModelScope::default();
+        let unsupported = |why: String| Once::Failed(EmbedError::Unsupported(why));
+        let catalog = self
+            .catalog(&scope)
+            .map_err(|error| unsupported(format!("the model catalog is unavailable: {error}")))?;
+        let (offer, capabilities) = catalog
+            .embedding_offer(Some(model), request)
+            .map_err(Once::Failed)?;
+        let admitted = admit_route(
+            self,
+            &offer,
+            &Requirements::default(),
+            None,
+            VerbKind::Embed,
+        )
+        .map_err(unsupported)?;
+        let (route, sent) = if offer.provider == crate::backends::inference::INFERENCE_BACKEND_KEY {
+            crate::backends::inference::embed_route_now(self, &offer.model)
+                .map_err(unsupported)?
+                .ok_or_else(|| Once::NotReady(format!("{} is not loaded", offer.model)))?
+        } else {
+            (
+                self.provider_embed_route(&scope, &offer, &admitted)
+                    .map_err(Once::Failed)?,
+                offer.model.clone(),
+            )
+        };
+        Ok(QueryRoute {
+            route,
+            sent,
+            label: offer.model,
+            capabilities,
+        })
     }
 
     /// [`Self::embed_blocking`], off the async runtime. Dropping the future
@@ -782,6 +999,59 @@ pub(crate) mod tests {
     };
     use crate::orchestrator::models::ModelRuntime;
     use crate::orchestrator::Orchestrator;
+
+    /// A query route held by the embed source is resolved once and reused;
+    /// a refused connection drops it and resolves again once, so the call
+    /// reaches the endpoint the deployment moved to; and a new selection is
+    /// a new route.
+    #[test]
+    fn a_query_route_is_resolved_again_when_its_endpoint_is_gone() {
+        use super::{route_lost, Once, Resolved};
+        use cairn_models::interface::complete::CompletionError;
+        let routes: Resolved<String> = Resolved::new(std::time::Duration::from_secs(300));
+        let endpoint = Mutex::new("sp1".to_string());
+        let resolved = Mutex::new(0);
+        let resolve = || -> Result<String, Once> {
+            *resolved.lock().unwrap() += 1;
+            Ok(endpoint.lock().unwrap().clone())
+        };
+        let live = Mutex::new("sp1".to_string());
+        let send = |route: &String| -> Result<String, Once> {
+            if *route == *live.lock().unwrap() {
+                Ok(route.clone())
+            } else {
+                Err(Once::Failed(EmbedError::Completion(
+                    CompletionError::Unreachable(format!("{route} refused the connection")),
+                )))
+            }
+        };
+        let call = |selection: &str| routes.call(selection, resolve, send, route_lost).unwrap();
+
+        assert_eq!(call("m"), "sp1");
+        assert_eq!(call("m"), "sp1");
+        assert_eq!(*resolved.lock().unwrap(), 1, "the route is reused");
+
+        // The deployment fails over to its standby.
+        *endpoint.lock().unwrap() = "fedora".to_string();
+        *live.lock().unwrap() = "fedora".to_string();
+        assert_eq!(call("m"), "fedora");
+        assert_eq!(*resolved.lock().unwrap(), 2, "resolved again once");
+        assert_eq!(call("m"), "fedora");
+        assert_eq!(*resolved.lock().unwrap(), 2);
+
+        assert_eq!(call("other"), "fedora");
+        assert_eq!(
+            *resolved.lock().unwrap(),
+            3,
+            "a new selection resolves its own"
+        );
+
+        // A route that fails just after being resolved is not resolved twice.
+        *live.lock().unwrap() = "nowhere".to_string();
+        let fresh: Resolved<String> = Resolved::new(std::time::Duration::from_secs(300));
+        assert!(fresh.call("m", resolve, send, route_lost).is_err());
+        assert_eq!(*resolved.lock().unwrap(), 4);
+    }
 
     /// An embeddings server that answers from a script and records requests.
     #[derive(Default)]

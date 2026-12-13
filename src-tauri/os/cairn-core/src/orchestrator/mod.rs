@@ -871,6 +871,7 @@ impl OrchestratorBuilder {
             tenet_evidence_hint: Arc::new(tokio::sync::Notify::new()),
             supply_changed,
             embed_gate: Arc::new(EmbedGate::default()),
+            embed_caches: Arc::new(embed::EmbedCaches::default()),
             embed_space: Arc::new(SpaceState::default()),
             semantic_search: std::sync::OnceLock::new(),
             search_records: Arc::default(),
@@ -1836,6 +1837,9 @@ pub struct Orchestrator {
     /// The embedding health gate every consumer shares, so one outage pauses
     /// all of them and is logged once. See `embeddings::embedder`.
     embed_gate: Arc<EmbedGate>,
+    /// The selected embedding offer and a search query's route, kept between
+    /// calls (see `orchestrator::embed`).
+    embed_caches: Arc<embed::EmbedCaches>,
     /// What keeps the stored vectors in the selected model's space: one
     /// reconcile at a time, the switch counter, the resource sweep's count.
     /// See `embeddings::space`.
@@ -3071,6 +3075,9 @@ impl Orchestrator {
                 Arc::new(move || orch.history_consented())
             };
             crate::embeddings::turns::spawn_turn_embedding_sweep(keeper.clone(), consented.clone());
+            // Search's resident turn vectors load now, in the background, so
+            // no query waits on them.
+            orch.semantic_search().spawn_keeper(keeper.clone());
             crate::embeddings::resources::spawn_resource_sweep(
                 keeper.clone(),
                 consented.clone(),

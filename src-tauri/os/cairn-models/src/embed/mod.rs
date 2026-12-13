@@ -57,6 +57,7 @@ fn cancelled(cancel: Option<&AtomicBool>) -> bool {
 fn with_retry<T>(
     sleep: &dyn Fn(Duration),
     cancel: Option<&AtomicBool>,
+    attempts: u32,
     mut attempt: impl FnMut() -> Result<T, CompletionError>,
 ) -> Result<T, CompletionError> {
     let mut tried = 1;
@@ -68,7 +69,7 @@ fn with_retry<T>(
         let asked = error.retry_after().unwrap_or_default();
         if !error.is_transient()
             || matches!(error, CompletionError::Withdrawn(_))
-            || tried >= ATTEMPTS
+            || tried >= attempts
             || asked > MAX_IN_CALL_WAIT
             || cancelled(cancel)
         {
@@ -101,13 +102,21 @@ pub fn request_ranges(
 /// the admitted width. A transient provider failure is retried within the
 /// call; see [`with_retry`].
 pub fn embed(complete: &dyn Complete, call: EmbedCall<'_>) -> Result<Embeddings, EmbedError> {
-    embed_with(complete, call, &std::thread::sleep)
+    embed_with(complete, call, &std::thread::sleep, ATTEMPTS)
+}
+
+/// [`embed`] with one attempt per sub-batch and no retry: for a caller with
+/// its own deadline (a search's query), for whom a retry's backoff would
+/// outlast the wait it can afford. `call.timeout` is that deadline.
+pub fn embed_once(complete: &dyn Complete, call: EmbedCall<'_>) -> Result<Embeddings, EmbedError> {
+    embed_with(complete, call, &std::thread::sleep, 1)
 }
 
 fn embed_with(
     complete: &dyn Complete,
     call: EmbedCall<'_>,
     sleep: &dyn Fn(Duration),
+    attempts: u32,
 ) -> Result<Embeddings, EmbedError> {
     let EmbedCall {
         route,
@@ -161,6 +170,7 @@ fn embed_with(
                 timeout,
                 cancel,
                 sleep,
+                attempts,
             )
         };
         // A text the server refuses as too long is cut to the length that
@@ -271,6 +281,7 @@ fn send_batch(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
     sleep: &dyn Fn(Duration),
+    attempts: u32,
 ) -> Result<Reply, EmbedError> {
     let wire = route.completion_wire();
     Ok(match route {
@@ -279,7 +290,7 @@ fn send_batch(
                 .then(|| purpose.input_type());
             let mut body = openai_wire::build_body(model, batch, dimensions, input_type);
             crate::wire::merge_extras(&mut body, &endpoint.extras);
-            let reply = with_retry(sleep, cancel, || {
+            let reply = with_retry(sleep, cancel, attempts, || {
                 complete.complete(CompletionCall::whole(wire, body.clone(), timeout))
             })?
             .into_embeddings()?;
@@ -287,7 +298,7 @@ fn send_batch(
         }
         EmbedRoute::Gateway(_) => {
             let body = gateway_wire::build_body(batch, purpose.input_type());
-            let reply = with_retry(sleep, cancel, || {
+            let reply = with_retry(sleep, cancel, attempts, || {
                 complete.complete(CompletionCall::whole(wire, body.clone(), timeout))
             })?
             .into_gateway_embed()?;

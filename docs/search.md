@@ -625,11 +625,32 @@ whatever width came back. Cairn's gateway ignores widths, so today every turn
 vector is 1536 wide. A 100k-turn workspace is still small enough that ranking
 is an exhaustive scan with no vector index.
 
-The scan reads one space only: the model and width the query vector came back
-in, filtered in SQL, and the resident copy is cached per project, model and
-width. Two models' vectors are not comparable even at one width, so after the
+The scan reads one space only: the model and width of the selected offer.
+Two models' vectors are not comparable even at one width, so after the
 `embeddingModel` setting changes the lane answers from fewer vectors while the
 sweep refills it, never from a mix (see `docs/embeddings.md`).
+
+### The vectors are resident, and a query never loads them
+
+A query scans every vector in its space, so they have to be in memory, and
+loading them is seconds of work at 2,048 wide (the baseline of 2026-12-11 timed
+in-query loads of 0.5 to 6.3 s). So one `TurnIndex` per space
+(`embeddings::turn_index`), covering every project, is loaded in the
+background once the startup space reconcile has run, and kept current by a
+keeper (`SemanticSearch::spawn_keeper`): every 30 s it appends the rows stored
+above the highest rowid it holds, and about every ten minutes it checks
+membership, dropping rows that left `turn_embeddings` (the table is tiered, so
+rows go with their execution) and taking rows that appeared below that rowid.
+Dead rows are compacted away once they pass an eighth of the index, so it stays
+bounded by the hot window. A change of space or of its generation reloads it
+whole, after dropping the old copy, so two are never resident.
+
+The rows are L2-normalised once at load, so the scan is a dot product, run
+across threads with top-k by selection and strings cloned only for the winners.
+They live in fixed-size chunks, and each snapshot shares every chunk it did not
+change: a refresh copies at most the last, partly filled chunk, and a query
+reads whatever snapshot is published without waiting on the keeper. Before
+the first load finishes the lane declines as warming.
 
 ### One sweep serves both live and historical
 
@@ -790,21 +811,35 @@ or an identifier that appears nowhere matches nothing. Silence is then the
 honest answer, and it is the answer search already gave. It is also free: no
 query is embedded and no gateway call is made.
 
-## Fusion: reciprocal rank over places
+## Fusion: the text ranking, with the semantic lane's places folded in
 
-Both lanes produce transcript hits in the SAME shape and go through the SAME
-span merge, so what is fused is two ranked lists of **places**, not of raw hits.
-A semantic hit resolves to its turn's most substantial content event, which
-gives it the event id, excerpt, and coordinates a text hit carries.
+A blended read (`&semantic`) ranks text exactly as a plain read does
+(`resource::lexical`, coverage first), and the semantic lane's turns become
+places through the same span merge, each holding the query words its excerpt
+holds. So what is fused is two ranked lists of **places**, and with nothing
+from the semantic lane a blended read is the plain read, rule line included. A
+semantic hit resolves to its turn's most substantial content event, which gives
+it the event id, excerpt, and coordinates a text hit carries.
 
-The lanes score in incommensurable units — a Tantivy relevance score and a
-cosine similarity — so their values cannot be combined. Their positions can:
-each place takes `1/(60 + position)` from every lane that ranked it, and a place
-both lanes rank highly beats one that only a single lane found. Two spans are
-recognized as the same place when they sit in the same job and their turn ranges
-touch within the same gap that built them; the lanes merge different hits, so
-their spans overlap rather than coincide. A place found by both keeps the text
-lane's row wholesale, because its excerpt is the passage that literally matched.
+The lanes score in incommensurable units (word coverage and a Tantivy score
+against a cosine), so every rule works from coverage and positions. Two spans
+are the same place when they sit in the same job and their turn ranges touch
+within the gap that built them; the lanes merge different hits, so their spans
+overlap rather than coincide. A place found by both keeps the text lane's row,
+because its excerpt is the passage that literally matched. Ties fall to the
+better single position, then the text lane, then the newer place and the
+address, so one corpus and one query always give one order.
+
+The rule is chosen by measurement, not assumed (`resource::Fusion`; the
+evaluation scores each against the text ranking alone on both case sets):
+
+- **Coverage first** (the rule blended reads use now): places holding every
+  counted word keep the text ranking's order at the top; everything else is
+  ordered by reciprocal rank, `1/(60 + position)` from each lane that found it.
+- **Coverage tiers**: most words first, reciprocal rank within a tier. A place
+  holding none of the words sits below every place holding one, so a
+  meaning-only match can never reach the top: a comparison point only.
+- **Reciprocal rank** over both lanes, nothing else.
 
 The lanes are weighted **equally**, which is what reciprocal-rank fusion is for:
 you do not know in advance which retriever is right, so you reward agreement
@@ -815,18 +850,28 @@ through by design.
 
 ### Degrading to text alone
 
-The semantic lane is additive and never required. It declines — silently and
-totally — when no vectors are stored yet, when embedding is not configured or
-paused by the shared gate, and when the query fails to embed or takes longer
-than 2.5 s to (the facet retries a failing provider inside the call, which a
-background sweep can afford and a person typing cannot). When it returns nothing, the text lane's result is returned
-untouched rather than passed through a degenerate one-list fusion, which is what
-makes the offline case identical to text search rather than merely similar.
+The semantic lane is additive and never required. One deadline bounds it,
+`SEMANTIC_DEADLINE` (400 ms, above the query embed's measured p99 of 341 ms),
+counted from the moment the search starts. The lane starts before the text
+lane, so its query embeds while the text index answers. It embeds once, with no
+retry and no wait for a model to load (`Embed::embed_query`), and a repeated
+query reuses its remembered vector. When the text index finds nothing the lane
+is abandoned: that is the relevance guard above, silence rather than a
+decline.
 
-The caller sees no difference, but the decline is not lost: the lane names
-why it gave nothing (`Decline` in `embeddings::turns`: unconfigured, paused,
-slow, no vectors in scope, no positively similar turn, or failed), and the
-read's timing record keeps it.
+When the lane gives nothing, the text lane's result is returned as a plain
+read gives it, and one line under the header says it is text only and why:
+
+```
+12 hits for "retention pass duration" in project cairn · all of retention, pass first · 210 ms · semantic
+Lexical only: the query did not embed within 400 ms.
+```
+
+The reasons are `Decline` in `embeddings::turns`: unconfigured, paused until a
+time, slow past the deadline, the model not loaded, the vectors still loading
+(warming), no vectors in scope, no positively similar turn, a filter the lane
+cannot express, or failed. The read's `search_reads` row keeps it as
+`decline`.
 
 ### Measuring latency by phase
 
