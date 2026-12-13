@@ -1618,8 +1618,8 @@ mod tests {
         );
         for n in 1..=MATCHES {
             seed.push_str(&format!(
-                "INSERT INTO comments(id, issue_id, content, source, created_at)
-                  VALUES ('comment-{n}', 'issue-1', 'tantivy replacement comment', 'user', {n});"
+                "INSERT INTO comments(id, issue_id, content, source, created_at, seq)
+                  VALUES ('comment-{n}', 'issue-1', 'tantivy replacement comment', 'user', {n}, {n});"
             ));
         }
         db.execute_script(&seed).await.unwrap();

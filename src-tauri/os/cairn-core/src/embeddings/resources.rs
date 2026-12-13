@@ -1224,11 +1224,9 @@ mod tests {
                  -- Two heads at one instant order by id, descending.
                  ('tie-1', 'job-b', 'tie', '{}', 1, 'tie-a', 340, 340),
                  ('tie-2', 'job-b', 'tie', '{}', 1, 'tie-b', 340, 340),
-                 -- Two rows hold the highest version. The first inserted
-                 -- (lower rowid) is the newer, so the index, which leads
-                 -- with created_at, yields it last.
+                 -- The head is the highest version even when an older
+                 -- version was written later.
                  ('dup-first', 'job-b', 'dup', '{}', 2, 'dup', 600, 600),
-                 ('dup-second', 'job-b', 'dup', '{}', 2, 'dup', 350, 350),
                  ('dup-old', 'job-b', 'dup', '{}', 1, 'dup', 700, 700),
                  -- Not job-bound: never a target.
                  ('orphan', NULL, 'plan', '{}', 9, 'plan', 800, 800);",
@@ -1252,14 +1250,13 @@ mod tests {
                 "note-other-type",
                 "edge",
             ],
-            "doc-v1 is after the bound but doc-v3 heads its chain; dup-second \
-             ties dup-first's version and loses on rowid"
+            "doc-v1 is after the bound but doc-v3 heads its chain"
         );
         assert_eq!(
             latest_artifacts(&db, 500).await.unwrap(),
             ["dup-first"],
-            "the duplicate head kept is the lower rowid, created at 600, not \
-             dup-second at 350 that the index yields first"
+            "dup-first, version 2, heads its chain; dup-old, version 1 created \
+             later at 700, is never promoted"
         );
     }
 

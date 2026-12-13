@@ -1,5 +1,5 @@
-//! The gate: every Record kind's every step explains as one fetch through its
-//! declared unique key on the migrated private schema.
+//! The gate: every step a Record or Thread kind can issue explains as one fetch
+//! through its declared unique key on the migrated private schema.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -83,10 +83,7 @@ async fn every_record_address_is_one_keyed_fetch_per_step() {
     ];
     let mut violating: BTreeSet<String> = BTreeSet::new();
     for kind in ResourceKind::ALL {
-        let Lookup::Record(steps) = lookup(*kind) else {
-            continue;
-        };
-        for step in steps {
+        for step in lookup(*kind).statements() {
             if !verdicts.contains_key(step.name) {
                 verdicts.insert(step.name, audit_step(&db, step).await);
             }
@@ -121,7 +118,8 @@ fn every_record_kind_declares_its_steps_and_every_computed_kind_its_reason() {
     let mut names: BTreeMap<&str, &str> = BTreeMap::new();
     for kind in ResourceKind::ALL {
         match lookup(*kind) {
-            Lookup::Record(steps) => {
+            lookup @ (Lookup::Record(_) | Lookup::Thread { .. }) => {
+                let steps = lookup.statements();
                 assert!(!steps.is_empty(), "{kind:?} declares no step");
                 for step in steps {
                     // One name, one statement: the gate caches verdicts by name.

@@ -1,10 +1,15 @@
 //! How each `cairn://` address reaches its record: one keyed fetch per step.
 //!
-//! [`lookup`] declares, for every [`ResourceKind`], one of three answers:
+//! [`lookup`] declares, for every [`ResourceKind`], one of four answers:
 //!
 //! - [`Lookup::Record`]: an ordered chain of [`KeyStep`]s, each one fetch
 //!   through a named unique key (or the rowid). An issue is `projects(key)`
 //!   then `issues(project_id, number)`.
+//! - [`Lookup::Thread`]: a thread home, which `crate::lineage` resolves
+//!   segment by segment, each by its live row and else by its former address
+//!   (tenet 1517), followed by a chain of steps like a record's. Which of the
+//!   resolver's steps run depends on the home, so the kind declares all of
+//!   them and [`Lookup::statements`] lists them for the gate.
 //! - [`Lookup::Collection`]: a list, which the rule does not govern.
 //! - [`Lookup::Computed`]: not a database row (the VCS object store, a pack
 //!   or YAML file by name, an in-memory facet, a live process), with the
@@ -16,9 +21,10 @@
 //! (`tests.rs`) explains every step's statement and requires
 //! [`point_lookup`](super::plan_audit::point_lookup) to pass: a point seek on a
 //! unique index whose columns are the declared key, or a rowid fetch, and no
-//! walk, range seek or sort. A looser address form (a short commit id, a
-//! renamed thread's old name, the generic `/artifact` alias) is converted once
-//! at the edge to the canonical address, which then takes the keyed path.
+//! walk, range seek or sort. A renamed thread's former name is no exception:
+//! its alias is one of the resolver's declared steps. Any other looser address
+//! form (a short commit id, the generic `/artifact` alias) is converted once at
+//! the edge to the canonical address, which then takes the keyed path.
 //!
 //! On a team replica the numbered kinds keep non-unique number indexes (two
 //! runners can mint one number before a pull, migration 0533); there a number
@@ -48,10 +54,31 @@ pub enum Lookup {
     /// Each step one fetch through a unique key, in the order the address
     /// resolves them.
     Record(&'static [&'static KeyStep]),
+    /// A thread home, resolved by `crate::lineage`: the project, then each
+    /// segment of the home (the top, then an optional child) by its live row,
+    /// else by its alias (tenet 1517), then the steps in `then` the read takes
+    /// (a chain, or alternatives such as a service's head or one version).
+    Thread { then: &'static [&'static KeyStep] },
     /// A list of records; the rule does not apply.
     Collection,
     /// Not a database row, and why.
     Computed(&'static str),
+}
+
+impl Lookup {
+    /// Every step the kind's address can issue: a record's chain, or for a
+    /// thread home the project, each of the resolver's segment steps, and
+    /// `then`. Empty for a collection or a computed kind.
+    pub fn statements(&self) -> Vec<&'static KeyStep> {
+        match self {
+            Lookup::Record(steps) => steps.to_vec(),
+            Lookup::Thread { then } => std::iter::once(&PROJECT_BY_KEY)
+                .chain(crate::lineage::THREAD_HOME_SEGMENT_STEPS.iter().copied())
+                .chain(then.iter().copied())
+                .collect(),
+            Lookup::Collection | Lookup::Computed(_) => Vec::new(),
+        }
+    }
 }
 
 /// One fetch through a unique key.
@@ -71,7 +98,7 @@ pub struct KeyStep {
 }
 
 impl KeyStep {
-    const fn point(
+    pub(crate) const fn point(
         name: &'static str,
         table: &'static str,
         unique_key: &'static [&'static str],

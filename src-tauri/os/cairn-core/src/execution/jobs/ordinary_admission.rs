@@ -4964,11 +4964,22 @@ mod tests {
                 .entry(run_id.clone())
                 .or_default() += 1;
             if run_id == self.gated {
+                // Bounded, so a test that panics before opening the gate
+                // reports its panic: an unbounded wait here holds the blocking
+                // pool, and dropping the runtime while unwinding would wait on
+                // it until the test harness kills the process.
                 let (open, opened) = &*self.gate;
-                drop(
-                    opened
-                        .wait_while(open.lock().unwrap(), |open| !*open)
-                        .unwrap(),
+                let (guard, waited) = opened
+                    .wait_timeout_while(
+                        open.lock().unwrap(),
+                        std::time::Duration::from_secs(10),
+                        |open| !*open,
+                    )
+                    .unwrap();
+                drop(guard);
+                assert!(
+                    !waited.timed_out(),
+                    "run {run_id}'s gated start was never opened"
                 );
                 if self.fail {
                     return Err("injected start failure".into());
@@ -5359,7 +5370,7 @@ mod tests {
         orch.db
             .local
             .execute_script(
-                "UPDATE runs SET job_id='j1', session_id='s1' WHERE id='r2';
+                "UPDATE runs SET job_id='j1', session_id='s1', run_seq=NULL WHERE id='r2';
                  UPDATE turns SET job_id='j1', session_id='s1', sequence=2 WHERE id='t2';
                  UPDATE prepared_ordinary_launches SET job_id='j1', session_id='s1',
                    session_start_json=replace(session_start_json,'s2','s1') WHERE request_id='req2';",

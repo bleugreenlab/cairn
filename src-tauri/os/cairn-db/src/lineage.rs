@@ -1,3 +1,4 @@
+use crate::storage::address_lookup::{self, KeyStep};
 use crate::storage::{DbError, LocalDb, RowExt};
 use crate::turso::params;
 /// The thread that owns a job created beneath `parent_job_id`, or `None` when
@@ -271,22 +272,9 @@ pub async fn resolve_thread_home_conn(
     project_key: &str,
     home: &cairn_uri::ThreadHome,
 ) -> Result<Option<ResolvedThread>, DbError> {
-    let key = cairn_uri::canonical_project(project_key);
-    let mut rows = conn
-        .query(
-            "SELECT id FROM projects WHERE key = ?1 LIMIT 1",
-            params![key.as_str()],
-        )
-        .await?;
-    let Some(project_id) = rows
-        .next()
-        .await?
-        .map(|row| row.get::<String>(0))
-        .transpose()?
-    else {
+    let Some(project_id) = address_lookup::project_id(conn, project_key).await? else {
         return Ok(None);
     };
-    drop(rows);
     resolve_thread_home_in_project_conn(conn, &project_id, home).await
 }
 
@@ -328,6 +316,58 @@ pub async fn resolve_thread_home_in_project_conn(
     }))
 }
 
+// The resolver's statements, declared as address-lookup steps so the gate
+// explains each one (`address_lookup::Lookup::Thread`). Each is a point fetch
+// on a partial unique index and restates the index's predicate. They live here
+// so this stays the one file that finds a thread by its name.
+
+/// A top-level thread's live row.
+pub static THREAD_TOP_LEVEL_BY_NAME: KeyStep = KeyStep::point(
+    "top-level thread by name",
+    "threads",
+    &["project_id", "name"],
+    "SELECT id FROM threads WHERE project_id = ?1 AND name = ?2 AND parent_thread_id IS NULL",
+);
+
+/// A former top-level address. A migrated issue number is not a home: it
+/// resolves only through `migrated_number_thread_id_conn`.
+pub static THREAD_TOP_LEVEL_ALIAS: KeyStep = KeyStep::point(
+    "top-level thread by former name",
+    "thread_address_aliases",
+    &["project_id", "name"],
+    "SELECT thread_id, kind, created_at FROM thread_address_aliases \
+     WHERE project_id = ?1 AND name = ?2 AND parent_thread_id IS NULL \
+     AND kind != 'migrated_number'",
+);
+
+/// A child thread's live row under its parent.
+pub static THREAD_CHILD_BY_NAME: KeyStep = KeyStep::point(
+    "child thread by name",
+    "threads",
+    &["parent_thread_id", "name"],
+    "SELECT id FROM threads \
+     WHERE parent_thread_id = ?1 AND name = ?2 AND parent_thread_id IS NOT NULL",
+);
+
+/// A former address under a parent.
+pub static THREAD_CHILD_ALIAS: KeyStep = KeyStep::point(
+    "child thread by former name",
+    "thread_address_aliases",
+    &["parent_thread_id", "name"],
+    "SELECT thread_id, kind, created_at FROM thread_address_aliases \
+     WHERE parent_thread_id = ?1 AND name = ?2 AND parent_thread_id IS NOT NULL",
+);
+
+/// Every statement a home's segments can issue after the project: the top's
+/// live row, else its alias, then for a child home the child's live row, else
+/// its alias.
+pub static THREAD_HOME_SEGMENT_STEPS: &[&KeyStep] = &[
+    &THREAD_TOP_LEVEL_BY_NAME,
+    &THREAD_TOP_LEVEL_ALIAS,
+    &THREAD_CHILD_BY_NAME,
+    &THREAD_CHILD_ALIAS,
+];
+
 type Segment = Option<(String, Option<(AliasKind, i64)>)>;
 
 /// The top-level thread `name` names in the project: its live row, else the
@@ -337,26 +377,14 @@ async fn top_level_segment_conn(
     project_id: &str,
     name: &str,
 ) -> Result<Segment, DbError> {
-    let mut rows = conn
-        .query(
-            "SELECT id FROM threads
-              WHERE project_id = ?1 AND name = ?2 AND parent_thread_id IS NULL",
-            params![project_id, name],
-        )
-        .await?;
-    if let Some(row) = rows.next().await? {
-        return Ok(Some((row.get::<String>(0)?, None)));
-    }
-    drop(rows);
-    let mut rows = conn
-        .query(
-            "SELECT thread_id, kind, created_at FROM thread_address_aliases
-              WHERE project_id = ?1 AND name = ?2 AND parent_thread_id IS NULL
-                AND kind != 'migrated_number'",
-            params![project_id, name],
-        )
-        .await?;
-    alias_segment(rows.next().await?)
+    segment_conn(
+        conn,
+        &THREAD_TOP_LEVEL_BY_NAME,
+        &THREAD_TOP_LEVEL_ALIAS,
+        project_id,
+        name,
+    )
+    .await
 }
 
 /// The child of `parent_id` that `name` names: its live row, else the thread
@@ -366,25 +394,29 @@ async fn child_segment_conn(
     parent_id: &str,
     name: &str,
 ) -> Result<Segment, DbError> {
-    let mut rows = conn
-        .query(
-            "SELECT id FROM threads
-              WHERE parent_thread_id = ?1 AND name = ?2 AND parent_thread_id IS NOT NULL",
-            params![parent_id, name],
-        )
-        .await?;
-    if let Some(row) = rows.next().await? {
+    segment_conn(
+        conn,
+        &THREAD_CHILD_BY_NAME,
+        &THREAD_CHILD_ALIAS,
+        parent_id,
+        name,
+    )
+    .await
+}
+
+/// One segment within `scope` (a project, or a parent thread): `live`'s row,
+/// else `alias`'s.
+async fn segment_conn(
+    conn: &crate::storage::TrackedConnection,
+    live: &'static KeyStep,
+    alias: &'static KeyStep,
+    scope: &str,
+    name: &str,
+) -> Result<Segment, DbError> {
+    if let Some(row) = live.fetch_one(conn, params![scope, name]).await? {
         return Ok(Some((row.get::<String>(0)?, None)));
     }
-    drop(rows);
-    let mut rows = conn
-        .query(
-            "SELECT thread_id, kind, created_at FROM thread_address_aliases
-              WHERE parent_thread_id = ?1 AND name = ?2 AND parent_thread_id IS NOT NULL",
-            params![parent_id, name],
-        )
-        .await?;
-    alias_segment(rows.next().await?)
+    alias_segment(alias.fetch_one(conn, params![scope, name]).await?)
 }
 
 fn alias_segment(row: Option<crate::turso::Row>) -> Result<Segment, DbError> {

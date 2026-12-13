@@ -92,16 +92,12 @@ async fn latest_conn(
     thread_id: &str,
     name: &str,
 ) -> DbResult<Option<ThreadServiceRow>> {
-    let mut rows = conn
-        .query(
-            &format!(
-                "SELECT {COLUMNS} FROM thread_services WHERE thread_id = ?1 AND name = ?2
-                 ORDER BY version DESC LIMIT 1"
-            ),
-            params![thread_id, name],
-        )
-        .await?;
-    rows.next().await?.map(|row| row_of(&row)).transpose()
+    // The address's declared step, which selects `COLUMNS`.
+    cairn_db::storage::address_lookup::THREAD_SERVICE_HEAD
+        .fetch_one(conn, params![thread_id, name])
+        .await?
+        .map(|row| row_of(&row))
+        .transpose()
 }
 
 /// The newest version of `name`, or exactly `version`.
@@ -117,18 +113,12 @@ pub async fn load(
         Box::pin(async move {
             match version {
                 None => latest_conn(conn, &thread_id, &name).await,
-                Some(version) => {
-                    let mut rows = conn
-                        .query(
-                            &format!(
-                                "SELECT {COLUMNS} FROM thread_services
-                                 WHERE thread_id = ?1 AND name = ?2 AND version = ?3"
-                            ),
-                            params![thread_id.as_str(), name.as_str(), version],
-                        )
-                        .await?;
-                    rows.next().await?.map(|row| row_of(&row)).transpose()
-                }
+                // The address's declared step, which selects `COLUMNS`.
+                Some(version) => cairn_db::storage::address_lookup::THREAD_SERVICE_BY_VERSION
+                    .fetch_one(conn, params![thread_id.as_str(), name.as_str(), version])
+                    .await?
+                    .map(|row| row_of(&row))
+                    .transpose(),
             }
         })
     })

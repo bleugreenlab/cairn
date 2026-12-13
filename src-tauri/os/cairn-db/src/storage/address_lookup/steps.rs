@@ -54,14 +54,7 @@ pub static COMMENT_BY_SEQ: KeyStep = KeyStep::point(
     "SELECT id FROM comments WHERE issue_id = ?1 AND seq = ?2",
 );
 
-// --- Threads. ---
-
-pub static THREAD_TOP_LEVEL_BY_NAME: KeyStep = KeyStep::point(
-    "thread by name",
-    "threads",
-    &["project_id", "name"],
-    "SELECT id FROM threads WHERE project_id = ?1 AND name = ?2 AND parent_thread_id IS NULL",
-);
+// --- Threads. A home's own steps are `crate::lineage`'s. ---
 
 /// A thread's session job, which the thread records when it creates one.
 pub static THREAD_SESSION_JOB: KeyStep = KeyStep::point(
@@ -71,14 +64,24 @@ pub static THREAD_SESSION_JOB: KeyStep = KeyStep::point(
     "SELECT session_job_id FROM threads WHERE id = ?1",
 );
 
+/// A thread service's newest version, as `thread_store` reads it.
 pub static THREAD_SERVICE_HEAD: KeyStep = KeyStep {
     name: "thread service by name",
     table: "thread_services",
     unique_key: &["thread_id", "name", "version"],
     form: KeyForm::ChainHead,
-    sql: "SELECT id FROM thread_services WHERE thread_id = ?1 AND name = ?2 \
-          ORDER BY version DESC LIMIT 1",
+    sql: "SELECT name, version, data, source_hash, created_at FROM thread_services \
+          WHERE thread_id = ?1 AND name = ?2 ORDER BY version DESC LIMIT 1",
 };
+
+/// One version of a thread service (`?version=N`), as `thread_store` reads it.
+pub static THREAD_SERVICE_BY_VERSION: KeyStep = KeyStep::point(
+    "thread service by version",
+    "thread_services",
+    &["thread_id", "name", "version"],
+    "SELECT name, version, data, source_hash, created_at FROM thread_services \
+     WHERE thread_id = ?1 AND name = ?2 AND version = ?3",
+);
 
 // --- A job's own records. ---
 

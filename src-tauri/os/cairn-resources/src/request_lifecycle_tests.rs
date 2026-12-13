@@ -156,6 +156,7 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
         "INSERT INTO threads (id, project_id, name, jurisdiction, created_at, updated_at)
          VALUES ('thread', 'p', 'builder', 'test', 1, 1);
          UPDATE jobs SET thread_id='thread', uri_segment='thread', node_name='thread' WHERE id='job';
+         UPDATE threads SET session_job_id='job' WHERE id='thread';
          INSERT INTO run_batch_detached (request_id, job_id, run_id, label, commits, holds_branch, state, reason, created_ms, output, commit_id)
          VALUES ('472b219b-3852-4a74-867a-df41db86dfa2', 'job', 'run', 'cargo test', 1, 1, 'settled', 'call could not suspend', 1000000, 'batch output', 'abcdef1234567890');",
     ).await.unwrap();

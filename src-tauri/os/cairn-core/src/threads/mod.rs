@@ -278,23 +278,13 @@ pub(crate) async fn thread_id_for_coordinate_conn(
     home: &cairn_uri::ThreadHome,
 ) -> crate::storage::DbResult<String> {
     let canonical_key = cairn_uri::canonical_project(project_key);
-    let mut projects = conn
-        .query(
-            "SELECT id FROM projects WHERE key = ?1 LIMIT 1",
-            cairn_db::turso::params![canonical_key.as_str()],
-        )
-        .await?;
-    let project_id = projects
-        .next()
+    let project_id = cairn_db::storage::address_lookup::project_id(conn, project_key)
         .await?
-        .map(|row| row.get::<String>(0))
-        .transpose()?
         .ok_or_else(|| {
             crate::storage::DbError::Internal(format!(
                 "No project found with key '{canonical_key}'"
             ))
         })?;
-    drop(projects);
     thread_id_by_home_conn(conn, &project_id, home)
         .await?
         .ok_or_else(|| {

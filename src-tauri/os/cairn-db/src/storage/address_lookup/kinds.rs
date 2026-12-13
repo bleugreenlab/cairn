@@ -15,6 +15,15 @@ macro_rules! rec {
     }};
 }
 
+/// A thread home, resolved by the lineage resolver's steps, followed by the
+/// `$step`s a read of the kind can issue after it.
+macro_rules! thread_then {
+    ($($step:ident),* $(,)?) => {{
+        static THEN: &[&KeyStep] = &[$(&$step),*];
+        Lookup::Thread { then: THEN }
+    }};
+}
+
 /// A node step chain followed by `$last`.
 macro_rules! node_then {
     ($($last:ident),+) => {
@@ -81,18 +90,10 @@ pub fn lookup(kind: K) -> Lookup {
         K::TaskBrowser => task_then!(JOB_BROWSER_BY_SLUG),
         K::ProjectTerminal => rec!(PROJECT_BY_KEY, PROJECT_TERMINAL_BY_SLUG),
         K::ProjectBrowser => rec!(PROJECT_BY_KEY, PROJECT_BROWSER_BY_SLUG),
-        K::Thread => rec!(PROJECT_BY_KEY, THREAD_TOP_LEVEL_BY_NAME),
-        K::ThreadQuestion => rec!(
-            PROJECT_BY_KEY,
-            THREAD_TOP_LEVEL_BY_NAME,
-            THREAD_SESSION_JOB,
-            QUESTION_BY_SEGMENT,
-        ),
-        K::ThreadService => rec!(
-            PROJECT_BY_KEY,
-            THREAD_TOP_LEVEL_BY_NAME,
-            THREAD_SERVICE_HEAD,
-        ),
+        K::Thread => thread_then!(),
+        K::ThreadQuestion => thread_then!(THREAD_SESSION_JOB, QUESTION_BY_SEGMENT),
+        // The newest version, or the one `?version=N` names.
+        K::ThreadService => thread_then!(THREAD_SERVICE_HEAD, THREAD_SERVICE_BY_VERSION),
         K::ProjectMessage => rec!(MESSAGE_BY_NUMBER),
         K::OperatorMessage => rec!(OPERATOR_MESSAGE_BY_NUMBER),
         K::Request => rec!(OPERATOR_REQUEST_BY_NUMBER),
