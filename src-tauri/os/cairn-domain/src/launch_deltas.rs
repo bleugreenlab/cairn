@@ -35,7 +35,9 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
-use super::recipe::{AgentNodeConfig, RecipeEdge, RecipeEdgeType, RecipeNode, RecipeNodeType};
+use super::recipe::{
+    AgentNodeConfig, RecipeEdge, RecipeEdgeType, RecipeNode, RecipeNodeType, PUBLISH_HANDLE,
+};
 use super::snapshot::{
     merge_agent_patch, AgentSnapshot, ExecutionSnapshot, RecipeSnapshot, SnapshotOverrides,
 };
@@ -500,10 +502,13 @@ fn ordered_removals(nodes: &[RecipeNode], removing: &HashSet<String>) -> Vec<Str
 }
 
 /// Drop one node and reconnect around it: every incoming edge is joined to every
-/// outgoing edge of the same type, keeping the predecessor's source handle and
-/// the successor's target handle. A node with no successors simply takes its
-/// inbound edges with it, which is how a terminal node (a `pr`) comes off.
+/// outgoing edge of the same type, keeping the successor's target handle.
+/// Publication is specific to the PR being removed; its successor waits for
+/// ordinary completion instead. Other predecessor handles pass through unchanged.
 fn splice_out(nodes: &mut Vec<RecipeNode>, edges: &mut Vec<RecipeEdge>, node_id: &str) {
+    let removing_pr = nodes
+        .iter()
+        .any(|node| node.id == node_id && node.node_type == RecipeNodeType::Pr);
     let incoming: Vec<RecipeEdge> = edges
         .iter()
         .filter(|edge| edge.target_node_id == node_id)
@@ -525,7 +530,14 @@ fn splice_out(nodes: &mut Vec<RecipeNode>, edges: &mut Vec<RecipeEdge>, node_id:
                 id: uuid::Uuid::new_v4().to_string(),
                 edge_type: into.edge_type.clone(),
                 source_node_id: into.source_node_id.clone(),
-                source_handle: into.source_handle.clone(),
+                source_handle: if removing_pr
+                    && into.edge_type == RecipeEdgeType::Control
+                    && into.source_handle == PUBLISH_HANDLE
+                {
+                    "control-out".to_string()
+                } else {
+                    into.source_handle.clone()
+                },
                 target_node_id: out.target_node_id.clone(),
                 target_handle: out.target_handle.clone(),
             };
@@ -715,15 +727,19 @@ mod tests {
         assert!(node_named(recipe, "Verdict").is_none());
         assert_eq!(recipe.nodes.len(), snapshot.recipe.nodes.len() - 2);
         // Everything the review hung off is untouched: the PR still ships.
-        assert!(node_named(recipe, "PR").is_some());
-        assert!(has_edge(recipe, "Builder", "PR", RecipeEdgeType::Control));
+        let pr = node_named(recipe, "PR").unwrap();
+        let builder = node_named(recipe, "Builder").unwrap();
+        assert!(recipe.edges.iter().any(|edge| {
+            edge.edge_type == RecipeEdgeType::Control
+                && edge.source_node_id == builder.id
+                && edge.target_node_id == pr.id
+                && edge.source_handle == PUBLISH_HANDLE
+        }));
         assert_graph_is_sound(recipe);
     }
 
-    /// Removing a node from the middle rejoins its predecessor to its successor,
-    /// keeping the predecessor's source port and the successor's target port.
-    /// Dropping `pr` also drops the `pr-1@open` handle it was reached through,
-    /// which is exactly right: that port belonged to the node that left.
+    /// Removing PR reconnects Builder to Review without carrying either of
+    /// the removed publication hop's `publish` or `open` semantics forward.
     #[test]
     fn without_splices_a_middle_node_through() {
         let snapshot = snapshot_from_yaml(BUILD_YAML);

@@ -34,7 +34,7 @@ const PLAN_URI: &str = "cairn://p/arv/1/1/planner/plan";
 /// The bundled build recipe as an execution snapshot, plus the imported
 /// node id of each agent keyed by its agent config (`planner`, `build`,
 /// `pr-review`). Import remaps node ids, so seeded jobs must use these.
-fn build_snapshot() -> (String, HashMap<String, String>) {
+fn build_snapshot() -> (ExecutionSnapshot, HashMap<String, String>) {
     let file = RecipeFile::from_yaml(include_str!("../../../../packs/core/recipes/build.yaml"))
         .expect("build parses");
     let validation = file.validate();
@@ -68,14 +68,21 @@ fn build_snapshot() -> (String, HashMap<String, String>) {
             initiated_via: None,
         },
     );
-    (snapshot.to_json().unwrap(), agents)
+    (snapshot, agents)
+}
+
+async fn seed(db: &LocalDb) {
+    seed_with_snapshot(db, build_snapshot()).await;
 }
 
 /// Project, issue, execution, and the three agent jobs. The planner has a
 /// finished turn so its status derives from the plan gate; the builder and
 /// reviewer each have a session and a run to receive messages on.
-async fn seed(db: &LocalDb) {
-    let (snapshot, agents) = build_snapshot();
+async fn seed_with_snapshot(
+    db: &LocalDb,
+    (snapshot, agents): (ExecutionSnapshot, HashMap<String, String>),
+) {
+    let snapshot = snapshot.to_json().unwrap();
     let planner = agents["planner"].clone();
     let builder = agents["build"].clone();
     let review = agents["pr-review"].clone();
@@ -246,7 +253,20 @@ async fn await_messages(db: &LocalDb, run_id: &str, count: usize) -> Vec<String>
 async fn a_terminal_consumer_receives_nothing() {
     let (temp, db) = common::migrated_db().await;
     let db = Arc::new(db);
-    seed(&db).await;
+    let (mut snapshot, agents) = build_snapshot();
+    // This consumer completes on handoff instead of parking for PR feedback.
+    // The PR input contract is unchanged; only the control wire is different.
+    let publish = snapshot
+        .recipe
+        .edges
+        .iter_mut()
+        .find(|edge| {
+            edge.source_node_id == agents["build"]
+                && edge.source_handle == cairn_core::models::PUBLISH_HANDLE
+        })
+        .unwrap();
+    publish.source_handle = "control-out".to_string();
+    seed_with_snapshot(&db, (snapshot, agents)).await;
     let orch = orchestrator(&temp, db.clone(), Duration::from_millis(100));
 
     planner_writes_and_confirms(&orch, &plan_body("rule A")).await;
@@ -257,11 +277,11 @@ async fn a_terminal_consumer_receives_nothing() {
         "INSERT INTO artifacts (id, job_id, artifact_type, confirmed, data, version, output_name, created_at, updated_at)
            VALUES ('a-pr','job-builder','create-pr',1,'{\"title\":\"t\",\"body\":\"b\"}',1,'create-pr',2,2);
          INSERT INTO turns (id, session_id, job_id, sequence, state, start_reason, created_at, ended_at, updated_at)
-           VALUES ('t-builder','s-builder','job-builder',1,'complete','initial',2,3,3);
-         UPDATE jobs SET status = 'complete' WHERE id = 'job-builder';",
+           VALUES ('t-builder','s-builder','job-builder',1,'complete','initial',2,3,3);",
     )
     .await
     .unwrap();
+    cairn_core::internal::execution::advancement::recompute_job(&orch, "job-builder").unwrap();
 
     write(
         &orch,

@@ -1457,9 +1457,8 @@ mod warm_provider_run_tests {
 
     #[tokio::test]
     async fn warm_run_does_not_hold_an_auto_confirmed_create_pr_open() {
-        // Same wedge one node downstream: the Builder wrote its create-PR, the
-        // `pr` target auto-confirms it, and the Codex process stayed warm. The
-        // Builder must complete so the PR/Review continuation becomes ready.
+        // The PR action is owed once the handoff is auto-confirmed. The delivery
+        // builder itself rests Idle after its turn, with its Codex run still live.
         let temp = tempfile::tempdir().unwrap();
         let fx = fixture();
         let db = test_db(temp.path()).await;
@@ -1485,7 +1484,12 @@ mod warm_provider_run_tests {
             4,
         )
         .await;
-        add_artifact(&db, "j-builder", "a-pr", "create-pr", 1).await;
+        db.execute(
+            "UPDATE jobs SET branch = 'agent/builder' WHERE id = 'j-builder'",
+            (),
+        )
+        .await
+        .unwrap();
         add_run(&db, "j-builder", "r-builder", "live").await;
         crate::execution::queue::tests::seed_stored_status(&db).await;
 
@@ -1502,8 +1506,42 @@ mod warm_provider_run_tests {
             crate::execution::checks_turn_end::request_turn_end_attempt(&orch, "j-builder")
                 .unwrap();
         spares("with the builder's turn-end checks requested").await;
-        recompute_job(&orch, "j-builder").unwrap();
-        spares("after the builder completes, before the PR action is dispatched").await;
+        let payload =
+            serde_json::json!({"title": "Ship the change", "body": "What changed and why."});
+        let request = crate::mcp::types::McpCallbackRequest {
+            answer_bound_ms: None,
+            thread_id: None,
+            cwd: temp.path().to_string_lossy().into_owned(),
+            run_id: Some("r-builder".to_string()),
+            tool: "write".to_string(),
+            payload: serde_json::json!({ "changes": [{
+                "target": "cairn:~/create-pr",
+                "mode": "create",
+                "payload": payload,
+            }] }),
+            tool_use_id: None,
+            origin: None,
+            callback_id: None,
+        };
+        // Exercise the local write and its recompute without sending the
+        // deferred prose sync to a forge.
+        crate::mcp::handlers::comments_artifacts::write_artifact_change(
+            &orch,
+            &request,
+            "p",
+            1,
+            1,
+            "builder",
+            None,
+            Some("create-pr"),
+            &payload,
+            false,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        spares("with the builder idle and the PR action owed").await;
 
         let builder_status = orch
             .db
@@ -1515,12 +1553,12 @@ mod warm_provider_run_tests {
             )
             .await
             .unwrap();
-        assert_eq!(builder_status, "complete");
+        assert_eq!(builder_status, "idle");
 
         let ready = find_ready_action_nodes(orch.db.local.clone(), "e-1").unwrap();
         assert!(
             ready.iter().any(|node| node.id == fx.pr_node),
-            "a completed builder makes the pr node ready to dispatch, got {:?}",
+            "the auto-confirmed write makes the pr node ready to dispatch, got {:?}",
             ready
                 .iter()
                 .map(|n| n.node_type.as_str())
@@ -1537,7 +1575,7 @@ mod warm_provider_run_tests {
             )
             .await
             .unwrap();
-        assert_eq!(advance_count, 1, "the completed builder advances the DAG");
+        assert_eq!(advance_count, 1, "the artifact write enqueues advancement");
         for state in ["claimed", "completed"] {
             crate::execution::checks_turn_end::transition_turn_end_attempt(
                 &orch,

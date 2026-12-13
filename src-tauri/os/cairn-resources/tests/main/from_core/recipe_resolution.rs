@@ -399,6 +399,105 @@ mod doors {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn filing_build_without_pr_releases_review_on_builder_completion() {
+        use cairn_core::models::{RecipeEdgeType, RecipeNodeType, PUBLISH_HANDLE};
+        use cairn_workflow::advancement::{is_action_node_ready, load_execution_snapshot};
+
+        let env = env("resolution-without-pr.db").await;
+        let filed = summary(
+            &write(
+                &env,
+                "cairn://p/prj/issues",
+                "append",
+                json!({
+                    "title": "Review without publishing",
+                    "execution": { "recipe": "build", "overrides": { "without": ["pr"] } }
+                }),
+            )
+            .await,
+        );
+        assert!(filed.starts_with("Filed prj/100 on recipe "), "{filed}");
+
+        let execution_id = text(
+            &env,
+            "SELECT e.id FROM executions e JOIN issues i ON i.id = e.issue_id
+              WHERE i.project_id = 'p' AND i.number = 100",
+        )
+        .await;
+        let snapshot = load_execution_snapshot(env.db.clone(), &execution_id).unwrap();
+        let recipe = &snapshot.recipe;
+        assert!(recipe
+            .nodes
+            .iter()
+            .all(|node| node.node_type != RecipeNodeType::Pr));
+        let node_id = |name| {
+            &recipe
+                .nodes
+                .iter()
+                .find(|node| node.name == name)
+                .unwrap()
+                .id
+        };
+        let builder = node_id("Builder");
+        let review = node_id("Review");
+        let review_controls: Vec<_> = recipe
+            .edges
+            .iter()
+            .filter(|edge| {
+                edge.edge_type == RecipeEdgeType::Control && &edge.target_node_id == review
+            })
+            .map(|edge| {
+                (
+                    &edge.source_node_id,
+                    edge.source_handle.as_str(),
+                    edge.target_handle.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(review_controls, [(builder, "control-out", "control-in")]);
+        assert!(recipe
+            .edges
+            .iter()
+            .all(|edge| edge.source_handle != PUBLISH_HANDLE));
+
+        let review_ready =
+            || is_action_node_ready(env.db.clone(), &execution_id, review, &recipe.id).unwrap();
+        assert!(!review_ready(), "Review must wait for Builder");
+
+        let builder_job = text(
+            &env,
+            "SELECT j.id FROM jobs j JOIN issues i ON i.id = j.issue_id
+              WHERE i.project_id = 'p' AND i.number = 100 AND j.node_name = 'Builder'",
+        )
+        .await;
+        // Record a normal ended turn, with no publication artifact, and let
+        // the same status reducer used at turn end settle the builder.
+        env.db
+            .execute_script(format!(
+                "UPDATE jobs SET status = 'running' WHERE id = '{builder_job}';
+                 INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at)
+                   VALUES ('builder-session', '{builder_job}', 'codex', 'open', 1, 1, 1);
+                 INSERT INTO turns (id, session_id, job_id, sequence, state, start_reason,
+                                    created_at, ended_at, updated_at)
+                   VALUES ('builder-turn', 'builder-session', '{builder_job}', 1, 'complete',
+                           'initial', 1, 2, 2);"
+            ))
+            .await
+            .unwrap();
+        cairn_core::internal::execution::advancement::recompute_job(&env.orch, &builder_job)
+            .unwrap();
+        assert_eq!(
+            text(
+                &env,
+                &format!("SELECT status FROM jobs WHERE id = '{builder_job}'")
+            )
+            .await,
+            "complete"
+        );
+        assert!(review_ready(), "Builder completion alone releases Review");
+    }
+
     /// `planbuild` is the planned recipe's former name: in any case it starts
     /// `build`, stores `build`, and the reply opens with the mapping.
     #[tokio::test(flavor = "multi_thread")]

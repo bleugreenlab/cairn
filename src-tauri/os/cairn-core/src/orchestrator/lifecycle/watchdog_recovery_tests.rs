@@ -3731,7 +3731,6 @@ async fn codex_post_tool_interrupt_continues_the_job_whatever_its_goal() {
             Some("turn/interrupt"),
             "{state}"
         );
-        assert_eq!(process.count("turn/start"), 1, "{state}");
         // The goal is only read, once, by the reader's warm park; the claim
         // holds the job `running`, so the park neither pauses it as it would
         // an idle job's nor, the turn being watchdog-cut, lifts a pause.
@@ -3740,11 +3739,18 @@ async fn codex_post_tool_interrupt_continues_the_job_whatever_its_goal() {
         // after a short one) starts a provider turn of its own (codex-contract
         // `interrupt_does_not_continue_an_active_goal`). A paused goal stays
         // paused, as it was before the cut.
-        assert_eq!(
-            methods,
-            ["turn/interrupt", "thread/goal/get", "turn/start"],
-            "{state}"
-        );
+        // The reader's park and successor delivery can send their requests in either order.
+        assert_eq!(methods.len(), 3, "{state}");
+        for method in ["turn/interrupt", "thread/goal/get", "turn/start"] {
+            assert_eq!(
+                methods
+                    .iter()
+                    .filter(|seen| seen.as_str() == method)
+                    .count(),
+                1,
+                "{state}"
+            );
+        }
         assert_eq!(
             orch.db
                 .local
