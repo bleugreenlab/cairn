@@ -3307,6 +3307,56 @@ async fn a_shutdown_cut_off_before_rederiving_its_jobs_still_resumes_every_one()
         "no job reads running with nothing behind it"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corrected_rollout_marker_leaves_only_the_eligible_head_owed() {
+    let (orch, db, prompts, _backend) = host("restart-rollout-correction").await;
+    for (number, job) in [(1, "fresh"), (2, "succeeded"), (3, "legacy")] {
+        seed_shutdown_cut(&db, job, number, true).await;
+    }
+    seed_turn(
+        &db,
+        "manual",
+        "succeeded",
+        Some("r-succeeded"),
+        2,
+        "complete",
+        "message",
+        None,
+    )
+    .await;
+    db.execute_script(
+        r#"UPDATE turns SET predecessor_id = 'turn-succeeded' WHERE id = 'manual';
+           INSERT INTO events(id, run_id, session_id, turn_id, sequence, timestamp,
+                              event_type, data, created_at)
+             SELECT 'restart-resume-legacy-' || t.id, t.run_id, t.session_id, t.id, 3, 3,
+                    m.label, json_object('eventType', m.label, 'raw', json_object(
+                        'reason', 'cut before the restart-resume ledger existed',
+                        'permanent', json('true'))), 3
+               FROM turns t JOIN (
+                 SELECT 'turn-fresh' AS id, 'system:restart_resume_rollout_corrected' AS label
+                 UNION ALL SELECT 'turn-succeeded', 'system:restart_resume_rollout_corrected'
+                 UNION ALL SELECT 'turn-legacy', 'system:restart_resume_given_up'
+               ) m ON t.id = m.id;"#,
+    )
+    .await
+    .unwrap();
+
+    let (orch, _backend) = reboot(&orch, prompts.clone());
+    reconcile(&orch).await;
+    let summary = resume(&orch).await;
+    assert_eq!((summary.selected, summary.admitted), (1, 1), "{summary:?}");
+    await_prompts(&prompts, 1).await;
+    assert_eq!(resume(&orch).await, super::RestartResumeSummary::default());
+
+    assert_eq!(launched_turns(&db, "fresh").await.len(), 1);
+    assert_eq!(launched_runs(&db, "fresh").await, 1);
+    assert!(launched_turns(&db, "succeeded").await.is_empty());
+    assert!(launched_turns(&db, "legacy").await.is_empty());
+    assert_eq!(turns_after_predecessor(&db, "succeeded").await, ["manual"]);
+    assert_eq!(prompts.lock().unwrap().len(), 1);
+}
+
 /// cairn/9067, the order the issue asks for: the first attempt at each resume
 /// is refused (here the funnel cannot launch the job, as when nothing can
 /// place it yet), what was missing arrives, and a later pass, one retry

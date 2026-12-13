@@ -942,7 +942,20 @@ fn reconstruct_zstd(event: &mut Event) -> Reconstruction {
     match decompress(codec, blob) {
         Ok(bytes) => match String::from_utf8(bytes) {
             Ok(text) => {
-                event.data = text;
+                if event.event_type == "system:restart_resume_rollout_corrected" {
+                    // The archive predates the relabeling. Restore its historical
+                    // reason without reviving the give-up label. Do not
+                    // normalize other archives: some bodies carry content
+                    // without an eventType, and zstd restores them verbatim.
+                    let Ok(Value::Object(mut envelope)) = serde_json::from_str(&text) else {
+                        log::warn!("corrected rollout event {} has no JSON envelope", event.id);
+                        return Reconstruction::Undecodable;
+                    };
+                    envelope.insert("eventType".into(), Value::String(event.event_type.clone()));
+                    event.data = Value::Object(envelope).to_string();
+                } else {
+                    event.data = text;
+                }
                 Reconstruction::Restored
             }
             Err(error) => {

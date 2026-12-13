@@ -332,9 +332,11 @@ pub fn resume_jobs_interrupted_by_restart(
 /// permanent}`. The ledger, not this process's memory, says what is owed, so a
 /// later boot continues an obligation an earlier boot left open and never
 /// reopens one it gave up: a cut turn is owed from the moment it is settled,
-/// whichever boot first sees it. The migration that introduced the ledger
-/// closed every cut turn that predates it, and an attempt the single-shot pass
-/// recorded before the ledger existed closes its turn too.
+/// whichever boot first sees it. Legacy rollout give-ups close cuts older
+/// than one hour at rollout. A `system:restart_resume_rollout_corrected` marker
+/// is audit history, not a closure: a restart cut within that grace still owes
+/// a resume if eligible. An attempt recorded by the pre-ledger single-shot
+/// pass closes its turn too.
 ///
 /// A give-up's notice is durable work, not a one-shot side effect: the
 /// give-up is recorded first, a `system:restart_resume_told` event records the
