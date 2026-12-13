@@ -33,6 +33,35 @@ pub fn artifact_from_row(row: &crate::turso::Row) -> Result<Artifact, DbError> {
     })
 }
 
+/// The chain and version job `job_id`'s parked resume gate waits on, when its
+/// producer's `write` is parked on one ([`crate::pending_artifact_gate_sql!`]).
+/// At most one is: establishing a resume-gate wait refuses a second for the
+/// same job (`durable_suspend::insert_as`).
+pub async fn pending_resume_gate_conn(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+) -> Result<Option<(String, i64)>, DbError> {
+    let mut rows = conn
+        .query(
+            concat!(
+                "SELECT json_extract(w.condition_json, '$.output_name'),
+                        json_extract(w.condition_json, '$.version')
+                   FROM agent_waits w WHERE w.job_id = ?1 AND ",
+                crate::pending_artifact_gate_sql!(),
+                " LIMIT 1"
+            ),
+            params![job_id],
+        )
+        .await?;
+    match rows.next().await? {
+        Some(row) => Ok(match (row.opt_text(0)?, row.opt_i64(1)?) {
+            (Some(name), Some(version)) => Some((name, version)),
+            _ => None,
+        }),
+        None => Ok(None),
+    }
+}
+
 pub async fn get(db: &LocalDb, artifact_id: &str) -> Result<Artifact, String> {
     let artifact_id = artifact_id.to_string();
     db.query_opt(

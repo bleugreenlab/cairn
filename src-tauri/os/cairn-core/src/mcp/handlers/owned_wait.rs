@@ -717,7 +717,8 @@ pub(crate) async fn trigger(
         // executor result, which only the suspending host holds.
         Condition::RunBatch { .. }
         | Condition::McpContinuation { .. }
-        | Condition::OperatorRequest { .. } => {
+        | Condition::OperatorRequest { .. }
+        | Condition::ArtifactGate { .. } => {
             Err("this durable suspension has no waitFor condition to await".into())
         }
     }

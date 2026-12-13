@@ -201,7 +201,9 @@ fn note_replaced(summary: String, replaced: bool, index: usize, version: Option<
 ///
 /// `held_store` is set when the calling write holds its project's store lock;
 /// a create-pr write then hands its pull-request sync back through
-/// `deferred_pr_sync` instead of running it under the lock.
+/// `deferred_pr_sync` instead of running it under the lock. A resume-gate
+/// version comes back through `resume_gate`, for the write to park on once
+/// its batch has applied.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn dispatch(
     orch: &Orchestrator,
@@ -212,6 +214,7 @@ pub(super) async fn dispatch(
     resource: &CairnResource,
     held_store: Option<&cairn_core::internal::orchestrator::JjStoreGuard>,
     deferred_pr_sync: &mut Option<cairn_core::pr_data::actions::DeferredPrSync>,
+    resume_gate: &mut Option<cairn_core::internal::execution::gates::resume_gate::ResumeGateWrite>,
     replaced: bool,
 ) -> ResourceMutationResult<Option<String>> {
     let summary = match (resource, item.mode) {
@@ -525,6 +528,11 @@ pub(super) async fn dispatch(
                         require_own_artifact_chain(orch, &job_id, node_id, name)
                             .await
                             .map_err(|error| build_failure(index, item, error))?;
+                        cairn_core::internal::execution::gates::resume_gate::check_confirm_target(
+                            orch, &job_id, name,
+                        )
+                        .await
+                        .map_err(|error| build_failure(index, item, error))?;
                     }
                     cairn_core::internal::execution::checkpoints::check_confirmation(
                         orch, &job_id, &confirmer,
@@ -547,10 +555,26 @@ pub(super) async fn dispatch(
                         require_own_artifact_chain(orch, &job_id, node_id, name)
                             .await
                             .map_err(|error| build_failure(index, item, error))?;
+                        cairn_core::internal::execution::gates::resume_gate::check_confirm_target(
+                            orch, &job_id, name,
+                        )
+                        .await
+                        .map_err(|error| build_failure(index, item, error))?;
                     }
+                    // The addressed chain rides into the confirmation itself,
+                    // which holds the gated head to it through the confirming
+                    // write: a gate that moved to another chain since the check
+                    // above is not confirmed in its place.
                     let confirmed =
-                        cairn_core::internal::execution::checkpoints::confirm_gated_artifact(
-                            orch, &job_id, &confirmer, version,
+                        cairn_core::internal::execution::checkpoints::confirm_gated_artifact_as(
+                            orch,
+                            &job_id,
+                            &confirmer,
+                            cairn_core::internal::execution::checkpoints::ConfirmTarget {
+                                version,
+                                chain: name.clone(),
+                                artifact_id: None,
+                            },
                         )
                         .await;
                     let confirmed = match confirmed {
@@ -671,6 +695,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
                 *deferred_pr_sync = written.deferred_pr_sync;
+                *resume_gate = written.resume_gate;
                 let summary =
                     note_replaced(written.summary, replaced, index, Some(written.version));
                 match barrier {
@@ -741,6 +766,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
                 *deferred_pr_sync = written.deferred_pr_sync;
+                *resume_gate = written.resume_gate;
                 note_replaced(written.summary, replaced, index, Some(written.version))
             }
         }

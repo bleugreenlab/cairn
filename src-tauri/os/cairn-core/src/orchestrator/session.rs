@@ -1656,13 +1656,14 @@ fn build_ctx_self_section(
     targets: &[crate::models::OutputSchemaInfo],
     schema_dir: Option<&std::path::Path>,
 ) -> Option<String> {
-    let entries: Vec<(String, serde_json::Value)> = targets
+    let entries: Vec<(String, serde_json::Value, bool)> = targets
         .iter()
         .filter_map(|t| {
             let name = t.artifact_name.clone()?;
             let schema =
                 crate::output_schemas::resolve_output_schema(schema_dir, &t.schema).ok()?;
-            Some((name, schema))
+            let resume_gate = matches!(t.confirm_policy, crate::models::ConfirmPolicy::User);
+            Some((name, schema, resume_gate))
         })
         .collect();
     if entries.is_empty() {
@@ -1677,8 +1678,13 @@ fn build_ctx_self_section(
          the workflow, so keep it current as you go.\n\n\
          Your living documents:\n\n",
     );
-    for (name, schema_value) in &entries {
+    for (name, schema_value, resume_gate) in &entries {
         section.push_str(&format!("### `cairn:~/{name}`\n\n"));
+        if *resume_gate {
+            section.push_str(&format!(
+                "This document is a resume gate. Writing `cairn:~/{name}` puts that version in front of this issue's gate owner (the thread or node coordinating it, or the operator), and your `write` call waits for the answer. It returns `confirmed` with the version, or `changes_requested` with their message in your briefing; revise and write again, and the new version waits the same way. Your session continues either way: this document does not end your turn. Write it on its own, not in a call with other waiting appends.\n\n"
+            ));
+        }
         let fields = render_schema_fields(schema_value);
         if !fields.is_empty() {
             section.push_str(&fields);

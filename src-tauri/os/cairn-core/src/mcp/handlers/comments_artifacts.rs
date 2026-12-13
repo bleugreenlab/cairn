@@ -226,6 +226,14 @@ impl ResolvedArtifactContract {
     pub fn is_ctx_self(&self) -> bool {
         self.addressed == AddressedArtifact::ContextSelf
     }
+
+    /// Whether the addressed name is a resume gate: a `context-self` living
+    /// doc under confirmPolicy `user`, whose every written version waits
+    /// unconfirmed and parks its producer's `write` until the gate owner
+    /// answers ([`crate::execution::gates::resume_gate`]).
+    pub fn is_resume_gate(&self) -> bool {
+        self.is_ctx_self() && matches!(self.confirm_policy, ConfirmPolicy::User)
+    }
 }
 
 /// What an addressed artifact name is to the node that would hold it. The one
@@ -315,10 +323,10 @@ async fn load_job_output_contract(
 /// recipe node: they validate against the `return` contract every child task is
 /// started with.
 ///
-/// A `context-self` living doc validates against its OWN schema, always
-/// auto-confirms, and NEVER arms the terminal interrupt or satisfies the output
-/// contract (repeated create+patch across the run is normal). Anything else
-/// takes the terminal contract.
+/// A `context-self` living doc validates against its OWN schema and takes its
+/// own confirm policy (`user` makes it a resume gate), and NEVER arms the
+/// terminal interrupt or satisfies the output contract (repeated create+patch
+/// across the run is normal). Anything else takes the terminal contract.
 pub async fn resolve_artifact_contract(
     orch: &Orchestrator,
     job_id: &str,
@@ -369,7 +377,11 @@ pub async fn resolve_artifact_contract(
         terminal_has_schema,
         ctx_self_target.is_some(),
     );
-    let confirm_policy = addressed_confirm_policy(addressed, terminal_policy);
+    let confirm_policy = addressed_confirm_policy(
+        addressed,
+        terminal_policy,
+        ctx_self_target.map(|target| target.confirm_policy),
+    );
     let validation_schema = match ctx_self_target {
         Some(target) => Some(target.schema.clone()),
         None => terminal_schema,
@@ -393,20 +405,23 @@ pub async fn resolve_artifact_contract(
 
 /// The confirm policy an addressed write takes.
 ///
-/// Only the terminal artifact is a gate: it is the one chain confirmation
-/// resolves (`confirm_latest_artifact_conn` targets the terminal name). A
-/// `context-self` living doc always auto-confirms. An undeclared name takes
-/// the terminal's schema but not its `user` policy, or it would start an
+/// Two chains can be gates, and confirmation resolves each
+/// (`cairn_workflow::checkpoints::gated_chain_conn`): the terminal artifact
+/// under its node's policy, and a `context-self` living doc under its own
+/// (`self_policy`), where `user` makes it a resume gate. An undeclared name
+/// takes the terminal's schema but not its `user` policy, or it would start an
 /// unconfirmed chain nothing can confirm, and every reader of "pending
 /// approval" (`execution::approvals`) relies on an unconfirmed newest version
-/// meaning the terminal one.
+/// meaning a gate.
 fn addressed_confirm_policy(
     addressed: AddressedArtifact,
     terminal_policy: ConfirmPolicy,
+    self_policy: Option<ConfirmPolicy>,
 ) -> ConfirmPolicy {
     match addressed {
         AddressedArtifact::Terminal => terminal_policy,
-        AddressedArtifact::ContextSelf | AddressedArtifact::Undeclared => ConfirmPolicy::Auto,
+        AddressedArtifact::ContextSelf => self_policy.unwrap_or(ConfirmPolicy::Auto),
+        AddressedArtifact::Undeclared => ConfirmPolicy::Auto,
     }
 }
 
@@ -563,6 +578,9 @@ pub struct ArtifactWritten {
     pub summary: String,
     pub version: i32,
     pub deferred_pr_sync: Option<crate::pr_data::actions::DeferredPrSync>,
+    /// A resume-gate version this write stored: the calling `write` parks on
+    /// its gate owner's answer once the batch has applied.
+    pub resume_gate: Option<crate::execution::gates::resume_gate::ResumeGateWrite>,
 }
 
 /// Store (or patch) a node/task artifact submitted through the `write` verb.
@@ -698,13 +716,16 @@ pub async fn write_artifact_change(
         &mut effective_payload,
     )?;
 
-    // 3. Confirmation is a one-shot job-progress trigger, not a per-version gate.
-    //    A fresh create sets it from the node's policy (auto -> confirmed, user
-    //    -> awaits the human). A patch is a pure edit: it never re-arms the gate.
-    //    Once any version is confirmed, later writes keep it confirmed; a patch
-    //    before confirmation inherits the still-unconfirmed state (so the
-    //    request-changes revision stays Blocked until the human confirms).
-    let confirmed = resolve_confirmed(is_patch, prior_confirmed, policy);
+    // 3. On a terminal chain, confirmation is a one-shot job-progress trigger,
+    //    not a per-version gate. A fresh create sets it from the node's policy
+    //    (auto -> confirmed, user -> awaits the human). A patch is a pure edit:
+    //    it never re-arms the gate. Once any version is confirmed, later writes
+    //    keep it confirmed; a patch before confirmation inherits the
+    //    still-unconfirmed state (so the request-changes revision stays Blocked
+    //    until the human confirms). A resume gate is the opposite: every write
+    //    is a new request, so every version waits for its own confirmation.
+    let resume_gate = contract.is_resume_gate();
+    let confirmed = resolve_confirmed(is_patch, prior_confirmed, policy, resume_gate);
 
     // Before storing a create-pr artifact version: sweep any unsealed work onto the
     // branch, refuse an empty-delta (+0/-0) PR, and strictly publish the current
@@ -765,7 +786,41 @@ pub async fn write_artifact_change(
         && contract.addressed == AddressedArtifact::Terminal
         && matches!(policy, ConfirmPolicy::Auto);
     let written_by_job_id = writing_agent_job(orch, request).await;
-    let stored = store_artifact(
+    // A resume gate's wait lands before its version is published, so the
+    // version is answerable the moment anyone can see it, and a competing write
+    // is refused here with nothing stored.
+    let admitted = if resume_gate {
+        let gate_uri = match task_name {
+            Some(task) => cairn_uri::build_task_artifact_uri_named(
+                project_key,
+                number,
+                exec_seq,
+                node_name,
+                task,
+                Some(output_name.as_str()),
+            ),
+            None => cairn_uri::build_node_artifact_uri_named(
+                project_key,
+                number,
+                exec_seq,
+                node_name,
+                Some(output_name.as_str()),
+            ),
+        };
+        Some(
+            crate::execution::gates::resume_gate::admit(
+                orch,
+                request,
+                &job_id,
+                &output_name,
+                &gate_uri,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let stored = match store_artifact_version(
         orch,
         &job_id,
         &artifact_type,
@@ -774,8 +829,28 @@ pub async fn write_artifact_change(
         confirmed,
         report_handoff,
         written_by_job_id.as_deref(),
+        resume_gate,
     )
-    .await?;
+    .await
+    {
+        Ok(stored) => stored,
+        Err(error) => {
+            if let Some(admitted) = admitted {
+                admitted.fail(orch, error.clone());
+            }
+            return Err(error);
+        }
+    };
+    if let Some(admitted) = admitted {
+        if admitted.version() != i64::from(stored.version) {
+            log::warn!(
+                "resume gate {output_name} of job {job_id} parked on v{} but stored v{}",
+                admitted.version(),
+                stored.version
+            );
+        }
+        admitted.start(orch);
+    }
     if let Some((_, binding)) = &profile_render {
         inference_profile::bind(orch, binding, &stored.artifact_id).await?;
     }
@@ -1055,6 +1130,8 @@ pub async fn write_artifact_change(
         stored.version,
         if confirmed {
             ""
+        } else if resume_gate {
+            " — awaiting your gate owner's confirmation; this call waits for the answer"
         } else {
             " — awaiting user confirmation"
         },
@@ -1073,10 +1150,20 @@ pub async fn write_artifact_change(
         terminal_handoff_suffix(should_arm_terminal_interrupt),
         publication
     );
+    let resume_gate = resume_gate.then(|| crate::execution::gates::resume_gate::ResumeGateWrite {
+        job_id: job_id.clone(),
+        output_name: stored
+            .output_name
+            .clone()
+            .unwrap_or_else(|| output_name.clone()),
+        version: stored.version.into(),
+        artifact_uri: artifact_uri.clone(),
+    });
     Ok(ArtifactWritten {
         summary: cairn_common::adjustment::with_summary(summary, &adjustments),
         version: stored.version,
         deferred_pr_sync,
+        resume_gate,
     })
 }
 
@@ -1310,7 +1397,15 @@ async fn append_issue_comment_db(
 ///   request-changes revision stays Blocked until the human confirms);
 /// - a fresh create with no prior (or an unconfirmed prior) takes the node's
 ///   policy (`auto` -> confirmed, `user` -> awaits the human).
-fn resolve_confirmed(is_patch: bool, prior_confirmed: Option<bool>, policy: ConfirmPolicy) -> bool {
+fn resolve_confirmed(
+    is_patch: bool,
+    prior_confirmed: Option<bool>,
+    policy: ConfirmPolicy,
+    resume_gate: bool,
+) -> bool {
+    if resume_gate {
+        return false;
+    }
     match (is_patch, prior_confirmed) {
         (_, Some(true)) => true,
         (true, Some(false)) => false,
@@ -1763,6 +1858,35 @@ pub(crate) async fn store_artifact(
     report_handoff: bool,
     written_by_job_id: Option<&str>,
 ) -> Result<StoredArtifact, String> {
+    store_artifact_version(
+        orch,
+        job_id,
+        artifact_type,
+        output_name,
+        data_json,
+        confirmed,
+        report_handoff,
+        written_by_job_id,
+        false,
+    )
+    .await
+}
+
+/// [`store_artifact`], marking the version a resume gate's when
+/// `resumes_producer`, in the same write that stores it, so no census reads it
+/// as a terminal chain's pending version in between.
+#[allow(clippy::too_many_arguments)]
+async fn store_artifact_version(
+    orch: &Orchestrator,
+    job_id: &str,
+    artifact_type: &str,
+    output_name: &str,
+    data_json: String,
+    confirmed: bool,
+    report_handoff: bool,
+    written_by_job_id: Option<&str>,
+    resumes_producer: bool,
+) -> Result<StoredArtifact, String> {
     let job_id = job_id.to_string();
     let artifact_type = artifact_type.to_string();
     let output_name = output_name.to_string();
@@ -1813,6 +1937,13 @@ pub(crate) async fn store_artifact(
                     written_by_job_id.as_deref(),
                 )
                 .await?;
+                if resumes_producer {
+                    conn.execute(
+                        "UPDATE artifacts SET resumes_producer = 1 WHERE id = ?1",
+                        params![stored.artifact_id.as_str()],
+                    )
+                    .await?;
+                }
                 if report_handoff {
                     crate::execution::report_resolution::note_confirmed_conn(
                         conn,
@@ -2099,8 +2230,24 @@ mod tests {
 
     #[test]
     fn create_takes_policy() {
-        assert!(!resolve_confirmed(false, None, ConfirmPolicy::User));
-        assert!(resolve_confirmed(false, None, ConfirmPolicy::Auto));
+        assert!(!resolve_confirmed(false, None, ConfirmPolicy::User, false));
+        assert!(resolve_confirmed(false, None, ConfirmPolicy::Auto, false));
+    }
+
+    /// A resume gate is a new request on every write: a create or a patch,
+    /// after a confirmed version or not, is stored unconfirmed.
+    #[test]
+    fn every_resume_gate_version_waits_for_its_own_confirmation() {
+        for is_patch in [false, true] {
+            for prior in [None, Some(false), Some(true)] {
+                assert!(!resolve_confirmed(
+                    is_patch,
+                    prior,
+                    ConfirmPolicy::User,
+                    true
+                ));
+            }
+        }
     }
 
     #[test]
@@ -2133,62 +2280,73 @@ mod tests {
         }
     }
 
+    /// The terminal takes its node's policy and a living doc its own (`user`
+    /// makes it a resume gate); an undeclared name is never a gate.
     #[test]
-    fn only_the_terminal_name_takes_a_user_policy() {
+    fn the_terminal_and_a_living_doc_each_take_their_own_policy() {
         use super::{addressed_confirm_policy as policy, classify_addressed as classify};
-        assert_eq!(
-            policy(
+        use ConfirmPolicy::{Auto, User};
+        let cases = [
+            (
                 classify(Some("plan"), Some("plan"), true, false),
-                ConfirmPolicy::User
+                User,
+                None,
+                User,
             ),
-            ConfirmPolicy::User
-        );
-        assert_eq!(
-            policy(
-                classify(None, Some("plan"), true, false),
-                ConfirmPolicy::User
-            ),
-            ConfirmPolicy::User
-        );
-        assert_eq!(
-            policy(
-                classify(Some("plan"), None, true, false),
-                ConfirmPolicy::User
-            ),
-            ConfirmPolicy::User
-        );
-        assert_eq!(
-            policy(
+            (classify(None, Some("plan"), true, false), User, None, User),
+            (classify(Some("plan"), None, true, false), User, None, User),
+            (
                 classify(Some("notes"), Some("plan"), true, false),
-                ConfirmPolicy::User
+                User,
+                None,
+                Auto,
             ),
-            ConfirmPolicy::Auto,
-            "a second chain beside the terminal is never a gate"
-        );
-        assert_eq!(
-            policy(
+            (
                 classify(Some("notes"), Some("plan"), true, false),
-                ConfirmPolicy::Auto
+                Auto,
+                None,
+                Auto,
             ),
-            ConfirmPolicy::Auto
-        );
-        assert_eq!(
-            policy(
+            (
                 classify(Some("scratch"), Some("plan"), true, true),
-                ConfirmPolicy::User
+                User,
+                Some(Auto),
+                Auto,
             ),
-            ConfirmPolicy::Auto,
-            "a living doc always auto-confirms"
-        );
+            (
+                classify(Some("proposal"), Some("plan"), true, true),
+                Auto,
+                Some(User),
+                User,
+            ),
+        ];
+        for (addressed, terminal, own, expected) in cases {
+            assert_eq!(policy(addressed, terminal, own), expected, "{addressed:?}");
+        }
     }
 
     #[test]
     fn edit_after_confirmation_never_rearms_the_gate() {
         // The one-shot guarantee: once confirmed, any later write keeps it
         // confirmed regardless of policy or mode.
-        assert!(resolve_confirmed(true, Some(true), ConfirmPolicy::User));
-        assert!(resolve_confirmed(false, Some(true), ConfirmPolicy::User));
-        assert!(resolve_confirmed(true, Some(true), ConfirmPolicy::Auto));
+        assert!(resolve_confirmed(
+            true,
+            Some(true),
+            ConfirmPolicy::User,
+            false
+        ));
+        assert!(resolve_confirmed(
+            false,
+            Some(true),
+            ConfirmPolicy::User,
+            false
+        ));
+        assert!(resolve_confirmed(
+            true,
+            Some(true),
+            ConfirmPolicy::Auto,
+            false
+        ));
     }
 
     #[test]

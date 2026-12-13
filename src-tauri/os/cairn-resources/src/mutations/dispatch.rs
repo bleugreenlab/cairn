@@ -587,6 +587,7 @@ pub async fn dispatch_resource_change_under_store(
     // transcript finds the proposal without parsing the summary.
     let mut applied_data: Option<serde_json::Value> = None;
     let mut deferred_pr_sync = None;
+    let mut resume_gate = None;
 
     let summary = if let Some(summary) =
         off_frame(|| notices::dispatch(orch, request, index, item, dry_run, &resource)).await?
@@ -785,7 +786,8 @@ pub async fn dispatch_resource_change_under_store(
     {
         summary
     } else if let Some(summary) = {
-        let (resource, deferred_pr_sync) = (&resource, &mut deferred_pr_sync);
+        let (resource, deferred_pr_sync, resume_gate) =
+            (&resource, &mut deferred_pr_sync, &mut resume_gate);
         off_frame(move || {
             artifacts::dispatch(
                 orch,
@@ -796,6 +798,7 @@ pub async fn dispatch_resource_change_under_store(
                 resource,
                 held_store,
                 deferred_pr_sync,
+                resume_gate,
                 replaced,
             )
         })
@@ -928,6 +931,7 @@ pub async fn dispatch_resource_change_under_store(
         summary,
         data: applied_data,
         deferred_pr_sync,
+        resume_gate,
     })
 }
 

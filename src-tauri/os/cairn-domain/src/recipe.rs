@@ -850,8 +850,13 @@ pub struct ArtifactNodeConfig {
     /// `None` for a pure literal-content node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<serde_json::Value>,
-    /// How this artifact's confirm gate resolves when it is a producer's terminal
-    /// (`context-out`) target. `context-self` living docs are always auto-confirm.
+    /// How this artifact's confirm gate resolves. On a producer's terminal
+    /// (`context-out`) target, `user` holds the job Blocked until the gate owner
+    /// confirms, and confirmation completes the node. On a `context-self` living
+    /// doc, `user` makes it a resume gate: each written version waits unconfirmed
+    /// and parks its producer's `write` call until the gate owner answers, and
+    /// the same session continues. A resume gate never ends its node or advances
+    /// the DAG.
     #[serde(default)]
     pub confirm_policy: ConfirmPolicy,
     /// Inline literal content (collapsed Context node): a static input document

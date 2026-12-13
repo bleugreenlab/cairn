@@ -42,15 +42,24 @@ pub async fn validate_confirmable(db: &LocalDb, job_id: &str) -> Result<Confirma
                 .await?
                 .ok_or_else(|| DbError::internal(format!("Job not found: {job_id}")))?;
 
-            let has_unconfirmed_artifact = {
-                let mut rows = conn
-                    .query(
-                        "SELECT 1 FROM artifacts WHERE job_id = ?1 AND confirmed = 0 LIMIT 1",
-                        (job_id.as_str(),),
-                    )
-                    .await?;
-                rows.next().await?.is_some()
-            };
+            // A parked resume gate is pending by its wait. Otherwise only a
+            // version outside any resume gate counts: one whose wait ended on
+            // feedback stays unconfirmed, and nothing waits on it.
+            let has_unconfirmed_artifact =
+                cairn_db::artifacts::pending_resume_gate_conn(conn, &job_id)
+                    .await?
+                    .is_some()
+                    || {
+                        let mut rows = conn
+                            .query(
+                                "SELECT 1 FROM artifacts
+                                  WHERE job_id = ?1 AND confirmed = 0 AND resumes_producer = 0
+                                  LIMIT 1",
+                                (job_id.as_str(),),
+                            )
+                            .await?;
+                        rows.next().await?.is_some()
+                    };
 
             if !has_unconfirmed_artifact && job.status != "blocked" {
                 // `confirmed = 1` is also how an auto-confirmed artifact is
@@ -194,12 +203,14 @@ async fn load_job_by_id_conn(
         .transpose()
 }
 
-/// Confirm a job's terminal artifact (the approve resolution fact). Creates a
+/// Confirm a job's gated artifact (the approve resolution fact). Creates a
 /// minimal `checkpoint` artifact if the job has none (a standalone checkpoint
 /// node approved without ever producing an agent artifact).
 ///
-/// The confirmation is scoped to the node's terminal (`context-out`) artifact
-/// name, matching the name-scoped gate read in advancement. With per-name
+/// The confirmation is scoped to the job's gated chain ([`gated_chain_conn`]):
+/// a parked resume gate's chain while its producer waits on it, otherwise the
+/// node's terminal (`context-out`) artifact name, matching the name-scoped gate
+/// read in advancement. With per-name
 /// version chains a frequently-patched `context-self` living doc can carry a
 /// higher version number than the terminal output; confirming "latest overall"
 /// (highest version across all names) would mark the living doc and leave the
@@ -278,16 +289,51 @@ pub async fn confirm_latest_artifact_conn(
     }
 }
 
+/// The chain a confirmation of `job_id`'s gate targets: the chain its parked
+/// resume gate waits on when its producer is parked on one, otherwise its
+/// terminal (`context-out`) chain. `None` when neither names a chain (task
+/// jobs, checkpoint nodes, unnamed contracts), where confirmation falls back to
+/// the newest artifact overall.
+pub async fn gated_chain_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    job_id: &str,
+) -> DbResult<Option<String>> {
+    if let Some((chain, _)) = cairn_db::artifacts::pending_resume_gate_conn(conn, job_id).await? {
+        return Ok(Some(chain));
+    }
+    resolve_terminal_artifact_name_conn(conn, job_id).await
+}
+
 /// The version a confirmation of `job_id`'s gate would confirm: the newest of
-/// its terminal chain, or the newest artifact overall when the job has no
-/// terminal name (see [`confirm_latest_artifact_conn`]). `None` when the job has
-/// written nothing.
+/// its gated chain ([`gated_chain_conn`]), or the newest artifact overall when
+/// the job has no gated chain name (see [`confirm_latest_artifact_conn`]).
+/// `None` when the job has written nothing.
 pub async fn gated_head_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<Option<Artifact>> {
-    let terminal_name = resolve_terminal_artifact_name_conn(conn, job_id).await?;
-    let mut rows = match terminal_name.as_deref() {
+    // A parked resume gate binds confirmation to the exact version its
+    // producer waits on, never merely its chain's newest.
+    if let Some((chain, version)) =
+        cairn_db::artifacts::pending_resume_gate_conn(conn, job_id).await?
+    {
+        let mut rows = conn
+            .query(
+                format!(
+                    "SELECT {} FROM artifacts WHERE job_id = ?1 AND output_name = ?2 AND version = ?3",
+                    cairn_db::artifacts::ARTIFACT_COLUMNS
+                ),
+                params![job_id, chain.as_str(), version],
+            )
+            .await?;
+        return rows
+            .next()
+            .await?
+            .map(|row| cairn_db::artifacts::artifact_from_row(&row))
+            .transpose();
+    }
+    let gated_chain = gated_chain_conn(conn, job_id).await?;
+    let mut rows = match gated_chain.as_deref() {
             Some(name) => {
                 conn.query(
                     format!(

@@ -2539,6 +2539,40 @@ async fn handle_write_attempt(
                 .unwrap_or_else(|e| format!("Failed to serialize change report: {e}"));
             }
         };
+        // A resume-gate write parks its call too, so it is held to the blocking
+        // group's rule: one call waits on one thing.
+        let mut resume_gate_indices = Vec::new();
+        for (index, item) in payload.changes.iter().enumerate() {
+            if refused.iter().any(|failure| failure.index == index)
+                || !matches!(target_family(&item.target), Ok(TargetFamily::Resource))
+            {
+                continue;
+            }
+            if crate::execution::gates::resume_gate::writes_resume_gate(orch, item).await {
+                resume_gate_indices.push(index);
+            }
+        }
+        if let Some(error) = resume_gate_group_refusal(
+            resume_gate_indices.len(),
+            blocking_kind.is_some() && !blocking_indices.is_empty(),
+        ) {
+            let index = resume_gate_indices.first().copied().unwrap_or(0);
+            let item = &payload.changes[index];
+            return serde_json::to_string(&empty_change_report(
+                Vec::new(),
+                vec![ChangeFailure {
+                    index,
+                    target: item.target.clone(),
+                    mode: mode_name(item.mode).to_string(),
+                    kind: "resource".to_string(),
+                    error,
+                }],
+                None,
+                false,
+                false,
+            ))
+            .unwrap_or_else(|e| format!("Failed to serialize change report: {e}"));
+        }
 
         let atomic = payload.atomic.unwrap_or(false);
         // A file-only batch has no effect before its commit, and records its row at
@@ -2644,6 +2678,9 @@ async fn handle_write_attempt(
             crate::pr_data::actions::DeferredPrSync,
         )> = Vec::new();
         let mut store_publication = workspace_store::StorePublication::default();
+        // The resume-gate write this batch defers to its end, once the loop
+        // reached it without refusing it.
+        let mut deferred_gate: Option<usize> = None;
         let mut index = 0;
 
         while index < payload.changes.len() {
@@ -2824,8 +2861,15 @@ async fn handle_write_attempt(
             };
 
             if family == TargetFamily::Resource {
-                // Blocking appends run after all other changes, as one group.
+                // Blocking appends run after all other changes, as one group,
+                // and so does a resume-gate write, whose admission parks the
+                // call: everything else in the batch applies before it.
                 if blocking_append_kind(item).is_some() {
+                    index += 1;
+                    continue;
+                }
+                if resume_gate_indices.contains(&index) {
+                    deferred_gate = Some(index);
                     index += 1;
                     continue;
                 }
@@ -3753,6 +3797,71 @@ async fn handle_write_attempt(
                     }
                 }
             }
+            // The resume-gate write runs last, after everything else in the
+            // batch applied (the group check above refused a second gate or a
+            // blocking group beside it). Its admission parks the call before
+            // its version is published; the call's result is the hand-off,
+            // and the gate owner's answer lands on the same call.
+            if let Some(gate_index) = deferred_gate {
+                let item = &payload.changes[gate_index];
+                if crate::dispatch::admit_effect(&[gate_index]) {
+                    let mut gate_request = request.clone();
+                    gate_request.tool_use_id = write_call
+                        .as_ref()
+                        .map(|call| call.tool_use_id().to_string());
+                    let delivery = crate::dispatch::current_delivery();
+                    if let Some(delivery) = delivery.as_ref() {
+                        delivery.note_items(payload.changes.len());
+                        delivery.note_dispatched(&[gate_index]);
+                    }
+                    let dispatched = off_frame(|| {
+                        orch.resources().dispatch_change(
+                            orch,
+                            &gate_request,
+                            gate_index,
+                            item,
+                            false,
+                            None,
+                        )
+                    })
+                    .await;
+                    match dispatched {
+                        Ok(change) => {
+                            if let Some(delivery) = delivery.as_ref() {
+                                delivery.note_item(gate_index, crate::dispatch::ItemState::Applied);
+                            }
+                            if let Some(gate) = change.resume_gate.clone() {
+                                report.blocking =
+                                    Some(crate::resource_support::blocking::BlockingResult {
+                                        text: crate::execution::gates::resume_gate::RESUME_GATE_SUSPENDED_MARKER
+                                            .to_string(),
+                                        artifact_uri: Some(gate.artifact_uri),
+                                        answers: None,
+                                    });
+                            }
+                            report.applied.push(change.into());
+                        }
+                        Err(mut failure) => {
+                            if let Some(delivery) = delivery.as_ref() {
+                                delivery.note_item(gate_index, crate::dispatch::ItemState::Failed);
+                            }
+                            failure.error = home_targets.annotate(failure.index, failure.error);
+                            let IndexedFailure { failure, .. } = *resource_failure(failure);
+                            report.failures.push(failure);
+                        }
+                    }
+                    report.partial_success =
+                        !report.applied.is_empty() && !report.failures.is_empty();
+                } else {
+                    report.unsettled.push(types::UnsettledChange {
+                        index: gate_index,
+                        target: item.target.clone(),
+                        mode: types::mode_name(item.mode).to_string(),
+                        state: crate::dispatch::ItemState::NotStarted,
+                        note: replay::NOT_REACHED.to_string(),
+                    });
+                }
+            }
             let result = append_check_summary(
                 serde_json::to_string(&report)
                     .unwrap_or_else(|e| format!("Failed to serialize change report: {e}")),
@@ -3778,6 +3887,37 @@ async fn handle_write_attempt(
     } else {
         mutation.await
     }
+}
+
+#[cfg(test)]
+mod resume_gate_group_tests {
+    /// Ordinary items ride beside one resume-gate write; a second gate or a
+    /// blocking append does not.
+    #[test]
+    fn a_gate_shares_its_call_only_with_items_that_do_not_wait() {
+        assert_eq!(super::resume_gate_group_refusal(0, true), None);
+        assert_eq!(super::resume_gate_group_refusal(1, false), None);
+        assert!(super::resume_gate_group_refusal(1, true).is_some());
+        assert!(super::resume_gate_group_refusal(2, false).is_some());
+    }
+}
+
+/// Why a batch carrying `gates` resume-gate writes cannot run, if it cannot.
+/// A resume-gate write parks its call, and one call waits on one thing: a
+/// batch carries at most one, and none beside a blocking append
+/// (`with_blocking`), which waits too. Ordinary items beside it apply first;
+/// the gate write runs last.
+fn resume_gate_group_refusal(gates: usize, with_blocking: bool) -> Option<String> {
+    if gates > 1 {
+        return Some(
+            "Only one resume-gate artifact write is supported per change call: each one waits for its gate owner's answer, and one call waits on one thing. Send each as its own write. Nothing was applied."
+                .to_string(),
+        );
+    }
+    (gates == 1 && with_blocking).then(|| {
+        "Cannot write a resume-gate artifact beside a task, call, question, or waiting request append in one change call: the artifact write waits for its gate owner's answer, and one call waits on one thing. Send them as separate writes. Nothing was applied."
+            .to_string()
+    })
 }
 
 /// What is left of the call's answer bound: the most a best-effort step on

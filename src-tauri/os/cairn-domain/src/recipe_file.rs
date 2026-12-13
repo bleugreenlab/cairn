@@ -694,6 +694,46 @@ impl RecipeFile {
             }
         }
 
+        // A `user` artifact on a `context-self` edge is a resume gate: its writes
+        // park the producer until the gate owner answers. The same artifact as
+        // some node's `context-out` target would be a terminal gate too, whose
+        // confirmation ends that node, so one artifact cannot mean both. A gate
+        // also needs a schema: a schemaless living doc is never resolved as a
+        // target, so its gate would silently never hold.
+        for node in &self.nodes {
+            if node.node_type != RecipeNodeType::Artifact {
+                continue;
+            }
+            let Some(config) = node.config.as_ref() else {
+                continue;
+            };
+            if config.confirm_policy != Some(ConfirmPolicy::User) {
+                continue;
+            }
+            let targeted_by = |handle: &str| {
+                self.edges.iter().any(|edge| {
+                    let (_, source_handle) = parse_node_handle(&edge.from);
+                    let (target_node, _) = parse_node_handle(&edge.to);
+                    target_node == node.id && source_handle == Some(handle)
+                })
+            };
+            if !targeted_by("context-self") {
+                continue;
+            }
+            if targeted_by("context-out") {
+                errors.push(format!(
+                    "Artifact node '{}' has confirmPolicy user and is both a context-self resume gate and a context-out terminal artifact; a resume gate parks its producer and a terminal gate ends it, so give each its own artifact node",
+                    node.name
+                ));
+            }
+            if config.schema.is_none() {
+                errors.push(format!(
+                    "Artifact node '{}' is a context-self resume gate (confirmPolicy user) with no schema; a resume gate needs a schema to validate the versions it puts in front of its gate owner",
+                    node.name
+                ));
+            }
+        }
+
         // An Instruction node injects its content into a consuming AGENT's system
         // prompt (`resolve_instruction_prompt_conn`). Structurally it may only wire
         // `context-out -> agent@context-in`; any other target (a PR, action,
@@ -2524,5 +2564,81 @@ edges:
 "#;
         let validation = RecipeFile::from_yaml(yaml).expect("parses").validate();
         assert!(!validation.valid, "collision must fail validation");
+    }
+
+    /// A `user` artifact on a context-self edge is a resume gate. One that is
+    /// also another node's context-out target, or that has no schema, is
+    /// refused; a resume gate on its own validates.
+    #[test]
+    fn a_resume_gate_must_be_its_own_schema_bearing_artifact() {
+        let recipe = |gate_config: &str, extra_edge: &str| {
+            format!(
+                r#"
+cairnVersion: 1
+name: Lead
+trigger: manual
+nodes:
+- id: trigger-1
+  type: trigger
+  name: Trigger
+  position: 0@0
+  config:
+    triggerType: manual
+    scope: issue
+- id: lead-1
+  type: agent
+  name: Lead
+  position: 0@100
+  config:
+    agent: build
+- id: reviewer-1
+  type: agent
+  name: Reviewer
+  position: 0@300
+  config:
+    agent: build
+- id: gate-1
+  type: artifact
+  name: Proposal
+  position: 240@100
+  config:
+    artifactType: proposal
+    confirmPolicy: user
+{gate_config}
+edges:
+- from: trigger-1@control-out
+  to: lead-1@control-in
+  type: control
+- from: lead-1@context-self
+  to: gate-1@context-in
+  type: context
+{extra_edge}"#
+            )
+        };
+        let schema = "    schema:\n      type: object";
+        let validate = |yaml: String| RecipeFile::from_yaml(&yaml).expect("parses").validate();
+
+        assert!(validate(recipe(schema, "")).valid, "a lone resume gate");
+        let terminal_too = validate(recipe(
+            schema,
+            "- from: reviewer-1@context-out\n  to: gate-1@context-in\n  type: context\n",
+        ));
+        assert!(
+            terminal_too
+                .errors
+                .iter()
+                .any(|error| error.contains("both a context-self resume gate")),
+            "{:?}",
+            terminal_too.errors
+        );
+        let schemaless = validate(recipe("", ""));
+        assert!(
+            schemaless
+                .errors
+                .iter()
+                .any(|error| error.contains("with no schema")),
+            "{:?}",
+            schemaless.errors
+        );
     }
 }

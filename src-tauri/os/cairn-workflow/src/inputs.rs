@@ -777,9 +777,11 @@ fn legacy_own_output_schema(
 }
 
 /// Enumerate a node's `context-self` living-doc targets: the ArtifactNodes the
-/// node owns and patches across its life. Each carries its own name + schema used
-/// to validate ctx-self writes; they are NOT the terminal contract and never gate
-/// the job. ArtifactNodes with no schema are skipped (nothing to validate).
+/// node owns and patches across its life. Each carries its own name, schema and
+/// confirm policy; they are NOT the terminal contract and never complete the
+/// job. A `user` policy makes the target a resume gate, whose writes park their
+/// producer until the gate owner answers. ArtifactNodes with no schema are
+/// skipped (nothing to validate).
 pub async fn resolve_ctx_self_schemas_conn(
     conn: &cairn_db::storage::TrackedConnection,
     node_id: &str,
@@ -815,8 +817,7 @@ pub fn resolve_ctx_self_schemas_with_snapshot(
             Some(OutputSchemaInfo {
                 schema: artifact_node_output_schema(schema),
                 artifact_name: Some(cfg.name.clone()).filter(|n| !n.is_empty()),
-                // ctx-self living docs are always auto-confirm; they never gate.
-                confirm_policy: crate::models::ConfirmPolicy::Auto,
+                confirm_policy: cfg.confirm_policy,
                 tool_name: None,
                 description: None,
             })

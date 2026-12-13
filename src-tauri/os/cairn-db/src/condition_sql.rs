@@ -212,6 +212,18 @@ macro_rules! batch_permission_owns_successor_sql {
     };
 }
 
+/// True when wait `w` is a parked resume gate: a producer's `write` of a
+/// `context-self` artifact under confirmPolicy `user`, still waiting on its gate
+/// owner's answer. The pending-approval census, the chain a confirmation
+/// targets and the issue's `needs_approval` attention all read this one
+/// predicate. Expects an `agent_waits` row aliased `w`.
+#[macro_export]
+macro_rules! pending_artifact_gate_sql {
+    () => {
+        "w.kind = 'artifact_gate' AND w.state = 'pending'"
+    };
+}
+
 /// True when permission request `pr` is still a card the operator can decide.
 #[macro_export]
 macro_rules! pending_permission_card_sql {

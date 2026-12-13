@@ -254,6 +254,9 @@ pub struct ResourceAppliedChange {
     /// A create-pr artifact stored under the caller's held store lock, whose
     /// pull-request sync the caller runs once it releases the lock.
     pub deferred_pr_sync: Option<crate::pr_data::actions::DeferredPrSync>,
+    /// A resume-gate version this item stored, which the calling `write`
+    /// parks on once the batch has applied.
+    pub resume_gate: Option<crate::execution::gates::resume_gate::ResumeGateWrite>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

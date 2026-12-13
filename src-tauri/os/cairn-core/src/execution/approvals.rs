@@ -17,15 +17,21 @@
 //!
 //! ## Which chain is the gate, without the snapshot
 //!
-//! Confirmation targets the node's terminal artifact, whose name comes from the
-//! execution snapshot. Loading a snapshot here would read hundreds of kilobytes
-//! per job on every census. It is not needed: the write path gives a `user`
-//! confirm policy only to the terminal name (or the generic alias), so only
-//! the terminal chain is ever stored unconfirmed (`addressed_confirm_policy`
-//! in `mcp::handlers::comments_artifacts`), and once a chain is confirmed every
-//! later write keeps it confirmed (`resolve_confirmed`). So the chain whose
-//! newest version is unconfirmed is the terminal artifact awaiting a human,
-//! read from the confirmation fact itself.
+//! Confirmation targets the job's gated chain, whose name comes from the
+//! execution snapshot or from a parked wait. Loading a snapshot here would read
+//! hundreds of kilobytes per job on every census. It is not needed: the write
+//! path gives a `user` confirm policy only to the terminal name (or the generic
+//! alias) and to a `context-self` resume gate (`addressed_confirm_policy` in
+//! `mcp::handlers::comments_artifacts`), and each is told apart by its own row:
+//!
+//! - A terminal chain's versions carry `resumes_producer = 0`. Once it is
+//!   confirmed every later write keeps it confirmed (`resolve_confirmed`), so
+//!   its unconfirmed newest version is the terminal artifact awaiting a human.
+//! - A resume gate's versions carry `resumes_producer = 1`, and each one is
+//!   stored unconfirmed. Its newest version is pending only while a parked
+//!   `artifact_gate` wait names its chain (`cairn_db::pending_artifact_gate_sql!`):
+//!   a version whose wait ended on the gate owner's feedback stays unconfirmed
+//!   and waits on no one.
 //!
 //! A legacy chain may have a NULL `output_name` (written before names were
 //! stored); its versions are compared among themselves by a separate probe,
@@ -163,7 +169,14 @@ const PENDING_SQL: &str = concat!(
                        AND n.version > a.version)
     AND NOT EXISTS (SELECT 1 FROM artifacts u
                      WHERE a.output_name IS NULL AND u.output_name IS NULL
-                       AND u.job_id = a.job_id AND u.version > a.version)"
+                       AND u.job_id = a.job_id AND u.version > a.version)
+    AND (a.resumes_producer = 0
+         OR EXISTS (SELECT 1 FROM agent_waits w
+                     WHERE w.job_id = a.job_id AND ",
+    cairn_db::pending_artifact_gate_sql!(),
+    "
+                       AND json_extract(w.condition_json, '$.output_name') = a.output_name
+                       AND json_extract(w.condition_json, '$.version') = a.version))"
 );
 
 const CONDITIONS_SQL: &str = "SELECT id, ask_id, until_json, created_at, fired_at, fired_kind,
@@ -280,6 +293,29 @@ pub async fn pending_approvals(
     .await
 }
 
+/// The artifact a job's review surface shows, and whether it is the version
+/// its gate awaits: the pending version when one waits (whatever was written
+/// after it, on any chain), else the job's latest artifact. Write recency never
+/// hides an outstanding gate.
+pub async fn artifact_for_review(
+    db: &LocalDb,
+    job_id: &str,
+) -> Result<Option<(crate::models::Artifact, bool)>, String> {
+    let pending = pending_approvals(db, ApprovalScope::Jobs(vec![job_id.to_string()]))
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .next();
+    if let Some(approval) = pending {
+        return cairn_db::artifacts::get(db, &approval.artifact_id)
+            .await
+            .map(|artifact| Some((artifact, true)));
+    }
+    Ok(crate::artifacts::queries::get_latest(db, job_id)
+        .await?
+        .map(|artifact| (artifact, false)))
+}
+
 /// The pending approval on one job, if there is one.
 pub async fn pending_approval_for_job_conn(
     conn: &crate::storage::TrackedConnection,
@@ -365,6 +401,9 @@ pub enum ReviewState {
     Confirmed { version: i64, at: i64 },
     /// Unconfirmed, and no longer waiting on anyone.
     Closed { version: i64 },
+    /// A resume gate's version that its gate owner answered with feedback
+    /// instead of confirming: its producer resumed to revise it.
+    Answered { version: i64 },
 }
 
 /// A deferral on an older version that a newer version's publication cleared.
@@ -427,6 +466,9 @@ impl ReviewState {
             Self::Closed { version } => format!(
                 "Review: closed without a verdict (v{version}): its node ended, its issue resolved, or it opened a pull request."
             ),
+            Self::Answered { version } => format!(
+                "Review: answered with feedback (v{version}); its producer resumed to revise it, and its next version waits for confirmation again."
+            ),
         }
     }
 }
@@ -463,6 +505,9 @@ pub async fn review_state_conn(
             return Ok(Some(state));
         }
     }
+    if let Some(state) = settled_resume_gate_conn(conn, job_id, chain).await? {
+        return Ok(Some(state));
+    }
     let Some(gate) = crate::execution::checkpoints::gate_record_conn(conn, job_id).await? else {
         return Ok(None);
     };
@@ -474,6 +519,42 @@ pub async fn review_state_conn(
         (None, Some(version)) => Some(ReviewState::Closed { version }),
         (None, None) => None,
     })
+}
+
+/// Where a resume gate's newest version stands once nothing waits on it:
+/// confirmed, or answered with feedback. `None` when `chain` is not a resume
+/// gate (its newest version was not written as one).
+async fn settled_resume_gate_conn(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+    chain: Option<&str>,
+) -> DbResult<Option<ReviewState>> {
+    let Some(chain) = chain else {
+        return Ok(None);
+    };
+    let mut rows = conn
+        .query(
+            "SELECT version, confirmed, updated_at, resumes_producer FROM artifacts
+              WHERE job_id = ?1 AND output_name = ?2
+              ORDER BY version DESC LIMIT 1",
+            cairn_db::turso::params![job_id, chain],
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(None);
+    };
+    if row.i64(3)? == 0 {
+        return Ok(None);
+    }
+    let version = row.i64(0)?;
+    Ok(Some(if row.i64(1)? != 0 {
+        ReviewState::Confirmed {
+            version,
+            at: row.i64(2)?,
+        }
+    } else {
+        ReviewState::Answered { version }
+    }))
 }
 
 /// Whom a pending approval waits on, by address.

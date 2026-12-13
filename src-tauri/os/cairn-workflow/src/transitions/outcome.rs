@@ -700,8 +700,15 @@ async fn issue_progress_attention(
         // `condition_evaluations`: a condition still routed nowhere, in an
         // execution that is still live. A condition left behind by a superseded
         // execution waits on no one.
+        //
+        // A parked resume gate leaves its job Running, so it is counted from
+        // its wait: the producer's `write` waiting on the gate owner's answer.
         concat!(
             "SELECT (SELECT COUNT(*) FROM jobs WHERE issue_id = ?1 AND status = 'blocked')
+              + (SELECT COUNT(*) FROM agent_waits w JOIN jobs gj ON gj.id = w.job_id
+                 WHERE gj.issue_id = ?1 AND ",
+            cairn_db::pending_artifact_gate_sql!(),
+            ")
               + (SELECT COUNT(*) FROM action_runs WHERE issue_id = ?1 AND status = 'blocked')
               + (SELECT COUNT(*)
                  FROM condition_evaluations ce

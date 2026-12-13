@@ -2035,10 +2035,30 @@ async fn deliver_to_live(
     // pushed the sender's call past its callback ceiling. Every wake runs on its
     // own blocking thread, all at once, and the reply waits for them only until
     // `WAKE_REPLY_BOUND`; one still running then carries on detached.
+    //
+    // A recipient parked on a resume gate is answered first: a message from
+    // someone who may confirm that gate (the operator, or the issue's gate
+    // owner) ends the gate's `write` call with `changes_requested`, at any
+    // waking urgency, and the message arrives in the resumed turn's briefing.
     let from = sender_uri.unwrap_or_else(|| sender_name.clone());
+    let operator_sender = sender_run_id.is_none() && !request.speaks_for_no_run();
+    let mut answers_gate = Vec::with_capacity(planned.len());
+    for plan in &planned {
+        answers_gate.push(
+            plan.wake.wakes_idle()
+                && crate::execution::gates::resume_gate::may_answer(
+                    orch,
+                    &plan.recipient.job_id,
+                    sender_run_id.as_deref(),
+                    operator_sender,
+                )
+                .await,
+        );
+    }
     let wakes: Vec<Option<tokio::task::JoinHandle<_>>> = planned
         .iter()
-        .map(|plan| {
+        .zip(answers_gate)
+        .map(|(plan, answers_gate)| {
             plan.wake.wakes_idle().then(|| {
                 let orch = orch.clone();
                 let job_id = plan.recipient.job_id.clone();
@@ -2048,8 +2068,19 @@ async fn deliver_to_live(
                     message_id: message_id.clone(),
                 };
                 tokio::task::spawn_blocking(move || {
-                    let outcome =
-                        delivery::nudge_for_direct_message(&orch, &job_id, urgency, &message);
+                    let outcome = match answers_gate
+                        .then(|| {
+                            crate::execution::gates::resume_gate::answer_with_feedback(
+                                &orch, &job_id, &message,
+                            )
+                        })
+                        .flatten()
+                    {
+                        Some(answered) => Ok(answered),
+                        None => {
+                            delivery::nudge_for_direct_message(&orch, &job_id, urgency, &message)
+                        }
+                    };
                     match &outcome {
                         Ok(outcome) => log::debug!(
                             "direct message {} wake for {addressed_uri}: {outcome:?}",

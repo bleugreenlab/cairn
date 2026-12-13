@@ -147,6 +147,21 @@ pub enum Condition {
         #[serde(default)]
         settled_attempts: Vec<String>,
     },
+    /// A producer's `write` of a resume gate (a `context-self` artifact under
+    /// confirmPolicy `user`), answered by its gate owner
+    /// ([`crate::execution::gates::resume_gate`]): confirmed when version
+    /// `version` of the chain is confirmed, closed when its issue resolves or
+    /// its job ends. Level-triggered from the artifact row, so a restart
+    /// re-arms it like a `waitFor`. Feedback from the gate owner ends it
+    /// through [`steer_gate_feedback`], never through a generic escalation.
+    ArtifactGate {
+        artifact_job_id: String,
+        output_name: String,
+        version: i64,
+        /// The version's canonical address, for the label and the answer.
+        #[serde(default)]
+        artifact_uri: String,
+    },
 }
 
 /// When a `run` batch ends at the latest, measured from its arrival: its
@@ -416,6 +431,9 @@ enum ParkClaim {
     /// An escalated direct message (tenet 1439): `waitFor` calls end, and
     /// routed `run` batches detach ([`Condition::is_steerable`]).
     Escalation(crate::messages::delivery::DirectMessageRef),
+    /// A direct message from someone who may confirm a parked resume gate:
+    /// only the gate's call ends, answered `changes_requested`.
+    GateFeedback(crate::messages::delivery::DirectMessageRef),
 }
 
 impl ParkClaim {
@@ -423,6 +441,7 @@ impl ParkClaim {
         match self {
             Self::TimedWaits { .. } => condition.is_wait_for(),
             Self::Escalation(_) => condition.is_steerable(),
+            Self::GateFeedback(_) => matches!(condition, Condition::ArtifactGate { .. }),
         }
     }
 
@@ -435,6 +454,9 @@ impl ParkClaim {
                 detached_by_message_result(message, request_id, waiting)
             }
             (Self::Escalation(message), _) => superseded_by_message_result(message),
+            (Self::GateFeedback(message), condition) => {
+                crate::execution::gates::resume_gate::changes_requested_result(condition, message)
+            }
         }
     }
 
@@ -612,16 +634,121 @@ pub(crate) fn steer_parked_waits(
     turn_id: &str,
     message: &crate::messages::delivery::DirectMessageRef,
 ) -> Result<Option<Vec<String>>, String> {
-    let claimed = crate::storage::run_db_blocking({
-        let (db, job_id, turn_id, message) = (
-            db.clone(),
-            job_id.to_string(),
-            turn_id.to_string(),
-            message.clone(),
-        );
+    steer_with(
+        orch,
+        db,
+        job_id,
+        turn_id,
+        ParkClaim::Escalation(message.clone()),
+    )
+}
+
+/// End `job_id`'s parked resume gate for a direct message from someone who
+/// may confirm it: its `write` call answers `changes_requested`, and the turn
+/// resumes with the message in its briefing. The caller has established the
+/// sender's authority ([`crate::execution::gates::resume_gate::may_answer`]).
+///
+/// `None` when nothing is parked on a gate, or the gate's turn has yielded but
+/// not parked yet: resuming then would race the park (CAIRN-2970), so the
+/// message is left to the ordinary delivery ladder, which holds it.
+pub(crate) fn steer_gate_feedback(
+    orch: &Orchestrator,
+    db: &Arc<LocalDb>,
+    job_id: &str,
+    message: &crate::messages::delivery::DirectMessageRef,
+) -> Result<Option<(Vec<String>, Record)>, String> {
+    let parked = crate::storage::run_db_blocking({
+        let (db, job_id) = (db.clone(), job_id.to_string());
         move || async move {
-            claim_parked_waits(&db, &job_id, &turn_id, &ParkClaim::Escalation(message)).await
+            db.read(|c| {
+                let job_id = job_id.clone();
+                Box::pin(async move { pending_gate_record_conn(c, &job_id).await })
+            })
+            .await
+            .map_err(|error| error.to_string())
         }
+    })?;
+    let Some(record) = parked else {
+        return Ok(None);
+    };
+    if orch.park_slots.armed(&record.run_id) {
+        return Ok(None);
+    }
+    Ok(steer_with(
+        orch,
+        db,
+        job_id,
+        &record.turn_id,
+        ParkClaim::GateFeedback(message.clone()),
+    )?
+    .map(|labels| (labels, record)))
+}
+
+/// The parked resume gate of `job_id`, when its producer's `write` waits on
+/// one ([`cairn_db::pending_artifact_gate_sql!`]). A job has at most one.
+pub(crate) async fn pending_gate_record_conn(
+    c: &cairn_db::storage::TrackedConnection,
+    job_id: &str,
+) -> DbResult<Option<Record>> {
+    let mut rows = c
+        .query(
+            concat!(
+                "SELECT w.id,w.job_id,w.run_id,w.session_id,w.predecessor_turn_id,w.tool_use_id,
+                        w.condition_json,w.deadline_ms,w.created_at
+                   FROM agent_waits w WHERE w.job_id = ?1 AND ",
+                cairn_db::pending_artifact_gate_sql!(),
+                " LIMIT 1"
+            ),
+            params![job_id],
+        )
+        .await?;
+    match rows.next().await? {
+        Some(row) => Ok(Some(record_from_row(&row)?)),
+        None => Ok(None),
+    }
+}
+
+/// Claim pending wait `record` with `result` inside the caller's transaction,
+/// exactly as every resolver claims one: `pending -> resolving`, first writer
+/// wins. `false` when something else already answered it. The caller drives
+/// the claimed row with [`drive_resolution`] once its transaction commits.
+pub(crate) async fn claim_pending_conn(
+    c: &cairn_db::storage::TrackedConnection,
+    record: &Record,
+    result: &str,
+) -> DbResult<bool> {
+    let changed = c
+        .execute(
+            "UPDATE agent_waits SET state='resolving',resolution_json=?2,resolving_at=?3,resume_cause='addressed' WHERE id=?1 AND state='pending'",
+            params![record.id.as_str(), result, chrono::Utc::now().timestamp_millis()],
+        )
+        .await?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    moved_wait(
+        c,
+        &record.job_id,
+        "pending",
+        "resolving",
+        Some(record.condition.kind()),
+    )
+    .await?;
+    Ok(true)
+}
+
+/// Claim the parked calls of `turn_id` that `claim` may end, and resume the
+/// turn through their ordinary owner's path.
+fn steer_with(
+    orch: &Orchestrator,
+    db: &Arc<LocalDb>,
+    job_id: &str,
+    turn_id: &str,
+    claim: ParkClaim,
+) -> Result<Option<Vec<String>>, String> {
+    let claimed = crate::storage::run_db_blocking({
+        let (db, job_id, turn_id) = (db.clone(), job_id.to_string(), turn_id.to_string());
+        move || async move { claim_parked_waits(&db, &job_id, &turn_id, &claim).await }
     })?;
     let Some(records) = claimed else {
         return Ok(None);
@@ -684,7 +811,7 @@ async fn claim_parked_waits(
                 }
                 let waiting = match claim {
                     ParkClaim::Escalation(_) => unplaced_wait(&record.condition),
-                    ParkClaim::TimedWaits { .. } => None,
+                    ParkClaim::TimedWaits { .. } | ParkClaim::GateFeedback(_) => None,
                 };
                 let result = claim.result_for(&record.condition, waiting.as_deref());
                 let changed = c
@@ -937,6 +1064,7 @@ impl Condition {
             Condition::McpContinuation { .. } => "mcp_continuation",
             Condition::RunBatch { .. } => "run_batch",
             Condition::OperatorRequest { .. } => "operator_request",
+            Condition::ArtifactGate { .. } => "artifact_gate",
         }
     }
 
@@ -969,6 +1097,11 @@ impl Condition {
             // The stored id is internal; the resumed result names the request
             // by its numbered address.
             Condition::OperatorRequest { .. } => "write: operator request".to_string(),
+            Condition::ArtifactGate {
+                output_name,
+                version,
+                ..
+            } => format!("write: {output_name} v{version} awaiting confirmation"),
         }
     }
 }
@@ -1778,6 +1911,15 @@ async fn insert_as(db: &LocalDb, r: &Record, establish: Establish) -> Result<boo
             if rows.next().await?.is_some() {
                 return Err(DbError::internal("permission request already owns this tool call"));
             }
+        }
+        // A job waits on one resume gate at a time: a competing write of the
+        // same job, even a sibling call of the same turn, is refused here, in
+        // the write that would establish it, so no two versions can each own
+        // a wait.
+        if matches!(r.condition, Condition::ArtifactGate { .. })
+            && pending_gate_record_conn(c, &r.job_id).await?.is_some()
+        {
+            return Err(DbError::internal("another write of this job is already parked on a resume gate"));
         }
         let columns=ConditionColumns::of(&r.condition,r.deadline).map_err(DbError::internal)?;
         let hold = (establish == Establish::Hold).then_some("inline");
@@ -4327,6 +4469,9 @@ async fn resolution_after_restart(
             request_id,
             settled_attempts,
         } => crate::operator_requests::wait::trigger(orch, request_id, settled_attempts).await,
+        Condition::ArtifactGate { .. } => crate::execution::gates::resume_gate::trigger(db, record)
+            .await
+            .unwrap_or_else(|settled| settled),
     }
 }
 
@@ -6741,6 +6886,12 @@ mod tests {
             Condition::OperatorRequest {
                 request_id: "request-1".into(),
                 settled_attempts: vec![],
+            },
+            Condition::ArtifactGate {
+                artifact_job_id: "job-1".into(),
+                output_name: "proposal".into(),
+                version: 2,
+                artifact_uri: "cairn://p/prj/1/1/lead/proposal".into(),
             },
         ] {
             let json = serde_json::to_value(&condition).unwrap();

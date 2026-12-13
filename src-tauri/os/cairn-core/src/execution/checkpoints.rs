@@ -150,6 +150,44 @@ pub async fn confirm_gated_artifact(
     confirmer: &Confirmer,
     version: Option<i64>,
 ) -> Result<Confirmed, ConfirmError> {
+    confirm_gated_artifact_as(
+        orch,
+        job_id,
+        confirmer,
+        ConfirmTarget {
+            version,
+            ..ConfirmTarget::default()
+        },
+    )
+    .await
+}
+
+/// Which artifact a confirmation means, beyond its job. A job's gated head
+/// can move to another chain between a confirmer's read and its write (a
+/// resume gate answered with feedback, then a new one parked), and chains
+/// share version numbers, so a version alone does not name it.
+#[derive(Debug, Clone, Default)]
+pub struct ConfirmTarget {
+    /// The version the confirmer names (see [`confirm_gated_artifact`]).
+    pub version: Option<i64>,
+    /// The chain the confirmer addressed (`cairn:~/<name>`).
+    pub chain: Option<String>,
+    /// The exact artifact the confirmer was shown.
+    pub artifact_id: Option<String>,
+}
+
+/// [`confirm_gated_artifact`], holding the confirmation to `target`: the gated
+/// head must be the addressed chain and, when named, the exact artifact shown,
+/// and that head's id is then pinned through the confirming write
+/// (`confirm_latest_artifact_conn`'s `expected`), so the gate cannot move
+/// between this check and the write. Nothing is confirmed otherwise.
+pub async fn confirm_gated_artifact_as(
+    orch: &Orchestrator,
+    job_id: &str,
+    confirmer: &Confirmer,
+    target: ConfirmTarget,
+) -> Result<Confirmed, ConfirmError> {
+    let version = target.version;
     let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| ConfirmError::Failed(error.to_string()))?;
@@ -172,6 +210,33 @@ pub async fn confirm_gated_artifact(
 
     let vouched = vouched_version(orch, &db, job_id, confirmer, version).await?;
     let head = gated_head(&db, job_id).await?;
+    if target.chain.is_some() || target.artifact_id.is_some() {
+        let Some(head) = &head else {
+            return Err(ConfirmError::Failed(
+                "Nothing is waiting on the artifact you confirmed. Nothing was confirmed.".into(),
+            ));
+        };
+        let waiting = format!(
+            "`{}` v{}",
+            head.output_name.as_deref().unwrap_or(&head.artifact_type),
+            head.version
+        );
+        if let Some(chain) = target.chain.as_deref() {
+            if head.output_name.as_deref() != Some(chain) {
+                return Err(ConfirmError::Failed(format!(
+                    "`{chain}` is not what waits for confirmation now: {waiting} does. Read it before confirming it. Nothing was confirmed."
+                )));
+            }
+        }
+        if let Some(shown) = target.artifact_id.as_deref() {
+            if head.id != shown {
+                return Err(ConfirmError::Failed(format!(
+                    "The version you were shown is no longer the one waiting for confirmation: {waiting} is. Nothing was confirmed."
+                )));
+            }
+        }
+    }
+    let pinned = target.chain.is_some() || target.artifact_id.is_some();
     let expected = match (&head, vouched) {
         (Some(head), Some(vouched)) => {
             if vouched.version != i64::from(head.version) {
@@ -179,6 +244,7 @@ pub async fn confirm_gated_artifact(
             }
             Some(head.id.clone())
         }
+        (Some(head), None) if pinned => Some(head.id.clone()),
         _ => None,
     };
 
@@ -197,6 +263,9 @@ pub async fn confirm_gated_artifact(
         },
     };
     orch.notifier.artifact(&db, &artifact).await;
+    // A parked resume gate's resolver re-reads its row on this signal and
+    // resumes its producer; with nothing parked it is one wasted read.
+    crate::execution::gates::resume_gate::gate_changed(job_id);
     crate::execution::advancement::recompute_job(orch, job_id).map_err(ConfirmError::Failed)?;
     Ok(Confirmed::Now {
         version: artifact.version.into(),
@@ -331,12 +400,19 @@ pub(crate) async fn confirm_artifact(
         }
         (saved, vouched) => saved.or(vouched.map(str::to_string)),
     };
-    let artifact = db
+    let (artifact, resumed) = db
         .write(|conn| {
             let (job_id, expected) = (job_id_owned.clone(), expected.clone());
             Box::pin(async move {
                 let artifact =
                     confirm_latest_artifact_conn(conn, &job_id, expected.as_deref()).await?;
+                // A resume gate's confirmation and its producer's answer are
+                // one write: the wait is claimed here or the confirmation
+                // rolls back, so feedback that answered first wins alone.
+                let resumed = crate::execution::gates::resume_gate::claim_confirmed_conn(
+                    conn, &job_id, &artifact,
+                )
+                .await?;
                 // A report-ending recipe's terminal artifact resolves its issue
                 // done once confirmed; the intent commits with the confirmation.
                 crate::execution::report_resolution::note_confirmed_conn(
@@ -345,11 +421,14 @@ pub(crate) async fn confirm_artifact(
                     crate::execution::report_resolution::DoneVia::Confirmation,
                 )
                 .await?;
-                Ok(artifact)
+                Ok((artifact, resumed))
             })
         })
         .await
         .map_err(|error| ConfirmError::Failed(error.to_string()))?;
+    if let Some((record, result)) = resumed {
+        crate::execution::gates::resume_gate::resume_confirmed(orch, record, result);
+    }
     if let Some(saved) = &saved {
         profile::after_confirm(orch, saved).await;
     }

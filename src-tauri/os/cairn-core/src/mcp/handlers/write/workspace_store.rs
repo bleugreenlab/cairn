@@ -223,6 +223,7 @@ fn report(
             "paths": effects.iter().map(|effect| effect.path.as_str()).collect::<Vec<_>>(),
         })),
         deferred_pr_sync: None,
+        resume_gate: None,
     }
 }
 

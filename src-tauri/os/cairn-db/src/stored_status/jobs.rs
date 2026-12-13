@@ -108,10 +108,11 @@ pub const QUEUE_ACTIVITY_SQL: &str = concat!(
     " THEN 'active' WHEN hold_standing = 'queue' THEN 'wanting' ELSE 'dormant' END"
 );
 
-/// The `agent_waits` kinds a person answers. A pending wait of any other kind
-/// is on something Cairn is doing (check lanes or requests, a run batch, a
+/// The `agent_waits` kinds a person answers: an operator request, and a resume
+/// gate's parked `write` waiting on its gate owner. A pending wait of any other
+/// kind is on something Cairn is doing (check lanes or requests, a run batch, a
 /// terminal, a tool call, a `waitFor` duration), which its resolver ends.
-pub const PERSON_WAIT_KINDS: &[&str] = &["operator_request"];
+pub const PERSON_WAIT_KINDS: &[&str] = &["operator_request", "artifact_gate"];
 
 /// Turn-end attempt states in which its checks are still running.
 pub const TURN_END_ATTEMPT_ACTIVE_STATES: &[&str] = &[
