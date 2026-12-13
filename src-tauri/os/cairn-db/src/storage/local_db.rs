@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::ops::{Deref, DerefMut};
 use std::panic::{AssertUnwindSafe, Location};
 use std::path::{Path, PathBuf};
@@ -27,6 +28,11 @@ use super::commit_watch::{watch_commit, CommitWatchBounds, ReturnedOn};
 use super::fold_health::{self, FoldBlocker, FoldEdge, FoldHealthSnapshot, FoldStreak};
 use super::migration::{is_provisional_version, Migration};
 use super::plan_audit::{self, PlanAudit};
+
+static SCHEMA_CHANGE_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
+// Leave headroom below the measured 200-object cold-open slowdown.
+const FOLD_AT_SCHEMA_STATEMENTS: usize = 32;
+const MAX_SCHEMA_CHANGE_BUDGET: Duration = Duration::from_secs(2);
 
 const CONTENTION_ATTEMPT_THRESHOLD: usize = 1;
 const CONTENTION_BACKOFF_THRESHOLD: Duration = Duration::from_millis(10);
@@ -946,6 +952,7 @@ pub struct LocalDb {
     /// The log size from which a fold is one the log needed:
     /// [`FOLD_AT_LOG_BYTES`] outside tests, which lower it.
     fold_required_at: AtomicU64,
+    unfolded_schema_statements: AtomicUsize,
 }
 
 impl std::fmt::Debug for LocalDb {
@@ -1055,6 +1062,7 @@ impl LocalDb {
             announcements: Arc::default(),
             fold_streak: Mutex::new(FoldStreak::default()),
             fold_required_at: AtomicU64::new(FOLD_AT_LOG_BYTES),
+            unfolded_schema_statements: AtomicUsize::new(0),
         };
         Ok(db)
     }
@@ -1237,6 +1245,11 @@ impl LocalDb {
     /// ([`FOLD_AT_LOG_BYTES`]), and so counts against the fold streak.
     pub fn fold_required(&self, log_bytes: u64) -> bool {
         log_bytes >= self.fold_required_at.load(Ordering::Relaxed)
+    }
+
+    /// Whether committed runtime DDL has requested an early maintenance fold.
+    pub fn schema_fold_requested(&self) -> bool {
+        self.unfolded_schema_statements.load(Ordering::Relaxed) >= FOLD_AT_SCHEMA_STATEMENTS
     }
 
     /// Lower the size from which a fold counts as needed, so a test's small
@@ -2172,6 +2185,52 @@ impl LocalDb {
         self.pooled_write(Location::caller(), WriteMode::Exclusive, f)
     }
 
+    /// Run a runtime DDL batch under the process-wide schema lock and
+    /// `BEGIN IMMEDIATE`. Supply the number of DDL statements in the batch
+    /// so maintenance can fold even a small log before its schema tail grows.
+    ///
+    /// The budget (capped at two seconds) includes queueing, retries and
+    /// running the body. It is cooperative: synchronous work cannot be
+    /// preempted. A commit or rollback already started is allowed to settle.
+    /// Like `write`, the closure may be called again after a rolled-back
+    /// attempt and must not have external side effects.
+    #[track_caller]
+    pub fn schema_change<'s, T: Send + 's>(
+        &'s self,
+        statements: NonZeroUsize,
+        f: impl for<'a> FnMut(&'a TrackedConnection) -> BoxFuture<'a, DbResult<T>> + Send + 's,
+        budget: Duration,
+    ) -> DbCall<'s, T> {
+        let caller = Location::caller();
+        let holder = Holder::new(caller, None);
+        DbCall::new(holder.clone(), move || async move {
+            // Waiting for the schema lock from inside a write can deadlock
+            // with a schema change already waiting for that write to settle.
+            if inside_pooled_write() {
+                return Err(DbError::internal(
+                    "schema_change cannot run inside a pooled write",
+                ));
+            }
+            let deadline = tokio::time::Instant::now() + budget.min(MAX_SCHEMA_CHANGE_BUDGET);
+            let _permit = within_schema_budget(Some(deadline), async {
+                Ok(SCHEMA_CHANGE_LOCK.lock().await)
+            })
+            .await?;
+            let mut body = TxValue::new(f);
+            self.transaction_with_begin(
+                caller,
+                &holder,
+                "BEGIN IMMEDIATE",
+                &mut body,
+                Some(deadline),
+            )
+            .await?;
+            self.unfolded_schema_statements
+                .fetch_add(statements.get(), Ordering::Relaxed);
+            produced(body.value)
+        })
+    }
+
     fn pooled_write<'s, T: Send + 's>(
         &'s self,
         caller: Caller,
@@ -2204,7 +2263,7 @@ impl LocalDb {
             }
             WriteMode::Exclusive => "BEGIN IMMEDIATE",
         };
-        self.transaction_with_begin(caller, holder, begin_sql, body)
+        self.transaction_with_begin(caller, holder, begin_sql, body, None)
             .await
     }
 
@@ -2587,6 +2646,7 @@ impl LocalDb {
         holder: &Holder,
         begin_sql: &str,
         body: &mut dyn TxBody,
+        deadline: Option<tokio::time::Instant>,
     ) -> DbResult<()> {
         let started_at = Instant::now();
         let mut backoff = self.retry.initial_backoff;
@@ -2594,13 +2654,15 @@ impl LocalDb {
         let mut backoff_slept = Duration::ZERO;
 
         for attempt in 1..=self.retry.max_attempts {
-            let conn = self
-                .checkout(caller, HolderKind::PooledWrite, holder)
-                .await?;
+            let conn = within_schema_budget(
+                deadline,
+                self.checkout(caller, HolderKind::PooledWrite, holder),
+            )
+            .await?;
             #[cfg(any(test, feature = "test-utils"))]
             self.write_attempt_count.fetch_add(1, Ordering::Relaxed);
             let outcome = INSIDE_POOLED_WRITE
-                .scope((), run_tx(&conn, begin_sql, &mut *body))
+                .scope((), run_tx(&conn, begin_sql, &mut *body, deadline))
                 .await;
             // Released between attempts as well as after the last one, so a
             // contended write that retries several times still reuses one warm
@@ -2623,7 +2685,11 @@ impl LocalDb {
                     last_retryable = Some(error);
                     let jitter = Duration::from_millis(rand::random::<u64>() % 5);
                     let sleep_started = Instant::now();
-                    sleep(backoff + jitter).await;
+                    within_schema_budget(deadline, async {
+                        sleep(backoff + jitter).await;
+                        Ok(())
+                    })
+                    .await?;
                     backoff_slept += sleep_started.elapsed();
                     backoff = (backoff * 2).min(self.retry.max_backoff);
                 }
@@ -3077,6 +3143,7 @@ impl LocalDb {
             };
             attempts = attempt_number;
             let until_slow = (!slow).then(|| slow_at.saturating_duration_since(Instant::now()));
+            let schema_statements = self.unfolded_schema_statements.load(Ordering::Relaxed);
             let (outcome, became_slow) = run_checkpoint_attempt(
                 attempt_conn,
                 attempt.clone(),
@@ -3097,6 +3164,9 @@ impl LocalDb {
             slow |= became_slow;
             match outcome {
                 AttemptOutcome::Returned(_, Ok(())) => {
+                    // Keep any commits recorded after the attempt started.
+                    self.unfolded_schema_statements
+                        .fetch_sub(schema_statements, Ordering::Relaxed);
                     error = None;
                     break;
                 }
@@ -5427,20 +5497,52 @@ fn watched_commit_parts<'s, T: Send + 's>(
     })
 }
 
-async fn run_tx(conn: &TrackedConnection, begin_sql: &str, body: &mut dyn TxBody) -> TxAttempt {
+async fn within_schema_budget<T>(
+    deadline: Option<tokio::time::Instant>,
+    work: impl Future<Output = DbResult<T>>,
+) -> DbResult<T> {
+    match deadline {
+        Some(deadline) if tokio::time::Instant::now() >= deadline => {
+            Err(DbError::SchemaChangeBudgetExceeded)
+        }
+        Some(deadline) => tokio::time::timeout_at(deadline, work)
+            .await
+            .map_err(|_| DbError::SchemaChangeBudgetExceeded)?,
+        None => work.await,
+    }
+}
+
+async fn run_tx(
+    conn: &TrackedConnection,
+    begin_sql: &str,
+    body: &mut dyn TxBody,
+    deadline: Option<tokio::time::Instant>,
+) -> TxAttempt {
     // A pooled connection can be retried after a rolled-back attempt.
     conn.take_commit_callbacks();
-    if let Err(error) = conn.conn.execute(begin_sql, ()).await {
-        // A BEGIN that fails opened nothing, but it also means this connection
-        // was not in the state the pool guarantees. Retire it rather than reason
-        // about why.
+    if let Err(error) = within_schema_budget(deadline, async {
+        conn.conn.execute(begin_sql, ()).await?;
+        Ok(())
+    })
+    .await
+    {
+        // A failed or cancelled BEGIN does not guarantee a clean connection.
         return TxAttempt {
-            result: Err(error.into()),
+            result: Err(error),
             reusable: false,
         };
     }
 
-    match body.run(conn).await {
+    let result = within_schema_budget(deadline, async {
+        body.run(conn).await?;
+        // The body may have returned without yielding to the timeout.
+        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+            return Err(DbError::SchemaChangeBudgetExceeded);
+        }
+        Ok(())
+    })
+    .await;
+    match result {
         Ok(()) => match end_tx(conn, "COMMIT").await {
             Ok(()) => {
                 conn.take_commit_callbacks().fire(&conn.route);
@@ -5462,6 +5564,7 @@ async fn run_tx(conn: &TrackedConnection, begin_sql: &str, body: &mut dyn TxBody
         Err(error) => {
             conn.take_commit_callbacks();
             let reusable = end_tx(conn, "ROLLBACK").await.is_ok();
+            body.discard();
             TxAttempt {
                 result: Err(error),
                 reusable,
@@ -6221,6 +6324,147 @@ mod tests {
         let error = lost.expect_err("two concurrent transactions updated one row");
         assert!(error.is_retryable(), "{error:?}");
         let _ = second.execute("ROLLBACK", ()).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_writers_retry_after_a_schema_commit() {
+        let db = test_db().await.unwrap();
+
+        for (round, ddl) in [
+            "CREATE TABLE runtime_a (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE runtime_b (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE runtime_c (id INTEGER PRIMARY KEY)",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for writer in 0..4 {
+                db.execute(
+                    "INSERT INTO counters (id, value) VALUES (?1, 0)",
+                    [format!("writer-{round}-{writer}")],
+                )
+                .await
+                .unwrap();
+            }
+            let ready = Arc::new(tokio::sync::Barrier::new(5));
+            let committed = Arc::new(tokio::sync::Barrier::new(5));
+            let writers = (0..4).map(|writer| {
+                let mut first = true;
+                let id = format!("writer-{round}-{writer}");
+                let ready = ready.clone();
+                let committed = committed.clone();
+                db.write(move |conn| {
+                    let first = std::mem::take(&mut first);
+                    let id = id.clone();
+                    let ready = ready.clone();
+                    let committed = committed.clone();
+                    Box::pin(async move {
+                        conn.execute("UPDATE counters SET value = value + 1 WHERE id = ?1", [id])
+                            .await?;
+                        if first {
+                            ready.wait().await;
+                            committed.wait().await;
+                        }
+                        Ok(!first)
+                    })
+                })
+            });
+            let (results, ddl_result) = timeout(Duration::from_secs(5), async {
+                tokio::join!(futures_util::future::join_all(writers), async {
+                    ready.wait().await;
+                    let result = db
+                        .schema_change(
+                            NonZeroUsize::MIN,
+                            |conn| Box::pin(async move { Ok(conn.execute(ddl, ()).await?) }),
+                            Duration::from_secs(2),
+                        )
+                        .await;
+                    sleep(Duration::from_millis(20)).await;
+                    committed.wait().await;
+                    result
+                })
+            })
+            .await
+            .expect("writers and DDL completed");
+            ddl_result.unwrap();
+            for result in results {
+                assert!(result.unwrap(), "the schema commit forced a retry");
+            }
+        }
+        assert_eq!(
+            query_i64(&db, "SELECT count(*) FROM counters WHERE value = 1")
+                .await
+                .unwrap(),
+            12
+        );
+    }
+
+    #[tokio::test]
+    async fn schema_change_rolls_back_on_timeout_and_requests_a_fold_only_after_commit() {
+        let temp = tempdir().unwrap();
+        let db = LocalDb::open(temp.path().join("schema.db")).await.unwrap();
+        let started = Arc::new(AtomicBool::new(false));
+        let error = db
+            .schema_change(
+                NonZeroUsize::MIN,
+                |conn| {
+                    let started = started.clone();
+                    Box::pin(async move {
+                        conn.execute("CREATE TABLE rolled_back (id INTEGER)", ())
+                            .await?;
+                        started.store(true, Ordering::Relaxed);
+                        std::future::pending::<DbResult<()>>().await
+                    })
+                },
+                Duration::from_millis(250),
+            )
+            .await
+            .unwrap_err();
+        assert!(started.load(Ordering::Relaxed));
+        assert!(matches!(error, DbError::SchemaChangeBudgetExceeded));
+        assert_eq!(
+            query_i64(
+                &db,
+                "SELECT count(*) FROM sqlite_schema WHERE name = 'rolled_back'"
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(db.unfolded_schema_statements.load(Ordering::Relaxed), 0);
+
+        db.schema_change(
+            NonZeroUsize::new(FOLD_AT_SCHEMA_STATEMENTS).unwrap(),
+            |conn| {
+                Box::pin(async move {
+                    for i in 0..FOLD_AT_SCHEMA_STATEMENTS {
+                        conn.execute(&format!("CREATE TABLE runtime_{i} (id INTEGER)"), ())
+                            .await?;
+                    }
+                    Ok(())
+                })
+            },
+            MAX_SCHEMA_CHANGE_BUDGET,
+        )
+        .await
+        .unwrap();
+        assert!(db.schema_fold_requested());
+        assert!(db.logical_log_bytes() < FOLD_AT_LOG_BYTES);
+        let report = db
+            .checkpoint(1, Duration::ZERO, DRAIN_BUDGET)
+            .await
+            .unwrap();
+        assert!(report.succeeded(), "{report}");
+        assert!(!db.schema_fold_requested());
+        assert_eq!(
+            query_i64(
+                &db,
+                "SELECT count(*) FROM sqlite_schema WHERE name GLOB 'runtime_*'"
+            )
+            .await
+            .unwrap(),
+            FOLD_AT_SCHEMA_STATEMENTS as i64
+        );
     }
 
     /// An update that writes a row's own value back (`SET x = x`) is still a

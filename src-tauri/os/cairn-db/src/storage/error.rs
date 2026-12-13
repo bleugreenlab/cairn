@@ -33,6 +33,9 @@ pub enum DbError {
         source: Box<DbError>,
     },
 
+    #[error("database schema change exceeded its wall-clock budget before commit")]
+    SchemaChangeBudgetExceeded,
+
     /// A pooled read ran past the read bound and was interrupted or dropped;
     /// see `local_db::READ_STATEMENT_BOUND`.
     #[error(
@@ -172,6 +175,7 @@ impl DbError {
             Self::Turso(turso::Error::Busy(_)) | Self::Turso(turso::Error::BusySnapshot(_)) => true,
             Self::Turso(turso::Error::Error(message))
                 if message.contains("Write-write conflict")
+                    || message.contains("Database schema conflict")
                     || message.contains(ABORTED_TRANSACTION) =>
             {
                 true
