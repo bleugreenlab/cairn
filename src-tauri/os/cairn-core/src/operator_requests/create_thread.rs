@@ -284,6 +284,7 @@ pub async fn file(
         owner: owner_uri,
         run_id,
         principal,
+        ..
     } = super::origin(orch, request).await?;
     // A thread asking (its session, or a task it spawned) is bound by id, so
     // a request it leaves behind when it closes is never carried out.
@@ -319,6 +320,7 @@ pub async fn file(
         normalized_target: json!({"act": act, "filing": {"target": target}}),
         active: true,
         satisfied_by_attempt: None,
+        withdrawal: None,
         created_at: 0,
     };
     let mut filed = store::file_thread_request(

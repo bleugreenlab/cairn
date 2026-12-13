@@ -636,30 +636,29 @@ async fn a_withdrawal_says_whether_the_request_stays_open_or_is_withdrawn() {
         );
     };
 
-    let still_open = withdraw(&orch, &callback("thread-run"), &card.id)
+    let input = || WithdrawalInput::parse(&json!({"withdraw": true})).unwrap();
+    let still_open = withdraw_with(&orch, &callback("thread-run"), &card.id, input())
         .await
         .unwrap();
-    let (text, data) = wait::withdrawn_reply(&still_open, &[]);
+    let (text, data) = wait::withdrawal_reply(&still_open, &[]);
+    assert!(text.contains("The request is open."), "{text}");
     assert_eq!(
-        text,
-        format!("Withdrew your open contribution to {uri}; cairn://p/project/1 is still waiting on it, so it stays open.")
+        keys(&data),
+        ["created", "kind", "state", "uri", "withdrawals"]
     );
-    assert_eq!(keys(&data), ["created", "kind", "state", "uri"]);
     assert_eq!(data["state"], "open");
+    assert_eq!(data["withdrawals"][0]["origin"], "cairn://p/project/devops");
     small(&text, &data);
 
-    let withdrawn = withdraw(&orch, &callback("run"), &card.id).await.unwrap();
-    let (text, data) = wait::withdrawn_reply(&withdrawn, &[]);
-    assert_eq!(
-        text,
-        format!(
-            "Withdrew your open contribution to {uri}; no one else is waiting on it, so it is withdrawn."
-        )
-    );
-    assert_eq!(
-        data,
-        json!({"uri": uri, "kind": "rebuild", "state": "withdrawn", "created": card.created_at})
-    );
+    let withdrawn = withdraw_with(&orch, &callback("run"), &card.id, input())
+        .await
+        .unwrap();
+    let (text, data) = wait::withdrawal_reply(&withdrawn, &[]);
+    assert!(text.contains("The request is withdrawn."), "{text}");
+    assert_eq!(data["uri"].as_str(), Some(uri.as_str()));
+    assert_eq!(data["state"], "withdrawn");
+    assert_eq!(data["withdrawals"].as_array().unwrap().len(), 1);
+    assert_eq!(data["withdrawals"][0]["origin"], "cairn://p/project/1");
     small(&text, &data);
 }
 
@@ -1303,6 +1302,148 @@ async fn unsettled_failure_retains_the_fence_until_positive_settlement() {
     let reopened = get(&orch, &card.id).await.unwrap().unwrap();
     assert_eq!(reopened.state, RequestState::Open);
     assert!(accept_card(&orch, &reopened).await.is_ok());
+}
+
+#[tokio::test]
+async fn parent_withdrawal_uses_current_issue_lineage_and_selects_only_one_origin() {
+    let orch = fixture().await;
+    register(&orch, RequestKind::Rebuild);
+    for statement in [
+        "INSERT INTO threads(id,project_id,name,created_at,updated_at) VALUES('other','project','other',1,1)",
+        "INSERT INTO threads(id,project_id,name,parent_thread_id,created_at,updated_at) VALUES('child-thread','project','child-thread','thread',1,1)",
+        "INSERT INTO issues(id,project_id,number,title,status,parent_issue_id,created_at,updated_at) VALUES('nested','project',2,'Nested','active','issue',1,1)",
+        "INSERT INTO jobs(id,project_id,thread_id,node_name,status,created_at,updated_at,uri_segment) VALUES('other-job','project','other','Other','running',1,1,'thread'),('child-thread-job','project','child-thread','Child thread','running',1,1,'thread')",
+        "INSERT INTO jobs(id,project_id,thread_id,parent_job_id,node_name,status,created_at,updated_at,uri_segment) VALUES('thread-task','project','thread','thread-job','Thread task','running',1,1,'task')",
+        "INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq) VALUES('nested-execution','recipe','nested','project','running',1,1)",
+        "INSERT INTO jobs(id,execution_id,issue_id,project_id,node_name,status,created_at,updated_at,uri_segment) VALUES('nested-job','nested-execution','nested','project','Builder','running',1,1,'builder')",
+        "INSERT INTO jobs(id,execution_id,issue_id,project_id,parent_job_id,node_name,status,created_at,updated_at,uri_segment) VALUES('nested-task','nested-execution','nested','project','nested-job','Nested task','running',1,1,'first'),('deep-task','nested-execution','nested','project','nested-task','Deep task','running',1,1,'second')",
+        "INSERT INTO runs(id,project_id,issue_id,job_id,status,created_at,updated_at,start_mode) VALUES('deep-run','project','nested','deep-task','live',1,1,'resume')",
+        "INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at,start_mode) VALUES('other-run','project','other-job','live',1,1,'resume'),('child-thread-run','project','child-thread-job','live',1,1,'resume'),('thread-task-run','project','thread-task','live',1,1,'resume')",
+    ] {
+        sql(&orch, statement).await;
+    }
+
+    let issue = "cairn://p/project/1";
+    let nested = "cairn://p/project/2";
+    let parent = "cairn://p/project/devops";
+    let unrelated = "cairn://p/project/devops/child-thread";
+    let card = file_rebuild(&orch, "run", "issue node").await;
+    for (run, rationale) in [
+        ("deep-run", "nested issue task"),
+        ("child-thread-run", "not an issue"),
+        ("thread-run", "parent's own filing"),
+    ] {
+        assert_eq!(file_rebuild(&orch, run, rationale).await.id, card.id);
+    }
+    let call = |run, origin: Option<&str>, reason: Option<&str>| {
+        let mut payload = json!({"withdraw":true});
+        if let Some(origin) = origin {
+            payload["origin"] = json!(origin);
+        }
+        if let Some(reason) = reason {
+            payload["reason"] = json!(reason);
+        }
+        let callback = callback(run);
+        let input = WithdrawalInput::parse(&payload).unwrap();
+        let orch = &orch;
+        let id = &card.id;
+        async move { withdraw_with(orch, &callback, id, input).await }
+    };
+    let own = call("thread-run", None, None).await.unwrap();
+    assert_eq!(own.request.state, RequestState::Open);
+    assert_eq!(
+        own.request
+            .requesters
+            .iter()
+            .find(|c| c.origin_uri == parent)
+            .unwrap()
+            .withdrawal
+            .as_ref()
+            .unwrap()
+            .withdrawer_uri,
+        parent
+    );
+    let revision = own.request.revision;
+    for (run, target) in [
+        ("other-run", Some(issue)),
+        ("run", Some(nested)),
+        ("thread-run", Some(unrelated)),
+        ("thread-run", Some("cairn://p/project/999")),
+        ("thread-run", None),
+    ] {
+        let error = call(run, target, None)
+            .await
+            .err()
+            .expect("no standing or ambiguous");
+        assert!(error.contains("nothing was withdrawn"), "{error}");
+        assert!(error.contains(nested) && error.contains(issue), "{error}");
+        if target.is_some() {
+            assert!(error.contains(parent), "{error}");
+        }
+        assert_eq!(
+            get(&orch, &card.id).await.unwrap().unwrap().revision,
+            revision
+        );
+    }
+
+    // The old parent must lose standing even though the card recorded it as
+    // owner when both issues filed. The issue child follows the moved edge.
+    sql(
+        &orch,
+        "UPDATE issues SET parent_thread_id='other' WHERE id='issue'",
+    )
+    .await;
+    let refusal = call("thread-run", Some(issue), None).await.err().unwrap();
+    assert!(
+        refusal.contains("cairn://p/project/other") && refusal.contains("nothing was withdrawn"),
+        "{refusal}"
+    );
+    assert_eq!(
+        get(&orch, &card.id).await.unwrap().unwrap().revision,
+        revision
+    );
+    call("other-run", Some(issue), None).await.unwrap();
+    sql(
+        &orch,
+        "UPDATE issues SET parent_thread_id='thread' WHERE id='issue'",
+    )
+    .await;
+
+    let task = origin(&orch, &callback("thread-task-run")).await.unwrap();
+    let result = call("thread-task-run", None, Some("superseded"))
+        .await
+        .unwrap();
+    assert_eq!(result.request.state, RequestState::Open);
+    let read = get(&orch, &card.id).await.unwrap().unwrap();
+    let contribution = read
+        .requesters
+        .iter()
+        .find(|c| c.origin_uri == nested)
+        .unwrap();
+    assert!(!contribution.active);
+    let withdrawal = contribution.withdrawal.as_ref().unwrap();
+    assert_eq!(withdrawal.withdrawer_uri, parent);
+    assert_eq!(
+        withdrawal.withdrawer_home.as_deref(),
+        Some(task.home.as_str())
+    );
+    assert_eq!(withdrawal.reason.as_deref(), Some("superseded"));
+    assert_eq!(
+        read.requesters
+            .iter()
+            .filter(|c| c.active)
+            .map(|c| c.origin_uri.as_str())
+            .collect::<Vec<_>>(),
+        [unrelated]
+    );
+    assert_eq!(
+        call("child-thread-run", None, None)
+            .await
+            .unwrap()
+            .request
+            .state,
+        RequestState::Withdrawn
+    );
 }
 
 #[tokio::test]
@@ -3298,6 +3439,7 @@ mod fenced_command_acceptance {
             owner: owner_uri,
             run_id,
             principal,
+            ..
         } = origin(orch, &callback("run")).await.unwrap();
         let filed = store::file_request(
             &orch.db.local,
@@ -3323,6 +3465,7 @@ mod fenced_command_acceptance {
                     normalized_target: json!({"act": act}),
                     active: true,
                     satisfied_by_attempt: None,
+                    withdrawal: None,
                     created_at: 0,
                 },
             },
@@ -3347,6 +3490,7 @@ mod fenced_command_acceptance {
         request.facts.as_mut().unwrap().document = json!({"executor": {"name": "studio"}});
         let filer = origin(&orch, &callback("run")).await.unwrap();
         let filed = FiledOperatorRequest {
+            contribution_id: String::new(),
             request,
             created: true,
             origin_uri: filer.uri,
@@ -4577,6 +4721,18 @@ mod restart_carry {
         let (orch, card, parent) = interrupted().await;
         let (orch, consumer) = restart(orch, RequestKind::FencedCommand).await;
         remeasured(&consumer, None);
+        let input = WithdrawalInput::parse(&json!({"withdraw":true})).unwrap();
+        let refusal = withdraw_with(&orch, &callback("thread-run"), &card.id, input)
+            .await
+            .err()
+            .expect("a parent cannot settle an acceptance");
+        assert!(refusal.contains("nothing was withdrawn"), "{refusal}");
+        let unchanged = get(&orch, &card.id).await.unwrap().unwrap();
+        assert_eq!(
+            unchanged.current_attempt.as_deref(),
+            Some(parent.id.as_str())
+        );
+        assert!(attempt(&unchanged, &parent.id).outcome.is_none());
         let withdrawn = withdraw(&orch, &callback("run"), &card.id).await.unwrap();
         assert_eq!(withdrawn.state, RequestState::Withdrawn);
         let old = attempt(&withdrawn, &parent.id);
@@ -9040,7 +9196,8 @@ mod outcome_delivery {
             "no wake row is written for a filer its call answers"
         );
         // What the parked call resumes with.
-        let resumed = wait::trigger(&orch, &filed.request.id, &[]).await;
+        let resumed =
+            wait::trigger(&orch, &filed.request.id, Some(&filed.contribution_id), &[]).await;
         assert!(resumed.contains("is done"), "{resumed}");
         let sent = notices(&orch).await;
         assert_eq!(sent.len(), 1, "{sent:?}");
@@ -9102,7 +9259,7 @@ mod outcome_delivery {
     use crate::mcp::handlers::durable_suspend::{self, AbandonCause, Condition};
 
     /// A parked waiting call of `run` on `request`, as `wait::park` writes it.
-    async fn park(orch: &Orchestrator, request: &str, state: &str) {
+    async fn park(orch: &Orchestrator, filed: &FiledOperatorRequest, state: &str) {
         for statement in [
             "INSERT INTO sessions(id,job_id,status,backend_id,created_at,updated_at) VALUES('session','job','open','handle',1,1)",
             "INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at) VALUES('turn','session','run','job',1,'running','initial',1,1)",
@@ -9117,7 +9274,8 @@ mod outcome_delivery {
             turn_id: "turn".into(),
             tool_use_id: "tool".into(),
             condition: Condition::OperatorRequest {
-                request_id: request.into(),
+                request_id: filed.request.id.clone(),
+                contribution_id: Some(filed.contribution_id.clone()),
                 settled_attempts: vec![],
             },
             deadline: None,
@@ -9158,7 +9316,7 @@ mod outcome_delivery {
             let filed = file_for(&orch, &callback("run"), ask("ship it"), true)
                 .await
                 .unwrap();
-            park(&orch, &filed.request.id, "pending").await;
+            park(&orch, &filed, "pending").await;
             assert_eq!(abandon(&orch, cause).await, 1, "{cause:?}");
             let card = get(&orch, &filed.request.id).await.unwrap().unwrap();
             assert!(!card.requesters[0].answered_by_call, "{cause:?}");
@@ -9194,7 +9352,7 @@ mod outcome_delivery {
         let filed = file_for(&orch, &callback("run"), ask("ship it"), true)
             .await
             .unwrap();
-        park(&orch, &filed.request.id, "pending").await;
+        park(&orch, &filed, "pending").await;
         let joined = file(&orch, &callback("thread-run"), ask("ship it"))
             .await
             .unwrap();
@@ -9286,7 +9444,7 @@ mod outcome_delivery {
         let filed = file_for(&orch, &callback("run"), ask("ship it"), true)
             .await
             .unwrap();
-        park(&orch, &filed.request.id, "pending").await;
+        park(&orch, &filed, "pending").await;
         let held = durable_suspend::claim_resolver(&orch, "request-wait").unwrap();
         super::not_started::tell(
             &orch,
@@ -9309,7 +9467,7 @@ mod outcome_delivery {
         let filed = file_for(&orch, &callback("run"), ask("ship it"), true)
             .await
             .unwrap();
-        park(&orch, &filed.request.id, "pending").await;
+        park(&orch, &filed, "pending").await;
         drop(super::not_started::spawn_tell(
             orch.clone(),
             filed.request.id.clone(),
@@ -9355,7 +9513,7 @@ mod outcome_delivery {
         let filed = file_for(&orch, &callback("run"), ask("ship it"), true)
             .await
             .unwrap();
-        park(&orch, &filed.request.id, "pending").await;
+        park(&orch, &filed, "pending").await;
         let record =
             durable_suspend::pending_operator_request_waits(&orch.db.local, &filed.request.id)
                 .await
@@ -9418,7 +9576,7 @@ mod outcome_delivery {
         let filed = file_for(&orch, &callback("run"), ask("ship it"), true)
             .await
             .unwrap();
-        park(&orch, &filed.request.id, "pending").await;
+        park(&orch, &filed, "pending").await;
         durable_suspend::cancel_run_waits_for_stop(
             &orch.db.local,
             "run",
@@ -9456,7 +9614,7 @@ mod outcome_delivery {
         let filed = file_for(&orch, &callback("run"), ask("ship it"), true)
             .await
             .unwrap();
-        park(&orch, &filed.request.id, "pending").await;
+        park(&orch, &filed, "pending").await;
         accept_then_report(&orch, &consumer, &filed.request.id, async {}).await;
         assert_eq!(
             told(&orch).await,
@@ -9466,9 +9624,15 @@ mod outcome_delivery {
         // The outcome landed but the call never resumed with it.
         assert_eq!(abandon(&orch, AbandonCause::OperatorCompact).await, 1);
         // A restart re-finishing the abandonment hands back nothing more.
-        wait::hand_back(&orch, "run", &filed.request.id, &[])
-            .await
-            .unwrap();
+        wait::hand_back(
+            &orch,
+            "run",
+            &filed.request.id,
+            Some(&filed.contribution_id),
+            &[],
+        )
+        .await
+        .unwrap();
         delivery::drain_once(&orch).await.ok();
         assert_eq!(
             sorted(told(&orch).await),
@@ -9487,6 +9651,218 @@ mod outcome_delivery {
     }
 
     #[tokio::test]
+    async fn direct_withdrawal_leaves_one_passive_line_for_the_owner() {
+        let orch = fixture().await;
+        register(&orch, RequestKind::Rebuild);
+        let card = file_rebuild(&orch, "run", "no longer needed").await;
+        let input = WithdrawalInput::parse(&json!({"withdraw": true})).unwrap();
+        withdraw_with(&orch, &callback("run"), &card.id, input)
+            .await
+            .unwrap();
+
+        delivery::drain_once(&orch).await.unwrap();
+        let sent = notices(&orch).await;
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let (job, urgency, line) = &sent[0];
+        assert_eq!((job.as_str(), urgency.as_str()), ("thread-job", "passive"));
+        assert!(
+            line.contains(&card.uri) && line.contains("(which withdrew)"),
+            "{line}"
+        );
+    }
+
+    #[tokio::test]
+    async fn parent_withdrawal_notice_replays_passively_once_to_the_nonwaiting_filer() {
+        use crate::security::{
+            registry as secrets, SecretCategory, SecretId, SecretMaterial, REDACTED,
+        };
+        const SECRET: &str = "withdrawal-test-Dw94Ul18-request-secret";
+        let _guard = secrets::registry()
+            .register(
+                SecretId::new("operator-request-withdrawal-test"),
+                SecretCategory::ProviderKey,
+                "test-only withdrawal reason",
+                SecretMaterial::from_string(SECRET.into()),
+            )
+            .unwrap();
+        let orch = fixture().await;
+        register(&orch, RequestKind::Rebuild);
+        let card = file_rebuild(&orch, "run", "no longer needed").await;
+        file_rebuild(&orch, "thread-run", "keep open").await;
+        let payload = WithdrawalInput::parse(&json!({
+            "withdraw": true, "origin": "cairn://p/project/1", "reason": format!("superseded {SECRET}"),
+        })).unwrap();
+        let result = withdraw_with(&orch, &callback("thread-run"), &card.id, payload)
+            .await
+            .unwrap();
+        assert_eq!(result.request.state, RequestState::Open);
+        let read_revision = result.request.revision;
+        let old_id = &result.contribution_ids[0];
+        let old = result
+            .request
+            .requesters
+            .iter()
+            .find(|c| &c.id == old_id)
+            .unwrap();
+        assert_eq!(
+            old.withdrawal.as_ref().unwrap().reason.as_deref(),
+            Some(format!("superseded {REDACTED}").as_str())
+        );
+        let retry =
+            WithdrawalInput::parse(&json!({"withdraw":true, "origin":"cairn://p/project/1"}))
+                .unwrap();
+        assert!(
+            withdraw_with(&orch, &callback("thread-run"), &card.id, retry)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            get(&orch, &card.id).await.unwrap().unwrap().revision,
+            read_revision
+        );
+
+        delivery::drain_once(&orch).await.unwrap();
+        sql(&orch, "UPDATE request_outbox SET delivered_at=NULL WHERE json_extract(payload_json, '$.phase')='withdrawn'").await;
+        delivery::drain_once(&orch).await.unwrap();
+        let notices = notices(&orch).await;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(
+            (notices[0].0.as_str(), notices[0].1.as_str()),
+            ("job", "passive")
+        );
+        assert!(
+            notices[0].2.contains(THREAD) && notices[0].2.contains("superseded"),
+            "{notices:?}"
+        );
+        assert!(!notices[0].2.contains(SECRET), "{notices:?}");
+        assert!(told(&orch).await.is_empty());
+        let refiled = file_rebuild(&orch, "run", "no longer needed").await;
+        assert_eq!(refiled.id, card.id);
+        assert!(refiled
+            .requesters
+            .iter()
+            .any(|c| &c.id == old_id && !c.active && c.withdrawal.is_some()));
+        assert!(refiled.requesters.iter().any(|c| &c.id != old_id
+            && c.active
+            && c.origin_uri == "cairn://p/project/1"
+            && c.withdrawal.is_none()));
+    }
+
+    #[tokio::test]
+    async fn withdrawal_and_exact_handback_deliver_one_passive_notice_in_either_order() {
+        for (withdrawal_first, stopped_mid_append) in [(true, false), (false, false), (true, true)]
+        {
+            let orch = fixture().await;
+            register(&orch, RequestKind::Rebuild);
+            let filed = file_for(&orch, &callback("run"), ask("first call"), true)
+                .await
+                .unwrap();
+            let same_home = file_for(&orch, &callback("run"), ask("second call"), true)
+                .await
+                .unwrap();
+            let other = file_for(&orch, &callback("thread-run"), ask("keep open"), true)
+                .await
+                .unwrap();
+            assert_eq!(filed.request.id, same_home.request.id);
+            assert_eq!(filed.request.id, other.request.id);
+            let withdraw = || {
+                store::withdraw_selected_request(
+                    &orch.db.local,
+                    &filed.request.id,
+                    store::WithdrawalSelection {
+                        origin: filed.origin_uri.clone(),
+                        contribution_ids: vec![
+                            filed.contribution_id.clone(),
+                            same_home.contribution_id.clone(),
+                        ],
+                        attribution: cairn_common::requests::RequestWithdrawal {
+                            withdrawer_uri: THREAD.into(),
+                            withdrawer_home: None,
+                            reason: Some("obsolete".into()),
+                            at: 2,
+                        },
+                        parent: None,
+                        interrupted: None,
+                    },
+                )
+            };
+            let handback = || {
+                wait::hand_back(
+                    &orch,
+                    "run",
+                    &filed.request.id,
+                    Some(&filed.contribution_id),
+                    &[],
+                )
+            };
+
+            if stopped_mid_append {
+                park(&orch, &filed, "resolving").await;
+                // This fixture sets the state directly rather than going
+                // through the resolver's pending-to-resolving transition.
+                sql(&orch, "UPDATE jobs SET open_cairn_waits=1 WHERE id='job'").await;
+                sql(
+                    &orch,
+                    "UPDATE agent_waits SET result_stored_at=2 WHERE id='request-wait'",
+                )
+                .await;
+                withdraw().await.unwrap();
+                durable_suspend::cancel_run_waits_for_stop(
+                    &orch.db.local,
+                    "run",
+                    crate::mcp::handlers::permission::WithdrawalCause::OperatorStop,
+                )
+                .await
+                .unwrap();
+                let before = get(&orch, &filed.request.id).await.unwrap().unwrap();
+                assert!(before.requesters.iter().all(|c| c.answered_by_call));
+                // The previous host died before appending the claimed answer.
+                durable_suspend::reconcile(&orch).await;
+                assert!(orch.db.local.query_opt(
+                    "SELECT 1 FROM agent_waits WHERE id='request-wait' AND state='cancelled' AND resolved_at IS NOT NULL",
+                    (),
+                    |_| Ok(()),
+                ).await.unwrap().is_some());
+            } else if withdrawal_first {
+                withdraw().await.unwrap();
+                handback().await.unwrap();
+            } else {
+                handback().await.unwrap();
+                withdraw().await.unwrap();
+            }
+            handback().await.unwrap();
+            let card = get(&orch, &filed.request.id).await.unwrap().unwrap();
+            assert_eq!(card.state, RequestState::Open);
+            for (id, held) in [
+                (&filed.contribution_id, false),
+                (&same_home.contribution_id, true),
+                (&other.contribution_id, true),
+            ] {
+                assert_eq!(
+                    card.requesters
+                        .iter()
+                        .find(|c| &c.id == id)
+                        .unwrap()
+                        .answered_by_call,
+                    held,
+                );
+            }
+            let notices: Vec<_> = store::pending_outbox(&orch.db.local, 100)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|row| row.payload["phase"] == "withdrawn")
+                .collect();
+            assert_eq!(notices.len(), 1);
+            assert_eq!(
+                notices[0].destination.as_deref(),
+                Some(filed.wake_destination.as_str())
+            );
+            assert_eq!(notices[0].payload["withdrawal"]["reason"], "obsolete");
+        }
+    }
+
+    #[tokio::test]
     async fn a_call_that_resumed_with_its_outcome_is_not_woken_again() {
         let orch = fixture().await;
         let consumer = register(&orch, RequestKind::Rebuild);
@@ -9494,11 +9870,13 @@ mod outcome_delivery {
             .await
             .unwrap();
         accept_then_report(&orch, &consumer, &filed.request.id, async {}).await;
-        assert!(wait::trigger(&orch, &filed.request.id, &[])
-            .await
-            .contains("is done"));
+        assert!(
+            wait::trigger(&orch, &filed.request.id, Some(&filed.contribution_id), &[])
+                .await
+                .contains("is done")
+        );
         // Its wait row is resolved, so nothing later abandons it.
-        park(&orch, &filed.request.id, "resolved").await;
+        park(&orch, &filed, "resolved").await;
         assert_eq!(abandon(&orch, AbandonCause::OperatorCompact).await, 0);
         delivery::drain_once(&orch).await.ok();
         assert_eq!(
@@ -9538,9 +9916,14 @@ mod outcome_delivery {
         assert!(by_home(&first) && !by_home(&second));
 
         accept_then_report(&orch, &consumer, &waiting.request.id, async {}).await;
-        assert!(wait::trigger(&orch, &waiting.request.id, &[])
-            .await
-            .contains("is done"));
+        assert!(wait::trigger(
+            &orch,
+            &waiting.request.id,
+            Some(&waiting.contribution_id),
+            &[]
+        )
+        .await
+        .contains("is done"));
         assert_eq!(
             sorted(told(&orch).await),
             [

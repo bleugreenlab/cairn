@@ -21,17 +21,7 @@ fn file_input(
     Ok(parsed)
 }
 
-fn check_withdraw(payload: &serde_json::Value) -> Result<(), String> {
-    let object = payload
-        .as_object()
-        .ok_or("Request withdrawal requires an object")?;
-    if object.len() != 1
-        || object.get("withdraw").and_then(serde_json::Value::as_bool) != Some(true)
-    {
-        return Err("Only withdraw:true is allowed; acceptance, decisions, status and actor facts require their registered authority boundary".into());
-    }
-    Ok(())
-}
+use cairn_core::operator_requests::WithdrawalInput;
 
 pub(super) async fn dispatch(
     orch: &Orchestrator,
@@ -75,7 +65,8 @@ pub(super) async fn dispatch(
         }
         CairnResource::Request { id } => {
             use cairn_db::storage::address_numbers::{legacy_adjustment, resolve, Numbered};
-            check_withdraw(payload).map_err(|error| build_failure(index, item, error))?;
+            let input = WithdrawalInput::parse(payload)
+                .map_err(|error| build_failure(index, item, error))?;
             let resolved = resolve(&orch.db.local, Numbered::OperatorRequest, None, id)
                 .await
                 .map_err(|error| build_failure(index, item, error))?
@@ -86,16 +77,17 @@ pub(super) async fn dispatch(
                         format!("Operator request '{id}' does not exist"),
                     )
                 })?;
-            let updated = cairn_core::operator_requests::withdraw(orch, request, &resolved.id)
-                .await
-                .map_err(|error| build_failure(index, item, error))?;
+            let updated =
+                cairn_core::operator_requests::withdraw_with(orch, request, &resolved.id, input)
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?;
             let adjusted: Vec<_> = resolved
                 .legacy
-                .then(|| legacy_adjustment(&resource.to_uri(), &updated.uri))
+                .then(|| legacy_adjustment(&resource.to_uri(), &updated.request.uri))
                 .into_iter()
                 .collect();
             let (summary, data) =
-                cairn_core::operator_requests::wait::withdrawn_reply(&updated, &adjusted);
+                cairn_core::operator_requests::wait::withdrawal_reply(&updated, &adjusted);
             *applied_data = Some(data);
             summary
         }
@@ -231,15 +223,22 @@ mod tests {
 
     #[test]
     fn withdrawal_cannot_accept_or_change_actor_state() {
-        assert!(check_withdraw(&json!({"withdraw":true})).is_ok());
+        assert!(WithdrawalInput::parse(&json!({"withdraw":true})).is_ok());
+        assert!(WithdrawalInput::parse(
+            &json!({"withdraw":true,"origin":"cairn://p/cairn/12","reason":"obsolete"})
+        )
+        .is_ok());
         for payload in [
+            json!({"withdraw":true,"origin":""}),
+            json!({"withdraw":true,"origin":null}),
+            json!({"withdraw":true,"reason":" "}),
             json!({"withdraw":false}),
             json!({"accept":true}),
             json!({"withdraw":true,"status":"done"}),
             json!({"withdraw":true,"facts":{}}),
             json!({"withdraw":true,"requested_by":"another"}),
         ] {
-            assert!(check_withdraw(&payload).is_err());
+            assert!(WithdrawalInput::parse(&payload).is_err());
         }
     }
 }

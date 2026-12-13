@@ -68,7 +68,7 @@ async fn contributions(
     conn: &TrackedConnection,
     request: &str,
 ) -> DbResult<Vec<RequestContribution>> {
-    let mut rows=conn.query("SELECT id,request_id,origin_uri,run_id,principal_json,wake_destination,rationale,requirements_json,minimum_target,normalized_target_json,active,satisfied_by_attempt,created_at,owner_uri,answered_by_call FROM request_requesters WHERE request_id=?1 ORDER BY created_at,id",params![request]).await?;
+    let mut rows=conn.query("SELECT id,request_id,origin_uri,run_id,principal_json,wake_destination,rationale,requirements_json,minimum_target,normalized_target_json,active,satisfied_by_attempt,created_at,owner_uri,answered_by_call,withdrawal_json FROM request_requesters WHERE request_id=?1 ORDER BY created_at,id",params![request]).await?;
     let mut out = vec![];
     while let Some(r) = rows.next().await? {
         out.push(RequestContribution {
@@ -87,6 +87,7 @@ async fn contributions(
             created_at: r.i64(12)?,
             owner_uri: r.text(13)?,
             answered_by_call: r.i64(14)? != 0,
+            withdrawal: r.opt_text(15)?.map(|value| decode(&value)).transpose()?,
             waiting: vec![],
         });
     }
@@ -330,8 +331,7 @@ enum Told<'a> {
     /// Every active contribution of the named requests reached an outcome:
     /// done, declined, a reported attempt, a supplied slot, a settled chain.
     Settled,
-    /// These contributions were withdrawn by the filer whose home is `by`,
-    /// which needs no word of its own withdrawal.
+    /// The filers have their own withdrawal delivery. Only their owners need a line here.
     Withdrawn {
         contributions: &'a [String],
         by: &'a str,
@@ -441,45 +441,31 @@ async fn changed_many(
         .map(|c| c.owner_uri.clone())
         .collect();
     announce_thread_destinations(conn, &owners).await?;
-    let (settled, by): (Vec<(&OperatorRequest, &RequestContribution)>, Option<&str>) = match told {
+    let settled: Vec<(&OperatorRequest, &RequestContribution)> = match told {
         Told::Nobody => return Ok(()),
-        Told::Settled => (
-            requests
-                .iter()
-                .filter_map(|id| records.get(id))
-                .flat_map(|r| {
-                    r.requesters
-                        .iter()
-                        .filter(|c| c.active)
-                        .map(move |c| (r, c))
-                })
-                .collect(),
-            None,
-        ),
-        Told::Withdrawn { contributions, by } => (
-            records
-                .values()
-                .flat_map(|r| {
-                    r.requesters
-                        .iter()
-                        .filter(|c| contributions.contains(&c.id))
-                        .map(move |c| (r, c))
-                })
-                .collect(),
-            Some(by),
-        ),
-        Told::HandedBack { contributions } => (
-            records
-                .values()
-                .flat_map(|r| {
-                    r.requesters
-                        .iter()
-                        .filter(|c| contributions.contains(&c.id))
-                        .map(move |c| (r, c))
-                })
-                .collect(),
-            None,
-        ),
+        Told::Settled => requests
+            .iter()
+            .filter_map(|id| records.get(id))
+            .flat_map(|r| {
+                r.requesters
+                    .iter()
+                    .filter(|c| c.active)
+                    .map(move |c| (r, c))
+            })
+            .collect(),
+        Told::Withdrawn { contributions, .. } | Told::HandedBack { contributions } => records
+            .values()
+            .flat_map(|r| {
+                r.requesters
+                    .iter()
+                    .filter(|c| contributions.contains(&c.id))
+                    .map(move |c| (r, c))
+            })
+            .collect(),
+    };
+    let withdrawer = match told {
+        Told::Withdrawn { by, .. } => Some(by),
+        _ => None,
     };
     let lines = !matches!(told, Told::HandedBack { .. });
     let snapshot = |id: &String| {
@@ -506,10 +492,7 @@ async fn changed_many(
     }
     let mut filers: BTreeMap<String, Filer> = BTreeMap::new();
     for (r, c) in &settled {
-        if c.answered_by_call
-            || !nonblank(&c.wake_destination)
-            || by == Some(c.wake_destination.as_str())
-        {
+        if withdrawer.is_some() || c.answered_by_call || !nonblank(&c.wake_destination) {
             continue;
         }
         let filer = filers.entry(c.wake_destination.clone()).or_default();
@@ -529,6 +512,7 @@ async fn changed_many(
     for (r, c) in settled.iter().filter(|_| lines) {
         if !nonblank(&c.owner_uri)
             || c.owner_uri == c.wake_destination
+            || withdrawer == Some(c.owner_uri.as_str())
             || filers.contains_key(&c.owner_uri)
         {
             continue;
@@ -542,7 +526,7 @@ async fn changed_many(
                 json!({
                     "home":c.wake_destination,"origin_uri":c.origin_uri,"run_id":c.run_id,
                     "by_call":c.answered_by_call,
-                    "withdrew":by == Some(c.wake_destination.as_str()),
+                    "withdrew":withdrawer.is_some(),
                 })
             });
     }
@@ -815,6 +799,7 @@ async fn file_conn(
             .await?
             .ok_or_else(|| error("missing filed request"))?,
         created,
+        contribution_id: contribution,
         origin_uri: input.contribution.origin_uri.clone(),
         wake_destination: input.contribution.wake_destination.clone(),
         adjustments: Vec::new(),
@@ -853,14 +838,15 @@ pub async fn file_thread_request(
         Box::pin(async move {
             if let Some(holder) = thread_address_holder_conn(conn, &input).await? {
                 let c = &input.contribution;
-                let same_caller = holder.target == input.target
-                    && holder.requesters.iter().any(|asker| {
-                        asker.active
-                            && asker.origin_uri == c.origin_uri
-                            && asker.wake_destination == c.wake_destination
-                    });
-                if same_caller {
+                let same_caller = holder.requesters.iter().find(|asker| {
+                    holder.target == input.target
+                        && asker.active
+                        && asker.origin_uri == c.origin_uri
+                        && asker.wake_destination == c.wake_destination
+                });
+                if let Some(asker) = same_caller {
                     return Ok(FiledOperatorRequest {
+                        contribution_id: asker.id.clone(),
                         request: holder,
                         created: false,
                         origin_uri: c.origin_uri.clone(),
@@ -894,31 +880,178 @@ async fn thread_address_holder_conn(
         None => Ok(None),
     }
 }
-/// Withdraws every active contribution `origin` holds on `request`. `by` is
-/// the withdrawing run's home: any other filer of that origin whose
-/// contribution this withdraws is told, and `by` itself is not.
-pub async fn withdraw_request(
+/// A parent in the request store is checked inside the write transaction.
+/// For a routed store the caller checks its authoritative issue edge just
+/// before entering this transaction; the two stores cannot commit together.
+#[derive(Clone)]
+pub struct WithdrawalParent {
+    pub thread_id: String,
+    pub local_issue: Option<(String, i32)>,
+}
+
+#[derive(Clone)]
+pub struct WithdrawalSelection {
+    pub origin: String,
+    pub contribution_ids: Vec<String>,
+    pub attribution: RequestWithdrawal,
+    pub parent: Option<WithdrawalParent>,
+    /// A direct filer may settle the exact interrupted, unstarted attempt
+    /// that core checked under the carry gate.
+    pub interrupted: Option<InterruptedWithdrawal>,
+}
+
+#[derive(Clone)]
+pub struct InterruptedWithdrawal {
+    pub attempt: RequestAttempt,
+    pub reason: String,
+}
+
+async fn enqueue_withdrawal_notice(
+    conn: &TrackedConnection,
+    request: &OperatorRequest,
+    contribution: &RequestContribution,
+    now: i64,
+) -> DbResult<()> {
+    let withdrawal = contribution
+        .withdrawal
+        .as_ref()
+        .ok_or_else(|| error("missing withdrawal attribution"))?;
+    let actor_home = withdrawal
+        .withdrawer_home
+        .as_deref()
+        .unwrap_or(&withdrawal.withdrawer_uri);
+    if actor_home == contribution.wake_destination {
+        return Ok(());
+    }
+    enqueue(
+        conn,
+        &request.id,
+        "reference",
+        Some(&contribution.wake_destination),
+        json!({
+            "phase": "withdrawn",
+            "request_uri": request.uri,
+            "run_id": contribution.run_id,
+            "withdrawal": withdrawal,
+        }),
+        now,
+    )
+    .await
+}
+
+pub async fn withdraw_selected_request(
+    db: &LocalDb,
+    request: &str,
+    selection: WithdrawalSelection,
+) -> DbResult<OperatorRequest> {
+    let request = request.to_owned();
+    db.exclusive(move |conn| {
+        let request = request.clone();
+        let selection = selection.clone();
+        Box::pin(async move {
+            let r = get_conn(conn, &request).await?.ok_or_else(|| error("request not found"))?;
+            let interrupted = match (r.state, selection.interrupted.as_ref()) {
+                (RequestState::Open, None) => None,
+                (RequestState::Accepted | RequestState::Acting, Some(carry))
+                    if selection.parent.is_none()
+                        && selection.attribution.withdrawer_uri == selection.origin
+                        && r.current_attempt.as_deref() == Some(carry.attempt.id.as_str()) =>
+                {
+                    let actual = attempt_conn(conn, &carry.attempt.authorization_event_id).await?;
+                    if actual.as_ref() != Some(&carry.attempt) || attempt_granted_conn(conn, &carry.attempt.id).await? {
+                        return Err(error("the interrupted act changed or may have started; nothing was withdrawn"));
+                    }
+                    Some(carry)
+                }
+                _ => return Err(error("withdrawal cannot revoke an accepted or terminal act; nothing was withdrawn")),
+            };
+            let mut withdrawn: Vec<_> = r.requesters.iter().filter(|c| c.active && c.request_id == request && c.origin_uri == selection.origin).cloned().collect();
+            let actual: std::collections::BTreeSet<_> = withdrawn.iter().map(|c| &c.id).collect();
+            if actual.is_empty() || actual != selection.contribution_ids.iter().collect() {
+                return Err(error("active contributions changed; nothing was withdrawn"));
+            }
+            let mut attribution = selection.attribution;
+            if let Some(parent) = selection.parent {
+                if let Some((project, number)) = parent.local_issue {
+                    let current = crate::lineage::issue_parent_for_address_conn(conn, &project, number).await?;
+                    match current {
+                        Some((id, uri)) if id == parent.thread_id => attribution.withdrawer_uri = uri,
+                        Some((_, uri)) => return Err(error(format!("{} now answers to {uri}; nothing was withdrawn", selection.origin))),
+                        None => return Err(error(format!("{} has no parent thread; nothing was withdrawn", selection.origin))),
+                    }
+                }
+            }
+            let now = attribution.at;
+            let encoded = encode(&attribution)?;
+            for c in &mut withdrawn {
+                // Retire the deduplication key so a new filing gets a new
+                // contribution without erasing this contribution's outcome.
+                conn.execute("UPDATE request_requesters SET active=0,withdrawal_json=?2,filing_key=id WHERE id=?1",
+                    params![c.id.clone(), encoded.clone()]).await?;
+                c.withdrawal = Some(attribution.clone());
+                if !c.answered_by_call {
+                    enqueue_withdrawal_notice(conn, &r, c, now).await?;
+                }
+            }
+            if let Some(carry) = interrupted {
+                // The ordinary settlement signals and report go out after
+                // these contributions are inactive. Only the unaffected
+                // filers receive the attempt outcome.
+                let attempt = &carry.attempt;
+                let receipt = format!("carry:{}", attempt.id);
+                let report = json!({"phase": "carry", "error": carry.reason});
+                if let Some(claim) = attempt.claim_id.as_deref() {
+                    report_request_conn(conn, &attempt.id, claim, &receipt, RequestAttemptOutcome::Failed, report, true, now).await?;
+                } else {
+                    fail_unclaimed_request_conn(conn, &attempt.authorization_event_id, &attempt.acceptance, &receipt, report, now).await?;
+                }
+            } else {
+                recompute(conn, &r.cohort_id, now).await?;
+                changed(conn, &request, Told::Withdrawn {
+                    contributions: &selection.contribution_ids,
+                    by: &attribution.withdrawer_uri,
+                }, now).await?;
+            }
+            get_conn(conn, &request).await?.ok_or_else(||error("request missing"))
+        })
+    }).await
+}
+
+#[cfg(test)]
+async fn withdraw_request(
     db: &LocalDb,
     request: &str,
     origin: &str,
     by: &str,
     now: i64,
 ) -> DbResult<OperatorRequest> {
-    let request_owned = request.to_string();
-    let origin_owned = origin.to_string();
-    let by_owned = by.to_string();
-
-    db.exclusive(move |conn| { let request=request_owned.clone(); let origin=origin_owned.clone(); let by=by_owned.clone(); Box::pin(async move {let request=request.as_str(); let origin=origin.as_str();
-        let r=get_conn(conn,request).await?.ok_or_else(||error("request not found"))?;
-        if r.state!=RequestState::Open {return Err(error("withdrawal cannot revoke an accepted or terminal act"));}
-        let withdrawn: Vec<String> = r.requesters.iter().filter(|c| c.active && c.origin_uri == origin).map(|c| c.id.clone()).collect();
-        let n=conn.execute("UPDATE request_requesters SET active=0 WHERE request_id=?1 AND origin_uri=?2 AND active=1",params![request,origin]).await?;
-        if n==0 {return Err(error("no active contribution belongs to this origin"));}
-        recompute(conn,&r.cohort_id,now).await?;
-        changed(conn,request,Told::Withdrawn{contributions:&withdrawn,by:&by},now).await?;
-        get_conn(conn,request).await?.ok_or_else(||error("request missing"))
-    }) }).await
+    let r = get_request(db, request)
+        .await?
+        .ok_or_else(|| error("request not found"))?;
+    withdraw_selected_request(
+        db,
+        request,
+        WithdrawalSelection {
+            origin: origin.into(),
+            contribution_ids: r
+                .requesters
+                .into_iter()
+                .filter(|c| c.active && c.request_id == request && c.origin_uri == origin)
+                .map(|c| c.id)
+                .collect(),
+            attribution: RequestWithdrawal {
+                withdrawer_uri: origin.into(),
+                withdrawer_home: Some(by.into()),
+                reason: None,
+                at: now,
+            },
+            parent: None,
+            interrupted: None,
+        },
+    )
+    .await
 }
+
 /// Publish a facts version for an open request at `revision`. A version equal
 /// to the latest in document, unavailability, revision and schema is not
 /// written, and neither is its change event: the core decides materiality,
@@ -2073,17 +2206,19 @@ pub async fn attempt_granted(db: &LocalDb, attempt: &str) -> DbResult<bool> {
     let attempt = attempt.to_string();
     db.read(move |conn| {
         let attempt = attempt.clone();
-        Box::pin(async move {
-            Ok(text(
-                conn,
-                "SELECT id FROM request_attempts WHERE id=?1 AND granted_at IS NOT NULL",
-                params![attempt],
-            )
-            .await?
-            .is_some())
-        })
+        Box::pin(async move { attempt_granted_conn(conn, &attempt).await })
     })
     .await
+}
+
+async fn attempt_granted_conn(conn: &TrackedConnection, attempt: &str) -> DbResult<bool> {
+    Ok(text(
+        conn,
+        "SELECT id FROM request_attempts WHERE id=?1 AND granted_at IS NOT NULL",
+        params![attempt],
+    )
+    .await?
+    .is_some())
 }
 
 /// One unsettled `fenced_command` attempt accepted for an executor, as a
@@ -2574,24 +2709,41 @@ pub async fn request_gate_state(db: &LocalDb, request: &str) -> DbResult<Option<
         rows.next().await?.map(|r|Ok(RequestGateState {state:word(&r.text(0)?)?,accepted:r.i64(1)?!=0})).transpose()
     }) }).await
 }
-/// A call that held for `request`'s outcome on behalf of `home` will not carry
-/// it: it could not park, or its wait was abandoned. Its contribution goes
-/// back to being woken. If the outcome has already landed (past `baseline`,
-/// the attempts reported when the call filed), the wake is written now, since
-/// no settlement is left to write it. Serialized with settlement, so the
-/// outcome is woken exactly once whichever commits first, and a replay finds
-/// nothing left to hand back. Returns whether anything was handed back.
+/// A call that held for a contribution's outcome could not park or was
+/// abandoned. Clear only its delivery claim (old parked rows identify the
+/// filer by home). If the contribution has already been withdrawn or the
+/// request settled past the call's baseline, enqueue its notice or wake now.
+/// Settlement and handback share the flag in one transaction: either order
+/// delivers once, and replay finds nothing left to hand back.
 pub async fn hand_back_to_wake(
     db: &LocalDb,
     request: &str,
-    home: &str,
+    contribution_id: Option<&str>,
+    legacy_home: Option<&str>,
     baseline: &[String],
     now: i64,
 ) -> DbResult<bool> {
-    let (request, home, baseline) = (request.to_string(), home.to_string(), baseline.to_vec());
+    let contribution_id = contribution_id.map(str::to_owned);
+    let (request, legacy_home, baseline) = (
+        request.to_string(),
+        legacy_home.map(str::to_owned),
+        baseline.to_vec(),
+    );
     db.exclusive(move |conn| {
-        let (request, home, baseline) = (request.clone(), home.clone(), baseline.clone());
-        Box::pin(async move { hand_back_to_wake_conn(conn, &request, &home, &baseline, now).await })
+        let (request, legacy_home, baseline) =
+            (request.clone(), legacy_home.clone(), baseline.clone());
+        let contribution_id = contribution_id.clone();
+        Box::pin(async move {
+            hand_back_to_wake_conn(
+                conn,
+                &request,
+                contribution_id.as_deref(),
+                legacy_home.as_deref(),
+                &baseline,
+                now,
+            )
+            .await
+        })
     })
     .await
 }
@@ -2600,41 +2752,50 @@ pub async fn hand_back_to_wake(
 pub async fn hand_back_to_wake_conn(
     conn: &TrackedConnection,
     request: &str,
-    home: &str,
+    contribution_id: Option<&str>,
+    legacy_home: Option<&str>,
     baseline: &[String],
     now: i64,
 ) -> DbResult<bool> {
     let Some(r) = get_conn(conn, request).await? else {
         return Ok(false);
     };
-    let held: Vec<String> = r
-        .requesters
-        .iter()
-        .filter(|c| c.answered_by_call && c.wake_destination == home)
-        .map(|c| c.id.clone())
-        .collect();
-    if held.is_empty() {
-        return Ok(false);
-    }
-    for id in &held {
+    let mut handed_back = false;
+    let mut settled = Vec::new();
+    for contribution in r.requesters.iter().filter(|c| {
+        c.request_id == request
+            && c.answered_by_call
+            && contribution_id.map_or_else(
+                || legacy_home == Some(c.wake_destination.as_str()),
+                |id| c.id == id,
+            )
+    }) {
         conn.execute(
             "UPDATE request_requesters SET answered_by_call=0 WHERE id=?1",
-            params![id.clone()],
+            params![contribution.id.clone()],
         )
         .await?;
+        handed_back = true;
+        // If withdrawal committed while the call owned delivery, it left no
+        // passive notice. Write that notice in the same transaction as handback.
+        if contribution.withdrawal.is_some() {
+            enqueue_withdrawal_notice(conn, &r, contribution, now).await?;
+        } else {
+            settled.push(contribution.id.clone());
+        }
     }
-    if outcome_reached(&r, baseline) {
+    if !settled.is_empty() && outcome_reached(&r, baseline) {
         changed(
             conn,
             request,
             Told::HandedBack {
-                contributions: &held,
+                contributions: &settled,
             },
             now,
         )
         .await?;
     }
-    Ok(true)
+    Ok(handed_back)
 }
 pub async fn pending_outbox(db: &LocalDb, limit: i64) -> DbResult<Vec<RequestOutbox>> {
     db.query_all("SELECT id,request_id,kind,destination,payload_json,created_at FROM request_outbox WHERE delivered_at IS NULL ORDER BY COALESCE(last_attempt_at,0),created_at,id LIMIT ?1".to_string(),(limit.clamp(1,200),),|r|Ok(RequestOutbox {id:r.text(0)?,request_id:r.text(1)?,kind:r.text(2)?,destination:r.opt_text(3)?,payload:decode(&r.text(4)?)?,created_at:r.i64(5)?})).await
@@ -2686,33 +2847,69 @@ pub async fn fail_unclaimed_request(
     let expected_owned = expected.clone();
     let receipt_owned = receipt.to_string();
 
+    db.exclusive(move |conn| {
+        let report = report.clone();
+        let event = event_owned.clone();
+        let expected = expected_owned.clone();
+        let receipt = receipt_owned.clone();
+        Box::pin(async move {
+            fail_unclaimed_request_conn(conn, &event, &expected, &receipt, report, now).await
+        })
+    })
+    .await
+}
+
+async fn fail_unclaimed_request_conn(
+    conn: &TrackedConnection,
+    event: &str,
+    expected: &RequestAcceptance,
+    receipt: &str,
+    report: Value,
+    now: i64,
+) -> DbResult<RequestAttempt> {
     if !nonblank(receipt) {
         return Err(error("pre-dispatch refusal requires stable receipt id"));
     }
     let wire = encode(&report)?;
-    db.exclusive(move |conn| {
-        let wire=wire.clone();let report=report.clone();
-        let event=event_owned.clone(); let expected=expected_owned.clone(); let receipt=receipt_owned.clone(); Box::pin(async move {let event=event.as_str(); let expected=&expected; let receipt=receipt.as_str();
-            let existing=attempt_conn(conn,event).await?.ok_or_else(||error("acceptance missing"))?;
-            let mut rows=conn.query("SELECT attempt_id,claim_id,report_json FROM request_report_receipts WHERE id=?1",params![receipt]).await?;
-            if let Some(r)=rows.next().await? {
-                if r.text(0)?!=expected.attempt_id||!r.text(1)?.is_empty()||r.text(2)?!=wire||existing.acceptance!=*expected {return Err(error("conflicting pre-dispatch receipt"));}
-                return Ok(existing);
-            }
-            drop(rows);
-            let a=checked(conn,event,expected).await?;
-            if a.state!=RequestState::Accepted||a.claim_id.is_some() {return Err(error("claimed acceptance cannot use pre-dispatch refusal"));}
-            conn.execute("INSERT INTO request_report_receipts(id,attempt_id,claim_id,report_json,created_at) VALUES(?1,?2,'',?3,?4)",params![receipt,a.id.clone(),wire,now]).await?;
-            conn.execute("UPDATE request_attempts SET state='failed',settled=1,outcome='failed',report_json=?2,updated_at=?3 WHERE id=?1 AND state='accepted' AND claim_id IS NULL",params![a.id.clone(),encode(&report)?,now]).await?;
-            for m in &a.acceptance.request_ids {
-                conn.execute("UPDATE requests SET report_json=?2,updated_at=?3 WHERE id=?1",params![m.clone(),encode(&report)?,now]).await?;
-            }
-            reopen(conn,&a,now).await?;
-            wake_pending_chains(conn,a.acceptance.kind,now).await?;
-            changed_many(conn,&a.acceptance.request_ids,Told::Settled,now).await?;
-            attempt_conn(conn,event).await?.ok_or_else(||error("attempt missing"))
-        })
-    }).await
+    let existing = attempt_conn(conn, event)
+        .await?
+        .ok_or_else(|| error("acceptance missing"))?;
+    let mut rows = conn
+        .query(
+            "SELECT attempt_id,claim_id,report_json FROM request_report_receipts WHERE id=?1",
+            params![receipt],
+        )
+        .await?;
+    if let Some(r) = rows.next().await? {
+        if r.text(0)? != expected.attempt_id
+            || !r.text(1)?.is_empty()
+            || r.text(2)? != wire
+            || existing.acceptance != *expected
+        {
+            return Err(error("conflicting pre-dispatch receipt"));
+        }
+        return Ok(existing);
+    }
+    drop(rows);
+    let a = checked(conn, event, expected).await?;
+    if a.state != RequestState::Accepted || a.claim_id.is_some() {
+        return Err(error("claimed acceptance cannot use pre-dispatch refusal"));
+    }
+    conn.execute("INSERT INTO request_report_receipts(id,attempt_id,claim_id,report_json,created_at) VALUES(?1,?2,'',?3,?4)",params![receipt,a.id.clone(),wire,now]).await?;
+    conn.execute("UPDATE request_attempts SET state='failed',settled=1,outcome='failed',report_json=?2,updated_at=?3 WHERE id=?1 AND state='accepted' AND claim_id IS NULL",params![a.id.clone(),encode(&report)?,now]).await?;
+    for m in &a.acceptance.request_ids {
+        conn.execute(
+            "UPDATE requests SET report_json=?2,updated_at=?3 WHERE id=?1",
+            params![m.clone(), encode(&report)?, now],
+        )
+        .await?;
+    }
+    reopen(conn, &a, now).await?;
+    wake_pending_chains(conn, a.acceptance.kind, now).await?;
+    changed_many(conn, &a.acceptance.request_ids, Told::Settled, now).await?;
+    attempt_conn(conn, event)
+        .await?
+        .ok_or_else(|| error("attempt missing"))
 }
 
 /// Attempts of one kind whose consumer claim exists but whose effect is not
@@ -3561,6 +3758,7 @@ mod tests {
                 normalized_target: json!({"minimum":minimum}),
                 active: true,
                 satisfied_by_attempt: None,
+                withdrawal: None,
                 created_at: 0,
             },
         }
@@ -3930,8 +4128,23 @@ mod tests {
         assert_eq!(reopened.state, RequestState::Open);
         assert_eq!(reopened.cohort_id, next.request.cohort_id);
         assert_eq!(reopened.member_request_ids.len(), 2);
-        let fresh = envelope(&db, &old.request.id).await;
-        assert_eq!(fresh.request_ids.len(), 2);
+        let stale = envelope(&db, &old.request.id).await;
+        let withdrawn = withdraw_request(&db, &old.request.id, "a", "cairn://p/cairn/devops", 8)
+            .await
+            .unwrap();
+        assert_eq!(withdrawn.state, RequestState::Withdrawn);
+        assert_eq!(withdrawn.attempts, reopened.attempts);
+        assert_eq!(
+            withdrawn.member_request_ids,
+            std::slice::from_ref(&next.request.id)
+        );
+        assert!(withdrawn
+            .requesters
+            .iter()
+            .any(|c| c.origin_uri == "b" && c.active));
+        assert!(accept_request(&db, &stale).await.is_err());
+        let fresh = envelope(&db, &next.request.id).await;
+        assert_eq!(fresh.request_ids, [next.request.id]);
         accept_request(&db, &fresh).await.unwrap();
         assert_eq!(count(&db, "request_attempts").await, 2);
     }
@@ -4146,6 +4359,64 @@ mod tests {
         );
         assert_eq!(count(&db, "request_facts").await, 9);
         assert!(!pending_outbox(&db, 200).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn withdrawal_cannot_change_an_accepted_act_or_reuse_a_stale_selection() {
+        let db = db().await;
+        let filed = file_request(&db, &input(RequestKind::Rebuild, "a", None), 1)
+            .await
+            .unwrap();
+        let request = &filed.request.id;
+        let selection = WithdrawalSelection {
+            origin: "a".into(),
+            contribution_ids: vec![filed.contribution_id],
+            attribution: RequestWithdrawal {
+                withdrawer_uri: "a".into(),
+                withdrawer_home: None,
+                reason: None,
+                at: 5,
+            },
+            parent: None,
+            interrupted: None,
+        };
+        let mut added = input(RequestKind::Rebuild, "a", None);
+        added.contribution.rationale = "Another contribution from a".into();
+        file_request(&db, &added, 2).await.unwrap();
+        let before = count(&db, "request_outbox").await;
+        assert!(withdraw_selected_request(&db, request, selection)
+            .await
+            .is_err());
+        assert_eq!(count(&db, "request_outbox").await, before);
+        assert_eq!(
+            get_request(&db, request)
+                .await
+                .unwrap()
+                .unwrap()
+                .requesters
+                .iter()
+                .filter(|c| c.active)
+                .count(),
+            2
+        );
+
+        let a = envelope(&db, request).await;
+        let attempt = accept_request(&db, &a).await.unwrap();
+        let before = count(&db, "request_outbox").await;
+        assert!(withdraw_request(&db, request, "a", "a", 5).await.is_err());
+        assert_eq!(count(&db, "request_outbox").await, before);
+        claim_request(&db, &attempt.authorization_event_id, &a, "claim", 6)
+            .await
+            .unwrap();
+        let before = count(&db, "request_outbox").await;
+        assert!(withdraw_request(&db, request, "a", "a", 7).await.is_err());
+        assert_eq!(count(&db, "request_outbox").await, before);
+        let acting = get_request(&db, request).await.unwrap().unwrap();
+        assert_eq!(acting.state, RequestState::Acting);
+        assert!(acting
+            .requesters
+            .iter()
+            .all(|c| c.active && c.withdrawal.is_none()));
     }
 
     #[tokio::test]
@@ -5147,11 +5418,12 @@ mod tests {
             .iter()
             .find(|m| m.name() == "create_thread_requests")
             .unwrap();
-        // Accepting a request journals through today's authorization_events
-        // writer, which names the column a later migration added; it only
-        // adds that column, so it applies early.
-        let early =
-            |m: &&crate::storage::Migration| m.name().ends_with("authorization_events_slot_use");
+        // Current request transactions use columns added by these later
+        // additive migrations, so apply them before inserting the fixtures.
+        let early = |m: &&crate::storage::Migration| {
+            m.name().ends_with("authorization_events_slot_use")
+                || m.name().ends_with("request_contribution_withdrawal")
+        };
         let prior = TURSO_MIGRATIONS
             .iter()
             .filter(|m| m.version() < migration.version() || early(m))
@@ -5992,6 +6264,7 @@ mod tests {
                     || m.name() == "request_facts_unavailable"
                     || m.name().ends_with("request_chains_publication")
                     || m.name().ends_with("authorization_events_slot_use")
+                    || m.name().ends_with("request_contribution_withdrawal")
             })
             .copied()
             .collect::<Vec<_>>();

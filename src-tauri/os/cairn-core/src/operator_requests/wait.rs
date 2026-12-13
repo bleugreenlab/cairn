@@ -27,7 +27,7 @@ use cairn_common::executor_protocol::CommandStop;
 use cairn_common::protocol::CallbackRequest;
 use cairn_common::requests::{
     FencedCommandReport, FileOperatorRequest, FiledOperatorRequest, OperatorRequest,
-    RequestAttemptOutcome, RequestKind, RequestState,
+    RequestAttemptOutcome, RequestKind, RequestState, RequestWithdrawal,
 };
 use cairn_db::storage::requests as store;
 use serde_json::Value;
@@ -237,34 +237,42 @@ pub fn request_data(request: &OperatorRequest) -> Value {
     })
 }
 
-/// What a withdrawal answers with: the address and the state the request is in
-/// now, which depends on whether anyone else still waits on it. The
-/// withdrawer's contribution is already inactive, so every active requester is
-/// someone else.
-pub fn withdrawn_reply(request: &OperatorRequest, adjustments: &[Adjustment]) -> (String, Value) {
-    let others: std::collections::BTreeSet<&str> = request
+/// Report exactly the contributions affected by this mutation, even if the
+/// cohort stays open. Historical attempt reports remain on the request read.
+pub fn withdrawal_reply(
+    result: &super::WithdrawalResult,
+    adjustments: &[Adjustment],
+) -> (String, Value) {
+    let request = &result.request;
+    let affected: Vec<_> = request
         .requesters
         .iter()
-        .filter(|requester| requester.active)
-        .map(|requester| requester.origin_uri.as_str())
+        .filter(|c| result.contribution_ids.contains(&c.id))
+        .filter_map(|c| c.withdrawal.as_ref().map(|w| (c, w)))
         .collect();
-    let state = request.state.as_str();
-    let outcome = match others.len() {
-        0 => format!("no one else is waiting on it, so it is {state}"),
-        count => format!(
-            "{} {} still waiting on it, so it stays {state}",
-            others.into_iter().collect::<Vec<_>>().join(", "),
-            if count == 1 { "is" } else { "are" }
-        ),
-    };
-    let text = cairn_common::adjustment::with_summary(
-        format!(
-            "Withdrew your open contribution to {}; {outcome}.",
-            request.uri
-        ),
-        adjustments,
+    let mut data = request_data(request);
+    data["withdrawals"] = serde_json::json!(affected
+        .iter()
+        .map(|(c, w)| serde_json::json!({
+            "contributionId": c.id, "origin": c.origin_uri, "withdrawal": w,
+        }))
+        .collect::<Vec<_>>());
+    let (contribution, withdrawal) = affected
+        .first()
+        .expect("successful withdrawal records attribution");
+    let reason = withdrawal
+        .reason
+        .as_ref()
+        .map(|reason| format!(" Reason: {reason}"))
+        .unwrap_or_default();
+    let text = format!(
+        "Withdrew {}'s contribution to {} as {}. It can no longer be accepted. The request is {}.{reason}",
+        contribution.origin_uri, request.uri, withdrawal.withdrawer_uri, request.state.as_str(),
     );
-    (text, request_data(request))
+    (
+        cairn_common::adjustment::with_summary(text, adjustments),
+        data,
+    )
 }
 
 /// File a waiting request and hold the call for its outcome: the filing, its
@@ -289,13 +297,14 @@ pub async fn file_and_wait(
     let outcome = match hold_inline(
         orch,
         &filed.request.id,
+        Some(&filed.contribution_id),
         &baseline,
         INLINE_DURABLE_WAIT_BUDGET,
     )
     .await
     {
-        Ok(Some(settled)) => scrubbed_outcome(&settled),
-        Ok(None) => match park(orch, request, &filed.request, baseline.clone()).await {
+        Ok(Some(settled)) => scrubbed_outcome(&settled, Some(&filed.contribution_id)),
+        Ok(None) => match park(orch, request, &filed, baseline.clone()).await {
             Ok(marker) => marker,
             Err(why) => not_waiting(orch, &filed, &baseline, &why).await,
         },
@@ -318,26 +327,48 @@ fn settled_attempts(request: &OperatorRequest) -> Vec<String> {
 /// settled pre-effect failure reopens the request (its state is `open` again),
 /// and an inconclusive attempt leaves it `failed`, so a newly reported attempt
 /// ends the wait whatever state it left behind.
-fn reached(request: &OperatorRequest, baseline: &[String]) -> bool {
-    store::outcome_reached(request, baseline)
+fn reached(request: &OperatorRequest, contribution_id: Option<&str>, baseline: &[String]) -> bool {
+    contribution_withdrawal(request, contribution_id).is_some()
+        || store::outcome_reached(request, baseline)
+}
+
+fn contribution_withdrawal<'a>(
+    request: &'a OperatorRequest,
+    contribution_id: Option<&str>,
+) -> Option<&'a RequestWithdrawal> {
+    let contribution_id = contribution_id?;
+    request
+        .requesters
+        .iter()
+        .find(|c| c.request_id == request.id && c.id == contribution_id)?
+        .withdrawal
+        .as_ref()
 }
 
 /// The call of the run `run_id` that held for `request_id`'s outcome will not
 /// carry it: it could not park, or its parked wait was abandoned. The outcome
-/// goes back to waking the run's home, and is woken at once if it has already
-/// landed past `baseline`. Returns the request's address for the call's text.
+/// goes back to independent delivery: a passive withdrawal notice or an
+/// ordinary settlement wake. Returns the request's address for the call's text.
 pub(crate) async fn hand_back(
     orch: &Orchestrator,
     run_id: &str,
     request_id: &str,
+    contribution_id: Option<&str>,
     baseline: &[String],
 ) -> Result<Option<String>, String> {
-    let home = crate::mcp::handlers::run_context::lookup_home_uri_by_run_id(&orch.db.local, run_id)
-        .await?;
+    let legacy_home = if contribution_id.is_none() {
+        Some(
+            crate::mcp::handlers::run_context::lookup_home_uri_by_run_id(&orch.db.local, run_id)
+                .await?,
+        )
+    } else {
+        None
+    };
     store::hand_back_to_wake(
         &orch.db.local,
         request_id,
-        &home,
+        contribution_id,
+        legacy_home.as_deref(),
         baseline,
         chrono::Utc::now().timestamp(),
     )
@@ -349,12 +380,11 @@ pub(crate) async fn hand_back(
         .map(|request| request.uri))
 }
 
-/// What a parked request wait's call is told when the wait is abandoned: the
-/// request stands, and its outcome now wakes the node instead.
+/// What the parked call is told after handing back its outcome.
 pub(crate) fn abandoned_text(uri: Option<&str>, why: &str) -> String {
     let uri = uri.unwrap_or("the operator request");
     format!(
-        "{why} The request itself stands: its outcome wakes this node when it settles (at once if it already has). Read {uri} for its state; do not file it again."
+        "{why} The call no longer holds the outcome. A withdrawal is reported passively; any other outcome wakes this node when it settles (at once if it already has). Read {uri} for its state; do not file it again."
     )
 }
 
@@ -364,6 +394,7 @@ pub(crate) fn abandoned_text(uri: Option<&str>, why: &str) -> String {
 async fn outcome_of(
     db: &LocalDb,
     request_id: &str,
+    contribution_id: Option<&str>,
     baseline: &[String],
 ) -> Result<OperatorRequest, String> {
     // Subscribe before reading, so a change committed between the read and
@@ -374,7 +405,7 @@ async fn outcome_of(
             .await
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("operator request {request_id} no longer exists"))?;
-        if reached(&request, baseline) {
+        if reached(&request, contribution_id, baseline) {
             return Ok(request);
         }
         loop {
@@ -395,41 +426,94 @@ async fn outcome_of(
 async fn hold_inline(
     orch: &Orchestrator,
     request_id: &str,
+    contribution_id: Option<&str>,
     baseline: &[String],
     budget: Duration,
 ) -> Result<Option<OperatorRequest>, String> {
-    match tokio::time::timeout(budget, outcome_of(&orch.db.local, request_id, baseline)).await {
+    match tokio::time::timeout(
+        budget,
+        outcome_of(&orch.db.local, request_id, contribution_id, baseline),
+    )
+    .await
+    {
         Ok(outcome) => outcome.map(Some),
         Err(_) => Ok(None),
     }
 }
 
-/// The text a parked wait resolves with: the rendered outcome, or why it
-/// could not be read. Also what startup reconciliation re-arms a pending row
-/// with, which is why it takes only the condition's own fields.
-pub(crate) async fn trigger(orch: &Orchestrator, request_id: &str, baseline: &[String]) -> String {
-    match outcome_of(&orch.db.local, request_id, baseline).await {
-        Ok(settled) => scrubbed_outcome(&settled),
+/// The rendered outcome, or why the request could not be read.
+pub(crate) async fn trigger(
+    orch: &Orchestrator,
+    request_id: &str,
+    contribution_id: Option<&str>,
+    baseline: &[String],
+) -> String {
+    match outcome_of(&orch.db.local, request_id, contribution_id, baseline).await {
+        Ok(settled) => scrubbed_outcome(&settled, contribution_id),
         Err(error) => super::scrub_text(format!(
             "The operator request could not be read for its outcome: {error}. Read the request for its decision and report."
         )),
     }
 }
 
-/// Resolve a parked request wait once its request reaches an outcome.
+/// The same trigger serves a live park and a row re-armed at startup.
+pub(crate) async fn parked_trigger(orch: &Orchestrator, db: &LocalDb, record: &Record) -> String {
+    let Condition::OperatorRequest {
+        request_id,
+        contribution_id,
+        settled_attempts,
+    } = &record.condition
+    else {
+        unreachable!("parked request trigger requires an operator request");
+    };
+    let recovered = if contribution_id.is_none() {
+        legacy_parked_contribution(orch, db, record, request_id).await
+    } else {
+        None
+    };
+    trigger(
+        orch,
+        request_id,
+        contribution_id.as_deref().or(recovered.as_deref()),
+        settled_attempts,
+    )
+    .await
+}
+
+/// Old parks did not store an ID. Recover it only when the filing run or its
+/// home (which also covers a deduplicated filing) identifies exactly one held
+/// contribution. Never bind an old park to a later filing or guess among
+/// several calls from the same home.
+async fn legacy_parked_contribution(
+    orch: &Orchestrator,
+    wait_db: &LocalDb,
+    record: &Record,
+    request_id: &str,
+) -> Option<String> {
+    let request = store::get_request(&orch.db.local, request_id)
+        .await
+        .ok()??;
+    let home =
+        crate::mcp::handlers::run_context::lookup_home_uri_by_run_id(wait_db, &record.run_id)
+            .await
+            .ok();
+    let mut candidates = request.requesters.into_iter().filter(|c| {
+        c.answered_by_call
+            && c.request_id == request_id
+            && c.created_at <= record.created / 1000
+            && (c.run_id == record.run_id || home.as_deref() == Some(c.wake_destination.as_str()))
+    });
+    let candidate = candidates.next()?;
+    candidates.next().is_none().then_some(candidate.id)
+}
+
+/// Resolve a parked request wait once its contribution or request settles.
 pub(crate) async fn resolve_parked(
     orch: Orchestrator,
     db: std::sync::Arc<LocalDb>,
     record: Record,
 ) {
-    let Condition::OperatorRequest {
-        request_id,
-        settled_attempts,
-    } = &record.condition
-    else {
-        return;
-    };
-    let result = trigger(&orch, request_id, settled_attempts).await;
+    let result = parked_trigger(&orch, &db, &record).await;
     durable_suspend::drive_resolution(&orch, &db, &record, &result, false).await;
 }
 
@@ -441,7 +525,7 @@ pub(crate) async fn resolve_parked(
 async fn park(
     orch: &Orchestrator,
     request: &CallbackRequest,
-    filed: &OperatorRequest,
+    filed: &FiledOperatorRequest,
     baseline: Vec<String>,
 ) -> Result<String, String> {
     let (ctx, db) = crate::mcp::handlers::run_context::lookup_run_routed(&orch.db, request).await?;
@@ -470,7 +554,8 @@ async fn park(
         turn_id,
         tool_use_id,
         condition: Condition::OperatorRequest {
-            request_id: filed.id.clone(),
+            request_id: filed.request.id.clone(),
+            contribution_id: Some(filed.contribution_id.clone()),
             settled_attempts: baseline,
         },
         deadline: None,
@@ -529,7 +614,8 @@ async fn not_waiting(
     if let Err(error) = store::hand_back_to_wake(
         &orch.db.local,
         &filed.request.id,
-        &filed.wake_destination,
+        Some(&filed.contribution_id),
+        None,
         baseline,
         chrono::Utc::now().timestamp(),
     )
@@ -538,13 +624,28 @@ async fn not_waiting(
         log::warn!("{uri} could not hand its outcome back to a wake: {error}");
     }
     super::scrub_text(format!(
-        "Operator request {uri} is filed and pending, but this call could not wait for it ({why}). Its outcome wakes {} when it settles.",
+        "Operator request {uri} was filed, but this call could not wait for it ({why}). A withdrawal is reported passively; any other outcome wakes {} when it settles.",
         filed.wake_destination
     ))
 }
 
-fn scrubbed_outcome(request: &OperatorRequest) -> String {
+fn scrubbed_outcome(request: &OperatorRequest, contribution_id: Option<&str>) -> String {
+    if let Some(withdrawal) = contribution_withdrawal(request, contribution_id) {
+        return render_withdrawal(&request.uri, withdrawal);
+    }
     super::scrub_text(render_outcome(request))
+}
+
+pub(crate) fn render_withdrawal(uri: &str, withdrawal: &RequestWithdrawal) -> String {
+    let by = &withdrawal.withdrawer_uri;
+    let reason = withdrawal
+        .reason
+        .as_deref()
+        .map(|reason| format!(" Reason: {reason}"))
+        .unwrap_or_default();
+    super::scrub_text(format!(
+        "Your contribution to operator request {uri} was withdrawn by {by}. It can no longer be accepted.{reason}"
+    ))
 }
 
 /// The outcome a waiting filer resumes with, rendered from the request's typed
@@ -569,7 +670,7 @@ pub(crate) fn render_outcome(request: &OperatorRequest) -> String {
             );
         }
         RequestState::Withdrawn => {
-            return format!("Operator request {uri} was withdrawn before it ran; nothing ran.")
+            return format!("Operator request {uri} was withdrawn and can no longer be accepted.")
         }
         _ => {}
     }
@@ -1205,7 +1306,7 @@ mod tests {
     #[test]
     fn only_an_attempt_reported_after_filing_ends_the_wait() {
         let open = request(RequestKind::FencedCommand, RequestState::Open);
-        assert!(!reached(&open, &[]));
+        assert!(!reached(&open, None, &[]));
         let reopened = with_attempt(
             open,
             "earlier",
@@ -1213,11 +1314,11 @@ mod tests {
             json!({"phase":"before_claim","error":"executor gone"}),
         );
         assert!(
-            !reached(&reopened, &["earlier".into()]),
+            !reached(&reopened, None, &["earlier".into()]),
             "a joiner waits past an older failure"
         );
         assert!(
-            reached(&reopened, &[]),
+            reached(&reopened, None, &[]),
             "the filer of that attempt is answered by it"
         );
     }
@@ -1308,7 +1409,9 @@ mod tests {
                 "INSERT INTO request_cohorts(id,workspace_id,kind,state,created_at,updated_at)
                  VALUES('wait-cohort','default','rebuild','open',1,1);
                  INSERT INTO requests(id,workspace_id,kind,target_identity,cohort_id,state,created_at,updated_at)
-                 VALUES('wait-request','default','rebuild','install','wait-cohort','open',1,1);",
+                 VALUES('wait-request','default','rebuild','install','wait-cohort','open',1,1);
+                 INSERT INTO request_cohort_members(cohort_id,request_id)
+                 VALUES('wait-cohort','wait-request');",
             )
             .await
             .unwrap();
@@ -1343,7 +1446,7 @@ mod tests {
         let held = {
             let orch = orch.clone();
             cairn_common::task::spawn(async move {
-                hold_inline(&orch, "wait-request", &[], Duration::from_secs(30)).await
+                hold_inline(&orch, "wait-request", None, &[], Duration::from_secs(30)).await
             })
         };
         // The waiter subscribes before its first read, so the change may land
@@ -1360,16 +1463,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inline_wait_reads_only_its_contributions_withdrawal_on_an_open_card() {
+        let orch = seeded().await;
+        orch.db.local.execute_script(
+            "INSERT INTO request_requesters(id,request_id,origin_uri,run_id,principal_json,wake_destination,rationale,requirements_json,normalized_target_json,filing_key,active,created_at,withdrawal_json)
+             VALUES
+                 ('withdrawn','wait-request','issue-a','run-a','{\"kind\":\"agent\",\"node\":\"cairn://p/cairn/1/1/builder\"}','home-a','a','{}','{}','a',0,1,'{\"withdrawer_uri\":\"cairn://p/cairn/t-parent\",\"reason\":\"obsolete\",\"at\":2}'),
+                 ('active','wait-request','issue-b','run-b','{\"kind\":\"agent\",\"node\":\"cairn://p/cairn/2/1/builder\"}','home-b','b','{}','{}','b',1,1,NULL);",
+        ).await.unwrap();
+        let outcome = hold_inline(
+            &orch,
+            "wait-request",
+            Some("withdrawn"),
+            &[],
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap()
+        .expect("withdrawal answers without settling the card");
+        assert_eq!(outcome.state, RequestState::Open);
+        let answer = scrubbed_outcome(&outcome, Some("withdrawn"));
+        assert!(answer.contains("cairn://p/cairn/t-parent"), "{answer}");
+        assert!(answer.contains("obsolete"), "{answer}");
+        assert!(!reached(&outcome, Some("active"), &[]));
+        assert!(
+            !reached(&outcome, None, &[]),
+            "old parked rows retain card-level behavior"
+        );
+    }
+
+    #[tokio::test]
     async fn an_already_settled_request_returns_at_once_and_an_open_one_hands_off_at_the_budget() {
         let orch = seeded().await;
-        let open = hold_inline(&orch, "wait-request", &[], Duration::from_millis(50))
+        let open = hold_inline(&orch, "wait-request", None, &[], Duration::from_millis(50))
             .await
             .unwrap();
         assert!(open.is_none(), "an open request outlives a short budget");
         decline_and_deliver(&orch).await;
         let settled = tokio::time::timeout(
             Duration::from_secs(1),
-            hold_inline(&orch, "wait-request", &[], Duration::from_secs(30)),
+            hold_inline(&orch, "wait-request", None, &[], Duration::from_secs(30)),
         )
         .await
         .expect("a settled request needs no signal")

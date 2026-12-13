@@ -397,6 +397,7 @@ async fn file_child(orch: &Orchestrator, chain: &store::RequestChain) -> Result<
             normalized_target: json!({}),
             active: true,
             satisfied_by_attempt: None,
+            withdrawal: None,
             created_at: 0,
         },
     };

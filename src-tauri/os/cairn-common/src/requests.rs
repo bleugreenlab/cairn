@@ -168,7 +168,17 @@ pub struct RequestContribution {
     pub normalized_target: serde_json::Value,
     pub active: bool,
     pub satisfied_by_attempt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawal: Option<RequestWithdrawal>,
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestWithdrawal {
+    pub withdrawer_uri: String,
+    pub withdrawer_home: Option<String>,
+    pub reason: Option<String>,
+    pub at: i64,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestFacts {
@@ -1068,6 +1078,8 @@ pub struct RequestFilter {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FiledOperatorRequest {
     pub request: OperatorRequest,
+    #[serde(default)]
+    pub contribution_id: String,
     pub created: bool,
     /// The filer's origin, which tells its own contribution from those of the
     /// others already waiting on a joined request.

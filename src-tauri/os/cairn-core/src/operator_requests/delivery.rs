@@ -115,6 +115,7 @@ async fn deliver(orch: &Orchestrator, intent: &RequestOutbox) -> Result<(), Stri
             .and_then(serde_json::Value::as_str)
         {
             Some("settled") => deliver_settled(orch, intent).await,
+            Some("withdrawn") => deliver_withdrawal(orch, intent).await,
             _ => deliver_reference(orch, intent).await,
         },
         "dispatch" => {
@@ -634,6 +635,49 @@ async fn deliver_issue_notice(
             Ok(issue.issue_id)
         })
     }).await
+}
+
+async fn deliver_withdrawal(orch: &Orchestrator, intent: &RequestOutbox) -> Result<(), String> {
+    let run_id = payload_str(intent, "run_id")?;
+    let withdrawal: cairn_common::requests::RequestWithdrawal =
+        serde_json::from_value(intent.payload["withdrawal"].clone())
+            .map_err(|e| format!("Invalid withdrawal delivery: {e}"))?;
+    let uri = payload_str(intent, "request_uri")?;
+    let line = super::wait::render_withdrawal(uri, &withdrawal);
+    let db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let run = run_id.to_string();
+    let job: Option<String> = db
+        .read(move |conn| {
+            let run = run.clone();
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        "SELECT j.id FROM runs r JOIN jobs j ON j.id = r.job_id WHERE r.id = ?1",
+                        params![run],
+                    )
+                    .await?;
+                rows.next().await?.map(|row| row.text(0)).transpose()
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    // Use the filing job even when it has ended. Retrying addresses the same
+    // job and run, without arming attention or following its filing-time owner.
+    if let Some(job) = job {
+        push_to_job(
+            orch,
+            &db,
+            &job,
+            run_id,
+            &intent.id,
+            &line,
+            DeliveryUrgency::Passive,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 async fn deliver_reference(orch: &Orchestrator, intent: &RequestOutbox) -> Result<(), String> {

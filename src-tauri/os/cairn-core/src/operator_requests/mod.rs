@@ -256,6 +256,7 @@ pub(crate) struct Origin {
     /// The owning thread, or the issue when it has none: told passively, and
     /// woken when the filer is gone.
     pub(crate) owner: String,
+    acting_thread_id: Option<String>,
     pub(crate) run_id: String,
     pub(crate) principal: PrincipalRef,
 }
@@ -281,49 +282,30 @@ async fn origin(orch: &Orchestrator, request: &CallbackRequest) -> Result<Origin
         return Err("Services cannot file operator requests as a thread".into());
     }
     let job_id = agent.job_id.clone();
-    let owners = db.read(move |conn| {
+    let (uri, owner, acting_thread_id) = db.read(move |conn| {
         let job_id = job_id.clone();
         Box::pin(async move {
-            let mut rows = conn.query(
-                "WITH RECURSIVE jobs_up(id,parent_job_id,issue_id,thread_id,depth) AS (
-                    SELECT id,parent_job_id,issue_id,thread_id,0 FROM jobs WHERE id=?1
-                    UNION ALL
-                    SELECT j.id,j.parent_job_id,j.issue_id,j.thread_id,u.depth+1
-                    FROM jobs j JOIN jobs_up u ON j.id=u.parent_job_id WHERE u.depth<100
-                 ), issues_up(id,parent_issue_id,parent_thread_id,number,project_id,depth) AS (
-                    SELECT id,parent_issue_id,parent_thread_id,number,project_id,0 FROM issues
-                    WHERE id=(SELECT issue_id FROM jobs_up WHERE issue_id IS NOT NULL ORDER BY depth LIMIT 1)
-                    UNION ALL
-                    SELECT i.id,i.parent_issue_id,i.parent_thread_id,i.number,i.project_id,u.depth+1
-                    FROM issues i JOIN issues_up u ON i.id=u.parent_issue_id WHERE u.depth<100
-                 )
-                 SELECT
-                   (SELECT 'cairn://p/'||LOWER(p.key)||'/'||i.number
-                    FROM issues_up i JOIN projects p ON p.id=i.project_id ORDER BY i.depth LIMIT 1),
-                   (SELECT 'cairn://p/'||LOWER(p.key)||'/'||COALESCE(pt.name||'/','')||t.name
-                    FROM threads t JOIN projects p ON p.id=t.project_id
-                    LEFT JOIN threads pt ON pt.id=t.parent_thread_id
-                    WHERE t.id=COALESCE(
-                      (SELECT thread_id FROM jobs_up WHERE thread_id IS NOT NULL ORDER BY depth LIMIT 1),
-                      (SELECT parent_thread_id FROM issues_up WHERE parent_thread_id IS NOT NULL ORDER BY depth LIMIT 1)))",
-                (job_id.as_str(),),
-            ).await?;
-            let row = rows.next().await?.ok_or_else(|| crate::storage::DbError::Row("Request origin is unavailable".into()))?;
-            Ok((row.opt_text(0)?, row.opt_text(1)?))
+            use cairn_db::lineage;
+            if let Some(issue_id) = lineage::issue_for_job_conn(conn, &job_id).await? {
+                let uri = lineage::issue_uri_conn(conn, &issue_id).await?;
+                let owner = lineage::issue_parent_thread_conn(conn, &issue_id).await?
+                    .map_or_else(|| uri.clone(), |(_, uri)| uri);
+                return Ok((uri, owner, None));
+            }
+            let thread = lineage::owning_thread_conn(conn, &job_id).await?
+                .ok_or_else(|| crate::storage::DbError::Row("Only an authenticated issue or thread run can file an operator request".into()))?;
+            let (project, home) = lineage::home_for_thread_conn(conn, &thread.thread_id).await?
+                .ok_or_else(|| crate::storage::DbError::Row("Request thread is unavailable".into()))?;
+            let uri = cairn_uri::build_thread_uri(&project, &home);
+            Ok((uri.clone(), uri, Some(thread.thread_id)))
         })
     }).await.map_err(|error| error.to_string())?;
-    let (issue, thread): (Option<String>, Option<String>) = owners;
-    let uri = issue.clone().or_else(|| thread.clone()).ok_or_else(|| {
-        "Only an authenticated issue or thread run can file an operator request".to_string()
-    })?;
-    let owner = thread
-        .or(issue)
-        .expect("the origin above proves an owner exists");
     let (principal, _) = agent.appearance(now().saturating_mul(1000))?;
     Ok(Origin {
         uri,
         home: agent.home,
         owner,
+        acting_thread_id,
         run_id: agent.run_id,
         principal,
     })
@@ -443,7 +425,7 @@ async fn identical_open_filing(
     rationale: &str,
     filing: &Value,
     waiting: &[String],
-) -> Result<Option<String>, String> {
+) -> Result<Option<(String, String)>, String> {
     let mut offset = 0;
     loop {
         let cards = store::list_requests(
@@ -477,7 +459,7 @@ async fn identical_open_filing(
                     // This read is the linearization point of an unchanged
                     // redelivery. A concurrent acceptance cannot gain any new
                     // obligation from it, and no later write reopens the act.
-                    return Ok(Some(contribution.request_id));
+                    return Ok(Some((contribution.request_id, contribution.id)));
                 }
             }
         }
@@ -558,6 +540,7 @@ async fn file_inner(
         owner: owner_uri,
         run_id,
         principal,
+        ..
     } = origin(orch, request).await?;
     if input.rationale.trim().is_empty() || input.rationale.len() > 65_536 {
         return Err(
@@ -586,6 +569,7 @@ async fn file_inner(
             if let Some(id) = secret_slot::already_filled(orch, &slot).await? {
                 return Ok(FiledOperatorRequest {
                     request: require_request(orch, &id).await?,
+                    contribution_id: String::new(),
                     created: false,
                     origin_uri,
                     wake_destination,
@@ -632,8 +616,8 @@ async fn file_inner(
         None => json!({"target":target_text,"requirements":explicit_requirements}),
     };
     let rationale = scrub_text(input.rationale);
-    if input.kind == RequestKind::Rebuild {
-        if let Some(id) = identical_open_filing(
+    if input.kind == RequestKind::Rebuild && !answered_by_call {
+        if let Some((id, contribution_id)) = identical_open_filing(
             orch,
             input.kind,
             &origin_uri,
@@ -647,6 +631,7 @@ async fn file_inner(
         {
             return Ok(FiledOperatorRequest {
                 request: require_request(orch, &id).await?,
+                contribution_id,
                 created: false,
                 origin_uri,
                 wake_destination,
@@ -770,6 +755,7 @@ async fn file_inner(
         normalized_target: normalized,
         active: true,
         satisfied_by_attempt: None,
+        withdrawal: None,
         created_at: 0,
     };
     let mut filed = store::file_request(
@@ -793,37 +779,241 @@ async fn file_inner(
     Ok(filed)
 }
 
-pub async fn withdraw(
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WithdrawalInput {
+    withdraw: bool,
+    origin: Option<String>,
+    reason: Option<String>,
+}
+
+impl WithdrawalInput {
+    pub fn parse(payload: &Value) -> Result<Self, String> {
+        let input: Self = serde_json::from_value(payload.clone()).map_err(|e| {
+            format!("Withdrawal accepts only withdraw:true and optional origin and reason: {e}")
+        })?;
+        if !input.withdraw {
+            return Err("Withdrawal requires withdraw:true".into());
+        }
+        for (key, value) in [("origin", &input.origin), ("reason", &input.reason)] {
+            if payload.get(key).is_some()
+                && value.as_ref().is_none_or(|value| value.trim().is_empty())
+            {
+                return Err(format!("Withdrawal {key} must be a nonblank string"));
+            }
+        }
+        Ok(input)
+    }
+}
+
+pub struct WithdrawalResult {
+    pub request: OperatorRequest,
+    pub contribution_ids: Vec<String>,
+}
+
+async fn issue_parent(
+    db: &crate::storage::LocalDb,
+    project: &str,
+    number: i32,
+) -> Result<Option<(String, String)>, String> {
+    let project = project.to_owned();
+    db.read(move |conn| {
+        let project = project.clone();
+        Box::pin(async move {
+            cairn_db::lineage::issue_parent_for_address_conn(conn, &project, number).await
+        })
+    })
+    .await
+    .map_err(|error| {
+        format!("Could not read current issue lineage: {error}; nothing was withdrawn")
+    })
+}
+
+pub async fn withdraw_with(
     orch: &Orchestrator,
     request: &CallbackRequest,
     id: &str,
-) -> Result<OperatorRequest, String> {
-    let origin = origin(orch, request).await?;
+    input: WithdrawalInput,
+) -> Result<WithdrawalResult, String> {
+    let actor = withdrawal_actor(orch, request).await?;
+    withdraw_as(orch, actor, id, input).await
+}
+
+async fn withdrawal_actor(
+    orch: &Orchestrator,
+    request: &CallbackRequest,
+) -> Result<Origin, String> {
+    origin(orch, request)
+        .await
+        .map_err(|error| format!("{error}; nothing was withdrawn"))
+}
+
+async fn withdraw_as(
+    orch: &Orchestrator,
+    actor: Origin,
+    id: &str,
+    input: WithdrawalInput,
+) -> Result<WithdrawalResult, String> {
+    use std::collections::BTreeMap;
+
     let current = require_request(orch, id).await?;
-    if current.state != RequestState::Open {
-        // An acceptance a restart interrupted, still waiting for its machine,
-        // has had no effect: the filer may withdraw it. It settles with
-        // nothing run, and the withdrawal then applies to the open request.
-        let _gate = orch.operator_requests.carry_gate().lock().await;
+    let mut active = BTreeMap::<String, Vec<String>>::new();
+    for c in current
+        .requesters
+        .iter()
+        .filter(|c| c.active && c.request_id == id)
+    {
+        active
+            .entry(c.origin_uri.clone())
+            .or_default()
+            .push(c.id.clone());
+    }
+    // Prefer direct ownership without reading unrelated lineage. The selected
+    // origin and exact contribution set are pinned across the carry gate.
+    let direct = active.contains_key(&actor.uri)
+        && input
+            .origin
+            .as_ref()
+            .is_none_or(|selected| selected == &actor.uri);
+    let mut parent = None;
+    let mut withdrawer_uri = actor.uri.clone();
+    let selected = if direct {
+        actor.uri.clone()
+    } else {
+        if current.state != RequestState::Open {
+            return Err("A parent thread can withdraw contributions only while the request is open; nothing was withdrawn".into());
+        }
+        let mut eligible = BTreeMap::new();
+        let mut standing = Vec::new();
+        for candidate in active.keys() {
+            let mut who = candidate.clone();
+            if let Some(CairnResource::Issue { project, number }) =
+                parse_uri(candidate).filter(|resource| resource.to_uri() == *candidate)
+            {
+                let db = orch.db.for_project(&project).await;
+                if let Some((thread_id, thread_uri)) = issue_parent(&db, &project, number).await? {
+                    who = format!("{candidate} or its current parent {thread_uri}");
+                    if actor.acting_thread_id.as_ref() == Some(&thread_id)
+                        && input
+                            .origin
+                            .as_ref()
+                            .is_none_or(|selected| selected == candidate)
+                    {
+                        eligible.insert(candidate.clone(), (db, project, number, thread_id));
+                    }
+                }
+            }
+            standing.push(who);
+        }
+        if eligible.len() > 1 {
+            return Err(format!(
+                "More than one child origin can be withdrawn: {}. Name one with origin; nothing was withdrawn",
+                eligible.keys().cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        let Some((selected, (db, project, number, thread_id))) = eligible.pop_first() else {
+            if standing.is_empty() {
+                standing.extend(active.keys().cloned());
+            }
+            return Err(format!(
+                "No eligible open contribution for this caller. Filing origins and their eligible parents when known: {}; nothing was withdrawn",
+                if standing.is_empty() { "none active on this card".into() } else { standing.join(", ") }
+            ));
+        };
+        let local_issue = if Arc::ptr_eq(&db, &orch.db.local) {
+            Some((project, number))
+        } else {
+            // Requests are install-local. Re-read the authoritative routed
+            // edge immediately before mutation; it cannot share our commit.
+            match issue_parent(&db, &project, number).await? {
+                Some((current, uri)) if thread_id == current => withdrawer_uri = uri,
+                Some((_, uri)) => {
+                    return Err(format!(
+                        "{selected} now answers to {uri}; nothing was withdrawn"
+                    ))
+                }
+                None => {
+                    return Err(format!(
+                        "{selected} has no current parent thread; nothing was withdrawn"
+                    ))
+                }
+            }
+            None
+        };
+        parent = Some(store::WithdrawalParent {
+            thread_id,
+            local_issue,
+        });
+        selected
+    };
+    let contribution_ids = active
+        .remove(&selected)
+        .expect("selection came from active contributions");
+    let gate = orch.operator_requests.carry_gate();
+    let mut interrupted = None;
+    let _gate = if direct && current.state != RequestState::Open {
+        let guard = gate.lock().await;
         let current = require_request(orch, id).await?;
         if let Some(waiting) = carry::waiting(orch, &current).await {
             let attempt = current
                 .attempts
-                .iter()
+                .into_iter()
                 .find(|attempt| current.current_attempt.as_deref() == Some(attempt.id.as_str()))
                 .ok_or("the request has no current attempt")?;
-            carry::settle_unstarted(
-                orch,
+            interrupted = Some(store::InterruptedWithdrawal {
                 attempt,
-                format!("withdrawn by its filer while it was {waiting}; nothing ran"),
-            )
-            .await?;
+                reason: scrub_text(format!(
+                    "withdrawn by its filer while it was {waiting}; nothing ran"
+                )),
+            });
         }
+        Some(guard)
+    } else {
+        None
+    };
+    let interrupted_id = interrupted.as_ref().map(|carry| carry.attempt.id.clone());
+    let withdrawn = store::withdraw_selected_request(
+        &orch.db.local,
+        id,
+        store::WithdrawalSelection {
+            origin: selected,
+            contribution_ids: contribution_ids.clone(),
+            attribution: RequestWithdrawal {
+                withdrawer_home: (actor.home != actor.uri).then_some(actor.home),
+                withdrawer_uri,
+                reason: input.reason.map(scrub_text),
+                at: now(),
+            },
+            parent,
+            interrupted,
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    if let Some(attempt_id) = interrupted_id {
+        orch.fleet.finish_operator_act(&attempt_id);
     }
-    store::withdraw_request(&orch.db.local, id, &origin.uri, &origin.home, now())
-        .await
-        .map_err(|error| error.to_string())?;
-    require_request(orch, id).await
+    delivery::kick();
+    Ok(WithdrawalResult {
+        request: withdrawn,
+        contribution_ids,
+    })
+}
+
+/// Roll back a filing of this caller's own origin. Automatic cleanup does not
+/// select a delegated issue even if the caller could withdraw it explicitly.
+pub(crate) async fn withdraw(
+    orch: &Orchestrator,
+    request: &CallbackRequest,
+    id: &str,
+) -> Result<OperatorRequest, String> {
+    let actor = withdrawal_actor(orch, request).await?;
+    let input = WithdrawalInput {
+        withdraw: true,
+        origin: Some(actor.uri.clone()),
+        reason: None,
+    };
+    Ok(withdraw_as(orch, actor, id, input).await?.request)
 }
 
 /// The facts standing now for an open request, and the facts version a card

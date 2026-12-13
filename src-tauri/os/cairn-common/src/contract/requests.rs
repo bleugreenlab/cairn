@@ -64,9 +64,12 @@ pub(crate) const REQUEST_CONTRACT: ResourceContract = ResourceContract {
     mutations: &[MutationSpec {
         mode: ChangeMode::Patch,
         required: &[KeySpec::new("withdraw", KeyType::Bool, "must be true")],
-        optional: &[],
+        optional: &[
+            KeySpec::new("origin", KeyType::Str, "canonical filing origin; defaults to your own contribution or your sole eligible child issue"),
+            KeySpec::new("reason", KeyType::Str, "nonblank reason relayed to the withdrawn filer"),
+        ],
         authority: Authority::Anyone,
-        label: "withdraw your open request contribution",
+        label: "withdraw an open contribution of your origin or a child issue currently routed to your thread",
         example: r#"write({changes:[{target:"cairn://requests/12",mode:"patch",payload:{withdraw:true}}]})"#,
     }],
 };

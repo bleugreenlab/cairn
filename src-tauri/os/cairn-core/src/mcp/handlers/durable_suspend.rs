@@ -142,6 +142,9 @@ pub enum Condition {
     /// row, so a restart re-arms it like a `waitFor`.
     OperatorRequest {
         request_id: String,
+        /// Absent on waits parked before filing returned the contribution id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        contribution_id: Option<String>,
         /// Attempts that had already reported when the call filed, so a
         /// joined request's earlier failure does not answer this wait.
         #[serde(default)]
@@ -2131,25 +2134,29 @@ async fn finish_abandonment(
     call: &SuspendedCall,
     cause: AbandonCause,
 ) -> Result<(), String> {
-    // A request wait's call will never carry the outcome now, so the outcome
-    // goes back to waking the node, before the call is told it does. Under
-    // every cause alike: no detached row carries a request's outcome later.
-    let request = match &call.condition {
-        Some(Condition::OperatorRequest {
-            request_id,
-            settled_attempts,
-        }) => Some(
-            crate::operator_requests::wait::hand_back(
+    // If the request result already reached the transcript, there is nothing
+    // to hand back. Otherwise this abandonment owns delivery; transfer it
+    // before answering the abandoned call.
+    if let Some(Condition::OperatorRequest {
+        request_id,
+        contribution_id,
+        settled_attempts,
+    }) = &call.condition
+    {
+        if !result_already_delivered(db, &call.run_id, &call.tool_use_id).await? {
+            let request = crate::operator_requests::wait::hand_back(
                 orch,
                 &call.run_id,
                 request_id,
+                contribution_id.as_deref(),
                 settled_attempts,
             )
-            .await?,
-        ),
-        _ => None,
-    };
-    deliver_abandonment(orch, db, call, cause, request).await;
+            .await?;
+            deliver_abandonment(orch, db, call, cause, Some(request)).await;
+        }
+    } else {
+        deliver_abandonment(orch, db, call, cause, None).await;
+    }
     let cancelled = cancel_abandoned(db, &call.id, cause).await;
     if matches!(
         call.condition,
@@ -2240,7 +2247,12 @@ async fn mark_abandoned(db: &LocalDb, id: &str, cause: AbandonCause) -> Result<b
             let now = chrono::Utc::now().timestamp_millis();
             let marked = c
                 .execute(
-                    "UPDATE agent_waits SET state='resolving',resolution_json=?2,resolving_at=COALESCE(resolving_at,?3) WHERE id=?1 AND state IN ('pending','resolving') AND successor_turn_id IS NULL",
+                    "UPDATE agent_waits SET state='resolving',resolution_json=?2,resolving_at=COALESCE(resolving_at,?3) WHERE id=?1 AND state IN ('pending','resolving') AND successor_turn_id IS NULL AND (
+                        kind IS NOT 'operator_request' OR result_stored_at IS NULL OR EXISTS (
+                            SELECT 1 FROM events WHERE events.run_id=agent_waits.run_id AND event_type='tool_result'
+                              AND json_extract(data,'$.toolUseId')=agent_waits.tool_use_id
+                        )
+                    )",
                     params![id.clone(), result, now],
                 )
                 .await?;
@@ -2481,7 +2493,7 @@ pub async fn cancel_run_waits_conn(
 ) -> DbResult<()> {
     let mut rows = c
         .query(
-            "SELECT id,job_id,condition_json,state,kind FROM agent_waits WHERE run_id=?1 AND state IN ('pending','resolving')",
+            "SELECT id,job_id,condition_json,state,kind,result_stored_at FROM agent_waits WHERE run_id=?1 AND state IN ('pending','resolving')",
             params![run_id],
         )
         .await?;
@@ -2497,8 +2509,11 @@ pub async fn cancel_run_waits_conn(
             }
             Ok(Condition::OperatorRequest {
                 request_id,
+                contribution_id,
                 settled_attempts,
-            }) => requests.push((job_id, request_id, settled_attempts)),
+            }) if row.opt_i64(5)?.is_none() => {
+                requests.push((job_id, request_id, contribution_id, settled_attempts));
+            }
             _ => {}
         }
     }
@@ -2510,20 +2525,30 @@ pub async fn cancel_run_waits_conn(
     // A cancelled request wait's call will never carry the outcome, so it goes
     // back to waking the node, in the same write that ends the call. Requests
     // are install-local and live in this same database.
-    for (job_id, request_id, settled_attempts) in &requests {
-        if let Some(home) = crate::jobs::queries::home_uri_for_job_conn(c, job_id).await? {
-            cairn_db::storage::requests::hand_back_to_wake_conn(
-                c,
-                request_id,
-                &home,
-                settled_attempts,
-                now / 1000,
-            )
-            .await?;
-        }
+    for (job_id, request_id, contribution_id, settled_attempts) in &requests {
+        let legacy_home = if contribution_id.is_none() {
+            crate::jobs::queries::home_uri_for_job_conn(c, job_id).await?
+        } else {
+            None
+        };
+        cairn_db::storage::requests::hand_back_to_wake_conn(
+            c,
+            request_id,
+            contribution_id.as_deref(),
+            legacy_home.as_deref(),
+            settled_attempts,
+            now / 1000,
+        )
+        .await?;
     }
     c.execute(
-        "UPDATE agent_waits SET state='cancelled', resolved_at=?2 WHERE run_id=?1 AND state IN ('pending','resolving')",
+        "UPDATE agent_waits SET state='cancelled',
+         resolved_at=CASE
+             WHEN kind='operator_request' AND result_stored_at IS NOT NULL AND NOT EXISTS (
+                 SELECT 1 FROM events WHERE events.run_id=agent_waits.run_id AND event_type='tool_result'
+                   AND json_extract(data,'$.toolUseId')=agent_waits.tool_use_id
+             ) THEN NULL ELSE ?2 END
+         WHERE run_id=?1 AND state IN ('pending','resolving')",
         params![run_id, now],
     )
     .await?;
@@ -2640,6 +2665,9 @@ async fn resolve_inner(
         return Ok(());
     }
     let result = stored_result.as_deref().unwrap_or(result);
+    if matches!(r.condition, Condition::OperatorRequest { .. }) && is_abandonment(Some(result)) {
+        return Ok(());
+    }
     // The stored flag belongs to the stored text: a replay answers as the
     // resolver that recorded them would have.
     let is_error = match stored_result {
@@ -3508,15 +3536,27 @@ async fn claim_continuation(db: &LocalDb, id: &str, successor: &str) -> Result<b
 /// unclaimed slot and appends behind the first — which is what a
 /// read-then-append-then-mark resolver did, defeating the marker entirely.
 async fn claim_result_delivery(db: &LocalDb, id: &str) -> Result<bool, String> {
+    claim_result_delivery_inner(db, id, false).await
+}
+
+async fn claim_result_delivery_inner(
+    db: &LocalDb,
+    id: &str,
+    operator_request_outcome: bool,
+) -> Result<bool, String> {
     let id = id.to_string();
     let now = chrono::Utc::now().timestamp_millis();
+    let [superseded, compacted] = AbandonCause::ALL.map(abandoned_result);
     db.write(|c| {
-        let id = id.clone();
+        let (id, superseded, compacted) = (id.clone(), superseded.clone(), compacted.clone());
         Box::pin(async move {
+            // For a request, handing delivery back enqueues an independent
+            // notice. Do not also append the call result if handback won.
             let claimed = c
                 .execute(
-                    "UPDATE agent_waits SET result_stored_at=?2 WHERE id=?1 AND result_stored_at IS NULL",
-                    params![id, now],
+                    "UPDATE agent_waits SET result_stored_at=?2 WHERE id=?1 AND result_stored_at IS NULL
+                     AND (?3=0 OR (state='resolving' AND resolution_json NOT IN (?4,?5)))",
+                    params![id, now, i64::from(operator_request_outcome), superseded, compacted],
                 )
                 .await?;
             Ok(claimed > 0)
@@ -3688,10 +3728,69 @@ async fn store_result_once<'a>(
     r: &Record,
     answer: impl Into<Answer<'a>>,
 ) -> Result<(), String> {
-    if !claim_result_delivery(db, &r.id).await? {
+    if !claim_result_delivery_inner(
+        db,
+        &r.id,
+        matches!(r.condition, Condition::OperatorRequest { .. }),
+    )
+    .await?
+    {
         return Ok(());
     }
-    append_claimed_result(orch, db, r, answer).await
+    let appended = append_claimed_result(orch, db, r, answer).await;
+    if matches!(r.condition, Condition::OperatorRequest { .. }) {
+        finish_stopped_request_delivery(orch, db, r, appended.is_ok()).await?;
+    }
+    appended
+}
+
+/// A Stop cancels resumption immediately but lets an already claimed append
+/// finish. Its cancelled row has no settle time until that append either
+/// answers the transcript or hands the contribution back. Startup uses the
+/// transcript, not the claim, if the host died mid-append.
+async fn finish_stopped_request_delivery(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    record: &Record,
+    appended: bool,
+) -> Result<(), String> {
+    let Condition::OperatorRequest {
+        request_id,
+        contribution_id,
+        settled_attempts,
+    } = &record.condition
+    else {
+        return Ok(());
+    };
+    let pending = db
+        .query_opt(
+            "SELECT 1 FROM agent_waits WHERE id=?1 AND state='cancelled' AND resolved_at IS NULL",
+            params![record.id.as_str()],
+            |_| Ok(()),
+        )
+        .await
+        .map_err(|error| error.to_string())?
+        .is_some();
+    if !pending {
+        return Ok(());
+    }
+    if !appended && !result_already_delivered(db, &record.run_id, &record.tool_use_id).await? {
+        crate::operator_requests::wait::hand_back(
+            orch,
+            &record.run_id,
+            request_id,
+            contribution_id.as_deref(),
+            settled_attempts,
+        )
+        .await?;
+    }
+    db.execute(
+        "UPDATE agent_waits SET resolved_at=?2 WHERE id=?1 AND state='cancelled' AND resolved_at IS NULL",
+        params![record.id.as_str(), chrono::Utc::now().timestamp_millis()],
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 /// A suspended call's answer: the text its tool result carries, and whether
@@ -3808,22 +3907,25 @@ pub(crate) async fn resolve_with_hand_back(
 ) -> Result<bool, String> {
     let Condition::OperatorRequest {
         request_id,
+        contribution_id,
         settled_attempts,
     } = &record.condition
     else {
         return Err("only an operator-request wait hands an outcome back".into());
     };
-    let (id, request_id, settled, home, result) = (
+    let (id, request_id, contribution_id, settled, home, result) = (
         record.id.clone(),
         request_id.clone(),
+        contribution_id.clone(),
         settled_attempts.clone(),
         home.to_string(),
         result.to_string(),
     );
     db.exclusive(move |c| {
-        let (id, request_id, settled, home, result) = (
+        let (id, request_id, contribution_id, settled, home, result) = (
             id.clone(),
             request_id.clone(),
+            contribution_id.clone(),
             settled.clone(),
             home.clone(),
             result.clone(),
@@ -3837,7 +3939,8 @@ pub(crate) async fn resolve_with_hand_back(
             cairn_db::storage::requests::hand_back_to_wake_conn(
                 c,
                 &request_id,
-                &home,
+                contribution_id.as_deref(),
+                Some(&home),
                 &settled,
                 now / 1000,
             )
@@ -4076,6 +4179,30 @@ async fn settle_if_unresumable(orch: &Orchestrator, db: &LocalDb, record: &Recor
 pub(crate) async fn reconcile(orch: &Orchestrator) {
     for db in orch.db.all_dbs().await {
         deliver_stranded_resolutions(orch, &db).await;
+        match db
+            .query_all(
+                "SELECT id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,deadline_ms,created_at
+                 FROM agent_waits WHERE state IN ('resolved', 'cancelled') AND state='cancelled'
+                 AND resolved_at IS NULL AND kind='operator_request'",
+                (),
+                record_from_row,
+            )
+            .await
+        {
+            Ok(stopped) => {
+                for record in stopped {
+                    if let Err(error) =
+                        finish_stopped_request_delivery(orch, &db, &record, false).await
+                    {
+                        log::warn!(
+                            "could not finish stopped request wait {}: {error}",
+                            record.id
+                        );
+                    }
+                }
+            }
+            Err(error) => log::warn!("could not load stopped request waits: {error}"),
+        }
         let records = db.read(|conn| Box::pin(async move {
             let mut rows = conn.query(
                 "SELECT id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,deadline_ms,created_at,state,resolution_json,hold FROM agent_waits WHERE state IN ('pending','resolving')",
@@ -4569,10 +4696,9 @@ async fn resolution_after_restart(
                 Err(error) => serde_json::json!({"outcome":"error","error":error}).to_string(),
             }
         }
-        Condition::OperatorRequest {
-            request_id,
-            settled_attempts,
-        } => crate::operator_requests::wait::trigger(orch, request_id, settled_attempts).await,
+        Condition::OperatorRequest { .. } => {
+            crate::operator_requests::wait::parked_trigger(orch, db, record).await
+        }
         Condition::ArtifactGate { .. } => crate::execution::gates::resume_gate::trigger(db, record)
             .await
             .unwrap_or_else(|settled| settled),
@@ -4614,6 +4740,7 @@ mod activity_tests {
         };
         let person = Condition::OperatorRequest {
             request_id: "request".into(),
+            contribution_id: None,
             settled_attempts: Vec::new(),
         };
         assert!(store(person.clone()).await);
@@ -6991,6 +7118,7 @@ mod tests {
             run_batch_condition(false, None),
             Condition::OperatorRequest {
                 request_id: "request-1".into(),
+                contribution_id: None,
                 settled_attempts: vec![],
             },
             Condition::ArtifactGate {
@@ -9015,15 +9143,14 @@ mod tests {
         assert_eq!(tool_result_count(&orch).await, 1);
         assert_eq!(wait_state(&orch).await, "resolved");
     }
-    /// A parked waiting filing resumes once with its request's rendered
-    /// outcome, signalled by the request outbox. Redelivering the same intent
-    /// (its acknowledgement lost) and re-arming the row as a restart would
-    /// answers nothing twice.
+    /// The withdrawal committed before restart, and the card is still open
+    /// for the other filer. Neither fact requires a fresh change signal.
     #[tokio::test]
-    async fn an_operator_request_wait_resumes_once_across_a_redelivered_signal() {
+    async fn a_restarted_operator_request_wait_answers_its_withdrawal_once() {
         let (orch, mut record, _) = durable_env().await;
         record.condition = Condition::OperatorRequest {
             request_id: "request-wait".into(),
+            contribution_id: Some("withdrawn".into()),
             settled_attempts: vec![],
         };
         record.deadline = None;
@@ -9033,39 +9160,50 @@ mod tests {
                 "INSERT INTO request_cohorts(id,workspace_id,kind,state,created_at,updated_at)
                  VALUES('cohort-wait','default','rebuild','open',1,1);
                  INSERT INTO requests(id,workspace_id,kind,target_identity,cohort_id,state,created_at,updated_at)
-                 VALUES('request-wait','default','rebuild','install','cohort-wait','open',1,1);",
+                 VALUES('request-wait','default','rebuild','install','cohort-wait','open',1,1);
+                 INSERT INTO request_cohort_members(cohort_id,request_id)
+                 VALUES('cohort-wait','request-wait');",
             )
             .await
             .unwrap();
         insert(&orch.db.local, &record).await.unwrap();
         register_warm(&orch);
-        let parked = cairn_common::task::spawn(crate::operator_requests::wait::resolve_parked(
-            orch.clone(),
-            orch.db.local.clone(),
-            record.clone(),
-        ));
-        tokio::task::yield_now().await;
-        assert_eq!(
-            wait_state(&orch).await,
-            "pending",
-            "an open request holds the park"
-        );
+        assert_eq!(wait_state(&orch).await, "pending");
         orch.db
             .local
             .execute_script(
-                "UPDATE requests SET state='declined',report_json='{\"decision\":\"declined\",\"reason\":\"not on a Friday\"}' WHERE id='request-wait';
+                "INSERT INTO request_requesters(id,request_id,origin_uri,run_id,principal_json,wake_destination,rationale,requirements_json,normalized_target_json,filing_key,active,created_at,answered_by_call,withdrawal_json)
+                 VALUES
+                     ('withdrawn','request-wait','issue-a','run-1','{\"kind\":\"agent\",\"node\":\"cairn://p/cairn/1/1/builder\"}','home-a','a','{}','{}','a',0,1,1,'{\"withdrawer_uri\":\"cairn://p/cairn/t-parent\",\"reason\":\"obsolete\",\"at\":2}'),
+                     ('active','request-wait','issue-b','run-b','{\"kind\":\"agent\",\"node\":\"cairn://p/cairn/2/1/builder\"}','home-b','b','{}','{}','b',1,1,1,NULL);
                  INSERT INTO request_outbox(id,request_id,kind,payload_json,created_at)
                  VALUES('changed-wait','request-wait','changed','{}',1);",
             )
             .await
             .unwrap();
-        crate::operator_requests::delivery::drain_once(&orch)
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), parked)
-            .await
-            .expect("the delivered change resolves the park")
-            .unwrap();
+        let legacy = Record {
+            condition: serde_json::from_value(serde_json::json!({
+                "kind": "operator_request",
+                "request_id": "request-wait",
+            }))
+            .unwrap(),
+            ..record.clone()
+        };
+        let answer = tokio::time::timeout(
+            Duration::from_secs(1),
+            crate::operator_requests::wait::parked_trigger(&orch, &orch.db.local, &legacy),
+        )
+        .await
+        .expect("legacy park recovers the only held contribution from this run");
+        assert!(answer.contains("obsolete"), "{answer}");
+
+        reconcile(&orch).await;
+        for _ in 0..200 {
+            if wait_state(&orch).await == "resolved" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert_eq!(wait_state(&orch).await, "resolved");
 
         orch.db
@@ -9102,7 +9240,8 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(answer.contains("not on a Friday"), "{answer}");
+        assert!(answer.contains("cairn://p/cairn/t-parent"), "{answer}");
+        assert!(answer.contains("obsolete"), "{answer}");
     }
 
     /// A host that died right after a not-started notice's combined write
@@ -9115,6 +9254,7 @@ mod tests {
         let (orch, mut record, _) = durable_env().await;
         record.condition = Condition::OperatorRequest {
             request_id: "request-wait".into(),
+            contribution_id: None,
             settled_attempts: vec![],
         };
         record.deadline = None;

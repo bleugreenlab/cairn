@@ -505,6 +505,109 @@ pub async fn home_for_thread_conn(
     )))
 }
 
+/// The issue a job acts as, including tasks nested under the issue's node.
+pub async fn issue_for_job_conn(
+    conn: &crate::storage::TrackedConnection,
+    job_id: &str,
+) -> Result<Option<String>, DbError> {
+    let mut current = job_id.to_string();
+    for _ in 0..MAX_TASK_DEPTH {
+        let mut rows = conn
+            .query(
+                "SELECT issue_id, parent_job_id FROM jobs WHERE id = ?1",
+                params![current],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        if let Some(issue) = row.opt_text(0)? {
+            return Ok(Some(issue));
+        }
+        match row.opt_text(1)? {
+            Some(parent) => current = parent,
+            None => return Ok(None),
+        }
+    }
+    Err(DbError::internal(
+        "job issue lineage exceeds the task depth limit",
+    ))
+}
+
+/// Canonical origin of an issue and of the tasks that act as it.
+pub async fn issue_uri_conn(
+    conn: &crate::storage::TrackedConnection,
+    issue_id: &str,
+) -> Result<String, DbError> {
+    let mut rows = conn.query(
+        "SELECT p.key, i.number FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = ?1",
+        params![issue_id],
+    ).await?;
+    let row = rows
+        .next()
+        .await?
+        .ok_or_else(|| DbError::internal("issue address is missing"))?;
+    let number =
+        i32::try_from(row.i64(1)?).map_err(|_| DbError::internal("invalid issue number"))?;
+    Ok(cairn_uri::build_issue_uri(&row.text(0)?, number))
+}
+
+/// The current thread that receives an issue's attention. A direct thread
+/// edge takes precedence; otherwise walk the issue parents to the first edge.
+pub async fn issue_parent_thread_conn(
+    conn: &crate::storage::TrackedConnection,
+    issue_id: &str,
+) -> Result<Option<(String, String)>, DbError> {
+    let mut current = issue_id.to_string();
+    for _ in 0..MAX_TASK_DEPTH {
+        let mut rows = conn
+            .query(
+                "SELECT parent_thread_id, parent_issue_id FROM issues WHERE id = ?1",
+                params![current],
+            )
+            .await?;
+        let row = rows
+            .next()
+            .await?
+            .ok_or_else(|| DbError::internal("issue lineage is missing"))?;
+        let thread = row.opt_text(0)?;
+        let parent = row.opt_text(1)?;
+        drop(rows);
+        if let Some(thread_id) = thread {
+            let (project, home) = home_for_thread_conn(conn, &thread_id)
+                .await?
+                .ok_or_else(|| DbError::internal("issue parent thread is missing"))?;
+            return Ok(Some((
+                thread_id,
+                cairn_uri::build_thread_uri(&project, &home),
+            )));
+        }
+        match parent {
+            Some(parent) => current = parent,
+            None => return Ok(None),
+        }
+    }
+    Err(DbError::internal("issue ancestry exceeds the depth limit"))
+}
+
+/// Resolve a recorded issue address in its authoritative project store.
+pub async fn issue_parent_for_address_conn(
+    conn: &crate::storage::TrackedConnection,
+    project: &str,
+    number: i32,
+) -> Result<Option<(String, String)>, DbError> {
+    let mut rows = conn.query(
+        "SELECT i.id FROM issues i JOIN projects p ON p.id = i.project_id WHERE p.key = ?1 AND i.number = ?2",
+        params![cairn_uri::canonical_project(project), i64::from(number)],
+    ).await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(None);
+    };
+    let issue_id = row.text(0)?;
+    drop(rows);
+    issue_parent_thread_conn(conn, &issue_id).await
+}
+
 /// The job's canonical home URI. Issue jobs resolve to their node URI
 /// (`cairn://p/{KEY}/{number}/{seq}/{segment}`, nesting sub-agent tasks under
 /// their parent); a thread's session resolves to `cairn://p/{KEY}/{thread-name}`
