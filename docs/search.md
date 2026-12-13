@@ -52,8 +52,7 @@ the caller's project must both permit it, and the provider must be selected
 and keyed. A thread or issue scope, a local-only filter, or `&local` keeps
 the query on the machine. Before sending, the orchestrator checks its current
 secret registry and rejects queries with unsafe shapes such as paths,
-addresses, identifiers and hashes, or with more than 16 words or 200
-characters. This is a filter, not a guarantee: private terms that look like
+addresses, identifiers and hashes. This is a filter, not a guarantee: private terms that look like
 ordinary language, such as customer names or unreleased feature names, can
 still leave. Use `&local` for queries that must not leave the machine.
 

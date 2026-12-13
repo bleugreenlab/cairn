@@ -25,7 +25,6 @@ pub(super) enum Refusal {
     IssueRef,
     Email,
     Identifier,
-    Length,
 }
 
 impl Refusal {
@@ -44,7 +43,6 @@ impl Refusal {
             Self::IssueRef => "issue_ref",
             Self::Email => "email",
             Self::Identifier => "identifier",
-            Self::Length => "length",
         }
     }
 
@@ -61,7 +59,6 @@ impl Refusal {
             Self::IssueRef => "the query looks like an issue reference",
             Self::Email => "the query looks like an email address",
             Self::Identifier => "the query looks like a code identifier",
-            Self::Length => "the query is too long",
         })
     }
 }
@@ -118,9 +115,6 @@ fn check_query(query: &str) -> Result<(), Refusal> {
         if let Some(reason) = token_refusal(token) {
             return Err(reason);
         }
-    }
-    if query.chars().count() > 200 || query.split_whitespace().count() > 16 {
-        return Err(Refusal::Length);
     }
     Ok(())
 }
@@ -245,7 +239,10 @@ mod tests {
         ] {
             assert_eq!(token_refusal(query), expected, "{query}");
         }
-        assert_eq!(check_query(&"word ".repeat(17)), Err(Refusal::Length));
-        assert_eq!(check_query(&"z".repeat(201)), Err(Refusal::Length));
+        assert_eq!(check_query(&"woodland lantern ".repeat(20)), Ok(()));
+        assert_eq!(
+            check_query(&format!("{}newacct.sh", "woodland ".repeat(30))),
+            Err(Refusal::Path)
+        );
     }
 }
