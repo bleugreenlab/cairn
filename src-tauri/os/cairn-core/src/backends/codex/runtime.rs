@@ -2929,8 +2929,12 @@ mod tests {
     /// goal starts `active` and takes every status it is set to. Returns the
     /// requests the control sends.
     fn register_goal_provider(orch: &Orchestrator) -> Arc<Mutex<Vec<Value>>> {
-        let (control, requests, _) =
-            crate::backends::codex::fake_goal_control_for_test(Some("active"), false, "p3", "p1");
+        let (control, requests, _) = crate::backends::codex::fake_goal_control_for_test(
+            Some("active"),
+            crate::backends::codex::FakeRefusal::Nothing,
+            "p3",
+            "p1",
+        );
         let mut handle = crate::agent_process::process::RunHandle::new(
             Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(Some(control))),

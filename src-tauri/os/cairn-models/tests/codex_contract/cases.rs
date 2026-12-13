@@ -657,6 +657,88 @@ pub fn a_goal_paused_mid_turn_is_not_continued_at_its_end(env: &ContractEnv) -> 
     env.no_egress(c)
 }
 
+/// A paused goal set active while a turn runs starts no turn of its own, and
+/// continues once that turn ends. Cairn's warm delivery relies on it: it sends
+/// the message's `turn/start` before lifting a paused goal, because Codex
+/// starts a goal turn when a goal is set active on an idle thread and answers
+/// the set before that turn starts, so a lift sent first can win the race and
+/// take the message as a steer.
+pub fn a_goal_set_active_mid_turn_starts_no_second_turn(env: &ContractEnv) -> CaseResult {
+    use crate::fake_responses::Gate;
+    let c = Check("a_goal_set_active_mid_turn_starts_no_second_turn");
+    let mcp = fixture_mcp();
+    let client = c.setup(env.launch(Some(&mcp), None), "starting the app-server")?;
+    let mut session = c.ok(env.open(&client, Open::new().mcp(mcp)), "opening a thread")?;
+    let mut stream = env.stream(&client);
+    let thread = session.thread_id.clone();
+
+    c.ok(
+        session.control().set_goal(
+            Some("Keep working until the goal is marked complete"),
+            Some(GoalStatus::Paused),
+            None,
+        ),
+        "setting a paused goal before the delivered turn",
+    )?;
+    // The held request keeps the delivered turn running across the lift; the
+    // goal's own turn then completes it.
+    let gate = Gate::default();
+    env.fake.queue([
+        Mode::Held(gate.clone(), Box::new(Mode::Normal)),
+        Mode::Tool {
+            needle: "update_goal",
+            arguments: r#"{"status":"complete"}"#,
+        },
+        Mode::Normal,
+    ]);
+    let turn = c.ok(session.turn("say hi"), "starting the delivered turn")?;
+    let active = c.ok(
+        session
+            .control()
+            .set_goal(None, Some(GoalStatus::Active), None),
+        "lifting the pause while the delivered turn runs",
+    )?;
+    c.that(active.status == GoalStatus::Active, || {
+        format!("the mid-turn lift answered {:?}", active.status)
+    })?;
+    gate.open();
+
+    let first = c.some(
+        stream.until(TURN, |message| {
+            turn_completed(&turn)(message)
+                || (thread_of(message) == Some(thread.as_str())
+                    && method_of(message) == Some("turn/started")
+                    && notification_turn_id(message) != Some(turn.as_str()))
+        }),
+        "the delivered turn ending",
+    )?;
+    c.that(method_of(&first) == Some("turn/completed"), || {
+        format!(
+            "Codex started another turn while the delivered turn ran ({first}), so a goal \
+             lifted after turn/start no longer waits for the delivered turn; revisit \
+             deliver_and_reactivate_app_server_goal"
+        )
+    })?;
+
+    let continued = c.some(
+        stream.until(TURN, |message| {
+            thread_of(message) == Some(thread.as_str())
+                && method_of(message) == Some("turn/started")
+        }),
+        "a goal turn once the delivered turn ends under the lifted goal",
+    )?;
+    c.that(
+        notification_turn_id(&continued) != Some(turn.as_str()),
+        || format!("the goal continued in the delivered turn itself: {continued}"),
+    )?;
+    goal_reaches(c, &mut stream, &thread, GoalStatus::Complete)?;
+    c.ok(
+        reconcile_goal(&client, &thread, None, true),
+        "reconcile_goal clearing the goal",
+    )?;
+    env.no_egress(c)
+}
+
 pub fn objectiveless_goal_set_on_goalless_thread(env: &ContractEnv) -> CaseResult {
     let c = Check("objectiveless_goal_set_on_goalless_thread");
     let mcp = fixture_mcp();

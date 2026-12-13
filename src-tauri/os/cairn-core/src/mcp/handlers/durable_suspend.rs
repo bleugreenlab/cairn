@@ -7731,8 +7731,8 @@ mod tests {
                 .position(|r| r["method"] == "turn/start")
                 .unwrap();
             assert!(
-                active < delivery,
-                "sibling cohort reactivation must precede delivery"
+                delivery < active,
+                "sibling cohort reactivation must follow its delivery's turn/start"
             );
         }
         let prompts = owned_prompts(&requests);

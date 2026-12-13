@@ -2641,15 +2641,21 @@ pub(super) mod background_completion_tests {
     }
     #[tokio::test(flavor = "multi_thread")]
     async fn blocking_task_wait_parks_then_unblocks_through_real_completion_launcher() {
-        exercise_blocking_task_completion(None).await;
+        exercise_blocking_task_completion(None, false).await;
     }
     #[tokio::test(flavor = "multi_thread")]
     async fn resumed_task_report_shaped_artifact_stays_opaque_and_preserves_write_metadata() {
         exercise_blocking_task_completion(Some(
             r#"{"applied":[],"blocking":{"text":"Delegated task 'inner' suspended; the parent run will resume from the real child result(s)."}}"#,
-        )).await;
+        ), false).await;
     }
-    async fn exercise_blocking_task_completion(child_artifact: Option<&str>) {
+    /// The goal lift's transcript event is written after Codex accepted the
+    /// delivered turn, so failing to write it must not unwind that turn.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_goal_event_write_keeps_the_delivered_turn() {
+        exercise_blocking_task_completion(None, true).await;
+    }
+    async fn exercise_blocking_task_completion(child_artifact: Option<&str>, fail_goal_event: bool) {
         let db = crate::storage::migrated_test_db("delegated-wait-launcher.db").await;
         // The production specimen that escaped the prior regression: parking
         // happens while the blocking child is genuinely still running.
@@ -2834,6 +2840,17 @@ pub(super) mod background_completion_tests {
                 resume_suspended_parent_after_task_completion(&orch, "j-c2").unwrap();
             }
         }
+        if fail_goal_event {
+            orch.db
+                .local
+                .execute_script(
+                    "CREATE TRIGGER fail_goal_event BEFORE INSERT ON events
+                       WHEN NEW.event_type = 'system:codex_goal_reactivated'
+                     BEGIN SELECT RAISE(ABORT, 'scripted transcript failure'); END;",
+                )
+                .await
+                .unwrap();
+        }
         resume_suspended_parent_after_task_completion(&orch, "j-c1")
             .expect("the terminal child should launch its waiting parent");
         resume_suspended_parent_after_task_completion(&orch, "j-c1")
@@ -2884,11 +2901,11 @@ pub(super) mod background_completion_tests {
             assert_eq!(sent[4]["method"], "turn/interrupt");
             assert_eq!(sent[5]["method"], "thread/goal/get");
             assert_eq!(sent[5]["params"]["threadId"], "native-thread");
-            assert_eq!(sent[6]["method"], "thread/goal/set");
-            assert_eq!(sent[6]["params"]["status"], "active");
-            assert_eq!(sent[7]["method"], "turn/start");
-            assert_eq!(sent[7]["params"]["threadId"], "native-thread");
-            let prompt = sent[7]["params"]["input"][0]["text"].as_str().unwrap();
+            assert_eq!(sent[6]["method"], "turn/start");
+            assert_eq!(sent[6]["params"]["threadId"], "native-thread");
+            assert_eq!(sent[7]["method"], "thread/goal/set");
+            assert_eq!(sent[7]["params"]["status"], "active");
+            let prompt = sent[6]["params"]["input"][0]["text"].as_str().unwrap();
             if child_artifact.is_none() {
                 // The final sibling's wake carries every sibling's result.
                 assert!(prompt.contains("## Task 1: Explore"), "{prompt}");
@@ -2914,6 +2931,29 @@ pub(super) mod background_completion_tests {
         assert_eq!(
             state_of_turn(&orch.db.local, &successor_id).await,
             "complete"
+        );
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt_i64(
+                    "SELECT COUNT(*) FROM turns WHERE job_id = 'j-parent' AND end_reason = 'launch_refused'",
+                    (),
+                )
+                .await
+                .unwrap(),
+            Some(0),
+            "the turn Codex accepted stays adopted"
+        );
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt_i64(
+                    "SELECT COUNT(*) FROM events WHERE run_id = 'run-parent' AND event_type = 'system:codex_goal_reactivated'",
+                    (),
+                )
+                .await
+                .unwrap(),
+            Some(if fail_goal_event { 0 } else { 1 })
         );
         assert_eq!(
             orch.db

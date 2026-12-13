@@ -217,6 +217,38 @@ pub(crate) fn send_user_message(
     })
 }
 
+/// Send a user message and, when the trigger, the job's runnability and the
+/// operator's intent allow, lift the goal's pause once the message's turn has
+/// started. One hold of the control and claim covers both, so no stop or
+/// interrupt can stake a claim between the send and the lift.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn send_user_message_reactivating_goal(
+    process_state: &AgentProcessState,
+    run_id: &str,
+    content: &crate::agent_process::stdin::MessageContent,
+    session_id: &str,
+    author: InputAuthor,
+    trigger: Option<&GoalReactivation>,
+    runnable: JobRunnable,
+    intent: GoalIntent,
+) -> Result<GoalReactivationResult, String> {
+    with_session_control(process_state, run_id, |control, claim| {
+        super::codex::deliver_and_reactivate_app_server_goal(
+            control,
+            claim,
+            &SessionInput {
+                content,
+                session_id,
+                parent_tool_use_id: None,
+                author,
+            },
+            trigger,
+            runnable,
+            intent,
+        )
+    })
+}
+
 /// What the run's live control reported about the message it delivered
 /// last, for its rewind checkpoint. Read under the same launch authority as
 /// that delivery, so no other delivery has come between.

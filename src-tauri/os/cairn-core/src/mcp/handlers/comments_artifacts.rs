@@ -2783,11 +2783,13 @@ mod capture_tests {
     #[serial_test::serial(jj)]
     async fn a_terminal_write_pauses_the_codex_goal_before_it_returns() {
         use crate::agent_process::process::{GoalPause, RunHandle};
-        for (goal, fail_pause) in [
-            (Some("active"), false),
-            (None, false),
-            (Some("active"), true),
+        use crate::backends::codex::FakeRefusal;
+        for (goal, refusal) in [
+            (Some("active"), FakeRefusal::Nothing),
+            (None, FakeRefusal::Nothing),
+            (Some("active"), FakeRefusal::Pause),
         ] {
+            let fail_pause = refusal == FakeRefusal::Pause;
             let (orch, db) = orch_with_db().await;
             seed_call(&db, "j-call", "r-call", Some(score_contract())).await;
             db.execute(
@@ -2797,7 +2799,7 @@ mod capture_tests {
             .await
             .unwrap();
             let (control, requests, _) =
-                crate::backends::codex::fake_goal_control_for_test(goal, fail_pause, "p2", "p1");
+                crate::backends::codex::fake_goal_control_for_test(goal, refusal, "p2", "p1");
             let mut handle = RunHandle::new(
                 Arc::new(std::sync::Mutex::new(None)),
                 Arc::new(std::sync::Mutex::new(Some(control))),

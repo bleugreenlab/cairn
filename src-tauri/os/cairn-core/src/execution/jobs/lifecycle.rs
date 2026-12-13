@@ -5412,6 +5412,9 @@ fn continue_job_launch_locked_inner(
         // The message reaches the agent exactly as written, whatever the goal's
         // state: it runs its own turn either way. Whether the goal continues
         // past that turn is the operator's intent, which no delivery changes.
+        // A pause the delivery may lift is lifted only once the message's turn
+        // has started: Codex starts a goal turn when a goal turns active on an
+        // idle thread, and that turn would take the message as a steer.
         let reactivation = prompt_resume
             .as_ref()
             .and_then(|context| context.goal_reactivation.clone())
@@ -5425,10 +5428,29 @@ fn continue_job_launch_locked_inner(
         let leave_goal_untouched = prompt_resume
             .as_ref()
             .is_some_and(|context| context.leave_goal_untouched);
-        if !leave_goal_untouched {
-            match crate::backends::stdin::reactivate_goal(
+        let author = continuation_author(
+            continuation_origin(has_operator_queued, prompt_resume.as_ref(), &drained_pushes),
+            (!trigger.synthetic).then_some(trigger.message.as_str()),
+        );
+        if leave_goal_untouched {
+            crate::backends::stdin::send_user_message(
                 &orch.process_state,
                 &run_id,
+                &message_content,
+                &session_id,
+                None,
+                author,
+            )?;
+        } else {
+            // The message is live in Codex once this returns, so recording
+            // what happened to the goal must not fail the launch: unwinding
+            // would cancel a turn the provider already accepted.
+            let recorded = match crate::backends::stdin::send_user_message_reactivating_goal(
+                &orch.process_state,
+                &run_id,
+                &message_content,
+                &session_id,
+                author,
                 reactivation.as_ref(),
                 job_runnable,
                 goal_intent,
@@ -5441,34 +5463,35 @@ fn continue_job_launch_locked_inner(
                         &turn_id,
                         kind,
                         id.as_deref().unwrap_or(resume_id),
-                    )?;
+                    )
                 }
                 crate::backends::stdin::GoalReactivationResult::StillPaused { cause } => {
-                    if let Some(trigger) = reactivation.as_ref() {
-                        crate::messages::transcript::insert_goal_release_refused_sync(
-                            orch,
-                            &run_id,
-                            &session_id,
-                            &turn_id,
-                            trigger,
-                            &cause,
-                        )?;
+                    match reactivation.as_ref() {
+                        Some(trigger) => {
+                            crate::messages::transcript::insert_goal_release_refused_sync(
+                                orch,
+                                &run_id,
+                                &session_id,
+                                &turn_id,
+                                trigger,
+                                &cause,
+                            )
+                        }
+                        None => Ok(()),
                     }
                 }
-                crate::backends::stdin::GoalReactivationResult::Active => {}
+                crate::backends::stdin::GoalReactivationResult::Active
+                | crate::backends::stdin::GoalReactivationResult::ActivationFailed => Ok(()),
+            };
+            if let Err(error) = recorded {
+                tracing::warn!(
+                    %error,
+                    run_id = %run_id,
+                    turn_id = %turn_id,
+                    "could not record the delivered turn's goal outcome"
+                );
             }
         }
-        crate::backends::stdin::send_user_message(
-            &orch.process_state,
-            &run_id,
-            &message_content,
-            &session_id,
-            None,
-            continuation_author(
-                continuation_origin(has_operator_queued, prompt_resume.as_ref(), &drained_pushes),
-                (!trigger.synthetic).then_some(trigger.message.as_str()),
-            ),
-        )?;
         crate::backends::rewind_checkpoint::bind_delivered_turn(
             &owning_db,
             &run_id,

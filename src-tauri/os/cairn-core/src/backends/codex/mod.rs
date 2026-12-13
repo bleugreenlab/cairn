@@ -33,7 +33,7 @@ type ScriptedStdinFixture = (
 
 use cairn_models::wire::codex_app_server::goal;
 
-use crate::agent_process::process::{GoalPause, GoalPauseClaim, PauseIntent};
+use crate::agent_process::process::{GoalPause, GoalPauseClaim, GoalPauseOwner, PauseIntent};
 use crate::execution::jobs::{GoalIntent, GoalReactivation, GoalReconciliation, JobRunnable};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -126,6 +126,10 @@ pub(crate) enum GoalReactivationResult {
         cause: GoalPauseCause,
     },
     Active,
+    /// The lift was authorized but Codex did not apply the activation after
+    /// the message was delivered. Not a refusal: the claim stays for the next
+    /// delivery to lift.
+    ActivationFailed,
 }
 
 /// The provider owns status; Cairn owns the authorization to lift a pause, and
@@ -148,11 +152,94 @@ pub(crate) fn reactivate_app_server_goal(
     else {
         return Ok(GoalReactivationResult::Active);
     };
+    match plan_goal_reactivation(app_stdin, claim, trigger, runnable, intent)? {
+        GoalReactivationPlan::Settled(result) => Ok(result),
+        GoalReactivationPlan::Lift(authority) => apply_goal_lift(app_stdin, claim, authority),
+    }
+}
+
+/// Deliver `input` and, when the pause may be lifted, activate the goal only
+/// after the delivered message's turn has started, all under one hold of the
+/// control and claim.
+///
+/// Codex starts a goal turn as soon as a goal is set active on an idle thread,
+/// and answers `thread/goal/set` before that start. Activating first therefore
+/// races the delivery's `turn/start`: when the goal turn wins, the message is
+/// steered into it instead of opening its own turn. Activated while the
+/// delivered turn runs, the goal continues only when that turn ends
+/// (`a_goal_set_active_mid_turn_starts_no_second_turn` in the Codex contract).
+///
+/// A failed send activates nothing and leaves the claim as it was. A failed
+/// activation after a successful send is not an error, because the message is
+/// delivered: it answers [`GoalReactivationResult::ActivationFailed`], and the
+/// pause stays, its claim intact, for the next delivery to lift.
+pub(crate) fn deliver_and_reactivate_app_server_goal(
+    stdin: &mut dyn crate::agent_process::process::SessionControl,
+    claim: &mut GoalPauseClaim,
+    input: &cairn_models::interface::session::SessionInput<'_>,
+    trigger: Option<&GoalReactivation>,
+    runnable: JobRunnable,
+    intent: GoalIntent,
+) -> Result<GoalReactivationResult, String> {
+    let plan = match stdin
+        .as_any_mut()
+        .downcast_mut::<cairn_models::session::codex::CodexControl>()
+    {
+        Some(app_stdin) => plan_goal_reactivation(app_stdin, claim, trigger, runnable, intent)?,
+        None => GoalReactivationPlan::Settled(GoalReactivationResult::Active),
+    };
+    stdin.send(input)?;
+    let authority = match plan {
+        GoalReactivationPlan::Settled(result) => return Ok(result),
+        GoalReactivationPlan::Lift(authority) => authority,
+    };
+    let Some(app_stdin) = stdin
+        .as_any_mut()
+        .downcast_mut::<cairn_models::session::codex::CodexControl>()
+    else {
+        unreachable!("a lift is planned only for a Codex control");
+    };
+    apply_goal_lift(app_stdin, claim, authority).or_else(|error| {
+        tracing::warn!(
+            %error,
+            claim = ?claim.inspect(),
+            "native goal activation failed after its message was delivered; the pause stays"
+        );
+        Ok(GoalReactivationResult::ActivationFailed)
+    })
+}
+
+/// What a reactivation decided before any activation is sent.
+enum GoalReactivationPlan<'a> {
+    /// Nothing to activate: the goal is absent, active, complete, or stays paused.
+    Settled(GoalReactivationResult),
+    /// The pause may be lifted on this authority.
+    Lift(LiftAuthority<'a>),
+}
+
+enum LiftAuthority<'a> {
+    /// The durable condition that owns the pause resolved.
+    Owned(&'a GoalPauseOwner),
+    /// The job is attested runnable and the pause has no sticky owner.
+    Unowned,
+}
+
+/// Decide whether the paused goal may be lifted. Everything short of the
+/// activation happens here, pausing included: a pause never starts a turn, so
+/// it is safe before a delivery.
+fn plan_goal_reactivation<'a>(
+    app_stdin: &cairn_models::session::codex::CodexControl,
+    claim: &mut GoalPauseClaim,
+    trigger: Option<&'a GoalReactivation>,
+    runnable: JobRunnable,
+    intent: GoalIntent,
+) -> Result<GoalReactivationPlan<'a>, String> {
+    let settled = |result| Ok(GoalReactivationPlan::Settled(result));
     let Some(goal) = app_stdin.get_goal()? else {
-        return Ok(GoalReactivationResult::Active);
+        return settled(GoalReactivationResult::Active);
     };
     if goal.status == goal::GoalStatus::Complete {
-        return Ok(GoalReactivationResult::StillPaused {
+        return settled(GoalReactivationResult::StillPaused {
             cause: GoalPauseCause::Complete,
         });
     }
@@ -163,36 +250,60 @@ pub(crate) fn reactivate_app_server_goal(
         if goal.status != goal::GoalStatus::Paused {
             set_goal_status(app_stdin, goal::GoalStatus::Paused)?;
         }
-        return Ok(GoalReactivationResult::StillPaused {
+        return settled(GoalReactivationResult::StillPaused {
             cause: GoalPauseCause::OperatorOff,
         });
     }
     if goal.status != goal::GoalStatus::Paused {
-        return Ok(GoalReactivationResult::Active);
+        return settled(GoalReactivationResult::Active);
     }
-    let activation = || set_goal_status(app_stdin, goal::GoalStatus::Active);
-    let lifted = match (claim.inspect(), trigger) {
-        (Some(GoalPause::Owned(_)), Some(GoalReactivation::OwnedConditionResolved(owner))) => claim
-            .release(owner, activation)?
-            .then(|| (owner.kind(), Some(owner.id().to_string()))),
+    match (claim.inspect(), trigger) {
+        (Some(GoalPause::Owned(_)), Some(GoalReactivation::OwnedConditionResolved(owner))) => {
+            Ok(GoalReactivationPlan::Lift(LiftAuthority::Owned(owner)))
+        }
         (None | Some(GoalPause::JobState(_) | GoalPause::Interrupted), _)
             if runnable == JobRunnable::Attested =>
         {
-            claim
-                .release_unowned(activation)?
-                .then_some(("job_runnable", None))
+            Ok(GoalReactivationPlan::Lift(LiftAuthority::Unowned))
         }
-        _ => None,
-    };
-    if let Some((kind, id)) = lifted {
-        Ok(GoalReactivationResult::Lifted { kind, id })
-    } else {
-        let cause = claim
-            .inspect()
-            .map_or(GoalPauseCause::Unattributed, GoalPauseCause::Paused);
-        tracing::debug!(?cause, "native goal pause release refused");
-        Ok(GoalReactivationResult::StillPaused { cause })
+        _ => {
+            let cause = refused_lift_cause(claim);
+            tracing::debug!(?cause, "native goal pause release refused");
+            settled(GoalReactivationResult::StillPaused { cause })
+        }
     }
+}
+
+/// Activate the goal and spend the claim that authorized it. The claim clears
+/// only once the provider acknowledges the activation.
+fn apply_goal_lift(
+    app_stdin: &cairn_models::session::codex::CodexControl,
+    claim: &mut GoalPauseClaim,
+    authority: LiftAuthority<'_>,
+) -> Result<GoalReactivationResult, String> {
+    let activation = || set_goal_status(app_stdin, goal::GoalStatus::Active);
+    let lifted = match authority {
+        LiftAuthority::Owned(owner) => claim
+            .release(owner, activation)?
+            .then(|| (owner.kind(), Some(owner.id().to_string()))),
+        LiftAuthority::Unowned => claim
+            .release_unowned(activation)?
+            .then_some(("job_runnable", None)),
+    };
+    Ok(match lifted {
+        Some((kind, id)) => GoalReactivationResult::Lifted { kind, id },
+        None => {
+            let cause = refused_lift_cause(claim);
+            tracing::debug!(?cause, "native goal pause release refused");
+            GoalReactivationResult::StillPaused { cause }
+        }
+    })
+}
+
+fn refused_lift_cause(claim: &GoalPauseClaim) -> GoalPauseCause {
+    claim
+        .inspect()
+        .map_or(GoalPauseCause::Unattributed, GoalPauseCause::Paused)
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -222,14 +333,26 @@ pub(crate) fn scripted_owned_goal_stdin_for_test(
     (Box::new(stdin), requests, current_turn_id)
 }
 
+/// The one request a [`fake_goal_control_for_test`] provider refuses.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FakeRefusal {
+    Nothing,
+    /// A `thread/goal/set` to `paused`.
+    Pause,
+    /// A `thread/goal/set` to `active`.
+    Activation,
+    TurnStart,
+}
+
 /// A Codex control over a provider whose goal starts as `goal` (`None`: the
-/// thread has no goal) and takes every status it is set to, unless
-/// `fail_pause` refuses a set to `paused`. A `turn/start` answers with
-/// `delivered_turn`. Every request is recorded.
+/// thread has no goal) and takes every status it is set to, refusing only the
+/// request `refusal` names. A `turn/start` answers with `delivered_turn`.
+/// Every request is recorded.
 #[cfg(test)]
 pub(crate) fn fake_goal_control_for_test(
     goal: Option<&'static str>,
-    fail_pause: bool,
+    refusal: FakeRefusal,
     delivered_turn: &'static str,
     provider_turn_id: &str,
 ) -> ScriptedStdinFixture {
@@ -255,14 +378,19 @@ pub(crate) fn fake_goal_control_for_test(
                 Some("thread/goal/get") => Ok(goal_reply(&status.lock().unwrap())),
                 Some("thread/goal/set") => {
                     let next = request["params"]["status"].as_str();
-                    if fail_pause && next == Some("paused") {
-                        return Err("scripted pause refusal".to_string());
+                    if (refusal == FakeRefusal::Pause && next == Some("paused"))
+                        || (refusal == FakeRefusal::Activation && next == Some("active"))
+                    {
+                        return Err(format!("scripted {refusal:?} refusal"));
                     }
                     let mut current = status.lock().unwrap();
                     if let Some(next) = next {
                         *current = Some(next.to_string());
                     }
                     Ok(goal_reply(&current))
+                }
+                Some("turn/start") if refusal == FakeRefusal::TurnStart => {
+                    Err("scripted turn/start refusal".to_string())
                 }
                 Some("turn/start") => Ok(json!({"result": {"turn": {"id": delivered_turn}}})),
                 _ => Ok(serde_json::Value::Null),
@@ -409,10 +537,10 @@ pub(crate) fn scripted_delegated_wait_stdin_for_test(
                 Ok(goal("paused")),
                 Ok(serde_json::Value::Null),
                 Ok(goal("paused")),
-                Ok(goal("active")),
                 Ok(serde_json::json!({
                     "result": { "turn": { "id": "provider-unblocked" } }
                 })),
+                Ok(goal("active")),
             ],
             requests.clone(),
         ),
@@ -478,10 +606,10 @@ pub(crate) fn scripted_user_stop_stdin_for_test(
                 Ok(goal("paused")),
                 Ok(serde_json::Value::Null),
                 Ok(goal("paused")),
-                Ok(goal("active")),
                 Ok(serde_json::json!({
                     "result": { "turn": { "id": "provider-resumed" } }
                 })),
+                Ok(goal("active")),
             ],
             requests.clone(),
         ),
@@ -978,39 +1106,148 @@ mod goal_status_tests {
         );
     }
 
+    /// The order a delivery speaks to Codex. A pause it may lift is lifted
+    /// only after the message's own `turn/start`: activated first, the goal
+    /// would start a turn of its own on the idle thread and take the message
+    /// as a steer. A pause the delivery makes, with the goal turned off, comes
+    /// before the send, since a pause starts nothing.
     #[test]
-    fn passive_delivery_preserves_paused_and_complete_goals() {
-        for status in ["paused", "complete"] {
-            let (mut stdin, requests) = scripted_stdin(vec![
-                serde_json::json!({ "result": { "goal": {
-                    "threadId": "thread-1", "objective": "assigned work", "status": status,
-                    "tokenBudget": null, "tokensUsed": 0, "timeUsedSeconds": 0,
-                    "createdAt": 1, "updatedAt": 2
-                } } }),
-                serde_json::json!({ "result": { "turn": { "id": "message-turn" } } }),
-            ]);
-
-            assert!(matches!(
-                reactivate_app_server_goal(
-                    stdin.as_mut(),
-                    &mut GoalPauseClaim::default(),
-                    None,
-                    JobRunnable::Unknown,
-                    GoalIntent::On,
-                )
-                .unwrap(),
-                GoalReactivationResult::StillPaused { .. }
-            ));
-            send_app_server_user_message(stdin.as_mut(), "passive direct").unwrap();
-
-            let sent = requests.lock().unwrap();
-            assert_eq!(sent[0]["method"], "thread/goal/get");
-            assert_eq!(sent[1]["method"], "turn/start");
-            assert!(
-                sent.iter()
-                    .all(|request| request["method"] != "thread/goal/set"),
-                "{status} must not be rewritten during delivery"
+    fn delivery_lifts_a_paused_goal_only_after_its_turn_starts() {
+        use crate::agent_process::process::GoalPauseOwner;
+        let wait = GoalPauseOwner::DurableWait {
+            wait_id: "wait-1".into(),
+        };
+        let resolved = GoalReactivation::OwnedConditionResolved(wait.clone());
+        let owned = GoalPause::Owned(wait.clone());
+        struct Case<'a> {
+            name: &'static str,
+            goal: Option<&'static str>,
+            refusal: FakeRefusal,
+            claim: Option<GoalPause>,
+            trigger: Option<&'a GoalReactivation>,
+            runnable: JobRunnable,
+            intent: GoalIntent,
+            methods: &'static [&'static str],
+            result: Option<GoalReactivationResult>,
+            claim_after: Option<GoalPause>,
+        }
+        let base = |name, goal| Case {
+            name,
+            goal,
+            refusal: FakeRefusal::Nothing,
+            claim: None,
+            trigger: None,
+            runnable: JobRunnable::Attested,
+            intent: GoalIntent::On,
+            methods: &["thread/goal/get", "turn/start"],
+            result: Some(GoalReactivationResult::Active),
+            claim_after: None,
+        };
+        let lifted = &["thread/goal/get", "turn/start", "thread/goal/set active"];
+        for case in [
+            Case {
+                methods: lifted,
+                result: Some(GoalReactivationResult::Lifted {
+                    kind: "job_runnable",
+                    id: None,
+                }),
+                ..base("runnable job lifts an unowned pause", Some("paused"))
+            },
+            Case {
+                claim: Some(owned.clone()),
+                trigger: Some(&resolved),
+                runnable: JobRunnable::Unknown,
+                methods: lifted,
+                result: Some(GoalReactivationResult::Lifted {
+                    kind: "durable_wait",
+                    id: Some("wait-1".into()),
+                }),
+                ..base("resolved wait lifts its own pause", Some("paused"))
+            },
+            Case {
+                intent: GoalIntent::Off,
+                methods: &["thread/goal/get", "thread/goal/set paused", "turn/start"],
+                result: Some(GoalReactivationResult::StillPaused {
+                    cause: GoalPauseCause::OperatorOff,
+                }),
+                ..base("goal turned off pauses before the send", Some("active"))
+            },
+            Case {
+                claim: Some(owned.clone()),
+                result: Some(GoalReactivationResult::StillPaused {
+                    cause: GoalPauseCause::Paused(owned.clone()),
+                }),
+                claim_after: Some(owned.clone()),
+                ..base("owned pause without its trigger stays", Some("paused"))
+            },
+            Case {
+                runnable: JobRunnable::Unknown,
+                result: Some(GoalReactivationResult::StillPaused {
+                    cause: GoalPauseCause::Unattributed,
+                }),
+                ..base("unattested job leaves the pause", Some("paused"))
+            },
+            Case {
+                result: Some(GoalReactivationResult::StillPaused {
+                    cause: GoalPauseCause::Complete,
+                }),
+                ..base("complete goal is left complete", Some("complete"))
+            },
+            base("active goal is left active", Some("active")),
+            base("goal-less thread only delivers", None),
+            Case {
+                refusal: FakeRefusal::TurnStart,
+                claim: Some(GoalPause::Interrupted),
+                result: None,
+                claim_after: Some(GoalPause::Interrupted),
+                ..base("failed send activates nothing", Some("paused"))
+            },
+            Case {
+                refusal: FakeRefusal::Activation,
+                claim: Some(GoalPause::Interrupted),
+                methods: &[
+                    "thread/goal/get",
+                    "turn/start",
+                    "thread/goal/set active",
+                    "thread/goal/get",
+                ],
+                result: Some(GoalReactivationResult::ActivationFailed),
+                claim_after: Some(GoalPause::Interrupted),
+                ..base("failed activation keeps the delivery", Some("paused"))
+            },
+        ] {
+            let name = case.name;
+            let (mut control, requests, _) =
+                fake_goal_control_for_test(case.goal, case.refusal, "delivered", "provider-live");
+            let mut claim = GoalPauseClaim::default();
+            if let Some(cause) = case.claim {
+                claim.stake(PauseIntent::Stake(cause));
+            }
+            let result = deliver_and_reactivate_app_server_goal(
+                control.as_mut(),
+                &mut claim,
+                &cairn_models::interface::session::SessionInput {
+                    content: &crate::agent_process::stdin::MessageContent::text("next"),
+                    session_id: "session-1",
+                    parent_tool_use_id: None,
+                    author: cairn_models::interface::session::InputAuthor::Operator,
+                },
+                case.trigger,
+                case.runnable,
+                case.intent,
             );
+            assert_eq!(result.ok(), case.result, "{name}");
+            let methods: Vec<String> = requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| match request["params"]["status"].as_str() {
+                    Some(status) => format!("{} {status}", request["method"].as_str().unwrap()),
+                    None => request["method"].as_str().unwrap().to_string(),
+                })
+                .collect();
+            assert_eq!(methods, case.methods, "{name}");
+            assert_eq!(claim.inspect(), case.claim_after, "{name}");
         }
     }
 
@@ -1195,8 +1432,8 @@ mod goal_status_tests {
                     Ok(goal("paused")),
                     Ok(serde_json::Value::Null),
                     Ok(goal("paused")),
-                    Ok(goal("active")),
                     Ok(serde_json::json!({ "result": { "turn": { "id": "turn-resumed" } } })),
+                    Ok(goal("active")),
                 ],
                 requests.clone(),
             ),
@@ -1238,26 +1475,36 @@ mod goal_status_tests {
             assert_eq!(sent[2]["params"]["turnId"], "turn-live");
         }
 
-        reactivate_app_server_goal(
-            stdin.as_mut(),
-            &mut claim,
-            None,
-            JobRunnable::Attested,
-            GoalIntent::On,
-        )
-        .unwrap();
-        send_app_server_user_message(stdin.as_mut(), "continue after my interrupt").unwrap();
+        assert!(matches!(
+            deliver_and_reactivate_app_server_goal(
+                stdin.as_mut(),
+                &mut claim,
+                &cairn_models::interface::session::SessionInput {
+                    content: &crate::agent_process::stdin::MessageContent::text(
+                        "continue after my interrupt"
+                    ),
+                    session_id: "session-1",
+                    parent_tool_use_id: None,
+                    author: cairn_models::interface::session::InputAuthor::Operator,
+                },
+                None,
+                JobRunnable::Attested,
+                GoalIntent::On,
+            )
+            .unwrap(),
+            GoalReactivationResult::Lifted { .. }
+        ));
 
         let sent = requests.lock().unwrap();
         assert_eq!(sent[3]["method"], "thread/goal/get");
-        assert_eq!(sent[4]["method"], "thread/goal/set");
-        assert_eq!(sent[4]["params"]["status"], "active");
-        assert_eq!(sent[5]["method"], "turn/start");
-        assert_eq!(sent[5]["params"]["threadId"], "thread-1");
+        assert_eq!(sent[4]["method"], "turn/start");
+        assert_eq!(sent[4]["params"]["threadId"], "thread-1");
         assert_eq!(
-            sent[5]["params"]["input"][0]["text"],
+            sent[4]["params"]["input"][0]["text"],
             "continue after my interrupt"
         );
+        assert_eq!(sent[5]["method"], "thread/goal/set");
+        assert_eq!(sent[5]["params"]["status"], "active");
     }
 }
 

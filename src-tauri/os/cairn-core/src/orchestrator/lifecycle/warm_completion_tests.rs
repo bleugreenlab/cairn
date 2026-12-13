@@ -252,9 +252,12 @@ async fn user_stop_pauses_codex_goal_before_worst_order_idle_and_resumes_same_ba
 
     let content = crate::agent_process::stdin::MessageContent::text("resume explicitly");
     assert!(matches!(
-        crate::backends::stdin::reactivate_goal(
+        crate::backends::stdin::send_user_message_reactivating_goal(
             &orch.process_state,
             "run-stop",
+            &content,
+            "session-stop",
+            cairn_models::interface::session::InputAuthor::Operator,
             Some(&crate::execution::jobs::GoalReactivation::Operator {
                 kind: "explicit_resume",
                 id: None,
@@ -262,27 +265,22 @@ async fn user_stop_pauses_codex_goal_before_worst_order_idle_and_resumes_same_ba
             crate::execution::jobs::JobRunnable::Attested,
             crate::execution::jobs::GoalIntent::On,
         )
-        .expect("admission should inspect and reactivate the paused goal"),
+        .expect("an explicit admitted message should deliver and reactivate the paused goal"),
         crate::backends::stdin::GoalReactivationResult::Lifted { .. }
     ));
-    crate::backends::stdin::send_user_message(
-        &orch.process_state,
-        "run-stop",
-        &content,
-        "session-stop",
-        None,
-        cairn_models::interface::session::InputAuthor::Operator,
-    )
-    .expect("an explicit admitted message should reactivate the paused goal");
 
     {
+        // The lift follows the message's own turn/start: set active on the
+        // idle thread first, Codex would start a goal turn and steer the
+        // message into it.
         let sent = requests.lock().unwrap();
+        assert_eq!(sent.len(), 6);
         assert_eq!(sent[3]["method"], "thread/goal/get");
-        assert_eq!(sent[4]["method"], "thread/goal/set");
-        assert_eq!(sent[4]["params"]["status"], "active");
-        assert_eq!(sent[5]["method"], "turn/start");
-        assert_eq!(sent[5]["params"]["threadId"], "native-thread");
-        assert_eq!(sent[5]["params"]["input"][0]["text"], "resume explicitly");
+        assert_eq!(sent[4]["method"], "turn/start");
+        assert_eq!(sent[4]["params"]["threadId"], "native-thread");
+        assert_eq!(sent[4]["params"]["input"][0]["text"], "resume explicitly");
+        assert_eq!(sent[5]["method"], "thread/goal/set");
+        assert_eq!(sent[5]["params"]["status"], "active");
     }
     assert_eq!(
         orch.db
