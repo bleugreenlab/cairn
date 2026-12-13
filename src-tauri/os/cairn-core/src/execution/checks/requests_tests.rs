@@ -577,7 +577,7 @@ async fn behind_base_fixture_with_platforms(bin: &str, first: &str, second: &str
             std::fs::create_dir_all(repo.join(".cairn")).unwrap();
             std::fs::write(
                 repo.join(".cairn/config.yaml"),
-                format!("checks:\n  unit:\n    command: echo ok\n    when: review\n    verdictPlatforms: [{first}]\n  unit-macos:\n    command: STRICT=1 echo ok\n    when: review\n    verdictPlatforms: [{second}]\n  main-only:\n    command: echo main\n    when: main\n  outside-impact:\n    command: echo outside\n    when: review\n    impact: [outside/**]\n"),
+                format!("checks:\n  unit:\n    command: echo ok\n    when: review\n    verdictPlatforms: [{first}]\n  unit-macos:\n    command: STRICT=1 echo ok\n    when: review\n    verdictPlatforms: [{second}]\n  main-only:\n    command: echo main\n    when: main\n    mainCadence: {{platforms: [linux], notify: testing}}\n  outside-impact:\n    command: echo outside\n    when: review\n    impact: [outside/**]\n"),
             )
             .unwrap();
             git(repo, &["add", "."]);
