@@ -28,9 +28,15 @@ pub struct RetiredPeerFeature {
     pub since: u32,
     /// The first runner protocol whose `PeerFeature` no longer has it.
     pub retired_in: u32,
-    /// Immutable ledger revision that still gated the feature.
+    /// A `main` commit from before the retirement whose ledger still gated the feature: the
+    /// immutable source the row's other fields are read from.
     pub gated_at: &'static str,
-    /// Immutable revision that deleted the gate and raised the minimum.
+    /// The provenance of the change that deleted the gate and raised the minimum. A row added by
+    /// the retiring PR itself names the retiring issue (`"cairn://p/cairn/<N>"`), never a commit
+    /// SHA: the issue exists from filing, so the row does not change when the branch is carried
+    /// or squash-merged, and it resolves to both the PR and the landing commit. A branch SHA
+    /// changes on every carry and is never the commit that lands on `main`. Rows written after
+    /// their retirement had already landed may name that `main` commit instead.
     pub retired_by: &'static str,
     /// The minimum established by that retiring revision.
     pub minimum_raised_to: u32,
@@ -38,7 +44,7 @@ pub struct RetiredPeerFeature {
 
 /// Closed: a recorded name that is neither here nor in `PeerFeature::ALL` is refused, never
 /// dropped. Each entry is historical source, read at the last commit that still had the variant.
-pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 6] = [
+pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 8] = [
     // `Older executors: gated by [`PeerFeature::WholeMemoryCharge`]` under `Version 185` in
     // `executor_protocol.rs` at 1c70cbb9c7a8 (protocol 192). 2350a07c8702 (protocol 193)
     // replaced that line with a raise of the minimum to 185 and deleted the variant.
@@ -86,11 +92,27 @@ pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 6] = [
         minimum_raised_to: 189,
     },
     RetiredPeerFeature {
+        name: "OperatorLoginShell",
+        since: 190,
+        retired_in: 198,
+        gated_at: "f9e16d4496549027ec91f7e936b3c3d7f2d2020e",
+        retired_by: "cairn://p/cairn/8888",
+        minimum_raised_to: 190,
+    },
+    RetiredPeerFeature {
+        name: "BlobPeerTransfer",
+        since: 191,
+        retired_in: 199,
+        gated_at: "27a9fcfc2fffe6282e20780ddf3b8bb0de17fcd4",
+        retired_by: "cairn://p/cairn/8794",
+        minimum_raised_to: 191,
+    },
+    RetiredPeerFeature {
         name: "OperatorUnsandboxed",
         since: 192,
         retired_in: 200,
         gated_at: "70e03abd78918530a5cbfafca11560df31d60651",
-        retired_by: "08f0f64b6bb768b6df8afb299fed2e49838d547b",
+        retired_by: "cairn://p/cairn/9095",
         minimum_raised_to: 192,
     },
 ];
@@ -563,17 +585,38 @@ mod tests {
                     189
                 ),
                 (
+                    "OperatorLoginShell",
+                    190,
+                    198,
+                    "f9e16d4496549027ec91f7e936b3c3d7f2d2020e",
+                    "cairn://p/cairn/8888",
+                    190
+                ),
+                (
+                    "BlobPeerTransfer",
+                    191,
+                    199,
+                    "27a9fcfc2fffe6282e20780ddf3b8bb0de17fcd4",
+                    "cairn://p/cairn/8794",
+                    191
+                ),
+                (
                     "OperatorUnsandboxed",
                     192,
                     200,
                     "70e03abd78918530a5cbfafca11560df31d60651",
-                    "08f0f64b6bb768b6df8afb299fed2e49838d547b",
+                    "cairn://p/cairn/9095",
                     192
                 ),
             ]
         );
+        assert!(RETIRED_PEER_FEATURES
+            .windows(2)
+            .all(|pair| pair[0].since < pair[1].since));
         for retired in RETIRED_PEER_FEATURES {
             let name = retired.name;
+            assert!(!retired.gated_at.is_empty(), "{name}");
+            assert!(!retired.retired_by.is_empty(), "{name}");
             assert!(PeerFeature::ALL.iter().all(|live| live.name() != name));
             assert!(retired.since <= retired.minimum_raised_to, "{name}");
             assert!(
@@ -631,10 +674,12 @@ mod tests {
             parsed.peer_protocol_inventory().unwrap().to_json(),
             json!({"basis": 192, "machine_versions": {"192": 1}, "capacity_event_versions": {},
                 "retired_requirements": {
+                    "BlobPeerTransfer": {"arrivals": 0, "seeded_occupants": 0},
                     "BoundedBatchPreparation": {"arrivals": 0, "seeded_occupants": 0},
                     "HealthOnlyUpdate": {"arrivals": 0, "seeded_occupants": 0},
                     "ItemSandboxMode": {"arrivals": 0, "seeded_occupants": 1},
                     "LiveStorageGuard": {"arrivals": 0, "seeded_occupants": 0},
+                    "OperatorLoginShell": {"arrivals": 0, "seeded_occupants": 0},
                     "OperatorUnsandboxed": {"arrivals": 0, "seeded_occupants": 0},
                     "WholeMemoryCharge": {"arrivals": 1, "seeded_occupants": 1}},
                 "derived_satisfaction": true})
