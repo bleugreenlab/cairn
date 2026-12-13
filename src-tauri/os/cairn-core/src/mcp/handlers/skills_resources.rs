@@ -254,22 +254,13 @@ pub async fn read_skills_collection(
         Err(e) => return Err(format!("Error listing skills: {e}")),
     };
     let policy = library_roots::contextual_packages(source.as_ref());
-    let mut out = render_rows(
+    // The create action is the collection contract's, in the affordance block.
+    Ok(render_rows(
         rows,
         project_key.as_deref(),
         explicit_project.is_some(),
         &policy,
-    );
-
-    let create_uri = match explicit_project {
-        Some(project) => cairn_uri::build_project_skills_uri(project),
-        None => cairn_uri::build_skills_uri(),
-    };
-    out.push_str("## actions\n");
-    out.push_str(&format!(
-        "- [create skill]({create_uri}): required `payload.name`, `payload.description`, `payload.prompt`; optional `payload.allowedTools`, `payload.model`, `payload.sourceIssue`\n",
-    ));
-    Ok(out)
+    ))
 }
 
 /// Resolve and render a skill package given a scope URI context.
@@ -337,7 +328,7 @@ pub async fn read_skill(
 }
 
 /// Render a skill at its root URI: the SKILL.md instruction body inline, plus
-/// provenance, links to supporting package directories, and actions. SKILL.md
+/// provenance and links to supporting package directories. SKILL.md
 /// content lives here — there is no separate `.../SKILL.md` sub-resource.
 ///
 /// `scope` is `None` for a pack's own version that a nearer definition
@@ -400,17 +391,7 @@ pub fn render_skill(skill: &FileSkill, scope: Option<&SkillScopeUri>) -> String 
         out.push('\n');
     }
 
-    let Some(scope) = scope else {
-        return out;
-    };
-    let skill_uri = scope.skill_uri(&skill.id, &[]);
-    out.push_str("## actions\n");
-    out.push_str(&format!(
-        "- [patch skill]({skill_uri}): optional `payload.description`, one of `payload.prompt` | `payload.appendToPrompt` | `payload.replaceSection`, `payload.allowedTools`, `payload.model`\n",
-    ));
-    out.push_str(&format!(
-        "- [delete skill]({skill_uri}): optional `payload.reason`\n",
-    ));
+    // Patch and delete are the skill contract's, in the affordance block.
     out
 }
 

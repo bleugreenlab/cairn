@@ -15,9 +15,7 @@ use cairn_common::adjustment::Adjustment;
 use cairn_common::contract::ChangeMode;
 use cairn_common::query::QueryParam;
 use cairn_common::read::BodyFormat;
-use cairn_common::read::{
-    ActionSpec, Affordance, AffordanceSpec, KeyInfo, NaturalUnit, SegmentKind,
-};
+use cairn_common::read::{ActionSpec, Affordance, AffordanceSpec, KeyInfo, NaturalUnit};
 use cairn_core::internal::resource_support::sql_rows::{
     coerce_for_column, count_sql, describe_filters, equality_sql, has_no_affinity, load_shape,
     match_values, no_column, no_table, parse_filters, pk_segment, run_count, sql_param, where_sql,
@@ -30,8 +28,8 @@ use cairn_uri::{
 };
 
 use cairn_core::internal::mcp::text_replacement::{FieldNoun, FieldSearch, TextReplacement};
+use cairn_core::internal::resource_support::affordance::affordance_from_spec;
 use cairn_core::internal::resource_support::affordance::affordance_spec_for_kind;
-use cairn_core::internal::resource_support::affordance::render_affordance;
 use cairn_core::internal::resource_support::paging::{sql_limit, sql_offset, ReadLimits};
 use cairn_core::internal::resource_support::query::find_query_value;
 use cairn_core::internal::resource_support::sql_schema::quote_identifier;
@@ -1449,14 +1447,8 @@ pub(crate) async fn produce(
             )
         }
     };
-    let affordance = affordance.map(|_| {
-        let spec = table_affordance(&shape, store, current);
-        Affordance {
-            kind: SegmentKind::Resource,
-            block: render_affordance(&spec),
-            spec: Some(spec),
-        }
-    });
+    let affordance = affordance
+        .map(|_| affordance_from_spec(table_affordance(&shape, store, current), &current.to_uri()));
     match pk {
         None => match read_collection(store, &shape, params, limits).await {
             Ok(rendered) => RenderedResource {
@@ -1807,6 +1799,7 @@ pub(crate) fn table_affordance(
     let row_template = format!("{collection_template}/{{pk}}");
     let mut spec =
         affordance_spec_for_kind(kind, Some(current)).unwrap_or_else(|| AffordanceSpec {
+            facts: Default::default(),
             kind: kind.slug(),
             name: shape.table.clone(),
             links: Vec::new(),
@@ -1834,6 +1827,7 @@ pub(crate) fn table_affordance(
         .unwrap_or_default();
 
     let mut actions = vec![ActionSpec {
+        authority: Default::default(),
         label: format!("read rows (columns below; filter with where= {WHERE_FORMS})"),
         mode: "read".to_string(),
         uri_template: collection_template.clone(),
@@ -1874,6 +1868,7 @@ pub(crate) fn table_affordance(
             )
         };
         actions.push(ActionSpec {
+            authority: Default::default(),
             label: format!(
                 "insert one row, or {{{ROWS_KEY}:[...]}} for up to {APPEND_ROWS_MAX} in one transaction; the reply carries each row's URI"
             ),
@@ -1906,6 +1901,7 @@ pub(crate) fn table_affordance(
             };
             let target = format!("{collection_example}/PK");
             actions.push(ActionSpec {
+                authority: Default::default(),
                 label: "update columns of one row".to_string(),
                 mode: ChangeMode::Patch.as_str().to_string(),
                 uri_template: row_template.clone(),
@@ -1946,6 +1942,7 @@ pub(crate) fn table_affordance(
                     aliases: Vec::new(),
                 };
                 actions.push(ActionSpec {
+                    authority: Default::default(),
                     label: "replace text in place in one column of one row".to_string(),
                     mode: ChangeMode::Patch.as_str().to_string(),
                     uri_template: row_template.clone(),
@@ -1973,6 +1970,7 @@ pub(crate) fn table_affordance(
                 });
             }
             actions.push(ActionSpec {
+                authority: Default::default(),
                 label: "delete one row".to_string(),
                 mode: ChangeMode::Delete.as_str().to_string(),
                 uri_template: row_template,
@@ -1993,6 +1991,7 @@ pub(crate) fn table_affordance(
             "; where= in the target is required ({WHERE_FORMS}); a collection write without it is refused"
         );
         actions.push(ActionSpec {
+            authority: Default::default(),
             label: "update columns of every row where= matches; the reply carries the count"
                 .to_string(),
             mode: ChangeMode::Patch.as_str().to_string(),
@@ -2010,6 +2009,7 @@ pub(crate) fn table_affordance(
             guidance: Some(where_guidance.clone()),
         });
         actions.push(ActionSpec {
+            authority: Default::default(),
             label: "delete every row where= matches; the reply carries the count".to_string(),
             mode: ChangeMode::Delete.as_str().to_string(),
             uri_template: format!("{collection_template}?where=COLUMN=VALUE"),

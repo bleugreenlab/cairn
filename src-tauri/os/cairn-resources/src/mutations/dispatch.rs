@@ -188,10 +188,16 @@ fn render_unsupported(kind: ResourceKind, mode: ChangeMode) -> String {
     out
 }
 
-/// Build the "missing required key" rejection naming the absent keys + example.
-fn render_missing_keys(spec: &MutationSpec, missing: &[&str]) -> String {
+/// Build the "missing required key" rejection: the absent keys, every key
+/// the mutation accepts (typed, with notes), the example, and where the full
+/// contract reads.
+fn render_missing_keys(spec: &MutationSpec, missing: &[&str], full_ref: &str) -> String {
+    let accepted = spec
+        .accepted_keys_display()
+        .map(|keys| format!(" Accepted keys: {keys}."))
+        .unwrap_or_default();
     format!(
-        "Missing required payload key(s) for '{}': {}. Example: {}",
+        "Missing required payload key(s) for '{}': {}.{accepted} Example: {} Full contract: {full_ref}.",
         spec.label,
         missing.join(", "),
         spec.example
@@ -221,7 +227,7 @@ fn missing_required_keys<'a>(
 /// Build the "unknown payload key" rejection naming the offending keys and
 /// enumerating what the mutation does accept, mirroring the missing-key
 /// rejection so one round trip teaches the correct payload.
-fn render_unknown_keys(spec: &MutationSpec, unknown: &[&str]) -> String {
+fn render_unknown_keys(spec: &MutationSpec, unknown: &[&str], full_ref: &str) -> String {
     let accepted = match spec.accepted_keys_display() {
         Some(keys) => format!("Accepted keys: {keys}."),
         None => "This mutation takes no payload keys.".to_string(),
@@ -233,7 +239,7 @@ fn render_unknown_keys(spec: &MutationSpec, unknown: &[&str]) -> String {
         .map(|key| key.key)
         .collect();
     format!(
-        "Unknown payload key(s) for '{}': {}. {} Example: {} Nothing was applied.",
+        "Unknown payload key(s) for '{}': {}. {} Example: {} Full contract: {full_ref}. Nothing was applied.",
         spec.label,
         unknown
             .iter()
@@ -360,10 +366,12 @@ pub(super) fn gate_resource_change(
     let (_, spec, missing, unknown) = closest.expect("candidates is non-empty");
     // A missing required key is reported ahead of an unknown one: it is the more
     // fundamental error, and naming it first keeps the correction ordered.
+    let full_ref =
+        cairn_core::internal::resource_support::payload_keys::full_contract_ref(kind, &item.target);
     let mut error = if missing.is_empty() {
-        render_unknown_keys(spec, &unknown)
+        render_unknown_keys(spec, &unknown, &full_ref)
     } else {
-        render_missing_keys(spec, &missing)
+        render_missing_keys(spec, &missing, &full_ref)
     };
     if candidates.len() > 1 {
         error.push_str(&render_alternatives(&candidates, spec));

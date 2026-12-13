@@ -32,8 +32,8 @@ use super::rebase::read_node_rebase;
 use super::symbols::{read_node_symbols, read_project_symbols};
 use cairn_common::read::BodyFormat;
 use cairn_core::internal::resource_support::affordance::affordance_for_kind;
+use cairn_core::internal::resource_support::affordance::affordance_from_spec;
 use cairn_core::internal::resource_support::affordance::affordance_spec_for_kind;
-use cairn_core::internal::resource_support::affordance::render_affordance;
 use cairn_core::internal::resource_support::home::resolve_home_relative_resource_uri;
 use cairn_core::internal::resource_support::paging::{
     self, grep_offset_is_line_window, ReadLimits, RecordPage,
@@ -58,7 +58,7 @@ use super::workflows::{read_workflow, read_workflows_collection};
 
 use base64::Engine;
 use cairn_common::query::{split_target_query, QueryParam};
-use cairn_common::read::{Affordance, ImageBlock, NaturalUnit, SegmentKind};
+use cairn_common::read::{Affordance, ImageBlock, NaturalUnit};
 use cairn_core::internal::mcp::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_platform::stack::off_frame;
@@ -1603,13 +1603,8 @@ pub async fn produce_cairn_resource(
             server: server.clone(),
             resource: resource.clone(),
         };
-        let spec = affordance_spec_for_kind(address.kind(), Some(&address));
-        let block = spec.as_ref().map(render_affordance).unwrap_or_default();
-        let affordance = (!block.is_empty()).then_some(Affordance {
-            kind: SegmentKind::Resource,
-            block,
-            spec,
-        });
+        let affordance = affordance_spec_for_kind(address.kind(), Some(&address))
+            .map(|spec| affordance_from_spec(spec, &address.to_uri()));
         let content = cairn_core::internal::mcp::handlers::mcp_resources::handle_mcp_read(
             orch, request, server, resource,
         )
@@ -1842,12 +1837,14 @@ pub async fn produce_cairn_resource(
                 }
             }
         }
-        let block = spec.as_ref().map(render_affordance).unwrap_or_default();
-        (!block.is_empty()).then_some(Affordance {
-            kind: SegmentKind::Resource,
-            block,
-            spec,
-        })
+        // Who may take a tenet's proposer-only actions is a fact about the
+        // row; the read batch judges its reader against it.
+        if let (Some(spec), CairnResource::ProjectTenet { project, key }) =
+            (spec.as_mut(), &resource)
+        {
+            spec.facts.proposing_thread = tenet_proposing_thread(orch, project, key).await;
+        }
+        spec.map(|spec| affordance_from_spec(spec, &identity))
     };
 
     // A record pager's `offset=-N` is the last N records. It becomes the
@@ -5518,6 +5515,19 @@ async fn executor_page(
     }
 }
 
+/// The thread id that proposed tenet `key` in `project`, when it resolves.
+async fn tenet_proposing_thread(orch: &Orchestrator, project: &str, key: &str) -> Option<String> {
+    let db = orch.db.for_project(project).await;
+    let project_id =
+        cairn_core::internal::mcp::handlers::run_context::project_id_by_key(&db, project)
+            .await
+            .ok()?;
+    cairn_core::tenets::proposing_thread_id(&db, &project_id, key)
+        .await
+        .ok()
+        .flatten()
+}
+
 /// Render the `cairn://help` resource. With no params, the whole read catalog +
 /// mutation reference (`cairn_help`). With `?kind=<slug>`, a single resource
 /// kind's affordance block from the same single source (`affordance_for_kind`)
@@ -6896,7 +6906,7 @@ line2', X'0001020AFF', 2.5),
 
         let mut meta = cairn_common::read::SegmentMeta::new(
             "cairn://db?sql=SELECT id FROM db_projection_rows ORDER BY id&limit=0&format=json",
-            SegmentKind::Resource,
+            cairn_common::read::SegmentKind::Resource,
             NaturalUnit::Record,
             cairn_common::read::BodyFormat::Text,
         );
@@ -6933,7 +6943,7 @@ line2', X'0001020AFF', 2.5),
         let rendered = produce_cairn_resource(orch, &request, uri).await;
         let mut meta = cairn_common::read::SegmentMeta::new(
             uri,
-            SegmentKind::Resource,
+            cairn_common::read::SegmentKind::Resource,
             rendered.natural_unit,
             rendered.body_format,
         );

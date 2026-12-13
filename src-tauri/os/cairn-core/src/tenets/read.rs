@@ -626,6 +626,25 @@ pub async fn resolve_number(
     .map_err(|error| format!("Failed to resolve tenet {key}: {error}"))
 }
 
+/// The thread id that proposed the tenet at `key` (a number or a migrated
+/// ruling's slug), without reading the rest of it.
+pub async fn proposing_thread_id(
+    db: &LocalDb,
+    project_id: &str,
+    key: &str,
+) -> Result<Option<String>, String> {
+    let Some(number) = resolve_number(db, project_id, key).await? else {
+        return Ok(None);
+    };
+    db.query_opt(
+        "SELECT proposing_thread_id FROM tenets WHERE project_id = ?1 AND number = ?2",
+        (project_id.to_string(), number),
+        |row| row.text(0),
+    )
+    .await
+    .map_err(|error| format!("Failed to read tenet {key}: {error}"))
+}
+
 /// One tenet, by number.
 pub async fn get(db: &LocalDb, project_id: &str, number: i64) -> Result<Option<TenetView>, String> {
     let rows = db

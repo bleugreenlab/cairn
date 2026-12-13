@@ -110,6 +110,7 @@ mod tests {
 
     fn spec_with(actions: Vec<&str>, links: Vec<(&str, &str)>) -> AffordanceSpec {
         AffordanceSpec {
+            facts: Default::default(),
             kind: "issue".to_string(),
             name: "Issue".to_string(),
             links: links
@@ -124,6 +125,7 @@ mod tests {
             actions: actions
                 .into_iter()
                 .map(|label| ActionSpec {
+                    authority: Default::default(),
                     label: label.to_string(),
                     mode: "append".to_string(),
                     uri_template: String::new(),

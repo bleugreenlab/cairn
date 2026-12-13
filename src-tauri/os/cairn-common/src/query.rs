@@ -75,11 +75,14 @@ const STATIC_QUERY_KEYS: &[&str] = &[
     // `agent()` await. A machine protocol whose body the harness parses, so the
     // task-artifact contract deliberately does not advertise it to agents.
     "wait",
-    // Accepted and ignored by terminal reads (`full`) and by terminal and file
-    // reads (`annotations`); kept splitting so old URIs still parse, but not
-    // advertised because neither changes what a read returns.
+    // `full`: a web read's whole page (the read batch peels it off the URL);
+    // accepted and ignored by terminal reads. `annotations`: accepted and
+    // ignored by terminal and file reads, kept splitting so old URIs parse.
     "full",
     "annotations",
+    // A resource read's affordance form, `full` or `short` (the default): the
+    // read batch peels it off before any reader sees it.
+    "affordance",
     // Retired project-issues filter: the reader refuses it with a message
     // naming its replacement, which only reaches the caller if it splits.
     "ready",

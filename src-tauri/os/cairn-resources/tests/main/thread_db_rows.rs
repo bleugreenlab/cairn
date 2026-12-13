@@ -1055,6 +1055,83 @@ async fn same_table_rows_from_two_threads_print_one_affordance_block() {
     assert!(!row_uris(first).is_empty() && !row_uris(second).is_empty());
 }
 
+/// A row read prints the short form, typed per column, naming its own address
+/// as the full contract; rereading that address with `affordance=full`
+/// returns exactly the full block the producer built.
+#[tokio::test]
+async fn a_rows_short_block_names_the_address_that_returns_its_full_block() {
+    use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};
+    use cairn_common::read::ReadBatchEnvelope;
+    use cairn_core::internal::dispatch::dispatch_tool;
+    use cairn_core::internal::mcp::types::McpCallbackRequest;
+
+    let fixture = fixture().await;
+    let changes = json!([
+        {
+            "target": root(),
+            "mode": "patch",
+            "payload": { "sql": "CREATE TABLE journal(id INTEGER PRIMARY KEY, kind TEXT, body TEXT, refs TEXT, at INTEGER)" }
+        },
+        {
+            "target": format!("{}/journal", root()),
+            "mode": "append",
+            "payload": { "kind": "decision", "body": "entry", "refs": "[]", "at": 1 }
+        }
+    ]);
+    common::change_resource_as_run(&fixture.orch, changes, Some(&fixture.run)).await;
+    let row = format!("{}/journal/1", root());
+    let read = |target: String| {
+        let mut payload = json!({ "paths": [target] });
+        stamp_callback_origin(&mut payload, MODEL_FACING_ORIGIN);
+        McpCallbackRequest {
+            tool: "read_batch".to_string(),
+            payload,
+            ..Default::default()
+        }
+    };
+    let envelope = |request: McpCallbackRequest| {
+        let orch = &fixture.orch;
+        async move {
+            let content = dispatch_tool(orch, &request).await.into_inner().content;
+            serde_json::from_str::<ReadBatchEnvelope>(&content)
+                .unwrap_or_else(|error| panic!("{error}: {content}"))
+        }
+    };
+
+    let short = envelope(read(row.clone())).await;
+    let [short] = short.affordances.as_slice() else {
+        panic!("{:?}", short.affordances);
+    };
+    assert_eq!(short.full_ref, format!("{row}?affordance=full"));
+    assert!(
+        short
+            .block
+            .contains("every key and example: this address with `affordance=full`"),
+        "{}",
+        short.block
+    );
+    assert!(
+        short.block.contains("kind(") && short.block.contains("refs("),
+        "{}",
+        short.block
+    );
+
+    let full = envelope(read(short.full_ref.clone())).await;
+    let [full] = full.affordances.as_slice() else {
+        panic!("{:?}", full.affordances);
+    };
+    let spec = short.spec.as_ref().unwrap();
+    assert_eq!(
+        full.block,
+        cairn_core::internal::resource_support::affordance::render_affordance(spec)
+    );
+    eprintln!(
+        "thread-db row (schema-expanded): short {} bytes, full {} bytes",
+        short.block.len(),
+        full.block.len()
+    );
+}
+
 #[tokio::test]
 async fn the_application_database_reads_rows_and_refuses_every_write() {
     let fixture = fixture().await;

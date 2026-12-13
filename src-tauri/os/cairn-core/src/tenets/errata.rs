@@ -87,7 +87,7 @@ pub async fn append_erratum(
                 let Some(tenet) = row_conn(conn, &project_id, number).await? else {
                     return Ok(Err(format!("no tenet #{number} in this project")));
                 };
-                if tenet.proposing_thread_id != thread_id {
+                if !super::proposer_may_act(&tenet.proposing_thread_id, &thread_id) {
                     let proposing = thread_label_conn(conn, &tenet.proposing_thread_id).await?;
                     return Ok(Err(non_proposer_refusal(number, &proposing)));
                 }

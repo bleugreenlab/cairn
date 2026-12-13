@@ -19,6 +19,7 @@ pub(crate) const OPERATOR_CONTRACT: ResourceContract = ResourceContract {
         // itself requires it, not this static contract.
         required: &[OPERATOR_CONTENT],
         optional: &[OPERATOR_VIA, OPERATOR_DEFAULT, OPERATOR_HEADLINE],
+        authority: Authority::Anyone,
         label: "send a message to the operator",
         example: "write({changes:[{target:\"cairn://operator\",mode:\"append\",payload:{content:\"...\",via:\"cairn://channels/app\",default:\"Assuming you want X, I'll do Y on Friday\"}}]})",
     }],
@@ -37,6 +38,7 @@ pub(crate) const OPERATOR_MESSAGE_CONTRACT: ResourceContract = ResourceContract 
             mode: ChangeMode::Append,
             required: &[CONTENT],
             optional: &[],
+            authority: Authority::Anyone,
             label: "the operator's reply, from the app only",
             example: "write({changes:[{target:\"cairn://operator/messages/12\",mode:\"append\",payload:{content:\"...\"}}]})",
         },
@@ -44,6 +46,7 @@ pub(crate) const OPERATOR_MESSAGE_CONTRACT: ResourceContract = ResourceContract 
             mode: ChangeMode::Patch,
             required: &[OPERATOR_SEEN],
             optional: &[],
+            authority: Authority::Anyone,
             label: "mark it seen in the app, by the operator only",
             example: "write({changes:[{target:\"cairn://operator/messages/12\",mode:\"patch\",payload:{seen:true}}]})",
         },

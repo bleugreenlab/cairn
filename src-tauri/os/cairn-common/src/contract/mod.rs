@@ -13,24 +13,6 @@
 //! together so neither can drift without failing CI — it must live there, not
 //! here, because `cairn-common` cannot see `CairnResource` or the dispatcher.
 
-/// A mutation label ending in [`OPERATOR_WAIT_CLAUSE`]: the label names what
-/// waits ("..., which" or "...; catch-up-mode"), the clause says how. One
-/// spelling for every gated action, so an agent learns it once.
-///
-/// A label built here belongs in [`OPERATOR_GATED_MUTATIONS`], and the table's
-/// tests refuse either without the other.
-macro_rules! operator_gated {
-    ($subject:literal) => {
-        concat!(
-            $subject,
-            " waits for the operator's approval (unless a grant already covers it), suspending your turn until they answer"
-        )
-    };
-    ($subject:literal, $after:literal) => {
-        concat!(operator_gated!($subject), $after)
-    };
-}
-
 mod camps;
 mod events;
 mod globals;
@@ -97,46 +79,17 @@ pub fn run_target_for(kind: ResourceKind) -> Option<&'static RunTargetSpec> {
     RUN_TARGETS.iter().find(|target| target.kind == kind)
 }
 
-/// What a gated action's label says about the wait, word for word.
-pub const OPERATOR_WAIT_CLAUSE: &str = operator_gated!("");
-
-/// Every `(kind, mode)` whose `write` can cross a named authority boundary
-/// (`cairn-resources`' `item_authorities`). Without a covering grant the write
-/// raises an operator card and the calling turn is suspended until it is
-/// answered, so the action's label says so through `operator_gated!`.
-///
-/// A mode is listed when any payload of it can ask; the label names which.
+/// Whether a write of `mode` to `kind` can wait for the operator: some
+/// mutation of that mode declares [`Authority::OperatorApproval`]. A mode is
+/// gated when any payload of it can ask; its `when` names which.
 /// `item_authorities` asserts (in debug builds) that every request it raises
-/// targets an entry here, and the tests below that each entry's label carries
-/// the clause.
-pub const OPERATOR_GATED_MUTATIONS: &[(ResourceKind, ChangeMode)] = &[
-    (ResourceKind::Settings, ChangeMode::Patch),
-    (ResourceKind::Mcp, ChangeMode::Create),
-    (ResourceKind::Mcp, ChangeMode::Patch),
-    (ResourceKind::Mcp, ChangeMode::Delete),
-    (ResourceKind::ProjectQueue, ChangeMode::Patch),
-    (ResourceKind::NodeRebase, ChangeMode::Patch),
-    (ResourceKind::Executor, ChangeMode::Patch),
-    (ResourceKind::ModelsAccounts, ChangeMode::Append),
-    (ResourceKind::ModelsAccounts, ChangeMode::Patch),
-    (ResourceKind::ModelsAccount, ChangeMode::Patch),
-    (ResourceKind::ModelsClients, ChangeMode::Append),
-    (ResourceKind::ModelsClient, ChangeMode::Patch),
-    (ResourceKind::ProjectAttachment, ChangeMode::Delete),
-    (ResourceKind::ProjectImage, ChangeMode::Delete),
-    (ResourceKind::Inference, ChangeMode::Replace),
-    (ResourceKind::Inference, ChangeMode::Patch),
-    (ResourceKind::InferenceModels, ChangeMode::Append),
-    (ResourceKind::InferenceModel, ChangeMode::Patch),
-    (ResourceKind::InferenceModel, ChangeMode::Delete),
-    (ResourceKind::InferenceProfiles, ChangeMode::Append),
-];
-
-/// Whether a write of `mode` to `kind` can wait for the operator.
+/// targets a gated mode.
 pub fn is_operator_gated(kind: ResourceKind, mode: ChangeMode) -> bool {
-    OPERATOR_GATED_MUTATIONS
-        .iter()
-        .any(|&(gated_kind, gated_mode)| gated_kind == kind && gated_mode == mode)
+    contract_for(kind).is_some_and(|contract| {
+        contract.mutations.iter().any(|spec| {
+            spec.mode == mode && matches!(spec.authority, Authority::OperatorApproval { .. })
+        })
+    })
 }
 
 // ============================================================================
@@ -461,30 +414,27 @@ mod tests {
         }
     }
 
-    /// A gated mode says it waits on the action an agent reads before writing,
-    /// and no ungated action claims to.
+    /// An authority clause lives in the field, never in the label, so the
+    /// short form's label is the act alone; and a gated action's `when`
+    /// continues its label as a clause.
     #[test]
-    fn operator_gated_mutations_and_their_labels_agree() {
-        for &(kind, mode) in OPERATOR_GATED_MUTATIONS {
-            let contract = contract_for(kind).expect("a gated kind has a contract");
-            assert!(
-                contract
-                    .mutations
-                    .iter()
-                    .any(|spec| spec.mode == mode && spec.label.contains(OPERATOR_WAIT_CLAUSE)),
-                "{kind:?} {mode:?} can wait for the operator, but no {} action label says so",
-                mode.as_str()
-            );
-        }
+    fn authority_clauses_live_in_the_field() {
         for contract in RESOURCE_CONTRACTS {
             for spec in contract.mutations {
-                if spec.label.contains(OPERATOR_WAIT_CLAUSE) {
+                assert!(
+                    !spec.label.contains(OPERATOR_WAIT_CLAUSE)
+                        && !spec.label.ends_with("(proposing thread only)"),
+                    "{:?} {:?} carries its authority in its label: {}",
+                    contract.kind,
+                    spec.mode,
+                    spec.label
+                );
+                if let Authority::OperatorApproval { when, .. } = spec.authority {
                     assert!(
-                        is_operator_gated(contract.kind, spec.mode),
-                        "{:?} {:?} claims to wait for the operator but is not in OPERATOR_GATED_MUTATIONS: {}",
+                        when.starts_with([',', ';', '.']),
+                        "{:?} {:?}: `when` must continue the label: {when}",
                         contract.kind,
-                        spec.mode,
-                        spec.label
+                        spec.mode
                     );
                 }
             }

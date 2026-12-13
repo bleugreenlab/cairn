@@ -1,7 +1,9 @@
 //! Affordance blocks, rendered from the resource contract table.
 
 use cairn_common::contract::{contract_for, MutationSpec, ResourceContract};
-use cairn_common::read::{ActionSpec, AffordanceSpec, FilterSpec, KeyInfo, LinkSpec};
+use cairn_common::read::{
+    ActionSpec, Affordance, AffordanceSpec, FilterSpec, KeyInfo, LinkSpec, ReadCaller, SegmentKind,
+};
 use cairn_uri::{CairnResource, ResourceKind};
 
 /// Render a resource kind's affordance block from the contract table: related
@@ -73,6 +75,7 @@ pub fn affordance_spec_for_kind(
     // its writes; `mode: "run"` tells a consumer it is not a `write` mode.
     if let Some(run) = cairn_common::contract::run_target_for(kind) {
         actions.push(ActionSpec {
+            authority: Default::default(),
             label: run.label.to_string(),
             mode: "run".to_string(),
             uri_template: contract.uri_template.to_string(),
@@ -84,6 +87,7 @@ pub fn affordance_spec_for_kind(
         });
     }
     Some(AffordanceSpec {
+        facts: Default::default(),
         kind: kind.slug().to_string(),
         name: contract.name.to_string(),
         links,
@@ -137,8 +141,9 @@ pub fn render_affordance(spec: &AffordanceSpec) -> String {
         sections.push_str("### actions\n");
         for action in &spec.actions {
             sections.push_str(&format!(
-                "- [{}]({}): {}\n",
+                "- [{}{}]({}): {}\n",
                 action.label,
+                action.authority.label_clause(),
                 action.uri_template,
                 action_summary_from_spec(action)
             ));
@@ -146,6 +151,163 @@ pub fn render_affordance(spec: &AffordanceSpec) -> String {
         sections.push('\n');
     }
     format!("## {}\n\n{}", spec.name, sections)
+}
+
+/// The short form printed under a read: the kind's own filters, its links,
+/// and one line per action naming its mode, address and typed keys. Notes,
+/// aliases, guidance and examples stay in the full contract at `full_ref`,
+/// and the universal grep and modifier lines in the `read` tool's own
+/// description. An action `caller` certainly cannot take leaves the list for
+/// one trailing line, so the reader knows the full contract still has it.
+pub fn render_affordance_short(
+    spec: &AffordanceSpec,
+    caller: &ReadCaller,
+    full_ref: &str,
+) -> String {
+    // A block that reads back at its own address names that address in
+    // words, so one table schema or artifact schema still renders one block
+    // in every instance and the batch prints it once; the pointer it
+    // collapses to names the concrete address.
+    let at = if full_ref.ends_with(SELF_FULL_PARAM) {
+        format!("this address with `{SELF_FULL_PARAM}`")
+    } else {
+        full_ref.to_string()
+    };
+    let mut out = if full_ref.is_empty() {
+        format!("## {}\n", spec.name)
+    } else {
+        format!("## {} \u{b7} every key and example: {at}\n", spec.name)
+    };
+    if !spec.links.is_empty() {
+        let links = spec
+            .links
+            .iter()
+            .map(|link| format!("[{}]({})", link.label, link.uri_template))
+            .collect::<Vec<_>>()
+            .join(" \u{b7} ");
+        out.push_str(&format!("links: {links}\n"));
+    }
+    for filter in &spec.filters {
+        out.push_str(&format!("- `{}={}`\n", filter.key, filter.values));
+    }
+    if TRANSCRIPT_GREP_KINDS
+        .iter()
+        .any(|kind| kind.slug() == spec.kind)
+    {
+        out.push_str(TRANSCRIPT_GREP_FILTER);
+    }
+    // Refused actions grouped by who holds them, in first-seen order.
+    let mut closed: Vec<(&'static str, Vec<&str>)> = Vec::new();
+    for action in &spec.actions {
+        if action.authority.closed_to(caller, &spec.facts) {
+            let holder = action.authority.tag().unwrap_or_default();
+            let label = action.label.split(':').next().unwrap_or(&action.label);
+            match closed.iter_mut().find(|(tag, _)| *tag == holder) {
+                Some((_, labels)) => labels.push(label),
+                None => closed.push((holder, vec![label])),
+            }
+            continue;
+        }
+        out.push_str(&short_action_line(action));
+    }
+    if !closed.is_empty() {
+        let groups = closed
+            .iter()
+            .map(|(holder, labels)| format!("{} ({holder})", labels.join(", ")))
+            .collect::<Vec<_>>()
+            .join(" \u{b7} ");
+        out.push_str(&format!(
+            "not open to you (in the full contract): {groups}\n"
+        ));
+    }
+    out
+}
+
+/// `- label (tag) · mode address · required k(type), ...; optional k(type), ...`
+fn short_action_line(action: &ActionSpec) -> String {
+    let typed = |keys: &[KeyInfo]| {
+        keys.iter()
+            .map(|key| format!("{}({})", key.key, key.ty))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut keys = Vec::new();
+    if !action.required.is_empty() {
+        keys.push(format!("required {}", typed(&action.required)));
+    }
+    if !action.optional.is_empty() {
+        keys.push(format!("optional {}", typed(&action.optional)));
+    }
+    let tag = action
+        .authority
+        .tag()
+        .map(|tag| format!(" ({tag})"))
+        .unwrap_or_default();
+    let keys = if keys.is_empty() {
+        String::new()
+    } else {
+        format!(" \u{b7} {}", keys.join("; "))
+    };
+    format!(
+        "- {}{tag} \u{b7} {} {}{keys}\n",
+        action.label, action.mode, action.uri_template
+    )
+}
+
+/// Where `spec`'s full block reads back byte for byte: the kind's help page
+/// when the contract alone renders it, otherwise `address` itself with
+/// `?affordance=full` (a block shaped by a schema, a table, or the
+/// addressed row, which the help page does not reproduce).
+pub fn full_ref_for(spec: &AffordanceSpec, block: &str, address: &str) -> String {
+    let help = ResourceKind::from_slug(&spec.kind)
+        .filter(|kind| affordance_for_kind(*kind) == block)
+        .map(|kind| format!("cairn://help?kind={}", kind.slug()));
+    help.unwrap_or_else(|| self_full_ref(address))
+}
+
+/// The query parameter a block's own address takes to read its full form.
+const SELF_FULL_PARAM: &str = "affordance=full";
+
+/// `address` reading its own full block: the read-scoping keys (the grep
+/// family, `offset`/`limit`, a previous `affordance`) are dropped, and every
+/// key that is part of the address's identity (`sql`, `q`, a selector) stays,
+/// so the reference names the same resource.
+pub fn self_full_ref(address: &str) -> String {
+    use cairn_common::query::{encode_query_params, split_target_query, READ_MODIFIERS};
+    let Ok(split) = split_target_query(address) else {
+        let identity = address.split('?').next().unwrap_or(address);
+        return format!("{identity}?{SELF_FULL_PARAM}");
+    };
+    let kept: Vec<_> = split
+        .params
+        .into_iter()
+        .filter(|param| {
+            param.key != "affordance" && !READ_MODIFIERS.iter().any(|(key, _, _)| *key == param.key)
+        })
+        .collect();
+    if kept.is_empty() {
+        format!("{}?{SELF_FULL_PARAM}", split.identity)
+    } else {
+        format!(
+            "{}?{}&{SELF_FULL_PARAM}",
+            split.identity,
+            encode_query_params(&kept)
+        )
+    }
+}
+
+/// A resource read's affordance: the full block rendered from `spec`, and
+/// where it reads back. `address` is the canonical address read.
+pub fn affordance_from_spec(spec: AffordanceSpec, address: &str) -> Affordance {
+    let block = render_affordance(&spec);
+    let full_ref = full_ref_for(&spec, &block, address);
+    Affordance {
+        kind: SegmentKind::Resource,
+        block,
+        spec: Some(spec),
+        full_ref,
+        full_requested: false,
+    }
 }
 
 pub fn link_specs(contract: &ResourceContract, current: Option<&CairnResource>) -> Vec<LinkSpec> {
@@ -194,6 +356,7 @@ pub fn action_spec(
     current: Option<&CairnResource>,
 ) -> ActionSpec {
     ActionSpec {
+        authority: mutation.authority.action(),
         label: label.to_string(),
         mode: mutation.mode.as_str().to_string(),
         uri_template: contract.uri_template.to_string(),
@@ -312,44 +475,21 @@ pub fn bind_uri_template(current: &CairnResource, target_template: &str) -> Opti
     Some(bound)
 }
 
-/// Collapse an already-shown affordance block to a one-line session pointer,
-/// or `None` when the block cannot be faithfully re-rendered from the help
-/// projection (leave it full).
+/// The one-line pointer an already-shown block collapses to, or `None` when
+/// it has no fuller form to point at or the reader asked for it whole.
 ///
-/// The full block was rendered earlier this session (CAIRN-2592 session-scoped
-/// affordance dedup); every later occurrence of identical block content that
-/// *round-trips* collapses to this pointer, which targets the on-demand per-kind
-/// help projection (`cairn://help?kind=<slug>`) that re-renders the exact block
-/// from the same single source ([`affordance_for_kind`]). The full reference
-/// thus stays one cheap read away for the rest of the run, including right after
-/// context compaction.
-///
-/// Returns `None` (block stays full) when the first line is not a resolvable
-/// `## {contract name}`, OR when `affordance_for_kind(kind)` does not reproduce
-/// the block byte-for-byte. The round-trip guard is what keeps schema-derived
-/// node/task artifact affordances full: they share the generic artifact contract
-/// title but carry schema-specific create-payload keys the static block lacks,
-/// so collapsing them to `help?kind=node-artifact` would advertise the generic
-/// `{title, content}` example and reintroduce CAIRN #170. Kept a single short
-/// stable line so it itself dedupes cleanly under the batch assembler's
-/// `(kind, block)` collapse.
-pub fn pointer_affordance_block(block: &str) -> Option<String> {
-    let name = block
-        .lines()
-        .next()
-        .and_then(|line| line.strip_prefix("## "))
-        .map(str::trim)?;
-    let kind = cairn_common::contract::RESOURCE_CONTRACTS
-        .iter()
-        .find(|contract| contract.name == name)
-        .map(|contract| contract.kind)?;
-    // Only collapse when the help projection re-renders this exact block; a
-    // schema-derived artifact block diverges from the static contract block and
-    // is therefore left full (see doc comment / CAIRN #170).
-    if affordance_for_kind(kind) != block {
+/// The pointer names `full_ref`, which re-renders the exact full block from
+/// the same source, so the whole contract stays one read away for the rest of
+/// the run, including right after context compaction. A schema-derived
+/// artifact or table block points at its own address with
+/// `?affordance=full`, never at the generic help page, whose example would
+/// teach the wrong payload (CAIRN #170). Kept a single stable line so it
+/// dedupes under the batch assembler's `(kind, block)` collapse.
+pub fn pointer_affordance_block(affordance: &Affordance) -> Option<String> {
+    if affordance.full_ref.is_empty() || affordance.full_requested {
         return None;
     }
-    Some(format!("\u{2014} ref: cairn://help?kind={}", kind.slug()))
+    Some(format!("\u{2014} ref: {}", affordance.full_ref))
 }
 
 #[cfg(test)]

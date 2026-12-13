@@ -41,6 +41,7 @@ macro_rules! preview_mutations {
                 mode: ChangeMode::Create,
                 required: &[],
                 optional: &[PREVIEW_ROUTES, PREVIEW_WAIT],
+                authority: Authority::Anyone,
                 label: "start this branch's preview, or join the running one, and wait for it",
                 example: concat!(
                     "write({changes:[{target:\"",
@@ -52,6 +53,7 @@ macro_rules! preview_mutations {
                 mode: ChangeMode::Replace,
                 required: &[],
                 optional: &[PREVIEW_ROUTES, PREVIEW_WAIT],
+                authority: Authority::Anyone,
                 label: "ensure this branch's preview (same as create)",
                 example: concat!(
                     "write({changes:[{target:\"",
@@ -63,6 +65,7 @@ macro_rules! preview_mutations {
                 mode: ChangeMode::Patch,
                 required: &[],
                 optional: &[PREVIEW_ACTION, PREVIEW_ROUTES, PREVIEW_WAIT],
+                authority: Authority::Anyone,
                 label: "restart the preview from the branch head, or change its routes",
                 example: concat!(
                     "restart: write({changes:[{target:\"",
@@ -76,6 +79,7 @@ macro_rules! preview_mutations {
                 mode: ChangeMode::Delete,
                 required: &[],
                 optional: &[],
+                authority: Authority::Anyone,
                 label: "stop the preview; it leaves nothing running",
                 example: concat!(
                     "write({changes:[{target:\"",

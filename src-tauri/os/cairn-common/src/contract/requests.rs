@@ -42,6 +42,7 @@ pub(crate) const REQUESTS_CONTRACT: ResourceContract = ResourceContract {
             KeySpec::new("requirements", KeyType::Object, "rebuild: {commits:[...]}, up to 100 commits on main the build must contain, each a full id, a unique prefix (the 12-character id Cairn prints), or any revision vcs/* to= accepts (a branch, a node URI); stored as full ids. Omitted, main as it is now")
                 .with_nested(&[KeySpec::new("commits", KeyType::Array(&KeyType::Str), "")], true),
         ],
+        authority: Authority::Anyone,
         label: "file or join an operator request",
         example: r#"write({changes:[{target:"cairn://requests",mode:"append",payload:{kind:"fenced_command",command:"gh auth status",rationale:"Check which account gh is signed in as"}}]})"#,
     }],
@@ -64,6 +65,7 @@ pub(crate) const REQUEST_CONTRACT: ResourceContract = ResourceContract {
         mode: ChangeMode::Patch,
         required: &[KeySpec::new("withdraw", KeyType::Bool, "must be true")],
         optional: &[],
+        authority: Authority::Anyone,
         label: "withdraw your open request contribution",
         example: r#"write({changes:[{target:"cairn://requests/12",mode:"patch",payload:{withdraw:true}}]})"#,
     }],

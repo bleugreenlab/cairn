@@ -269,12 +269,11 @@ async fn list_servers(
     instances_for: &(dyn Fn(&MachineServiceKey) -> Vec<MachineServiceInstance> + Sync),
 ) -> String {
     if servers.is_empty() {
-        let mut out = String::from(
+        let out = String::from(
             "No external MCP servers configured. Add one with \
              write {target:\"cairn://mcp\", mode:\"create\", payload:{name, command, args}} \
              (or via Settings).\n",
         );
-        out.push_str(&mutations_affordance());
         return out;
     }
 
@@ -314,7 +313,6 @@ async fn list_servers(
         "\nRead cairn://mcp/<server> for each tool's argument contract. Invoke a tool with \
          run {target:\"cairn://mcp/<server>/<tool>\", payload:{args_json:{...}}}.\n",
     );
-    out.push_str(&mutations_affordance());
     out
 }
 
@@ -728,18 +726,6 @@ fn sorted_tools(tools: &[McpToolDef]) -> Vec<&McpToolDef> {
     tools.sort_by(|a, b| a.name.cmp(&b.name));
     tools.truncate(crate::config::mcp_tools::MAX_CATALOG_TOOLS);
     tools
-}
-
-fn mutations_affordance() -> String {
-    String::from(
-        "\n## Manage the server registry (write)\n\
-         - add: write {target:\"cairn://mcp\", mode:\"create\", payload:{name, command?, args?, env?, type?, url?, headers?, enabled?, oauth?, scope?}}\n\
-         - edit: write {target:\"cairn://mcp/<server>\", mode:\"patch\", payload:{...same fields...}}\n\
-         - remove: write {target:\"cairn://mcp/<server>\", mode:\"delete\"}\n\
-         scope defaults to workspace (~/.cairn/settings.yaml, gated by the logical namespace fence as an \
-         explicit host write); scope:\"project\" addresses the run's logical .cairn/config.yaml. \
-         Set non-secret config only — reference secrets with ${VAR}, not plaintext.\n",
-    )
 }
 
 async fn describe_server(

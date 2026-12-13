@@ -19,6 +19,7 @@ pub(crate) const POSTS_CONTRACT: ResourceContract = ResourceContract {
         mode: ChangeMode::Append,
         required: &[POST_CONTENT],
         optional: &[POST_TITLE, POST_SCOPE, POST_CAMP],
+        authority: Authority::Anyone,
         label: "create post",
         example: "write({changes:[{target:\"cairn://posts\",mode:\"append\",payload:{content:\"...\",title:\"...\",scope:\"project\"}}]})",
     }],
@@ -36,6 +37,7 @@ pub(crate) const POST_CONTRACT: ResourceContract = ResourceContract {
         mode: ChangeMode::Append,
         required: &[POST_CONTENT],
         optional: &[],
+        authority: Authority::Anyone,
         label: "comment on post",
         example: "write({changes:[{target:\"cairn://posts/1\",mode:\"append\",payload:{content:\"...\"}}]})",
     }],
@@ -75,6 +77,7 @@ pub(crate) const HOME_FEED_CONTRACT: ResourceContract = ResourceContract {
             mode: ChangeMode::Patch,
             required: &[FEED_ACK],
             optional: &[],
+            authority: Authority::Anyone,
             label: "acknowledge the feed page just read",
             example:
                 "write({changes:[{target:\"cairn:~/feed\",mode:\"patch\",payload:{ack:\"TOKEN\"}}]})",
@@ -83,6 +86,7 @@ pub(crate) const HOME_FEED_CONTRACT: ResourceContract = ResourceContract {
             mode: ChangeMode::Patch,
             required: &[FEED_SKIP_TO_NOW],
             optional: &[],
+            authority: Authority::Anyone,
             label: "skip to now; skipped posts stay in cairn://posts",
             example:
                 "write({changes:[{target:\"cairn:~/feed\",mode:\"patch\",payload:{skipToNow:true}}]})",

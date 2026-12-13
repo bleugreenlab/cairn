@@ -385,7 +385,7 @@ pub async fn withdraw(
                 let Some(row) = row_conn(conn, &project_id, number).await? else {
                     return Ok(Err(not_found(number)));
                 };
-                if row.proposing_thread_id != withdrawing_thread_id {
+                if !super::proposer_may_act(&row.proposing_thread_id, &withdrawing_thread_id) {
                     return Ok(Err(format!(
                         "only the thread that proposed tenet #{number} can withdraw it"
                     )));

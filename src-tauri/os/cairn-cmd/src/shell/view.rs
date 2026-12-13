@@ -273,7 +273,7 @@ mod tests {
         let envelope = ReadBatchEnvelope {
             text: "=== cairn://p/cairn/issues [1 of 20 issues] ===\n# Issues\n\n- [cairn-1](cairn://p/cairn/1) a deliberately long title\n\n## Issues\n\n### actions\n- raw agent docs".into(),
             images: Vec::new(), segments: vec![meta], bodies: Some(vec!["# Issues\n\n- [cairn-1](cairn://p/cairn/1) a deliberately long title".into()]),
-            affordances: vec![Affordance { kind: SegmentKind::Resource, block: "## Issues\n\n### actions\n- raw agent docs".into(), spec: Some(AffordanceSpec { kind: "issues".into(), name: "Issues".into(), links: Vec::new(), filters: Vec::new(), actions: Vec::new() }) }],
+            affordances: vec![Affordance { kind: SegmentKind::Resource, block: "## Issues\n\n### actions\n- raw agent docs".into(), spec: Some(AffordanceSpec { kind: "issues".into(), name: "Issues".into(), links: Vec::new(), filters: Vec::new(), actions: Vec::new(), facts: Default::default() }), full_ref: String::new(), full_requested: false }],
         };
         let rendered = render(&envelope, 32, false);
         assert!(!rendered.contains("###"));

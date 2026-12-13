@@ -145,7 +145,7 @@ pub async fn dismiss(
                 let Some(tenet) = row_conn(conn, &project_id, number).await? else {
                     return Ok(Err(format!("no tenet #{number} in this project")));
                 };
-                if tenet.proposing_thread_id != thread_id {
+                if !crate::tenets::proposer_may_act(&tenet.proposing_thread_id, &thread_id) {
                     return Ok(Err(format!(
                         "only the thread that proposed tenet #{number} can dismiss its evidence"
                     )));

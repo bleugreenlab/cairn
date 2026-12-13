@@ -294,6 +294,7 @@ pub(super) fn artifact_affordance_spec_with_schema(
         .map(|spec| spec.label)
         .unwrap_or("write artifact");
     let mut actions = vec![ActionSpec {
+        authority: Default::default(),
         label: create_label.to_string(),
         mode: ChangeMode::Create.as_str().to_string(),
         uri_template: example_uri.clone(),
@@ -326,6 +327,7 @@ pub(super) fn artifact_affordance_spec_with_schema(
     }
 
     Some(AffordanceSpec {
+        facts: Default::default(),
         kind: kind.slug().to_string(),
         name: contract.name.to_string(),
         links: link_specs(contract, current),
@@ -840,7 +842,8 @@ pub(super) fn parse_optional_usize_param(
 mod tests {
     use super::*;
     use cairn_core::internal::resource_support::affordance::{
-        affordance_for_kind, pointer_affordance_block,
+        affordance_for_kind, affordance_from_spec, affordance_spec_for_kind,
+        pointer_affordance_block,
     };
     use cairn_core::internal::resource_support::home::{
         resolve_home_relative_against, resolve_home_suffix,
@@ -982,21 +985,21 @@ mod tests {
     }
 
     #[test]
-    fn pointer_passes_through_unresolvable_block() {
-        // A first line that isn't a `## {contract name}` can't resolve to a kind,
-        // so there is no faithful pointer target and the block stays full.
-        let block = "## Not A Real Contract Name\n\n### actions\n- do thing\n";
-        assert!(pointer_affordance_block(block).is_none());
+    fn a_block_with_no_fuller_form_has_no_pointer() {
+        let affordance = cairn_common::read::Affordance::text(
+            cairn_common::read::SegmentKind::Web,
+            "## Web page\n- `full`\n",
+        );
+        assert!(pointer_affordance_block(&affordance).is_none());
     }
 
     #[test]
-    fn pointer_does_not_collapse_schema_aware_artifact() {
-        // A schema-derived artifact block carries the same `## {contract name}`
-        // title as the static block but a schema-specific create payload.
-        // Collapsing it to `help?kind=node-artifact` (which only re-renders the
-        // static contract block) would strip the schema keys and reintroduce
-        // CAIRN #170, so the round-trip guard must leave it full even though its
-        // title resolves to a kind.
+    fn a_schema_aware_artifact_points_at_its_own_full_block() {
+        // A schema-derived artifact block carries the generic artifact title
+        // but a schema-specific create payload. Pointing it at
+        // `help?kind=node-artifact` (the static block) would teach the generic
+        // `{title, content}` payload and reintroduce CAIRN #170, so it points
+        // at its own address, which re-renders the schema block.
         let schema = serde_json::json!({
             "type": "object",
             "required": ["title"],
@@ -1005,22 +1008,40 @@ mod tests {
                 "scratch": { "type": "string" }
             }
         });
-        let schema_block = artifact_affordance_with_schema(
+        let address = "cairn://p/cairn/42/1/builder/board";
+        let spec = artifact_affordance_spec_with_schema(
             ResourceKind::NodeArtifact,
             Some("board"),
             None,
             &schema,
+            None,
         )
-        .expect("schema with properties yields a block");
-        assert!(
-            pointer_affordance_block(&schema_block).is_none(),
-            "schema-aware artifact block must not collapse: {schema_block}"
+        .expect("schema with properties yields a spec");
+        let schema_affordance = affordance_from_spec(spec, address);
+        assert_eq!(
+            pointer_affordance_block(&schema_affordance).as_deref(),
+            Some("\u{2014} ref: cairn://p/cairn/42/1/builder/board?affordance=full")
         );
 
-        // The static contract block for the same kind round-trips and does
-        // collapse, confirming the guard discriminates on block content, not kind.
-        let static_block = affordance_for_kind(ResourceKind::NodeArtifact);
-        assert!(pointer_affordance_block(&static_block).is_some());
+        // The static contract block for the same kind is the help page's.
+        let static_spec =
+            affordance_spec_for_kind(ResourceKind::NodeArtifact, None).expect("a contract");
+        let static_affordance = affordance_from_spec(static_spec, address);
+        assert_eq!(
+            static_affordance.block,
+            affordance_for_kind(ResourceKind::NodeArtifact)
+        );
+        assert_eq!(
+            pointer_affordance_block(&static_affordance).as_deref(),
+            Some("\u{2014} ref: cairn://help?kind=node-artifact")
+        );
+
+        // A reader that asked for the block whole never gets the pointer.
+        let requested = cairn_common::read::Affordance {
+            full_requested: true,
+            ..static_affordance
+        };
+        assert!(pointer_affordance_block(&requested).is_none());
     }
 
     #[test]

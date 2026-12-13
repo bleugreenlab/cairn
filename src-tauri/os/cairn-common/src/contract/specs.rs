@@ -1333,6 +1333,7 @@ pub(crate) const MESSAGE_APPEND: MutationSpec = MutationSpec {
     mode: ChangeMode::Append,
     required: &[CONTENT],
     optional: &[MESSAGE_URGENCY, ESCALATE, MESSAGE_CC],
+    authority: Authority::Anyone,
     label: "send direct message",
     example: "",
 };

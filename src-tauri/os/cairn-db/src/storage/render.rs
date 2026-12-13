@@ -1665,8 +1665,13 @@ impl Carried {
         history: false,
     };
 
+    /// A block the reader asked for whole (`affordance=full`) is carried by
+    /// every pass: it is what the read is for, so it is never shed.
     fn affordance(self, segment: &ReadSegment) -> Option<&Affordance> {
-        segment.affordance.as_ref().filter(|_| self.affordances)
+        segment
+            .affordance
+            .as_ref()
+            .filter(|affordance| self.affordances || affordance.full_requested)
     }
 
     fn history(self, segment: &ReadSegment) -> Option<&str> {
@@ -1905,7 +1910,17 @@ fn assemble_inner(
                 header(&segment.meta, 0, true).len(),
             )
         });
+    let requested = segments.iter().any(|segment| {
+        segment
+            .affordance
+            .as_ref()
+            .is_some_and(|a| a.full_requested)
+    });
     let refusal = match largest_header {
+        Some(_) if requested => format!(
+            "Read batch of {} targets cannot fit below the {ceiling}-byte client delivery limit with the full affordance blocks it asked for (`affordance=full`). Read each full block in a call of its own, or without the other targets.",
+            segments.len()
+        ),
         Some((uri, bytes)) if bytes > ceiling => format!(
             "Read target {} cannot fit below the {ceiling}-byte client delivery limit because its required header exceeds the ceiling.",
             bounded_uri_label(uri)
@@ -2292,6 +2307,8 @@ mod tests {
             .join("\n");
         let mut segment = file_seg("file:bash.rs", &body, 6_178, 0);
         segment.affordance = Some(Affordance {
+            full_ref: String::new(),
+            full_requested: false,
             kind: SegmentKind::File,
             block: format!("## File affordance\n{}", "y".repeat(900)),
             spec: None,
@@ -3462,6 +3479,8 @@ mod tests {
             .join("\n");
         let mut segment = file_seg("file:large", &body, 1_000, 0);
         segment.affordance = Some(Affordance {
+            full_ref: String::new(),
+            full_requested: false,
             kind: SegmentKind::File,
             block: "## File affordance\nUse `offset` to continue.".to_string(),
             spec: None,
@@ -3477,8 +3496,65 @@ mod tests {
     }
 
     #[test]
+    fn a_requested_full_block_survives_every_shedding_pass() {
+        let block = |name: &str| format!("## {name}\n{}", "k(str, a note) ".repeat(150));
+        let segment = |uri: &str, name: &str, requested: bool| {
+            let mut segment = file_seg(uri, "one line", 1, 0);
+            segment.affordance = Some(Affordance {
+                full_ref: "cairn://help?kind=issue".to_string(),
+                full_requested: requested,
+                kind: SegmentKind::Resource,
+                block: block(name),
+                spec: None,
+            });
+            segment
+        };
+        let batch = || {
+            vec![
+                segment("file:a.txt", "Shown contract", false),
+                segment("file:b.txt", "Asked contract", true),
+            ]
+        };
+        // Room for one block beside the headers, not for both: the first pass
+        // fails, and the pass that sheds affordances keeps the asked-for one.
+        let ceiling = block("Asked contract").len() + 600;
+        assert!(2 * block("Asked contract").len() > ceiling);
+        let envelope = assemble(
+            batch(),
+            ReadBudget::Context {
+                byte_ceiling: ceiling,
+            },
+            &DensityMeter,
+        );
+        assert!(envelope.text.len() <= ceiling);
+        assert!(
+            envelope.text.contains(&block("Asked contract")),
+            "{}",
+            envelope.text
+        );
+        assert!(
+            !envelope.text.contains("## Shown contract"),
+            "{}",
+            envelope.text
+        );
+
+        // Too tight to carry the asked-for block at all: refused, naming why.
+        let refused = assemble(
+            batch(),
+            ReadBudget::Context {
+                byte_ceiling: block("Asked contract").len() / 2,
+            },
+            &DensityMeter,
+        );
+        assert!(refused.text.contains("affordance=full"), "{}", refused.text);
+        assert!(!refused.text.contains("## Asked contract"));
+    }
+
+    #[test]
     fn byte_ceiling_preserves_every_target_through_fair_share() {
         let affordance = Affordance {
+            full_ref: String::new(),
+            full_requested: false,
             kind: SegmentKind::File,
             block: "## Read affordance\nUse the continuation URI.".to_string(),
             spec: None,
@@ -3524,6 +3600,8 @@ mod tests {
                 let body = format!("content for target {index}");
                 let mut segment = file_seg(&format!("file:target-{index}"), &body, 1, 0);
                 segment.affordance = Some(Affordance {
+                    full_ref: String::new(),
+                    full_requested: false,
                     kind: SegmentKind::File,
                     block: format!("affordance {index} {}", "x".repeat(2_400)),
                     spec: None,

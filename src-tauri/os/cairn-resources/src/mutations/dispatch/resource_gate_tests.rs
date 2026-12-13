@@ -84,6 +84,51 @@ fn gate_rejects_the_unknown_key_that_caused_the_misdelivery() {
     gate(&it).unwrap_err();
 }
 
+/// A read shows key names and types only, so a refused write carries the
+/// rest: every accepted key typed and with its note, the example, and where
+/// the full contract reads.
+#[test]
+fn a_payload_refusal_teaches_the_full_contract() {
+    let target = "cairn://p/cairn/1/1/builder/messages";
+    let unknown = gate(&item(
+        target,
+        ChangeMode::Append,
+        Some(serde_json::json!({ "content": "hi", "to": "external" })),
+    ))
+    .unwrap_err()
+    .error;
+    let missing = gate(&item(
+        target,
+        ChangeMode::Append,
+        Some(serde_json::json!({ "escalate": true })),
+    ))
+    .unwrap_err()
+    .error;
+    let spec =
+        cairn_common::contract::mutation_spec(ResourceKind::NodeMessages, ChangeMode::Append)
+            .unwrap();
+    let accepted = spec.accepted_keys_display().unwrap();
+    for refusal in [&unknown, &missing] {
+        assert!(
+            refusal.contains(&format!("Accepted keys: {accepted}.")),
+            "{refusal}"
+        );
+        assert!(
+            refusal.contains(&format!("Example: {}", spec.example)),
+            "{refusal}"
+        );
+        assert!(
+            refusal.contains("Full contract: cairn://help?kind=node-messages."),
+            "{refusal}"
+        );
+    }
+    assert!(
+        missing.starts_with("Missing required payload key(s)"),
+        "{missing}"
+    );
+    assert!(unknown.contains("`to`"), "{unknown}");
+}
+
 /// The same append without the stray key still delivers, and the widened
 /// `escalate` key rides along — closing the gate must not cost a real feature.
 #[test]

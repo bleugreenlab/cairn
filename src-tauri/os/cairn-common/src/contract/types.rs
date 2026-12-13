@@ -318,7 +318,12 @@ pub struct MutationSpec {
     pub mode: ChangeMode,
     pub required: &'static [KeySpec],
     pub optional: &'static [KeySpec],
-    /// Short human label ("create issue", "start terminal").
+    /// Who may take this action beyond the key gate. The full contract
+    /// renders it as a clause after the label; the short form as a tag, or
+    /// moves the action out of the list when the reader certainly cannot.
+    pub authority: Authority,
+    /// Short human label ("create issue", "start terminal"), without the
+    /// authority clause.
     pub label: &'static str,
     /// One-line, ready-to-copy `write` call.
     pub example: &'static str,
@@ -348,7 +353,50 @@ fn accepted_keys_display(required: &[KeySpec], optional: &[KeySpec]) -> Option<S
     }
 }
 
+/// What a gated action's full label says about the wait, word for word. One
+/// spelling for every gated action, so an agent learns it once.
+pub const OPERATOR_WAIT_CLAUSE: &str = " waits for the operator's approval (unless a grant already covers it), suspending your turn until they answer";
+
+/// Who may take an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Authority {
+    Anyone,
+    /// The write can cross a named authority boundary (`cairn-resources`'
+    /// `item_authorities`): without a covering grant it raises an operator
+    /// card and suspends the calling turn until answered. `when` continues
+    /// the label to say which payloads wait (", which", "; a patch touching
+    /// ..."); `after` follows the wait clause.
+    OperatorApproval {
+        when: &'static str,
+        after: &'static str,
+    },
+    /// Never an agent's act: the operator takes it in the desktop app.
+    OperatorOnly,
+    /// Only the thread that proposed the row (a tenet) takes it.
+    ProposingThread,
+}
+
+impl Authority {
+    pub fn action(self) -> crate::read::ActionAuthority {
+        use crate::read::ActionAuthority;
+        match self {
+            Authority::Anyone => ActionAuthority::Anyone,
+            Authority::OperatorApproval { when, after } => ActionAuthority::OperatorApproval {
+                when: when.to_string(),
+                after: after.to_string(),
+            },
+            Authority::OperatorOnly => ActionAuthority::OperatorOnly,
+            Authority::ProposingThread => ActionAuthority::ProposingThread,
+        }
+    }
+}
+
 impl MutationSpec {
+    /// The label as the full contract prints it, authority clause included.
+    pub fn full_label(&self) -> String {
+        format!("{}{}", self.label, self.authority.action().label_clause())
+    }
+
     /// ``required `a(str)`; optional `b(bool)` `` — the accepted-key list shared
     /// by the read-side affordance block and the write-side unknown-key
     /// rejection, so what a resource advertises and what it enforces cannot

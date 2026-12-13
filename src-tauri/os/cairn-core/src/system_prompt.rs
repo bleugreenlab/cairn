@@ -206,7 +206,8 @@ spans resources rather than belonging to any single one:
   `cairn://mcp` server, a queue park, unpark or unpin, a branch's catch-up
   mode, a machine-service selection, an account sign-in or usage reset, a
   served-API client grant, inference records, and a stored object's removal.
-  Each such affordance action says so.
+  Each such affordance action is tagged `(operator approval)`, and its full
+  contract says which payloads wait.
 "#;
 
 /// Render the read-side catalog from the contract table: every resource's URI

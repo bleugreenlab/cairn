@@ -220,10 +220,27 @@ pub use policy::{
     load_policy, operator_only_policy_refusal, release_label, set_release, TenetPolicy,
     TenetRelease, OPERATOR_ONLY_POLICY_REFUSAL, RATIFIED_REFUSAL,
 };
+/// Whether the thread `acting` may take a proposing-thread act (withdraw,
+/// dismiss, erratum) on a tenet `proposing` proposed: the same decision a
+/// read's affordance makes when it moves those acts out of a reader's list,
+/// so what a read offers and what a write allows cannot drift.
+pub(crate) fn proposer_may_act(proposing: &str, acting: &str) -> bool {
+    use cairn_common::read::{ActionAuthority, ActionFacts, ReadCaller};
+    !ActionAuthority::ProposingThread.closed_to(
+        &ReadCaller {
+            is_agent: true,
+            acting_thread: Some(acting.to_string()),
+        },
+        &ActionFacts {
+            proposing_thread: Some(proposing.to_string()),
+        },
+    )
+}
+
 pub use read::{
-    for_thread, get, list, list_counted, pending_count, resolve_number, status_filter,
-    thread_for_home, AddedSupersession, EvidenceDismissal, TenetEvidence, TenetFilter, TenetGate,
-    TenetView,
+    for_thread, get, list, list_counted, pending_count, proposing_thread_id, resolve_number,
+    status_filter, thread_for_home, AddedSupersession, EvidenceDismissal, TenetEvidence,
+    TenetFilter, TenetGate, TenetView,
 };
 pub(crate) use read::{lookup_conn, TenetLookup};
 pub use ruling_import::{import_database, import_thread_rulings, ImportReport, ProjectImport};

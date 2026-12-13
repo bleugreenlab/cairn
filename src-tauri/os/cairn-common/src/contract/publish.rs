@@ -49,6 +49,7 @@ pub(crate) const PROJECT_PUBLISH_CONTRACT: ResourceContract = ResourceContract {
         mode: ChangeMode::Append,
         required: &[PUBLISH_ACTION],
         optional: &[PUBLISH_KIND, PUBLISH_COMMIT, PUBLISH_FORCE, PUBLISH_TOOL],
+        authority: Authority::Anyone,
         label: "start a publication",
         example: "write({changes:[{target:\"cairn:@/publish\",mode:\"append\",payload:{action:\"start\"}}]})",
     }],

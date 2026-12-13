@@ -447,9 +447,35 @@ impl AnchoredText {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Affordance {
     pub kind: SegmentKind,
+    /// The displayed block: the full contract as a producer renders it, then
+    /// the short form once the read batch composes it, unless the reader
+    /// asked for the full one.
     pub block: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec: Option<AffordanceSpec>,
+    /// Where the full block reads back exactly: `cairn://help?kind=<slug>`
+    /// for a block the contract alone renders, or the address itself with
+    /// `?affordance=full` for one that depends on a schema or a table.
+    /// Empty for a block with no fuller form (a web page's).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub full_ref: String,
+    /// The reader asked for this block whole (`affordance=full`): it is never
+    /// shortened, collapsed to a pointer, or shed for content.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full_requested: bool,
+}
+
+impl Affordance {
+    /// A block with no spec and no fuller form.
+    pub fn text(kind: SegmentKind, block: impl Into<String>) -> Self {
+        Self {
+            kind,
+            block: block.into(),
+            spec: None,
+            full_ref: String::new(),
+            full_requested: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -459,6 +485,94 @@ pub struct AffordanceSpec {
     pub links: Vec<LinkSpec>,
     pub filters: Vec<FilterSpec>,
     pub actions: Vec<ActionSpec>,
+    /// What the producer knows about the row that decides who may act on it.
+    #[serde(default, skip_serializing_if = "ActionFacts::is_empty")]
+    pub facts: ActionFacts,
+}
+
+/// Facts about the addressed row that an action's [`ActionAuthority`] is
+/// judged against. A fact a producer does not know stays `None`, and an
+/// action that depends on it stays offered.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionFacts {
+    /// The thread id that proposed the row (a tenet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposing_thread: Option<String>,
+}
+
+impl ActionFacts {
+    pub fn is_empty(&self) -> bool {
+        self.proposing_thread.is_none()
+    }
+}
+
+/// Who is reading, as far as deciding which actions are theirs to take.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReadCaller {
+    /// The read comes from an authenticated agent run.
+    pub is_agent: bool,
+    /// The thread id that run acts for, when it acts for one.
+    pub acting_thread: Option<String>,
+}
+
+/// Who may take an action, as it travels on an [`ActionSpec`]: the owned
+/// form of [`crate::contract::Authority`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ActionAuthority {
+    #[default]
+    Anyone,
+    OperatorApproval {
+        when: String,
+        after: String,
+    },
+    OperatorOnly,
+    ProposingThread,
+}
+
+impl ActionAuthority {
+    pub fn is_anyone(&self) -> bool {
+        matches!(self, ActionAuthority::Anyone)
+    }
+
+    /// What the full contract appends to the label.
+    pub fn label_clause(&self) -> String {
+        match self {
+            ActionAuthority::Anyone => String::new(),
+            ActionAuthority::OperatorApproval { when, after } => {
+                format!("{when}{}{after}", crate::contract::OPERATOR_WAIT_CLAUSE)
+            }
+            ActionAuthority::OperatorOnly => " (operator only, in the desktop app)".to_string(),
+            ActionAuthority::ProposingThread => " (proposing thread only)".to_string(),
+        }
+    }
+
+    /// The short form's tag: who besides anyone the action belongs to.
+    pub fn tag(&self) -> Option<&'static str> {
+        match self {
+            ActionAuthority::Anyone => None,
+            ActionAuthority::OperatorApproval { .. } => Some("operator approval"),
+            ActionAuthority::OperatorOnly => Some("operator"),
+            ActionAuthority::ProposingThread => Some("proposing thread"),
+        }
+    }
+
+    /// True only when `caller` certainly cannot take the action on a row with
+    /// `facts`. An operator-gated action can be requested, so it is open; an
+    /// unknown caller or fact leaves the action open.
+    pub fn closed_to(&self, caller: &ReadCaller, facts: &ActionFacts) -> bool {
+        match self {
+            ActionAuthority::Anyone | ActionAuthority::OperatorApproval { .. } => false,
+            ActionAuthority::OperatorOnly => caller.is_agent,
+            ActionAuthority::ProposingThread => match &facts.proposing_thread {
+                Some(proposer) => {
+                    caller.is_agent && caller.acting_thread.as_deref() != Some(proposer.as_str())
+                }
+                None => false,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -490,6 +604,8 @@ pub struct ActionSpec {
     /// A consumer that only builds a payload ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guidance: Option<String>,
+    #[serde(default, skip_serializing_if = "ActionAuthority::is_anyone")]
+    pub authority: ActionAuthority,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

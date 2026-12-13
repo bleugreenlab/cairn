@@ -636,17 +636,42 @@ fn normalize_into(
             ));
         }
         if !errors.is_empty() {
+            // Typed and with notes: the short affordance a reader saw names
+            // keys and types only, so the refusal carries the rest.
+            let mut accepted: Vec<String> = Vec::new();
+            for display in specs.iter().filter_map(|spec| spec.accepted_keys_display()) {
+                if !accepted.contains(&display) {
+                    accepted.push(display);
+                }
+            }
             parts.push(format!(
                 "Unknown payload key(s) at {location}: {}. Accepted keys: {}.",
                 errors.join(", "),
-                known.join(", ")
+                if accepted.is_empty() {
+                    known.join(", ")
+                } else {
+                    accepted.join("; or ")
+                }
             ));
         }
         Err(format!(
-            "{} Example: {} Nothing was applied.",
+            "{} Example: {} Full contract: {}. Nothing was applied.",
             parts.join(" "),
-            specs[0].example
+            specs[0].example,
+            full_contract_ref(kind, &item.target)
         ))
+    }
+}
+
+/// Where a refused write's full contract reads: the kind's help page, or for
+/// a kind whose keys a schema decides (an artifact, a database table), the
+/// target itself with `?affordance=full`.
+pub fn full_contract_ref(kind: ResourceKind, target: &str) -> String {
+    if cairn_common::contract::payload_keys_are_schema_resolved(kind) {
+        let identity = target.split('?').next().unwrap_or(target);
+        format!("{identity}?affordance=full")
+    } else {
+        format!("cairn://help?kind={}", kind.slug())
     }
 }
 

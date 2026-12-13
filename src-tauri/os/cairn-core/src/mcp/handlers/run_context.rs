@@ -185,6 +185,25 @@ pub(crate) async fn authenticated_agent_for_run(
     })
 }
 
+/// The thread id an authenticated agent's job acts for, when it acts for
+/// one; the same lineage a tenet proposer resolves.
+pub async fn acting_thread_id(
+    dbs: &crate::db::DbState,
+    agent: &AuthenticatedAgent,
+) -> Option<String> {
+    let db = crate::execution::routing::routing_db_for_id(dbs, &agent.run_id)
+        .await
+        .ok()?;
+    db.query_opt(
+        "SELECT thread_id FROM jobs WHERE id = ?1 AND thread_id IS NOT NULL",
+        (agent.job_id.clone(),),
+        |row| row.text(0),
+    )
+    .await
+    .ok()
+    .flatten()
+}
+
 pub async fn lookup_home_uri_by_run_id(db: &LocalDb, run_id: &str) -> Result<String, String> {
     resolve_home_uri_by_run_id(db, run_id)
         .await

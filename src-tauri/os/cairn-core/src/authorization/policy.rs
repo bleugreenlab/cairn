@@ -398,10 +398,8 @@ mod tests {
         use cairn_common::contract::{mutation_spec, ChangeMode};
         let spec = mutation_spec(cairn_uri::ResourceKind::Settings, ChangeMode::Patch)
             .expect("cairn://settings takes a patch");
-        let named: Vec<&str> = spec
-            .label
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .collect();
+        let label = spec.full_label();
+        let named: Vec<&str> = label.split(|c: char| !c.is_ascii_alphanumeric()).collect();
         for key in spec.optional.iter().map(|key| key.key) {
             if key == "expectedRevision" {
                 continue;
@@ -413,8 +411,7 @@ mod tests {
             assert_eq!(
                 named.contains(&key),
                 waits,
-                "`{key}`: the settings action must name a section exactly when its patch waits for the operator: {}",
-                spec.label
+                "`{key}`: the settings action must name a section exactly when its patch waits for the operator: {label}"
             );
         }
     }

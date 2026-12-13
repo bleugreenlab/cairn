@@ -366,6 +366,7 @@ mod tests {
 
     fn action(label: &str, mode: &str, uri: &str, required: Vec<KeyInfo>) -> ActionSpec {
         ActionSpec {
+            authority: Default::default(),
             label: label.to_string(),
             mode: mode.to_string(),
             uri_template: "cairn://p/{project}/{number}".to_string(),
@@ -382,6 +383,7 @@ mod tests {
     /// so the wire shape is written out here.
     fn issue_spec() -> AffordanceSpec {
         AffordanceSpec {
+            facts: Default::default(),
             kind: "issue".to_string(),
             name: "Issue".to_string(),
             links: Vec::new(),

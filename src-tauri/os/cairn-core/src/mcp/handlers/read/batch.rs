@@ -198,19 +198,24 @@ pub async fn compose_read(
         mark_opened_results(orch, request, run_id, &segments).await;
     }
 
+    // Every block reads in its short form, rendered from its spec for this
+    // reader, unless the reader asked for it whole.
+    let caller = read_caller(orch, request, &segments).await;
+    shorten_affordances(&mut segments, &caller);
+
     // Only model-facing reads collapse affordances. Code under the same run
-    // gets full blocks without affecting the model's later read.
+    // gets its blocks without affecting the model's later read.
     let model_run = request
         .run_id
         .as_deref()
         .filter(|_| request.is_model_facing());
 
-    // Session-scoped affordance collapse (CAIRN-2592): the full affordance block
-    // for a resource kind renders once per session. A later read whose block was
-    // already shown collapses to a one-line `cairn://help?kind=<slug>` pointer,
-    // keeping the full reference one cheap read away without re-paying the whole
-    // block. Keyed by block-content hash so
-    // schema-distinct artifact blocks never collapse into one another.
+    // Session-scoped affordance collapse (CAIRN-2592): a block renders once
+    // per run. A later read whose displayed block was already shown collapses
+    // to a one-line pointer at its `full_ref`. Keyed by the displayed block's
+    // hash, so schema-distinct artifact blocks, or one short form whose
+    // refused actions differ, never collapse into one another. A block the
+    // reader asked for whole is never collapsed.
     let mut first_shown: Vec<u64> = Vec::new();
     if let Some(run_id) = model_run {
         // Distinct affordance blocks still present. Deciding per distinct hash
@@ -219,7 +224,11 @@ pub async fn compose_read(
         // full block and a pointer for the same kind in the same call.
         let mut hashes: Vec<u64> = Vec::new();
         for segment in &segments {
-            if let Some(affordance) = &segment.affordance {
+            if let Some(affordance) = segment
+                .affordance
+                .as_ref()
+                .filter(|affordance| !affordance.full_requested)
+            {
                 let hash = crate::dispatch::hash_content(&affordance.block);
                 if !hashes.contains(&hash) {
                     hashes.push(hash);
@@ -236,13 +245,10 @@ pub async fn compose_read(
             for segment in &mut segments {
                 if let Some(affordance) = &mut segment.affordance {
                     let hash = crate::dispatch::hash_content(&affordance.block);
-                    // Collapse only blocks that faithfully round-trip through the
-                    // help projection; `pointer_affordance_block` returns None for
-                    // schema-derived artifact blocks, which stay full.
                     if already_seen.contains(&hash) {
                         if let Some(pointer) =
                             crate::resource_support::affordance::pointer_affordance_block(
-                                &affordance.block,
+                                affordance,
                             )
                         {
                             affordance.block = pointer;
@@ -344,12 +350,11 @@ pub async fn compose_read(
 const UNCOUNTED_REREAD_PASSES: usize = 8;
 
 /// When `segments` would not deliver every target's content whole beside their
-/// full affordance blocks within `budget`, put each block's one-line
-/// `cairn://help?kind=` pointer in its place, so content is cut only if the
-/// batch still does not fit. The pointer reads back as the exact block, so
-/// nothing is withheld. A block with no faithful pointer (a schema-derived
-/// artifact or database block) stays full. Returns the hashes of the full
-/// blocks replaced.
+/// affordance blocks within `budget`, put each block's one-line pointer at its
+/// `full_ref` in its place, so content is cut only if the batch still does
+/// not fit. The pointer reads back as the exact full block, so nothing is
+/// withheld. A block the reader asked for whole, or one with no fuller form
+/// (a web page's), stays. Returns the hashes of the blocks replaced.
 fn shed_affordances_before_content(
     segments: &mut [ReadSegment],
     budget: view::ReadBudget,
@@ -364,7 +369,7 @@ fn shed_affordances_before_content(
         .filter_map(|segment| segment.affordance.as_mut())
     {
         if let Some(pointer) =
-            crate::resource_support::affordance::pointer_affordance_block(&affordance.block)
+            crate::resource_support::affordance::pointer_affordance_block(affordance)
         {
             let hash = crate::dispatch::hash_content(&affordance.block);
             if !shed.contains(&hash) {
@@ -491,7 +496,15 @@ async fn produce_translated_segment(
     }
     let target = normalized.as_str();
     if is_cairn_resource_target(target) {
+        let (target, full_affordance) = match take_affordance_form(target) {
+            Ok(taken) => taken,
+            Err(error) => return Produced::Segment(error_segment(target, error)),
+        };
+        let target = target.as_str();
         let mut segment = produce_resource_segment(orch, request, target).await;
+        if let Some(affordance) = segment.affordance.as_mut() {
+            affordance.full_requested = full_affordance;
+        }
         if crate::resource_support::home::is_home_relative_target(requested_target) {
             let identity = requested_target
                 .split('?')
@@ -862,6 +875,77 @@ fn strip_query_keys(target: &str, keys: &[&str]) -> String {
     }
 }
 
+/// A resource target's `affordance=full|short`, the reader's choice of
+/// affordance form: peeled off before the resource reads it, so no producer
+/// sees or refuses it.
+fn take_affordance_form(target: &str) -> Result<(String, bool), String> {
+    let Ok(split) = split_target_query(target) else {
+        return Ok((target.to_string(), false));
+    };
+    let Some(param) = split.params.iter().rev().find(|p| p.key == "affordance") else {
+        return Ok((target.to_string(), false));
+    };
+    let full = match param.value.as_str() {
+        "full" => true,
+        "short" => false,
+        other => {
+            return Err(format!(
+                "`affordance` takes `full` (the whole contract: every key's meaning and an example) or `short` (the default), not `{other}`"
+            ))
+        }
+    };
+    Ok((strip_query_keys(target, &["affordance"]), full))
+}
+
+/// Who is reading, for judging which actions are theirs. Looked up only when
+/// some block holds an action an agent could be refused.
+async fn read_caller(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    segments: &[ReadSegment],
+) -> cairn_common::read::ReadCaller {
+    use cairn_common::read::ActionAuthority;
+    let judged = segments
+        .iter()
+        .filter_map(|segment| segment.affordance.as_ref()?.spec.as_ref())
+        .flat_map(|spec| &spec.actions)
+        .any(|action| {
+            matches!(
+                action.authority,
+                ActionAuthority::OperatorOnly | ActionAuthority::ProposingThread
+            )
+        });
+    if !judged || request.run_id.is_none() {
+        return Default::default();
+    }
+    match crate::mcp::handlers::run_context::authenticated_agent(&orch.db, request).await {
+        Ok(agent) => cairn_common::read::ReadCaller {
+            is_agent: true,
+            acting_thread: crate::mcp::handlers::run_context::acting_thread_id(&orch.db, &agent)
+                .await,
+        },
+        Err(_) => Default::default(),
+    }
+}
+
+/// Each block in the short form for `caller`, except one the reader asked
+/// for whole.
+fn shorten_affordances(segments: &mut [ReadSegment], caller: &cairn_common::read::ReadCaller) {
+    for affordance in segments
+        .iter_mut()
+        .filter_map(|segment| segment.affordance.as_mut())
+        .filter(|affordance| !affordance.full_requested)
+    {
+        if let Some(spec) = &affordance.spec {
+            affordance.block = crate::resource_support::affordance::render_affordance_short(
+                spec,
+                caller,
+                &affordance.full_ref,
+            );
+        }
+    }
+}
+
 /// A web target's bare `?full` flag: the reader's, never the site's. It is
 /// peeled off the URL before the fetch, and only in its bare form, so a site's
 /// own `full=...` parameter still reaches the site.
@@ -881,7 +965,7 @@ fn take_full_flag(target: &str) -> (String, bool) {
 
 /// The affordance a web read carries: web targets are no `cairn://` resource
 /// kind, so their read flags are listed here rather than in a contract.
-const WEB_AFFORDANCE: &str = "## Web page\n\n### filters\n- `full` (no value) — the whole page; an HTML page otherwise reads as its main content (navigation, sidebars and footers dropped) under its title and URL\n- `grep=REGEX` (universal) · `offset`/`limit` — line window";
+const WEB_AFFORDANCE: &str = "## Web page\n- `full` (no value) — the whole page; an HTML page otherwise reads as its main content (navigation, sidebars and footers dropped) under its title and URL\n";
 
 /// A web/PDF segment: fetch markdown through the active web-fetch or PDF
 /// provider, then either grep the markdown (universal grep over the
@@ -917,11 +1001,7 @@ async fn produce_web_segment(
         origin: None,
         callback_id: request.callback_id.clone(),
     };
-    let affordance = cairn_common::read::Affordance {
-        kind: SegmentKind::Web,
-        block: WEB_AFFORDANCE.to_string(),
-        spec: None,
-    };
+    let affordance = cairn_common::read::Affordance::text(SegmentKind::Web, WEB_AFFORDANCE);
     match crate::mcp::handlers::web::read_web_markdown(orch, &web_request).await {
         Ok(markdown) => {
             if let Some(payload) = grep_payload {
@@ -1629,6 +1709,8 @@ mod tests {
     #[test]
     fn assemble_dedupes_affordances_after_content() {
         let affordance = Affordance {
+            full_ref: String::new(),
+            full_requested: false,
             kind: SegmentKind::Resource,
             block: "--- actions ---".to_string(),
             spec: None,
@@ -1671,11 +1753,7 @@ mod tests {
         .map(|(uri, kind)| {
             let mut segment = file_segment(uri, 220);
             segment.meta.kind = SegmentKind::Resource;
-            segment.affordance = Some(Affordance {
-                kind: SegmentKind::Resource,
-                block: crate::resource_support::affordance::affordance_for_kind(kind),
-                spec: None,
-            });
+            segment.affordance = Some(full_affordance(kind, uri));
             segment
         })
         .collect();
@@ -1718,14 +1796,78 @@ mod tests {
 
         // A batch that fits whole keeps its full blocks.
         let mut small = vec![file_segment("cairn://p/X/2", 2)];
-        small[0].affordance = Some(Affordance {
-            kind: SegmentKind::Resource,
-            block: crate::resource_support::affordance::affordance_for_kind(
-                cairn_uri::ResourceKind::Issue,
-            ),
-            spec: None,
-        });
+        small[0].affordance = Some(full_affordance(
+            cairn_uri::ResourceKind::Issue,
+            "cairn://p/X/2",
+        ));
         assert!(shed_affordances_before_content(&mut small, budget, meter).is_empty());
+
+        // A block the reader asked for whole is never shed.
+        let mut asked = vec![file_segment("cairn://p/X/1", 220)];
+        asked[0].meta.kind = SegmentKind::Resource;
+        let mut affordance = full_affordance(cairn_uri::ResourceKind::Issue, "cairn://p/X/1");
+        affordance.full_requested = true;
+        asked[0].affordance = Some(affordance);
+        let tiny = view::ReadBudget::Context {
+            byte_ceiling: 2_000,
+        };
+        assert!(shed_affordances_before_content(&mut asked, tiny, meter).is_empty());
+    }
+
+    /// A resource read's affordance as its producer builds it: the full block
+    /// and where it reads back.
+    fn full_affordance(kind: cairn_uri::ResourceKind, uri: &str) -> Affordance {
+        crate::resource_support::affordance::affordance_from_spec(
+            crate::resource_support::affordance::affordance_spec_for_kind(kind, None)
+                .expect("a contract"),
+            uri,
+        )
+    }
+
+    /// `affordance=` is the reader's key: peeled off before any producer sees
+    /// it, `full` keeps the whole block, and a bad value is refused naming
+    /// both forms. Every other block reads in its short form.
+    #[test]
+    fn the_affordance_key_chooses_the_form_and_never_reaches_the_resource() {
+        assert_eq!(
+            take_affordance_form("cairn://p/X/1?limit=4&affordance=full").unwrap(),
+            ("cairn://p/X/1?limit=4".to_string(), true)
+        );
+        assert_eq!(
+            take_affordance_form("cairn://p/X/1?affordance=short").unwrap(),
+            ("cairn://p/X/1".to_string(), false)
+        );
+        assert_eq!(
+            take_affordance_form("cairn://p/X/1").unwrap(),
+            ("cairn://p/X/1".to_string(), false)
+        );
+        let refusal = take_affordance_form("cairn://p/X/1?affordance=all").unwrap_err();
+        assert!(
+            refusal.contains("`full`") && refusal.contains("`short`"),
+            "{refusal}"
+        );
+
+        let kind = cairn_uri::ResourceKind::Issue;
+        let mut segments = vec![
+            file_segment("cairn://p/X/1", 1),
+            file_segment("cairn://p/X/2", 1),
+        ];
+        segments[0].affordance = Some(full_affordance(kind, "cairn://p/X/1"));
+        let mut asked = full_affordance(kind, "cairn://p/X/2");
+        asked.full_requested = true;
+        segments[1].affordance = Some(asked);
+        shorten_affordances(&mut segments, &Default::default());
+        let short = &segments[0].affordance.as_ref().unwrap().block;
+        assert!(
+            short.starts_with(
+                "## Issue details \u{b7} every key and example: cairn://help?kind=issue\n"
+            ),
+            "{short}"
+        );
+        assert_eq!(
+            segments[1].affordance.as_ref().unwrap().block,
+            crate::resource_support::affordance::affordance_for_kind(kind)
+        );
     }
     #[tokio::test]
     async fn read_batch_composes_real_file_targets() {

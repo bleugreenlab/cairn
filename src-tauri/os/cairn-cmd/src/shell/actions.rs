@@ -436,6 +436,7 @@ mod tests {
         optional: Vec<KeyInfo>,
     ) -> ActionSpec {
         ActionSpec {
+            authority: Default::default(),
             label: label.to_string(),
             mode: mode.to_string(),
             uri_template: "cairn://p/{project}/{number}".to_string(),
@@ -450,6 +451,7 @@ mod tests {
     /// The issue affordance, as a read actually returns it.
     fn issue_spec() -> AffordanceSpec {
         AffordanceSpec {
+            facts: Default::default(),
             kind: "issue".to_string(),
             name: "Issue".to_string(),
             links: Vec::new(),
@@ -512,6 +514,7 @@ mod tests {
             Vec::new(),
         );
         let spec = AffordanceSpec {
+            facts: Default::default(),
             kind: "project".into(),
             name: "Project".into(),
             links: Vec::new(),
