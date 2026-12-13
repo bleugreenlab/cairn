@@ -1,12 +1,12 @@
-//! The release publisher as the fleet surfaces present it: a role its host
-//! machine has, not a machine.
+//! Publishers as the fleet surfaces present them: roles their host machine
+//! has, not machines.
 //!
-//! A `publishOnly` executor is a second `cairn-exec` under its own account on
-//! a host that already runs an ordinary executor (docs/executor.md, "Publishes
-//! only"). Placement, enrolment and the isolation probe treat it as the
-//! executor it is. Everything that lists or counts machines asks here instead,
-//! so it is folded into its host's row as one readiness line and never counted
-//! as a machine of its own.
+//! A `publishOnly` executor is a further `cairn-exec` under its own account on
+//! a host that already runs an ordinary executor, one per publication kind
+//! (docs/executor.md, "Publishes only"). Placement, enrolment and the
+//! isolation probe treat it as the executor it is. Everything that lists or
+//! counts machines asks here instead, so each is folded into its host's row as
+//! one readiness line and never counted as a machine of its own.
 
 use std::collections::HashMap;
 

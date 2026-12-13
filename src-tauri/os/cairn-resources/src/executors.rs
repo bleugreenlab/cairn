@@ -710,47 +710,80 @@ pub(crate) fn render_fleet(
     out
 }
 
-/// Publishers with no host row to fold into: alone on their host, or beside
-/// an ordinary executor this listing does not show. Still not machines: they
-/// take publication legs only, so nothing else can be placed on them.
+/// Publishers with no host row to fold into: alone on their host, beside
+/// only other publishers, or beside an ordinary executor this listing does
+/// not show. Still not machines: they take publication legs only, so nothing
+/// else can be placed on them. Publishers of one machine are listed together,
+/// under the one the others fold into.
 fn lone_publishers_section(publishers: &[&FleetPublisher]) -> String {
     if publishers.is_empty() {
         return String::new();
     }
     let mut out = String::from(
-        "## Publishers without a machine row\n\nA release publisher on a host with no ordinary executor listed here. It takes publication legs only, so it is not a machine work can be placed on and is not counted above.\n\n",
+        "## Publishers without a machine row\n\nA publisher on a host with no ordinary executor listed here; publishers that share a machine are listed together. They take publication legs only, so they are not machines work can be placed on and are not counted above.\n\n",
     );
-    for publisher in publishers {
+    let listed_here = |executor_id: &str| {
+        publishers
+            .iter()
+            .any(|publisher| publisher.executor_id == executor_id)
+    };
+    for publisher in publishers.iter().filter(|publisher| {
+        !publisher
+            .host_executor_id
+            .as_deref()
+            .is_some_and(listed_here)
+    }) {
         out.push_str(&format!(
             "- {}: publisher {}; read cairn://executors/{}\n",
             publisher.name,
             publisher.readiness(),
             publisher.name
         ));
+        for member in publishers.iter().filter(|member| {
+            member.host_executor_id.as_deref() == Some(publisher.executor_id.as_str())
+        }) {
+            out.push_str(&format!(
+                "  - {}, on the same machine: publisher {}; read cairn://executors/{}\n",
+                member.name,
+                member.readiness(),
+                member.name
+            ));
+        }
     }
     out.push('\n');
     out
 }
 
-/// The `## Publisher` section of a host machine's page: the publisher that
-/// shares it, whether it can publish now, and where its full detail is.
-/// Nothing when no publisher shares the machine.
+/// The publisher section of a host machine's page: each publisher that shares
+/// it, whether it can publish now, and where its full detail is. Nothing when
+/// no publisher shares the machine.
 pub(crate) fn render_host_publisher(
     host_executor_id: &str,
     publishers: &[FleetPublisher],
 ) -> String {
-    publishers
+    let hosted: Vec<&FleetPublisher> = publishers
         .iter()
         .filter(|publisher| publisher.host_executor_id.as_deref() == Some(host_executor_id))
-        .map(|publisher| {
-            format!(
-                "\n## Publisher\n\n- Publisher: {}\n- {} is the release publisher on this machine: a second executor under its own account that takes publication legs only. It is a role this machine has, not a machine of its own. Its isolation verdict, toolchain probes, build prerequisites and release-secret custody: cairn://executors/{}\n",
-                publisher.readiness(),
-                publisher.name,
-                publisher.name
-            )
-        })
-        .collect()
+        .collect();
+    if hosted.is_empty() {
+        return String::new();
+    }
+    let heading = if hosted.len() == 1 {
+        "Publisher"
+    } else {
+        "Publishers"
+    };
+    let mut out = format!("\n## {heading}\n\n");
+    for publisher in &hosted {
+        out.push_str(&format!(
+            "- Publisher: {} ({}; read cairn://executors/{})\n",
+            publisher.readiness(),
+            publisher.name,
+            publisher.name
+        ));
+    }
+    out.push_str("\nEach publisher is a further executor on this machine under its own account that takes publication legs only, of the kinds it was enrolled for. It is a role this machine has, not a machine of its own. Its own page carries its isolation verdict, toolchain probes, build prerequisites and release-secret custody.\n");
+    out
 }
 
 /// A publisher's own page, retitled so it reads as the publisher on its host
@@ -772,12 +805,12 @@ pub(crate) fn frame_as_publisher(
     let body = page.strip_prefix(&heading).unwrap_or(&page);
     let opening = match (&publisher.host_name, &publisher.host_executor_id) {
         (Some(host), Some(_)) => format!(
-            "# The publisher on {host}\n\n{} is the release publisher on {host}'s machine, not a machine of its own: a second executor under its own account that takes publication legs only. Publisher: {}. {host}'s row and page (cairn://executors/{host}) carry this line; the executor facts below are its own.\n\n",
+            "# A publisher on {host}\n\n{} is a publisher on {host}'s machine, not a machine of its own: a further executor under its own account that takes publication legs only. Publisher: {}. {host}'s row and page (cairn://executors/{host}) carry this line; the executor facts below are its own.\n\n",
             publisher.name,
             publisher.readiness(),
         ),
         _ => format!(
-            "# A publisher alone on its host\n\n{} is a release publisher on a host with no ordinary executor. It takes publication legs only, so it is not a machine work can be placed on. Publisher: {}.\n\n",
+            "# A publisher on a host with no ordinary executor\n\n{} is a publisher on a host with no ordinary executor; any other publisher on the same host is listed under Publishers below. It takes publication legs only, so it is not a machine work can be placed on. Publisher: {}.\n\n",
             publisher.name,
             publisher.readiness(),
         ),
@@ -11729,6 +11762,126 @@ pub(crate) mod tests {
             absent.contains("- Publisher: not ready — not attached (cairn-publish"),
             "{absent}"
         );
+    }
+
+    /// Two publishers of disjoint kinds on one host fold into its one row,
+    /// a line each in name order, and its page names both under one heading.
+    #[test]
+    fn two_publishers_on_one_host_are_two_lines_on_its_row() {
+        let mut fedora = inspection("fedora", false);
+        fedora.health.identity.executor_id = "fedora".into();
+        let publisher = |id: &str| {
+            let mut publisher = inspection(id, false);
+            publisher.health.identity.executor_id = id.into();
+            publisher.health.role = MachineRole::PublishOnly;
+            publisher
+        };
+        let attached = [
+            fedora,
+            publisher("cairn-release"),
+            publisher("cairn-publish"),
+        ];
+        let hosts = std::collections::HashMap::from([
+            ("cairn-publish".to_string(), "fedora".to_string()),
+            ("cairn-release".to_string(), "fedora".to_string()),
+        ]);
+        let publishers = cairn_core::internal::fleet::publishers::fleet_publishers(
+            attached.iter().map(|executor| &executor.health),
+            &[],
+            &hosts,
+            CAPTURED_AT,
+        );
+        let listed = render_fleet(
+            &attached,
+            &[],
+            &[],
+            None,
+            CAPTURED_AT,
+            false,
+            &Default::default(),
+            &publishers,
+        );
+        assert!(
+            listed.contains("1 executor attached to this runner."),
+            "{listed}"
+        );
+        assert_eq!(listed.matches("## fedora\n").count(), 1, "{listed}");
+        for name in ["cairn-publish", "cairn-release"] {
+            assert!(!listed.contains(&format!("## {name}")), "{listed}");
+        }
+        let publish_line = listed.find("- Publisher: not ready — isolation unmeasured: executor not started as a publisher (cairn-publish,");
+        let release_line = listed.find("- Publisher: not ready — isolation unmeasured: executor not started as a publisher (cairn-release,");
+        assert!(
+            matches!((publish_line, release_line), (Some(a), Some(b)) if a < b),
+            "{listed}"
+        );
+
+        let page = render_host_publisher("fedora", &publishers);
+        assert!(page.starts_with("\n## Publishers\n\n"), "{page}");
+        assert_eq!(page.matches("## Publisher").count(), 1, "{page}");
+        assert!(
+            page.contains("(cairn-publish; read cairn://executors/cairn-publish)\n- Publisher: "),
+            "{page}"
+        );
+        assert!(
+            page.contains("(cairn-release; read cairn://executors/cairn-release)\n"),
+            "{page}"
+        );
+
+        let one = render_host_publisher("fedora", &publishers[..1]);
+        assert!(one.starts_with("\n## Publisher\n\n- Publisher: "), "{one}");
+        assert!(render_host_publisher("elsewhere", &publishers).is_empty());
+    }
+
+    /// Two publishers on a machine with no ordinary executor are listed
+    /// together, the second under the first, and neither is a machine.
+    #[test]
+    fn publishers_of_one_machine_without_an_ordinary_executor_are_listed_together() {
+        let mut local = inspection("local", true);
+        local.health.identity.executor_id = "local".into();
+        let publisher = |id: &str| {
+            let mut publisher = inspection(id, false);
+            publisher.health.identity.executor_id = id.into();
+            publisher.health.role = MachineRole::PublishOnly;
+            publisher
+        };
+        let attached = [
+            local,
+            publisher("cairn-release"),
+            publisher("cairn-publish"),
+        ];
+        let hosts = std::collections::HashMap::from([(
+            "cairn-release".to_string(),
+            "cairn-publish".to_string(),
+        )]);
+        let publishers = cairn_core::internal::fleet::publishers::fleet_publishers(
+            attached.iter().map(|executor| &executor.health),
+            &[],
+            &hosts,
+            CAPTURED_AT,
+        );
+        let listed = render_fleet(
+            &attached,
+            &[],
+            &[],
+            None,
+            CAPTURED_AT,
+            false,
+            &Default::default(),
+            &publishers,
+        );
+        assert!(
+            listed.contains("1 executor attached to this runner."),
+            "{listed}"
+        );
+        for name in ["cairn-publish", "cairn-release"] {
+            assert!(!listed.contains(&format!("## {name}")), "{listed}");
+        }
+        assert!(
+            listed.contains("- cairn-publish: publisher not ready — isolation unmeasured: executor not started as a publisher; read cairn://executors/cairn-publish\n  - cairn-release, on the same machine: publisher not ready"),
+            "{listed}"
+        );
+        assert_eq!(listed.matches("- cairn-release").count(), 1, "{listed}");
     }
 
     /// A service box does not sleep: its silence is an incident on the page,

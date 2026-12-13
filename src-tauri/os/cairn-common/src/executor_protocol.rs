@@ -30092,10 +30092,11 @@ impl CompileCacheHealth {
 }
 
 /// A `publishOnly` executor as the fleet surfaces present it: a role its host
-/// machine has, not a machine of its own. The release publisher is a second
-/// `cairn-exec` under its own account on a host that already runs an ordinary
-/// executor (docs/executor.md, "Publishes only"), so listing it beside that
-/// executor would count one machine twice.
+/// machine has, not a machine of its own. A publisher is a further
+/// `cairn-exec` under its own account on a host that runs an ordinary
+/// executor and possibly other publishers of other publication kinds
+/// (docs/executor.md, "Publishes only"), so listing it beside them would
+/// count one machine twice.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct FleetPublisher {
@@ -30103,8 +30104,10 @@ pub struct FleetPublisher {
     /// The name `cairn://executors/<name>` resolves, which carries its full
     /// detail.
     pub name: String,
-    /// The ordinary executor that shares its host, whose row carries it.
-    /// Absent for a publisher alone on its host.
+    /// The enrolment that shares its host and whose row carries it: the
+    /// ordinary executor, or on a host with only publishers, the one with the
+    /// lowest executor ID. Absent for a publisher alone on its host, or the
+    /// one that carries the others.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_executor_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

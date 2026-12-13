@@ -1244,24 +1244,34 @@ impl FleetConfig {
             .collect()
     }
 
-    /// Each publisher that shares its machine with an ordinary enrolment, as
-    /// `(publisher executor ID, host executor ID)`. This is the pairing
-    /// enrolment admits (a publisher beside a machine's ordinary executor),
-    /// read from the same recorded host identities. A publisher alone on its
-    /// machine has no entry.
+    /// Each publisher that shares its machine with another enrolment, as
+    /// `(publisher executor ID, host executor ID)`: the enrolment whose row
+    /// carries it, read from the recorded host identities. That is the
+    /// machine's ordinary enrolment, or, on a machine whose only enrolments
+    /// are publishers (enrolled before the ordinary one, or left after it was
+    /// removed), the publisher with the lowest executor ID, which keeps its
+    /// own row and has no entry. A publisher alone on its machine has none.
     pub fn publisher_hosts(&self) -> Vec<(String, String)> {
         let identities = &self.remote_host_identities;
+        let is_publisher = |id: &str| self.machine_role(id) == MachineRole::PublishOnly;
         identities
             .iter()
-            .filter(|(id, _)| self.machine_role(id) == MachineRole::PublishOnly)
+            .filter(|(id, _)| is_publisher(id))
             .filter_map(|(publisher, identity)| {
-                identities
-                    .iter()
-                    .find(|(host, host_identity)| {
-                        *host != publisher
-                            && *host_identity == identity
-                            && self.remote_executors.contains_key(*host)
-                            && self.machine_role(host) != MachineRole::PublishOnly
+                let others = || {
+                    identities.iter().filter(move |(other, other_identity)| {
+                        *other != publisher
+                            && *other_identity == identity
+                            && self.remote_executors.contains_key(*other)
+                    })
+                };
+                others()
+                    .find(|(other, _)| !is_publisher(other))
+                    .or_else(|| {
+                        others()
+                            .filter(|(other, _)| is_publisher(other))
+                            .min_by_key(|(other, _)| *other)
+                            .filter(|(anchor, _)| *anchor < publisher)
                     })
                     .map(|(host, _)| (publisher.clone(), host.clone()))
             })
@@ -2178,6 +2188,46 @@ desktopAutomation:
         let yaml = "machineServices:\n  axon/axon:\n    machines:\n      BGLab Win: {}\n";
         let config: FleetConfig = serde_yaml::from_str(yaml).unwrap();
         config.validate().unwrap_err();
+    }
+
+    /// Publishers fold into their machine's ordinary enrolment, and on a
+    /// machine with none into its first publisher, so one machine stays one
+    /// row however its enrolments arrived or left.
+    #[test]
+    fn publishers_fold_into_the_ordinary_enrolment_or_else_the_first_publisher() {
+        let enrol = |config: &mut FleetConfig, id: &str, role: MachineRole| {
+            let remote: RemoteExecutorConfig = serde_json::from_value(serde_json::json!({
+                "host":"halo.test", "sshUser":id, "binaryPath":format!("/home/{id}/cairn-exec"),
+                "cairnHome":format!("/home/{id}/.cairn-exec"), "executorId":id,
+                "deviceId":format!("{id}-device"), "displayName":id, "projectIds":[]
+            }))
+            .unwrap();
+            config.remote_executors.insert(id.into(), remote);
+            config
+                .remote_host_identities
+                .insert(id.into(), "halo-id".into());
+            config.set_machine_role(id, role);
+        };
+        let mut config = FleetConfig::default();
+        enrol(&mut config, "cairn-release", MachineRole::PublishOnly);
+        assert!(config.publisher_hosts().is_empty(), "one publisher alone");
+
+        enrol(&mut config, "cairn-publish", MachineRole::PublishOnly);
+        assert_eq!(
+            config.publisher_hosts(),
+            vec![("cairn-release".to_string(), "cairn-publish".to_string())]
+        );
+
+        enrol(&mut config, "halo", MachineRole::General);
+        let mut hosts = config.publisher_hosts();
+        hosts.sort();
+        assert_eq!(
+            hosts,
+            vec![
+                ("cairn-publish".to_string(), "halo".to_string()),
+                ("cairn-release".to_string(), "halo".to_string()),
+            ]
+        );
     }
 }
 
