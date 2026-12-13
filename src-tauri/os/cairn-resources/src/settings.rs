@@ -106,6 +106,10 @@ pub(super) async fn read_settings(orch: &Orchestrator) -> Result<String, String>
         settings.max_concurrent_executions
     ));
     out.push_str(&format!(
+        "- maxPacedExecutions: {}\n",
+        settings.max_paced_executions
+    ));
+    out.push_str(&format!(
         "- threadCompactThreshold: {}\n",
         settings.thread_compact_threshold
     ));

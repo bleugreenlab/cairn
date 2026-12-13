@@ -448,19 +448,26 @@ pub(super) fn render(view: &QueueView) -> String {
     let queued = view
         .items
         .iter()
-        .filter(|row| row.item.in_line().is_some())
+        .filter(|row| !row.item.paced && row.item.in_line().is_some())
         .count();
+    let paced = view.items.iter().filter(|row| row.item.paced).count();
     let mut out = format!(
-        "# Queue\n\nRunning {running} of {}; {queued} queued\n",
+        "# Queue\n\nRunning {running} of {}; {queued} queued",
         view.global_cap
     );
+    // Paced work runs above the seats and is counted apart from them.
+    if paced > 0 {
+        out.push_str(&format!("; {paced} paced"));
+    }
+    out.push('\n');
     // Each group keeps the authority's order; only a row's state carries a
     // number, and only when the row takes room.
-    let groups: [QueueGroup; 4] = [
+    let groups: [QueueGroup; 5] = [
         ("Running", |item| item.runs),
-        ("Queued", |item| item.in_line().is_some()),
+        ("Paced", |item| item.paced),
+        ("Queued", |item| !item.paced && item.in_line().is_some()),
         ("Waiting", |item| {
-            !item.runs && !item.parked && item.in_line().is_none()
+            !item.runs && !item.paced && !item.parked && item.in_line().is_none()
         }),
         ("Parked", |item| item.parked),
     ];
@@ -552,6 +559,7 @@ mod tests {
             thread_id: Some("t".into()),
             rank,
             runs,
+            paced: false,
             parked: rank.is_none(),
             activity,
             external_wait: (activity == Activity::Dormant).then_some("review"),
@@ -603,7 +611,8 @@ mod tests {
             global_cap: 2,
         };
         let text = render(&view);
-        assert!(text.contains("Running 2 of 2; 1 queued"));
+        assert!(text.contains("Running 2 of 2; 1 queued\n"), "{text}");
+        assert!(!text.contains("paced"), "no paced count when none: {text}");
         // Each entry is named by the execution URI a queue action takes.
         let a = "cairn://p/prj/1/executions/1";
         let b = "cairn://p/prj/1/executions/2";

@@ -2558,3 +2558,46 @@ async fn replacement_intent_is_scoped_to_earlier_own_head_requests() {
         .unwrap();
     assert_eq!(retained, expected);
 }
+
+/// A paced filing's mark does not hold an ordinary filer that joins it
+/// deferred; a paced filing joining an ordinary request does not demote it.
+#[tokio::test]
+async fn ordinary_demand_joining_a_paced_request_makes_it_ordinary() {
+    let (_root, orch) = row_fixture().await;
+    let paced_origin = |id: String| {
+        let orch = orch.clone();
+        async move {
+            orch.db
+                .local
+                .query_one(
+                    "SELECT paced_origin FROM check_requests WHERE id=?1",
+                    (id,),
+                    |row| row.i64(0),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let db = orch.db.local.clone();
+    let head = Coordinate::Commit("head-a".into());
+    let mut paced = spec("rust-tests", None);
+    paced.paced_origin = true;
+    let filed = accept(&db, &paced, "rust-tests", &head).await.unwrap();
+    assert_eq!(paced_origin(filed.id.clone()).await, 1);
+    let joined = accept(&db, &spec("rust-tests", None), "rust-tests", &head)
+        .await
+        .unwrap();
+    assert!(joined.joined && joined.id == filed.id);
+    assert_eq!(
+        paced_origin(filed.id.clone()).await,
+        0,
+        "ordinary demand wins"
+    );
+    let again = accept(&db, &paced, "rust-tests", &head).await.unwrap();
+    assert!(again.joined && again.id == filed.id);
+    assert_eq!(
+        paced_origin(filed.id).await,
+        0,
+        "paced never demotes ordinary"
+    );
+}

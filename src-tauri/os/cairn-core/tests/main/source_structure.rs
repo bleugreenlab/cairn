@@ -1827,6 +1827,16 @@ const NOTIFICATION_INPUT_WRITES: &[&str] = &[
 /// its setter rather than joining this list.
 const NOTIFICATION_INPUT_EXCEPTIONS: &[(&str, &str, &str)] = &[
     (
+        "execution/pacing.rs",
+        "stamp",
+        "writes a turn's paced_grant_id origin only; no state change",
+    ),
+    (
+        "execution/pacing.rs",
+        "fence",
+        "clears an undelivered turn's paced_grant_id origin only; no state change",
+    ),
+    (
         "execution/delegation/runtime/resume.rs",
         "release_unlaunched_dependency_unblock",
         "stamps end_reason on a complete marker; no state change",

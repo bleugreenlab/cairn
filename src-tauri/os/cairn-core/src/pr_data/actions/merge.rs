@@ -967,6 +967,8 @@ pub async fn merge_pr_for_job_preserving_run(
     precondition: Option<MergePrecondition>,
     response_run_id: Option<&str>,
 ) -> Result<String, String> {
+    // The actor, not the pull request's owner: paced work never merges.
+    crate::execution::pacing::refuse_paced_actor(orch, response_run_id).await?;
     preserve_merge_response(
         orch,
         response_run_id,

@@ -315,7 +315,10 @@ impl Orchestrator {
         }
 
         // A changed cap seats held queue entries or unseats the lowest ones.
-        if current.max_concurrent_executions != before.max_concurrent_executions {
+        // A changed paced bound starts held paced work, or stops new starts.
+        if current.max_concurrent_executions != before.max_concurrent_executions
+            || current.max_paced_executions != before.max_paced_executions
+        {
             let orch = self.clone();
             super::spawn_onto(
                 self.runtime.as_ref(),

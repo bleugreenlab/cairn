@@ -533,7 +533,7 @@ pub async fn queue_job_refusal(
     if operator_message {
         return Ok(None);
     }
-    let state = crate::execution::queue::read_for_launch(orch, &execution).await?;
+    let state = crate::execution::queue::read_for_launch(orch, &execution, job_id).await?;
     // An execution the list does not hold (superseded, resolved, another
     // runner's) is not the queue's to refuse: the ownership and supersession
     // fences later in the same launch answer it.

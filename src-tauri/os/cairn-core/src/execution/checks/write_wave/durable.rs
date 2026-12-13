@@ -42,6 +42,11 @@ pub(super) struct Snapshot {
     pub split: WriteWaveSplit,
     pub only_suite: Option<String>,
     pub opened_at_ms: i64,
+    /// The commit was paced work's ([`crate::execution::pacing`]), as it
+    /// stood when the wave opened: every lane waits at the deferred seat.
+    /// Fixed for the wave's life, never re-read from the job's later state.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paced: bool,
 }
 
 pub(super) fn key(job: &str, tool: &str) -> String {
@@ -639,6 +644,7 @@ pub(super) async fn rearm(orch: &Orchestrator) {
                         claims,
                         &ticket,
                         snapshot.only_suite.as_deref(),
+                        None,
                     )
                     .await;
                     drop(guard);
@@ -774,6 +780,7 @@ mod tests {
             split: WriteWaveSplit::default(),
             only_suite: None,
             opened_at_ms,
+            paced: false,
         }
     }
 

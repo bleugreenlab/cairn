@@ -208,6 +208,7 @@ mod tests {
                 blocked_until_declared: false,
                 held,
                 captured_at: NOW - 60,
+                windows_captured_at: Some(NOW - 60),
             }),
         }
     }

@@ -4187,6 +4187,7 @@ fn write_checks_pinned_to_different_machines_are_separate_requests() {
         cell_env: Vec::new(),
         tool_use_id: "tool".into(),
         board: CheckStatusBoard::for_review_wave(&keyed, || {}),
+        seat: crate::fleet::seat::CheckSeat::Ordinary,
     };
     let at = LaneAt {
         commit: "sealed",

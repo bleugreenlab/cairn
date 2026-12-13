@@ -318,6 +318,7 @@ const OPERATIONAL: &[&str] = &[
     "node_scratch_replicas",
     "node_scratches",
     "operator_notification_dismissals",
+    "paced_account_drains",
     "page_calls",
     "parent_wakes",
     "pending_injections",

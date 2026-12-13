@@ -1182,6 +1182,7 @@ mod tests {
             thread_id: Some("owner".into()),
             rank: Some(rank),
             runs: matches!(place, Some(QueuePlace::Seat { .. })),
+            paced: false,
             parked: false,
             external_wait: None,
             activity: if place.is_some() {

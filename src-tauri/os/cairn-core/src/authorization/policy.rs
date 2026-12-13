@@ -59,8 +59,10 @@ const CAPABILITY_BEARING_SETTINGS: &[&str] = &[
     // The execution queue's cap (tenet 1288) is a rule written to constrain
     // what agents start. An agent that could raise it would release its own
     // way past it, which tenet 1319 forbids, so a write here is the
-    // operator's to approve.
+    // operator's to approve. The paced overflow above it is the same kind of
+    // rule.
     "maxConcurrentExecutions",
+    "maxPacedExecutions",
 ];
 
 /// Sections that are cosmetic or account-local: they change how this install
@@ -360,6 +362,7 @@ mod tests {
             "buildServices",
             "channels",
             "maxConcurrentExecutions",
+            "maxPacedExecutions",
         ] {
             assert_eq!(
                 classify(&settings(section), false),

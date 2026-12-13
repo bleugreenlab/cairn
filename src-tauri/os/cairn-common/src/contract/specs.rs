@@ -1180,6 +1180,11 @@ pub(crate) const SETTINGS_MAX_CONCURRENT_EXECUTIONS: KeySpec = KeySpec::new(
     KeyType::Int,
     "seats in this runner's ordered queue (minimum 1): the first entries by position hold them, whatever each is waiting on; lowering it stops the lowest-placed running work at its next tool boundary, resumably",
 );
+pub(crate) const SETTINGS_MAX_PACED_EXECUTIONS: KeySpec = KeySpec::new(
+    "maxPacedExecutions",
+    KeyType::Int,
+    "paced executions this runner may start above the seats (default 3, minimum 0): whole report-shaped work with no PR or check node, on a subscription account behind pace on its weekly window, at most one per account; 0 starts none and lets paced work already running drain",
+);
 pub(crate) const SETTINGS_THREAD_COMPACT_THRESHOLD: KeySpec = KeySpec::new(
     "threadCompactThreshold",
     KeyType::Float,

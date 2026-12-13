@@ -5351,6 +5351,7 @@ mod tests {
                 blocked_until_declared: false,
                 held: None,
                 captured_at: chrono::Utc::now().timestamp(),
+                windows_captured_at: None,
             }),
         });
         orch.save_credential_store(store).unwrap();

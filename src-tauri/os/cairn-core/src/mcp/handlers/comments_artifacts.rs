@@ -686,6 +686,8 @@ pub async fn write_artifact_change(
     let is_create_pr_write = is_create_pr_identity(artifact_name, &output_name, &artifact_type);
     let mut forge_unreachable = None;
     if is_create_pr_write {
+        // The writer, not the job addressed: paced work never publishes.
+        crate::execution::pacing::refuse_paced_actor(orch, request.run_id.as_deref()).await?;
         // GitHub is read once per write: here, unless the caller already read
         // it or the write holds the store lock (where no network call may run,
         // and the deferred sync reads it after the lock is released). The

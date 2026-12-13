@@ -228,6 +228,14 @@ async fn file(
             &adjustments,
         )));
     }
+    // Decided once, while the filer's run is in hand; a read that fails files
+    // the request deferred rather than ahead of shipping work.
+    let paced_origin = match request.run_id.as_deref() {
+        Some(run_id) => cairn_core::internal::execution::pacing::run_paced_origin(orch, run_id)
+            .await
+            .unwrap_or(true),
+        None => false,
+    };
     let mut settled = requests::subscribe_settlements();
     let mut filed = Vec::new();
     let mut refused = Vec::new();
@@ -246,6 +254,7 @@ async fn file(
             requester_ref: requester_ref.clone(),
             requester_job_id: requester_job_id.clone(),
             selection: payload.selection,
+            paced_origin,
         };
         match requests::file_check_request(orch, spec).await {
             Ok(request) => filed.push(request),

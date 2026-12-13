@@ -3631,6 +3631,32 @@ fn continue_job_launch_locked_inner(
         ))?;
         return Err(reason);
     }
+    // A continuation admitted only on a paced grant is judged on its pinned
+    // account here, still before any delivery is claimed. Refused, it waits
+    // as a queue hold like any unseated continuation; admitted, it skips the
+    // inline warm delivery below for durable admission, whose fences stamp
+    // the exact grant at the final claim.
+    let paced_continuation =
+        match run_db_borrowed(crate::execution::pacing::fence_continuation(orch, job_id)) {
+            Ok(paced) => paced,
+            Err(reason) => {
+                let subject = serde_json::to_string(&HeldContinuation::capture(
+                    message,
+                    prompt_resume.as_ref(),
+                    &continuation_intent,
+                    cause,
+                ))
+                .map_err(|error| error.to_string())?;
+                run_db_borrowed(crate::orchestrator::wakes::arm_queue_hold(
+                    &owning_db,
+                    job_id,
+                    crate::orchestrator::wakes::HoldKind::Resume,
+                    Some(subject),
+                    orch.services.clock.now(),
+                ))?;
+                return Err(reason);
+            }
+        };
 
     // Claim operator-authored follow-ups before session preparation. Delivery is
     // the durable claim itself; provider/session setup must not hold the UI's
@@ -4712,6 +4738,10 @@ fn continue_job_launch_locked_inner(
         }
         None => None,
     };
+    // A continuation admitted only on a paced grant is never written straight
+    // into a warm process: durable admission fences it at the pin and again at
+    // promotion, which hands the same warm process its prompt.
+    let existing_run_id = existing_run_id.filter(|_| !paced_continuation);
     // An owned-wait successor or an automatic retry's turn IS the intended
     // (pending) active turn; reconcile would cancel it, and the predecessor it
     // follows already ended, so nothing else is stale.

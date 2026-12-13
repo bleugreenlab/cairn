@@ -495,6 +495,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "merge_attempt_events",
             "node_scratch_replicas",
             "node_scratches",
+            "paced_account_drains",
             "page_calls",
             "parent_headline_cursors",
             "pr_conflict_probes",

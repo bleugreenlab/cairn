@@ -338,6 +338,7 @@ mod tests {
             blocked_until_declared: false,
             held: None,
             captured_at,
+            windows_captured_at: Some(captured_at),
         });
         account
     }
@@ -438,6 +439,7 @@ mod tests {
             blocked_until_declared: false,
             held: None,
             captured_at,
+            windows_captured_at: Some(captured_at),
         });
         account
     }

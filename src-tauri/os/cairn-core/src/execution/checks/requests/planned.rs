@@ -55,9 +55,22 @@ struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transport_ref: Option<String>,
     phase: WriteLanePhase,
+    /// Filed by paced work ([`crate::execution::pacing`]): the request waits
+    /// at the deferred seat, behind shipping work, through any restart. A
+    /// row filed before this existed is ordinary.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    deferred: bool,
 }
 
 impl Snapshot {
+    fn seat(&self) -> crate::fleet::seat::CheckSeat {
+        if self.deferred {
+            crate::fleet::seat::CheckSeat::Deferred
+        } else {
+            crate::fleet::seat::CheckSeat::Ordinary
+        }
+    }
+
     fn rebind(&mut self, row: &CheckRequestRow) {
         self.project_id = row.project_id.clone();
         self.owner.project_id = row.project_id.clone();
@@ -74,10 +87,14 @@ impl Snapshot {
         request: &PlannedCheckRequest,
         phase: WriteLanePhase,
     ) -> Result<(Self, TransportPayload), String> {
-        if request.on_complete.is_some()
-            || request.seat != crate::fleet::seat::CheckSeat::Ordinary
-            || request.publication.is_some()
-        {
+        let deferred = match request.seat {
+            crate::fleet::seat::CheckSeat::Ordinary => false,
+            crate::fleet::seat::CheckSeat::Deferred => true,
+            crate::fleet::seat::CheckSeat::Cadence { .. } => {
+                return Err("a write lane never answers a cadence".into())
+            }
+        };
+        if request.on_complete.is_some() || request.publication.is_some() {
             return Err(
                 "a write cadence lane must not carry another execution or publication owner".into(),
             );
@@ -123,6 +140,7 @@ impl Snapshot {
             phase,
             transport_ref: Some(payload.digest().to_string()),
             transport,
+            deferred,
         };
         Ok((snapshot, payload))
     }
@@ -184,7 +202,7 @@ impl Snapshot {
             run_context: self.run_context.clone(),
             status_board: None,
             on_complete: None,
-            seat: crate::fleet::seat::CheckSeat::Ordinary,
+            seat: self.seat(),
             publication: None,
         }
     }
@@ -680,6 +698,8 @@ pub(super) async fn file(
         requester_job_id: Some(snapshot.requesting_job_id.clone()),
         // A planned lane carries its own command; nothing is selected here.
         selection: super::RequestedSelection::Related,
+        // A paced write lane is seated by its snapshot (`deferred`).
+        paced_origin: false,
     };
     let serialized = serde_json::to_string(&Context {
         write_lane: snapshot.clone(),
@@ -1625,6 +1645,7 @@ pub(crate) async fn install_granted_write_for_test(
         transport: Vec::new(),
         transport_ref: None,
         phase: WriteLanePhase::Verifier,
+        deferred: false,
     };
     let c = Context {
         write_lane: snapshot,

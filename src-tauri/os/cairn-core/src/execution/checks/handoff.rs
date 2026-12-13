@@ -457,6 +457,9 @@ pub(crate) async fn file_wave(
                             requester_job_id: Some(job_id.to_string()),
                             cadence: Some(cadence),
                             selection: requests::RequestedSelection::Related,
+                            // The handoff gate files its own checks for a
+                            // node that ships; paced work never reaches it.
+                            paced_origin: false,
                         },
                     )
                     .await?,

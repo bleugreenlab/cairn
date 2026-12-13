@@ -373,6 +373,11 @@ pub struct Settings {
     /// Seats in this runner's ordered queue; only active work holds one
     /// (minimum 1).
     pub max_concurrent_executions: i32,
+    /// Paced executions this runner may start above the queue's seats while
+    /// their subscription account is behind pace on its weekly window. Zero
+    /// starts none; work already paced drains.
+    #[serde(default = "default_max_paced_executions")]
+    pub max_paced_executions: i32,
     /// Fraction of the model's context window at which a WARM thread session
     /// rebuilds itself. A rebuild costs the thread its own reasoning and its
     /// sense of continuity, which no byte saving offsets, so while the cache is
@@ -477,6 +482,8 @@ pub struct UpdateSettings {
     pub transcript_density: Option<TranscriptDensity>,
     /// Executions in progress across this runner's fleet before new starts hold.
     pub max_concurrent_executions: Option<i32>,
+    /// Paced executions above the seats (minimum 0, which starts none).
+    pub max_paced_executions: Option<i32>,
     /// Fraction of the model's context window at which any session, thread or
     /// node, rebuilds from a seed at its next turn.
     pub thread_compact_threshold: Option<f64>,
@@ -504,4 +511,12 @@ pub struct UpdateSettings {
     pub private_dedicated_process_capacity: Option<u32>,
     /// Replace the workspace external delivery policy.
     pub channels: Option<ChannelsConfig>,
+}
+
+/// How many paced executions a runner starts above its seats when its
+/// settings name none.
+pub const DEFAULT_MAX_PACED_EXECUTIONS: i32 = 3;
+
+fn default_max_paced_executions() -> i32 {
+    DEFAULT_MAX_PACED_EXECUTIONS
 }

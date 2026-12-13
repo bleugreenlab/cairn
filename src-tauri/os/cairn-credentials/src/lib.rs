@@ -848,6 +848,11 @@ pub struct ProviderAccountHealth {
     #[serde(default, alias = "depleted", skip_serializing_if = "Option::is_none")]
     pub held: Option<AccountHold>,
     pub captured_at: i64,
+    /// When `windows` were measured. `captured_at` also moves when a block
+    /// or hold is written over windows it keeps, so only this says how old
+    /// the numbers are. Absent when nothing measured them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_captured_at: Option<i64>,
 }
 
 /// Until when a blocked account cannot serve, and on whose word.
@@ -974,6 +979,16 @@ pub struct ProviderAccount {
 }
 
 impl ProviderAccount {
+    /// Whether this is a subscription credential Cairn routes sessions over:
+    /// a managed Claude profile or a ChatGPT login Cairn refreshes.
+    pub fn is_routed_subscription(&self) -> bool {
+        [RoutedProvider::Claude, RoutedProvider::Codex]
+            .into_iter()
+            .any(|provider| {
+                provider.api_provider() == self.api_provider && provider.routes(&self.auth)
+            })
+    }
+
     fn is_available_for_model(&self, requested_model: Option<&str>, now: i64) -> bool {
         !self.sign_in_lapsed(now)
             && self.health.as_ref().is_none_or(|health| {
@@ -2216,6 +2231,7 @@ mod account_operation_tests {
             blocked_until_declared: false,
             held: None,
             captured_at: 1,
+            windows_captured_at: None,
         });
         let updated = store
             .set_account_metadata(
@@ -2330,6 +2346,7 @@ mod tests {
             blocked_until_declared: false,
             held: None,
             captured_at,
+            windows_captured_at: Some(captured_at),
         });
         account
     }
@@ -2889,6 +2906,7 @@ mod tests {
             blocked_until_declared: false,
             held: None,
             captured_at,
+            windows_captured_at: Some(captured_at),
         });
         account
     }

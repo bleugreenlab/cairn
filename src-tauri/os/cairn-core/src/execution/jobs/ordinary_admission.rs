@@ -152,22 +152,44 @@ fn resume_warm_race(
 
     // The process that won the race already owns capacity. Release this unused
     // generation before delivery and never install it as a pending process claim.
-    finish(
-        orch,
-        lease,
-        "cancelled",
-        Some("warm process won queued cold launch race"),
-    )?;
     // Delivery binds the turn to the already-live warm run before it sends, so
-    // that run's `started_at` proves nothing about this prompt. A failed handoff
-    // is known here and nowhere else, so the wake is returned here.
-    if let Err(error) = super::lifecycle::deliver_prepared_warm_continuation(
-        orch,
-        &owning,
-        warm_run_id,
-        snapshot,
-        &project_id,
-    ) {
+    // that run's `started_at` proves nothing about this prompt. Both happen
+    // while the queue's admission of the launch stands (`claim_under_queue`).
+    let deliver = || {
+        finish(
+            orch,
+            lease,
+            "cancelled",
+            Some("warm process won queued cold launch race"),
+        )?;
+        Ok(super::lifecycle::deliver_prepared_warm_continuation(
+            orch,
+            &owning,
+            warm_run_id,
+            snapshot,
+            &project_id,
+        ))
+    };
+    let delivered = if snapshot.origin.is_urgent() || snapshot.execution_id.is_empty() {
+        Some(deliver()?)
+    } else {
+        crate::execution::queue::claim_under_queue(
+            orch,
+            &snapshot.execution_id,
+            &snapshot.job_id,
+            &snapshot.turn_id,
+            snapshot.provider_account_id.as_deref(),
+            deliver,
+        )?
+    };
+    let Some(delivered) = delivered else {
+        transition(orch, lease, "leased", "queued")?;
+        drop(launch_guard);
+        return Ok(false);
+    };
+    // A failed handoff is known here and nowhere else, so the wake is
+    // returned here.
+    if let Err(error) = delivered {
         return_undelivered_attention(
             orch,
             &snapshot.run_id,
@@ -306,34 +328,9 @@ fn hold_unserved_launch(
     refusal: &cairn_models::supply::CapacityRefusal,
     resume_json: Option<&str>,
 ) -> Result<(), String> {
-    let owning = run_db({
-        let dbs = orch.db.clone();
-        let job_id = job_id.to_string();
-        async move {
-            crate::execution::routing::owning_db_for_job(&dbs, &job_id)
-                .await
-                .map_err(|error| error.to_string())
-        }
-    })?;
-    let kind = if *start_reason != TurnStartReason::Initial {
-        crate::orchestrator::wakes::HoldKind::Resume
-    } else {
-        let db = owning.clone();
-        let job_id = job_id.to_string();
-        let placed = run_db(async move {
-            db.query_opt(
-                "SELECT 1 FROM jobs WHERE id = ?1 AND recipe_node_id IS NOT NULL AND execution_id IS NOT NULL",
-                (job_id,),
-                |_| Ok(()),
-            )
-            .await
-            .map(|row| row.is_some())
-            .map_err(|error| error.to_string())
-        })?;
-        if !placed {
-            return Ok(());
-        }
-        crate::orchestrator::wakes::HoldKind::Launch
+    let owning = owning_db_for_job(orch, job_id)?;
+    let Some(kind) = held_launch_kind(&owning, job_id, start_reason)? else {
+        return Ok(());
     };
     super::hold_refused_launch(
         &owning,
@@ -344,6 +341,94 @@ fn hold_unserved_launch(
         refusal,
         resume_json,
     )
+}
+
+fn owning_db_for_job(
+    orch: &Orchestrator,
+    job_id: &str,
+) -> Result<std::sync::Arc<crate::storage::LocalDb>, String> {
+    run_db({
+        let dbs = orch.db.clone();
+        let job_id = job_id.to_string();
+        async move {
+            crate::execution::routing::owning_db_for_job(&dbs, &job_id)
+                .await
+                .map_err(|error| error.to_string())
+        }
+    })
+}
+
+/// The hold a refused launch of `job_id` takes: a resume on the turn it
+/// prepared, or a launch hold that advancement releases. `None` for a cold
+/// start of a job no advancement places, which has nothing to release it.
+fn held_launch_kind(
+    owning: &std::sync::Arc<crate::storage::LocalDb>,
+    job_id: &str,
+    start_reason: &TurnStartReason,
+) -> Result<Option<crate::orchestrator::wakes::HoldKind>, String> {
+    if *start_reason != TurnStartReason::Initial {
+        return Ok(Some(crate::orchestrator::wakes::HoldKind::Resume));
+    }
+    let db = owning.clone();
+    let job_id = job_id.to_string();
+    let placed = run_db(async move {
+        db.query_opt(
+            "SELECT 1 FROM jobs WHERE id = ?1 AND recipe_node_id IS NOT NULL AND execution_id IS NOT NULL",
+            (job_id,),
+            |_| Ok(()),
+        )
+        .await
+        .map(|row| row.is_some())
+        .map_err(|error| error.to_string())
+    })?;
+    Ok(placed.then_some(crate::orchestrator::wakes::HoldKind::Launch))
+}
+
+/// Hold a launch that runs only on a paced grant its account does not
+/// uphold at the pin (`execution::pacing::confirm_pin`). It waits in the
+/// queue like any unseated launch, until a seat or a fresh grant releases it.
+fn confirm_paced_launch(
+    orch: &Orchestrator,
+    prepared: &PreparedJob,
+    account_id: Option<&str>,
+) -> Result<(), String> {
+    let Some(execution_id) = prepared.execution_id.clone().filter(|id| !id.is_empty()) else {
+        return Ok(());
+    };
+    let refused = run_db({
+        let orch = orch.clone();
+        let job_id = prepared.job_id.clone();
+        let turn_id = prepared.turn_id.clone();
+        let account_id = account_id.map(str::to_string);
+        async move {
+            Ok::<_, String>(
+                crate::execution::queue::paced_delivery_fence(
+                    &orch,
+                    &execution_id,
+                    &job_id,
+                    Some(&turn_id),
+                    account_id.as_deref(),
+                )
+                .await
+                .err(),
+            )
+        }
+    })?;
+    let Some(reason) = refused else {
+        return Ok(());
+    };
+    let owning = owning_db_for_job(orch, &prepared.job_id)?;
+    if let Some(kind) = held_launch_kind(&owning, &prepared.job_id, &prepared.start_reason)? {
+        let job_id = prepared.job_id.clone();
+        let resume_json = prepared.resume_json.clone();
+        let now = orch.services.clock.now();
+        run_db(async move {
+            crate::orchestrator::wakes::arm_queue_hold(&owning, &job_id, kind, resume_json, now)
+                .await
+                .map(|_| ())
+        })?;
+    }
+    Err(reason)
 }
 
 /// Tell the operator that routing refused job `job_id`'s launch for a reason
@@ -408,6 +493,8 @@ pub(super) fn enqueue_or_start(
         None
     };
     if capability.class == crate::backends::RuntimeClass::StatelessHttp && network_hold.is_none() {
+        // A stateless backend runs on no subscription account to pace.
+        confirm_paced_launch(orch, prepared, None)?;
         if !orch.startup_readiness.is_ready() {
             defer_stateless_start(orch, prepared, identity_override, needs_network);
             return Ok(false);
@@ -499,6 +586,10 @@ pub(super) fn enqueue_or_start(
                 .map_err(|error| error.to_string())
         }
     })?;
+    // The pin is final from here: work above the seats runs only on the
+    // account its paced grant was judged on, checked before the durable
+    // enqueue and therefore before any provider work.
+    confirm_paced_launch(orch, prepared, provider_account_id.as_deref())?;
     let snapshot = crate::storage::PreparedOrdinaryLaunch {
         resume_json: prepared.resume_json.clone(),
         request_id: request_id.clone(),
@@ -1270,7 +1361,20 @@ fn start_leased_inner(
             let (_queue, boundary) =
                 crate::execution::queue::displacement_boundary(orch, &snapshot.execution_id)
                     .await?;
-            if boundary.is_some() {
+            // A paced launch is judged again here, under the same lock: it
+            // may have waited in this lane while its account's reading aged
+            // or the operator turned pacing off.
+            let unpaced = boundary.is_none()
+                && crate::execution::pacing::fence(
+                    orch,
+                    &snapshot.execution_id,
+                    &snapshot.job_id,
+                    Some(&snapshot.turn_id),
+                    snapshot.provider_account_id.as_deref(),
+                )
+                .await
+                .is_err();
+            if boundary.is_some() || unpaced {
                 transition(orch, lease, "leased", "queued")?;
                 return Ok(true);
             }
@@ -1374,7 +1478,27 @@ fn start_leased_inner(
             return Ok(false);
         }
     }
-    transition(orch, lease, "leased", "starting")?;
+    // The claim itself, while the queue's admission of the launch stands: a
+    // park, lost seat or revoked grant that landed since the checks above
+    // returns the row to `queued` with nothing claimed.
+    let claim = || transition(orch, lease, "leased", "starting");
+    let claimed = if snapshot.origin.is_urgent() || snapshot.execution_id.is_empty() {
+        Some(claim()?)
+    } else {
+        crate::execution::queue::claim_under_queue(
+            orch,
+            &snapshot.execution_id,
+            &snapshot.job_id,
+            &snapshot.turn_id,
+            snapshot.provider_account_id.as_deref(),
+            claim,
+        )?
+    };
+    if claimed.is_none() {
+        transition(orch, lease, "leased", "queued")?;
+        drop(launch_guard);
+        return Ok(false);
+    }
     let prompt = snapshot.prompt.clone();
     let session_start = session_start_of(snapshot.session_start);
     let agent_config: Option<AgentConfig> = serde_json::from_value(snapshot.agent_config)

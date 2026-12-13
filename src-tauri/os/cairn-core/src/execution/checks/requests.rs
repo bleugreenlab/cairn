@@ -396,6 +396,10 @@ pub struct CheckRequestSpec {
     /// How much of the suite to run: the change's related selection by
     /// default, the whole suite only when named (tenet 1498).
     pub selection: RequestedSelection,
+    /// The filer's run serves a paced turn (`execution::pacing`): stored on
+    /// the row as `paced_origin`, so the request never seats above deferred,
+    /// on first drive or any re-drive.
+    pub paced_origin: bool,
 }
 
 /// A filed request, as its requester is answered.
@@ -1168,6 +1172,7 @@ async fn accept_row(
             spec.selection.stored(),
             filing_sha.clone(),
             i64::from(filed_at_own_head),
+            i64::from(spec.paced_origin),
         ]
         .into_iter()
         .collect::<Result<_, _>>()
@@ -1178,6 +1183,7 @@ async fn accept_row(
         let accepted_filing_sha = filing_sha.clone();
         let requester = spec.requester_job_id.clone();
         let owner = (spec.project_id.clone(), id.clone(), transport.clone());
+        let paced_origin = spec.paced_origin;
         let inserted = db
             .write(move |conn| {
                 let (values, requester) = (values.clone(), requester.clone());
@@ -1190,8 +1196,8 @@ async fn accept_row(
                             "INSERT INTO check_requests(id,project_id,suite,revision_spec,subject_job_id,selector_json,retry,
                                 consumer,requester_ref,requester_job_id,priority,state,commit_sha,pinned_executor,
                                 open_key,driven_by,accepted_at_ms,state_since_ms,updated_ms,context_json,cadence,selection,filing_sha,
-                                filed_at_own_head)
-                             VALUES(?1,?2,?3,?4,?5,?6,?7,?15,?8,?9,?16,'accepted',?10,?11,?12,?13,?14,?14,?14,?17,?18,?19,?20,?21)
+                                filed_at_own_head,paced_origin)
+                             VALUES(?1,?2,?3,?4,?5,?6,?7,?15,?8,?9,?16,'accepted',?10,?11,?12,?13,?14,?14,?14,?17,?18,?19,?20,?21,?22)
                              ON CONFLICT DO NOTHING",
                             values,
                         )
@@ -1203,6 +1209,17 @@ async fn accept_row(
                     }
                     if let (true, Some(transport)) = (inserted > 0, transport.as_ref()) {
                         attach_transport(conn, &project_id, &id, transport).await?;
+                    }
+                    // Ordinary or operator demand joining an open request a
+                    // paced run filed makes it ordinary; paced demand joining
+                    // an ordinary request never demotes it.
+                    if inserted == 0 && !paced_origin {
+                        conn.execute(
+                            "UPDATE check_requests SET paced_origin = 0
+                              WHERE open_key = ?1 AND paced_origin <> 0",
+                            (open_key.as_str(),),
+                        )
+                        .await?;
                     }
                     if tracks_replacements {
                         supersession::record_candidates(conn, &open_key, filing_sha.as_deref()).await?;
@@ -2948,6 +2965,7 @@ pub mod testing {
             requester_ref: NODE_URI.into(),
             requester_job_id: Some(SUBJECT_JOB.into()),
             selection: RequestedSelection::Related,
+            paced_origin: false,
         }
     }
 

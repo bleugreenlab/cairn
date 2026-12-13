@@ -543,6 +543,9 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // the finished ones a queue pass has not reached yet.
     evict("run_queue", Eviction::FinishedRunQueueEntries).budget(16),
     keep("queue_overrides", "authored queue audit; replay IDs survive payload archival").budget(16),
+    // One row per subscription account paced work has run on, rewritten in
+    // place: bounded by the accounts the operator configures.
+    keep("paced_account_drains", "one row per paced subscription account, rewritten in place").budget(1),
     evict("queue_placements", Eviction::QueueEvidence).budget(64),
     owned_by("queue_coverage", "run queue", "paged after 30 days without observations"),
     owned_by("queue_decisions", "run queue", "paged retention after 30 days, preserving current loss evidence and referenced observations"),

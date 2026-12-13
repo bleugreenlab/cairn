@@ -282,6 +282,7 @@ pub(crate) const SETTINGS_CONTRACT: ResourceContract =
                 SETTINGS_LOG_LEVEL,
                 SETTINGS_LOG_RETENTION_DAYS,
                 SETTINGS_MAX_CONCURRENT_EXECUTIONS,
+                SETTINGS_MAX_PACED_EXECUTIONS,
                 SETTINGS_THREAD_COMPACT_THRESHOLD,
                 SETTINGS_SEED_BUDGET_TOKENS,
                 SETTINGS_SEED_ERAS,
@@ -292,7 +293,7 @@ pub(crate) const SETTINGS_CONTRACT: ResourceContract =
                 SETTINGS_PRIVATE_DEDICATED_PROCESS_CAPACITY,
                 SETTINGS_CHANNELS,
             ],
-            label: operator_gated!("patch workspace settings; a patch touching accounts, enabledProviders, models, decisionModel, imageModel, speechModel, embeddingModel, openrouterRouting, routeCallsViaOpenRouter, defaultRecipe, buildServices, inference, servedApi, channels, externalReplies, gitIdentities, bugReports, maxConcurrentExecutions or agyPlanChoice"),
+            label: operator_gated!("patch workspace settings; a patch touching accounts, enabledProviders, models, decisionModel, imageModel, speechModel, embeddingModel, openrouterRouting, routeCallsViaOpenRouter, defaultRecipe, buildServices, inference, servedApi, channels, externalReplies, gitIdentities, bugReports, maxConcurrentExecutions, maxPacedExecutions or agyPlanChoice"),
             example: "write({changes:[{target:\"cairn://settings\",mode:\"patch\",payload:{mergeType:\"squash\",keybinds:{set:[{action:\"issue.create\",key:\"n\",modifiers:[\"meta\"]}]}}}]})",
         }],
     };

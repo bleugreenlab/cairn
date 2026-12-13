@@ -38,6 +38,12 @@
 //! and acts. The same pass runs at startup and on the gate sweep's cadence, so
 //! a restart reproduces seats from committed membership, priority, and activity.
 //!
+//! Above the seats, a paced grant ([`super::pacing`]) may let report-shaped
+//! work run on a subscription account behind pace on its weekly window. A
+//! grant is decided after the seats and never changes them: `runs`, ranks,
+//! moves and seat epochs know nothing of it. A granted entry is resumed and
+//! not displaced like a seated one, and shows as paced, not queued.
+//!
 //! A settle pass also derives demand and exact endorsement support ([`demand`]).
 //! Each entry records both facts, and movable waiting entries go by descending
 //! (demand, support) before the pass decides. Seats, parks and pins never move for it.
@@ -117,6 +123,9 @@ pub struct QueueItem {
     pub rank: Option<usize>,
     /// Holds a seat.
     pub runs: bool,
+    /// Runs above the seats on a paced grant ([`super::pacing`]); never
+    /// together with `runs`.
+    pub paced: bool,
     pub parked: bool,
     pub activity: Activity,
     pub external_wait: Option<&'static str>,
@@ -177,6 +186,8 @@ impl QueueItem {
         };
         match (self.parked, self.runs, self.activity, waiting) {
             (true, ..) => "parked".into(),
+            (false, false, Activity::Active, _) if self.paced => "running paced".into(),
+            (false, false, _, _) if self.paced => "paced".into(),
             (false, true, _, Some(waiting)) => format!("waiting on {waiting}{seat}"),
             (false, true, Activity::Dormant, None) => format!("idle{seat}"),
             (false, true, _, None) => format!("running{seat}"),
@@ -237,15 +248,15 @@ impl QueueState {
 
     /// What a launch of `execution_id` is told when the list gives it no
     /// seat: `Queued 2`, its place in the one line counting itself as wanting,
-    /// which it is from the moment it asks. `None` when it is seated or not
-    /// listed.
+    /// which it is from the moment it asks. `None` when it is seated, paced,
+    /// or not listed.
     pub fn held_label(&self, execution_id: &str) -> Option<String> {
         let at = self
             .items
             .iter()
             .position(|item| item.execution_id == execution_id)?;
         let item = &self.items[at];
-        if item.runs {
+        if item.runs || item.paced {
             return None;
         }
         if item.parked {
@@ -384,6 +395,7 @@ pub fn decide(
                     .and_then(|fact| fact.thread_id.clone()),
                 rank: Some(index + 1),
                 runs: decision.is_some_and(|decision| decision.admitted),
+                paced: false,
                 parked: false,
                 activity: activity(&row.execution_id),
                 external_wait: facts
@@ -409,6 +421,7 @@ pub fn decide(
                 .and_then(|fact| fact.thread_id.clone()),
             rank: None,
             runs: false,
+            paced: false,
             parked: true,
             activity: activity(&row.execution_id),
             external_wait: facts
@@ -1303,7 +1316,7 @@ pub(super) async fn write_rows_conn(
 
 /// Where each live execution lives, and the queue state its row last
 /// recorded (`executions.queue_state`).
-type Located = HashMap<String, (Arc<LocalDb>, Option<String>)>;
+pub(super) type Located = HashMap<String, (Arc<LocalDb>, Option<String>)>;
 
 /// One live execution's fact and the queue state its row last recorded.
 type LiveRow = (ExecutionFact, Option<String>);
@@ -1467,12 +1480,12 @@ pub async fn execution_facts(
 
 /// The queue state an issue's status projection reads from its execution:
 /// `queued` while it is below the line with work due or being displaced,
-/// `parked` when parked, none when it is seated or has nothing due (it then
-/// reads as what it waits on).
+/// `parked` when parked, none when it is seated, paced or has nothing due (it
+/// then reads as what it waits on).
 pub fn recorded_state(item: &QueueItem) -> Option<&'static str> {
     match (item.parked, item.runs, item.activity) {
         (true, _, _) => Some("parked"),
-        (false, false, Activity::Wanting | Activity::Active) => Some("queued"),
+        (false, false, Activity::Wanting | Activity::Active) if !item.paced => Some("queued"),
         _ => None,
     }
 }
@@ -1556,14 +1569,16 @@ struct Pass {
 
 /// Read the list, bring its membership up to date,
 /// derive demand when `derive_demand` (settle passes only), then store the
-/// decision. A launch may contribute readiness, never a competitive claim.
-/// `caller` names the pass in its DEBUG timing line.
+/// decision and settle the paced grants above it. A launch may contribute
+/// readiness, never a competitive claim. `caller` names the pass in its DEBUG
+/// timing line.
 async fn under_lock(
     orch: &Orchestrator,
     caller: &'static str,
     derive_demand: bool,
-    launching: Option<&str>,
+    launch: Option<super::pacing::Launch<'_>>,
 ) -> Result<Pass, String> {
+    let launching = launch.map(|launch| launch.execution_id);
     let waited = std::time::Instant::now();
     let _guard = QUEUE_LOCK.lock().await;
     let wait_ms = elapsed_ms(waited);
@@ -1610,7 +1625,7 @@ async fn under_lock(
             Err(error) => log::warn!("run queue could not derive demand: {error}"),
         }
     }
-    let state = update_seats(&mut rows, &facts, fleet_cap);
+    let mut state = update_seats(&mut rows, &facts, fleet_cap);
     let metadata_changed = rows.iter().any(|row| {
         facts.get(&row.execution_id).is_some_and(|fact| {
             memberships
@@ -1665,6 +1680,15 @@ async fn under_lock(
             .await
             .map_err(|error| format!("failed to record first queue admission: {error}"))?;
     }
+    let new_paced =
+        match super::pacing::settle_grants(orch, &mut state, &facts, &located, launch).await {
+            Ok(granted) => granted,
+            Err(error) => {
+                log::warn!("run queue could not settle paced grants: {error}");
+                super::pacing::mark_stored(orch, &mut state).await;
+                false
+            }
+        };
     // Readers of the reconciled list must not observe an older waiting-state
     // projection until a later settle happens to act on this same decision.
     let records = Box::pin(record_states(&state, &located)).await;
@@ -1673,11 +1697,12 @@ async fn under_lock(
         "run queue pass caller={caller} wait_ms={wait_ms} lock_ms={lock_ms} facts_ms={facts_ms} live={}",
         facts.len()
     );
-    let new_seat = state.items.iter().filter(|item| item.runs).any(|item| {
-        !incumbent_before
-            .iter()
-            .any(|row| row.execution_id == item.execution_id && row.seat_place > 0)
-    });
+    let new_seat = new_paced
+        || state.items.iter().filter(|item| item.runs).any(|item| {
+            !incumbent_before
+                .iter()
+                .any(|row| row.execution_id == item.execution_id && row.seat_place > 0)
+        });
     Ok(Pass {
         state,
         new_seat,
@@ -1700,12 +1725,19 @@ pub async fn read(orch: &Orchestrator) -> Result<QueueState, String> {
     Ok(under_lock(orch, "read", false, None).await?.state)
 }
 
+/// The decision a launch of `job_id` asks, which may grant or bind the
+/// execution's paced admission on the account that job would run on.
 pub(crate) fn read_for_launch<'a>(
     orch: &'a Orchestrator,
     execution_id: &'a str,
+    job_id: &'a str,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<QueueState, String>> + Send + 'a>> {
     Box::pin(async move {
-        let pass = under_lock(orch, "launch", false, Some(execution_id)).await?;
+        let launch = super::pacing::Launch {
+            execution_id,
+            job_id,
+        };
+        let pass = under_lock(orch, "launch", false, Some(launch)).await?;
         if pass.new_seat {
             let orch = orch.clone();
             // The caller may still own its job's launch lock. Do not await
@@ -1749,7 +1781,9 @@ pub(crate) async fn publish_prepared_admission(
 }
 
 /// Fence a displacement against the current queue membership and the seat
-/// epoch. Unseating again after a reseat must not authorize an old hold.
+/// epoch. Unseating again after a reseat must not authorize an old hold, and
+/// a paced grant is not unseated work: it is never displaced for want of a
+/// seat, and its queued launches promote.
 pub(crate) async fn displacement_boundary(
     orch: &Orchestrator,
     execution_id: &str,
@@ -1760,7 +1794,8 @@ pub(crate) async fn displacement_boundary(
         .local
         .query_opt(
             "SELECT membership_id,seat_epoch,parked_at IS NOT NULL
-             FROM run_queue WHERE execution_id=?1 AND membership_id<>'' AND seat_place=0",
+             FROM run_queue WHERE execution_id=?1 AND membership_id<>'' AND seat_place=0
+               AND (paced_grant IS NULL OR parked_at IS NOT NULL)",
             params![execution_id],
             |row| {
                 Ok((
@@ -1772,6 +1807,52 @@ pub(crate) async fn displacement_boundary(
         .await
         .map_err(|error| error.to_string())?;
     Ok((guard, boundary))
+}
+
+/// The paced delivery fence ([`super::pacing::fence`]) under the queue lock:
+/// whether a launch of `job_id`'s `turn_id` may run on `account_id` as far as
+/// a paced grant is concerned. `Err` carries the queue's refusal.
+pub(crate) async fn paced_delivery_fence(
+    orch: &Orchestrator,
+    execution_id: &str,
+    job_id: &str,
+    turn_id: Option<&str>,
+    account_id: Option<&str>,
+) -> Result<super::pacing::Admitted, String> {
+    let _guard = QUEUE_LOCK.lock().await;
+    super::pacing::fence(orch, execution_id, job_id, turn_id, account_id).await
+}
+
+/// Run `claim`, the act that hands a prepared launch its turn, while the
+/// queue's admission of it still stands: under the queue lock, the execution
+/// must hold a seat or a paced grant the delivery fence upholds
+/// ([`super::pacing::fence`], which also records the grant on `turn_id`).
+/// `Ok(None)` when it no longer does, and nothing was claimed: a park, a lost
+/// seat or a revoked grant that lands before the claim leaves the prompt
+/// unsent, and one that lands after it finds the turn already claimed and
+/// lets it drain. The caller holds the job's launch lock, taken before this
+/// one everywhere.
+pub(crate) fn claim_under_queue<T: Send>(
+    orch: &Orchestrator,
+    execution_id: &str,
+    job_id: &str,
+    turn_id: &str,
+    account_id: Option<&str>,
+    claim: impl FnOnce() -> Result<T, String> + Send,
+) -> Result<Option<T>, String> {
+    crate::storage::run_db_blocking(|| async move {
+        let (_queue, boundary) = displacement_boundary(orch, execution_id).await?;
+        if boundary.is_some() {
+            return Ok(None);
+        }
+        if super::pacing::fence(orch, execution_id, job_id, Some(turn_id), account_id)
+            .await
+            .is_err()
+        {
+            return Ok(None);
+        }
+        claim().map(Some)
+    })
 }
 
 /// The move result reports lost seats from its own locked snapshot, never
@@ -2612,14 +2693,14 @@ struct Acts {
 }
 
 /// Make the issues' statuses match the decision, resume the held work of
-/// every seated execution, and displace the active work of every unseated
-/// one (below the line or parked). Idempotent: a seated execution with
+/// every seated or paced execution, and displace the active work of every
+/// other one (below the line or parked). Idempotent: a seated execution with
 /// nothing held, an unchanged state, and an unseated job already holding its
 /// displacement are no-ops, so a repeated settle stops nothing twice.
 async fn act(orch: &Orchestrator, state: &QueueState, located: &Located) -> Acts {
     let resuming = std::time::Instant::now();
     let mut resumes = 0;
-    for item in state.items.iter().filter(|item| item.runs) {
+    for item in state.items.iter().filter(|item| item.runs || item.paced) {
         resumes += 1;
         if let Err(error) =
             crate::orchestrator::wakes::resume_queue_held(orch, &item.execution_id).await
@@ -2635,7 +2716,7 @@ async fn act(orch: &Orchestrator, state: &QueueState, located: &Located) -> Acts
     for item in state
         .items
         .iter()
-        .filter(|item| !item.runs && item.activity == Activity::Active)
+        .filter(|item| !item.runs && !item.paced && item.activity == Activity::Active)
         .filter(|item| located.contains_key(&item.execution_id))
     {
         displacements += 1;

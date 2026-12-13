@@ -637,6 +637,19 @@ async fn run_write_checks_after_seal_for_suite(
 ) -> Option<String> {
     // No run context ⇒ no run id to stream against and no job to anchor the diff.
     let run_context = run_context?.clone();
+    // The committing call's own turn, read while the call is in flight: the
+    // wave's origin is fixed here, before planning, and never re-read. A read
+    // that fails seats the wave deferred rather than ahead of shipping work.
+    let paced = match crate::execution::pacing::run_paced_origin(orch, &run_context.run_id).await {
+        Ok(paced) => paced,
+        Err(error) => {
+            log::warn!(
+                "write checks for run {} could not read their paced origin, so wait deferred: {error}",
+                run_context.run_id
+            );
+            true
+        }
+    };
     let guard = WriteChecksInFlightGuard::new(orch, &run_context.job_id);
     // Opened before the wave is spawned, so a fold that finds the branch moved
     // to this commit sees the wave planning from the moment the commit landed.
@@ -668,6 +681,7 @@ async fn run_write_checks_after_seal_for_suite(
                 claims,
                 &wave_ticket,
                 only_suite.as_deref(),
+                Some(paced),
             )
             .await
         },
@@ -1346,10 +1360,13 @@ pub(super) async fn run_write_checks_after_seal_inner(
         claims,
         ticket,
         None,
+        None,
     )
     .await
 }
 
+/// `origin` is the committing turn's paced origin, read when the wave opened;
+/// `None` where none was read (a recovered wave carries its own).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_write_checks_after_seal_filtered(
     orch: &Orchestrator,
@@ -1363,6 +1380,7 @@ pub(super) async fn run_write_checks_after_seal_filtered(
     // Its wave id is the committing call's tool_use_id.
     ticket: &crate::execution::late_write_checks::WaveTicket,
     only_suite: Option<&str>,
+    origin: Option<bool>,
 ) -> Option<String> {
     let run = run_context?;
     let db = crate::execution::routing::owning_db_for_job(&orch.db, &run.job_id)
@@ -1379,6 +1397,7 @@ pub(super) async fn run_write_checks_after_seal_filtered(
         claims,
         ticket,
         only_suite,
+        origin,
     )
     .await
 }
@@ -1396,6 +1415,7 @@ pub(super) async fn run_owned_write_wave(
     // Its wave id is the committing call's tool_use_id.
     ticket: &crate::execution::late_write_checks::WaveTicket,
     only_suite: Option<&str>,
+    origin: Option<bool>,
 ) -> Option<String> {
     let phase_marks = progress.clone();
     // Keep the phase driver's large state out of every supervising future.
@@ -1408,6 +1428,7 @@ pub(super) async fn run_owned_write_wave(
         claims,
         ticket,
         only_suite,
+        origin,
     ))
     .await;
     let completing = std::time::Instant::now();
@@ -1478,6 +1499,7 @@ pub(super) async fn drive_write_wave(
     // Its wave id is the committing call's tool_use_id.
     ticket: &crate::execution::late_write_checks::WaveTicket,
     only_suite: Option<&str>,
+    origin: Option<bool>,
 ) -> Option<String> {
     let tool_use_id = ticket.wave_id();
     // No run context ⇒ no run id to stream against and no job to anchor the diff.
@@ -1725,8 +1747,13 @@ pub(super) async fn drive_write_wave(
                 })
                 .collect()
         });
+    let paced = match recovered.as_ref() {
+        Some(snapshot) => snapshot.paced,
+        None => origin.unwrap_or(false),
+    };
     if recovered.is_none() {
         let snapshot = durable::Snapshot {
+            paced,
             run: run_context.clone(),
             cwd: cwd.to_string(),
             logical: logical.clone(),
@@ -1862,6 +1889,11 @@ pub(super) async fn drive_write_wave(
             cell_env: cell_env.clone(),
             tool_use_id: tool_use_id.to_string(),
             board: status_board.clone(),
+            seat: if paced {
+                crate::fleet::seat::CheckSeat::Deferred
+            } else {
+                crate::fleet::seat::CheckSeat::Ordinary
+            },
         })),
         Err(error) => {
             for index in split.fixers.iter().chain(&split.verifiers) {
@@ -2476,6 +2508,8 @@ pub(super) struct WriteWaveRequests {
     pub(super) cell_env: Vec<(String, String)>,
     pub(super) tool_use_id: String,
     pub(super) board: CheckStatusBoard,
+    /// Deferred for a paced wave, so its lanes wait behind shipping work.
+    pub(super) seat: crate::fleet::seat::CheckSeat,
 }
 
 /// The commit one lane's request runs at: that commit's tree, every plan's key
@@ -2561,7 +2595,7 @@ impl WriteWaveRequests {
             run_context: Some(context.clone()),
             status_board: Some(self.board.for_lane(index)),
             on_complete: None,
-            seat: crate::fleet::seat::CheckSeat::Ordinary,
+            seat: self.seat.clone(),
             publication: None,
         }
     }

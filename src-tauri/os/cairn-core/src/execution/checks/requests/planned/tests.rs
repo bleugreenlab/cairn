@@ -190,6 +190,7 @@ async fn file_fixture(
         requester_ref: "wave".into(),
         requester_job_id: Some("j".into()),
         selection: super::super::RequestedSelection::Related,
+        paced_origin: false,
     };
     let id = filing_id("p", key);
     let mut json = serde_json::to_value(&c).unwrap();

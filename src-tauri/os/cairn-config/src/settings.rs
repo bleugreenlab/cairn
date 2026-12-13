@@ -479,6 +479,9 @@ pub struct SettingsFile {
     /// Seats in this runner's ordered queue; only active work holds one.
     #[serde(default)]
     max_concurrent_executions: Option<i32>,
+    /// Paced executions above the seats; zero starts none.
+    #[serde(default)]
+    max_paced_executions: Option<i32>,
     /// Fraction of the model's context window at which any session, thread or
     /// node, rebuilds from a seed at its next turn.
     #[serde(default)]
@@ -984,6 +987,10 @@ impl SettingsFile {
                 .max_concurrent_executions
                 .unwrap_or(DEFAULT_MAX_CONCURRENT_EXECUTIONS)
                 .max(1),
+            max_paced_executions: self
+                .max_paced_executions
+                .unwrap_or(cairn_domain::DEFAULT_MAX_PACED_EXECUTIONS)
+                .max(0),
             thread_compact_threshold: clamp_compact_threshold(
                 self.thread_compact_threshold
                     .unwrap_or(DEFAULT_THREAD_COMPACT_THRESHOLD),
@@ -1049,6 +1056,7 @@ impl SettingsFile {
             log_level: Some(settings.log_level),
             log_retention_days: Some(settings.log_retention_days.max(1)),
             max_concurrent_executions: Some(settings.max_concurrent_executions.max(1)),
+            max_paced_executions: Some(settings.max_paced_executions.max(0)),
             thread_compact_threshold: Some(clamp_compact_threshold(
                 settings.thread_compact_threshold,
             )),
@@ -1644,6 +1652,7 @@ const SETTINGS_DTO_KEYS: &[&str] = &[
     "logLevel",
     "logRetentionDays",
     "maxConcurrentExecutions",
+    "maxPacedExecutions",
     // Retired: remove the obsolete per-thread bounds from existing YAML on save.
     "maxOpenChildrenPerThread",
     "maxOpenPrsPerThread",
@@ -2339,6 +2348,9 @@ fn apply_settings_update(current: &mut Settings, input: UpdateSettings) {
     if let Some(value) = input.max_concurrent_executions {
         current.max_concurrent_executions = value.max(1);
     }
+    if let Some(value) = input.max_paced_executions {
+        current.max_paced_executions = value.max(0);
+    }
     if let Some(value) = input.thread_compact_threshold {
         current.thread_compact_threshold = clamp_compact_threshold(value);
     }
@@ -2620,6 +2632,19 @@ mod tests {
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(!saved.contains("maxOpenChildrenPerThread"), "{saved}");
         assert!(saved.contains("maxConcurrentExecutions: 3"), "{saved}");
+    }
+
+    #[test]
+    fn paced_executions_default_to_three_and_zero_turns_them_off() {
+        let empty: SettingsFile = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(empty.to_settings().max_paced_executions, 3);
+        let off: SettingsFile = serde_yaml::from_str("maxPacedExecutions: 0\n").unwrap();
+        let settings = off.to_settings();
+        assert_eq!(settings.max_paced_executions, 0, "zero is the off value");
+        let negative: SettingsFile = serde_yaml::from_str("maxPacedExecutions: -2\n").unwrap();
+        assert_eq!(negative.to_settings().max_paced_executions, 0);
+        let serialized = serde_yaml::to_string(&SettingsFile::from_settings(&settings)).unwrap();
+        assert!(serialized.contains("maxPacedExecutions: 0"), "{serialized}");
     }
 
     #[test]

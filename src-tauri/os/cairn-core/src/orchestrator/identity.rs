@@ -489,6 +489,14 @@ impl Orchestrator {
             .iter_mut()
             .find(|account| account.id == id)
             .ok_or_else(|| format!("Account not found: {id}"))?;
+        let now = chrono::Utc::now().timestamp();
+        // Windows written back unchanged beside a block are the old reading,
+        // not a new one, so they keep the time they were measured.
+        let windows_captured_at = match account.health.as_ref() {
+            _ if windows.is_empty() => None,
+            Some(previous) if previous.windows == windows => previous.windows_captured_at,
+            _ => Some(now),
+        };
         account.health = Some(crate::credentials::ProviderAccountHealth {
             windows,
             blocked_until: block.map(crate::credentials::AccountBlock::until),
@@ -498,7 +506,8 @@ impl Orchestrator {
                 .health
                 .as_ref()
                 .and_then(|health| health.held.clone()),
-            captured_at: chrono::Utc::now().timestamp(),
+            captured_at: now,
+            windows_captured_at,
         });
         let label = account
             .email
@@ -736,6 +745,7 @@ impl Orchestrator {
             .find(|account| account.id == account_id)
             .ok_or_else(|| format!("Account not found: {account_id}"))?;
         if !snapshot.windows.is_empty() {
+            let now = chrono::Utc::now().timestamp();
             account.health = Some(crate::credentials::ProviderAccountHealth {
                 windows: snapshot.windows.clone(),
                 blocked_until: None,
@@ -744,7 +754,8 @@ impl Orchestrator {
                     .health
                     .as_ref()
                     .and_then(|health| health.held.clone()),
-                captured_at: chrono::Utc::now().timestamp(),
+                captured_at: now,
+                windows_captured_at: Some(now),
             });
             self.credential_store.persist_locked(store)?;
         }

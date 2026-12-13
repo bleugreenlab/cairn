@@ -43,6 +43,7 @@ macro_rules! seat_reasons {
 }
 
 seat_reasons! {
+    PacedRequester => ("paced-requester", "a turn running above the queue's seats on a paced grant filed it"),
     MissingVerdictOnHandedOffHead => ("missing-verdict-on-handed-off-head", "the handed-off head is missing a verdict"),
     NotANodeHead => ("not-a-node-head", "the revision does not name a node's head"),
     NodeNotHandedOff => ("node-not-handed-off", "the node has not handed off a pull request"),
@@ -72,17 +73,38 @@ fn target_job<'a>(row: &'a CheckRequestRow, revision: &'a ManualCheckRevision) -
     }
 }
 
-/// Only a gap on a reviewable, open PR's head earns the ordinary seat.
-/// This classifies the target head, not the filing actor. A paced or
-/// surplus node without a handoff cannot qualify its own head. The paced
-/// requester guard for cross-node filings needs the persisted origin from
-/// cairn/9122; the target's handoff does not establish that origin.
+/// Whether a paced turn filed this request (`check_requests.paced_origin`,
+/// decided at filing and cleared when ordinary demand joins it). A read that
+/// fails answers paced.
+async fn paced_requester(orch: &Orchestrator, row: &CheckRequestRow) -> bool {
+    let Ok(db) = super::request_db(orch, &row.project_id).await else {
+        return true;
+    };
+    db.query_opt_i64(
+        "SELECT paced_origin FROM check_requests WHERE id = ?1",
+        (row.id.clone(),),
+    )
+    .await
+    .map_or(true, |paced| paced.unwrap_or(0) != 0)
+}
+
+/// Only a gap on a reviewable, open PR's head earns the ordinary seat, and
+/// only for a request no paced turn filed: that requester's provenance is
+/// the row's own, persisted at filing, so it holds on every re-drive and
+/// whatever head the request targets. Otherwise this classifies the target
+/// head, not the filing actor.
 pub(super) async fn requested_seat(
     orch: &Orchestrator,
     row: &CheckRequestRow,
     revision: &ManualCheckRevision,
     redrive: bool,
 ) -> RequestedSeat {
+    if paced_requester(orch, row).await {
+        return RequestedSeat {
+            seat: CheckSeat::Deferred,
+            reason: SeatReason::PacedRequester,
+        };
+    }
     let reason = bounded_reason(LANE_SNAPSHOT_BOUND, async {
         if let Some(job_id) = target_job(row, revision) {
             return reason_at_head(orch, row, job_id, None).await;
