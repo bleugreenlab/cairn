@@ -1020,11 +1020,31 @@ mod tests {
             )
             .unwrap();
         assert_eq!(reconcile(orch, db, "p").await.unwrap(), None);
+        let mut config = recipe_only.file("config.yaml").unwrap().unwrap();
+        config.extend_from_slice(
+            b"\ncontribution:\n  checks:\n    - name: pre-publish\n      command: 'true'\n",
+        );
+        let contribution_only = store
+            .transaction(
+                recipe_only.sha(),
+                &principal,
+                "contribution policy",
+                &[write("config.yaml", &config)],
+            )
+            .unwrap();
+        assert_ne!(contribution_only.sha(), recipe_only.sha());
+        assert_eq!(
+            projection(&recipe_only).unwrap(),
+            projection(&contribution_only).unwrap(),
+            "contribution-only publication must not change the checks projection"
+        );
+        assert_eq!(reconcile(orch, db, "p").await.unwrap(), None);
+
         // A later ordinary detector must keep the effective-input coverage,
         // rather than undoing the publication pass's reuse at the next startup.
         let unrelated = store
             .transaction(
-                recipe_only.sha(),
+                contribution_only.sha(),
                 &principal,
                 "another check",
                 &[write(

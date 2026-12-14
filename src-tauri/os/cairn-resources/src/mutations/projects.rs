@@ -1734,7 +1734,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn contribution_settings_follow_the_selected_source_without_arming_checks() {
+    async fn contribution_settings_follow_the_selected_source_without_registering_checks() {
         use cairn_config::project_settings::{checks_contract_from, load_project_settings_strict};
         use cairn_core::config::project_config_store::{
             ProjectConfigStore, StoreEffect, WorkspaceSnapshot,
