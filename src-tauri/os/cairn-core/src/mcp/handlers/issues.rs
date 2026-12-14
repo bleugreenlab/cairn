@@ -41,6 +41,10 @@ pub struct CreateExecutionSpec {
     /// `contribution`: the upstream PR the execution stewards. Checked on
     /// GitHub before the issue exists, so a refusal files nothing.
     pub contribution: Option<crate::upstream_contributions::filing::ContributionFiling>,
+    /// `cutFrom`: the fork issues whose landings the execution ports onto
+    /// upstream's default branch. Resolved before the issue exists, so a
+    /// refusal files nothing.
+    pub cut: Option<Vec<crate::upstream_contributions::cut::CutSourceRef>>,
 }
 
 /// Persist a new issue and emit the standard side effects (embed, sync,
@@ -222,6 +226,55 @@ pub async fn create_issue_in_project(
         },
         _ => None,
     };
+    // A cut is resolved, against the store and the recipe, before the issue
+    // exists for the same reason.
+    let cut = match (&execution, &resolution) {
+        (Some(spec), Some(resolution)) => match &spec.cut {
+            Some(named) => {
+                let resolved = crate::upstream_contributions::cut::resolve(
+                    orch,
+                    &ctx.project_key,
+                    named,
+                    spec.branch_target,
+                    spec.continuity.as_ref(),
+                    spec.contribution.is_some(),
+                )
+                .await?;
+                crate::upstream_contributions::cut::check_recipe(
+                    orch,
+                    &ctx.project_id,
+                    &resolution.recipe,
+                )
+                .await?;
+                Some(resolved)
+            }
+            None => None,
+        },
+        _ => None,
+    };
+    // Upstream work reshapes or checks the graph the launch will actually run,
+    // after its overrides and branch target: that launch is checked now, so
+    // an override that removes the PR node is refused before the issue
+    // exists rather than after.
+    if let (Some(spec), Some(resolution)) = (&execution, &resolution) {
+        let upstream = match (&contribution, &cut) {
+            (Some(_), _) => Some(crate::upstream_contributions::UpstreamKind::Steward),
+            (None, Some(_)) => Some(crate::upstream_contributions::UpstreamKind::Cut),
+            (None, None) => None,
+        };
+        if upstream.is_some() {
+            super::executions::check_create_launch(
+                orch,
+                &ctx.project_id,
+                &resolution.recipe,
+                spec.overrides.as_ref(),
+                spec.branch_target,
+                spec.continuity.clone(),
+                upstream,
+            )
+            .await?;
+        }
+    }
     let issue = insert_issue_with_context(
         orch,
         &owning_db,
@@ -289,6 +342,7 @@ pub async fn create_issue_in_project(
                     .await
                 }
                 None => {
+                    let porting = cut.as_ref().map(|resolved| resolved.porting());
                     cairn_platform::stack::off_frame(|| {
                         super::executions::start_execution(
                             orch,
@@ -300,10 +354,19 @@ pub async fn create_issue_in_project(
                             spec.overrides,
                             intent,
                             spec.after,
-                            None,
+                            cut.map(|resolved| {
+                                crate::upstream_contributions::UpstreamLaunch::Cut(resolved.cut)
+                            }),
                         )
                     })
                     .await
+                    .map(|mut started| {
+                        if let Some(sentence) = porting {
+                            started.account = format!("{sentence}\n{}", started.account);
+                            started.filing = format!("{sentence}\n{}", started.filing);
+                        }
+                        started
+                    })
                 }
             };
             match started {

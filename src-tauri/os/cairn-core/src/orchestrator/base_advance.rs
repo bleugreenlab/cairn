@@ -4934,7 +4934,12 @@ pub(crate) async fn load_tracked_base_branches(
                 .await?;
             let mut branches = Vec::new();
             while let Some(row) = rows.next().await? {
-                branches.push(row.text(0)?);
+                let branch = row.text(0)?;
+                // A read-only upstream base is upstream's, moved only by the
+                // upstream poll: origin has no such branch to track.
+                if cairn_common::upstream_base::UpstreamBase::parse(&branch).is_none() {
+                    branches.push(branch);
+                }
             }
             branches.sort();
             branches.dedup();

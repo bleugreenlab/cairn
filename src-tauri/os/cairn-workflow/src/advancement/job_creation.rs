@@ -326,10 +326,16 @@ async fn insert_job_for_node_conn(
 
     // A contribution's branch is measured against, and catches up by merge
     // from, upstream's followed default branch: the fork's own default equals
-    // it only while automatic sync is on.
-    let base_branch = match &snapshot.contribution {
-        Some(contribution) => Some(
-            cairn_common::upstream_base::UpstreamBase::for_branch(&contribution.base_ref)
+    // it only while automatic sync is on. A cut's branch starts at that
+    // branch's tip and catches up by replay.
+    let upstream_branch = match (&snapshot.contribution, &snapshot.cut) {
+        (Some(contribution), _) => Some(contribution.base_ref.as_str()),
+        (None, Some(cut)) => Some(cut.upstream_branch.as_str()),
+        (None, None) => None,
+    };
+    let base_branch = match upstream_branch {
+        Some(branch) => Some(
+            cairn_common::upstream_base::UpstreamBase::for_branch(branch)
                 .map_err(db_internal)?
                 .declared(),
         ),

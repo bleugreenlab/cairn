@@ -63,23 +63,52 @@ pub async fn job_contribution(
     db: &LocalDb,
     job_id: &str,
 ) -> Result<Option<ContributionTarget>, String> {
-    let execution_id = db
+    match job_execution(db, job_id).await? {
+        Some(execution_id) => execution_contribution(db, &execution_id).await,
+        None => Ok(None),
+    }
+}
+
+/// Why `job_id`'s execution may sit on an upstream base, from its snapshot:
+/// it stewards a contribution, or it ports fork landings upstream.
+async fn job_upstream_use(db: &LocalDb, job_id: &str) -> Result<Option<UpstreamBaseUse>, String> {
+    let Some(execution_id) = job_execution(db, job_id).await? else {
+        return Ok(None);
+    };
+    db.read(move |conn| {
+        let execution_id = execution_id.clone();
+        Box::pin(async move {
+            let snapshot =
+                cairn_workflow::inputs::load_execution_snapshot_conn(conn, &execution_id).await?;
+            Ok(snapshot.and_then(|snapshot| {
+                if snapshot.contribution.is_some() {
+                    Some(UpstreamBaseUse::Contribution)
+                } else if snapshot.cut.is_some() {
+                    Some(UpstreamBaseUse::Cut)
+                } else {
+                    None
+                }
+            }))
+        })
+    })
+    .await
+    .map_err(|error| format!("load the job's upstream use: {error}"))
+}
+
+async fn job_execution(db: &LocalDb, job_id: &str) -> Result<Option<String>, String> {
+    Ok(db
         .query_opt_text(
             "SELECT COALESCE(execution_id, '') FROM jobs WHERE id = ?1",
             (job_id.to_string(),),
         )
         .await
         .map_err(|error| format!("load job {job_id}'s execution: {error}"))?
-        .filter(|id| !id.is_empty());
-    match execution_id {
-        Some(execution_id) => execution_contribution(db, &execution_id).await,
-        None => Ok(None),
-    }
+        .filter(|id| !id.is_empty()))
 }
 
 /// Admit a declared base for `job_id`: any ordinary base passes, and a
 /// read-only upstream base passes only for a job that stewards a
-/// contribution.
+/// contribution or ports fork landings upstream.
 pub async fn admit_upstream_base(
     db: &LocalDb,
     job_id: Option<&str>,
@@ -89,9 +118,7 @@ pub async fn admit_upstream_base(
         return Ok(None);
     };
     let used = match job_id {
-        Some(job_id) => job_contribution(db, job_id)
-            .await?
-            .map(|_| UpstreamBaseUse::Contribution),
+        Some(job_id) => job_upstream_use(db, job_id).await?,
         None => None,
     };
     upstream.admit(used)?;

@@ -1183,6 +1183,7 @@ mod tests {
             .into_recipe(Some("default".to_string()), None);
         ExecutionSnapshot {
             contribution: None,
+            cut: None,
             branch_target: Default::default(),
             continuity: Default::default(),
             recipe: crate::models::RecipeSnapshot {

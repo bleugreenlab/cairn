@@ -66,11 +66,11 @@ pub async fn complete_action_run(
         db.write(|conn| {
             let id = action_run_id.to_owned();
             let output = output_json.clone();
-            let detail = result.as_ref().and_then(|r| r.get("pr_url")).and_then(|v| v.as_str()).unwrap_or("PR published").to_owned();
+            let (outcome, detail) = pr_step_settlement(result.as_ref());
             Box::pin(async move {
                 conn.execute("UPDATE action_runs SET status='blocked',output=?2,error_message=NULL WHERE id=?1",
                     params![id.as_str(),output.as_deref()]).await?;
-                cairn_workflow::pr_publish_attempts::settle_publish_attempt_conn(conn,&id,"published",&detail).await?;
+                cairn_workflow::pr_publish_attempts::settle_publish_attempt_conn(conn,&id,outcome,&detail).await?;
                 Ok(())
             })
         }).await.map_err(|e|e.to_string())?;
@@ -128,6 +128,24 @@ pub async fn complete_action_run(
     Ok(result)
 }
 
+/// How a PR node's publish attempt settles, from the step's output: a cut
+/// job's step settles as `contribution` with the seam's answer, every other
+/// as `published` with the PR's URL.
+fn pr_step_settlement(result: Option<&serde_json::Value>) -> (&'static str, String) {
+    if let Some(contribution) = result.and_then(|r| r.get("contribution")) {
+        let detail = contribution
+            .get("detail")
+            .and_then(|v| v.as_str())
+            .unwrap_or("contribution handed off");
+        return ("contribution", detail.to_owned());
+    }
+    let url = result
+        .and_then(|r| r.get("pr_url"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("PR published");
+    ("published", url.to_owned())
+}
+
 /// The review-readiness edge of an action run that has stopped running: its
 /// status, now committed, left `pending`/`running` for `blocked` (a `pr` node
 /// at its open-PR gate), `complete` or `failed`.
@@ -176,7 +194,7 @@ pub async fn execute_action_node(
     // ActionConfig lookup. It opens the PR and holds the DAG open (the action_run
     // is set to `Blocked` by `complete_action_run`). See CAIRN-1220.
     if node.node_type == crate::models::RecipeNodeType::Pr {
-        let pr_url = handle_pr_node(orch, &action_run, inputs)
+        let outcome = handle_pr_node(orch, &action_run, inputs)
             .await
             .inspect_err(|error| {
                 // A publication that could not reach GitHub retries by itself;
@@ -187,7 +205,7 @@ pub async fn execute_action_node(
                     crate::pr_data::actions::forge_wait::arm();
                 }
             })?;
-        return Ok(Some(serde_json::json!({ "pr_url": pr_url })));
+        return Ok(Some(outcome.output()));
     }
 
     let node_config: ActionNodeConfig = node
@@ -279,7 +297,7 @@ async fn handle_pr_node(
     orch: &Orchestrator,
     action_run: &ActionRun,
     inputs: HashMap<String, serde_json::Value>,
-) -> Result<String, String> {
+) -> Result<PrStepOutcome, String> {
     let db = crate::execution::routing::owning_db_for_execution(&orch.db, &action_run.execution_id)
         .await?;
     let implementation = find_implementation_context(orch, action_run).await?;
@@ -289,7 +307,7 @@ async fn handle_pr_node(
         .parent_job_id
         .as_deref()
         .ok_or("PR action run has no parent_job_id for merge_request ownership")?;
-    let pr_url = open_pr_for_job(
+    let outcome = open_pr_for_job(
         orch,
         &db,
         producing_job_id,
@@ -308,7 +326,7 @@ async fn handle_pr_node(
         "open",
     )
     .await?;
-    Ok(pr_url)
+    Ok(outcome)
 }
 
 /// Execute a custom shell action in a disposable executor cell and publish its
@@ -812,12 +830,24 @@ async fn handle_create_pr(
     let db = crate::execution::routing::owning_db_for_execution(&orch.db, &action_run.execution_id)
         .await?;
     let implementation = find_implementation_context(orch, action_run).await?;
+    if let Some(upstream) = implementation
+        .base_branch
+        .as_deref()
+        .and_then(cairn_common::upstream_base::UpstreamBase::parse)
+    {
+        return Err(format!(
+            "the `create_pr` action cannot publish a branch on the read-only upstream base \
+             `{}`: only a recipe's PR node hands such a branch to the contribution request. \
+             Nothing was pushed.",
+            upstream.declared()
+        ));
+    }
     let (title, body) = extract_pr_details(&inputs, orch, action_run).await?;
     let producing_job_id = action_run
         .parent_job_id
         .as_deref()
         .ok_or("Action run has no parent_job_id")?;
-    let pr_url = open_pr_for_job(
+    let outcome = open_pr_for_job(
         orch,
         &db,
         producing_job_id,
@@ -829,7 +859,26 @@ async fn handle_create_pr(
         body.as_deref(),
     )
     .await?;
-    Ok(Some(serde_json::json!({ "pr_url": pr_url })))
+    Ok(Some(outcome.output()))
+}
+
+/// What a PR step did: opened (or updated) a pull request, or, for a job on a
+/// read-only upstream base, handed its verified branch to the contribution
+/// request.
+#[derive(Debug, Clone)]
+pub(crate) enum PrStepOutcome {
+    PullRequest { url: String },
+    Contribution(crate::upstream_contributions::cut::ContributionStep),
+}
+
+impl PrStepOutcome {
+    /// The action run's output: `{pr_url}` or `{contribution:{state,detail,request?}}`.
+    fn output(&self) -> serde_json::Value {
+        match self {
+            Self::PullRequest { url } => serde_json::json!({ "pr_url": url }),
+            Self::Contribution(step) => step.output(),
+        }
+    }
 }
 
 /// Open or update the pull request owned by an existing durable job.
@@ -850,7 +899,26 @@ pub(crate) async fn open_pr_for_job(
     base_branch: Option<&str>,
     title: &str,
     body: Option<&str>,
-) -> Result<String, String> {
+) -> Result<PrStepOutcome, String> {
+    // A branch on a read-only upstream base never becomes a fork pull
+    // request: it returns here, before the effective base is resolved (which
+    // would substitute the fork's default branch), before any merge-request
+    // row is seeded and before anything is pushed or asked of GitHub.
+    if let Some(upstream) = base_branch.and_then(cairn_common::upstream_base::UpstreamBase::parse) {
+        return crate::upstream_contributions::cut::publish_step(
+            orch,
+            db,
+            producing_job_id,
+            project_id,
+            issue_id,
+            branch_name,
+            &upstream,
+            title,
+            body,
+        )
+        .await
+        .map(PrStepOutcome::Contribution);
+    }
     let repository =
         crate::projects::crud::resolve_project_repository(&orch.db, project_id, &orch.config_dir)
             .await
@@ -983,9 +1051,11 @@ pub(crate) async fn open_pr_for_job(
         orch.wake_for_issue(issue_id).await;
     }
 
-    Ok(github
-        .map(|(url, _)| url)
-        .unwrap_or_else(|| format!("local://{branch_name}")))
+    Ok(PrStepOutcome::PullRequest {
+        url: github
+            .map(|(url, _)| url)
+            .unwrap_or_else(|| format!("local://{branch_name}")),
+    })
 }
 
 /// Publish the branch, then open its pull request or update the one it has.

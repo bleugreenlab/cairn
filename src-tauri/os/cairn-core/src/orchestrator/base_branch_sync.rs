@@ -851,6 +851,11 @@ pub(crate) fn bring_base_current_for_mint(
     project_id: &str,
     base_branch: &str,
 ) -> Option<String> {
+    // A read-only upstream base is not on origin; only the upstream poll
+    // moves it.
+    if cairn_common::upstream_base::UpstreamBase::parse(base_branch).is_some() {
+        return None;
+    }
     let (answer, answered) = std::sync::mpsc::channel();
     let task = {
         let orch = orch.clone();

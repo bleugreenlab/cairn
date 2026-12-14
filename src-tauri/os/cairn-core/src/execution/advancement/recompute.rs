@@ -179,6 +179,7 @@ mod artifact_present_tests {
         };
         serde_json::to_string(&ExecutionSnapshot {
             contribution: None,
+            cut: None,
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {
@@ -233,6 +234,7 @@ mod artifact_present_tests {
         };
         serde_json::to_string(&ExecutionSnapshot {
             contribution: None,
+            cut: None,
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {
@@ -267,6 +269,7 @@ mod artifact_present_tests {
             .into_recipe(Some("default".to_string()), None);
         ExecutionSnapshot {
             contribution: None,
+            cut: None,
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {
@@ -815,6 +818,7 @@ mod port_gate_tests {
     fn snapshot_json() -> String {
         let snap = ExecutionSnapshot {
             contribution: None,
+            cut: None,
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {
@@ -979,6 +983,7 @@ mod port_gate_tests {
         let artifact_name = contract.artifact_name();
         let snap = ExecutionSnapshot {
             contribution: None,
+            cut: None,
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {
@@ -1159,6 +1164,7 @@ mod warm_provider_run_tests {
             pr_node,
             snapshot: ExecutionSnapshot {
                 contribution: None,
+                cut: None,
                 continuity: Default::default(),
                 branch_target: Default::default(),
                 recipe: RecipeSnapshot {

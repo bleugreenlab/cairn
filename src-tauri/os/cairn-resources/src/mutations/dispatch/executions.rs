@@ -43,6 +43,7 @@ struct FilingKeys<'a> {
     branch_target: Option<cairn_core::models::BranchTarget>,
     continuity: Option<cairn_core::models::Continuity>,
     contribution: Option<cairn_core::upstream_contributions::filing::ContributionRef>,
+    cut: Option<Vec<cairn_core::upstream_contributions::cut::CutSourceRef>>,
     overrides: Option<cairn_core::models::LaunchDeltas>,
     after: Vec<cairn_core::routes::TriggerClause>,
     intent: cairn_core::internal::execution::recipe::LaunchIntent,
@@ -102,6 +103,13 @@ fn parse_filing_keys<'a>(
             )?,
         ),
     };
+    let cut = match payload.and_then(|p| p.get("cutFrom")) {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(
+            cairn_core::upstream_contributions::cut::CutSourceRef::parse_list(value)
+                .map_err(|error| build_failure(index, item, format!("payload.cutFrom {error}")))?,
+        ),
+    };
     let overrides = parse_launch_overrides(index, item, payload)?;
     let after = parse_after_clauses(
         index,
@@ -143,6 +151,7 @@ fn parse_filing_keys<'a>(
         branch_target,
         continuity,
         contribution,
+        cut,
         overrides,
         after,
         intent,
@@ -166,6 +175,7 @@ pub(super) async fn dispatch(
                 branch_target,
                 continuity,
                 contribution,
+                cut,
                 overrides,
                 mut after,
                 intent,
@@ -193,6 +203,17 @@ pub(super) async fn dispatch(
                             "{project}/{number} is {}; `contribution` is filed on an open issue \
                              (a stewarded PR's later rounds go on the issue that stewards it). \
                              File a new issue with `execution.contribution`. Nothing was filed.",
+                            original.resolution
+                        ),
+                    ));
+                }
+                if cut.is_some() {
+                    return Err(build_failure(
+                        index,
+                        item,
+                        format!(
+                            "{project}/{number} is {}; `cutFrom` is filed on an open issue. File \
+                             a new issue with `execution.cutFrom`. Nothing was filed.",
                             original.resolution
                         ),
                     ));
@@ -267,6 +288,7 @@ pub(super) async fn dispatch(
                             branch_target,
                             continuity: Some(original.continuity),
                             contribution: None,
+                            cut: None,
                         },
                     ),
                     original.parent,
@@ -349,25 +371,54 @@ pub(super) async fn dispatch(
                 cairn_core::internal::execution::gates::cancellation::filing_actor(orch, request)
                     .await
                     .map_err(|error| build_failure(index, item, error))?;
-            let checked = contribution_filing::prepare_round(
-                orch,
-                project,
-                *number,
-                contribution,
-                &filing.resolution.recipe,
-                overrides
-                    .clone()
-                    .map(cairn_core::models::LaunchCustomization::Deltas),
-                branch_target,
-                continuity.clone(),
-            )
-            .await
-            .map_err(|error| build_failure(index, item, error))?;
+            // A cut and a stewarded PR are exclusive: a cut ports fork
+            // landings as new work, so it neither names a PR nor continues
+            // the one its issue stewards.
+            let explicit_contribution = contribution.is_some();
+            let resolved_cut = match &cut {
+                Some(named) => {
+                    cairn_core::upstream_contributions::cut::refuse_stewarded_issue(
+                        orch, project, *number,
+                    )
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?;
+                    Some(
+                        cairn_core::upstream_contributions::cut::resolve(
+                            orch,
+                            project,
+                            named,
+                            branch_target,
+                            continuity.as_ref(),
+                            explicit_contribution,
+                        )
+                        .await
+                        .map_err(|error| build_failure(index, item, error))?,
+                    )
+                }
+                None => None,
+            };
+            let checked = match &resolved_cut {
+                Some(_) => None,
+                None => contribution_filing::prepare_round(
+                    orch,
+                    project,
+                    *number,
+                    contribution,
+                    &filing.resolution.recipe,
+                    overrides
+                        .clone()
+                        .map(cairn_core::models::LaunchCustomization::Deltas),
+                    branch_target,
+                    continuity.clone(),
+                )
+                .await
+                .map_err(|error| build_failure(index, item, error))?,
+            };
             if checked.is_some() {
                 contribution_filing::check_round_after(orch, project, *number, &after)
                     .await
                     .map_err(|error| build_failure(index, item, error))?;
-            } else if adopter.is_some() {
+            } else if adopter.is_some() || resolved_cut.is_some() {
                 executions::check_filing(
                     orch,
                     project,
@@ -376,7 +427,9 @@ pub(super) async fn dispatch(
                     overrides.as_ref(),
                     branch_target,
                     continuity.clone(),
-                    None,
+                    resolved_cut
+                        .as_ref()
+                        .map(|_| cairn_core::upstream_contributions::UpstreamKind::Cut),
                 )
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
@@ -389,9 +442,10 @@ pub(super) async fn dispatch(
                     ),
                     None => String::new(),
                 };
-                let stewards = match &checked {
-                    Some(checked) => format!("\n{}", checked.would_adopt()),
-                    None => String::new(),
+                let stewards = match (&checked, &resolved_cut) {
+                    (Some(checked), _) => format!("\n{}", checked.would_adopt()),
+                    (None, Some(resolved)) => format!("\nWould start it {}", resolved.porting()),
+                    (None, None) => String::new(),
                 };
                 format!(
                     "Would {} an execution for {project}/{number}{adopts}{stewards}\n{}",
@@ -456,18 +510,41 @@ pub(super) async fn dispatch(
                         adopt_parent
                             .await
                             .map_err(|error| build_failure(index, item, error))?;
-                        executions::start_execution_from_collection(
-                            orch,
-                            project,
-                            *number,
-                            filing,
-                            branch_target,
-                            continuity,
-                            overrides,
-                            intent,
-                            after,
-                        )
-                        .await
+                        match resolved_cut {
+                            Some(resolved) => {
+                                let porting = resolved.porting();
+                                executions::start_execution(
+                                    orch,
+                                    project,
+                                    *number,
+                                    filing,
+                                    branch_target,
+                                    continuity,
+                                    overrides,
+                                    intent,
+                                    after,
+                                    Some(cairn_core::upstream_contributions::UpstreamLaunch::Cut(
+                                        resolved.cut,
+                                    )),
+                                )
+                                .await
+                                .map(|started| format!("{porting}\n{}", started.account))
+                            }
+                            None => {
+                                executions::start_execution_from_collection(
+                                    orch,
+                                    project,
+                                    *number,
+                                    filing,
+                                    branch_target,
+                                    continuity,
+                                    overrides,
+                                    intent,
+                                    after,
+                                )
+                                .await
+                            }
+                        }
                     }
                 };
                 match started {

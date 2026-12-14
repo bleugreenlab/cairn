@@ -391,6 +391,7 @@ mod tests {
             .into_recipe(Some("default".to_string()), None);
         ExecutionSnapshot {
             contribution: None,
+            cut: None,
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {

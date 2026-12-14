@@ -1207,6 +1207,7 @@ mod port_model_tests {
             continuity: Default::default(),
             branch_target: Default::default(),
             contribution: None,
+            cut: None,
             recipe: RecipeSnapshot {
                 id: "recipe-1".to_string(),
                 name: "Recipe".to_string(),

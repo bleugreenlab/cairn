@@ -3672,7 +3672,24 @@ async fn render_action_node(
     };
     let mut output = format!("# {} [{}]\n\n", node_name, status_icon);
     if action_run.status == "blocked" {
-        output.push_str("Awaiting merge/close.\n\n");
+        // A cut's PR node holds on the contribution request, not on a pull
+        // request merging or closing.
+        let handed_off = cairn_core::internal::execution::actions::get_action_run_for_orchestrator(
+            orch,
+            &action_run.id,
+        )
+        .await
+        .ok()
+        .and_then(|run| {
+            cairn_core::upstream_contributions::cut::recorded_step(run.output.as_deref())
+        });
+        match handed_off {
+            Some((state, detail)) => output.push_str(&format!(
+                "{}\n\n",
+                cairn_core::upstream_contributions::cut::describe_step(&state, &detail)
+            )),
+            None => output.push_str("Awaiting merge/close.\n\n"),
+        }
     }
 
     output.push_str(&format!(
@@ -3806,7 +3823,13 @@ async fn render_pr_publish_history(
             "\n{reason} Explicit retry starts a fresh attempt cycle without requiring changed inputs.\n\nRetry this failed PR node in place: `write({{changes:[{{target:\"{node_uri}\",mode:\"patch\",payload:{{action:\"retry\"}}}}]}})`.\n",
         ));
     } else if action.status == cairn_core::models::ActionRunStatus::Blocked {
-        output.push_str("\nPublication succeeded; use `action:\"refresh\"` to refresh the existing PR, not retry.\n");
+        match cairn_core::upstream_contributions::cut::recorded_step(action.output.as_deref()) {
+            Some(_) => output.push_str(
+                "\nThis node opened no pull request: it handed its branch to the upstream \
+                 contribution request, so there is nothing to retry or refresh here.\n",
+            ),
+            None => output.push_str("\nPublication succeeded; use `action:\"refresh\"` to refresh the existing PR, not retry.\n"),
+        }
     }
     output.push('\n');
     Ok(Some(output))

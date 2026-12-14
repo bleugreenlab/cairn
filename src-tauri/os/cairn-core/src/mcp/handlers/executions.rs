@@ -206,14 +206,14 @@ pub async fn check_filing(
     overrides: Option<&crate::models::LaunchDeltas>,
     branch_target: Option<crate::models::BranchTarget>,
     continuity: Option<crate::models::Continuity>,
-    contribution: Option<&crate::models::ContributionTarget>,
+    upstream: Option<crate::upstream_contributions::UpstreamKind>,
 ) -> Result<(), String> {
     let owning_db = orch.db.for_project(project_key).await;
     let (project_id, issue_id, _) =
         resolve_project_and_issue(&owning_db, project_key, number).await?;
     crate::execution::recipe::check_issue_launch(
         orch,
-        &issue_id,
+        Some(&issue_id),
         &filing.resolution.recipe,
         &project_id,
         overrides
@@ -221,7 +221,36 @@ pub async fn check_filing(
             .map(crate::models::LaunchCustomization::Deltas),
         branch_target,
         continuity,
-        contribution.is_some(),
+        upstream,
+    )
+    .await
+}
+
+/// [`check_filing`] for an issue that does not exist yet: whether the launch
+/// an issue create would make, with its overrides, branch target and
+/// upstream work applied, gets past the launch's configuration checks. A
+/// create runs it before inserting the issue, so a refusal files nothing.
+#[allow(clippy::too_many_arguments)]
+pub async fn check_create_launch(
+    orch: &Orchestrator,
+    project_id: &str,
+    recipe: &str,
+    overrides: Option<&crate::models::LaunchDeltas>,
+    branch_target: Option<crate::models::BranchTarget>,
+    continuity: Option<crate::models::Continuity>,
+    upstream: Option<crate::upstream_contributions::UpstreamKind>,
+) -> Result<(), String> {
+    crate::execution::recipe::check_issue_launch(
+        orch,
+        None,
+        recipe,
+        project_id,
+        overrides
+            .cloned()
+            .map(crate::models::LaunchCustomization::Deltas),
+        branch_target,
+        continuity,
+        upstream,
     )
     .await
 }
@@ -390,7 +419,7 @@ pub async fn start_execution_from_collection(
         overrides,
         intent,
         after,
-        None,
+        None::<crate::upstream_contributions::UpstreamLaunch>,
     )
     .await
     .map(|started| started.account)
@@ -409,7 +438,7 @@ pub async fn start_execution(
     overrides: Option<crate::models::LaunchDeltas>,
     intent: crate::execution::recipe::LaunchIntent,
     after: Vec<crate::routes::TriggerClause>,
-    contribution: Option<crate::upstream_contributions::filing::ContributionLaunch>,
+    upstream: Option<impl Into<crate::upstream_contributions::UpstreamLaunch>>,
 ) -> Result<StartedExecution, String> {
     // Route the issue lookup to the database that OWNS the project: a team
     // project's issue rows live wholly in its synced replica (CAIRN-2181), so
@@ -447,7 +476,7 @@ pub async fn start_execution(
         &after,
         filing.principal.clone(),
         crate::execution::recipe::FilingCapture::Caller,
-        contribution,
+        upstream.map(Into::into),
     )
     .await?;
     let execution = launched.execution;

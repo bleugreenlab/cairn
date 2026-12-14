@@ -1455,6 +1455,57 @@ fn build_contribution_section(
     section
 }
 
+/// The block for a node of an execution porting fork landings upstream
+/// (`execution.cutFrom`): the read-only base, the landings and how to read
+/// them, the trailer every commit carries, and what the PR step does. The
+/// node that feeds the PR step (`builds`) is told how to port; every other
+/// node is told what the branch must hold.
+fn build_cut_section(cut: &crate::models::UpstreamCut, builds: bool) -> String {
+    use crate::upstream_contributions::cut::{fork_commit_trailer, OPEN_UNAVAILABLE};
+    let base = cut.upstream_branch.as_str();
+    let landings: Vec<String> = cut
+        .sources
+        .iter()
+        .map(|source| {
+            format!(
+                "- {} '{}': landing `{}`, read it at `cairn:@/vcs/diff?commit={}`; trailer `{}`",
+                source.issue_ref,
+                source.title,
+                source.commit,
+                source.commit,
+                fork_commit_trailer(source)
+            )
+        })
+        .collect();
+    let mut section = format!(
+        "## Contributing fork work upstream\n\nThis execution ports work that landed on the \
+         fork's default branch onto upstream's `{base}`. The branch starts at upstream's tip \
+         (`{base}@upstream`, a read-only base: it is never pushed to and never lands) and \
+         catches up by replay. The landings it carries, oldest first:\n\n{}\n\nEvery commit \
+         on the branch must be an ordinary commit (never a merge) whose message ends with one \
+         `Cairn-Fork-Commit: <landing commit> <project>/<number>` line for each landing it \
+         carries, and every landing above must be named by at least one commit. The PR step \
+         verifies this and refuses the branch, naming each commit to fix, otherwise.",
+        landings.join("\n")
+    );
+    if builds {
+        section.push_str(&format!(
+            " Port each landing's change onto upstream's code, adapting it where upstream \
+             differs, and put its trailer line at the end of each `commit_msg` that carries it. \
+             Finish as an ordinary build does, with `cairn:~/create-pr`: its title and body \
+             become the contribution's description. The PR step does not open a pull request \
+             on the fork; it files a contribution request for the operator, and pushes nothing. \
+             Today it holds with: {OPEN_UNAVAILABLE}"
+        ));
+    } else {
+        section.push_str(&format!(
+            " Review the branch against upstream's `{base}`: it should carry exactly the work \
+             of the landings above, with no fork-only changes beside it."
+        ));
+    }
+    section
+}
+
 /// What a node of a stewarding execution does in a round.
 enum ContributionRole {
     /// The node that files `update` ([`branch_target::ends_contribution_round`]),
@@ -1495,6 +1546,17 @@ fn resolve_contribution_section(
         };
         let snapshot: crate::models::ExecutionSnapshot =
             serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        if let (None, Some(cut)) = (&snapshot.contribution, &snapshot.cut) {
+            let feeds_pr = snapshot.recipe.edges.iter().any(|edge| {
+                edge.edge_type == crate::models::RecipeEdgeType::Control
+                    && edge.source_node_id == node_id
+                    && snapshot.recipe.nodes.iter().any(|node| {
+                        node.id == edge.target_node_id
+                            && node.node_type == crate::models::RecipeNodeType::Pr
+                    })
+            });
+            return Ok(Some(build_cut_section(cut, feeds_pr)));
+        }
         let Some(target) = snapshot.contribution.as_ref() else {
             return Ok(None);
         };

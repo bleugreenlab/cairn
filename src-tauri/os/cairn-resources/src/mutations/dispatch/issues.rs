@@ -189,9 +189,46 @@ pub(super) async fn dispatch(
                             }
                             None => String::new(),
                         };
+                        // A preview reads the store, and writes nothing.
+                        let ports = match &spec.cut {
+                            Some(named) => {
+                                let resolved = cairn_core::upstream_contributions::cut::resolve(
+                                    orch,
+                                    project,
+                                    named,
+                                    spec.branch_target,
+                                    spec.continuity.as_ref(),
+                                    spec.contribution.is_some(),
+                                )
+                                .await
+                                .map_err(|error| build_failure(index, item, error))?;
+                                cairn_core::upstream_contributions::cut::check_recipe(
+                                    orch,
+                                    &resolved.project_id,
+                                    &resolution.recipe,
+                                )
+                                .await
+                                .map_err(|error| build_failure(index, item, error))?;
+                                // The launch the create would make, overrides
+                                // and branch target applied.
+                                cairn_core::internal::mcp::handlers::executions::check_create_launch(
+                                    orch,
+                                    &resolved.project_id,
+                                    &resolution.recipe,
+                                    spec.overrides.as_ref(),
+                                    spec.branch_target,
+                                    spec.continuity.clone(),
+                                    Some(cairn_core::upstream_contributions::UpstreamKind::Cut),
+                                )
+                                .await
+                                .map_err(|error| build_failure(index, item, error))?;
+                                format!("\nWould start it {}", resolved.porting())
+                            }
+                            None => String::new(),
+                        };
                         format!(
                             "Would create issue in project {project}: {title} and start an \
-                             execution\n{}{adopts}",
+                             execution\n{}{adopts}{ports}",
                             resolution.line()
                         )
                     }
@@ -1153,6 +1190,16 @@ fn parse_create_execution_spec(
                     // The dispatch names the filing run once the spec is parsed.
                     filer: Default::default(),
                 },
+            ),
+        },
+        cut: match obj.get("cutFrom") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => Some(
+                cairn_core::upstream_contributions::cut::CutSourceRef::parse_list(value).map_err(
+                    |error| {
+                        build_failure(index, item, format!("payload.execution.cutFrom {error}"))
+                    },
+                )?,
             ),
         },
         overrides_filed: obj.get("overrides").cloned(),

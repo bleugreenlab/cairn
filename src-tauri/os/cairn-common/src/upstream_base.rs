@@ -31,6 +31,11 @@ pub enum UpstreamBaseUse {
     /// the PR's fork branch and publishes only through the operator's
     /// `update` act.
     Contribution,
+    /// A job porting fork-main landings onto upstream's default branch
+    /// (`execution.cutFrom`): it catches up by replay and is published only
+    /// through the `upstream_contribution` request's `open` act, never by the
+    /// PR step.
+    Cut,
 }
 
 impl UpstreamBase {
@@ -66,8 +71,8 @@ impl UpstreamBase {
         used_for.ok_or_else(|| {
             format!(
                 "`{}` is a read-only upstream base, accepted only for a job stewarding an \
-                 upstream pull request (`execution.contribution`); this job is not one, so \
-                 nothing was started",
+                 upstream pull request (`execution.contribution`) or porting fork landings \
+                 upstream (`execution.cutFrom`); this job is neither, so nothing was started",
                 self.declared()
             )
         })
@@ -110,9 +115,8 @@ mod tests {
             .admit(None)
             .unwrap_err()
             .contains("read-only upstream base"));
-        assert_eq!(
-            base.admit(Some(UpstreamBaseUse::Contribution)).unwrap(),
-            UpstreamBaseUse::Contribution
-        );
+        for used in [UpstreamBaseUse::Contribution, UpstreamBaseUse::Cut] {
+            assert_eq!(base.admit(Some(used)).unwrap(), used);
+        }
     }
 }

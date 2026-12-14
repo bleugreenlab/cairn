@@ -221,16 +221,18 @@ pub(crate) async fn start_recipe_execution_and_advance_attributed(
     principal: Option<crate::execution::gates::cancellation::Actor>,
     filing_capture: FilingCapture,
     // An execution stewarding an upstream PR, under the id its `adopt`
-    // request already names.
-    contribution: Option<crate::upstream_contributions::filing::ContributionLaunch>,
+    // request already names, or one porting fork landings upstream.
+    upstream: Option<crate::upstream_contributions::UpstreamLaunch>,
 ) -> Result<Launched, String> {
+    use crate::upstream_contributions::{UpstreamLaunch, UpstreamWork};
     let mut gates = after.to_vec();
-    let (minted_id, contribution) = match contribution {
-        Some(launch) => {
+    let (minted_id, upstream) = match upstream {
+        Some(UpstreamLaunch::Steward(launch)) => {
             let (execution_id, target, adopt_gate) = launch.into_parts();
             gates.extend(adopt_gate);
-            (Some(execution_id), Some(target))
+            (Some(execution_id), Some(UpstreamWork::Steward(target)))
         }
+        Some(UpstreamLaunch::Cut(cut)) => (None, Some(UpstreamWork::Cut(cut))),
         None => (None, None),
     };
     start_and_advance(
@@ -248,7 +250,7 @@ pub(crate) async fn start_recipe_execution_and_advance_attributed(
         &gates,
         principal,
         filing_capture,
-        contribution,
+        upstream,
     )
     .await
 }
@@ -305,7 +307,7 @@ async fn start_and_advance(
     after: &[crate::routes::TriggerClause],
     principal: Option<crate::execution::gates::cancellation::Actor>,
     filing_capture: FilingCapture,
-    contribution: Option<crate::models::ContributionTarget>,
+    upstream: Option<crate::upstream_contributions::UpstreamWork>,
 ) -> Result<Launched, String> {
     let gates = crate::execution::gates::authoring::canonical_predicates(after, "after")?;
     let launched = launch_recipe_execution(
@@ -324,7 +326,7 @@ async fn start_and_advance(
         intent,
         &gates,
         principal,
-        contribution,
+        upstream,
     )
     .await?;
     let execution = &launched.execution;
@@ -456,7 +458,7 @@ async fn launch_recipe_execution(
     intent: LaunchIntent,
     gates: &[String],
     principal: Option<crate::execution::gates::cancellation::Actor>,
-    contribution: Option<crate::models::ContributionTarget>,
+    upstream: Option<crate::upstream_contributions::UpstreamWork>,
 ) -> Result<Launched, String> {
     let now = chrono::Utc::now().timestamp() as i32;
     let this_device = orch.anon_device_manager.device_id();
@@ -465,16 +467,19 @@ async fn launch_recipe_execution(
     let db = resolve_owning_db_for_project(orch, project_id).await?;
     // A round of an upstream PR starts only while its filing holds the PR's
     // reservation for this execution.
-    let reservation = contribution
-        .as_ref()
-        .map(|target| target.contribution_id.clone());
+    let reservation = match &upstream {
+        Some(crate::upstream_contributions::UpstreamWork::Steward(target)) => {
+            Some(target.contribution_id.clone())
+        }
+        _ => None,
+    };
 
     if reservation.is_none() {
         crate::upstream_contributions::filing::admit_plain_launch(&db, issue_id).await?;
     }
     let (recipe, mut snapshot) = compose_launch_snapshot(
         orch,
-        issue_id,
+        Some(issue_id),
         recipe_id,
         project_id,
         customization,
@@ -482,10 +487,18 @@ async fn launch_recipe_execution(
         branch_target,
         continuity,
         trigger_type.clone(),
-        contribution.is_some(),
+        upstream
+            .as_ref()
+            .map(crate::upstream_contributions::UpstreamWork::kind),
     )
     .await?;
-    snapshot.contribution = contribution;
+    match upstream {
+        Some(crate::upstream_contributions::UpstreamWork::Steward(target)) => {
+            snapshot.contribution = Some(target);
+        }
+        Some(crate::upstream_contributions::UpstreamWork::Cut(cut)) => snapshot.cut = Some(cut),
+        None => {}
+    }
     crate::storage::skill_prompts::share_skill_prompts(&db, &mut snapshot)
         .await
         .map_err(|e| e.to_string())?;
@@ -616,7 +629,7 @@ async fn settle_queue_after_filing(orch: &Orchestrator, execution_id: &str) {
 #[allow(clippy::too_many_arguments)]
 async fn compose_launch_snapshot(
     orch: &Orchestrator,
-    issue_id: &str,
+    issue_id: Option<&str>,
     recipe_id: Option<&str>,
     project_id: &str,
     customization: Option<LaunchCustomization>,
@@ -624,7 +637,7 @@ async fn compose_launch_snapshot(
     branch_target: Option<BranchTarget>,
     continuity: Option<Continuity>,
     trigger_type: TriggerType,
-    stewardship: bool,
+    upstream: Option<crate::upstream_contributions::UpstreamKind>,
 ) -> Result<(crate::models::Recipe, ExecutionSnapshot), String> {
     // Definitions come from the project's selected config source.
     let source = project_source_for_recipe(orch, project_id).await?;
@@ -644,7 +657,7 @@ async fn compose_launch_snapshot(
         orch,
         &roots,
         &recipe,
-        Some(issue_id),
+        issue_id,
         project_id,
         trigger_type,
         None,
@@ -726,10 +739,20 @@ async fn compose_launch_snapshot(
     // operator-accepted `update` act, which replaces the recipe's PR step and
     // is refused until the review's verdict approves the head. Checked here,
     // after any launch-time graph edit, as well as at filing.
-    if stewardship {
-        crate::execution::branch_target::prune_for_contribution(&mut snapshot)?;
-        let db = resolve_owning_db_for_project(orch, project_id).await?;
-        crate::execution::review_verdicts::require_verdict_node(&db, &snapshot).await?;
+    //
+    // An execution porting fork landings upstream keeps its PR node, which
+    // files the contribution request instead of opening a pull request; its
+    // recipe needs the same builder-then-PR shape.
+    match upstream {
+        Some(crate::upstream_contributions::UpstreamKind::Steward) => {
+            crate::execution::branch_target::prune_for_contribution(&mut snapshot)?;
+            let db = resolve_owning_db_for_project(orch, project_id).await?;
+            crate::execution::review_verdicts::require_verdict_node(&db, &snapshot).await?;
+        }
+        Some(crate::upstream_contributions::UpstreamKind::Cut) => {
+            crate::execution::branch_target::check_cut_shape(&snapshot)?;
+        }
+        None => {}
     }
 
     // A constraint reads an upstream node's stored selection at launch, so the
@@ -744,15 +767,18 @@ async fn compose_launch_snapshot(
 /// composition [`launch_recipe_execution`] runs. What it cannot answer is
 /// decided inside the launch's own transaction (admission, a wait cycle).
 #[allow(clippy::too_many_arguments)]
+/// `issue_id` is `None` while the issue is still being created: the issue
+/// only names the snapshot's trigger, so a create checks the launch it will
+/// make before the issue exists.
 pub(crate) async fn check_issue_launch(
     orch: &Orchestrator,
-    issue_id: &str,
+    issue_id: Option<&str>,
     recipe_id: &str,
     project_id: &str,
     customization: Option<LaunchCustomization>,
     branch_target: Option<BranchTarget>,
     continuity: Option<Continuity>,
-    stewardship: bool,
+    upstream: Option<crate::upstream_contributions::UpstreamKind>,
 ) -> Result<(), String> {
     compose_launch_snapshot(
         orch,
@@ -764,7 +790,7 @@ pub(crate) async fn check_issue_launch(
         branch_target,
         continuity,
         TriggerType::Manual,
-        stewardship,
+        upstream,
     )
     .await?
     .1

@@ -1046,6 +1046,7 @@ pub async fn launch_standalone_workflow(
     let execution_id = ids::mint_child(project_id);
     let snapshot = crate::models::ExecutionSnapshot {
         contribution: None,
+        cut: None,
         branch_target: Default::default(),
         continuity: Default::default(),
         // A workflow host node runs no recipe agents, so nothing was routed.

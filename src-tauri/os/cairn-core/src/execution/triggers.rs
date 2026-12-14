@@ -623,6 +623,7 @@ mod tests {
 
         let make_snapshot = |tt: TriggerType| ExecutionSnapshot {
             contribution: None,
+            cut: None,
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {

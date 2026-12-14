@@ -913,11 +913,11 @@ async fn render_issue_parts(
         // Top-level action_runs (e.g. a `pr` node) are nodes too — enumerate
         // them beside the job nodes so the tree URIs match the read resolver
         // (CAIRN-1222).
-        let mut action_nodes: Vec<(String, String)> = Vec::new();
+        let mut action_nodes: Vec<(String, String, Option<String>)> = Vec::new();
         if let Ok(mut rows) = conn
             .query(
                 "
-                SELECT uri_segment, status
+                SELECT uri_segment, status, output
                 FROM action_runs
                 WHERE execution_id = ?1
                   AND uri_segment IS NOT NULL
@@ -929,7 +929,7 @@ async fn render_issue_parts(
         {
             while let Ok(Some(row)) = rows.next().await {
                 if let (Ok(Some(segment)), Ok(status)) = (row.opt_text(0), row.text(1)) {
-                    action_nodes.push((segment, status));
+                    action_nodes.push((segment, status, row.opt_text(2).ok().flatten()));
                 }
             }
         }
@@ -1028,7 +1028,7 @@ async fn render_issue_parts(
 
         // Render action_run node lines after the job nodes, addressed by the
         // same `(seq, uri_segment)` key.
-        for (aidx, (segment, status)) in action_nodes.iter().enumerate() {
+        for (aidx, (segment, status, step)) in action_nodes.iter().enumerate() {
             let is_last_node = top_level.len() + aidx == total_nodes - 1;
             let prefix = if is_last_node {
                 "│  └─"
@@ -1036,11 +1036,22 @@ async fn render_issue_parts(
                 "│  ├─"
             };
             let status_icon = job_status_icon(status);
+            // A cut's PR node says why it holds, in place of a PR.
+            let handed_off =
+                cairn_core::upstream_contributions::cut::recorded_step(step.as_deref())
+                    .map(|(state, detail)| {
+                        format!(
+                            " {}",
+                            cairn_core::upstream_contributions::cut::describe_step(&state, &detail)
+                        )
+                    })
+                    .unwrap_or_default();
             output.push_str(&format!(
-                "{} `{}`[{}]\n",
+                "{} `{}`[{}]{}\n",
                 prefix,
                 build_node_uri(project_key, number, exec_seq, segment),
                 status_icon,
+                handed_off,
             ));
         }
     }

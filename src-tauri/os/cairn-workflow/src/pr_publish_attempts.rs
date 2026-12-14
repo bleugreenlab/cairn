@@ -184,6 +184,16 @@ pub async fn validate_pr_publish_retry(runtime: &WorkflowRuntime, id: &str) -> R
         return Err("Only a PR action node can retry publication".into());
     }
     if status == "blocked" || status == "complete" {
+        let handed_off = latest_publish_attempt(&db, id)
+            .await?
+            .is_some_and(|attempt| attempt.outcome.as_deref() == Some("contribution"));
+        if handed_off {
+            return Err(
+                "This PR node opened no pull request: it handed its branch to the \
+                        upstream contribution request, so there is nothing to retry"
+                    .into(),
+            );
+        }
         return Err("This PR is already published; use refresh instead of retry".into());
     }
     if status != "failed" {

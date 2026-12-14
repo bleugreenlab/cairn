@@ -52,8 +52,7 @@ pub fn request_attempt_trailer(attempt_id: &str) -> String {
 
 /// Whether `message` carries `attempt_id`'s trailer as a line of its own.
 fn carries_attempt_trailer(message: &str, attempt_id: &str) -> bool {
-    let trailer = request_attempt_trailer(attempt_id);
-    message.lines().any(|line| line.trim() == trailer)
+    super::trailer_values(message, REQUEST_ATTEMPT_TRAILER).any(|value| value == attempt_id)
 }
 
 /// Whether `commit`'s message carries `attempt_id`'s trailer as a line of its

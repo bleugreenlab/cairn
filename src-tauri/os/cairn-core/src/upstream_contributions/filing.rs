@@ -504,13 +504,13 @@ pub async fn prepare_round(
     refuse_launch_options(branch, continuity.as_ref())?;
     crate::execution::recipe::check_issue_launch(
         orch,
-        &issue_id,
+        Some(&issue_id),
         recipe_id,
         &project_id,
         customization,
         branch,
         continuity.clone(),
-        true,
+        Some(super::UpstreamKind::Steward),
     )
     .await?;
     check(
@@ -600,7 +600,14 @@ pub async fn check_desktop_admission(
         );
     }
     crate::execution::recipe::check_issue_launch(
-        orch, issue_id, recipe_id, project_id, customization, branch, None, true,
+        orch,
+        Some(issue_id),
+        recipe_id,
+        project_id,
+        customization,
+        branch,
+        None,
+        Some(super::UpstreamKind::Steward),
     )
     .await
     .map_err(|error| match error.as_str() {

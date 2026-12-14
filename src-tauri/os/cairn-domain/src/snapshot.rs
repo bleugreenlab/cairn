@@ -350,6 +350,13 @@ pub struct ExecutionSnapshot {
     /// for every other execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contribution: Option<ContributionTarget>,
+    /// The fork-main landings this execution ports onto upstream's default
+    /// branch, when it was filed with `execution.cutFrom`. Its branch starts
+    /// at upstream's tip, every commit names the landings it carries in a
+    /// `Cairn-Fork-Commit` trailer, and its PR step files a contribution
+    /// request instead of opening a fork PR. Absent for every other execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<UpstreamCut>,
     /// When the snapshot was created
     pub created_at: i64,
 }
@@ -378,6 +385,30 @@ impl ContributionTarget {
     pub fn display(&self) -> String {
         format!("{}#{}", self.upstream_full_name, self.pr_number)
     }
+}
+
+/// What an execution filed with `execution.cutFrom` carries upstream, resolved
+/// and frozen at filing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpstreamCut {
+    /// Upstream's followed default branch: the job's read-only base and the
+    /// branch the contribution targets.
+    pub upstream_branch: String,
+    /// The fork-main landings to port, in the fork's history order.
+    pub sources: Vec<ForkSource>,
+}
+
+/// One fork issue's landing on the fork's default branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkSource {
+    /// The landing commit on the fork's default branch, 40 hex digits.
+    pub commit: String,
+    pub issue_id: String,
+    /// `<project-key>/<number>`, as the `Cairn-Fork-Commit` trailer names it.
+    pub issue_ref: String,
+    pub title: String,
 }
 
 /// Overrides to apply when creating an execution snapshot
@@ -464,6 +495,7 @@ impl ExecutionSnapshot {
             branch_target: BranchTarget::default(),
             continuity: Continuity::default(),
             contribution: None,
+            cut: None,
             created_at: chrono::Utc::now().timestamp(),
         }
     }
@@ -483,6 +515,7 @@ mod tests {
             branch_target: Default::default(),
             continuity: Default::default(),
             contribution: None,
+            cut: None,
             recipe: RecipeSnapshot {
                 id: "recipe-1".to_string(),
                 name: "Test Recipe".to_string(),

@@ -522,7 +522,8 @@ pub async fn prior_branch_bearing_jobs(
             // object — is somebody having decided.
             let mut execution_rows = conn
                 .query(
-                    "SELECT id, seq, started_at, json_extract(snapshot, '$.continuity')
+                    "SELECT id, seq, started_at, json_extract(snapshot, '$.continuity'),
+                            json_extract(snapshot, '$.cut') IS NOT NULL
                      FROM executions WHERE issue_id = ?1",
                     params![issue_id.as_str()],
                 )
@@ -530,8 +531,16 @@ pub async fn prior_branch_bearing_jobs(
             let mut orders: HashMap<String, ExecutionOrder> = HashMap::new();
             let mut decisions: Vec<ExecutionOrder> = Vec::new();
             let mut current: Option<ExecutionOrder> = None;
+            // Whether each execution ports fork landings upstream
+            // (`execution.cutFrom`). A cut's branch sits on upstream's history
+            // and an ordinary branch on the fork's, so neither kind continues
+            // the other's work: a cut adopting a fork head would carry fork
+            // history upstream, and an ordinary retry adopting a cut's head
+            // would publish upstream-based work as a fork PR.
+            let mut cuts: HashMap<String, bool> = HashMap::new();
             while let Some(row) = execution_rows.next().await? {
                 let id = row.text(0)?;
+                cuts.insert(id.clone(), row.i64(4)? != 0);
                 let order = ExecutionOrder {
                     seq: row.opt_i64(1)?,
                     started_at: row.i64(2)?,
@@ -559,6 +568,7 @@ pub async fn prior_branch_bearing_jobs(
             let Some(current) = current else {
                 return Ok(Vec::new());
             };
+            let current_cut = cuts.get(&current.id).copied().unwrap_or(false);
 
             // The supersession boundary: the LATEST earlier execution that made
             // an explicit decision. Everything before it was already settled, and
@@ -583,6 +593,9 @@ pub async fn prior_branch_bearing_jobs(
                 // job of a later one is the successor's own future: an execution
                 // prepared out of order must never adopt a newer execution's head.
                 if order >= current {
+                    continue;
+                }
+                if cuts.get(&execution_id).copied().unwrap_or(false) != current_cut {
                     continue;
                 }
                 if branch.is_empty() || !seen.insert(branch.clone()) {

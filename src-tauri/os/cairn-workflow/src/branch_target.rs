@@ -140,6 +140,24 @@ pub fn prune_for_contribution(snapshot: &mut ExecutionSnapshot) -> Result<(), St
     Ok(())
 }
 
+/// The refusal for a recipe an execution porting fork landings upstream
+/// cannot run.
+pub const CUT_RECIPE_REFUSAL: &str = "`cutFrom` runs only on a recipe whose PR node is fed by \
+one builder node and is either terminal or fires only nodes that wait on it opening (a review): \
+the PR step files the contribution request for the builder's branch, and the review checks that \
+branch before anything leaves Cairn. Name a recipe that builds and ends in a PR \
+(cairn://p/PROJECT/recipes lists them). Nothing was filed.";
+
+/// Whether `snapshot` has the shape an execution filed with
+/// `execution.cutFrom` needs: the shape [`prune_for_contribution`] accepts.
+/// Nothing is pruned: a cut keeps its PR node, which files the contribution
+/// request instead of opening a pull request.
+pub fn check_cut_shape(snapshot: &ExecutionSnapshot) -> Result<(), String> {
+    contribution_graph(&snapshot.recipe.nodes, &snapshot.recipe.edges)
+        .map(|_| ())
+        .map_err(|_| CUT_RECIPE_REFUSAL.to_string())
+}
+
 /// The nodes [`prune_for_contribution`] removes and the edges that remain,
 /// rewired, or its refusal.
 fn contribution_graph(

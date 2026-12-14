@@ -3,6 +3,8 @@ pub use cairn_vcs::jj::*;
 
 mod request_branch;
 pub use request_branch::*;
+mod trailers;
+pub use trailers::*;
 
 // The main checkout can carry persistent tracked lockfile churn while the Dev
 // terminal or `bun dev:instance` runs from the project checkout. It is generated
