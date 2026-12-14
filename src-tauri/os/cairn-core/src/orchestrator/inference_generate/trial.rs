@@ -88,7 +88,7 @@ pub enum PlaygroundKind {
 /// The playground `profile` is tried with; `None` when it declares nothing
 /// the playground can exercise.
 pub fn kind(profile: &InferenceProfile) -> Option<PlaygroundKind> {
-    let verbs = cairn_inference::profile_verbs(profile);
+    let verbs = cairn_inference::resolve_capabilities(profile, None).verbs;
     let exercised = [
         VerbKind::Complete,
         VerbKind::Session,
@@ -98,7 +98,7 @@ pub fn kind(profile: &InferenceProfile) -> Option<PlaygroundKind> {
     if !exercised.iter().any(|verb| verbs.contains(verb)) {
         return None;
     }
-    Some(match benchmark(profile) {
+    Some(match benchmark(profile, &verbs) {
         Benchmark::Chat => PlaygroundKind::Chat,
         Benchmark::Embed => PlaygroundKind::Embed,
         Benchmark::SystemOne => PlaygroundKind::Decide,
@@ -107,7 +107,8 @@ pub fn kind(profile: &InferenceProfile) -> Option<PlaygroundKind> {
 
 /// Whether `profile` declares image input.
 pub fn accepts_image(profile: &InferenceProfile) -> bool {
-    cairn_inference::served::modalities(profile)
+    cairn_inference::resolve_capabilities(profile, None)
+        .modalities
         .input
         .contains(&Modality::Image)
 }

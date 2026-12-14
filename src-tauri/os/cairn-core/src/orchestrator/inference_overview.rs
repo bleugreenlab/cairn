@@ -1304,16 +1304,14 @@ impl Sources<'_> {
             .iter()
             .map(|group| {
                 let facts = group.record.map(|model| &model.facts);
-                let (inputs, outputs) = match facts.and_then(|f| f.modalities.as_ref()) {
-                    Some(modalities) => (modalities.input.clone(), modalities.output.clone()),
-                    None => match group.profiles.first() {
-                        Some(first) => {
-                            let modalities = served::modalities(first);
-                            (modalities.input, modalities.output)
-                        }
-                        None => (vec![Modality::Text], vec![Modality::Text]),
-                    },
-                };
+                let modalities = served::merge_modalities(group.profiles.iter().map(|profile| {
+                    served::resolve_capabilities(profile, Some(self.inventory)).modalities
+                }))
+                .or_else(|| facts.and_then(|facts| facts.modalities.clone()))
+                .unwrap_or_else(|| cairn_models::types::catalog::Modalities {
+                    input: vec![Modality::Text],
+                    output: vec![Modality::Text],
+                });
                 let measured_context = group
                     .profiles
                     .iter()
@@ -1332,8 +1330,8 @@ impl Sources<'_> {
                         .map(|(maker, _)| maker.to_string()),
                     name: group.name.clone(),
                     facts: ModelFacts {
-                        inputs,
-                        outputs,
+                        inputs: modalities.input,
+                        outputs: modalities.output,
                         parameters: facts.and_then(|f| f.parameters),
                         context_tokens: facts.and_then(|f| f.context).or(measured_context),
                     },

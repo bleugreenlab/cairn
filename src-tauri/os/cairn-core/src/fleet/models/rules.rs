@@ -81,7 +81,7 @@ pub struct Acquirable {
     pub pool: Option<PoolKey>,
     /// Why it may not run now, when it may not.
     pub refused: Option<String>,
-    /// What its profile serves ([`cairn_inference::profile_verbs`]): a
+    /// What its profile serves ([`cairn_inference::resolve_capabilities`]): a
     /// request for any other verb is never routed here.
     pub verbs: BTreeSet<VerbKind>,
     /// The one requester that may choose it, when only that requester may: a
@@ -182,7 +182,9 @@ pub fn catalog(
                     .flatten(),
                 refused,
                 verbs: profile
-                    .map(cairn_inference::profile_verbs)
+                    .map(|profile| {
+                        cairn_inference::resolve_capabilities(profile, Some(inventory)).verbs
+                    })
                     .unwrap_or_default(),
                 reserved_for: None,
                 standby: deployment.standby,

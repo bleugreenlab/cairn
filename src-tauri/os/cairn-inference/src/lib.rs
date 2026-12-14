@@ -62,7 +62,8 @@ pub use profile::{
 };
 pub use record::RecordSource;
 pub use served::{
-    deployments_serving, profile_verbs, served_models, EngineMeasure, ServedDeployment, ServedModel,
+    deployments_serving, resolve_capabilities, served_models, EngineMeasure, ServedDeployment,
+    ServedModel,
 };
 
 /// A string identifier newtype: transparent in serde, ordered, displayable.

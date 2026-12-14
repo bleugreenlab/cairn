@@ -277,7 +277,7 @@ pub fn choose_deployment(
                 .collect();
             if serving_verb.is_empty() {
                 return Err(format!(
-                    "no deployment of '{model}' serves {verb}: {}; a profile serves what it declares (inference.profiles.<id>.verbs), else what its outputs say",
+                    "no deployment of '{model}' serves {verb}: {}; check profile declarations and registered model facts at cairn://inference",
                     serving
                         .iter()
                         .map(|candidate| format!(

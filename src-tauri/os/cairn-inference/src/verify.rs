@@ -3,6 +3,7 @@
 //! context is clamped to it, and the canonical form a verification pins a
 //! profile by. The host runs the load, the health check and the requests.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -104,10 +105,9 @@ pub enum Benchmark {
 }
 
 /// The benchmark for `profile`, by the verbs it serves
-/// ([`crate::served::profile_verbs`]): chat when it serves conversation,
+/// ([`crate::served::resolve_capabilities`]): chat when it serves conversation,
 /// else embeddings when it embeds, else its decision wire when it decides.
-pub fn benchmark(profile: &InferenceProfile) -> Benchmark {
-    let verbs = crate::served::profile_verbs(profile);
+pub fn benchmark(profile: &InferenceProfile, verbs: &BTreeSet<VerbKind>) -> Benchmark {
     if verbs.contains(&VerbKind::Complete) || verbs.contains(&VerbKind::Session) {
         Benchmark::Chat
     } else if verbs.contains(&VerbKind::Embed) {
@@ -449,7 +449,7 @@ mod tests {
             let mut p = profile(vec![]);
             p.verbs = Some(verbs.iter().copied().collect::<BTreeSet<_>>());
             p.decide_wire = wire;
-            benchmark(&p)
+            benchmark(&p, &crate::resolve_capabilities(&p, None).verbs)
         };
         assert_eq!(serving(&[VerbKind::Complete], None), Benchmark::Chat);
         assert_eq!(serving(&[VerbKind::Embed], None), Benchmark::Embed);
@@ -470,8 +470,12 @@ mod tests {
             Benchmark::Chat,
             "a profile that serves chat is benchmarked over chat"
         );
+        let undeclared = profile(vec![]);
         assert_eq!(
-            benchmark(&profile(vec![])),
+            benchmark(
+                &undeclared,
+                &crate::resolve_capabilities(&undeclared, None).verbs
+            ),
             Benchmark::Chat,
             "a profile that declares nothing is offered as a chat server"
         );

@@ -33,10 +33,11 @@ use cairn_common::executor_protocol::DeploymentApiKey;
 use cairn_config::inference::InferenceProfileDeclaration;
 use cairn_inference::control::Phase;
 use cairn_inference::served::{
-    self, deployments_serving, profile_verbs, EngineMeasure, ServedModel,
+    self, deployments_serving, resolve_capabilities, EngineMeasure, ServedModel,
 };
 use cairn_inference::{
-    unknown_address, Addresses, Deployment, DeploymentId, InferenceProfileId, Inventory, Network,
+    unknown_address, Addresses, Deployment, DeploymentId, InferenceProfile, InferenceProfileId,
+    Inventory, Network,
 };
 use cairn_models::types::catalog::{Modalities, VerbKind};
 use cairn_models::wire::withdrawal::Withdrawal;
@@ -115,17 +116,22 @@ pub(crate) fn declare(
         else {
             continue;
         };
-        if let Some(verbs) = &declared.verbs {
-            profile.verbs = Some(verbs.clone());
-        }
-        if let (Some(input), Some(output)) =
-            (&declared.input_modalities, &declared.output_modalities)
-        {
-            profile.modalities = Some(Modalities {
-                input: input.clone(),
-                output: output.clone(),
-            });
-        }
+        declare_profile(profile, declared);
+    }
+}
+
+pub(crate) fn declare_profile(
+    profile: &mut InferenceProfile,
+    declared: &InferenceProfileDeclaration,
+) {
+    if let Some(verbs) = &declared.verbs {
+        profile.verbs = Some(verbs.clone());
+    }
+    if let (Some(input), Some(output)) = (&declared.input_modalities, &declared.output_modalities) {
+        profile.modalities = Some(Modalities {
+            input: input.clone(),
+            output: output.clone(),
+        });
     }
 }
 
@@ -213,7 +219,11 @@ fn deployment_serves(inventory: &Inventory, deployment: &DeploymentId, verb: Ver
         .deployments
         .get(deployment)
         .and_then(|record| inventory.profiles.get(&record.profile))
-        .is_some_and(|profile| profile_verbs(profile).contains(&verb))
+        .is_some_and(|profile| {
+            resolve_capabilities(profile, Some(inventory))
+                .verbs
+                .contains(&verb)
+        })
 }
 
 /// Ask once for `model` to serve `verb`, on behalf of `requester`: placement
@@ -636,7 +646,6 @@ pub(crate) mod tests {
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeSet;
 
-    use cairn_inference::InferenceProfile;
     use cairn_models::types::catalog::{Modality, VerbKind};
 
     use super::*;

@@ -382,7 +382,7 @@ mod host {
         let handle = cairn_core::internal::fleet::models::request_selection_with(
             &db,
             &host,
-            (DSV4F, Some("selected")),
+            (DSV4F, Some("selected"), None),
             None,
             "operator",
             Some(&SPARKS.into()),
@@ -398,7 +398,7 @@ mod host {
         assert!(cairn_core::internal::fleet::models::request_selection_with(
             &db,
             &host,
-            (DSV4F, Some("missing")),
+            (DSV4F, Some("missing"), None),
             None,
             "operator",
             Some(&SPARKS.into()),

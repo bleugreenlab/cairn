@@ -338,7 +338,7 @@ fn origin_line(out: &mut String, origin: &cairn_inference::ProfileOrigin) {
     }
 }
 
-fn profile_section(out: &mut String, profile: &InferenceProfile) {
+fn profile_section(out: &mut String, view: &InferenceView, profile: &InferenceProfile) {
     let _ = writeln!(out, "## {}\n", profile.id);
     let _ = writeln!(out, "- source: {}", source_label(profile.source));
     let _ = writeln!(out, "- model: {}", profile.model.name);
@@ -381,16 +381,39 @@ fn profile_section(out: &mut String, profile: &InferenceProfile) {
         "- upstream id: {}",
         profile.upstream_id.as_deref().unwrap_or("unknown")
     );
-    let verbs = match &profile.verbs {
-        Some(verbs) => verbs
-            .iter()
-            .map(|v| v.as_str())
-            .collect::<Vec<_>>()
-            .join(", "),
-        None => "unknown".to_string(),
+    let capabilities = &view.profile_capabilities[&profile.id];
+    let format_list = |items: Vec<&str>| {
+        if items.is_empty() {
+            "none".to_string()
+        } else {
+            items.join(", ")
+        }
     };
-    let _ = writeln!(out, "- verbs: {verbs}");
-    if cairn_inference::profile_verbs(profile)
+    let verbs = format_list(
+        capabilities
+            .verbs
+            .iter()
+            .map(|verb| verb.as_str())
+            .collect(),
+    );
+    let _ = writeln!(out, "- effective verbs: {verbs}");
+    if let Some(declared) = &capabilities.conflicting_output {
+        let declared = format_list(declared.iter().map(|modality| modality.as_str()).collect());
+        let advertised = format_list(
+            capabilities
+                .modalities
+                .output
+                .iter()
+                .map(|modality| modality.as_str())
+                .collect(),
+        );
+        let _ = writeln!(out,
+            "- Warning: {} declares output [{declared}], but effective verbs [{verbs}] advertise [{advertised}].",
+            profile.id,
+        );
+    }
+    if capabilities
+        .verbs
         .contains(&cairn_models::types::catalog::VerbKind::Decide)
     {
         let wire = profile.decide_wire.unwrap_or_default();
@@ -440,7 +463,7 @@ pub(crate) fn render_profiles(
         return Ok(out);
     }
     for profile in view.inventory.profiles.values() {
-        profile_section(&mut out, profile);
+        profile_section(&mut out, view, profile);
     }
     Ok(out)
 }
@@ -1299,7 +1322,7 @@ pub(crate) fn render_profile(
         ));
     };
     let mut out = String::new();
-    profile_section(&mut out, profile);
+    profile_section(&mut out, view, profile);
     let addresses = Addresses::new(&view.inventory, &view.network);
     for deployment in view
         .inventory
@@ -1430,8 +1453,15 @@ machines:
 "#;
 
     fn view() -> InferenceView {
+        let inventory = Inventory::from_yaml(INVENTORY).unwrap();
+        let profile_capabilities =
+            cairn_core::internal::orchestrator::inference::profile_capabilities(
+                &inventory,
+                &BTreeMap::new(),
+            );
         InferenceView {
-            inventory: Inventory::from_yaml(INVENTORY).unwrap(),
+            inventory,
+            profile_capabilities,
             retired_link_setting: false,
             executors: BTreeMap::from([("fedora".to_string(), true)]),
             network: Network::default(),
@@ -1443,6 +1473,47 @@ machines:
             verifications: Vec::new(),
             now_ms: NOW,
         }
+    }
+
+    #[test]
+    fn both_profile_views_warn_about_settings_conflicts_without_changing_authoring_records() {
+        use cairn_config::inference::InferenceProfileDeclaration;
+        use cairn_models::types::catalog::{Modality, VerbKind};
+
+        let mut view = view();
+        let raw = view.inventory.to_yaml();
+        let id = "dsv4f-tp2";
+        let mut declarations = BTreeMap::from([(
+            id.to_string(),
+            InferenceProfileDeclaration {
+                verbs: Some([VerbKind::Session, VerbKind::Decide].into()),
+                input_modalities: Some(vec![Modality::Text]),
+                output_modalities: Some(vec![Modality::Text]),
+            },
+        )]);
+        let warning = "Warning: dsv4f-tp2 declares output [text], but effective verbs";
+        let apply = |view: &mut InferenceView, declarations: &_| {
+            view.profile_capabilities =
+                cairn_core::internal::orchestrator::inference::profile_capabilities(
+                    &view.inventory,
+                    declarations,
+                );
+        };
+        apply(&mut view, &declarations);
+        for rendered in [render_profiles(&view, &[]), render_profile(&view, id, &[])] {
+            let rendered = rendered.unwrap();
+            let line = rendered
+                .lines()
+                .find(|line| line.contains(warning))
+                .unwrap();
+            assert!(line.contains("session") && line.contains("decide"));
+            assert!(line.ends_with("advertise [text, decisions]."));
+        }
+        declarations.get_mut(id).unwrap().output_modalities =
+            Some(vec![Modality::from("decisions"), Modality::Text]);
+        apply(&mut view, &declarations);
+        assert!(!render_profile(&view, id, &[]).unwrap().contains(warning));
+        assert_eq!(view.inventory.to_yaml(), raw);
     }
 
     #[test]

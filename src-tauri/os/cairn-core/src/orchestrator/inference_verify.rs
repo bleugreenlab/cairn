@@ -143,6 +143,8 @@ pub trait Act: Send + Sync {
     fn now_ms(&self) -> i64;
     /// How the attached machines are reached now.
     fn network(&self) -> Network;
+    /// Apply serving settings to the copy used to select the benchmark.
+    fn declare_capabilities(&self, _profile: &mut InferenceProfile) {}
     /// Everything that follows once verification `verification`'s outcome is
     /// stored: promotion, the generation's ending, the catalog, and the bound
     /// agent's result. Never raises; the outcome stands either way.
@@ -1652,7 +1654,11 @@ async fn measure(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Measured
     set_stage(db, &plan.id, Stage::Benchmark)
         .await
         .map_err(cairn)?;
-    let speeds = benchmark(act, &profile, &api_base, key).await;
+    let mut effective = profile.clone();
+    act.declare_capabilities(&mut effective);
+    let verbs = cairn_inference::resolve_capabilities(&effective, Some(&inventory)).verbs;
+    let kind = verify::benchmark(&effective, &verbs);
+    let speeds = benchmark(act, kind, &profile, &api_base, key).await;
     measured.speeds = match speeds {
         Ok(speeds) => speeds,
         Err(failure) => return Err(benchmark_failure(db, plan, failure).await),
@@ -1663,12 +1669,13 @@ async fn measure(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Measured
 /// The profile's benchmark against its healthy endpoint.
 async fn benchmark(
     act: &dyn Act,
+    kind: Benchmark,
     profile: &InferenceProfile,
     api_base: &str,
     key: Option<DeploymentApiKey>,
 ) -> Result<Speeds, Failure> {
     let (api_base, model) = (api_base.to_string(), profile.served_name.clone());
-    Ok(match verify::benchmark(profile) {
+    Ok(match kind {
         Benchmark::Embed => {
             let mut samples = Vec::new();
             for _ in 0..3 {
@@ -2232,6 +2239,13 @@ impl Act for Live {
         self.orch.fleet.network()
     }
 
+    fn declare_capabilities(&self, profile: &mut InferenceProfile) {
+        let settings = crate::config::settings::load_inference(&self.orch.config_dir);
+        if let Some(declared) = settings.profiles.get(profile.id.as_str()) {
+            super::inference_route::declare_profile(profile, declared);
+        }
+    }
+
     fn settled(&self, verification: String) -> Pending<'_, ()> {
         Box::pin(async move {
             super::inference_generate::settlement::settle(&self.orch, &verification).await;
@@ -2357,7 +2371,8 @@ mod tests {
     const PROFILE: &str = r#"
 models:
   - {name: chat/Model}
-  - {name: Qwen/Qwen3-Embedding-4B}
+  - name: Qwen/Qwen3-Embedding-4B
+    facts: {verbs: [embed], modalities: {input: [text], output: [embeddings]}}
   - {name: decide/Model}
 profiles:
   - id: embed
@@ -2365,7 +2380,6 @@ profiles:
       name: Qwen/Qwen3-Embedding-4B
       weights: [{repo: Qwen/Qwen3-Embedding-4B-GGUF, revision: f4602530db1d980e16da9d7d3a70294cf5c190be, path: Qwen3-Embedding-4B-Q8_0.gguf, sha256: b60ae5ce2dd6a0b77f82cadf21def1f310a3e10cde380ad0081b07a9d416949d}]
     servedName: Qwen/Qwen3-Embedding-4B
-    verbs: [embed]
     quantization: q8_0
     engine:
       kind: container

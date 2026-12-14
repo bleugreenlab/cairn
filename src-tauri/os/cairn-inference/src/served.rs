@@ -11,7 +11,7 @@
 //!
 //! A model is one entry however many deployments it has. It serves the union
 //! of what its deployments' profiles serve, each judged by one rule
-//! ([`profile_verbs`]), and placement routes a request only to a deployment
+//! ([`resolve_capabilities`]), and placement routes a request only to a deployment
 //! whose profile serves the request's verb. Where deployments disagree, the
 //! entry advertises the conservative fact: the inputs every deployment takes,
 //! and the smallest context any measured. Decision deployments carry their
@@ -32,6 +32,7 @@ use serde_json::{json, Value};
 
 use crate::deployment::DeploymentId;
 use crate::inventory::Inventory;
+use crate::model::ModelFacts;
 use crate::profile::{DecideWire, InferenceProfile, InferenceProfileId, WeightFile};
 
 /// The deployments of the model a caller names: every deployment of a profile
@@ -94,16 +95,110 @@ pub fn max_model_len(models: &str, served_name: &str) -> Option<u64> {
 /// The verbs a conversation with a model is had through.
 const CONVERSATION: [VerbKind; 3] = [VerbKind::Complete, VerbKind::Session, VerbKind::Decide];
 
-/// The verbs `profile` serves: those it declares; else conversation and
-/// decide for a model that outputs text, as an OpenAI-compatible chat server
-/// is offered when it says nothing, embed for one that outputs only
-/// embeddings, and nothing for any other. Nothing is inferred from a name.
-/// Placement routes by this rule and the catalog offers by it.
-pub fn profile_verbs(profile: &InferenceProfile) -> BTreeSet<VerbKind> {
-    if let Some(verbs) = &profile.verbs {
-        return verbs.clone();
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveCapabilities {
+    pub verbs: BTreeSet<VerbKind>,
+    pub modalities: Modalities,
+    /// The declared outputs when they disagree with the outputs the verbs serve.
+    pub conflicting_output: Option<Vec<Modality>>,
+}
+
+/// Resolve a profile as served, after settings have been applied. Match model
+/// facts by real model name, never by profile ID, engine name, or launch flags.
+pub fn resolve_capabilities(
+    profile: &InferenceProfile,
+    inventory: Option<&Inventory>,
+) -> EffectiveCapabilities {
+    let name = profile.model.name.trim();
+    let facts = inventory
+        .and_then(|inventory| {
+            inventory.models.get(name).or_else(|| {
+                inventory
+                    .models
+                    .values()
+                    .find(|model| model.name.trim().eq_ignore_ascii_case(name))
+            })
+        })
+        .map(|model| &model.facts);
+    capabilities(
+        profile.verbs.as_ref(),
+        profile.modalities.as_ref(),
+        facts,
+        profile.decide_wire.unwrap_or_default(),
+    )
+}
+
+fn capabilities(
+    declared_verbs: Option<&BTreeSet<VerbKind>>,
+    declared_modalities: Option<&Modalities>,
+    facts: Option<&ModelFacts>,
+    decide_wire: DecideWire,
+) -> EffectiveCapabilities {
+    let registered_modalities = facts.and_then(|facts| facts.modalities.as_ref());
+    let serves_conversation = |verbs: &BTreeSet<VerbKind>| {
+        verbs.contains(&VerbKind::Complete) || verbs.contains(&VerbKind::Session)
+    };
+    let verbs = if let Some(verbs) = declared_verbs {
+        verbs.clone()
+    } else if let Some(modalities) = declared_modalities {
+        infer_verbs(&modalities.output)
+    } else if let Some(verbs) = facts.and_then(|facts| facts.verbs.as_ref()) {
+        let mut verbs = verbs.clone();
+        // Registry facts omit the chat-backed decision adapter.
+        if serves_conversation(&verbs) {
+            verbs.insert(VerbKind::Decide);
+        }
+        verbs
+    } else if let Some(modalities) = registered_modalities {
+        infer_verbs(&modalities.output)
+    } else {
+        CONVERSATION.into()
+    };
+    let independent_decide = decide_wire == DecideWire::SystemOne || !serves_conversation(&verbs);
+
+    let output: Vec<_> = verbs
+        .iter()
+        .filter_map(|verb| {
+            Some(match verb {
+                VerbKind::Complete | VerbKind::Session => Modality::Text,
+                VerbKind::Decide if independent_decide => Modality::from("decisions"),
+                // The chat decision adapter has no separate output.
+                VerbKind::Decide => return None,
+                VerbKind::Embed => Modality::Embeddings,
+                VerbKind::Image => Modality::Image,
+                VerbKind::Speak => Modality::Audio,
+            })
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let conflicting_output = declared_modalities
+        .filter(|declared| {
+            declared_verbs.is_some()
+                && declared
+                    .output
+                    .iter()
+                    .map(Modality::as_str)
+                    .collect::<BTreeSet<_>>()
+                    != output.iter().map(Modality::as_str).collect()
+        })
+        .map(|declared| declared.output.clone());
+
+    EffectiveCapabilities {
+        verbs,
+        modalities: Modalities {
+            input: declared_modalities.or(registered_modalities).map_or_else(
+                || vec![Modality::Text],
+                |modalities| modalities.input.clone(),
+            ),
+            output,
+        },
+        conflicting_output,
     }
-    let output = modalities(profile).output;
+}
+
+fn infer_verbs(output: &[Modality]) -> BTreeSet<VerbKind> {
     if output.contains(&Modality::Text) {
         CONVERSATION.into()
     } else if output == [Modality::Embeddings] {
@@ -111,6 +206,20 @@ pub fn profile_verbs(profile: &InferenceProfile) -> BTreeSet<VerbKind> {
     } else {
         BTreeSet::new()
     }
+}
+
+/// The input intersection and output union of a model's capabilities.
+pub fn merge_modalities(mut entries: impl Iterator<Item = Modalities>) -> Option<Modalities> {
+    let mut merged = entries.next()?;
+    for modalities in entries {
+        merged
+            .input
+            .retain(|input| modalities.input.contains(input));
+        merged.output.extend(modalities.output);
+    }
+    merged.output.sort_unstable();
+    merged.output.dedup();
+    Some(merged)
 }
 
 /// One deployment of a served model, as its profile describes it.
@@ -122,7 +231,7 @@ pub struct ServedDeployment {
     /// engine under this name.
     pub served_name: String,
     pub upstream_id: Option<String>,
-    /// What the profile serves, by [`profile_verbs`].
+    /// What the profile serves, by [`resolve_capabilities`].
     pub verbs: BTreeSet<VerbKind>,
     /// The wire this deployment answers decisions over.
     pub decide_wire: DecideWire,
@@ -188,22 +297,12 @@ impl ServedModel {
     /// the outputs any gives, since each output is served by the deployments
     /// that give it.
     pub fn modalities(&self) -> Modalities {
-        let mut deployments = self.deployments.iter();
-        let mut merged = deployments
-            .next()
-            .map(|first| first.modalities.clone())
-            .unwrap_or_default();
-        for deployment in deployments {
-            merged
-                .input
-                .retain(|modality| deployment.modalities.input.contains(modality));
-            for modality in &deployment.modalities.output {
-                if !merged.output.contains(modality) {
-                    merged.output.push(modality.clone());
-                }
-            }
-        }
-        merged
+        merge_modalities(
+            self.deployments
+                .iter()
+                .map(|deployment| deployment.modalities.clone()),
+        )
+        .unwrap_or_default()
     }
 
     /// The longest input every embedding deployment takes: the smallest of
@@ -252,15 +351,16 @@ pub fn served_models(
             continue;
         };
         let name = profile.model.name.trim();
+        let capabilities = resolve_capabilities(profile, Some(inventory));
         let entry = ServedDeployment {
             deployment: deployment.id.clone(),
             profile: profile.id.clone(),
             served_name: profile.served_name.clone(),
             upstream_id: profile.upstream_id.clone(),
-            verbs: profile_verbs(profile),
+            verbs: capabilities.verbs,
             decide_wire: profile.decide_wire.unwrap_or_default(),
             decide_measured_by: profile.decision_measurement(),
-            modalities: modalities(profile),
+            modalities: capabilities.modalities,
             context_length: measures
                 .get(&deployment.id)
                 .and_then(EngineMeasure::context_length),
@@ -280,39 +380,6 @@ pub fn served_models(
         }
     }
     served
-}
-
-/// What `profile`'s model takes and gives: what it declares; else what its
-/// declared verbs produce, from text; else text to text, the conversation an
-/// OpenAI-compatible chat server is offered for when it says nothing.
-pub fn modalities(profile: &InferenceProfile) -> Modalities {
-    if let Some(declared) = &profile.modalities {
-        return declared.clone();
-    }
-    let Some(verbs) = &profile.verbs else {
-        return Modalities {
-            input: vec![Modality::Text],
-            output: vec![Modality::Text],
-        };
-    };
-    let mut output = Vec::new();
-    let mut gives = |modality: Modality| {
-        if !output.contains(&modality) {
-            output.push(modality);
-        }
-    };
-    for verb in verbs {
-        gives(match verb {
-            VerbKind::Complete | VerbKind::Session | VerbKind::Decide => Modality::Text,
-            VerbKind::Embed => Modality::Embeddings,
-            VerbKind::Image => Modality::Image,
-            VerbKind::Speak => Modality::Audio,
-        });
-    }
-    Modalities {
-        input: vec![Modality::Text],
-        output,
-    }
 }
 
 /// `models` as an OpenAI `/v1/models` body in OpenRouter's shape. Each entry
@@ -456,6 +523,11 @@ mod tests {
         // Its name differs in case, and its deployment sorts after the
         // first, whose profile names the entry.
         let copy = deployment("dsv4f-zcopy", &["halo"]);
+        let mut decision = command_profile("dsv4f-decision", 1);
+        decision.model.name = DSV4.into();
+        decision.verbs = Some(BTreeSet::from([VerbKind::Decide]));
+        inventory.insert_profile(decision);
+        inventory.insert_deployment(deployment("dsv4f-decision", &["halo"]));
         let mut profile = command_profile("dsv4f-zcopy", 1);
         profile.model.name = DSV4.to_ascii_lowercase();
         profile.served_name = "copy".into();
@@ -471,6 +543,11 @@ mod tests {
             input: vec![Modality::Text, Modality::Image],
             output: vec![Modality::Text],
         });
+        inventory
+            .profiles
+            .get_mut(&"dsv4f-tp2".into())
+            .unwrap()
+            .verbs = Some(BTreeSet::from([VerbKind::Complete, VerbKind::Session]));
         let measures = BTreeMap::from([
             (
                 DeploymentId::from("dsv4f-tp2"),
@@ -488,14 +565,21 @@ mod tests {
             ),
         ]);
         let served = served_models(&inventory, &measures);
-        let deepseek = &served[0];
+        let deepseek = served.iter().find(|model| model.id == DSV4).unwrap();
+        assert_eq!(
+            listing_entry(deepseek)["architecture"],
+            json!({
+                "input_modalities": ["text"],
+                "output_modalities": ["text", "embeddings", "decisions"],
+            })
+        );
         assert_eq!(
             deepseek
                 .deployments
                 .iter()
                 .map(|d| d.deployment.as_str())
                 .collect::<Vec<_>>(),
-            ["dsv4f-tp2", "dsv4f-zcopy"]
+            ["dsv4f-decision", "dsv4f-tp2", "dsv4f-zcopy"]
         );
         assert_eq!(
             deepseek.verbs(),
@@ -506,11 +590,20 @@ mod tests {
                 VerbKind::Embed
             ])
         );
-        let embedders: Vec<_> = deepseek
-            .serving(VerbKind::Embed)
-            .map(|d| d.served_name.as_str())
-            .collect();
-        assert_eq!(embedders, ["copy"]);
+        for (verb, id) in [
+            (VerbKind::Complete, "dsv4f-tp2"),
+            (VerbKind::Decide, "dsv4f-decision"),
+            (VerbKind::Embed, "dsv4f-zcopy"),
+        ] {
+            let eligible: Vec<_> = deepseek
+                .serving(verb)
+                .map(|d| d.deployment.as_str())
+                .collect();
+            assert_eq!(eligible, [id]);
+        }
+        let mut reversed = deepseek.clone();
+        reversed.deployments.reverse();
+        assert_eq!(reversed.modalities(), deepseek.modalities());
         // The conversation's context is its own deployment's, the embedder's
         // its own.
         assert_eq!(deepseek.context_length(), Some(1_048_576));
@@ -537,20 +630,145 @@ mod tests {
     fn a_profile_serves_what_it_declares_else_what_its_output_says() {
         let mut profile = command_profile("r", 1);
         let conversation = BTreeSet::from(CONVERSATION);
-        assert_eq!(profile_verbs(&profile), conversation, "says nothing: text");
+        assert_eq!(
+            resolve_capabilities(&profile, None).verbs,
+            conversation,
+            "says nothing: text"
+        );
         profile.modalities = Some(Modalities {
             input: vec![Modality::Text],
             output: vec![Modality::Embeddings],
         });
-        assert_eq!(profile_verbs(&profile), BTreeSet::from([VerbKind::Embed]));
+        assert_eq!(
+            resolve_capabilities(&profile, None).verbs,
+            BTreeSet::from([VerbKind::Embed])
+        );
         profile.modalities = Some(Modalities {
             input: vec![Modality::Text],
             output: vec![Modality::Audio],
         });
-        assert!(profile_verbs(&profile).is_empty());
+        assert!(resolve_capabilities(&profile, None).verbs.is_empty());
         // A declaration is believed whatever the modalities say.
         profile.verbs = Some(BTreeSet::from([VerbKind::Decide]));
-        assert_eq!(profile_verbs(&profile), BTreeSet::from([VerbKind::Decide]));
+        assert_eq!(
+            resolve_capabilities(&profile, None).verbs,
+            BTreeSet::from([VerbKind::Decide])
+        );
+    }
+
+    #[test]
+    fn listing_advertises_routed_outputs_instead_of_declared_text() {
+        let mut inventory = Inventory::default();
+        for (id, verb, output) in [
+            ("decision", Some(VerbKind::Decide), "decisions"),
+            ("vectors", Some(VerbKind::Embed), "embeddings"),
+            ("chat", None, "text"),
+        ] {
+            let mut profile = command_profile(id, 1);
+            profile.verbs = verb.map(|verb| BTreeSet::from([verb]));
+            profile.modalities = Some(Modalities {
+                input: vec![Modality::Text, Modality::Image],
+                output: vec![Modality::Text],
+            });
+            inventory.insert_profile(profile);
+            inventory.insert_deployment(deployment(id, &["sp1"]));
+
+            let served = served_models(&inventory, &BTreeMap::new());
+            let model = served.iter().find(|model| model.id == id).unwrap();
+            assert_eq!(
+                listing_entry(model)["architecture"],
+                json!({
+                    "input_modalities": ["text", "image"],
+                    "output_modalities": [output],
+                })
+            );
+            assert_eq!(
+                deployments_serving(&inventory, id),
+                [DeploymentId::from(id)]
+            );
+            assert_eq!(
+                model.serving(VerbKind::Session).count(),
+                usize::from(verb.is_none())
+            );
+            if let Some(verb) = verb {
+                assert_eq!(model.verbs(), BTreeSet::from([verb]));
+            }
+        }
+    }
+
+    #[test]
+    fn declared_chat_outputs_distinguish_the_adapter_from_native_decisions() {
+        let mut profile = command_profile("chat", 1);
+        profile.verbs = Some(BTreeSet::from(CONVERSATION));
+        profile.modalities = Some(Modalities {
+            input: vec![Modality::Text],
+            output: vec![Modality::Text],
+        });
+
+        let chat = resolve_capabilities(&profile, None);
+        assert_eq!(chat.modalities.output, [Modality::Text]);
+        assert_eq!(chat.conflicting_output, None);
+
+        profile.decide_wire = Some(DecideWire::SystemOne);
+        let native = resolve_capabilities(&profile, None);
+        assert_eq!(native.verbs, chat.verbs);
+        assert_eq!(native.modalities.output.len(), 2);
+        assert!(
+            native
+                .modalities
+                .output
+                .contains(&Modality::from("decisions"))
+        );
+        assert_eq!(native.conflicting_output, Some(vec![Modality::Text]));
+    }
+
+    #[test]
+    fn registered_chat_facts_keep_the_decision_adapter_without_a_separate_output() {
+        let profile = command_profile("vision-chat", 1);
+        let mut model = crate::Model::named(profile.model.name.clone());
+        model.facts.verbs = Some(BTreeSet::from([VerbKind::Complete, VerbKind::Session]));
+        let modalities = Modalities {
+            input: vec![Modality::Text, Modality::Image],
+            output: vec![Modality::Text],
+        };
+        model.facts.modalities = Some(modalities.clone());
+        let mut inventory = Inventory::default();
+        inventory.insert_model(model);
+
+        let capabilities = resolve_capabilities(&profile, Some(&inventory));
+        assert_eq!(capabilities.verbs, BTreeSet::from(CONVERSATION));
+        assert_eq!(capabilities.modalities, modalities);
+    }
+
+    #[test]
+    fn registered_embedding_facts_select_the_route_and_benchmark() {
+        let mut inventory = Inventory::default();
+        let mut profile = command_profile("qwen3-embed-4b", 1);
+        profile.model.name = "Qwen/Qwen3-Embedding-4B".into();
+        let mut model = crate::Model::named(profile.model.name.to_ascii_lowercase());
+        model.facts.modalities = Some(Modalities {
+            input: vec![Modality::Text],
+            output: vec![Modality::Embeddings],
+        });
+        for verbs in [Some(BTreeSet::from([VerbKind::Embed])), None] {
+            model.facts.verbs = verbs;
+            inventory.insert_model(model.clone());
+            let capabilities = resolve_capabilities(&profile, Some(&inventory));
+            assert_eq!(capabilities.verbs, BTreeSet::from([VerbKind::Embed]));
+            assert_eq!(
+                capabilities.modalities,
+                *model.facts.modalities.as_ref().unwrap()
+            );
+            assert_eq!(
+                crate::verify::benchmark(&profile, &capabilities.verbs),
+                crate::verify::Benchmark::Embed
+            );
+        }
+
+        profile.verbs = Some(BTreeSet::new());
+        let capabilities = resolve_capabilities(&profile, Some(&inventory));
+        assert!(capabilities.verbs.is_empty());
+        assert!(capabilities.modalities.output.is_empty());
     }
 
     #[test]

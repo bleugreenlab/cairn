@@ -639,6 +639,9 @@ pub async fn delete_profile(db: &LocalDb, id: &str) -> Result<String, WriteError
 #[derive(Debug, Clone)]
 pub struct InferenceView {
     pub inventory: Inventory,
+    /// Settings-overlaid capabilities, separate from the authoring records.
+    pub profile_capabilities:
+        BTreeMap<InferenceProfileId, cairn_inference::served::EffectiveCapabilities>,
     /// Whether settings.yaml still names the retired bginf link.
     pub retired_link_setting: bool,
     /// Enrolled executors by name: `true` when attached now.
@@ -656,6 +659,25 @@ pub struct InferenceView {
     pub now_ms: i64,
 }
 
+/// Resolve the profiles displayed alongside the raw inventory.
+pub fn profile_capabilities(
+    inventory: &Inventory,
+    declarations: &BTreeMap<String, cairn_config::inference::InferenceProfileDeclaration>,
+) -> BTreeMap<InferenceProfileId, cairn_inference::served::EffectiveCapabilities> {
+    let mut effective = inventory.clone();
+    super::inference_route::declare(&mut effective, declarations);
+    effective
+        .profiles
+        .iter()
+        .map(|(id, profile)| {
+            (
+                id.clone(),
+                cairn_inference::resolve_capabilities(profile, Some(&effective)),
+            )
+        })
+        .collect()
+}
+
 pub async fn load_view(orch: &Orchestrator) -> Result<InferenceView, String> {
     let captured_at = crate::fleet::unix_time_ms();
     let mut executors: BTreeMap<String, bool> = orch
@@ -668,10 +690,12 @@ pub async fn load_view(orch: &Orchestrator) -> Result<InferenceView, String> {
         executors.insert(executor.name, true);
     }
     let inventory = load_inventory(&orch.db.local).await?;
+    let settings = crate::config::settings::load_inference(&orch.config_dir);
+    let profile_capabilities = profile_capabilities(&inventory, &settings.profiles);
     Ok(InferenceView {
         inventory,
-        retired_link_setting: crate::config::settings::load_inference(&orch.config_dir)
-            .retired_bginf_link,
+        profile_capabilities,
+        retired_link_setting: settings.retired_bginf_link,
         executors,
         network: orch.fleet.network(),
         deployment_control: super::inference_control::load_control_view(orch).await?,

@@ -1041,29 +1041,48 @@ fn a_request_names_a_real_model_and_is_never_served_by_another() {
 fn a_request_for_a_verb_goes_only_to_a_deployment_that_serves_it() {
     use cairn_models::types::catalog::VerbKind;
     let pools = [pool(&["sp1", "sp2"]), pool(&["fedora"]), pool(&["bbs"])];
-    // fedora's profile says nothing, so it is offered for conversation; the
-    // bbs copy declares itself an embedder.
+    // The bbs profile uses registered embedding facts. The fedora profile
+    // declares chat, and a third profile serves decisions via settings.
     let mut inventory = inventory();
-    let mut embedder =
-        inventory.profiles[&cairn_inference::InferenceProfileId::from("embed")].clone();
-    embedder.id = "embed-declared".into();
-    embedder.verbs = Some(BTreeSet::from([VerbKind::Embed]));
-    inventory.insert_profile(embedder);
-    let mut bbs = inventory.deployments[&d("embed-bbs")].clone();
-    bbs.profile = "embed-declared".into();
-    inventory.insert_deployment(bbs);
-    let catalog = super::rules::catalog(&inventory, &pools, &BTreeMap::new());
+    let embed = "Qwen/Qwen3-Embedding-4B";
+    inventory.models.get_mut(embed).unwrap().facts.verbs = Some([VerbKind::Embed].into());
+
+    let mut chat = inventory.profiles[&"embed".into()].clone();
+    chat.id = "chat-declared".into();
+    chat.verbs = Some([VerbKind::Complete, VerbKind::Session].into());
+    let mut fedora = inventory.deployments[&d("embed-fedora")].clone();
+    fedora.profile = chat.id.clone();
+    inventory.insert_profile(chat);
+    inventory.insert_deployment(fedora.clone());
+
+    let mut decide = inventory.profiles[&"embed".into()].clone();
+    decide.id = "decide-declared".into();
+    fedora.id = "decide-fedora".into();
+    fedora.profile = decide.id.clone();
+    inventory.insert_profile(decide);
+    inventory.insert_deployment(fedora);
+    let mut catalog = super::rules::catalog(&inventory, &pools, &BTreeMap::new());
+    super::overlay_catalog_verbs(
+        &mut catalog,
+        &inventory,
+        &BTreeMap::from([(
+            "decide-declared".into(),
+            cairn_config::inference::InferenceProfileDeclaration {
+                verbs: Some([VerbKind::Decide].into()),
+                ..Default::default()
+            },
+        )]),
+    );
     assert_eq!(
         catalog[&d("embed-fedora")].verbs,
-        BTreeSet::from([VerbKind::Complete, VerbKind::Session, VerbKind::Decide])
+        BTreeSet::from([VerbKind::Complete, VerbKind::Session])
     );
     assert_eq!(
         catalog[&d("embed-bbs")].verbs,
         BTreeSet::from([VerbKind::Embed])
     );
 
-    let embed = "Qwen/Qwen3-Embedding-4B";
-    // fedora resident would be preferred, but it does not embed.
+    // fedora resident would be preferred, but it only serves chat.
     let fedora_resident = BTreeMap::from([(
         d("embed-fedora"),
         super::rules::Resident {
@@ -1100,7 +1119,18 @@ fn a_request_for_a_verb_goes_only_to_a_deployment_that_serves_it() {
         ),
         Ok(d("embed-fedora"))
     );
-    // Narrowed to a pool whose deployment does not embed.
+    assert_eq!(
+        choose_deployment(
+            &catalog,
+            &fedora_resident,
+            &BTreeSet::new(),
+            embed,
+            Some(VerbKind::Decide),
+            None
+        ),
+        Ok(d("decide-fedora"))
+    );
+    // Narrowed to a pool whose deployments do not embed.
     choose_deployment(
         &catalog,
         &fedora_resident,

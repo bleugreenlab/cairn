@@ -42,7 +42,7 @@ pub struct InferenceProfile {
     pub decide_measured_by: Option<cairn_models_types::decision::MeasuredBy>,
     /// What the model takes in and gives out. `None` is unknown, for the same
     /// reason as `verbs`; what is served for an unknown profile is
-    /// [`crate::served::modalities`]'s to say, never a guess from its name.
+    /// decided by [`crate::served::resolve_capabilities`], never guessed from its name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modalities: Option<Modalities>,
     /// The weights' quantization as a label (`nvfp4`, `fp8`, `bf16`, `q8_0`).
@@ -1168,7 +1168,9 @@ impl InferenceProfile {
         let mut problems = Vec::new();
         let profile = || self.id.clone();
         if (self.decide_wire.is_some() || self.decide_measured_by.is_some())
-            && !crate::served::profile_verbs(self).contains(&VerbKind::Decide)
+            && !crate::served::resolve_capabilities(self, None)
+                .verbs
+                .contains(&VerbKind::Decide)
         {
             problems.push(ValidationError::DecideWireWithoutDecide { profile: profile() });
         }

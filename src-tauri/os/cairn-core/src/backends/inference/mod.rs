@@ -14,9 +14,8 @@
 //! what its request waits on while the model loads.
 //!
 //! What a model serves is what its deployments' profiles serve, each judged by
-//! one rule ([`cairn_inference::profile_verbs`]: the verbs the operator's
-//! declaration names, else conversation and decide for a model that outputs
-//! text, embed for one that outputs only embeddings), of the verbs this
+//! one rule ([`cairn_inference::resolve_capabilities`], from profile
+//! declarations, registered model facts, or the chat default), of the verbs this
 //! provider carries: conversation over openai-chat, decide over the profile's
 //! wire (openai-chat logprobs by default, or System One), embed over
 //! openai-embeddings. Every call asks for its verb, so placement routes it only

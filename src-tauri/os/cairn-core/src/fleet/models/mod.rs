@@ -834,6 +834,33 @@ async fn catalog_now(
     Ok((pools, catalog))
 }
 
+/// Keep launch and promotion decisions on the written inventory. Only the
+/// verb-specific routes read the settings declarations.
+fn overlay_catalog_verbs(
+    catalog: &mut BTreeMap<DeploymentId, Acquirable>,
+    inventory: &Inventory,
+    declarations: &BTreeMap<String, cairn_config::inference::InferenceProfileDeclaration>,
+) {
+    for (id, deployment) in catalog {
+        let Some(profile) = inventory
+            .deployments
+            .get(id)
+            .and_then(|record| inventory.profiles.get(&record.profile))
+        else {
+            continue;
+        };
+        if let Some(declared) = declarations.get(profile.id.as_str()) {
+            let mut effective = profile.clone();
+            crate::orchestrator::inference_route::declare_profile(&mut effective, declared);
+            deployment.verbs =
+                cairn_inference::resolve_capabilities(&effective, Some(inventory)).verbs;
+        } else {
+            deployment.verbs =
+                cairn_inference::resolve_capabilities(profile, Some(inventory)).verbs;
+        }
+    }
+}
+
 /// Apply the promotion gate to `catalog`: refuse what may not start, and
 /// reserve a generation's draft for its own trial requester. A refused draft
 /// stays reserved, since a resident is served whatever the gate says: a
@@ -1092,11 +1119,11 @@ pub async fn request(
     requester: &str,
     pool: Option<&PoolKey>,
 ) -> Result<RequestHandle, String> {
-    request_with(
+    request_selection_with(
         &orch.db.local,
         orch.fleet.as_ref(),
-        model,
-        verb,
+        (model, None, verb),
+        Some(&orch.config_dir),
         requester,
         pool,
         now_ms(),
@@ -1115,7 +1142,7 @@ pub async fn request_profile(
     request_selection_with(
         &orch.db.local,
         orch.fleet.as_ref(),
-        (model, profile),
+        (model, profile, None),
         None,
         requester,
         Some(pool),
@@ -1124,6 +1151,7 @@ pub async fn request_profile(
     .await
 }
 
+#[cfg(feature = "test-utils")]
 pub async fn request_with(
     db: &LocalDb,
     host: &dyn Host,
@@ -1133,22 +1161,26 @@ pub async fn request_with(
     pool: Option<&PoolKey>,
     now: Ms,
 ) -> Result<RequestHandle, String> {
-    request_selection_with(db, host, (model, None), verb, requester, pool, now).await
+    request_selection_with(db, host, (model, None, verb), None, requester, pool, now).await
 }
 
 pub async fn request_selection_with(
     db: &LocalDb,
     host: &dyn Host,
-    selection: (&str, Option<&str>),
-    verb: Option<VerbKind>,
+    selection: (&str, Option<&str>, Option<VerbKind>),
+    config_dir: Option<&std::path::Path>,
     requester: &str,
     pool: Option<&PoolKey>,
     now: Ms,
 ) -> Result<RequestHandle, String> {
-    let (model, profile) = selection;
+    let (model, profile, verb) = selection;
     let mut book = passed_book(db, host, now).await?;
     let inventory = load_inventory(db).await?;
-    let (_, catalog) = catalog_now(db, &inventory, host).await?;
+    let (_, mut catalog) = catalog_now(db, &inventory, host).await?;
+    if let Some(config_dir) = config_dir.filter(|_| verb.is_some()) {
+        let settings = crate::config::settings::load_inference(config_dir);
+        overlay_catalog_verbs(&mut catalog, &inventory, &settings.profiles);
+    }
     let mut catalog = open_to(catalog, requester);
     catalog.retain(|id, _| {
         inventory.deployments.get(id).is_some_and(|deployment| {
@@ -1940,10 +1972,20 @@ impl ModelsView {
 pub const ANSWERED_SHOWN: usize = 100;
 
 pub async fn view(orch: &Orchestrator) -> Result<ModelsView, String> {
-    view_with(&orch.db.local, orch.fleet.as_ref()).await
+    let settings = crate::config::settings::load_inference(&orch.config_dir);
+    view_with_declarations(&orch.db.local, orch.fleet.as_ref(), &settings.profiles).await
 }
 
+#[cfg(feature = "test-utils")]
 pub async fn view_with(db: &LocalDb, host: &dyn Host) -> Result<ModelsView, String> {
+    view_with_declarations(db, host, &BTreeMap::new()).await
+}
+
+async fn view_with_declarations(
+    db: &LocalDb,
+    host: &dyn Host,
+    declarations: &BTreeMap<String, cairn_config::inference::InferenceProfileDeclaration>,
+) -> Result<ModelsView, String> {
     let inventory = load_inventory(db).await?;
     let phases = deployment_phases(db).await?;
     let mut requests = store::load_waiting(db).await?;
@@ -2029,7 +2071,8 @@ pub async fn view_with(db: &LocalDb, host: &dyn Host) -> Result<ModelsView, Stri
     > = BTreeMap::new();
     // An ordinary caller's routes: a trial engine reserved for its own
     // generation is no model's route.
-    let ordinary = open_to(book.catalog.clone(), "");
+    let mut ordinary = open_to(book.catalog.clone(), "");
+    overlay_catalog_verbs(&mut ordinary, &inventory, declarations);
     for candidate in ordinary.values() {
         for verb in &candidate.verbs {
             if let Ok(deployment) = choose_deployment(
