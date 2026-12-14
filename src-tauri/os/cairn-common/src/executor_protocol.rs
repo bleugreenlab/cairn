@@ -11614,6 +11614,17 @@ pub struct LearnedResourceEstimate {
 /// staged tree deleted afterwards on the executor alone. The result frame and
 /// its outcome are unchanged; an older executor sends the same result later,
 /// so a runner gets nothing wrong from either peer.
+///
+/// cairn/9215 does not move the number. Whether a command runs alone
+/// (`build_jobs::ShellJobs::runs_alone`) now reads a compile width: shell
+/// text whose every cargo jobs count is a literal the parse places on cargo,
+/// within the width the executor launches it at, shares the machine. Such a
+/// run reports the `JobsSetBy::Environment` every runner already reads and
+/// publishes no alone hold, so an older runner sees fewer holds and nothing
+/// it cannot parse. A newer runner beside an older executor may word a run
+/// request as sharing the machine where that executor still holds it alone:
+/// the filing note is advisory, and the executor's own hold, announced as
+/// before, is what admission obeys.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 202;
 
 /// The version `build.rs` derived from the paragraphs above
@@ -17778,12 +17789,11 @@ pub struct BuildJobs {
     /// read it through [`Self::test_threads`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_threads: Option<u32>,
-    /// The command set its own build parallelism: `CARGO_BUILD_JOBS` in its
-    /// environment (clamped to `jobs`) or a `-j`/`--jobs` flag the executor
-    /// could see (which nothing outside cargo can clamp). `jobs` is then not
-    /// provably the width it ran at, so its tree teaches nothing about the
-    /// slot, and a visible flag holds the machine alone while it runs
-    /// ([`AloneReason::CommandSetsJobs`]).
+    /// The command set its own build parallelism where the executor could
+    /// see it ([`JobsSetBy`]). `jobs` is then not provably the width it ran
+    /// at, so its run teaches nothing about the slot's memory or the
+    /// machine's speed, and a setting nothing bounds holds the machine alone
+    /// while it runs ([`AloneReason::CommandSetsJobs`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_sets_jobs: Option<JobsSetBy>,
     /// What the command's caller stated about its admission, echoed by the
@@ -17809,13 +17819,17 @@ pub struct BuildJobs {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum JobsSetBy {
-    /// `CARGO_BUILD_JOBS` in its environment, or a `-j`/`--jobs` argument of
-    /// its own, either of which the executor holds to the priced jobs.
+    /// Bounded by the priced jobs: `CARGO_BUILD_JOBS` in its structured
+    /// environment or a direct cargo item's `-j`/`--jobs`, which the executor
+    /// clamps to them, or shell text whose every cargo jobs count is a
+    /// literal no wider than them (`build_jobs::ShellJobs::AtMost`), which
+    /// needs no clamp and is never rewritten. It shares the machine.
     Environment,
-    /// A `-j`/`--jobs` flag inside shell text, which overrides any environment
-    /// the executor writes and which it cannot rewrite safely. Beside other
-    /// compile-class work such a command is refused before it starts; alone,
-    /// it holds the machine alone while it runs.
+    /// A cargo jobs setting in shell text (or behind a direct wrapper) that
+    /// nothing bounds: wider than the priced jobs, or not provably a literal.
+    /// It overrides any environment the executor writes and cannot be
+    /// rewritten safely, so the command waits for compile-class work already
+    /// running to end and holds the machine alone while it runs.
     Flag,
 }
 
@@ -17836,8 +17850,8 @@ pub struct AloneHold {
     rename_all_fields = "camelCase"
 )]
 pub enum AloneReason {
-    /// Running with a `-j`/`--jobs` flag of its own, which sets its fan-out
-    /// past anything the ledger priced ([`BuildJobs::command_sets_jobs`]).
+    /// Running with a cargo jobs setting of its own that nothing bounds to
+    /// what the ledger priced ([`JobsSetBy::Flag`]).
     CommandSetsJobs,
     /// Its caller stated exclusive admission ([`StatedAdmission::exclusive`])
     /// for work the executor cannot see. Held from the moment the request is

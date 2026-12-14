@@ -1152,6 +1152,17 @@ impl Fleet {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// The compile slot width `executor_id` last announced, net of its
+    /// standing work; `None` before it announces a room. A provisional
+    /// reading for words said ahead of placement: the executor decides at
+    /// launch from its own width.
+    pub(crate) fn compile_slot_width(&self, executor_id: &str) -> Option<u32> {
+        self.lock_placing()
+            .core
+            .room(executor_id)
+            .map(|(_, room, _)| room.slots.width)
+    }
+
     /// Run one dispatcher mutator under the placement lock, with `admit`
     /// reading `connections`, and carry out what it decided. The caller holds
     /// the connection lock, which comes first.

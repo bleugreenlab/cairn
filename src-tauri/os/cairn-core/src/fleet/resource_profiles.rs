@@ -3490,9 +3490,25 @@ pub(super) async fn observe_completed(
     // and its co-resident work, and the stall is priced separately from the
     // reading current when work is placed. Learned raw, a stalled run would be
     // charged twice, once inside the curve and again by the price.
-    if let (Some(duration), Some(warmth), Some(load)) =
-        (duration, metadata.warmth, metadata.load_context.as_ref())
-    {
+    //
+    // A compile that set its own build jobs ran at a width nothing priced (a
+    // literal narrower than its slot, or alone), so its duration says nothing
+    // about the command at the width it is placed at, alone or beside work.
+    // The marker is the whole batch's, so it bars only the items it can
+    // describe: compiles, and unclassified work not known to compile nothing.
+    // A test runner or typecheck beside the cargo item learns as usual.
+    let sets_own_jobs = (class.is_compile_class() || class == CellCommandClass::Other)
+        && metadata
+            .allocation
+            .as_ref()
+            .and_then(|allocation| allocation.build_jobs)
+            .is_some_and(|jobs| jobs.command_sets_jobs.is_some());
+    if let (false, Some(duration), Some(warmth), Some(load)) = (
+        sets_own_jobs,
+        duration,
+        metadata.warmth,
+        metadata.load_context.as_ref(),
+    ) {
         if let Some(duration) = StartingStall::of(load).destall(duration) {
             learn_speed(
                 db.clone(),
@@ -8564,6 +8580,102 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(profile.sample_count, 6);
+    }
+
+    /// A compile that set its own build jobs, bounded or alone, ran at a width
+    /// nothing priced: it teaches the machine's speed nothing, while the
+    /// reservation still keeps its duration high-water mark. The marker is the
+    /// batch's, so a non-compile item beside it still learns its speed.
+    #[tokio::test]
+    async fn a_run_that_set_its_own_jobs_teaches_no_speed() {
+        use cairn_common::executor_protocol::{
+            BuildJobs, ExecutionAllocation, JobsSetBy, NoCapReason,
+        };
+        let db = Arc::new(crate::storage::migrated_test_db("duration-own-jobs.db").await);
+        let identity = duration_identity();
+        let context = duration_context();
+        for (finished, set_by) in [
+            (1, JobsSetBy::Environment),
+            (2, JobsSetBy::Flag),
+            (3, JobsSetBy::Environment),
+        ] {
+            let marked = CellExecutionMeta {
+                allocation: Some(
+                    ExecutionAllocation::uncapped(14, NoCapReason::CapNotImplemented, None, 1)
+                        .with_build_jobs(BuildJobs {
+                            command_sets_jobs: Some(set_by),
+                            ..BuildJobs::new(14)
+                        }),
+                ),
+                ..completion(Some(ExecutionWarmth::Cold), finished, 900_000)
+            };
+            observe_completed(
+                db.clone(),
+                Some(&identity),
+                CellCommandClass::CargoTest,
+                &context,
+                &marked,
+                CompletionKind::Succeeded,
+                CompletedSource::default(),
+            )
+            .await;
+        }
+        let speed = resolve_duration(
+            db.clone(),
+            Some(&identity),
+            &context,
+            ExecutionWarmth::Cold,
+            CellCommandClass::CargoTest,
+            10,
+        )
+        .await;
+        assert!(!speed.is_learned(), "{speed:?}");
+        let profile = load_profile(db.clone(), &identity, &context)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(profile.sample_count, 3);
+        assert_eq!(profile.upper_duration_ms, Some(900_000));
+
+        // A Vitest item of the same batch carries the cargo sibling's marker.
+        let vitest = CommandResourceIdentity {
+            version: 1,
+            key: "vitest".into(),
+            suite: None,
+        };
+        for finished in 1..=3 {
+            let beside = CellExecutionMeta {
+                allocation: Some(
+                    ExecutionAllocation::uncapped(14, NoCapReason::CapNotImplemented, None, 1)
+                        .with_build_jobs(BuildJobs {
+                            command_sets_jobs: Some(JobsSetBy::Flag),
+                            ..BuildJobs::new(14)
+                        }),
+                ),
+                ..completion(Some(ExecutionWarmth::Cold), finished, 40_000)
+            };
+            observe_completed(
+                db.clone(),
+                Some(&vitest),
+                CellCommandClass::Vitest,
+                &context,
+                &beside,
+                CompletionKind::Succeeded,
+                CompletedSource::default(),
+            )
+            .await;
+        }
+        let speed = resolve_duration(
+            db,
+            Some(&vitest),
+            &context,
+            ExecutionWarmth::Cold,
+            CellCommandClass::Vitest,
+            10,
+        )
+        .await;
+        assert!(speed.is_learned(), "{speed:?}");
+        assert_eq!(speed.predicted_ms, 40_000);
     }
 
     /// A duration profile describes one machine on one platform. Reading a

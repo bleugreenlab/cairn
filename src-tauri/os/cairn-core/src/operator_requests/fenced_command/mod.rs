@@ -803,7 +803,11 @@ pub(crate) async fn facts(orch: &Orchestrator, target: Option<&str>) -> Result<A
     let scratch_head = node_scratch_now(orch, &act)
         .await?
         .and_then(|scratch| scratch.head_commit);
-    let mut document = card(&act, &floor);
+    let mut document = card(
+        &act,
+        &floor,
+        orch.fleet.compile_slot_width(&floor.executor_id),
+    );
     document.read_alternative = read_alternative::for_act(orch, &act).await;
     Ok(ActorFacts {
         upstream_contribution: None,
@@ -827,7 +831,12 @@ pub(crate) async fn facts(orch: &Orchestrator, target: Option<&str>) -> Result<A
 /// sentence: its command, machine and commit lines are the whole of it. The
 /// requesting node's scratch is not printed: the card cannot show its
 /// contents, so its row says only that the act runs what it holds at the press.
-fn card(act: &FencedCommandAct, floor: &ExecutorFloor) -> FencedCommandFacts {
+/// `slot_width` is the compile slot width the machine last announced.
+fn card(
+    act: &FencedCommandAct,
+    floor: &ExecutorFloor,
+    slot_width: Option<u32>,
+) -> FencedCommandFacts {
     FencedCommandFacts {
         executor: FencedCommandExecutorFacts {
             name: floor.name.clone(),
@@ -856,25 +865,35 @@ fn card(act: &FencedCommandAct, floor: &ExecutorFloor) -> FencedCommandFacts {
             .as_ref()
             .map(|declared| declared::card_consequence(act, declared, &floor.name)),
         declaration: act.declaration.clone(),
-        alone: alone(act, &floor.name),
+        alone: alone(act, &floor.name, slot_width),
         read_alternative: None,
     }
 }
 
 /// Whether `act`'s command will hold `machine` alone, in the executor's own
-/// verdict (`build_jobs::runs_alone`) and the hold's own wording
-/// (`AloneReason::consequence`). The machine's compile slot width is not
-/// known here, so none is passed.
-pub(crate) fn alone(act: &FencedCommandAct, machine: &str) -> Option<FencedCommandAlone> {
-    use cairn_common::executor_protocol::{build_jobs::runs_alone, AloneReason};
-    let hold = runs_alone(&act.command, None)?;
-    let (reason, cause) = match hold {
-        AloneReason::CommandSetsJobs => (
+/// verdict (`build_jobs::ShellJobs::runs_alone`) and the hold's own wording
+/// (`AloneReason::consequence`), at the compile slot width the machine last
+/// announced. The executor decides at launch from its own width; without a
+/// width, a literal count proves no fit and the note says it runs alone.
+pub(crate) fn alone(
+    act: &FencedCommandAct,
+    machine: &str,
+    slot_width: Option<u32>,
+) -> Option<FencedCommandAlone> {
+    use cairn_common::executor_protocol::{build_jobs::ShellJobs, AloneReason};
+    let read = ShellJobs::of(&act.command);
+    let hold = read.runs_alone(slot_width)?;
+    let (reason, cause) = match (hold, read, slot_width) {
+        (AloneReason::CommandSetsJobs, ShellJobs::AtMost(jobs), Some(width)) => (
             FencedCommandAloneReason::CommandSetsJobs,
-            "it sets cargo's build jobs itself",
+            format!("it sets cargo's build jobs to {jobs}, more than its {width}-job compile slot"),
+        ),
+        (AloneReason::CommandSetsJobs, ..) => (
+            FencedCommandAloneReason::CommandSetsJobs,
+            "it sets cargo's build jobs itself".to_string(),
         ),
         // A filed command states no admission, so no caller hold applies.
-        AloneReason::CallerStated => return None,
+        (AloneReason::CallerStated, ..) => return None,
     };
     Some(FencedCommandAlone {
         reason,
@@ -886,7 +905,7 @@ pub(crate) fn alone(act: &FencedCommandAct, machine: &str) -> Option<FencedComma
 }
 
 /// What a filer can do about a command that will run alone.
-pub(crate) const ALONE_WAY_OUT: &str = "To share the machine, drop the jobs setting (the executor sets cargo's jobs to the slot's width), or withdraw it and build elsewhere.";
+pub(crate) const ALONE_WAY_OUT: &str = "To share the machine, drop the jobs setting (the executor sets cargo's jobs to the slot's width) or write it as a plain number within that width, or withdraw it and build elsewhere.";
 
 #[cfg(test)]
 mod alone_tests {
@@ -913,6 +932,7 @@ mod alone_tests {
         let alone = alone(
             &act("CARGO_BUILD_JOBS=6 nice -n 10 cargo build --release"),
             "local",
+            None,
         )
         .unwrap();
         assert_eq!(alone.reason, FencedCommandAloneReason::CommandSetsJobs);
@@ -925,7 +945,27 @@ mod alone_tests {
     }
 
     fn alone_for(command: &str) -> Option<FencedCommandAlone> {
-        alone(&act(command), "local")
+        alone(&act(command), "local", None)
+    }
+
+    /// The machine's announced slot width decides whether a literal count
+    /// fits, as the executor will at launch; an unknown width proves no fit.
+    #[test]
+    fn a_literal_count_is_named_alone_only_where_it_outgrows_the_machines_slot() {
+        let specimen = act("CARGO_BUILD_JOBS=6 nice -n 10 cargo build --release");
+        assert_eq!(alone(&specimen, "local", Some(14)), None);
+        assert_eq!(alone(&specimen, "local", Some(6)), None);
+        assert_eq!(
+            alone(&specimen, "small", Some(4)).unwrap().sentence,
+            "Runs alone on small: it sets cargo's build jobs to 6, more than its 4-job compile slot, so compile-class and unclassified work wait until it ends there."
+        );
+        assert!(alone(&specimen, "local", None).is_some());
+        assert_eq!(
+            alone(&act("cargo build -j $N"), "local", Some(64))
+                .unwrap()
+                .sentence,
+            "Runs alone on local: it sets cargo's build jobs itself, so compile-class and unclassified work wait until it ends there."
+        );
     }
 }
 
@@ -1091,7 +1131,7 @@ mod tests {
     #[test]
     fn only_a_declared_card_carries_a_consequence() {
         let accepted = accepted_act();
-        let raw = card(&accepted.act, &live(&accepted));
+        let raw = card(&accepted.act, &live(&accepted), None);
         assert_eq!(raw.consequence, None);
         let encoded = serde_json::to_value(&raw).unwrap();
         assert!(encoded.get("consequence").is_none(), "{encoded}");
@@ -1108,7 +1148,7 @@ mod tests {
             then: None,
             action: None,
         });
-        let consequence = card(&declared, &live(&accepted)).consequence.unwrap();
+        let consequence = card(&declared, &live(&accepted), None).consequence.unwrap();
         assert!(
             consequence.starts_with("Lands 1.2.4. Runs agent/x's own `bump` once on mac"),
             "{consequence}"
@@ -1125,7 +1165,7 @@ mod tests {
                 rehearsal: false,
             });
         }
-        let consequence = card(&action, &live(&accepted)).consequence.unwrap();
+        let consequence = card(&action, &live(&accepted), None).consequence.unwrap();
         assert!(
             consequence.starts_with("Publishes 1.2.4. Starts ")
                 && consequence.contains("desktopRelease 1.2.4 when you accept")
@@ -1139,7 +1179,7 @@ mod tests {
             declared.consequence = "Rehearses 1.2.4.".into();
             declared.action.as_mut().unwrap().rehearsal = true;
         }
-        let consequence = card(&action, &live(&accepted)).consequence.unwrap();
+        let consequence = card(&action, &live(&accepted), None).consequence.unwrap();
         assert!(
             consequence.contains("Starts a rehearsal of ")
                 && consequence.contains("in shadow mode and publishes nothing")
@@ -1152,7 +1192,7 @@ mod tests {
             declared.consequence = "Rehearses main.".into();
             declared.action.as_mut().unwrap().version = "main".into();
         }
-        let consequence = card(&action, &live(&accepted)).consequence.unwrap();
+        let consequence = card(&action, &live(&accepted), None).consequence.unwrap();
         let snapshot = format!("{}@{}", action.branch, "b".repeat(12));
         assert!(
             consequence.contains(&format!(
