@@ -24,7 +24,7 @@ use super::grant::{self, SearchGrant};
 use super::reads::{self, Mode, SearchRecord, SearchTiming, StoredResult, STORED_DEPTH};
 use super::{
     candidate_limit, merge_adjacent_turns, semantic_applies, SemanticLane, RRF_DAMPING,
-    SPAN_ACCRUAL, SPAN_TURN_GAP,
+    SPAN_ACCRUAL, SPAN_TIME_GAP, SPAN_TURN_GAP,
 };
 use crate::embeddings::turns::{elapsed_ms, Decline, ScoredTurn, SEMANTIC_DEADLINE};
 use crate::mcp::types::McpCallbackRequest;
@@ -668,11 +668,15 @@ pub(super) struct Place {
     created_at: i64,
     role: String,
     turns: Option<(i64, i64)>,
+    /// The first and last hit's time of a stretch whose hits carry no turn
+    /// numbers: what tells two stretches of one thread's chat apart.
+    span_time: Option<(i64, i64)>,
     matches: usize,
     snippet: String,
     rank: f64,
     /// The query words the place holds (bit `i` is word `i` of the query's
-    /// terms); a stretch holds every word any of its turns holds.
+    /// terms); a stretch holds every word any of its turns holds, an artifact
+    /// the words of its best-ranked version.
     matched: u64,
     /// When the best match is in an artifact version older than its current
     /// one: that version's time.
@@ -680,6 +684,12 @@ pub(super) struct Place {
     /// The job a conversation's place belongs to: what tells two stretches
     /// of one conversation apart from stretches of two.
     job_id: Option<String>,
+    /// An issue's id, for an issue's place: what its duplicate closures are
+    /// recorded under.
+    issue_id: Option<String>,
+    /// The source keys of the documents whose words the place counts: a
+    /// stretch's hits, an artifact's chosen version, or the one document.
+    keys: Vec<String>,
 }
 
 struct Member<'a> {
@@ -696,28 +706,38 @@ impl Place {
             created_at: member.hit.created_at,
             role: member.row.role.clone(),
             turns: None,
+            span_time: None,
             matches: 1,
             snippet: member.hit.snippet.clone(),
             rank: member.hit.rank,
             matched: member.hit.matched,
             earlier_version: None,
             job_id: member.row.job_id.clone(),
+            issue_id: (member.hit.content_type == SearchContentType::Issue)
+                .then(|| member.hit.id.clone()),
+            keys: vec![member.hit.key.clone()],
         }
     }
 
     /// One artifact's matching versions as one place: the best-ranked
-    /// version's excerpt and rank, every version's match counted, and the
-    /// current version's time, labelled with the matched version's when that
-    /// one is older. `newest` is the newest version's time at the URI.
-    fn versions(members: &[&Member<'_>], newest: Option<i64>) -> Option<Self> {
-        let best = members
-            .iter()
-            .max_by(|a, b| a.hit.rank.total_cmp(&b.hit.rank))?;
+    /// version's excerpt, rank and words, every version's match counted, and
+    /// the current version's time, labelled with the matched version's when
+    /// that one is older. `newest` is the newest version's time at the URI.
+    ///
+    /// Only the best version's words count: a plan revised ten times holds,
+    /// across its versions, words no one version held, and the place shows
+    /// that version's excerpt. The best is chosen as places are ordered
+    /// (`tiers`, then relevance), so a version holding the query's identifier
+    /// is never passed over for a more relevant one that only shares its words.
+    fn versions(members: &[&Member<'_>], newest: Option<i64>, tiers: Tiers) -> Option<Self> {
+        let best = members.iter().max_by(|a, b| {
+            tiers
+                .held(a.hit.matched)
+                .cmp(&tiers.held(b.hit.matched))
+                .then(a.hit.rank.total_cmp(&b.hit.rank))
+        })?;
         let mut place = Self::of(best);
         place.matches = members.len();
-        place.matched = members
-            .iter()
-            .fold(0, |matched, member| matched | member.hit.matched);
         let newest = newest
             .into_iter()
             .chain(members.iter().map(|member| member.hit.created_at))
@@ -727,7 +747,8 @@ impl Place {
     }
 
     /// A stretch of one conversation: the peak hit's place and excerpt, the
-    /// matches merged into it, and the turns it covers.
+    /// matches merged into it, and the turns it covers (or, when its hits are
+    /// unnumbered, the time it covers).
     fn span(members: &[&Member<'_>]) -> Option<Self> {
         let peak = members
             .iter()
@@ -740,15 +761,42 @@ impl Place {
             .collect();
         let mut place = Self::of(peak);
         place.matches = members.len();
+        place.keys = members
+            .iter()
+            .map(|member| member.hit.key.clone())
+            .collect();
         place.rank = peak.hit.rank + SPAN_ACCRUAL * accrued;
         place.matched = members
             .iter()
             .fold(0, |matched, member| matched | member.hit.matched);
         if turns.len() == members.len() {
             place.turns = turns.iter().min().copied().zip(turns.iter().max().copied());
+        } else {
+            let times = members.iter().map(|member| member.hit.created_at);
+            place.span_time = times.clone().min().zip(times.max());
         }
         Some(place)
     }
+}
+
+/// `members`, sorted by time, cut wherever consecutive hits are more than
+/// [`SPAN_TIME_GAP`] apart: the stretches of a conversation with no turn
+/// numbers.
+fn stretches<'m, 'a>(members: &'m [Member<'a>]) -> Vec<Vec<&'m Member<'a>>> {
+    let mut out: Vec<Vec<&Member<'a>>> = Vec::new();
+    for member in members {
+        match out.last_mut() {
+            Some(stretch)
+                if stretch.last().is_some_and(|last| {
+                    member.hit.created_at - last.hit.created_at <= SPAN_TIME_GAP
+                }) =>
+            {
+                stretch.push(member)
+            }
+            _ => out.push(vec![member]),
+        }
+    }
+    out
 }
 
 /// A lexical search's places and the words it searched for.
@@ -769,6 +817,14 @@ impl Place {
 
     pub(super) fn created_at(&self) -> i64 {
         self.created_at
+    }
+
+    pub(super) fn matched(&self) -> u64 {
+        self.matched
+    }
+
+    pub(super) fn keys(&self) -> &[String] {
+        &self.keys
     }
 }
 
@@ -817,7 +873,7 @@ pub(super) async fn lexical(
     let hits = index
         .search_in_projects(query, Some(filters), project_ids)
         .map_err(|error| format!("Search failed: {error}"))?;
-    let places = lexical_places(index, names, hits, terms.counted_mask(), authored).await?;
+    let places = lexical_places(index, names, hits, &terms, authored).await?;
     Ok(Lexical { places, terms })
 }
 
@@ -825,7 +881,7 @@ async fn lexical_places(
     index: &SearchIndex,
     names: &Names,
     hits: Vec<SearchIndexHit>,
-    counted: u64,
+    terms: &QueryTerms,
     authored: Option<AuthoredSearch>,
 ) -> Result<Vec<Place>, String> {
     let keys: Vec<String> = hits.iter().map(|hit| hit.key.clone()).collect();
@@ -846,10 +902,35 @@ async fn lexical_places(
         hits,
         &rows,
         names,
-        counted,
+        Tiers::of(terms),
         &newest_versions,
         authored,
     ))
+}
+
+/// The bits of a query's terms that order places before relevance: its
+/// counted identifiers (`exact`), then its distinctive words (`counted`).
+#[derive(Debug, Clone, Copy, Default)]
+struct Tiers {
+    exact: u64,
+    counted: u64,
+}
+
+impl Tiers {
+    fn of(terms: &QueryTerms) -> Self {
+        Self {
+            exact: terms.exact_mask(),
+            counted: terms.counted_mask(),
+        }
+    }
+
+    /// A place's (identifiers held, distinctive words held).
+    fn held(self, matched: u64) -> (u32, u32) {
+        (
+            (matched & self.exact).count_ones(),
+            (matched & self.counted).count_ones(),
+        )
+    }
 }
 
 /// The matching rule a lexical read applied, in a few words for its header:
@@ -887,30 +968,32 @@ fn version_time(matched: i64, newest: Option<i64>) -> (i64, Option<i64>) {
 }
 
 /// Index hits as places: one per document, except that a conversation's
-/// adjacent turns merge into one stretch and an artifact's versions (each its
-/// own document, all sharing its URI) merge into one hit. A hit whose metadata
+/// adjacent turns (or, unnumbered, its hits within [`SPAN_TIME_GAP`] of each
+/// other) merge into one stretch and an artifact's versions (each its own
+/// document, all sharing its URI) merge into one hit. A hit whose metadata
 /// row is missing (not yet drained) or whose project is gone has no address
 /// and is dropped. `newest_versions` maps an artifact to its newest version's
 /// time.
 ///
-/// A place holding more of the query's distinctive words (the `counted` bits)
-/// ranks above one holding fewer, however often the fewer repeat; relevance
-/// orders places that hold as many. A stretch or an artifact counts every
-/// word any of its members holds.
+/// A place holding more of the query's identifiers (`tiers.exact`) ranks
+/// first; then a place holding more of its distinctive words
+/// (`tiers.counted`) ranks above one holding fewer, however often the fewer
+/// repeat; relevance orders places that hold as many. A stretch counts every
+/// word and identifier any of its members holds; an artifact counts its best
+/// version's.
 fn places(
     hits: Vec<SearchIndexHit>,
     rows: &HashMap<String, SearchDocumentMeta>,
     names: &Names,
-    counted: u64,
+    tiers: Tiers,
     newest_versions: &HashMap<DocumentAddress, i64>,
     authored: Option<AuthoredSearch>,
 ) -> Vec<Place> {
-    let mut out = gathered(hits, rows, names, newest_versions, authored);
-    let covered = |place: &Place| (place.matched & counted).count_ones();
+    let mut out = gathered(hits, rows, names, newest_versions, authored, tiers);
     out.sort_by(|a, b| {
         coverage_first(
-            (covered(a), a.rank, a.created_at),
-            (covered(b), b.rank, b.created_at),
+            (tiers.held(a.matched), a.rank, a.created_at),
+            (tiers.held(b.matched), b.rank, b.created_at),
         )
         .then(a.uri.cmp(&b.uri))
     });
@@ -924,6 +1007,7 @@ fn gathered(
     names: &Names,
     newest_versions: &HashMap<DocumentAddress, i64>,
     authored: Option<AuthoredSearch>,
+    tiers: Tiers,
 ) -> Vec<Place> {
     let mut out = Vec::new();
     let mut conversations: HashMap<String, Vec<Member<'_>>> = HashMap::new();
@@ -942,8 +1026,8 @@ fn gathered(
                 .or_default()
                 .push(member);
         } else if row.kind == "chat_turn" {
-            // A turned hit merges within its job; a turnless one is its whole
-            // conversation, which its URI names.
+            // A turned hit merges within its job by turn distance; a turnless
+            // one within its conversation, which its URI names, by time.
             let conversation = match (&row.job_id, row.turn) {
                 (Some(job_id), Some(_)) => format!("job:{job_id}"),
                 _ => format!("uri:{}", member.uri),
@@ -959,11 +1043,20 @@ fn gathered(
                 .get(&DocumentAddress::of(member.row))
                 .copied()
         });
-        out.extend(Place::versions(&members.iter().collect::<Vec<_>>(), newest));
+        out.extend(Place::versions(
+            &members.iter().collect::<Vec<_>>(),
+            newest,
+            tiers,
+        ));
     }
     for (conversation, mut members) in conversations {
         if conversation.starts_with("uri:") {
-            out.extend(Place::span(&members.iter().collect::<Vec<_>>()));
+            members.sort_by_key(|member| member.hit.created_at);
+            out.extend(
+                stretches(&members)
+                    .iter()
+                    .filter_map(|stretch| Place::span(stretch)),
+            );
             continue;
         }
         members.sort_by_key(|member| member.row.turn.unwrap_or_default());
@@ -980,8 +1073,68 @@ fn gathered(
     out
 }
 
+/// Each closed duplicate in `places` placed directly below the issue it was
+/// closed into, when that issue is also among them and ranked lower: the
+/// owner takes the duplicate's position. `owners` maps a duplicate's address
+/// to its owner's. A duplicate whose owner is not among `places` keeps its
+/// position, since its own read names the owner. This is the last ordering a
+/// ranked read applies, after fusion, so plain and blended reads both obey it.
+pub(super) fn owners_first(places: &mut Vec<Place>, owners: &HashMap<String, String>) {
+    if owners.is_empty() {
+        return;
+    }
+    // A chain (A closed into B, B into C) settles in at most one move per
+    // link; the bound only guards a malformed map.
+    let mut moves = 0;
+    let mut at = 0;
+    while at < places.len() && moves <= places.len() * places.len() {
+        let owner_at = owners
+            .get(&places[at].uri)
+            .and_then(|owner| places.iter().position(|place| &place.uri == owner))
+            .filter(|&owner_at| owner_at > at);
+        match owner_at {
+            Some(owner_at) => {
+                let owner = places.remove(owner_at);
+                places.insert(at, owner);
+                moves += 1;
+            }
+            None => at += 1,
+        }
+    }
+}
+
+/// The closed duplicates among `places` whose owner is also among them, by
+/// address: what [`owners_first`] reorders. A failed read leaves the order as
+/// it is.
+async fn duplicate_owners(db: &LocalDb, places: &[Place]) -> HashMap<String, String> {
+    let uris: HashMap<&str, &str> = places
+        .iter()
+        .filter_map(|place| Some((place.issue_id.as_deref()?, place.uri.as_str())))
+        .collect();
+    if uris.len() < 2 {
+        return HashMap::new();
+    }
+    let ids: Vec<String> = uris.keys().map(|id| id.to_string()).collect();
+    match crate::issues::duplicates::owners_of(db, &ids).await {
+        Ok(owners) => owners
+            .into_iter()
+            .filter_map(|(duplicate, owner)| {
+                Some((
+                    uris.get(duplicate.as_str())?.to_string(),
+                    uris.get(owner.as_str())?.to_string(),
+                ))
+            })
+            .collect(),
+        Err(error) => {
+            log::debug!("search: reading duplicate closures failed: {error}");
+            HashMap::new()
+        }
+    }
+}
+
 /// The query words `text` holds, as the index's analyzer reads both: bit `i`
-/// is word `i` of `terms`, and the query's last word matches as a prefix.
+/// is word `i` of `terms`, a word is held in any of its one-word forms, and a
+/// prefix word matches as a prefix.
 fn matched_in(index: &SearchIndex, terms: &QueryTerms, text: &str) -> u64 {
     let Ok(tokens) = index.analyze(text) else {
         return 0;
@@ -992,7 +1145,9 @@ fn matched_in(index: &SearchIndex, terms: &QueryTerms, text: &str) -> u64 {
         .enumerate()
         .filter(|(_, term)| {
             tokens.iter().any(|token| {
-                *token == term.text || (term.prefix && token.starts_with(term.text.as_str()))
+                *token == term.text
+                    || term.forms.iter().any(|form| form == token)
+                    || (term.prefix && token.starts_with(term.text.as_str()))
             })
         })
         .fold(0, |mask, (bit, _)| mask | 1 << bit)
@@ -1033,7 +1188,7 @@ pub(super) async fn semantic_places(
     for hit in &mut hits {
         hit.matched = matched_in(index, terms, &hit.snippet);
     }
-    let mut out = gathered(hits, &rows, names, &HashMap::new(), None);
+    let mut out = gathered(hits, &rows, names, &HashMap::new(), None, Tiers::of(terms));
     out.sort_by(|a, b| {
         b.rank
             .total_cmp(&a.rank)
@@ -1043,9 +1198,10 @@ pub(super) async fn semantic_places(
     out
 }
 
-/// The ranked read's order between two hits given as (distinctive words held,
-/// relevance, time): more words first, then relevance, then the newer.
-fn coverage_first(a: (u32, f64, i64), b: (u32, f64, i64)) -> std::cmp::Ordering {
+/// The ranked read's order between two hits given as ((identifiers held,
+/// distinctive words held), relevance, time): more identifiers first, then
+/// more words, then relevance, then the newer.
+fn coverage_first(a: ((u32, u32), f64, i64), b: ((u32, u32), f64, i64)) -> std::cmp::Ordering {
     b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)).then(b.2.cmp(&a.2))
 }
 
@@ -1103,7 +1259,7 @@ pub fn issue_matches(
     let terms = index
         .query_terms(query, false)
         .map_err(|error| format!("Search failed: {error}"))?;
-    let counted = terms.counted_mask();
+    let tiers = Tiers::of(&terms);
     let filters = SearchFilters {
         content_types: Some(vec![SearchContentType::Issue.to_string()]),
         until,
@@ -1118,7 +1274,7 @@ pub fn issue_matches(
         .into_iter()
         .filter(|hit| hit.content_type == SearchContentType::Issue)
         .map(|hit| IssueMatch {
-            covered: (hit.matched & counted).count_ones(),
+            covered: tiers.held(hit.matched).1,
             matched: hit.matched,
             issue_id: hit.id,
             rank: hit.rank,
@@ -1127,8 +1283,8 @@ pub fn issue_matches(
         .collect();
     matches.sort_by(|a, b| {
         coverage_first(
-            (a.covered, a.rank, a.created_at),
-            (b.covered, b.rank, b.created_at),
+            (tiers.held(a.matched), a.rank, a.created_at),
+            (tiers.held(b.matched), b.rank, b.created_at),
         )
         .then(a.issue_id.cmp(&b.issue_id))
     });
@@ -1138,10 +1294,17 @@ pub fn issue_matches(
 /// Whether two places are the same stretch of one conversation, or the same
 /// document. Both lanes merge adjacent turns with the same rule but merge
 /// different turns, so two stretches of one job are one place when their
-/// ranges touch within the gap that built them.
+/// ranges touch within the gap that built them. Unnumbered stretches of one
+/// conversation share its URI, and are one place when their times touch
+/// within [`SPAN_TIME_GAP`].
 fn same_place(a: &Place, b: &Place) -> bool {
     if a.uri == b.uri {
-        return true;
+        return match (a.span_time, b.span_time) {
+            (Some((a_start, a_end)), Some((b_start, b_end))) => {
+                b_start <= a_end + SPAN_TIME_GAP && a_start <= b_end + SPAN_TIME_GAP
+            }
+            _ => true,
+        };
     }
     if a.kind != "chat_turn" || b.kind != "chat_turn" || a.job_id.is_none() || a.job_id != b.job_id
     {
@@ -1362,7 +1525,7 @@ async fn ranked(
         lexical.places.iter().map(|place| place.matched),
     );
     let counted = lexical.terms.counted_mask();
-    let places = match pending {
+    let mut places = match pending {
         None => lexical.places,
         // Nothing matched the words: the lane's relevance guard (see
         // `super::search_content_scoped`), which is silence, not a decline.
@@ -1391,6 +1554,8 @@ async fn ranked(
             }
         },
     };
+    let owners = duplicate_owners(db, &places).await;
+    owners_first(&mut places, &owners);
     let lexical_only = timing.decline.filter(|_| semantic);
     let end = limit
         .map_or(places.len(), |limit| offset.saturating_add(limit))
@@ -1705,7 +1870,7 @@ mod local_time_tests {
             },
             30,
         )]);
-        let places = places(hits, &rows, &names, 0, &newest, None);
+        let places = places(hits, &rows, &names, Tiers::default(), &newest, None);
         let scope = Scope {
             label: "project proj".to_string(),
             project_ids: vec!["p".to_string()],
@@ -1943,6 +2108,229 @@ mod local_time_tests {
         assert!(read.body.contains("cairn://p/a/7"), "{}", read.body);
     }
 
+    /// Hits and metadata rows for `places`: `(key, kind, uri_tail, rank,
+    /// created_at, matched)`; a `chat_turn` is unnumbered chat of thread `th`.
+    fn gathered_places(hits: &[(&str, &str, &str, f64, i64, u64)], tiers: Tiers) -> Vec<Place> {
+        let rows: HashMap<String, SearchDocumentMeta> = hits
+            .iter()
+            .map(|(key, kind, tail, _, created_at, _)| {
+                let chat = *kind == "chat_turn";
+                (
+                    key.to_string(),
+                    SearchDocumentMeta {
+                        key: key.to_string(),
+                        kind: kind.to_string(),
+                        project_id: "p".to_string(),
+                        issue: None,
+                        thread_id: chat.then(|| "th".to_string()),
+                        job_id: chat.then(|| "job".to_string()),
+                        node: None,
+                        turn: None,
+                        role: String::new(),
+                        title: String::new(),
+                        uri_base: if chat { "thread" } else { "project" }.to_string(),
+                        uri_tail: tail.to_string(),
+                        authored_uri_tail: None,
+                        created_at: *created_at,
+                        parties: Vec::new(),
+                    },
+                )
+            })
+            .collect();
+        let hits = hits
+            .iter()
+            .map(|(key, _, _, rank, created_at, matched)| {
+                let mut hit = SearchIndexHit::transcript(
+                    key.split_once(':').unwrap().1.to_string(),
+                    "p".to_string(),
+                    None,
+                    None,
+                    String::new(),
+                    String::new(),
+                    *rank,
+                    *created_at,
+                );
+                hit.key = key.to_string();
+                hit.matched = *matched;
+                hit
+            })
+            .collect();
+        let names = Names {
+            projects: HashMap::from([("p".to_string(), "proj".to_string())]),
+            threads: HashMap::from([("th".to_string(), cairn_uri::ThreadHome::top("general"))]),
+        };
+        places(hits, &rows, &names, tiers, &HashMap::new(), None)
+    }
+
+    /// Four distinctive words, bits 0 to 3.
+    const FOUR: Tiers = Tiers {
+        exact: 0,
+        counted: 0b1111,
+    };
+
+    #[test]
+    fn turnless_hits_of_one_thread_split_by_time() {
+        let hour = 3_600;
+        let places = gathered_places(
+            &[
+                ("issue:i", "issue", "/7", 1.0, 1_000, 0b0111),
+                ("event:a1", "chat_turn", "/chat", 5.0, 1_000, 0b0011),
+                ("event:a2", "chat_turn", "/chat", 5.0, 1_120, 0b0001),
+                ("event:b1", "chat_turn", "/chat", 5.0, 1_000 + hour, 0b1100),
+                ("event:b2", "chat_turn", "/chat", 5.0, 1_060 + hour, 0b1000),
+            ],
+            FOUR,
+        );
+        assert_eq!(
+            order(&places),
+            [
+                "cairn://p/proj/7",
+                "cairn://p/proj/general/chat",
+                "cairn://p/proj/general/chat"
+            ]
+        );
+        assert_eq!(places[1].span_time, Some((1_000 + hour, 1_060 + hour)));
+        assert_eq!(places[2].span_time, Some((1_000, 1_120)));
+        assert!(!same_place(&places[1], &places[2]));
+        assert!(same_place(&places[2], &places[2].clone()));
+    }
+
+    #[test]
+    fn an_artifact_counts_its_best_version_only() {
+        let places = gathered_places(
+            &[
+                ("issue:i", "issue", "/7", 1.0, 100, 0b0011),
+                (
+                    "artifact:v1",
+                    "artifact",
+                    "/8/1/b/artifact",
+                    3.0,
+                    100,
+                    0b0001,
+                ),
+                (
+                    "artifact:v2",
+                    "artifact",
+                    "/8/1/b/artifact",
+                    2.0,
+                    200,
+                    0b0010,
+                ),
+            ],
+            FOUR,
+        );
+        assert_eq!(
+            order(&places),
+            ["cairn://p/proj/7", "cairn://p/proj/8/1/b/artifact"]
+        );
+        assert_eq!(places[1].matched, 0b0001);
+        assert_eq!(places[1].matches, 2);
+        assert_eq!(places[1].keys, ["artifact:v1"]);
+    }
+
+    #[test]
+    fn an_artifact_keeps_the_version_holding_the_identifier() {
+        // Bit 4 is an identifier; the exact version is the less relevant one.
+        let tiers = Tiers {
+            exact: 0b1_0000,
+            counted: 0b1111,
+        };
+        let places = gathered_places(
+            &[
+                ("issue:i", "issue", "/7", 5.0, 100, 0b0_0111),
+                (
+                    "artifact:v1",
+                    "artifact",
+                    "/8/1/b/artifact",
+                    9.0,
+                    100,
+                    0b0_0011,
+                ),
+                (
+                    "artifact:v2",
+                    "artifact",
+                    "/8/1/b/artifact",
+                    1.0,
+                    200,
+                    0b1_0001,
+                ),
+            ],
+            tiers,
+        );
+        assert_eq!(
+            order(&places),
+            ["cairn://p/proj/8/1/b/artifact", "cairn://p/proj/7"]
+        );
+        assert_eq!(places[0].matched, 0b1_0001);
+    }
+
+    #[tokio::test]
+    async fn a_closed_duplicate_never_ranks_above_its_owner() {
+        let owners = HashMap::from([
+            ("dup".to_string(), "owner".to_string()),
+            ("orphan".to_string(), "unmatched".to_string()),
+        ]);
+        let mut text = vec![
+            place("dup", BOTH, None),
+            place("orphan", BOTH, None),
+            place("other", 0b01, None),
+            place("owner", 0b01, None),
+        ];
+        owners_first(&mut text, &owners);
+        assert_eq!(order(&text), ["owner", "dup", "orphan", "other"]);
+
+        // After fusion too: the meaning lane lifts the duplicate, not its owner.
+        let text = vec![place("owner", 0b01, None), place("dup", 0b01, None)];
+        let meaning = vec![place("dup", 0b01, None), place("near", 0, Some(9))];
+        let mut fused = fuse(text, meaning, BOTH, BLENDED);
+        assert_eq!(order(&fused)[0], "dup");
+        owners_first(&mut fused, &owners);
+        let at = |uri: &str| order(&fused).iter().position(|u| *u == uri).unwrap();
+        assert_eq!(at("dup"), at("owner") + 1);
+
+        // Only a closure that still stands is read.
+        let db = crate::storage::migrated_test_db("search-duplicate-owners.db").await;
+        db.execute_script(
+            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('w', 'W', 1, 1);
+             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES ('p', 'w', 'P', 'p', '/tmp/p', 1, 1);
+             INSERT INTO issues(id, project_id, number, title, status, resolution_generation,
+                                created_at, updated_at)
+               VALUES ('i-owner', 'p', 1, 'owner', 'backlog', 0, 1, 1),
+                      ('i-dup', 'p', 2, 'dup', 'closed', 1, 2, 2),
+                      ('i-reopened', 'p', 3, 'reopened', 'backlog', 2, 3, 3);
+             INSERT INTO issue_duplicate_resolutions(issue_id, resolution_generation,
+                                                     owner_issue_id, recorded_at)
+               VALUES ('i-dup', 1, 'i-owner', 2), ('i-reopened', 1, 'i-owner', 3);",
+        )
+        .await
+        .unwrap();
+        let ids = ["i-owner", "i-dup", "i-reopened"].map(String::from);
+        let read = crate::issues::duplicates::owners_of(&db, &ids)
+            .await
+            .unwrap();
+        assert_eq!(
+            read,
+            HashMap::from([("i-dup".to_string(), "i-owner".to_string())])
+        );
+        let issue = |uri: &str, id: &str| {
+            let mut place = place(uri, 0b01, None);
+            place.issue_id = Some(id.to_string());
+            place
+        };
+        let mut listed = vec![
+            issue("cairn://p/p/3", "i-reopened"),
+            issue("cairn://p/p/2", "i-dup"),
+            issue("cairn://p/p/1", "i-owner"),
+        ];
+        let owners = duplicate_owners(&db, &listed).await;
+        owners_first(&mut listed, &owners);
+        assert_eq!(
+            order(&listed),
+            ["cairn://p/p/3", "cairn://p/p/1", "cairn://p/p/2"]
+        );
+    }
+
     /// A place for the fusion tests: `matched` is its query words (bit per
     /// word), `turn` makes it one turn of job `j`.
     fn place(uri: &str, matched: u64, turn: Option<i64>) -> Place {
@@ -1952,12 +2340,15 @@ mod local_time_tests {
             created_at: 100,
             role: String::new(),
             turns: turn.map(|turn| (turn, turn)),
+            span_time: None,
             matches: 1,
             snippet: String::new(),
             rank: 1.0,
             matched,
             earlier_version: None,
             job_id: turn.map(|_| "j".to_string()),
+            issue_id: None,
+            keys: Vec::new(),
         }
     }
 

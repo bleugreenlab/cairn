@@ -84,6 +84,14 @@ const SPAN_CANDIDATE_FACTOR: usize = 4;
 /// tool turn, the answer.
 const SPAN_TURN_GAP: i32 = 2;
 
+/// How far apart in seconds two hits of one conversation that carry no turn
+/// numbers may sit and still belong to the same place. A turn is numbered
+/// only in its job's first session and a thread rotates sessions, so most of
+/// a thread's chat is unnumbered: without a time gap, months of it ranked as
+/// one place holding every word any of it held, above a short record that
+/// held most of the query.
+const SPAN_TIME_GAP: i64 = 10 * 60;
+
 /// Weight each non-peak hit contributes to a span's rank. A stretch where the
 /// query's words recur outranks a lone strong hit, without letting sheer volume
 /// bury a precise match.

@@ -174,6 +174,7 @@ mod tests {
             in_corpus: true,
             doc_freq,
             distinctive: false,
+            forms: Vec::new(),
         };
         let mut terms: Vec<QueryTerm> = (0..rare).map(|i| term(format!("w{i}"), 1)).collect();
         terms.push(term("common".into(), 500));
@@ -191,6 +192,7 @@ mod tests {
                 .collect(),
             terms: QueryTerms {
                 terms,
+                phrases: Vec::new(),
                 num_docs: 1000,
             },
         }

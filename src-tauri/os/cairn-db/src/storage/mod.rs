@@ -145,9 +145,9 @@ pub use runtime_admission::{
 };
 pub use search_index::{
     backfill as search_backfill, epoch_seconds, source_key, DocumentAddress, FutureTimestamp,
-    QueryTerm, QueryTerms, SearchDocumentMeta, SearchIndex, SearchIndexHit, SearchKeyHits,
-    StoredBody, ThreadRowDoc, ThreadRowSource, JOB_EVENTS_OUTBOX_TABLE, SEARCH_MIGRATIONS,
-    SEARCH_SCHEMA_VERSION, THREAD_ROWS_OUTBOX_TABLE,
+    QueryPhrase, QueryTerm, QueryTerms, SearchDocumentMeta, SearchIndex, SearchIndexHit,
+    SearchKeyHits, StoredBody, ThreadRowDoc, ThreadRowSource, JOB_EVENTS_OUTBOX_TABLE,
+    SEARCH_MIGRATIONS, SEARCH_SCHEMA_VERSION, THREAD_ROWS_OUTBOX_TABLE,
 };
 
 #[cfg(any(test, feature = "test-utils"))]

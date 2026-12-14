@@ -474,16 +474,44 @@ of question structurally unanswerable: the words of a discussion are spread
 across adjacent events, and no single event carries the phrase. Ranking, not
 exclusion, is what filters.
 
-Ranking weighs **coverage before relevance**. A document holding more of the
-query's *distinctive* words ranks above one holding fewer, however often the
-fewer repeat; BM25 orders documents that hold as many. A word is distinctive
-when fewer than one document in a thousand holds it. Coverage counts only
-those because the evaluation set showed counting every word does harm: in a
-natural-language query, filler words (`of`, `the`, `when`) bought as much rank
-as the words that carry the topic. A transcript span or an artifact counts every
-word any of its members holds. The collector counts coverage per document by
-gathering each distinctive word's documents once per segment, which is cheap
-precisely because the words are rare.
+One order decides why one hit outranks another. A place holding more of the
+query's **exact identifiers** ranks first: a chunk written without spaces that
+splits into several words joined by `_ : . / # $ -` (a test path, `cairn/7486`,
+`stage:runtime`), matched as a phrase, so a record naming
+`durable_suspend::tests::adoption::cancelling_…` outranks records that only
+share `durable`, `suspend` and `tests`. Then a place holding more of the query's
+**distinctive words**, each counted in any of its forms. Then **relevance**:
+BM25 with the title boost and a small recency term. A stretch of conversation
+counts the words of its adjacent turns, or of its hits within ten minutes of
+each other when its turns are not numbered; an artifact counts its best-matching
+version; a closed duplicate sits directly below the issue it was closed into.
+
+A word is distinctive when fewer than one document in a thousand holds it.
+Coverage counts only those because the evaluation set showed counting every
+word does harm: in a natural-language query, filler words (`of`, `the`, `when`)
+bought as much rank as the words that carry the topic. An identifier forms a
+tier only when its rarest word is held by fewer than one document in a hundred;
+a commoner compound (`all-or-nothing`) still scores through its phrase but is
+not counted. The collector counts both per document by gathering each counted
+word's and identifier's documents once per segment, which is cheap precisely
+because they are rare, and it does so before its candidate limit, so an exact
+holder is never cut before places are built.
+
+A word's forms are found at query time, not indexed: the words in the term
+dictionary that share its Snowball English stem, with an `-able`/`-ible` ending
+removed first (Snowball keeps `pinnabl` apart from `pin`), at most 32. A number
+with a listed unit matches joined or apart (`256gb` and `256 GB`). Forms score
+at half weight, so the spelling the searcher wrote leads among places holding
+as many words, and a word's distinctiveness counts the documents of all its
+forms. Words under four letters, numbers, identifiers' words and commit ids are
+not expanded. Because the analyzer is unchanged, the index needs no rebuild for
+any of this; the cost is the term-dictionary reads at query time.
+
+Duplicate closures are read from `issue_duplicate_resolutions` at each issue's
+current generation (see [Closing a duplicate](#closing-a-duplicate)) after
+fusion, as the read's last ordering step, so plain and blended reads both obey
+it. A duplicate whose owner did not match keeps its place; its own read names
+the owner.
 
 A word no document holds (a misspelling, a name never written down) takes no
 part in the query at all, so it can neither match nor keep a document from
@@ -493,8 +521,10 @@ distinctive word, `no document has all of …; most first` when none does, and
 `no document contains: autooptimization` for words that took no part.
 
 Within a word, both the title and body fields contribute an exact term, and the
-trailing word (the one the user may still be typing) also contributes a
-prefix-fuzzy term; coverage counts it by its exact form. Title matches carry a
+trailing word (the one the user may still be typing) and any commit id (7 to 40
+hex characters with a digit, so a short sha finds a longer one; the analyzer
+drops tokens of 40 bytes or more, so a full sha is never indexed) also
+contribute a prefix-fuzzy term; coverage never counts a prefix. Title matches carry a
 boost; a small recency term breaks ties between near-equal scores without
 reordering meaningfully different ones. A long body's excerpt comes from a
 window around the first query word found in its first 256 KiB, rather than from
@@ -516,10 +546,15 @@ Every scope applies it, and the semantic lane drops the same turns.
 `bench/search-ranking/queries.json` is the ranking's evaluation set: real
 multi-word searches agents ran, each with the hit its caller went on to read or
 cite, the moment it was asked, and the events of the turn it was asked from.
-`cairn-core`'s `search::eval` ranks it two ways. `live_ranking_report`
-(ignored; point it at a copy of a live index) prints hit-1, top-3 and top-10
-accuracy, mean reciprocal rank and latency, measuring each query against the
-corpus as it stood when asked; run it at two commits to compare rankings, and
+`bench/search-ranking/needed.json` (cairn/9029) is its counterpart: records
+someone needed, with the words they had in hand. `cairn-core`'s `search::eval`
+ranks them two ways. `live_ranking_report` (ignored; point it at a copy of a
+live index and a names file, no database needed) prints top-1 to top-20
+accuracy, mean reciprocal rank and lexical latency for both sets, per source
+for `needed.json`, with its ranked-low cases by id, the words that gained
+forms, the identifiers, and the first-page places that hold a word only
+through another form; it measures each query against the corpus as it stood
+when asked. Run it at two commits on one copy to compare rankings, and
 it can rewrite `corpus.json`, a skeleton of the top documents in which every
 word the queries do not use is length-preserving filler. The skeleton test runs
 with the suite and fails if top-3 accuracy falls below its recorded floor. The
@@ -601,8 +636,8 @@ duplicates.
 Issues, comments and messages are already places, so each hit is one row. An
 artifact is one place across its versions: every version stays indexed
 (removed text is exactly what someone searches for), and a ranked read keeps
-the best-ranked version's excerpt, counts every matching version, orders by
-the current version's time, and says `matched an earlier version, TIME` when
+the best-ranked version's excerpt and words, counts every matching version,
+orders by the current version's time, and says `matched an earlier version, TIME` when
 the best match is older than the current version. The `documents` view keeps
 one row per stored version. Transcript hits are merged:
 
@@ -610,6 +645,12 @@ one row per stored version. Transcript hits are merged:
 - Within a group they split on **turn distance**: turns close together are one
   stretch, and a wide gap starts a new one. Two discussions in the same node stay
   two places.
+- A turn is numbered only in its job's first session, and a thread rotates
+  sessions, so most thread chat is unnumbered. Unnumbered hits of one
+  conversation split on **time** instead: hits more than ten minutes apart start
+  a new stretch. Several stretches of one thread can appear, each with its own
+  date; without the split, months of a thread ranked as one place holding
+  every word any of it held.
 - Each span renders as one row carrying the **peak** hit's excerpt, the number of
   matches merged, and the turn range covered.
 - A span's rank is the peak hit's score plus a damped share of the rest, so a

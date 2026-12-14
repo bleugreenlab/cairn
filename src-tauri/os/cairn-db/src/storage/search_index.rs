@@ -11,15 +11,15 @@ use crate::operator_deliveries::{self, OperatorDelivery, VISIBLE_ATTENTION_CARRI
 use serde_json::Value as JsonValue;
 use tantivy::collector::{Collector, Count, DocSetCollector, TopDocs};
 use tantivy::query::{
-    BooleanQuery, BoostQuery, ConstScoreQuery, EnableScoring, FuzzyTermQuery, Occur, Query,
-    RangeQuery, TermQuery, Weight,
+    BooleanQuery, BoostQuery, ConstScoreQuery, EnableScoring, FuzzyTermQuery, Occur, PhraseQuery,
+    Query, RangeQuery, TermQuery, Weight,
 };
 use tantivy::schema::{
     Field, IndexRecordOption, NumericOptions, Schema, TantivyDocument, Value, FAST, STORED, STRING,
     TEXT,
 };
 use tantivy::snippet::SnippetGenerator;
-use tantivy::tokenizer::TokenStream;
+use tantivy::tokenizer::{Language, RawTokenizer, Stemmer, TextAnalyzer, TokenStream};
 use tantivy::{
     DocAddress, DocId, DocSet, Index, IndexReader, IndexWriter, ReloadPolicy, Score, Searcher,
     SegmentReader, Term, TERMINATED,
@@ -67,6 +67,34 @@ const DISTINCTIVE_SHARE: f64 = 0.001;
 /// accuracy those sizes lost, a larger floor began to lose top-ten hits, and
 /// filler held by most documents never came near it.
 const DISTINCTIVE_FLOOR: f64 = 15.0;
+
+/// The share of documents under which an identifier's rarest word lets ranking
+/// gather the identifier's documents for its exact tier (see `ranked`). A
+/// commoner identifier (`all-or-nothing`) still scores through its phrase
+/// clause; gathering it would cost a walk of common postings.
+const EXACT_SHARE: f64 = 0.01;
+
+/// The characters that join an identifier's words (`durable_suspend::tests`,
+/// `cairn/7486`, `stage:runtime`, `publish-executor-protocol.yml`).
+const IDENTIFIER_JOINERS: &[char] = &['_', ':', '.', '/', '#', '$', '-'];
+
+/// The most other forms one query word is expanded to.
+const MAX_FORMS: usize = 32;
+
+/// Index terms one word's expansion reads per field per segment at most: a
+/// short stem such as `run` begins thousands of terms, and each read term is
+/// stemmed.
+const FORM_SCAN_LIMIT: usize = 4096;
+
+/// The weight of a word's other forms beside its typed spelling, so the
+/// spelling the searcher wrote leads among places holding as many words.
+const FORM_WEIGHT: Score = 0.5;
+
+/// Units a number is written joined to or apart from (`256gb`, `256 GB`).
+const UNITS: &[&str] = &[
+    "b", "kb", "mb", "gb", "tb", "kib", "mib", "gib", "tib", "ms", "s", "ghz", "mhz", "hz", "k",
+    "m", "x", "px", "w",
+];
 
 /// Bodies longer than this are excerpted from a window around their first
 /// query word rather than tokenized whole: an excerpt of a multi-megabyte
@@ -121,8 +149,9 @@ pub struct SearchIndexHit {
     pub snippet: String,
     pub rank: f64,
     /// The query words this document holds: bit `i` is word `i` of
-    /// [`SearchIndex::query_terms`]. Zero for a hit the text index did not
-    /// produce.
+    /// [`SearchIndex::query_terms`], and each identifier's bit
+    /// ([`QueryPhrase::bit`]) follows every word's. Zero for a hit the text
+    /// index did not produce.
     pub matched: u64,
     pub created_at: i64,
 }
@@ -166,47 +195,86 @@ impl SearchIndexHit {
     }
 }
 
-/// How many of a query's distinct words take part in it. Coverage is one bit
-/// per word, so a 65th distinct word and any after it are ignored.
+/// How many of a query's distinct words and identifiers take part in it.
+/// Coverage is one bit per word or identifier, so past 64 the trailing words
+/// are ignored (identifiers keep their bits).
 pub const MAX_QUERY_TERMS: usize = 64;
 
 /// One distinct word of a lexical query, as the index's analyzer reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryTerm {
     pub text: String,
-    /// The query's last word, which also matches as a prefix: the word a
-    /// searcher may still be typing.
+    /// The query's last word (the word a searcher may still be typing), or a
+    /// commit id (7 to 40 hex characters with a digit, so a short sha finds
+    /// the full one): it also matches as a prefix.
     pub prefix: bool,
-    /// Whether any indexed document holds the word (or, for the last word, a
-    /// word it begins) in its title or body. A word the corpus never holds
-    /// takes no part in matching, so it cannot keep any document from holding
-    /// every word that can be held.
+    /// Whether any indexed document holds the word in any of its forms (or,
+    /// for a prefix word, a word it begins) in its title or body. A word the
+    /// corpus never holds takes no part in matching, so it cannot keep any
+    /// document from holding every word that can be held.
     pub in_corpus: bool,
-    /// Documents holding the word itself, in title or body (the larger of the
-    /// two fields' counts).
+    /// Documents holding the word, in title or body (the larger of the two
+    /// fields' counts), summed over its typed spelling and its one-word forms.
     pub doc_freq: u64,
     /// Held by some document but by fewer than `DISTINCTIVE_SHARE` of them
     /// (or `DISTINCTIVE_FLOOR`, in a small corpus): a word that carries the
     /// query's topic, which coverage counts.
     pub distinctive: bool,
+    /// The word's other indexed spellings, each of which holds it: the words
+    /// sharing its stem, and a number with its unit joined or apart (an apart
+    /// pair, written with a space, matches as a phrase). Empty for a word
+    /// under four letters, a number, a commit id, or a word of an identifier.
+    pub forms: Vec<String>,
 }
 
-/// A lexical query's distinct words, in query order.
+/// A chunk of the query written without spaces that the analyzer splits into
+/// several words joined by [`IDENTIFIER_JOINERS`] (a test path, an issue or
+/// file reference, a lane identity): matched as a phrase, and ranked above
+/// documents that only share its words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryPhrase {
+    /// As written, without surrounding punctuation.
+    pub text: String,
+    /// Its words, as the analyzer reads them.
+    pub tokens: Vec<String>,
+    /// Its bit in a hit's `matched`, after every word's.
+    pub bit: u32,
+    /// Documents holding its rarest word, in title or body.
+    pub doc_freq: u64,
+    /// Every one of its words is held by some document.
+    pub in_corpus: bool,
+    /// Its rarest word is held by fewer than `EXACT_SHARE` of the documents
+    /// (or `DISTINCTIVE_FLOOR`, in a small corpus), so ranking gathers its
+    /// documents and holding it forms a tier.
+    pub counted: bool,
+}
+
+/// A lexical query's distinct words, in query order, and its identifiers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QueryTerms {
     pub terms: Vec<QueryTerm>,
+    pub phrases: Vec<QueryPhrase>,
     /// Documents in the index when the words were counted.
     pub num_docs: u64,
 }
 
 impl QueryTerms {
     /// The bits of the distinctive words: the ones a hit's coverage counts.
+    /// Identifiers are not among them.
     pub fn counted_mask(&self) -> u64 {
         self.terms
             .iter()
             .enumerate()
             .filter(|(_, term)| term.distinctive)
             .fold(0, |mask, (bit, _)| mask | 1 << bit)
+    }
+
+    /// The bits of the identifiers ranking's exact tier counts.
+    pub fn exact_mask(&self) -> u64 {
+        self.phrases
+            .iter()
+            .filter(|phrase| phrase.counted)
+            .fold(0, |mask, phrase| mask | 1 << phrase.bit)
     }
 
     /// The distinctive words.
@@ -222,7 +290,14 @@ impl QueryTerms {
         self.terms
             .iter()
             .filter(|term| term.in_corpus)
-            .map(|term| term.text.clone())
+            .flat_map(|term| {
+                std::iter::once(term.text.clone()).chain(
+                    term.forms
+                        .iter()
+                        .filter(|form| !form.contains(' '))
+                        .cloned(),
+                )
+            })
             .collect()
     }
 
@@ -400,11 +475,14 @@ struct PreparedQuery {
     search: Box<dyn Query>,
     coverage: Coverage,
     held: Coverage,
+    /// The coverage bits that are identifiers (ranking's exact tier).
+    exact: u64,
     /// The words the corpus holds, which a long body's excerpt centres on.
     words: Vec<String>,
 }
 
-/// Query words' exact-form clauses, each by its bit in a hit's `matched`.
+/// Query words' clauses (each word in any of its forms) and identifiers'
+/// phrase clauses, each by its bit in a hit's `matched`.
 struct Coverage(Vec<(u32, Box<dyn Query>)>);
 
 /// [`Coverage`]'s clauses as weights, shared by every segment's collector.
@@ -1522,6 +1600,7 @@ impl SearchIndex {
             search,
             coverage,
             held,
+            exact: terms.exact_mask(),
             words: terms.live_words(),
         }))
     }
@@ -1591,39 +1670,179 @@ impl SearchIndex {
     }
 
     fn terms_in(&self, searcher: &Searcher, query: &str, fields: &[Field]) -> DbResult<QueryTerms> {
+        let num_docs = searcher.num_docs();
+        let floor = |share: f64| (share * num_docs as f64).max(DISTINCTIVE_FLOOR);
+
+        let mut phrases: Vec<QueryPhrase> = Vec::new();
+        let mut identifier_words: HashSet<String> = HashSet::new();
+        for chunk in query.split_whitespace() {
+            let Some(text) = identifier(chunk) else {
+                continue;
+            };
+            let tokens = self.tokenize(text)?;
+            if tokens.len() < 2
+                || phrases.len() >= MAX_QUERY_TERMS / 2
+                || phrases.iter().any(|phrase| phrase.tokens == tokens)
+            {
+                continue;
+            }
+            identifier_words.extend(tokens.iter().cloned());
+            phrases.push(QueryPhrase {
+                text: text.to_string(),
+                tokens,
+                bit: 0,
+                doc_freq: 0,
+                in_corpus: false,
+                counted: false,
+            });
+        }
+
         let tokens = self.tokenize(query)?;
         let last = tokens.len().saturating_sub(1);
         let mut terms: Vec<QueryTerm> = Vec::new();
-        for (index, token) in tokens.into_iter().enumerate() {
-            let prefix = index == last;
-            if let Some(term) = terms.iter_mut().find(|term| term.text == token) {
+        for (index, token) in tokens.iter().enumerate() {
+            let prefix = index == last || commit_id(token);
+            if let Some(term) = terms.iter_mut().find(|term| term.text == *token) {
                 term.prefix |= prefix;
-            } else if terms.len() < MAX_QUERY_TERMS {
+            } else if terms.len() + phrases.len() < MAX_QUERY_TERMS {
                 terms.push(QueryTerm {
-                    text: token,
+                    text: token.clone(),
                     prefix,
                     in_corpus: false,
                     doc_freq: 0,
                     distinctive: false,
+                    forms: Vec::new(),
                 });
             }
         }
-        let num_docs = searcher.num_docs();
-        let threshold = (DISTINCTIVE_SHARE * num_docs as f64).max(DISTINCTIVE_FLOOR);
+
+        let mut stems = Stems::new();
         for term in &mut terms {
-            term.doc_freq = self.doc_freq(searcher, term, fields)?;
-            term.in_corpus = term.doc_freq > 0 || self.prefix_in_corpus(searcher, term, fields)?;
-            term.distinctive = term.doc_freq > 0 && (term.doc_freq as f64) < threshold;
+            let expands = term.text.chars().count() >= 4
+                && !term.text.chars().any(|c| c.is_ascii_digit())
+                && !identifier_words.contains(&term.text);
+            if expands {
+                term.forms = self.stem_forms(searcher, &mut stems, &term.text, fields)?;
+            }
         }
-        Ok(QueryTerms { terms, num_docs })
+        for (carriers, form) in unit_forms(query) {
+            for term in terms
+                .iter_mut()
+                .filter(|term| carriers.contains(&term.text))
+            {
+                if !term.forms.contains(&form) {
+                    term.forms.push(form.clone());
+                }
+            }
+        }
+
+        let threshold = floor(DISTINCTIVE_SHARE);
+        for term in &mut terms {
+            let mut freq = self.doc_freq(searcher, &term.text, fields)?;
+            for form in &term.forms {
+                let words: Vec<&str> = form.split(' ').collect();
+                freq += if words.len() > 1 {
+                    self.phrase_freq(searcher, &words, fields)?
+                } else {
+                    self.doc_freq(searcher, form, fields)?
+                };
+            }
+            term.doc_freq = freq;
+            term.in_corpus = freq > 0 || self.prefix_in_corpus(searcher, term, fields)?;
+            term.distinctive = freq > 0 && (freq as f64) < threshold;
+        }
+
+        let exact_threshold = floor(EXACT_SHARE);
+        for (offset, phrase) in phrases.iter_mut().enumerate() {
+            phrase.bit = (terms.len() + offset) as u32;
+            let mut rarest = u64::MAX;
+            for token in &phrase.tokens {
+                rarest = rarest.min(self.doc_freq(searcher, token, fields)?);
+            }
+            phrase.doc_freq = rarest;
+            phrase.in_corpus = rarest > 0;
+            phrase.counted = phrase.in_corpus && (rarest as f64) < exact_threshold;
+        }
+        Ok(QueryTerms {
+            terms,
+            phrases,
+            num_docs,
+        })
     }
 
-    fn doc_freq(&self, searcher: &Searcher, term: &QueryTerm, fields: &[Field]) -> DbResult<u64> {
+    fn doc_freq(&self, searcher: &Searcher, text: &str, fields: &[Field]) -> DbResult<u64> {
         let mut freq = 0;
         for &field in fields {
-            freq = freq.max(searcher.doc_freq(&Term::from_field_text(field, &term.text))?);
+            freq = freq.max(searcher.doc_freq(&Term::from_field_text(field, text))?);
         }
         Ok(freq)
+    }
+
+    /// Documents holding `words` as a phrase, in title or body (the larger of
+    /// the two fields' counts). A phrase has no stored frequency, so this is
+    /// a search; it runs only for a number written apart from its unit.
+    fn phrase_freq(&self, searcher: &Searcher, words: &[&str], fields: &[Field]) -> DbResult<u64> {
+        let mut freq = 0;
+        for &field in fields {
+            let phrase = PhraseQuery::new(
+                words
+                    .iter()
+                    .map(|word| Term::from_field_text(field, word))
+                    .collect(),
+            );
+            freq = freq.max(searcher.search(&phrase, &Count)? as u64);
+        }
+        Ok(freq)
+    }
+
+    /// The indexed words, other than `word` itself, that share its stem
+    /// ([`Stems::of`]), at most [`MAX_FORMS`] of them. The term dictionary
+    /// is read from the stem (less a trailing `e` or `i`, which a surface form
+    /// may not keep: `note` from `noting`, `happi` from `happy`).
+    fn stem_forms(
+        &self,
+        searcher: &Searcher,
+        stems: &mut Stems,
+        word: &str,
+        fields: &[Field],
+    ) -> DbResult<Vec<String>> {
+        let stem = stems.of(word);
+        let trimmed = stem.trim_end_matches(['e', 'i']);
+        let start = if trimmed.chars().count() >= 3 {
+            trimmed
+        } else {
+            stem.as_str()
+        };
+        let mut forms: Vec<String> = Vec::new();
+        let mut read: HashSet<Vec<u8>> = HashSet::new();
+        for segment in searcher.segment_readers() {
+            for &field in fields {
+                let index = segment.inverted_index(field)?;
+                let mut stream = index.terms().range().ge(start.as_bytes()).into_stream()?;
+                let mut scanned = 0;
+                while scanned < FORM_SCAN_LIMIT && stream.advance() {
+                    let key = stream.key();
+                    if !key.starts_with(start.as_bytes()) {
+                        break;
+                    }
+                    scanned += 1;
+                    if !read.insert(key.to_vec()) {
+                        continue;
+                    }
+                    let Ok(candidate) = std::str::from_utf8(key) else {
+                        continue;
+                    };
+                    if candidate != word && stems.of(candidate) == stem {
+                        forms.push(candidate.to_string());
+                        if forms.len() >= MAX_FORMS {
+                            return Ok(forms);
+                        }
+                    }
+                }
+            }
+        }
+        forms.sort();
+        Ok(forms)
     }
 
     /// Whether the corpus holds a word the trailing query word begins.
@@ -1684,7 +1903,10 @@ impl SearchIndex {
             return Ok(Vec::new());
         }
         let coverage = prepared.coverage.weights(&searcher)?;
-        let top_docs = searcher.search(prepared.search.as_ref(), &ranked(collect, coverage))?;
+        let top_docs = searcher.search(
+            prepared.search.as_ref(),
+            &ranked(collect, coverage, prepared.exact),
+        )?;
         let addresses: Vec<DocAddress> = top_docs.iter().map(|(_, address)| *address).collect();
         let held = prepared.held.held_by(&searcher, &addresses)?;
 
@@ -1729,9 +1951,13 @@ impl SearchIndex {
             return Ok(SearchKeyHits::default());
         };
         let search_query = prepared.search;
+        let exact = prepared.exact;
         let coverage = prepared.coverage.weights(&searcher)?;
         let (top_docs, matched) = match cap {
-            Some(cap) => searcher.search(search_query.as_ref(), &(ranked(cap, coverage), Count))?,
+            Some(cap) => searcher.search(
+                search_query.as_ref(),
+                &(ranked(cap, coverage, exact), Count),
+            )?,
             // TopDocs needs a concrete size: count the matches, then collect
             // exactly every one.
             None => {
@@ -1740,7 +1966,7 @@ impl SearchIndex {
                     return Ok(SearchKeyHits::default());
                 }
                 let top_docs =
-                    searcher.search(search_query.as_ref(), &ranked(matched, coverage))?;
+                    searcher.search(search_query.as_ref(), &ranked(matched, coverage, exact))?;
                 (top_docs, matched)
             }
         };
@@ -1868,7 +2094,7 @@ impl SearchIndex {
     }
 
     /// Build the scored text query, its coverage clauses, and every live
-    /// word's exact-form clause (for the words a returned hit holds).
+    /// word's and identifier's clause (for the words a returned hit holds).
     ///
     /// Every word the corpus holds becomes a `Should` clause, so a multi-word
     /// query is a scored disjunction: one document need not hold every word.
@@ -1879,24 +2105,31 @@ impl SearchIndex {
     /// out entirely, so it can neither match nor stand between a document and
     /// holding every word that can be held.
     ///
-    /// Ranking, not exclusion, does the filtering, and it weighs coverage before
-    /// relevance: a document holding more of the query's distinctive words
-    /// (`DISTINCTIVE_SHARE`, `DISTINCTIVE_FLOOR`) ranks above one holding fewer, however often the
-    /// fewer repeat, and BM25 orders documents that hold as many. Each
-    /// distinctive word's exact-term clause is returned as [`Coverage`] for the
-    /// collector to count. Consumers that group event hits into conversation
-    /// spans then count a span's words across its turns (see
+    /// Ranking, not exclusion, does the filtering. It weighs the query's
+    /// identifiers first: a document holding more of them, each as a phrase,
+    /// ranks above one that only shares their words. Then coverage: a document
+    /// holding more of the query's distinctive words (`DISTINCTIVE_SHARE`,
+    /// `DISTINCTIVE_FLOOR`) ranks above one holding fewer, however often the
+    /// fewer repeat. BM25 orders documents that hold as many. A word is held
+    /// in any of its forms (`QueryTerm::forms`). Each distinctive word's clause
+    /// and each counted identifier's phrase is returned as [`Coverage`] for
+    /// the collector to count. Consumers that group event hits into
+    /// conversation spans then count a span's words across its turns (see
     /// `cairn_core::search`).
+    ///
+    /// Identifiers join the query as `Should` clauses beside the words, so a
+    /// document holding only an identifier is still a candidate.
     ///
     /// A floor of required matches scales with query length
     /// (`TOKENS_PER_REQUIRED_MATCH`) so a long question is not answered by its
     /// filler words alone.
     ///
     /// Within a token, each field contributes a forgiving `Should` of an exact
-    /// term plus — only on the trailing token, the word the user is still typing
-    /// — a prefix-fuzzy term. That is classic search-as-you-type without fuzzing
-    /// words the user already finished, the biggest source of fuzz noise.
-    /// Title-field clauses are boosted so title matches outrank body matches.
+    /// term plus — only on the trailing token, the word the user is still typing,
+    /// or a commit id — a prefix-fuzzy term. That is classic search-as-you-type
+    /// without fuzzing words the user already finished, the biggest source of
+    /// fuzz noise. Title-field clauses are boosted so title matches outrank body
+    /// matches.
     fn build_text_query(
         &self,
         terms: &QueryTerms,
@@ -1907,46 +2140,123 @@ impl SearchIndex {
             .iter()
             .enumerate()
             .filter(|(_, term)| term.in_corpus)
-            .map(|(bit, term)| {
-                (
-                    bit as u32,
-                    self.token_clause(&term.text, term.prefix, fields),
-                )
-            })
+            .map(|(bit, term)| (bit as u32, self.word_clause(term, term.prefix, fields)))
             .collect();
-        let text_query: Box<dyn Query> = match live.len() {
-            0 => return None,
-            1 => live[0].1.box_clone(),
+        let phrases: Vec<&QueryPhrase> = terms
+            .phrases
+            .iter()
+            .filter(|phrase| phrase.in_corpus)
+            .collect();
+        let words: Option<Box<dyn Query>> = match live.len() {
+            0 => None,
+            1 => Some(live[0].1.box_clone()),
             count => {
                 let clauses: Vec<(Occur, Box<dyn Query>)> = live
                     .iter()
                     .map(|(_, clause)| (Occur::Should, clause.box_clone()))
                     .collect();
-                Box::new(BooleanQuery::with_minimum_required_clauses(
+                Some(Box::new(BooleanQuery::with_minimum_required_clauses(
                     clauses,
                     required_matches(count),
-                ))
+                )))
             }
         };
-        // A distinctive word counts by its exact form: the trailing word's
-        // prefix widens what matches, but gathering every word it begins would
-        // make counting as costly as a common word.
-        let exact = |keep: fn(&QueryTerm) -> bool| {
+        let text_query: Box<dyn Query> = match (words, phrases.is_empty()) {
+            (None, true) => return None,
+            (Some(words), true) => words,
+            (words, false) => Box::new(BooleanQuery::new(
+                words
+                    .into_iter()
+                    .chain(
+                        phrases
+                            .iter()
+                            .map(|phrase| self.phrase_clause(&phrase.tokens, fields, true)),
+                    )
+                    .map(|clause| (Occur::Should, clause))
+                    .collect(),
+            )),
+        };
+        // A word counts in any of its forms but never by prefix: the trailing
+        // word's prefix widens what matches, but gathering every word it
+        // begins would make counting as costly as a common word.
+        let clauses = |keep_word: fn(&QueryTerm) -> bool, keep_phrase: fn(&QueryPhrase) -> bool| {
             Coverage(
                 terms
                     .terms
                     .iter()
                     .enumerate()
-                    .filter(|(_, term)| keep(term))
-                    .map(|(bit, term)| (bit as u32, self.token_clause(&term.text, false, fields)))
+                    .filter(|(_, term)| keep_word(term))
+                    .map(|(bit, term)| (bit as u32, self.word_clause(term, false, fields)))
+                    .chain(
+                        terms
+                            .phrases
+                            .iter()
+                            .filter(|phrase| keep_phrase(phrase))
+                            .map(|phrase| {
+                                (
+                                    phrase.bit,
+                                    self.phrase_clause(&phrase.tokens, fields, false),
+                                )
+                            }),
+                    )
                     .collect(),
             )
         };
         Some((
             text_query,
-            exact(|term| term.distinctive),
-            exact(|term| term.in_corpus),
+            clauses(|term| term.distinctive, |phrase| phrase.counted),
+            clauses(|term| term.in_corpus, |phrase| phrase.in_corpus),
         ))
+    }
+
+    /// A query word's cross-field clause: its typed spelling (see
+    /// [`Self::token_clause`]) and, at [`FORM_WEIGHT`], each of its other
+    /// forms.
+    fn word_clause(&self, term: &QueryTerm, prefix: bool, fields: &[Field]) -> Box<dyn Query> {
+        let typed = self.token_clause(&term.text, prefix, fields);
+        if term.forms.is_empty() {
+            return typed;
+        }
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Should, typed)];
+        for form in &term.forms {
+            let words: Vec<&str> = form.split(' ').collect();
+            let clause = if words.len() > 1 {
+                self.phrase_clause(&words, fields, true)
+            } else {
+                self.token_clause(form, false, fields)
+            };
+            clauses.push((
+                Occur::Should,
+                Box::new(BoostQuery::new(clause, FORM_WEIGHT)),
+            ));
+        }
+        Box::new(BooleanQuery::new(clauses))
+    }
+
+    /// `words` as a phrase in any of `fields`, the title's boosted when
+    /// `boost` is set.
+    fn phrase_clause<S: AsRef<str>>(
+        &self,
+        words: &[S],
+        fields: &[Field],
+        boost: bool,
+    ) -> Box<dyn Query> {
+        let inner: Vec<(Occur, Box<dyn Query>)> = fields
+            .iter()
+            .map(|&field| {
+                let phrase: Box<dyn Query> = Box::new(PhraseQuery::new(
+                    words
+                        .iter()
+                        .map(|word| Term::from_field_text(field, word.as_ref()))
+                        .collect(),
+                ));
+                (
+                    Occur::Should,
+                    boost_if(phrase, boost && field == self.fields.title),
+                )
+            })
+            .collect();
+        Box::new(BooleanQuery::new(inner))
     }
 
     /// A single token's cross-field `Should` group (see `build_text_query`).
@@ -3456,9 +3766,14 @@ pub fn source_key(content_type: &SearchContentType, source_id: &str) -> String {
 /// BM25 relevance dominates; the recency term (bounded well under a single
 /// point) tips ties toward newer documents without reordering meaningfully
 /// different scores. `created_at` is the existing FAST field.
+///
+/// `exact` names the coverage bits that are identifiers: ranking counts them
+/// before words, so a document holding a query's exact identifier is not cut
+/// by the limit before places are built.
 fn ranked(
     limit: usize,
     coverage: WordWeights,
+    exact: u64,
 ) -> impl Collector<Fruit = Vec<(RankKey, DocAddress)>> {
     let now_secs = chrono::Utc::now().timestamp();
     TopDocs::with_limit(limit).tweak_score(move |segment_reader: &SegmentReader| {
@@ -3471,7 +3786,8 @@ fn ranked(
                 .unwrap_or(0);
             let matched = words.matched(doc);
             RankKey {
-                covered: matched.count_ones(),
+                exact: (matched & exact).count_ones(),
+                covered: (matched & !exact).count_ones(),
                 score: original_score + recency_bonus(now_secs, created_at),
                 matched,
             }
@@ -3479,18 +3795,173 @@ fn ranked(
     })
 }
 
-/// A hit's place in the ranking: how many of the query's distinctive words it
-/// holds, then relevance (BM25 plus the recency term), compared in that order.
+/// A hit's place in the ranking: how many of the query's identifiers it holds,
+/// how many of its distinctive words, then relevance (BM25 plus the recency
+/// term), compared in that order.
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 struct RankKey {
+    exact: u32,
     covered: u32,
     score: Score,
     matched: u64,
 }
 
-/// Each counted word's documents in one segment, gathered once. The counted
-/// words are the corpus's distinctive ones, so each set is small; a word as
-/// common as "the" is never gathered.
+/// `chunk`, one whitespace-delimited piece of a query, as an identifier: two
+/// or more words, at least one of three or more characters, joined only by
+/// [`IDENTIFIER_JOINERS`] (surrounding punctuation and a trailing `'s` are
+/// not part of it). `durable_suspend::tests::x`, `cairn/7486` and
+/// `stage:runtime` are identifiers; `I/O`, `a/b` and `don't` are not.
+fn identifier(chunk: &str) -> Option<&str> {
+    let outside = |c: char| !c.is_alphanumeric();
+    let chunk = chunk.trim_matches(outside);
+    let chunk = chunk
+        .strip_suffix("'s")
+        .or_else(|| chunk.strip_suffix("\u{2019}s"))
+        .unwrap_or(chunk)
+        .trim_matches(outside);
+    if !chunk
+        .chars()
+        .all(|c| c.is_alphanumeric() || IDENTIFIER_JOINERS.contains(&c))
+    {
+        return None;
+    }
+    let words: Vec<&str> = chunk
+        .split(outside)
+        .filter(|word| !word.is_empty())
+        .collect();
+    (words.len() >= 2 && words.iter().any(|word| word.chars().count() >= 3)).then_some(chunk)
+}
+
+/// Whether an analyzed token reads as a commit id: 7 to 40 hex characters,
+/// at least one a digit. (The analyzer drops a token of 40 bytes or more, so
+/// only an abbreviated sha is ever indexed or queried.)
+fn commit_id(token: &str) -> bool {
+    (7..=40).contains(&token.len())
+        && token.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && token.bytes().any(|byte| byte.is_ascii_digit())
+}
+
+fn is_unit(word: &str) -> bool {
+    UNITS.iter().any(|unit| *unit == word)
+}
+
+/// `number`'s digit groups (`1.5` is `1`, `5`, as the analyzer splits it),
+/// when it is an integer or a decimal.
+fn number_parts(number: &str) -> Option<Vec<&str>> {
+    let parts: Vec<&str> = number.split('.').collect();
+    (parts.len() <= 2
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())))
+    .then_some(parts)
+}
+
+/// Each number-with-unit `query` writes, read from its whitespace chunks
+/// before the analyzer splits a decimal: the analyzed words that carry it in
+/// the spelling written, and the other spelling as the analyzer would read
+/// it. `256gb` gives (`256gb`; `256 gb`), `1.5gb` gives (`5gb`; `1 5 gb`),
+/// and `1.5 GB` gives (`5`, `gb`; `1 5gb`). A form with a space matches as a
+/// phrase, so a decimal keeps its whole quantity.
+fn unit_forms(query: &str) -> Vec<(Vec<String>, String)> {
+    let chunks: Vec<String> = query
+        .split_whitespace()
+        .map(|chunk| {
+            chunk
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .collect();
+    let mut out = Vec::new();
+    for (index, chunk) in chunks.iter().enumerate() {
+        match chunk.find(|c: char| !c.is_ascii_digit() && c != '.') {
+            Some(split) => {
+                let (number, unit) = chunk.split_at(split);
+                let Some(parts) = number_parts(number) else {
+                    continue;
+                };
+                if is_unit(unit) {
+                    let last = parts[parts.len() - 1];
+                    out.push((
+                        vec![format!("{last}{unit}")],
+                        format!("{} {unit}", parts.join(" ")),
+                    ));
+                }
+            }
+            None => {
+                let Some(parts) = number_parts(chunk) else {
+                    continue;
+                };
+                let Some(unit) = chunks.get(index + 1).filter(|unit| is_unit(unit)) else {
+                    continue;
+                };
+                let last = parts[parts.len() - 1];
+                let mut joined: Vec<String> = parts[..parts.len() - 1]
+                    .iter()
+                    .map(|part| part.to_string())
+                    .collect();
+                joined.push(format!("{last}{unit}"));
+                out.push((vec![last.to_string(), unit.clone()], joined.join(" ")));
+            }
+        }
+    }
+    out
+}
+
+/// English stems for query words and the index terms that may be their forms.
+struct Stems(TextAnalyzer);
+
+impl Stems {
+    fn new() -> Self {
+        Self(
+            TextAnalyzer::builder(RawTokenizer::default())
+                .filter(Stemmer::new(Language::English))
+                .build(),
+        )
+    }
+
+    /// `word`'s Snowball English stem, less an `-able`/`-ible` ending
+    /// ([`underived`]): Snowball keeps `pinnabl` apart from `pin`.
+    fn of(&mut self, word: &str) -> String {
+        let mut stream = self.0.token_stream(word);
+        let stem = if stream.advance() {
+            stream.token().text.clone()
+        } else {
+            word.to_string()
+        };
+        underived(stem)
+    }
+}
+
+/// A stem ending in `abl` or `ibl` with at least three letters before it,
+/// without that ending and then without a doubled final consonant:
+/// `pinnabl` is `pin`, `searchabl` is `search`.
+fn underived(stem: String) -> String {
+    for ending in ["abl", "ibl"] {
+        let Some(rest) = stem.strip_suffix(ending) else {
+            continue;
+        };
+        if rest.chars().count() < 3 {
+            break;
+        }
+        let bytes = rest.as_bytes();
+        let last = bytes[bytes.len() - 1];
+        let doubled = bytes.len() >= 2
+            && last == bytes[bytes.len() - 2]
+            && last.is_ascii_alphabetic()
+            && !b"aeiou".contains(&last);
+        return if doubled {
+            rest[..rest.len() - 1].to_string()
+        } else {
+            rest.to_string()
+        };
+    }
+    stem
+}
+
+/// Each counted word's and identifier's documents in one segment, gathered
+/// once. The counted words are the corpus's distinctive ones and the counted
+/// identifiers' rarest words are rare, so each set is small; a word as common
+/// as "the" is never gathered.
 struct WordMatchers(Vec<(u32, HashSet<DocId>)>);
 
 impl WordMatchers {
@@ -4473,6 +4944,236 @@ mod tests {
                 .map(|hit| (hit.id.as_str(), hit.matched))
                 .collect::<Vec<_>>(),
             [("i", 0b011)]
+        );
+    }
+
+    /// An index of `docs` (`(key, body)`, every document an issue of project
+    /// `p`) beside 2,000 filler documents, so a word a few documents hold is
+    /// as rare as it would be live.
+    async fn ranking_fixture(docs: &[(&str, &str)]) -> (tempfile::TempDir, SearchIndex) {
+        let dir = tempfile::tempdir().unwrap();
+        let index = SearchIndex::open_or_create(dir.path().join("index")).unwrap();
+        let fixture = docs
+            .iter()
+            .enumerate()
+            .map(|(number, (key, body))| {
+                (
+                    SearchDocumentMeta {
+                        key: format!("issue:{key}"),
+                        kind: "issue".to_string(),
+                        project_id: "p".to_string(),
+                        issue: Some(number as i64 + 1),
+                        thread_id: None,
+                        job_id: None,
+                        node: None,
+                        turn: None,
+                        role: String::new(),
+                        title: String::new(),
+                        uri_base: "project".to_string(),
+                        uri_tail: format!("/{}", number + 1),
+                        authored_uri_tail: None,
+                        created_at: 1_790_000_000,
+                        parties: Vec::new(),
+                    },
+                    body.to_string(),
+                )
+            })
+            .collect();
+        index
+            .load_fixture(fixture, 2_000, "filler words of no interest to anyone")
+            .await
+            .unwrap();
+        (dir, index)
+    }
+
+    fn ranked_ids(index: &SearchIndex, query: &str) -> Vec<String> {
+        index
+            .search_in_projects(
+                query,
+                Some(SearchFilters {
+                    limit: Some(20),
+                    ..Default::default()
+                }),
+                &["p".to_string()],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.id)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_exact_identifier_outranks_documents_sharing_its_parts() {
+        let (_dir, index) = ranking_fixture(&[
+            (
+                "exact",
+                "Main test-failure: durable_suspend::tests::adoption::cancelling_a_parked_batch",
+            ),
+            (
+                "sibling-1",
+                "durable_suspend::tests::adoption::resumes_after_restart flaky timeout: \
+                 cancelling a batch that was parked",
+            ),
+            (
+                "sibling-2",
+                "durable_suspend::tests::adoption::a_loss_is_charged flaky timeout: \
+                 cancelling a batch that was parked",
+            ),
+            (
+                "sibling-3",
+                "durable_suspend::tests::adoption::held_call flaky timeout: \
+                 cancelling a batch that was parked",
+            ),
+        ])
+        .await;
+        let identity = "durable_suspend::tests::adoption::cancelling_a_parked_batch";
+        assert_eq!(
+            ranked_ids(&index, identity).first().map(String::as_str),
+            Some("exact")
+        );
+        // The siblings hold two more distinctive words; the exact name still leads.
+        let ids = ranked_ids(&index, &format!("{identity} flaky timeout"));
+        assert_eq!(ids.first().map(String::as_str), Some("exact"), "{ids:?}");
+        assert_eq!(ids.len(), 4, "{ids:?}");
+        let terms = index.query_terms(identity, false).unwrap();
+        assert_eq!(terms.phrases.len(), 1);
+        assert!(terms.phrases[0].counted, "{:?}", terms.phrases);
+        assert_eq!(terms.counted_mask() & terms.exact_mask(), 0, "words only");
+    }
+
+    #[tokio::test]
+    async fn an_issue_reference_and_a_short_sha_match_exactly() {
+        let (_dir, index) = ranking_fixture(&[
+            ("reference", "regressed after cairn/7486 landed on main"),
+            (
+                "apart",
+                "7486 tests in cairn regressed after a merge landed",
+            ),
+            // The analyzer drops a token of 40 bytes or more, so a full sha is
+            // never indexed; the shorter ones written in text are.
+            ("sha", "landed in d1a11965f0e2c3b4"),
+        ])
+        .await;
+        assert_eq!(
+            ranked_ids(&index, "cairn/7486 regressed")
+                .first()
+                .map(String::as_str),
+            Some("reference")
+        );
+        let terms = index.query_terms("d1a11965f0e2 landed", false).unwrap();
+        assert!(
+            terms.terms[0].prefix && terms.terms[0].in_corpus,
+            "{terms:?}"
+        );
+        assert_eq!(
+            ranked_ids(&index, "d1a11965f0e2 landed")
+                .first()
+                .map(String::as_str),
+            Some("sha")
+        );
+    }
+
+    #[tokio::test]
+    async fn pinnable_finds_pinned_and_pin() {
+        let (_dir, index) = ranking_fixture(&[
+            ("pinned", "terminals stay pinned beside run"),
+            ("pin", "enforced as a pin"),
+            ("pine", "a pine tree"),
+        ])
+        .await;
+        let mut ids = ranked_ids(&index, "pinnable");
+        ids.sort();
+        assert_eq!(ids, ["pin", "pinned"]);
+        let terms = index.query_terms("pinnable", false).unwrap();
+        assert_eq!(terms.terms[0].forms, ["pin", "pinned"]);
+        assert!(terms.terms[0].distinctive);
+    }
+
+    #[tokio::test]
+    async fn a_word_form_never_outranks_the_typed_spelling_within_a_tier() {
+        let (_dir, index) =
+            ranking_fixture(&[("form", "pin pin pin pin"), ("typed", "pinned once")]).await;
+        assert_eq!(ranked_ids(&index, "pinned"), ["typed", "form"]);
+    }
+
+    #[tokio::test]
+    async fn a_number_and_its_unit_match_joined_or_apart() {
+        // Only the apart spelling is indexed, beside places repeating `ultra`:
+        // `256gb` still counts, and the place holding both words leads.
+        let (_dir, index) = ranking_fixture(&[
+            ("apart", "M5 Ultra with 256 GB of unified memory"),
+            ("ultra-1", "ultra ultra ultra"),
+            ("ultra-2", "ultra ultra ultra ultra"),
+            ("ultra-3", "ultra wide ultra"),
+        ])
+        .await;
+        let terms = index.query_terms("256gb ultra", false).unwrap();
+        assert!(terms.terms[0].distinctive, "{terms:?}");
+        assert_eq!(terms.terms[0].doc_freq, 1);
+        assert_eq!(ranked_ids(&index, "256gb ultra")[0], "apart");
+        // A decimal keeps its whole quantity.
+        let terms = index.query_terms("1.5gb", false).unwrap();
+        assert_eq!(terms.terms[1].forms, ["1 5 gb"]);
+
+        // `256 GB` finds the joined spelling, holding both words.
+        let (_dir, index) =
+            ranking_fixture(&[("joined", "the 256gb machine"), ("other", "256 reasons")]).await;
+        let hits = index
+            .search_in_projects("256 GB", None, &["p".to_string()])
+            .unwrap();
+        let joined = hits.iter().find(|hit| hit.id == "joined").expect("found");
+        assert_eq!(joined.matched & 0b11, 0b11);
+    }
+
+    #[test]
+    fn identifier_rule() {
+        for (chunk, expected) in [
+            (
+                "durable_suspend::tests::x",
+                Some("durable_suspend::tests::x"),
+            ),
+            ("cairn/7486", Some("cairn/7486")),
+            (
+                "publish-executor-protocol",
+                Some("publish-executor-protocol"),
+            ),
+            ("stage:runtime", Some("stage:runtime")),
+            ("`stage:runtime`", Some("stage:runtime")),
+            ("(cairn/5399),", Some("cairn/5399")),
+            ("cairn-core's", Some("cairn-core")),
+            ("config/workflows.rs:556", Some("config/workflows.rs:556")),
+            ("I/O", None),
+            ("a/b", None),
+            ("don't", None),
+            ("pinnable", None),
+            ("main@41bdf3b4", None),
+            ("`!command.contains(\"test\")`", None),
+        ] {
+            assert_eq!(identifier(chunk), expected, "{chunk}");
+        }
+        assert!(commit_id("d1a11965"));
+        assert!(!commit_id("deadbeef"), "no digit");
+        assert!(!commit_id("123456"), "too short");
+        let forms = |query: &str| -> Vec<(Vec<String>, String)> { unit_forms(query) };
+        let pair = |carriers: &[&str], form: &str| {
+            (
+                carriers.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
+                form.to_string(),
+            )
+        };
+        assert_eq!(forms("256gb ultra"), [pair(&["256gb"], "256 gb")]);
+        assert_eq!(forms("256 GB"), [pair(&["256", "gb"], "256gb")]);
+        assert_eq!(forms("(1.5gb)"), [pair(&["5gb"], "1 5 gb")]);
+        assert_eq!(forms("1.5 GB"), [pair(&["5", "gb"], "1 5gb")]);
+        assert!(forms("256zz 1.2.3gb gb").is_empty());
+        let mut stems = Stems::new();
+        assert_eq!(stems.of("pinnable"), "pin");
+        assert_eq!(stems.of("pinned"), "pin");
+        assert_eq!(stems.of("searchable"), "search");
+        assert_eq!(
+            underived("tabl".to_string()),
+            "tabl",
+            "too short to underive"
         );
     }
 

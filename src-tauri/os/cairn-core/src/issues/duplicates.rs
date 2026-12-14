@@ -10,9 +10,14 @@
 //! and the transaction asks it again before it writes, so a refusal leaves the
 //! issue open and a race cannot record what the check refused.
 
+use std::collections::HashMap;
+
 use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::storage::TrackedConnection;
-use cairn_db::turso::params;
+use cairn_db::turso::{params, Value};
+
+/// Ids bound per `IN (...)` read in [`owners_of`].
+const OWNERS_CHUNK: usize = 500;
 
 /// Held by a duplicate closure from its first check until its resolution is
 /// recorded. Only a duplicate closure adds an edge to the duplicate graph
@@ -152,6 +157,33 @@ pub async fn of_issue_conn(conn: &TrackedConnection, issue_id: &str) -> DbResult
         duplicate_of,
         duplicates,
     })
+}
+
+/// The issue each of `issue_ids` is currently closed as a duplicate of, for
+/// those that are (a reopened duplicate is no longer one), by issue id.
+pub async fn owners_of(db: &LocalDb, issue_ids: &[String]) -> DbResult<HashMap<String, String>> {
+    let mut owners = HashMap::new();
+    for chunk in issue_ids.chunks(OWNERS_CHUNK) {
+        let placeholders = (1..=chunk.len())
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let rows = db
+            .query_all(
+                format!(
+                    "SELECT r.issue_id, r.owner_issue_id
+                       FROM issue_duplicate_resolutions r JOIN issues i ON i.id = r.issue_id
+                      WHERE r.issue_id IN ({placeholders})
+                        AND r.resolution_generation = i.resolution_generation
+                        AND i.status = 'closed'"
+                ),
+                chunk.iter().cloned().map(Value::Text).collect::<Vec<_>>(),
+                |row| Ok((row.text(0)?, row.text(1)?)),
+            )
+            .await?;
+        owners.extend(rows);
+    }
+    Ok(owners)
 }
 
 /// `(project id, status, resolution generation, address)` of an issue.

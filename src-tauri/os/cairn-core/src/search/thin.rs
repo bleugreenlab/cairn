@@ -50,9 +50,11 @@ mod tests {
                         in_corpus,
                         distinctive,
                         doc_freq: 2,
+                        forms: Vec::new(),
                     },
                 )
                 .collect(),
+            phrases: Vec::new(),
         };
         let topic = terms(&[("antigravity", true, true), ("yardstick", true, true)]);
         assert_eq!(thin(&topic, [].into_iter()), Some(ThinReason::Empty));

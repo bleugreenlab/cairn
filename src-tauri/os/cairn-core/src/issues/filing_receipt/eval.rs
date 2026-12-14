@@ -125,7 +125,9 @@ async fn live_filing_receipt_report() {
     let cases: Vec<Case> =
         serde_json::from_str(&std::fs::read_to_string(&cases_path).expect("cases"))
             .expect("cases parse");
-    let index = SearchIndex::open_or_create(&index_dir).expect("index opens");
+    // Opened as the app serves it: `open_or_create` would empty a snapshot
+    // whose schema predates a pending index upgrade.
+    let index = SearchIndex::open_for_serving(&index_dir).expect("index opens");
     let gates = grid();
     let mut out = std::fs::File::create(&out_path).expect("out file");
     // Two passes: the first warms the page cache, as a live index is warm, and
