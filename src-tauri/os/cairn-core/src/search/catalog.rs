@@ -457,6 +457,8 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "compile_facts",
             "condition_evaluations",
             "config_disables",
+            "cut_resume_ledger",
+            "cut_resume_pack_backfill",
             "delegated_packet_backfill_state",
             "delivery_receipts",
             "discord_surface",

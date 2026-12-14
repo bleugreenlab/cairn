@@ -270,8 +270,11 @@ pub(crate) const RESTART_RESUME_WINDOW_SECS: i64 = 600;
 /// says, so a refusal that recurs faster than the window cannot loop.
 pub(crate) const RESTART_RESUME_MAX_ATTEMPTS: i64 = 10;
 
-pub(crate) const RESTART_RESUME_ATTEMPT_EVENT: &str = "system:restart_resume_attempt";
-pub(crate) const RESTART_RESUME_GIVEN_UP_EVENT: &str = "system:restart_resume_given_up";
+use cairn_db::storage::cut_resume_ledger::{self, Transition, OUTAGE_HELD};
+pub(crate) use cairn_db::storage::cut_resume_ledger::{
+    ATTEMPT_EVENT as RESTART_RESUME_ATTEMPT_EVENT, GIVE_UP_EVENT as RESTART_RESUME_GIVEN_UP_EVENT,
+    RECEIPT_EVENT as RESTART_RESUME_TOLD_EVENT,
+};
 
 /// The boot entry of the restart-resume obligation (cairn/5143, cairn/9067,
 /// and tenet 822's pending-turn half): the answers a dead process owed its
@@ -323,8 +326,9 @@ pub fn resume_jobs_interrupted_by_restart(
 ///
 /// ## The ledger
 ///
-/// Every attempt writes one `system:restart_resume_attempt` event on the cut
-/// turn, carrying `{attempt, outcome, reason, bootIncarnation}` in its `raw`
+/// Recovery folds the ordered transitions in the private cut-resume ledger.
+/// Each transition and its corresponding audit event commit together. An
+/// attempt writes a `system:restart_resume_attempt` event on the cut turn, carrying `{attempt, outcome, reason, bootIncarnation}` in its `raw`
 /// (outcome `admitted`, `refused_transient`, `refused_permanent`, or `held`
 /// when the refusal armed a resume hold, which then owns the continuation and
 /// is neither retried nor given up while it stands), and an obligation ended without a successor writes one
@@ -380,6 +384,14 @@ pub fn resume_owed_restart_turns(
 ) -> RestartResumeSummary {
     if !orch.startup_readiness.is_ready() {
         return RestartResumeSummary::default();
+    }
+    let db = orch.db.local.clone();
+    if let Err(error) = crate::storage::run_db_blocking(move || async move {
+        cut_resume_ledger::hydrate_packed_history(&db)
+            .await
+            .map_err(|error| error.to_string())
+    }) {
+        log::error!("cut resume ledger could not complete packed history backfill: {error}");
     }
     let candidates = match select_owed_resumes(orch) {
         Ok(candidates) => candidates,
@@ -651,8 +663,7 @@ pub(crate) struct CutTurn {
 /// on the live database when this was written), each head is one primary-key
 /// probe of `turns`, a head that ended `watchdog_recovery` adds one
 /// primary-key probe of its lease, and only a cut or a `launch_refused` head
-/// reaches the predecessor walk and the ledger's `idx_events_turn_id` probes. With nothing owed, which is nearly
-/// always, it reads no `events` row at all.
+/// reaches the predecessor walk and the ledger's turn-index probes.
 fn select_owed_resumes(
     orch: &crate::orchestrator::Orchestrator,
 ) -> Result<Vec<OwedResume>, String> {
@@ -838,48 +849,52 @@ pub(crate) async fn resume_ledger(
     db: &crate::storage::LocalDb,
     turn_id: &str,
 ) -> Result<ResumeLedger, String> {
-    use crate::storage::RowExt as _;
-    let rows = db
-        .query_all(
-            "SELECT event_type, created_at,
-                    json_extract(data, '$.raw.attempt'),
-                    json_extract(data, '$.raw.reason'),
-                    COALESCE(json_extract(data, '$.raw.permanent'), 0),
-                    COALESCE(json_extract(data, '$.raw.outcome'), '')
-               FROM events
-              WHERE turn_id = ?1 AND event_type IN (?2, ?3)
-              ORDER BY created_at, sequence",
-            (
-                turn_id.to_string(),
-                RESTART_RESUME_ATTEMPT_EVENT,
-                RESTART_RESUME_GIVEN_UP_EVENT,
-            ),
-            |row| {
-                Ok((
-                    row.text(0)?,
-                    row.i64(1)?,
-                    row.opt_i64(2)?,
-                    row.opt_text(3)?,
-                    row.i64(4)? != 0,
-                    row.text(5)?,
-                ))
-            },
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+    resume_ledger_if_ready(db, turn_id)
+        .await?
+        .ok_or_else(|| format!("cut {turn_id} still needs packed ledger history"))
+}
+
+pub(crate) async fn resume_ledger_if_ready(
+    db: &crate::storage::LocalDb,
+    turn_id: &str,
+) -> Result<Option<ResumeLedger>, String> {
+    let rows = match cut_resume_ledger::ordered_transitions(db, turn_id).await {
+        Ok(rows) => rows,
+        Err(crate::storage::DbError::CutResumePackPending(_)) => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
     let mut ledger = ResumeLedger::default();
-    for (event_type, at, attempt, reason, permanent, outcome) in rows {
-        if event_type == RESTART_RESUME_GIVEN_UP_EVENT {
-            ledger.given_up = Some(GivenUp {
-                reason: reason.unwrap_or_default(),
-                permanent,
-                at,
-            });
-            continue;
-        }
+    let mut unreadable = None;
+    for (at, transition) in rows {
+        let (attempt, outcome, reason) = match transition {
+            Transition::Attempt {
+                ordinal,
+                outcome,
+                reason,
+            } => (ordinal, outcome, reason),
+            Transition::GiveUp {
+                reason, permanent, ..
+            } => {
+                ledger.given_up = Some(GivenUp {
+                    reason,
+                    permanent,
+                    at,
+                });
+                continue;
+            }
+            Transition::Unreadable(reason) => {
+                unreadable = Some(GivenUp {
+                    reason,
+                    permanent: true,
+                    at,
+                });
+                continue;
+            }
+            Transition::Receipt => continue,
+        };
         // An outage hold is no attempt: nothing was launched, and nothing is
         // charged against the bound for the time it stood.
-        if outcome == OUTAGE_HELD {
+        if outcome.as_deref() == Some(OUTAGE_HELD) {
             ledger.outage_held = reason;
             if let Some(from) = ledger.window_from.take() {
                 ledger.refusal_secs += (at - from).max(0);
@@ -893,7 +908,7 @@ pub(crate) async fn resume_ledger(
         ledger.attempts = ledger.attempts.max(attempt);
         ledger.first_attempt_at.get_or_insert(at);
         ledger.last_attempt_at = Some(at);
-        if outcome == "held" {
+        if outcome.as_deref() == Some("held") {
             if let Some(from) = ledger.window_from.take() {
                 ledger.refusal_secs += (at - from).max(0);
             }
@@ -904,7 +919,8 @@ pub(crate) async fn resume_ledger(
             ledger.last_refusal = reason;
         }
     }
-    Ok(ledger)
+    ledger.given_up = unreadable.or(ledger.given_up);
+    Ok(Some(ledger))
 }
 
 /// What one owed resume came to this pass.
@@ -919,11 +935,6 @@ enum Attended {
     Held,
     GivenUp,
 }
-
-/// The ledger outcome of a cut held for an outage: this machine's route is
-/// down, or the provider cannot be reached. It launches nothing and charges
-/// nothing.
-const OUTAGE_HELD: &str = "held_outage";
 
 /// Why an obligation is given up once its bound is spent, naming what was
 /// missing.
@@ -1468,9 +1479,10 @@ fn permanent_refusal(
 }
 
 fn ledger_event(
+    id: String,
     cut: &CutTurn,
     event_type: &str,
-    raw: serde_json::Value,
+    raw: Option<serde_json::Value>,
     now: i64,
 ) -> crate::transcripts::stream_store::EventInsert {
     use cairn_session::agent_process::stream::TranscriptJson as _;
@@ -1488,12 +1500,12 @@ fn ledger_event(
         is_error: false,
         thinking_ms: None,
         queued_message_id: None,
-        raw: Some(raw),
+        raw,
     }
     .observed()
     .to_event_json();
     crate::transcripts::stream_store::EventInsert {
-        id: uuid::Uuid::new_v4().to_string(),
+        id,
         run_id: cut.ledger_run_id.clone(),
         session_id: Some(cut.session_id.clone()),
         turn_id: Some(cut.id.clone()),
@@ -1514,14 +1526,119 @@ fn ledger_event(
 
 fn insert_ledger_event(
     orch: &crate::orchestrator::Orchestrator,
-    event: crate::transcripts::stream_store::EventInsert,
+    cut: &CutTurn,
+    mut transition: Transition,
+    now: i64,
 ) -> Result<(), String> {
+    // The reason crosses into durable state and may be delivered later. Use
+    // the transcript sanitizer before either representation is built.
+    let mut sanitizer = cairn_common::security::Sanitizer::exact();
+    match &mut transition {
+        Transition::Attempt { reason, .. } => sanitizer.opt_text_in_place(reason),
+        Transition::GiveUp { reason, .. } => sanitizer.text_in_place(reason),
+        Transition::Receipt | Transition::Unreadable(_) => {}
+    }
+    let (kind, raw) = match &transition {
+        Transition::Attempt {
+            ordinal: None,
+            outcome: None,
+            reason: None,
+        } => (RESTART_RESUME_ATTEMPT_EVENT, None),
+        Transition::Attempt {
+            ordinal,
+            outcome,
+            reason,
+        } => (
+            RESTART_RESUME_ATTEMPT_EVENT,
+            Some(
+                serde_json::json!({"attempt": ordinal, "outcome": outcome, "reason": reason, "bootIncarnation": orch.boot_at}),
+            ),
+        ),
+        Transition::GiveUp {
+            reason,
+            permanent,
+            reported_attempts,
+            first_attempt_at,
+        } => (
+            RESTART_RESUME_GIVEN_UP_EVENT,
+            Some(
+                serde_json::json!({"reason": reason, "permanent": permanent, "attempts": reported_attempts, "firstAttemptAt": first_attempt_at}),
+            ),
+        ),
+        Transition::Receipt => (RESTART_RESUME_TOLD_EVENT, Some(serde_json::json!({}))),
+        Transition::Unreadable(_) => unreachable!("only backfill records unreadable transitions"),
+    };
+    // A retry of the same transition writes neither half again. An outage
+    // observation is not an attempt, and can change cause at the same ordinal.
+    let key = match &transition {
+        Transition::Attempt {
+            outcome: Some(outcome),
+            ordinal,
+            reason,
+        } if outcome == OUTAGE_HELD => {
+            use sha2::{Digest, Sha256};
+            let reason = reason.as_deref().unwrap_or_default();
+            format!(
+                "outage-{now}-{}-{:x}",
+                ordinal.unwrap_or(0),
+                Sha256::digest(reason.as_bytes())
+            )
+        }
+        Transition::Attempt {
+            ordinal: Some(ordinal),
+            ..
+        } => format!("attempt-{ordinal}"),
+        Transition::Attempt { ordinal: None, .. } => "legacy-attempt".to_string(),
+        Transition::GiveUp { .. } => "give-up".to_string(),
+        Transition::Receipt => "receipt".to_string(),
+        Transition::Unreadable(_) => unreachable!("only backfill records unreadable transitions"),
+    };
+    let id = format!("cut-resume-{}-{key}", cut.id);
+    let event = ledger_event(id, cut, kind, raw, now);
     let db = orch.db.local.clone();
+    let turn = cut.id.clone();
     crate::storage::run_db_blocking(move || async move {
         db.write(|conn| {
             let event = event.clone();
+            let transition = transition.clone();
+            let turn = turn.clone();
             Box::pin(async move {
-                crate::transcripts::stream_store::insert_event_conn(conn, &event).await
+                use crate::storage::RowExt as _;
+                let mut existing = conn
+                    .query(
+                        "SELECT 1 FROM cut_resume_ledger WHERE source_event_id = ?1",
+                        (event.id.as_str(),),
+                    )
+                    .await?;
+                if existing.next().await?.is_some() {
+                    return Ok(());
+                }
+                drop(existing);
+                crate::transcripts::stream_store::insert_event_conn(conn, &event).await?;
+                let mut rows = conn
+                    .query(
+                        "SELECT sequence, rowid FROM events WHERE id = ?1",
+                        (event.id.as_str(),),
+                    )
+                    .await?;
+                let row = rows.next().await?.ok_or_else(|| {
+                    crate::storage::DbError::Row(
+                        "inserted cut-resume audit event is missing".into(),
+                    )
+                })?;
+                cut_resume_ledger::insert(
+                    conn,
+                    &cut_resume_ledger::Source {
+                        event_id: event.id,
+                        turn_id: turn,
+                        created_at: i64::from(event.created_at),
+                        timestamp: i64::from(event.timestamp),
+                        sequence: row.i64(0)?,
+                        rowid: row.i64(1)?,
+                    },
+                    &transition,
+                )
+                .await
             })
         })
         .await
@@ -1540,17 +1657,13 @@ fn record_attempt(
 ) -> Result<(), String> {
     insert_ledger_event(
         orch,
-        ledger_event(
-            cut,
-            RESTART_RESUME_ATTEMPT_EVENT,
-            serde_json::json!({
-                "attempt": attempt,
-                "outcome": outcome,
-                "reason": reason,
-                "bootIncarnation": orch.boot_at,
-            }),
-            now,
-        ),
+        cut,
+        Transition::Attempt {
+            ordinal: Some(attempt),
+            outcome: Some(outcome.to_string()),
+            reason: reason.map(str::to_string),
+        },
+        now,
     )
 }
 
@@ -1572,17 +1685,14 @@ fn give_up(
     };
     insert_ledger_event(
         orch,
-        ledger_event(
-            &owed.cut,
-            RESTART_RESUME_GIVEN_UP_EVENT,
-            serde_json::json!({
-                "reason": reason,
-                "attempts": attempts,
-                "firstAttemptAt": ledger.first_attempt_at.unwrap_or(now),
-                "permanent": permanent,
-            }),
-            now,
-        ),
+        &owed.cut,
+        Transition::GiveUp {
+            reason: reason.to_string(),
+            permanent,
+            reported_attempts: Some(attempts),
+            first_attempt_at: Some(ledger.first_attempt_at.unwrap_or(now)),
+        },
+        now,
     )?;
     log::warn!(
         "restart resume of job {} given up after {attempts} attempt(s): {reason}",
@@ -1592,8 +1702,6 @@ fn give_up(
     // as it stands then: an attempt refused after minting has moved it.
     Ok(())
 }
-
-pub(crate) const RESTART_RESUME_TOLD_EVENT: &str = "system:restart_resume_told";
 
 /// Tell the one party a give-up names, and record the delivery so no later
 /// pass repeats it. A delivery that fails records nothing, so the next pass
@@ -1614,52 +1722,42 @@ fn deliver_give_up(
         reason,
         now,
     ) {
-        insert_ledger_event(
-            orch,
-            ledger_event(cut, RESTART_RESUME_TOLD_EVENT, serde_json::json!({}), now),
-        )?;
+        insert_ledger_event(orch, cut, Transition::Receipt, now)?;
     }
     Ok(())
 }
 
-/// Re-deliver every non-permanent give-up with no recorded delivery, whose job
+type UntoldGiveUp = (String, String, String, String, Option<String>);
+
+pub(crate) async fn untold_give_ups(
+    db: &crate::storage::LocalDb,
+) -> Result<Vec<UntoldGiveUp>, String> {
+    use crate::storage::RowExt as _;
+    db.query_all(
+        "SELECT t.job_id, e.turn_id, e.reason, j.status, j.current_turn_id
+           FROM cut_resume_ledger e
+           JOIN turns t ON t.id = e.turn_id
+           JOIN jobs j ON j.id = t.job_id
+          WHERE e.kind = 'give_up'
+            AND NOT EXISTS (SELECT 1 FROM cut_resume_pack_backfill p WHERE p.turn_id = e.turn_id)
+            AND (e.permanent = 0 OR (j.parent_job_id IS NOT NULL AND e.reported_attempts > 0))
+            AND NOT EXISTS (SELECT 1 FROM cut_resume_ledger closed
+                             WHERE closed.turn_id = e.turn_id AND closed.kind IN ('receipt', 'unreadable'))",
+        (),
+        |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?, row.text(3)?, row.opt_text(4)?)),
+    ).await.map_err(|error| error.to_string())
+}
+
+/// Re-deliver every eligible give-up with no recorded delivery, whose job
 /// still stands on its cut turn. Nothing ages out: an undelivered notice
-/// stays owed until its party is told or the job moves on. The read seeks
-/// `idx_events_type_run` on the give-up event type, a few rows per restart. A give-up whose job has moved on
+/// stays owed until its party is told or the job moves on. A give-up whose job has moved on
 /// (a message resumed it, it resolved) owes nothing, and is marked told so it
 /// is not read again.
 fn deliver_untold_give_ups(orch: &crate::orchestrator::Orchestrator, now: i64) {
     use crate::storage::RowExt as _;
     let db = orch.db.local.clone();
     let untold = crate::storage::run_db_blocking(move || async move {
-        let rows = db
-            .query_all(
-                "SELECT t.job_id, e.turn_id, COALESCE(json_extract(e.data, '$.raw.reason'), ''),
-                        j.status, j.current_turn_id
-                   FROM events e
-                   JOIN turns t ON t.id = e.turn_id
-                   JOIN jobs j ON j.id = t.job_id
-                  WHERE e.event_type = ?1
-                    AND (COALESCE(json_extract(e.data, '$.raw.permanent'), 0) = 0
-                         -- A task's spawner is blocked on it whatever refused
-                         -- it. A rollout record (no attempt) tells nobody.
-                         OR (j.parent_job_id IS NOT NULL
-                             AND COALESCE(json_extract(e.data, '$.raw.attempts'), 0) > 0))
-                    AND NOT EXISTS (SELECT 1 FROM events told
-                                     WHERE told.turn_id = e.turn_id AND told.event_type = ?2)",
-                (RESTART_RESUME_GIVEN_UP_EVENT, RESTART_RESUME_TOLD_EVENT),
-                |row| {
-                    Ok((
-                        row.text(0)?,
-                        row.text(1)?,
-                        row.text(2)?,
-                        row.text(3)?,
-                        row.opt_text(4)?,
-                    ))
-                },
-            )
-            .await
-            .map_err(|error| error.to_string())?;
+        let rows = untold_give_ups(&db).await?;
         let mut owed = Vec::new();
         for (job_id, turn_id, reason, status, head) in rows {
             let standing = match head.as_deref() {
@@ -1700,10 +1798,7 @@ fn deliver_untold_give_ups(orch: &crate::orchestrator::Orchestrator, now: i64) {
         let outcome = if standing {
             deliver_give_up(orch, &job_id, &head, &cut, &reason, now)
         } else {
-            insert_ledger_event(
-                orch,
-                ledger_event(&cut, RESTART_RESUME_TOLD_EVENT, serde_json::json!({}), now),
-            )
+            insert_ledger_event(orch, &cut, Transition::Receipt, now)
         };
         if let Err(error) = outcome {
             log::warn!(

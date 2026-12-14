@@ -107,6 +107,7 @@ address given.
 | Attachments and images | `cairn://p/P/N/images/K` | Later: file names alone are thin; captions or OCR need a design. |
 | Resource notices | the resource they annotate | Later: a small kind for authored standing notices. |
 | Tenet evidence | the quoted source documents | Never: evidence quotes documents that are indexed themselves. |
+| Cut-resume ledger and pending pack mappings | The cut turn and its transcript audit events | Never: recovery state is not indexed as a second copy of transcript evidence. |
 | Check bookkeeping | `cairn://p/P/check-observations/N` | Never: audit findings, caches, rosters and lanes are regenerated per observation. |
 | Notifications | the ask, question or failure each points at, for the operator or (a child thread's own) for its parent | Never: machine pointers. |
 | Fact log and route firings | `cairn://p/P/events/ID` | Never: one machine record per state change of things that are indexed. |

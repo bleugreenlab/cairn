@@ -41,6 +41,7 @@ pub mod authority;
 pub mod backups;
 pub mod content_store;
 pub mod criteria;
+pub mod cut_resume_ledger;
 pub mod events;
 pub mod history_pack;
 pub mod host_network;

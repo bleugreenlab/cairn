@@ -143,10 +143,28 @@ async fn give_up(db: &LocalDb, turn: &str, job: &str, session: &str, permanent: 
     )
     .await
     .unwrap();
+    // Recovery folds the ledger row; the event above is its audit half.
+    db.execute(
+        "INSERT INTO cut_resume_ledger
+            (source_event_id, turn_id, created_at, timestamp, sequence, source_rowid,
+             kind, reason, permanent, reported_attempts)
+         SELECT id, turn_id, created_at, timestamp, sequence, rowid,
+                'give_up', json_extract(data, '$.raw.reason'), ?2, 3
+           FROM events WHERE id = 'given-up-' || ?1",
+        (turn.to_string(), i64::from(permanent)),
+    )
+    .await
+    .unwrap();
 }
 
 /// Take back the give-up on `turn`: the resume is still owed.
 async fn ungive_up(db: &LocalDb, turn: &str) {
+    db.execute(
+        "DELETE FROM cut_resume_ledger WHERE turn_id = ?1 AND kind = 'give_up'",
+        (turn.to_string(),),
+    )
+    .await
+    .unwrap();
     db.execute(
         "DELETE FROM events WHERE turn_id = ?1 AND event_type = 'system:restart_resume_given_up'",
         (turn.to_string(),),
@@ -443,7 +461,25 @@ async fn two_nodes_on_one_issue_are_told_once_each_and_never_flap() {
     )
     .await;
 
-    assert_eq!(sweep(&db).await.len(), 2);
+    db.execute(
+        "INSERT INTO cut_resume_pack_backfill(turn_id, run_id)
+         VALUES ('turn-a', 'ledger-run-child-job')",
+        (),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sweep(&db).await.len(), 1, "the other child is not gated");
+    db.execute(
+        "DELETE FROM cut_resume_pack_backfill WHERE turn_id = 'turn-a'",
+        (),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sweep(&db).await.len(),
+        1,
+        "the hydrated child can now be told"
+    );
     assert_eq!(pushes(&db).await.len(), 2);
     for _ in 0..3 {
         assert!(sweep(&db).await.is_empty(), "the sweep must not flap");

@@ -226,6 +226,8 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     keep("address_counters", SKELETON),
     keep("sessions", SKELETON),
     keep("turns", SKELETON),
+    owned("cut_resume_ledger", "turns"),
+    owned("cut_resume_pack_backfill", "turns"),
     keep("threads", SKELETON),
     keep("camps", SKELETON),
     keep("merge_requests", SKELETON),

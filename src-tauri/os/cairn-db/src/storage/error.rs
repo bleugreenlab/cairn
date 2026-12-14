@@ -23,6 +23,9 @@ pub enum DbError {
     #[error("database migration failed: {0}")]
     Migration(String),
 
+    #[error("cut {0} still needs packed ledger history")]
+    CutResumePackPending(String),
+
     #[error("database search failed: {0}")]
     Search(String),
 

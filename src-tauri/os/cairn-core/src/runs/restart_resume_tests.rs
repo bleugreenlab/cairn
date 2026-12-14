@@ -3341,7 +3341,13 @@ async fn corrected_rollout_marker_leaves_only_the_eligible_head_owed() {
                  SELECT 'turn-fresh' AS id, 'system:restart_resume_rollout_corrected' AS label
                  UNION ALL SELECT 'turn-succeeded', 'system:restart_resume_rollout_corrected'
                  UNION ALL SELECT 'turn-legacy', 'system:restart_resume_given_up'
-               ) m ON t.id = m.id;"#,
+               ) m ON t.id = m.id;
+           INSERT INTO cut_resume_ledger
+              (source_event_id, turn_id, created_at, timestamp, sequence, source_rowid,
+               kind, reason, permanent, reported_attempts)
+            SELECT id, turn_id, created_at, timestamp, sequence, rowid,
+                   'give_up', 'cut before the restart-resume ledger existed', 1, 0
+              FROM events WHERE id = 'restart-resume-legacy-turn-legacy';"#,
     )
     .await
     .unwrap();
@@ -3999,9 +4005,10 @@ async fn a_give_up_whose_notice_was_lost_is_delivered_by_a_later_pass() {
     assert_eq!(db.query_opt_i64(open, ()).await.unwrap(), Some(1));
     assert_eq!(db.query_opt_i64(told, ()).await.unwrap(), Some(1));
 
-    // The host died between the give-up and its delivery.
+    // The host died before delivery and its atomic receipt/audit write.
     db.execute_script(
-        "DELETE FROM events WHERE turn_id = 'turn-jtop' AND event_type = 'system:restart_resume_told';
+        "DELETE FROM cut_resume_ledger WHERE turn_id = 'turn-jtop' AND kind = 'receipt';
+         DELETE FROM events WHERE turn_id = 'turn-jtop' AND event_type = 'system:restart_resume_told';
          DELETE FROM operator_notifications WHERE job_id = 'jtop';",
     )
     .await
@@ -4517,4 +4524,245 @@ async fn an_archived_result_stored_before_a_restart_is_not_answered_again() {
         prompt.contains("has since been archived"),
         "the continuation is told the result exists without a new one: {prompt}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archival_preserves_cut_resume_state_and_delivery_candidates() {
+    use cairn_db::storage::cut_resume_ledger::{Transition, OUTAGE_HELD};
+
+    let (orch, db, _prompts, _backend) = host("archived-cut-ledger").await;
+    for (number, job) in ["standing", "rollout", "task", "delivered", "legacy"]
+        .into_iter()
+        .enumerate()
+    {
+        seed_shutdown_cut(&db, job, number as i64 + 1, true).await;
+    }
+    db.execute(
+        "UPDATE jobs SET parent_job_id = 'standing', uri_segment = id WHERE id IN ('rollout', 'task')",
+        (),
+    )
+    .await
+    .unwrap();
+    let first = 100;
+    let rows = [
+        (
+            "standing",
+            Transition::Attempt {
+                ordinal: Some(1),
+                outcome: Some("refused_transient".into()),
+                reason: Some("placement".into()),
+            },
+            first,
+        ),
+        (
+            "standing",
+            Transition::Attempt {
+                ordinal: Some(2),
+                outcome: Some("held".into()),
+                reason: Some("supply".into()),
+            },
+            first + 10,
+        ),
+        (
+            "standing",
+            Transition::Attempt {
+                ordinal: Some(3),
+                outcome: Some("refused_transient".into()),
+                reason: Some("placement".into()),
+            },
+            first + 40,
+        ),
+        (
+            "standing",
+            Transition::Attempt {
+                ordinal: None,
+                outcome: Some(OUTAGE_HELD.into()),
+                reason: Some("offline".into()),
+            },
+            first + 55,
+        ),
+        (
+            "standing",
+            Transition::GiveUp {
+                reason: "bound spent".into(),
+                permanent: false,
+                reported_attempts: Some(3),
+                first_attempt_at: Some(first),
+            },
+            first + 60,
+        ),
+        (
+            "rollout",
+            Transition::GiveUp {
+                reason: "rollout".into(),
+                permanent: true,
+                reported_attempts: Some(0),
+                first_attempt_at: None,
+            },
+            first,
+        ),
+        (
+            "task",
+            Transition::Attempt {
+                ordinal: Some(1),
+                outcome: Some("refused_permanent".into()),
+                reason: Some("closed".into()),
+            },
+            first,
+        ),
+        (
+            "task",
+            Transition::GiveUp {
+                reason: "closed".into(),
+                permanent: true,
+                reported_attempts: Some(1),
+                first_attempt_at: Some(first),
+            },
+            first + 1,
+        ),
+        (
+            "delivered",
+            Transition::GiveUp {
+                reason: "bound spent".into(),
+                permanent: false,
+                reported_attempts: Some(1),
+                first_attempt_at: Some(first),
+            },
+            first,
+        ),
+        ("delivered", Transition::Receipt, first + 1),
+        (
+            "legacy",
+            Transition::Attempt {
+                ordinal: None,
+                outcome: None,
+                reason: None,
+            },
+            first,
+        ),
+    ];
+    for (job, transition, at) in rows {
+        let cut = super::cut_turn(&db, job, &format!("turn-{job}"))
+            .await
+            .unwrap()
+            .unwrap();
+        let orch = orch.clone();
+        tokio::task::spawn_blocking(move || {
+            super::insert_ledger_event(&orch, &cut, transition, at)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    }
+    let receipt = super::cut_turn(&db, "delivered", "turn-delivered")
+        .await
+        .unwrap()
+        .unwrap();
+    let writer = orch.clone();
+    tokio::task::spawn_blocking(move || {
+        super::insert_ledger_event(&writer, &receipt, Transition::Receipt, first + 10)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(db.query_one(
+        "SELECT COUNT(*) FROM events WHERE turn_id = 'turn-delivered' AND event_type = 'system:restart_resume_told'",
+        (), |row| crate::storage::RowExt::i64(row, 0),
+    ).await.unwrap(), 1, "a re-recorded receipt is the same transition");
+    let standing = super::resume_ledger(&db, "turn-standing").await.unwrap();
+    assert_eq!(standing.attempts, 3);
+    assert_eq!(standing.refusal_secs, 25);
+    assert_eq!(standing.window_from, None);
+    assert_eq!(standing.first_attempt_at, Some(first));
+    assert_eq!(standing.last_attempt_at, Some(first + 40));
+    assert_eq!(standing.last_refusal.as_deref(), Some("placement"));
+    assert_eq!(standing.outage_held.as_deref(), Some("offline"));
+
+    let candidates = |mut rows: Vec<super::UntoldGiveUp>| {
+        rows.sort();
+        rows
+    };
+    let before = candidates(super::untold_give_ups(&db).await.unwrap());
+    assert_eq!(
+        before.iter().map(|row| row.0.as_str()).collect::<Vec<_>>(),
+        ["standing", "task"]
+    );
+
+    for job in ["standing", "rollout", "task", "delivered", "legacy"] {
+        let turn = format!("turn-{job}");
+        let before = super::resume_ledger(&db, &turn).await.unwrap();
+        assert_eq!(before.legacy_attempt, job == "legacy");
+        let archived = crate::archival::archive_execution(
+            &db,
+            crate::archival::ArchiveTarget {
+                execution_id: format!("exec-{job}"),
+                ranges: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        assert!(archived.zstd > 0, "{turn} must exercise archive rewrite");
+        let remaining_full = db.query_one(
+            "SELECT COUNT(*) FROM events WHERE turn_id = ?1 AND event_type GLOB 'system:restart_resume_*'
+               AND (storage_mode != 'zstd' OR data_blob IS NULL)",
+            (turn.clone(),),
+            |row| crate::storage::RowExt::i64(row, 0),
+        ).await.unwrap();
+        assert_eq!(remaining_full, 0, "{turn} has unarchived audit rows");
+        assert_eq!(
+            before,
+            super::resume_ledger(&db, &turn).await.unwrap(),
+            "{turn}"
+        );
+    }
+    assert_eq!(
+        before,
+        candidates(super::untold_give_ups(&db).await.unwrap())
+    );
+
+    db.execute(
+        "INSERT INTO cut_resume_ledger
+          (source_event_id, turn_id, created_at, timestamp, sequence, source_rowid, kind, reason)
+         VALUES ('unreadable-fixture', 'turn-standing', 99, 99, 0, 0, 'unreadable', 'invalid envelope')",
+        (),
+    )
+    .await
+    .unwrap();
+    let closed = super::resume_ledger(&db, "turn-standing")
+        .await
+        .unwrap()
+        .given_up
+        .unwrap();
+    assert!(closed.permanent);
+    assert_eq!(closed.reason, "invalid envelope");
+    assert_eq!(
+        candidates(super::untold_give_ups(&db).await.unwrap()),
+        before
+            .into_iter()
+            .filter(|row| row.0 == "task")
+            .collect::<Vec<_>>()
+    );
+
+    db.execute_batch(
+        "CREATE TRIGGER reject_resume_state BEFORE INSERT ON cut_resume_ledger
+           BEGIN SELECT RAISE(ABORT, 'reject test transition'); END;",
+    )
+    .await
+    .unwrap();
+    let cut = super::cut_turn(&db, "legacy", "turn-legacy")
+        .await
+        .unwrap()
+        .unwrap();
+    let failed = tokio::task::spawn_blocking(move || {
+        super::insert_ledger_event(&orch, &cut, Transition::Receipt, first + 5)
+    })
+    .await
+    .unwrap();
+    assert!(failed.is_err());
+    assert_eq!(db.query_one(
+        "SELECT (SELECT COUNT(*) FROM events WHERE turn_id = 'turn-legacy' AND event_type = 'system:restart_resume_told')
+              + (SELECT COUNT(*) FROM cut_resume_ledger WHERE turn_id = 'turn-legacy' AND kind = 'receipt')",
+        (),
+        |row| crate::storage::RowExt::i64(row, 0),
+    ).await.unwrap(), 0);
 }

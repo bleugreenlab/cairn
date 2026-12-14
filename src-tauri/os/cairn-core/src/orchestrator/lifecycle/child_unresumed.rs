@@ -30,7 +30,7 @@
 //!
 //! The fact stands while the child's latest work turn, not counting refused
 //! launches, is still the cut one, and that turn carries a
-//! non-permanent `system:restart_resume_given_up` event. Both are rows, so the
+//! non-permanent give-up in the cut-resume ledger. Both are rows, so the
 //! fact holds across any number of boots, needs nothing in memory to say the
 //! resume has had its chance, and is retired on its own by a later turn.
 //!
@@ -501,10 +501,15 @@ async fn evaluate(
     if !episode.cut {
         return Ok(None);
     }
-    let given_up = crate::runs::queries::resume_ledger(db, &episode.turn_id)
-        .await?
-        .given_up
-        .filter(|given_up| !given_up.permanent);
+    let Some(ledger) = crate::runs::queries::resume_ledger_if_ready(db, &episode.turn_id).await?
+    else {
+        log::debug!(
+            "child notice deferred for cut {} pending packed ledger history",
+            episode.turn_id
+        );
+        return Ok(None);
+    };
+    let given_up = ledger.given_up.filter(|given_up| !given_up.permanent);
     let resume_hold = crate::orchestrator::wakes::active_supply_hold(db, &candidate.job_id)
         .await?
         .filter(|hold| hold.kind == crate::orchestrator::wakes::HoldKind::Resume)

@@ -869,6 +869,9 @@ impl MigrationRunner {
             Box::pin(async move {
                 conn.execute_batch(sql).await?;
                 refuse_duplicated_drops(conn, sql).await?;
+                if name == "cut_resume_ledger" {
+                    super::cut_resume_ledger::backfill(conn).await?;
+                }
                 conn.execute(
                     "INSERT INTO cairn_schema_migrations(version, name, applied_at)
                      VALUES (?1, ?2, unixepoch())",

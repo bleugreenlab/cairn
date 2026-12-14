@@ -82,6 +82,7 @@ pub(super) enum OwnerSet {
     Threads,
     Jobs,
     Runs,
+    Turns,
     Sessions,
     Prompts,
     PermissionRequests,
@@ -93,6 +94,7 @@ impl OwnerSet {
             OwnerSet::Threads => "threads",
             OwnerSet::Jobs => "jobs",
             OwnerSet::Runs => "runs",
+            OwnerSet::Turns => "turns",
             OwnerSet::Sessions => "sessions",
             OwnerSet::Prompts => "prompts",
             OwnerSet::PermissionRequests => "permission_requests",
@@ -274,6 +276,8 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     owned("codex_watchdog_lifecycle", &[owner(OwnerSet::Runs, "run_id IN {ids}"), owner(OwnerSet::Runs, "successor_run_id IN {ids}")]),
     owned("watchdog_give_up_notices", &[owner(OwnerSet::Runs, "run_id IN {ids}")]),
     spec("turns", concat!("run_id IN (", project_runs!(), ") OR job_id IN (SELECT id FROM jobs WHERE ", project_jobs_where!(), ")")),
+    owned("cut_resume_ledger", &[owner(OwnerSet::Turns, "turn_id IN {ids}")]),
+    owned("cut_resume_pack_backfill", &[owner(OwnerSet::Turns, "turn_id IN {ids}"), owner(OwnerSet::Runs, "run_id IN {ids}")]),
     // Owed resolution cleanups travel with what they are owed for: an issue
     // entry with its issue, a calls entry with its turn.
     spec("resolution_cleanups", concat!("(kind = 'issue' AND subject_id IN (SELECT id FROM issues WHERE project_id = ?1)) OR (kind = 'calls' AND subject_id IN (SELECT id FROM turns WHERE run_id IN (", project_runs!(), ") OR job_id IN (SELECT id FROM jobs WHERE ", project_jobs_where!(), ")))")),

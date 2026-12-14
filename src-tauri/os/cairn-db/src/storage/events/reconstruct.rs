@@ -942,13 +942,16 @@ fn reconstruct_zstd(event: &mut Event) -> Reconstruction {
     match decompress(codec, blob) {
         Ok(bytes) => match String::from_utf8(bytes) {
             Ok(text) => {
-                if event.event_type == "system:restart_resume_rollout_corrected" {
+                if event.event_type == "system:restart_resume_rollout_corrected"
+                    || event.event_type
+                        == crate::storage::cut_resume_ledger::INVALIDATED_RECEIPT_EVENT
+                {
                     // The archive predates the relabeling. Restore its historical
-                    // reason without reviving the give-up label. Do not
+                    // payload without reviving the old ledger label. Do not
                     // normalize other archives: some bodies carry content
                     // without an eventType, and zstd restores them verbatim.
                     let Ok(Value::Object(mut envelope)) = serde_json::from_str(&text) else {
-                        log::warn!("corrected rollout event {} has no JSON envelope", event.id);
+                        log::warn!("relabeled ledger event {} has no JSON envelope", event.id);
                         return Reconstruction::Undecodable;
                     };
                     envelope.insert("eventType".into(), Value::String(event.event_type.clone()));

@@ -878,6 +878,7 @@ async fn the_scope_migration_keeps_a_populated_catalog() {
                 "history_tier_scopes",
                 "history_tier_reconstruction",
                 "history_eviction",
+                "cut_resume_ledger",
             ]
             .contains(&migration.name())
         })

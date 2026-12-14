@@ -67,6 +67,8 @@ const COPY: &[&str] = &[
     "cas_cache",
     "comments",
     "config_disables",
+    "cut_resume_ledger",
+    "cut_resume_pack_backfill",
     "delegated_packet_backfill_state",
     "delegated_packets",
     "doc_references",

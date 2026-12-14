@@ -606,6 +606,11 @@ mod restart_park {
                           'system:restart_resume_given_up',
                           '{{\"eventType\":\"system:restart_resume_given_up\",\"raw\":{{\"reason\":\"no executor could place it\",\"attempts\":10,\"permanent\":false}}}}',
                           5);
+                 INSERT INTO cut_resume_ledger(source_event_id,turn_id,created_at,timestamp,sequence,
+                                               source_rowid,kind,reason,permanent,reported_attempts)
+                   SELECT id,turn_id,created_at,timestamp,sequence,rowid,'give_up',
+                          'no executor could place it',0,10
+                     FROM events WHERE id = 'given-up-cut';
                  INSERT INTO task_parks(id,job_id,turn_id,parked_at,cause,reason)
                    VALUES('park-cut','{child}','turn-cut',5,'restart_resume_given_up',
                           'no executor could place it');"

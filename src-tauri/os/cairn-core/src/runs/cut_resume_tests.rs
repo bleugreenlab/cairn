@@ -31,6 +31,18 @@ async fn attempt(
     )
     .await
     .unwrap();
+    // Recovery folds the ledger row; the event above is its audit half.
+    db.execute(
+        "INSERT INTO cut_resume_ledger
+            (source_event_id, turn_id, created_at, timestamp, sequence, source_rowid,
+             kind, attempt, outcome, reason)
+         SELECT id, turn_id, created_at, timestamp, sequence, rowid,
+                'attempt', ?2, ?3, json_extract(data, '$.raw.reason')
+           FROM events WHERE id = ?1 || '-' || ?2 || '-' || ?3",
+        params![turn, n, outcome],
+    )
+    .await
+    .unwrap();
 }
 
 /// Job `job` on issue `number`, resting Pending on a crash whose provider
