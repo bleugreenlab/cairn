@@ -601,8 +601,9 @@ async fn a_branch_is_selected_by_what_it_changed_since_main() {
 }
 
 /// Every process the preview service spawns gets a policy from the function
-/// the executor applies at spawn, and the two that serve nothing (the runner
-/// build and the dependency install) reach no loopback port.
+/// the executor applies at spawn, names its own temp, which that policy
+/// writes, and carries no `TMPDIR` of its own; the two that serve nothing
+/// (the runner build and the dependency install) reach no loopback port.
 #[cfg(unix)]
 #[test]
 fn every_preview_step_is_confinable_and_the_portless_ones_reach_no_port() {
@@ -614,14 +615,30 @@ fn every_preview_step_is_confinable_and_the_portless_ones_reach_no_port() {
     let home = previews.join("homes/p1");
     let target = build::branch_target(&previews, "agent/cairn-8810-builder-0");
     let confine = |step: &str, sandbox: &PreviewSandbox| {
-        preview_confinement(Some(sandbox), &cell, build_root, &[])
-            .unwrap_or_else(|error| panic!("the {step} was refused: {error}"))
+        assert_eq!(
+            sandbox.temp.as_deref(),
+            Some(tmp.to_str().unwrap()),
+            "the {step} names its temp"
+        );
+        let spawn = preview_confinement(Some(sandbox), &cell, build_root, &[])
+            .unwrap_or_else(|error| panic!("the {step} was refused: {error}"));
+        assert_eq!(spawn.temp, tmp, "{step}");
+        assert!(
+            spawn
+                .confinement
+                .policy()
+                .expect("a preview step is fenced")
+                .writable_paths()
+                .contains(&tmp),
+            "the {step} cannot write its temp"
+        );
+        spawn.confinement
     };
     for (step, sandbox) in [
-        ("runner build", runner_build_sandbox(&target)),
+        ("runner build", runner_build_sandbox(&target, &tmp)),
         (
             "dependency install",
-            dependency_install_sandbox(&previews.join("bun-cache")),
+            dependency_install_sandbox(&previews.join("bun-cache"), &tmp),
         ),
     ] {
         let confinement = confine(step, &sandbox);
@@ -646,6 +663,10 @@ fn every_preview_step_is_confinable_and_the_portless_ones_reach_no_port() {
         ),
     ] {
         confine(step, spec.preview.as_ref().expect("a preview process"));
+        assert!(
+            !spec.env.iter().any(|(name, _)| name == "TMPDIR"),
+            "the {step} sets a TMPDIR the executor would overwrite"
+        );
     }
 }
 
@@ -659,7 +680,8 @@ fn the_runner_build_fetches_crates_with_network_then_builds_with_none() {
     let cell = build_root.join("build-slots/cairn/slot-1");
     let target = build::branch_target(&previews, "agent/cairn-8835-builder-0");
     let repo = Path::new("/Users/op/projects/cairn");
-    let [fetch, compile] = runner_build_steps(repo, &target);
+    let tmp = previews.join("tmp/p1");
+    let [fetch, compile] = runner_build_steps(repo, &target, &tmp);
 
     assert!(fetch
         .script
@@ -680,10 +702,19 @@ fn the_runner_build_fetches_crates_with_network_then_builds_with_none() {
 
     assert!(compile.script.starts_with("cargo build "));
     assert_eq!(compile.sandbox_mode, ProcessSandboxMode::Preview);
-    let confinement = preview_confinement(compile.preview.as_ref(), &cell, build_root, &[])
+    assert_eq!(
+        compile
+            .preview
+            .as_ref()
+            .and_then(|preview| preview.temp.as_deref()),
+        tmp.to_str(),
+        "the confined build names its own temp, where clang makes its files"
+    );
+    assert!(!compile.env.iter().any(|(name, _)| name == "TMPDIR"));
+    let spawn = preview_confinement(compile.preview.as_ref(), &cell, build_root, &[])
         .expect("the runner build is confinable");
     assert_eq!(
-        confinement.policy().expect("fenced").reach.network,
+        spawn.confinement.policy().expect("fenced").reach.network,
         cairn_sandbox::NetworkScope::Loopback { ports: Vec::new() },
     );
 }

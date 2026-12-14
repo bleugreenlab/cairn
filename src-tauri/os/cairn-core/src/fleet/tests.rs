@@ -15035,6 +15035,7 @@ async fn a_preview_batch_reaches_the_colocated_machine_without_the_build_service
                 writable: vec![target.clone()],
                 readable: Vec::new(),
                 ports: Vec::new(),
+                temp: None,
             }),
         );
         let request = colocated_request("preview");

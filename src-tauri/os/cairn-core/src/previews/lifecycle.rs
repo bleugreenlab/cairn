@@ -1296,13 +1296,15 @@ pub fn spawn_idle_sweep(orch: Orchestrator) {
 // ---------------------------------------------------------------------------
 
 /// The one placement gate for preview work: the colocated executor, and only
-/// when it speaks the protocol preview work needs. Returns its executor id.
+/// when it speaks the protocol preview work needs, the newest of which is a
+/// preview process's own temp ([`PeerFeature::PreviewTemp`]). Returns its
+/// executor id.
 fn preview_peer(orch: &Orchestrator) -> Result<String, Failure> {
     match orch.fleet.colocated_executor_protocol() {
         None => Err(cairn_failure(
             "the colocated executor is not connected, and branch previews run only there",
         )),
-        Some((id, protocol)) if protocol.supports(PeerFeature::BranchPreviewResidency) => Ok(id),
+        Some((id, protocol)) if protocol.supports(PeerFeature::PreviewTemp) => Ok(id),
         Some(_) => Err(cairn_failure(
             "the colocated executor speaks an older protocol than branch previews need; it updates with the runner",
         )),
@@ -1605,6 +1607,10 @@ async fn launch(orch: &Orchestrator, id: &str) -> Result<(), Failure> {
     })
     .await;
 
+    // Every confined process of this preview uses it as `$TMPDIR`.
+    let tmp = root.join("tmp").join(id);
+    std::fs::create_dir_all(&tmp)
+        .map_err(|error| cairn_failure(format!("creating {}: {error}", tmp.display())))?;
     let install_started = Instant::now();
     install_dependencies(
         orch,
@@ -1614,15 +1620,13 @@ async fn launch(orch: &Orchestrator, id: &str) -> Result<(), Failure> {
         &fence,
         &cell,
         &root,
+        &tmp,
         id,
     )
     .await?;
     let install_ms = install_started.elapsed().as_millis() as u64;
     update_live(id, |live| live.timings.install_ms = Some(install_ms)).await;
 
-    let tmp = root.join("tmp").join(id);
-    std::fs::create_dir_all(&tmp)
-        .map_err(|error| cairn_failure(format!("creating {}: {error}", tmp.display())))?;
     let runner_started = Instant::now();
     let (runner_port, token, runner_commit) = match kind {
         RunnerKind::Shared => {
@@ -1992,12 +1996,12 @@ fn vite_spec(
             (LABEL_ENV.into(), label.to_string()),
             ("VITE_CAIRN_PREVIEW_SEEDED_AT".into(), seeded_at),
             ("BROWSER".into(), "none".into()),
-            ("TMPDIR".into(), tmp.to_string_lossy().into_owned()),
         ],
         PreviewSandbox {
-            writable: vec![tmp.to_string_lossy().into_owned()],
+            writable: Vec::new(),
             readable: Vec::new(),
             ports: vec![vite_port, runner_port],
+            temp: Some(tmp.to_string_lossy().into_owned()),
         },
     )
 }
@@ -2030,17 +2034,12 @@ fn runner_spec(
     preview_spec(
         binary.to_string_lossy().into_owned(),
         args,
-        vec![
-            ("CAIRN_HOME".into(), home.to_string_lossy().into_owned()),
-            ("TMPDIR".into(), tmp.to_string_lossy().into_owned()),
-        ],
+        vec![("CAIRN_HOME".into(), home.to_string_lossy().into_owned())],
         PreviewSandbox {
-            writable: vec![
-                home.to_string_lossy().into_owned(),
-                tmp.to_string_lossy().into_owned(),
-            ],
+            writable: vec![home.to_string_lossy().into_owned()],
             readable: vec![target],
             ports: vec![port],
+            temp: Some(tmp.to_string_lossy().into_owned()),
         },
     )
 }
@@ -2118,6 +2117,10 @@ async fn shared_runner(
         stop_shared(orch, stale).await;
     }
 
+    let holder_id = shared_holder_id(context.project_id);
+    let tmp = context.root.join("tmp").join(&holder_id);
+    std::fs::create_dir_all(&tmp)
+        .map_err(|error| cairn_failure(format!("creating {}: {error}", tmp.display())))?;
     if !binary.is_file() {
         let built = build_runner(
             orch,
@@ -2129,6 +2132,7 @@ async fn shared_runner(
                 bound: None,
                 target: &target,
                 root: context.root,
+                tmp: &tmp,
                 branch_build: false,
             },
         )
@@ -2141,7 +2145,6 @@ async fn shared_runner(
     }
     let _ = build::touch_target(&target);
 
-    let holder_id = shared_holder_id(context.project_id);
     let (fence, checkout) = acquire_residency(
         orch,
         holder_for(&holder_id),
@@ -2176,9 +2179,6 @@ async fn shared_runner(
             port_answers,
         )
         .ok_or_else(|| cairn_failure("no free preview port"))?;
-        let tmp = context.root.join("tmp").join(&holder_id);
-        std::fs::create_dir_all(&tmp)
-            .map_err(|error| cairn_failure(format!("creating {}: {error}", tmp.display())))?;
         let log: LogTail = Arc::new(StdMutex::new(VecDeque::new()));
         let exits: Exits = Arc::new(StdMutex::new(Vec::new()));
         let events = watch_processes(orch, &fence, log.clone(), exits.clone());
@@ -2365,6 +2365,7 @@ async fn branch_runner(
             bound: Some(fence),
             target: &target,
             root,
+            tmp,
             branch_build: true,
         },
     )
@@ -2413,6 +2414,9 @@ struct BuildContext<'a> {
     bound: Option<&'a ResidencyFence>,
     target: &'a Path,
     root: &'a Path,
+    /// The confined build's `$TMPDIR`: the preview's own, or the shared
+    /// runner's.
+    tmp: &'a Path,
     branch_build: bool,
 }
 
@@ -2460,7 +2464,7 @@ impl BuildContext<'_> {
 /// name a credential provider or a toolchain binary, are never read while the
 /// network is open. Both steps use the executor's own `CARGO_HOME`, so the
 /// registry the fetch fills is the one the confined build reads.
-fn runner_build_steps(repo: &Path, target: &Path) -> [BuildStep; 2] {
+fn runner_build_steps(repo: &Path, target: &Path, tmp: &Path) -> [BuildStep; 2] {
     [
         BuildStep {
             header: "preview crate fetch",
@@ -2481,7 +2485,7 @@ fn runner_build_steps(repo: &Path, target: &Path) -> [BuildStep; 2] {
                 target.to_string_lossy().into_owned(),
             )],
             sandbox_mode: ProcessSandboxMode::Preview,
-            preview: Some(runner_build_sandbox(target)),
+            preview: Some(runner_build_sandbox(target, tmp)),
             timeout_ms: BUILD_TIMEOUT_MS,
         },
     ]
@@ -2511,7 +2515,7 @@ fn crate_fetch_result(outcome: BatchOutcome, branch_build: bool) -> Result<(), F
 /// holding the target's build lock throughout, then evicting old targets.
 async fn build_runner(orch: &Orchestrator, context: BuildContext<'_>) -> Result<Built, Failure> {
     let _one_at_a_time = SERVICE.build.lock().await;
-    let [fetch, compile] = runner_build_steps(context.repo, context.target);
+    let [fetch, compile] = runner_build_steps(context.repo, context.target, context.tmp);
     let fetched = run_batch(orch, context.batch(fetch)).await;
     crate_fetch_result(fetched, context.branch_build)?;
     std::fs::create_dir_all(context.target).map_err(|error| {
@@ -2544,25 +2548,29 @@ async fn build_runner(orch: &Orchestrator, context: BuildContext<'_>) -> Result<
     Ok(Built { ms, width })
 }
 
-/// What the runner build may touch: it writes its target and serves nothing,
-/// so it names no port and reaches no socket. It reads its crates from the
+/// What the runner build may touch: it writes its target and its own temp,
+/// where clang and xcrun make their temporary files, and serves nothing, so
+/// it names no port and reaches no socket. It reads its crates from the
 /// machine's Cargo registry, which the crate fetch before it has filled.
-fn runner_build_sandbox(target: &Path) -> PreviewSandbox {
+fn runner_build_sandbox(target: &Path, tmp: &Path) -> PreviewSandbox {
     PreviewSandbox {
         writable: vec![target.to_string_lossy().into_owned()],
         readable: Vec::new(),
         ports: Vec::new(),
+        temp: Some(tmp.to_string_lossy().into_owned()),
     }
 }
 
 /// What the confined dependency install may touch: bun's cache, which the
-/// unconfined fill already holds every tarball in. It serves nothing, so it
-/// names no port and reaches no socket.
-fn dependency_install_sandbox(cache: &Path) -> PreviewSandbox {
+/// unconfined fill already holds every tarball in, and its own temp, where a
+/// native lifecycle script compiles. It serves nothing, so it names no port
+/// and reaches no socket.
+fn dependency_install_sandbox(cache: &Path, tmp: &Path) -> PreviewSandbox {
     PreviewSandbox {
         writable: vec![cache.to_string_lossy().into_owned()],
         readable: Vec::new(),
         ports: Vec::new(),
+        temp: Some(tmp.to_string_lossy().into_owned()),
     }
 }
 
@@ -2579,6 +2587,7 @@ async fn install_dependencies(
     fence: &ResidencyFence,
     cell: &Path,
     root: &Path,
+    tmp: &Path,
     id: &str,
 ) -> Result<(), Failure> {
     let branch_manifests = dependency_manifests(cell);
@@ -2654,7 +2663,7 @@ async fn install_dependencies(
                 .into(),
             env: vec![cache_env],
             sandbox_mode: ProcessSandboxMode::Preview,
-            preview: Some(dependency_install_sandbox(&cache)),
+            preview: Some(dependency_install_sandbox(&cache, tmp)),
             timeout_ms: INSTALL_TIMEOUT_MS,
         },
     )

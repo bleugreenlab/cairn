@@ -11223,7 +11223,10 @@ pub struct LearnedResourceEstimate {
 /// mismatched pair gets wrong: an older runner cannot decode the new reason,
 /// so the number moves. A newer runner talking to an older executor receives
 /// `Provisioning` as before and settles the batch exactly as it did.
-/// Older executors: gated by [`PeerFeature::ResidencySupersededRefusal`].
+/// Older executors: raises the minimum to this version, because cairn/9281's
+/// version would otherwise widen the supported range past
+/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`], and every attached executor runs
+/// v200 (`cairn://executors`, 12-13).
 ///
 /// cairn/8356 does not move the number. Placement research adds runner-local
 /// queue and lifecycle journal JSON and an offline simulator. Extracting pure
@@ -11579,7 +11582,19 @@ pub struct LearnedResourceEstimate {
 /// changes. A command run by an older executor finds the variable unset and
 /// falls back to the OS hostname, so a runner gets nothing wrong from either
 /// peer.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 201;
+///
+/// Version 202 (cairn/9281) adds [`PreviewSandbox::temp`], the directory a
+/// preview process uses as its `$TMPDIR`. The executor refuses a preview
+/// batch or resident that names none, validates it beneath its previews root
+/// like the preview's other directories, adds it to the process's writable
+/// set, and points the process's temp and cache variables at it in place of
+/// the cell's scratch, which the preview policy never grants. What a runner
+/// gets wrong talking to an older executor: that executor ignores the field
+/// and exports the ungranted cell scratch as `$TMPDIR`, so a confined compile
+/// cannot make a temporary file and fails. Preview work is placed only on a
+/// peer at this version.
+/// Older executors: gated by [`PeerFeature::PreviewTemp`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 202;
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -11685,11 +11700,6 @@ impl std::fmt::Display for PeerProtocol {
 /// version, the variant and its gate line are deleted together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
-    /// A bound batch whose residency was replaced before it started is refused
-    /// as [`CellUnavailableReason::ResidencySuperseded`]. An older peer refuses
-    /// it as `Provisioning`, which the runner settles as before; nothing is
-    /// placed differently.
-    ResidencySupersededRefusal,
     /// Local weight reuse: the executor takes [`ExecutorMessage::WeightRoots`]
     /// and reports the model files its machine holds outside its own Hugging
     /// Face snapshots. An older peer is never sent the roots.
@@ -11721,11 +11731,14 @@ pub enum PeerFeature {
     /// An older peer allows any command 500 ms and loses a command its
     /// shutdown cuts, so no operator act is placed there.
     OperatorActStop,
+    /// A preview process's own temp directory ([`PreviewSandbox::temp`]),
+    /// exported as its `$TMPDIR` and granted in its policy. An older peer
+    /// exports the ungranted cell scratch instead, so no preview runs there.
+    PreviewTemp,
 }
 
 impl PeerFeature {
     pub const ALL: [Self; 8] = [
-        Self::ResidencySupersededRefusal,
         Self::LocalWeightReuse,
         Self::ResidencyBesideAlone,
         Self::BranchPreviewResidency,
@@ -11733,6 +11746,7 @@ impl PeerFeature {
         Self::ObjectPlaneMirror,
         Self::WithheldLogins,
         Self::OperatorActStop,
+        Self::PreviewTemp,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -11743,7 +11757,6 @@ impl PeerFeature {
     /// The variant's name, as a ledger gate line spells it.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::ResidencySupersededRefusal => "ResidencySupersededRefusal",
             Self::LocalWeightReuse => "LocalWeightReuse",
             Self::ResidencyBesideAlone => "ResidencyBesideAlone",
             Self::BranchPreviewResidency => "BranchPreviewResidency",
@@ -11751,15 +11764,13 @@ impl PeerFeature {
             Self::ObjectPlaneMirror => "ObjectPlaneMirror",
             Self::WithheldLogins => "WithheldLogins",
             Self::OperatorActStop => "OperatorActStop",
+            Self::PreviewTemp => "PreviewTemp",
         }
     }
 
     /// What it is, in the words a placement wait reason uses.
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::ResidencySupersededRefusal => {
-                "a typed refusal for a batch whose residency was replaced before it started"
-            }
             Self::LocalWeightReuse => "weight files reused from elsewhere on the machine",
             Self::ResidencyBesideAlone => "a residency acquired beside a lane running alone",
             Self::BranchPreviewResidency => "a branch preview's residency and processes",
@@ -11773,6 +11784,7 @@ impl PeerFeature {
             Self::OperatorActStop => {
                 "an operator act's stop grace and the record of a stop Cairn made"
             }
+            Self::PreviewTemp => "a branch preview process's own temp directory",
         }
     }
 }
@@ -11891,8 +11903,8 @@ mod peer_protocol_tests {
         }
     }
 
-    /// The frames a deployed v193 executor sends, as v193's serializer writes
-    /// them (its wire shape is v184's recording with v193's number), read by
+    /// The frames a deployed v194 executor sends, as v194's serializer writes
+    /// them (its wire shape is v184's recording with v194's number), read by
     /// today's decoder. A field this build added to a frame
     /// an executor sends must default, or the oldest accepted executor stops
     /// decoding; re-recorded from the binding commit whenever the minimum rises.
@@ -11903,32 +11915,32 @@ mod peer_protocol_tests {
             document["frame"].to_string()
         }
         let hello = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v193/hello.json"
+            "../../../../fixtures/executor-protocol-peers/v194/hello.json"
         ));
         let claim = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v193/claim_report.json"
+            "../../../../fixtures/executor-protocol-peers/v194/claim_report.json"
         ));
         let result = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v193/process_batch_result.json"
+            "../../../../fixtures/executor-protocol-peers/v194/process_batch_result.json"
         ));
         let ExecutorMessage::Hello {
             protocol_version, ..
         } = decode_executor_message(&hello).unwrap()
         else {
-            panic!("a v193 Hello decodes as a Hello");
+            panic!("a v194 Hello decodes as a Hello");
         };
         assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
         assert!(PeerProtocol::accept(protocol_version).is_some());
         assert!(matches!(
             decode_executor_message(&claim).unwrap(),
-            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v193"
+            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v194"
         ));
         let ExecutorMessage::Result {
             outcome: CellOutcome::Completed { output, .. },
             ..
         } = decode_executor_message(&result).unwrap()
         else {
-            panic!("a v193 batch Result decodes as a completed outcome");
+            panic!("a v194 batch Result decodes as a completed outcome");
         };
         let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
         assert_eq!(items.len(), 1);
@@ -30662,8 +30674,8 @@ pub struct ProcessBatch {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewSandbox {
-    /// The preview's own directories, the only places it writes. The first is
-    /// the process's working root.
+    /// The preview's own directories, the only places it writes besides its
+    /// cell and its `temp`.
     pub writable: Vec<String>,
     /// Directories under the build root it reads and never writes: the shared
     /// main-built runner binary, a seed it clones from.
@@ -30671,6 +30683,12 @@ pub struct PreviewSandbox {
     pub readable: Vec<String>,
     /// The loopback ports it serves on and dials.
     pub ports: Vec<u16>,
+    /// The process's `$TMPDIR`, beneath the previews root. The executor adds
+    /// it to the writable set and points the process's temp and cache
+    /// variables at it, in place of the cell's scratch. Optional only so an
+    /// absent field decodes: the executor refuses a preview that names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp: Option<String>,
 }
 
 impl ProcessBatch {
@@ -30690,6 +30708,9 @@ impl ProcessBatch {
         }
         if self.items.iter().any(|item| item.stop_grace_ms.is_some()) {
             features.push(PeerFeature::OperatorActStop);
+        }
+        if self.sandbox_mode == ProcessSandboxMode::Preview {
+            features.push(PeerFeature::PreviewTemp);
         }
         if self
             .execution_residency
