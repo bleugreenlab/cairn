@@ -2643,7 +2643,9 @@ where
                 if producer.consumer == CheckConsumer::TurnEnd
                     && failure_kind.is_none()
                     && exit_code.is_some_and(|code| code != 0)
-                    && parsed.as_ref().is_none_or(|result| result.failed == 0)
+                    && parsed
+                        .as_ref()
+                        .is_none_or(|result| !result.is_test_runner() || result.failed == 0)
                     && output.contains("error")
                 {
                     if let (Some(orch), Some(platform)) = (

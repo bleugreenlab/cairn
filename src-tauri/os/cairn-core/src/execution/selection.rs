@@ -20,7 +20,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use crate::config::project_settings::CheckCommand;
-use crate::execution::inputs::{InputSelector, ResolvedInputs};
+use crate::execution::inputs::{InputSelector, ResolvedInputs, RustCompileProof};
 use crate::jj::GraphFileChange;
 
 /// Placeholder in a `related`-mode command, substituted with the relevant
@@ -501,10 +501,33 @@ fn plan_one(
 
 const RELATED_RUST_COMMAND: &str = "bun run test:rust {changedFiles}";
 
+/// The rust-lint lane, whose script compiles the same whole-workspace
+/// configuration whatever the change ([`ResolvedInputs::rust_lint_workspace_members`]).
+const RUST_LINT_COMMAND: &str = "bun run check:rust";
+
 pub(crate) fn can_prove_rust_compile(command: &str) -> bool {
     command == RELATED_RUST_COMMAND
+        || command == RUST_LINT_COMMAND
         || command.starts_with("cargo ")
         || command.starts_with("cd src-tauri && cargo ")
+}
+
+/// The crates a measured command compiled some target of in `tree`, whatever
+/// change it ran for: the rust-lint workspace, or a declarative cargo
+/// invocation. A related run's selection depends on its diff, so it proves
+/// nothing here.
+pub(crate) fn command_compiled_crates(
+    command: &str,
+    inputs: &ResolvedInputs,
+    tree: &crate::execution::inputs::TreeSnapshot<'_>,
+) -> Option<BTreeSet<String>> {
+    if command == RUST_LINT_COMMAND {
+        return inputs.rust_lint_workspace_members(tree);
+    }
+    let cargo = declarative_cargo_roots(command, &inputs.rust_members()?)?;
+    inputs
+        .guaranteed_rust_compile(&cargo.roots, cargo.tests, tree)
+        .map(|proof| proof.touched())
 }
 
 pub(crate) fn guaranteed_rust_compile(
@@ -513,9 +536,20 @@ pub(crate) fn guaranteed_rust_compile(
     inputs: &ResolvedInputs,
     changed: &[GraphFileChange],
     tree: &crate::execution::inputs::TreeSnapshot<'_>,
-) -> Option<BTreeSet<String>> {
+) -> Option<RustCompileProof> {
     if !plan.applies || plan.config_error.is_some() {
         return None;
+    }
+    if check.command == RUST_LINT_COMMAND {
+        // Which targets clippy enables depends on features this proof does
+        // not model, so it claims only that the lane reruns its own command.
+        return (plan.command == RUST_LINT_COMMAND)
+            .then(|| inputs.rust_lint_workspace_members(tree))
+            .flatten()
+            .map(|_| RustCompileProof {
+                replays: Some(RUST_LINT_COMMAND.to_string()),
+                ..RustCompileProof::default()
+            });
     }
     let paths = matched_change_paths(inputs.for_check(&plan.name), changed);
     if check.command == RELATED_RUST_COMMAND {
@@ -533,21 +567,25 @@ pub(crate) fn guaranteed_rust_compile(
         let roots = inputs.direct_rust_source_owners(&paths, tree)?;
         return inputs.guaranteed_rust_compile(&roots, true, tree);
     }
-    let (mut roots, tests) = declarative_cargo_roots(&plan.command, &inputs.rust_members()?)?;
+    let mut cargo = declarative_cargo_roots(&plan.command, &inputs.rust_members()?)?;
     if contains_selector_placeholder(&check.command) {
         if plan.scope != CheckScope::Partial || !check.command.contains(TARGETS_PLACEHOLDER) {
             return None;
         }
         let direct = inputs.direct_rust_source_owners(&paths, tree)?;
-        roots.retain(|root| direct.contains(root));
+        cargo.roots.retain(|root| direct.contains(root));
     }
-    inputs.guaranteed_rust_compile(&roots, tests, tree)
+    inputs.guaranteed_rust_compile(&cargo.roots, cargo.tests, tree)
 }
 
-pub(super) fn declarative_cargo_roots(
-    command: &str,
-    members: &BTreeSet<String>,
-) -> Option<(BTreeSet<String>, bool)> {
+/// The packages a declarative cargo invocation selects, and whether it builds
+/// their library tests.
+struct CargoSelection {
+    roots: BTreeSet<String>,
+    tests: bool,
+}
+
+fn declarative_cargo_roots(command: &str, members: &BTreeSet<String>) -> Option<CargoSelection> {
     let from_workspace = command.starts_with("cd src-tauri && ");
     let mut args = command
         .strip_prefix("cd src-tauri && ")
@@ -620,7 +658,10 @@ pub(super) fn declarative_cargo_roots(
     } else if workspace || !excluded.is_empty() {
         return None;
     }
-    (!selected.is_empty()).then_some((selected, tests))
+    (!selected.is_empty()).then_some(CargoSelection {
+        roots: selected,
+        tests,
+    })
 }
 
 /// The changed paths a check's selection is planned from: every candidate path
@@ -1374,6 +1415,7 @@ mod tests {
             let plan = plan_checks(&checks, &inputs, &changed, "").pop().unwrap();
             guaranteed_rust_compile(&plan, &checks["rust-tests"], &inputs, &changed, &snapshot)
                 .unwrap()
+                .crates
         };
         let common = "src-tauri/os/common/src/lib.rs";
         assert_eq!(proof(common), BTreeSet::from(["cairn-common".to_string()]));

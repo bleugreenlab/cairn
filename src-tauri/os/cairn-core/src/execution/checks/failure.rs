@@ -1717,6 +1717,46 @@ pub(crate) struct CompileFingerprint {
     pub(crate) diagnostics: std::collections::BTreeSet<CompilerDiagnostic>,
 }
 
+/// The target kind a Cargo `could not compile` footer names. A lane proves it
+/// builds a crate's library, its library test, or every target, so the kind
+/// decides which lanes a recorded break reaches.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CompileTarget {
+    Lib,
+    LibTest,
+    BinTest,
+    Test,
+    Bin,
+}
+
+impl CompileTarget {
+    fn from_footer(kind: &str) -> Option<Self> {
+        Some(match kind {
+            "(lib)" => Self::Lib,
+            "(lib test)" => Self::LibTest,
+            "(bin test)" => Self::BinTest,
+            "(test)" => Self::Test,
+            "(bin)" => Self::Bin,
+            _ => return None,
+        })
+    }
+}
+
+/// Each failing crate and the target kinds Cargo reported it could not compile.
+pub(crate) type CompileTargets =
+    std::collections::BTreeMap<String, std::collections::BTreeSet<CompileTarget>>;
+
+/// A complete compiler failure: its signature, which identifies the break
+/// whichever targets reported it, and the targets that reported it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompileFailure {
+    pub(crate) fingerprint: CompileFingerprint,
+    pub(crate) targets: CompileTargets,
+}
+
 pub(crate) const MAIN_COMPILE_LANES: &[&str] = &[
     "rust-tests",
     "rust-lint",
@@ -1734,12 +1774,45 @@ pub(crate) enum StoredCompileEvidence {
         command: String,
         #[serde(default)]
         cargo_packages: std::collections::BTreeSet<(String, String)>,
+        /// Read through [`StoredCompileEvidence::failure`]: empty in a row
+        /// recorded when the recorder accepted only library failures.
+        #[serde(default)]
+        targets: CompileTargets,
     },
     Passed {
         command: String,
         #[serde(default)]
         compiled_crates: std::collections::BTreeSet<String>,
     },
+}
+
+impl StoredCompileEvidence {
+    /// The recorded failure with each crate's target kinds. A row without
+    /// kinds was recorded when only `(lib)` failures were accepted, so every
+    /// crate it names failed as a library.
+    pub(crate) fn failure(&self) -> Option<CompileFailure> {
+        let Self::Failed {
+            fingerprint,
+            targets,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let targets = if targets.is_empty() {
+            fingerprint
+                .crates
+                .iter()
+                .map(|krate| (krate.clone(), [CompileTarget::Lib].into()))
+                .collect()
+        } else {
+            targets.clone()
+        };
+        Some(CompileFailure {
+            fingerprint: fingerprint.clone(),
+            targets,
+        })
+    }
 }
 
 pub(super) fn main_compile_evidence(
@@ -1774,16 +1847,22 @@ pub(super) fn main_compile_evidence(
         }
         0 => return None,
         _ => {
-            if parsed.is_some_and(|result| result.failed > 0) {
+            // A failing test is not a compile break. A lint result counts each
+            // compiler error among its failures, so its tally refuses nothing.
+            if parsed.is_some_and(|result| result.is_test_runner() && result.failed > 0) {
                 return None;
             }
-            let fingerprint = compile_fingerprint(output, |path| {
+            let CompileFailure {
+                fingerprint,
+                targets,
+            } = compile_failure(output, |path| {
                 (path.len() <= 4096).then(|| path.to_string())
             })?;
             StoredCompileEvidence::Failed {
                 fingerprint,
                 command: command.into(),
                 cargo_packages: reported_cargo_packages(output),
+                targets,
             }
         }
     };
@@ -1812,12 +1891,20 @@ pub(crate) fn reported_cargo_packages(
         .collect()
 }
 
+/// A runner's report that the command it wrapped exited nonzero: the test
+/// runner quotes with backticks, bun with double quotes.
 fn compiler_wrapper_exit(line: &str) -> bool {
-    line.strip_prefix("error: script `")
-        .or_else(|| line.strip_prefix("error: command `"))
-        .and_then(|rest| rest.rsplit_once("` exited with code "))
-        .is_some_and(|(command, code)| {
-            !command.is_empty() && code.parse::<u8>().is_ok_and(|exit| exit != 0)
+    ["error: script ", "error: command "]
+        .iter()
+        .filter_map(|prefix| line.strip_prefix(prefix))
+        .any(|rest| {
+            ['`', '"'].iter().any(|&quote| {
+                rest.strip_prefix(quote)
+                    .and_then(|rest| rest.rsplit_once(&format!("{quote} exited with code ")))
+                    .is_some_and(|(command, code)| {
+                        !command.is_empty() && code.parse::<u8>().is_ok_and(|exit| exit != 0)
+                    })
+            })
         })
 }
 
@@ -1832,12 +1919,11 @@ fn rustc_error_header(line: &str) -> Option<(&str, &str)> {
 /// establish completeness independently of whether a retained tail happens to
 /// contain a well-formed error. An unknown error mixed in with known rustc
 /// diagnostics means we cannot attribute the entire failure.
-pub(crate) fn compile_fingerprint(
+pub(crate) fn compile_failure(
     output: &str,
     resolve: impl Fn(&str) -> Option<String>,
-) -> Option<CompileFingerprint> {
-    let mut crates = std::collections::BTreeSet::new();
-    let mut library_failures = std::collections::BTreeSet::new();
+) -> Option<CompileFailure> {
+    let mut targets = CompileTargets::new();
     let mut diagnostics = std::collections::BTreeSet::new();
     let mut current: Option<CompilerDiagnostic> = None;
     let mut reported = 0usize;
@@ -1880,26 +1966,32 @@ pub(crate) fn compile_fingerprint(
             let rest = subject.strip_prefix('\x60')?;
             let (krate, end) = rest.split_once('\x60')?;
             let (kind, count) = end.trim().split_once(" due to ")?;
+            let kind = CompileTarget::from_footer(kind)?;
             if krate.is_empty()
                 || !krate
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                || !matches!(
-                    kind,
-                    "(lib)" | "(lib test)" | "(bin test)" | "(test)" | "(bin)"
-                )
             {
                 return None;
             }
+            // Cargo appends the crate's warning tally to the same footer.
+            let count = match count.split_once("; ") {
+                Some((errors, warnings)) => {
+                    let (tally, noun) = warnings.split_once(' ')?;
+                    tally.parse::<usize>().ok()?;
+                    if !matches!(noun, "warning emitted" | "warnings emitted") {
+                        return None;
+                    }
+                    errors
+                }
+                None => count,
+            };
             let (count, suffix) = count.split_once(' ')?;
             if !matches!(suffix, "previous error" | "previous errors") {
                 return None;
             }
             reported = reported.checked_add(count.parse::<usize>().ok()?)?;
-            crates.insert(krate.to_string());
-            if kind == "(lib)" {
-                library_failures.insert(krate.to_string());
-            }
+            targets.entry(krate.to_string()).or_default().insert(kind);
         } else if line.starts_with("error") && !compiler_wrapper_exit(line) {
             return None;
         } else if line.starts_with("warning: ")
@@ -1925,16 +2017,15 @@ pub(crate) fn compile_fingerprint(
         }
     }
     finish(&mut diagnostics, &mut current)?;
-    // A crate reached through a dependency builds its library, not its own
-    // test or binary targets. Without an ordinary library failure there is
-    // no interchangeable witness for that lower-bound proof.
-    (seen == reported
-        && !crates.is_empty()
-        && crates == library_failures
-        && !diagnostics.is_empty())
-    .then_some(CompileFingerprint {
-        crates,
-        diagnostics,
+    // Which lanes a break reaches depends on its target kinds, which ride
+    // beside the fingerprint: one error reported by the library and by its
+    // test target is the same break.
+    (seen == reported && !targets.is_empty() && !diagnostics.is_empty()).then(|| CompileFailure {
+        fingerprint: CompileFingerprint {
+            crates: targets.keys().cloned().collect(),
+            diagnostics,
+        },
+        targets,
     })
 }
 
@@ -2516,10 +2607,13 @@ note: function defined here
         let lib = "error: could not compile \x60cairn-core\x60 (lib) due to 1 previous error\n";
         let lib_test =
             "error: could not compile \x60cairn-core\x60 (lib test) due to 1 previous error\n";
-        let parse =
-            |output: &str| compile_fingerprint(output, |path| Some(format!("src-tauri/{path}")));
-        let one = parse(&format!("{MISMATCH}{lib}")).unwrap();
-        let two = parse(&format!("{MISMATCH}{MISMATCH}{lib}{lib_test}")).unwrap();
+        let parse = |output: &str| {
+            compile_failure(output, |path| Some(format!("src-tauri/{path}")))
+                .unwrap()
+                .fingerprint
+        };
+        let one = parse(&format!("{MISMATCH}{lib}"));
+        let two = parse(&format!("{MISMATCH}{MISMATCH}{lib}{lib_test}"));
         assert_eq!(one, two);
         assert_eq!(
             one.diagnostics.first().unwrap().sites[0],
@@ -2534,14 +2628,56 @@ note: function defined here
     #[test]
     fn inline_type_mismatch_labels_distinguish_otherwise_identical_diagnostics() {
         let fingerprint = |label| {
-            compile_fingerprint(
+            compile_failure(
                 &format!("{MISMATCH}    | ^^^^^ {label}\nerror: could not compile \x60cairn-core\x60 (lib) due to 1 previous error"),
                 |path| Some(path.to_string()),
-            ).unwrap()
+            ).unwrap().fingerprint
         };
         assert_ne!(
             fingerprint("expected CallbackRequest"),
             fingerprint("expected JobContext")
+        );
+    }
+
+    #[test]
+    fn bun_wrappers_and_warning_tallies_are_part_of_a_complete_failure() {
+        let footer = "error: could not compile `cairn-core` (lib test) due to 1 previous error; 2 warnings emitted";
+        for wrapper in [
+            "error: script \"check:rust\" exited with code 1",
+            "error: script `check:rust` exited with code 1",
+            "error: command \"cargo test\" exited with code 101",
+        ] {
+            let failure = compile_failure(&format!("{MISMATCH}{footer}\n{wrapper}"), |path| {
+                Some(path.into())
+            })
+            .unwrap_or_else(|| panic!("{wrapper}"));
+            assert_eq!(
+                failure.targets,
+                CompileTargets::from([("cairn-core".into(), [CompileTarget::LibTest].into())])
+            );
+        }
+        for refused in [
+            "error: script \"check:rust\" exited with code 0",
+            "error: script \"\" exited with code 1",
+            "error: linker `cc` not found",
+        ] {
+            assert!(
+                compile_failure(&format!("{MISMATCH}{footer}\n{refused}"), |path| Some(
+                    path.into()
+                ))
+                .is_none(),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_row_recorded_without_target_kinds_failed_as_a_library() {
+        let legacy = r#"{"kind":"failed","command":"cargo check","fingerprint":{"crates":["cairn-core"],"diagnostics":[]}}"#;
+        let evidence: StoredCompileEvidence = serde_json::from_str(legacy).unwrap();
+        assert_eq!(
+            evidence.failure().unwrap().targets,
+            CompileTargets::from([("cairn-core".into(), [CompileTarget::Lib].into())])
         );
     }
 
@@ -2557,9 +2693,9 @@ note: function defined here
                 lib.replace("1 previous error", "2 previous errors")
             ),
         ] {
-            assert!(compile_fingerprint(&output, |path| Some(path.into())).is_none());
+            assert!(compile_failure(&output, |path| Some(path.into())).is_none());
         }
-        assert!(compile_fingerprint(&format!("{MISMATCH}{lib}"), |path| {
+        assert!(compile_failure(&format!("{MISMATCH}{lib}"), |path| {
             (!path.contains("api_client")).then(|| path.into())
         })
         .is_none());

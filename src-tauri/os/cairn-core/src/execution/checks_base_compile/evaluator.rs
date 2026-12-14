@@ -5,9 +5,11 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::execution::checks::{compile_fingerprint, CompileFingerprint};
+use crate::execution::checks::{
+    compile_failure, CompileFailure, CompileFingerprint, CompileTargets,
+};
 use crate::execution::checks_main::first_parent_ancestry;
-use crate::execution::inputs::{ResolvedInputs, TreeBlobs, TreeSnapshot};
+use crate::execution::inputs::{ResolvedInputs, RustCompileProof, TreeBlobs, TreeSnapshot};
 use crate::execution::main_incidents_store::open_repair_for_observation;
 use crate::jj::{self, JjEnv};
 use crate::storage::LocalDb;
@@ -56,12 +58,28 @@ impl CompileHoldReason {
     }
 }
 
-/// The placement question's viable platforms and the crates the resolved
-/// invocation is certain to build, not the larger impact closure.
+/// The placement question's viable platforms and what the resolved invocation
+/// is certain to build, not the larger impact closure.
 #[derive(Clone)]
 pub(crate) struct LaneProof {
     pub(crate) platforms: BTreeSet<String>,
-    pub(crate) crates: BTreeSet<String>,
+    pub(crate) compile: RustCompileProof,
+}
+
+impl LaneProof {
+    /// A lane that reported failures in `crates` itself, or was held on them,
+    /// built whichever of their targets failed.
+    pub(crate) fn observed(platforms: BTreeSet<String>, crates: &BTreeSet<String>) -> Self {
+        Self {
+            platforms,
+            compile: RustCompileProof {
+                crates: crates.clone(),
+                lib_tests: crates.clone(),
+                all_targets: crates.clone(),
+                replays: None,
+            },
+        }
+    }
 }
 
 pub(super) struct Evaluation<'a> {
@@ -78,6 +96,7 @@ pub(super) struct Evaluation<'a> {
 struct Witness {
     row: usize,
     fingerprint: CompileFingerprint,
+    targets: CompileTargets,
 }
 
 pub(super) enum CompileMatch<'a> {
@@ -140,17 +159,17 @@ pub(super) async fn evaluate(
     let comparison_tree = comparison_tree.to_owned();
     let (observations, failures, pass_crates) = tokio::task::spawn_blocking(move || {
         let mut failures = Vec::new();
-        let mut by_commit: HashMap<&str, Vec<(usize, CompileFingerprint)>> = HashMap::new();
+        let mut by_commit: HashMap<&str, Vec<(usize, CompileFailure)>> = HashMap::new();
         for (idx, row) in observations
             .iter()
             .enumerate()
             .filter(|(_, row)| !row.passed)
         {
-            if let Some(fingerprint) = raw_fingerprint_for_row(row) {
+            if let Some(failure) = raw_failure_for_row(row) {
                 by_commit
                     .entry(&row.commit)
                     .or_default()
-                    .push((idx, fingerprint));
+                    .push((idx, failure));
             }
         }
         for (commit, rows) in by_commit {
@@ -168,7 +187,7 @@ pub(super) async fn evaluate(
             };
             let tree = TreeSnapshot::new(Some(&entries), &blobs);
             let inputs = ResolvedInputs::rust_for_tree(&tree);
-            for (idx, row) in rows {
+            for (idx, failure) in rows {
                 let packages = match &observations[idx].evidence {
                     Some(super::StoredCompileEvidence::Failed { cargo_packages, .. }) => {
                         cargo_packages.clone()
@@ -177,7 +196,8 @@ pub(super) async fn evaluate(
                         crate::execution::checks::reported_cargo_packages(&observations[idx].output)
                     }
                 };
-                let Some(fingerprint) = normalize_fingerprint(row, &entries, &inputs, &packages)
+                let Some(fingerprint) =
+                    normalize_fingerprint(failure.fingerprint, &entries, &inputs, &packages)
                 else {
                     continue;
                 };
@@ -186,16 +206,25 @@ pub(super) async fn evaluate(
                     .iter()
                     .flat_map(|d| d.sites.iter().map(|(path, _, _)| path.clone()))
                     .collect::<BTreeSet<_>>();
-                let Some(roots) = inputs.diagnostic_crate_roots(
+                let Some(mut roots) = inputs.diagnostic_crate_roots(
                     fingerprint.crates.iter().map(String::as_str),
                     sites.iter().map(String::as_str),
                 ) else {
                     continue;
                 };
+                // A repair can live in anything the failing crates build
+                // against, named by the diagnostic or not.
+                let Some(dependencies) =
+                    inputs.rust_dependency_roots(fingerprint.crates.iter().map(String::as_str))
+                else {
+                    continue;
+                };
+                roots.extend(dependencies);
                 if !policy::touches_compile_inputs(&changes, &roots, &sites) {
                     failures.push(Witness {
                         row: idx,
                         fingerprint,
+                        targets: failure.targets,
                     });
                 }
             }
@@ -233,15 +262,11 @@ pub(super) async fn evaluate(
             };
             let tree = TreeSnapshot::new(Some(&entries), &blobs);
             let inputs = ResolvedInputs::rust_for_tree(&tree);
-            let Some(members) = inputs.rust_members() else {
-                continue;
-            };
-            let Some((roots, tests)) =
-                crate::execution::selection::declarative_cargo_roots(command, &members)
-            else {
-                continue;
-            };
-            if let Some(crates) = inputs.guaranteed_rust_compile(&roots, tests, &tree) {
+            // The pass ran the failure's own command, so it built the same
+            // target kinds; any crate it compiled is covered.
+            if let Some(crates) =
+                crate::execution::selection::command_compiled_crates(command, &inputs, &tree)
+            {
                 pass_crates
                     .entry(row.id.clone())
                     .or_default()
@@ -266,7 +291,7 @@ pub(super) async fn evaluate(
         grouped
             .entry(&witnessed.fingerprint)
             .or_default()
-            .push(&observations[witnessed.row]);
+            .push(witnessed);
     }
     let mut held = HashMap::new();
     for (name, lane) in lanes {
@@ -278,14 +303,30 @@ pub(super) async fn evaluate(
             .iter()
             .map(String::as_str)
             .collect::<BTreeSet<_>>();
-        for (fingerprint, group) in &grouped {
-            if signature.is_some_and(|wanted| wanted != *fingerprint)
-                || fingerprint.crates.is_disjoint(&lane.crates)
-            {
+        for (fingerprint, witnesses) in &grouped {
+            if signature.is_some_and(|wanted| wanted != *fingerprint) {
+                continue;
+            }
+            // Only the rows whose failing targets this lane builds witness
+            // the break for it.
+            let group = witnesses
+                .iter()
+                .filter(|witness| {
+                    let command = match &observations[witness.row].evidence {
+                        Some(super::StoredCompileEvidence::Failed { command, .. }) => {
+                            Some(command.as_str())
+                        }
+                        _ => None,
+                    };
+                    policy::reaches(&witness.targets, command, &lane.compile)
+                })
+                .map(|witness| &observations[witness.row])
+                .collect::<Vec<_>>();
+            if group.is_empty() {
                 continue;
             }
             let covered = policy::covered_platforms(
-                group,
+                &group,
                 &passes,
                 &depth,
                 &viable,
@@ -339,15 +380,15 @@ pub(super) async fn evaluate(
     Ok(held)
 }
 
-fn raw_fingerprint_for_row(row: &Candidate) -> Option<CompileFingerprint> {
+fn raw_failure_for_row(row: &Candidate) -> Option<CompileFailure> {
     match &row.evidence {
-        Some(super::StoredCompileEvidence::Failed { fingerprint, .. }) => Some(fingerprint.clone()),
+        Some(evidence) => evidence.failure(),
         None if row.output.chars().count() < crate::execution::checks::OUTPUT_TAIL_CHARS
             && !row.output.contains('…') =>
         {
-            compile_fingerprint(&row.output, |path| Some(path.to_string()))
+            compile_failure(&row.output, |path| Some(path.to_string()))
         }
-        _ => None,
+        None => None,
     }
 }
 
@@ -486,12 +527,25 @@ note: function defined here
     /// The stored evidence of main's `cairn-core (lib)` compile failure.
     fn main_compile_witness() -> String {
         let output = format!("{SOURCE_ERROR}error: could not compile \x60cairn-core\x60 (lib) due to 1 previous error");
+        let failure = compile_failure(&output, |path| Some(path.into())).unwrap();
         serde_json::to_string(&super::super::StoredCompileEvidence::Failed {
-            fingerprint: compile_fingerprint(&output, |path| Some(path.into())).unwrap(),
+            fingerprint: failure.fingerprint,
             command: MAIN_COMPILE_COMMAND.into(),
             cargo_packages: BTreeSet::new(),
+            targets: failure.targets,
         })
         .unwrap()
+    }
+
+    /// A lane certain to compile these libraries and nothing more.
+    fn library_proof(platforms: &[&str], crates: &[&str]) -> LaneProof {
+        LaneProof {
+            platforms: platforms.iter().map(|p| p.to_string()).collect(),
+            compile: RustCompileProof {
+                crates: crates.iter().map(|c| c.to_string()).collect(),
+                ..Default::default()
+            },
+        }
     }
 
     #[tokio::test]
@@ -532,10 +586,7 @@ note: function defined here
         let lane = |platforms: &[&str]| {
             HashMap::from([(
                 "rust-tests".to_string(),
-                LaneProof {
-                    platforms: platforms.iter().map(|p| p.to_string()).collect(),
-                    crates: BTreeSet::from(["cairn-core".into()]),
-                },
+                library_proof(platforms, &["cairn-core"]),
             )])
         };
         let place = |head: &str, lanes: HashMap<String, LaneProof>| {
@@ -836,10 +887,7 @@ note: function defined here
             crate::resource_support::testing::port(),
         )
         .build();
-        let proof = |krate: &str| LaneProof {
-            platforms: BTreeSet::from([host.to_string()]),
-            crates: BTreeSet::from([krate.to_string()]),
-        };
+        let proof = |krate: &str| library_proof(&[host], &[krate]);
         let gate = super::super::ReviewCompileGate {
             db: db.clone(),
             project: "p".into(),
@@ -1424,10 +1472,7 @@ note: function defined here
             head: head.clone(),
             proofs: HashMap::from([(
                 "rust-tests".to_string(),
-                LaneProof {
-                    platforms: BTreeSet::from([host.to_string()]),
-                    crates: BTreeSet::from(["cairn-core".into()]),
-                },
+                library_proof(&[host], &["cairn-core"]),
             )]),
         };
         let reason = gate
@@ -1510,6 +1555,985 @@ note: function defined here
         drop(slot);
     }
 
+    // Observation 380168: main's rust-lint at 2d6ab34 on 12-12. The stored tail
+    // elides the head of stderr, which is only `Checking` progress; the rest
+    // is verbatim, bun's double-quoted wrapper line included.
+    const RUST_LINT_380168: &str = "\
+Built page render bundle (eadc1baeeac2) → /home/dev/.cairn-exec/build-slots/cairn/slot-7/src-tauri/runtime/page-render
+rebuild actor is current
+
+❌ clippy: the compile failed; showing compiler diagnostics (1 reported).
+error[E0425]: cannot find function `read_issue` in module `super::super::issue`
+    --> os/cairn-resources/src/node.rs:6269:34
+     |
+6269 |             super::super::issue::read_issue(
+     |                                  ^^^^^^^^^^ not found in `super::super::issue`
+
+
+stderr:
+    Checking cairn-core v0.14.0 (/home/dev/.cairn-exec/build-slots/cairn/slot-7/src-tauri/os/cairn-core)
+    Checking cairn-resources v0.14.0 (/home/dev/.cairn-exec/build-slots/cairn/slot-7/src-tauri/os/cairn-resources)
+error: could not compile `cairn-resources` (lib test) due to 1 previous error
+warning: build failed, waiting for other jobs to finish...
+error: script \"check:rust\" exited with code 1
+";
+
+    /// The result file `scripts/check-rust.ts` hands back for 380168: the
+    /// compiler error is the lint result's one failure.
+    const RUST_LINT_380168_RESULT: &str = r#"CAIRN_CHECK_RESULT_JSON={"schemaVersion":1,"parser":"rust-lint","complete":true,"selection":"unknown","tests":[],"undeclaredSkips":0,"failures":[{"name":"src-tauri/os/cairn-resources/src/node.rs:6269 E0425","message":"cannot find function `read_issue` in module `super::super::issue`"}]}"#;
+
+    // Observation 380956: main's rust-tests full run at 45c57bf on 12-12, the
+    // `cargo test --no-run` compile. As above, only the elided `Compiling`
+    // head of stderr is dropped.
+    const RUST_TESTS_380956: &str = "\
+ℹ️  preparing the app crate's prerequisites: the run selects the whole workspace.
+Built page render bundle (190e894552ec) → /home/dev/.cairn-exec/build-slots/cairn/slot-1/src-tauri/runtime/page-render
+rebuild actor is current
+ℹ️  plan audit: not evaluated (no test ran).
+
+
+stderr:
+   Compiling cairn-common v0.14.0 (/home/dev/.cairn-exec/build-slots/cairn/slot-1/src-tauri/os/cairn-common)
+   Compiling cairn-core v0.14.0 (/home/dev/.cairn-exec/build-slots/cairn/slot-1/src-tauri/os/cairn-core)
+error[E0061]: this function takes 4 arguments but 3 arguments were supplied
+   --> os/cairn-core/src/search/web.rs:638:31
+    |
+638 |                           meta: SegmentMeta::new(
+    |  _______________________________^^^^^^^^^^^^^^^^-
+639 | |                             \"https://example.test/5\",
+640 | |                             SegmentKind::Resource,
+641 | |                             NaturalUnit::Line,
+642 | |                         ),
+    | |_________________________- argument #4 of type `BodyFormat` is missing
+    |
+note: associated function defined here
+   --> os/cairn-common/src/read.rs:617:12
+    |
+617 |     pub fn new(
+    |            ^^^
+help: provide the argument
+    |
+638 |                         meta: SegmentMeta::new(
+...
+641 |                             NaturalUnit::Line,
+642 ~                             /* BodyFormat */,
+643 ~                         ),
+    |
+
+For more information about this error, try `rustc --explain E0061`.
+error: could not compile `cairn-core` (lib test) due to 1 previous error
+warning: build failed, waiting for other jobs to finish...
+error: command `/home/dev/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/bin/cargo test --no-run --message-format json-render-diagnostics --workspace --features test-utils` exited with code 101
+error: script \"test:rust:full\" exited with code 101
+";
+
+    #[test]
+    fn the_12_13_main_breaks_parse_as_library_test_failures() {
+        use crate::execution::checks::CompileTarget;
+        for (output, krate, code) in [
+            (RUST_LINT_380168, "cairn-resources", "E0425"),
+            (RUST_TESTS_380956, "cairn-core", "E0061"),
+        ] {
+            let failure = compile_failure(output, |path| Some(path.into()))
+                .unwrap_or_else(|| panic!("{krate} parses"));
+            assert_eq!(
+                failure.targets,
+                CompileTargets::from([(krate.into(), [CompileTarget::LibTest].into())])
+            );
+            let codes = failure
+                .fingerprint
+                .diagnostics
+                .iter()
+                .map(|d| d.code.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(codes, [code]);
+        }
+    }
+
+    /// What the executor reported for one run, on the platform it names.
+    fn provenance(platform: &str) -> cairn_common::executor_protocol::CellExecutionMeta {
+        cairn_common::executor_protocol::CellExecutionMeta {
+            executor_protocol_version: None,
+            commands_exited_at_unix_ms: None,
+            warmth: None,
+            load_context: None,
+            executor_id: "fleet".into(),
+            executor_device_id: "device".into(),
+            executor_connection_generation: 1,
+            cell_id: "slot-1".into(),
+            cell_epoch: 1,
+            started_at_unix_ms: 1,
+            finished_at_unix_ms: 2,
+            duration_ms: Some(1),
+            peak_rss_bytes: None,
+            peak_physical_footprint_bytes: None,
+            peak_process: None,
+            cpu: None,
+            allocation: None,
+            disk_delta_bytes: None,
+            measurement_quality: None,
+            environment_fingerprint: "env".into(),
+            verdict_platform: Some(platform.into()),
+            verdict_arch: Some("x86_64".into()),
+            verdict_environment_hash: None,
+            sandbox: None,
+            toolchain_fingerprint: None,
+            containment: None,
+            stop: None,
+            cell_origin: None,
+            test_phase: None,
+            build_job_processes: None,
+        }
+    }
+
+    fn lane_plan(
+        name: &str,
+        command: &str,
+        platform: &str,
+    ) -> crate::execution::selection::CheckPlan {
+        crate::execution::selection::CheckPlan {
+            workspace_inputs_reusable: true,
+            name: name.into(),
+            applies: true,
+            command: command.into(),
+            scope: crate::execution::selection::CheckScope::Full,
+            resource_class: crate::config::project_settings::CheckResourceClass::Shared,
+            verdict_environment_names: Vec::new(),
+            verdict_platforms: vec![platform.into()],
+            verdict_runtime: Vec::new(),
+            verdict_executor_ids: None,
+            config_error: None,
+            memory_class: Default::default(),
+        }
+    }
+
+    /// One lane to run: its plan, input hash, and the exit and output its
+    /// fake executor reports.
+    struct FakeLane {
+        plan: crate::execution::selection::CheckPlan,
+        input: String,
+        exit: i32,
+        output: String,
+    }
+
+    /// Run lanes through the production planning engine. Returns each lane's
+    /// outcome and the names the executor was handed, in order.
+    async fn run_lanes(
+        db: &std::sync::Arc<LocalDb>,
+        orch: Option<&crate::orchestrator::Orchestrator>,
+        consumer: crate::execution::checks::CheckConsumer,
+        commit: &str,
+        attempt: &str,
+        lanes: &[FakeLane],
+        platform: &str,
+    ) -> (Vec<crate::execution::checks::CheckOutcome>, Vec<String>) {
+        use crate::execution::cache::SealedCheckCoordinate;
+        use crate::execution::checks::{
+            head_infra_scopes, run_planned_checks_with_board, CheckConsumer, CheckExecMode,
+            CheckProducer, CheckRunCommit,
+        };
+        use cairn_config::project_source::ConfigRevision;
+        use std::sync::{Arc, Mutex};
+
+        let revision = ConfigRevision::InTreeCommit(commit.to_string());
+        let plans = lanes
+            .iter()
+            .map(|lane| (lane.plan.clone(), lane.input.clone()))
+            .collect::<Vec<_>>();
+        let coordinates = plans
+            .iter()
+            .map(|(_, input)| SealedCheckCoordinate::new(commit, revision.clone(), "tree", input))
+            .collect::<Vec<_>>();
+        let results = lanes
+            .iter()
+            .map(|lane| (lane.plan.name.clone(), lane.exit, lane.output.clone()))
+            .collect::<Vec<_>>();
+        let executed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let record = executed.clone();
+        let platform = platform.to_string();
+        let outcomes = run_planned_checks_with_board(
+            db.clone(),
+            "p",
+            CheckRunCommit {
+                evaluated: commit,
+                governing_revision: &revision,
+            },
+            "tree",
+            "j",
+            &plans,
+            &coordinates,
+            &head_infra_scopes(plans.len(), "j", commit),
+            "turn-checks:j",
+            &CheckProducer::new(consumer, attempt),
+            CheckExecMode::Isolated,
+            orch,
+            None,
+            &[],
+            consumer != CheckConsumer::TurnEnd,
+            move |index, _command, _stream| {
+                let (name, exit, output) = results[index].clone();
+                record.lock().unwrap().push(name);
+                let provenance = provenance(&platform);
+                async move {
+                    Ok::<_, String>(crate::mcp::handlers::run::CheckExecResult {
+                        exit_code: Some(exit),
+                        output,
+                        timed_out: false,
+                        duration_ms: Some(1),
+                        provenance: Some(provenance),
+                        publication: None,
+                    })
+                }
+            },
+            |_| {},
+        )
+        .await;
+        let executed = executed.lock().unwrap().clone();
+        (outcomes, executed)
+    }
+
+    /// The 12-13 breaks, end to end. Main's rust-tests and rust-lint rows are
+    /// recorded by the production recorder from the real outputs; the review
+    /// rust-lint lane gets its proof from the real `bun run check:rust` check
+    /// and is held at admission only by main's own rust-lint recording; a
+    /// review rust-tests red on main's signature is attributed to main. Every
+    /// edit that could be the repair, or that changes what the break depends
+    /// on, runs.
+    ///
+    /// Main: c1 breaks `cairn-core (lib test)` (E0061, whose note names
+    /// `cairn-common`); c2 repairs it and breaks `cairn-resources (lib test)`
+    /// (E0425); c3 advances without touching compiler inputs.
+    #[tokio::test]
+    async fn main_lib_test_breaks_hold_review_rust_lint_and_attribute_rust_tests() {
+        use crate::execution::checks::{
+            CheckConsumer, CheckFailureKind, CompileTarget, StoredCompileEvidence,
+        };
+        use crate::storage::RowExt;
+        use std::sync::Arc;
+
+        let bin = crate::jj::tests::jj_bin().expect("jj is a required test toolchain");
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let repo = project.path();
+        crate::jj::tests::init_project(repo);
+        let git = |args: &[&str]| crate::jj::tests::git_stdout(repo, args);
+        let write = |file: &str, content: &str| {
+            let file = repo.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, content).unwrap();
+        };
+        let commit = |message: &str| {
+            git(&["add", "-A"]);
+            git(&["commit", "-m", message]);
+            git(&["rev-parse", "HEAD"]).trim().to_string()
+        };
+        let common = "src-tauri/os/cairn-common/src/read.rs";
+        let web = "src-tauri/os/cairn-core/src/search/web.rs";
+        let node = "src-tauri/os/cairn-resources/src/node.rs";
+        for (file, content) in [
+            (
+                "src-tauri/Cargo.toml",
+                "[workspace]\nmembers=['os/cairn-common','os/cairn-core','os/cairn-resources']",
+            ),
+            (
+                "src-tauri/os/cairn-common/Cargo.toml",
+                "[package]\nname='cairn-common'\nversion='0.1.0'",
+            ),
+            (
+                "src-tauri/os/cairn-core/Cargo.toml",
+                "[package]\nname='cairn-core'\nversion='0.1.0'\n\
+                 [dependencies]\ncairn-common={path='../cairn-common'}",
+            ),
+            (
+                "src-tauri/os/cairn-resources/Cargo.toml",
+                "[package]\nname='cairn-resources'\nversion='0.1.0'\n\
+                 [dependencies]\ncairn-core={path='../cairn-core'}",
+            ),
+            ("src-tauri/os/cairn-common/src/lib.rs", "// crate"),
+            ("src-tauri/os/cairn-core/src/lib.rs", "// crate"),
+            ("src-tauri/os/cairn-resources/src/lib.rs", "// crate"),
+            (common, "// callee"),
+            (web, "// caller with three arguments"),
+            (node, "// calls issue::read_issue"),
+            ("src-tauri/Cargo.lock", "// lock"),
+            (
+                "scripts/check-rust.ts",
+                "// clippy --workspace --all-targets",
+            ),
+        ] {
+            write(file, content);
+        }
+        let c1 = commit("main breaks cairn-core's lib test");
+        write(web, "// caller with four arguments");
+        write(node, "// calls a removed issue::read_issue");
+        let c2 = commit("main repairs cairn-core and breaks cairn-resources' lib test");
+        write("advance.txt", "main moves on");
+        let c3 = commit("main advances");
+        let branch = |name: &str, from: &str, file: &str| {
+            git(&["checkout", "-b", name, from]);
+            write(file, "// branch edit");
+            commit(name)
+        };
+        let core_untouched = branch("core-untouched", &c1, "unrelated.txt");
+        let core_repair = branch("core-repair", &c1, common);
+        let core_crate = branch("core-crate", &c1, "src-tauri/os/cairn-core/src/lib.rs");
+        let lint_untouched = branch("lint-untouched", &c2, "unrelated.txt");
+        let lint_file = branch("lint-file", &c2, node);
+        let lint_crate = branch("lint-crate", &c2, "src-tauri/os/cairn-resources/src/lib.rs");
+        let lint_lock = branch("lint-lock", &c2, "src-tauri/Cargo.lock");
+        // Possible repairs no diagnostic names: a file in a crate the failing
+        // crate depends on, directly and transitively.
+        let lint_dependency = branch(
+            "lint-dependency",
+            &c2,
+            "src-tauri/os/cairn-core/src/issue.rs",
+        );
+        let lint_transitive = branch(
+            "lint-transitive",
+            &c2,
+            "src-tauri/os/cairn-common/src/lib.rs",
+        );
+
+        let db = Arc::new(
+            LocalDb::open_migrated_for_test(home.path().join("lib-test-breaks.db"))
+                .await
+                .unwrap(),
+        );
+        db.execute_script(format!(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,default_branch,created_at,updated_at)
+               VALUES('p','w','Project','cairn','{repo}','{c3}',1,1);
+             INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at)
+               VALUES('i','p',1,'I','active','active','none',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
+               VALUES('e','r','i','p','running',1,1);
+             INSERT INTO jobs(id,project_id,issue_id,execution_id,status,node_name,uri_segment,branch,created_at,updated_at)
+               VALUES('j','p','i','e','running','builder','builder','review',1,1);
+             INSERT INTO turn_end_check_attempts(id,job_id,state,created_at,updated_at)
+               VALUES('a1','j','running',1,1),('a2','j','running',1,1);",
+            repo = repo.to_string_lossy(),
+        ))
+        .await
+        .unwrap();
+        let search = Arc::new(
+            crate::storage::SearchIndex::open_or_create(home.path().join("search")).unwrap(),
+        );
+        let orch = crate::orchestrator::Orchestrator::builder(
+            Arc::new(crate::db::DbState::new(db.clone(), search)),
+            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+            home.path().to_path_buf(),
+            crate::resource_support::testing::port(),
+        )
+        .jj_binary_path(bin.clone())
+        .build();
+        let jj = crate::jj::environment(&bin, home.path());
+        let repository = crate::jj::coordinate_repository(&jj, home.path(), repo).unwrap();
+
+        // The review rust-lint check exactly as this repository declares it.
+        let checks = HashMap::from([(
+            "rust-lint".to_string(),
+            serde_json::from_value::<crate::config::project_settings::CheckCommand>(
+                serde_json::json!({
+                    "command": "bun run check:rust",
+                    "when": "review",
+                    "verdictPlatforms": ["linux"],
+                }),
+            )
+            .unwrap(),
+        )]);
+        let gate_at = |head: &str, changed: &str| {
+            let entries = jj::tree_entries(&jj, &repository, head).unwrap();
+            let blobs = TreeBlobs {
+                jj: &jj,
+                repository: &repository,
+            };
+            let tree = TreeSnapshot::new(Some(&entries), &blobs);
+            let inputs = ResolvedInputs::resolve(&checks, &HashMap::new(), &tree);
+            let changed = [crate::jj::GraphFileChange {
+                path: changed.into(),
+                previous_path: None,
+                status: "modified".into(),
+                additions: 1,
+                deletions: 0,
+            }];
+            let plans = crate::execution::selection::plan_checks(&checks, &inputs, &changed, "");
+            let proofs =
+                super::super::review_compile_proofs(&plans, &checks, &inputs, &changed, &tree);
+            super::super::ReviewCompileGate {
+                db: db.clone(),
+                project: "p".into(),
+                project_key: "cairn".into(),
+                jj: jj.clone(),
+                repository: repository.clone(),
+                head: head.into(),
+                proofs,
+            }
+        };
+        let held_lanes = |head: String, changed: &'static str| {
+            let gate = gate_at(&head, changed);
+            async move { gate.refresh().await }
+        };
+        let stored = |check: &'static str, at: String| {
+            let db = db.clone();
+            async move {
+                let (json, complete) = db
+                    .query_one(
+                        "SELECT compile_diagnostic_json, complete FROM check_result_observations
+                         WHERE check_name=?1 AND commit_sha=?2 AND cadence='main'",
+                        cairn_db::turso::params![check, at.as_str()],
+                        |row| Ok((row.opt_text(0)?, row.i64(1)?)),
+                    )
+                    .await
+                    .unwrap();
+                let evidence: StoredCompileEvidence =
+                    serde_json::from_str(&json.expect("main recorded the compile diagnostic"))
+                        .unwrap();
+                (evidence.failure().expect("a failed compile"), complete)
+            }
+        };
+        let observations = |check: &'static str, at: String| {
+            let db = db.clone();
+            async move {
+                db.query_one(
+                    "SELECT COUNT(*) FROM check_result_observations
+                     WHERE check_name=?1 AND commit_sha=?2",
+                    cairn_db::turso::params![check, at.as_str()],
+                    |row| row.i64(0),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        // Main's rust-tests run at c1, through the production recorder.
+        run_lanes(
+            &db,
+            None,
+            CheckConsumer::MainCadence,
+            &c1,
+            "a2",
+            &[FakeLane {
+                plan: lane_plan("rust-tests", "bun run test:rust:full", "linux"),
+                input: "main-rust-tests".into(),
+                exit: 101,
+                output: RUST_TESTS_380956.into(),
+            }],
+            "linux",
+        )
+        .await;
+        let (core_break, complete) = stored("rust-tests", c1.clone()).await;
+        assert_eq!(complete, 0, "a compile-blocked test run is incomplete");
+        assert_eq!(
+            core_break.targets,
+            CompileTargets::from([("cairn-core".into(), [CompileTarget::LibTest].into())])
+        );
+        let diagnostic = core_break.fingerprint.diagnostics.first().unwrap();
+        assert_eq!(diagnostic.code, "E0061");
+        assert!(
+            diagnostic
+                .sites
+                .iter()
+                .any(|(path, _, _)| path == "os/cairn-common/src/read.rs"),
+            "the note's site in the callee's crate is kept: {:?}",
+            diagnostic.sites
+        );
+
+        // Another command's break does not hold rust-lint: which targets
+        // clippy enables (a `required-features` test, say) is not modeled.
+        assert!(held_lanes(core_untouched.clone(), "unrelated.txt")
+            .await
+            .is_empty());
+        // Main's own rust-lint recording the same break holds it.
+        let e0061 = &RUST_TESTS_380956[RUST_TESTS_380956.find("error[E0061]").unwrap()
+            ..RUST_TESTS_380956.find("error: could not compile").unwrap()];
+        run_lanes(
+            &db,
+            None,
+            CheckConsumer::MainCadence,
+            &c1,
+            "a2",
+            &[FakeLane {
+                plan: lane_plan("rust-lint", "bun run check:rust", "linux"),
+                input: "main-rust-lint-c1".into(),
+                exit: 1,
+                output: format!(
+                    "{e0061}error: could not compile `cairn-core` (lib test) due to 1 previous error\n\
+                     error: script \"check:rust\" exited with code 1\n"
+                ),
+            }],
+            "linux",
+        )
+        .await;
+        assert_eq!(
+            held_lanes(core_untouched.clone(), "unrelated.txt")
+                .await
+                .into_keys()
+                .collect::<Vec<_>>(),
+            ["rust-lint"]
+        );
+        // A repair in the callee's crate, which only the note names, and an
+        // edit to the failing crate both run.
+        assert!(held_lanes(core_repair.clone(), common).await.is_empty());
+        assert!(
+            held_lanes(core_crate.clone(), "src-tauri/os/cairn-core/src/lib.rs")
+                .await
+                .is_empty()
+        );
+
+        // A review rust-tests red on main's exact signature is main's; a
+        // different error is the branch's own.
+        let review_rust_tests = |input: &str, output: String| FakeLane {
+            plan: lane_plan("rust-tests", "bun run test:rust", "linux"),
+            input: input.into(),
+            exit: 101,
+            output,
+        };
+        let (outcomes, _) = run_lanes(
+            &db,
+            Some(&orch),
+            CheckConsumer::TurnEnd,
+            &core_untouched,
+            "a1",
+            &[review_rust_tests(
+                "review-rust-tests-other",
+                RUST_TESTS_380956.replace("E0061", "E0060"),
+            )],
+            "linux",
+        )
+        .await;
+        assert_eq!(
+            outcomes[0].failure_kind, None,
+            "{}",
+            outcomes[0].output_tail
+        );
+        assert!(!outcomes[0].passed);
+        let (outcomes, _) = run_lanes(
+            &db,
+            Some(&orch),
+            CheckConsumer::TurnEnd,
+            &core_untouched,
+            "a1",
+            &[review_rust_tests(
+                "review-rust-tests",
+                RUST_TESTS_380956.into(),
+            )],
+            "linux",
+        )
+        .await;
+        assert_eq!(
+            outcomes[0].failure_kind,
+            Some(CheckFailureKind::BaseCompileHeld),
+            "{}",
+            outcomes[0].output_tail
+        );
+        assert!(outcomes[0].output_tail.contains("E0061"));
+        let holds = super::super::store::held_for_head(&db, "j", &core_untouched)
+            .await
+            .unwrap();
+        let [hold] = holds.as_slice() else {
+            panic!("the attributed rust-tests lane is held: {holds:?}");
+        };
+        assert_eq!(hold.key.check_name, "rust-tests");
+        assert!(matches!(
+            hold.evidence.origin,
+            super::super::store::HoldOrigin::Result { .. }
+        ));
+
+        // Main's rust-lint run at c2, which carries its lint result file.
+        run_lanes(
+            &db,
+            None,
+            CheckConsumer::MainCadence,
+            &c2,
+            "a2",
+            &[FakeLane {
+                plan: lane_plan("rust-lint", "bun run check:rust", "linux"),
+                input: "main-rust-lint".into(),
+                exit: 1,
+                output: format!("{RUST_LINT_380168}{RUST_LINT_380168_RESULT}\n"),
+            }],
+            "linux",
+        )
+        .await;
+        let (resources_break, _) = stored("rust-lint", c2.clone()).await;
+        assert_eq!(
+            resources_break.targets,
+            CompileTargets::from([("cairn-resources".into(), [CompileTarget::LibTest].into())])
+        );
+        assert_eq!(
+            resources_break
+                .fingerprint
+                .diagnostics
+                .first()
+                .unwrap()
+                .code,
+            "E0425"
+        );
+
+        // On c2 only the E0425 break applies: c2 edited E0061's file.
+        let gate = gate_at(&lint_untouched, "unrelated.txt");
+        let held = gate.refresh().await;
+        assert_eq!(held.keys().collect::<Vec<_>>(), ["rust-lint"]);
+        assert_eq!(
+            held["rust-lint"]
+                .fingerprint
+                .diagnostics
+                .first()
+                .unwrap()
+                .code,
+            "E0425"
+        );
+        // The failing file, any file of the failing crate, the lockfile, and
+        // any crate the failing crate builds against run.
+        for (head, changed) in [
+            (&lint_file, node),
+            (&lint_crate, "src-tauri/os/cairn-resources/src/lib.rs"),
+            (&lint_lock, "src-tauri/Cargo.lock"),
+            (&lint_dependency, "src-tauri/os/cairn-core/src/issue.rs"),
+            (&lint_transitive, "src-tauri/os/cairn-common/src/lib.rs"),
+        ] {
+            assert!(
+                held_lanes(head.clone(), changed).await.is_empty(),
+                "{changed}"
+            );
+        }
+
+        // The turn-end gate's admission hold, as it settles one for a lane
+        // with a placeable platform (that narrowing is covered by
+        // `a_held_review_lane_never_reaches_the_fleet_and_its_siblings_still_run`,
+        // whose host is the one placeable platform; this lane is Linux-only).
+        let reason = gate
+            .for_lane("rust-lint")
+            .await
+            .expect("main's rust-lint break holds the review rust-lint lane");
+        assert!(reason.line().contains("Held: main does not compile"));
+        assert!(gate
+            .settle(
+                "j",
+                "a1",
+                "rust-lint",
+                "review-lint",
+                reason,
+                super::super::store::HoldOrigin::Admission,
+            )
+            .await
+            .unwrap());
+        let lint = lane_plan("rust-lint", "bun run check:rust", "linux");
+
+        let review_lanes = [
+            FakeLane {
+                plan: lint.clone(),
+                input: "review-lint".into(),
+                exit: 0,
+                output: "ok".into(),
+            },
+            FakeLane {
+                plan: lane_plan("frontend-tests", "run frontend-tests", "linux"),
+                input: "review-frontend".into(),
+                exit: 0,
+                output: "ok".into(),
+            },
+        ];
+        let (outcomes, executed) = run_lanes(
+            &db,
+            Some(&orch),
+            CheckConsumer::TurnEnd,
+            &lint_untouched,
+            "a1",
+            &review_lanes,
+            "linux",
+        )
+        .await;
+        assert_eq!(executed, ["frontend-tests"]);
+        assert_eq!(
+            outcomes[0].failure_kind,
+            Some(CheckFailureKind::BaseCompileHeld)
+        );
+        assert_eq!(observations("rust-lint", lint_untouched.clone()).await, 0);
+        // Main and manual cadences on the held head run it.
+        for consumer in [CheckConsumer::Requested, CheckConsumer::MainCadence] {
+            let (_, executed) = run_lanes(
+                &db,
+                None,
+                consumer,
+                &lint_untouched,
+                "a1",
+                &review_lanes[..1],
+                "linux",
+            )
+            .await;
+            assert_eq!(executed, ["rust-lint"], "{consumer:?}");
+        }
+
+        // Recovery is platform-strict: once main passes rust-lint past the
+        // break, only a Linux pass clears the Linux lane.
+        let at_tip = |proofs: HashMap<String, LaneProof>| {
+            let (db, jj, repository, tip) = (&db, &jj, &repository, c3.as_str());
+            async move {
+                evaluate(
+                    Evaluation {
+                        db,
+                        project: "p",
+                        project_key: "cairn",
+                        jj,
+                        repository,
+                        head: tip,
+                        default_tip: tip,
+                        now_ms: chrono::Utc::now().timestamp_millis(),
+                    },
+                    &proofs,
+                    CompileMatch::Admission(None),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        assert!(at_tip(gate.proofs.clone()).await.contains_key("rust-lint"));
+        for (platform, input) in [("macos", "main-lint-mac"), ("linux", "main-lint-linux")] {
+            run_lanes(
+                &db,
+                None,
+                CheckConsumer::MainCadence,
+                &c3,
+                "a2",
+                &[FakeLane {
+                    plan: lane_plan("rust-lint", "bun run check:rust", platform),
+                    input: input.into(),
+                    exit: 0,
+                    output: "ok".into(),
+                }],
+                platform,
+            )
+            .await;
+            let platforms = db
+                .query_all(
+                    "SELECT verdict_platform FROM check_result_observations
+                     WHERE check_name='rust-lint' AND commit_sha=?1 AND verdict='passed'",
+                    cairn_db::turso::params![c3.as_str()],
+                    |row| row.text(0),
+                )
+                .await
+                .unwrap();
+            assert!(platforms.iter().any(|p| p == platform), "{platforms:?}");
+            let still_held = at_tip(gate.proofs.clone()).await.contains_key("rust-lint");
+            assert_eq!(still_held, platform == "macos", "after the {platform} pass");
+        }
+    }
+
+    /// A recheck keeps a hold only on what the held lane proved. Main recorded
+    /// one signature twice on Linux: as a `(lib)` failure of a library check
+    /// and as a `(lib test)` failure of a test build. A newer pass of the
+    /// library check answers its own witness, so a library-only lane is
+    /// released, as a fresh admission would place it, while a lane that builds
+    /// the tests stays held. A hold recorded without its proof fails open.
+    #[tokio::test]
+    async fn a_recheck_judges_a_hold_by_the_proof_that_admitted_it() {
+        use super::super::store;
+        use crate::storage::RowExt;
+        use std::sync::Arc;
+
+        const TEST_COMMAND: &str = "cargo test --manifest-path src-tauri/Cargo.toml -p cairn-core";
+        let bin = crate::jj::tests::jj_bin().expect("jj is a required test toolchain");
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let broken = commit_broken_main(project.path());
+        let git = |args: &[&str]| crate::jj::tests::git_stdout(project.path(), args);
+        let commit_file = |file: &str| {
+            std::fs::write(project.path().join(file), "// edit").unwrap();
+            git(&["add", "-A"]);
+            git(&["commit", "-m", file]);
+            git(&["rev-parse", "HEAD"]).trim().to_string()
+        };
+        let tip = commit_file("advance.txt");
+        git(&["checkout", "-b", "review", &tip]);
+        let head = commit_file("unrelated.txt");
+
+        let db = Arc::new(
+            LocalDb::open_migrated_for_test(home.path().join("recheck-proof.db"))
+                .await
+                .unwrap(),
+        );
+        db.execute_script(format!(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,default_branch,created_at,updated_at)
+               VALUES('p','w','Project','cairn','{repo}','{tip}',1,1);
+             INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at)
+               VALUES('i','p',1,'I','active','active','none',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
+               VALUES('e','r','i','p','running',1,1);
+             INSERT INTO jobs(id,project_id,issue_id,execution_id,status,node_name,uri_segment,branch,created_at,updated_at)
+               VALUES('j','p','i','e','running','builder','builder','{head}',1,1);
+             INSERT INTO turn_end_check_attempts(id,job_id,state,created_at,updated_at)
+               VALUES('a1','j','running',1,1);",
+            repo = project.path().to_string_lossy(),
+        ))
+        .await
+        .unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let record =
+            |id: &'static str, check: &'static str, at: &str, exit: i64, evidence: String| {
+                let (db, at) = (db.clone(), at.to_string());
+                async move {
+                    db.execute(
+                        "INSERT INTO check_result_observations
+                     (id, project_id, commit_sha, tree_hash, check_name, input_hash,
+                      environment_fingerprint, exit_code, verdict, complete, reusable,
+                      parser_version, result_schema_version, ran_at, duration_ms, cadence,
+                      output_tail, verdict_platform, compile_diagnostic_json)
+                     VALUES(?1,'p',?2,'tree',?3,?1,'env',?4,?5,1,1,1,1,?6,5,'main','','linux',?7)",
+                        cairn_db::turso::params![
+                            id,
+                            at.as_str(),
+                            check,
+                            exit,
+                            if exit == 0 { "passed" } else { "failed" },
+                            now,
+                            evidence
+                        ],
+                    )
+                    .await
+                    .unwrap();
+                }
+            };
+        let failed = |command: &str, kind: &str| {
+            let output = format!(
+                "{SOURCE_ERROR}error: could not compile `cairn-core` ({kind}) due to 1 previous error"
+            );
+            let failure = compile_failure(&output, |path| Some(path.into())).unwrap();
+            serde_json::to_string(&super::super::StoredCompileEvidence::Failed {
+                fingerprint: failure.fingerprint,
+                command: command.into(),
+                cargo_packages: BTreeSet::new(),
+                targets: failure.targets,
+            })
+            .unwrap()
+        };
+        record(
+            "library-break",
+            "macos-compile",
+            &broken,
+            101,
+            failed(MAIN_COMPILE_COMMAND, "lib"),
+        )
+        .await;
+        record(
+            "test-break",
+            "external-host",
+            &broken,
+            101,
+            failed(TEST_COMMAND, "lib test"),
+        )
+        .await;
+
+        let search = Arc::new(
+            crate::storage::SearchIndex::open_or_create(home.path().join("search")).unwrap(),
+        );
+        let orch = crate::orchestrator::Orchestrator::builder(
+            Arc::new(crate::db::DbState::new(db.clone(), search)),
+            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+            home.path().to_path_buf(),
+            crate::resource_support::testing::port(),
+        )
+        .jj_binary_path(bin.clone())
+        .build();
+        let jj = crate::jj::environment(&bin, home.path());
+        let repository =
+            crate::jj::coordinate_repository(&jj, home.path(), project.path()).unwrap();
+        let tests_proof = LaneProof {
+            platforms: BTreeSet::from(["linux".to_string()]),
+            compile: RustCompileProof {
+                crates: BTreeSet::from(["cairn-core".to_string()]),
+                lib_tests: BTreeSet::from(["cairn-core".to_string()]),
+                ..Default::default()
+            },
+        };
+        let gate = super::super::ReviewCompileGate {
+            db: db.clone(),
+            project: "p".into(),
+            project_key: "cairn".into(),
+            jj,
+            repository,
+            head: head.clone(),
+            proofs: HashMap::from([
+                (
+                    "library-lane".to_string(),
+                    library_proof(&["linux"], &["cairn-core"]),
+                ),
+                ("tests-lane".to_string(), tests_proof.clone()),
+                ("legacy-lane".to_string(), tests_proof),
+            ]),
+        };
+        // The legacy lane's hold is settled the way one was before holds
+        // carried their proof: by a gate that records none.
+        let proofless = super::super::ReviewCompileGate {
+            proofs: HashMap::new(),
+            ..gate.clone()
+        };
+        for lane in ["library-lane", "tests-lane", "legacy-lane"] {
+            let reason = gate
+                .for_lane(lane)
+                .await
+                .unwrap_or_else(|| panic!("{lane} is held"));
+            let settling = if lane == "legacy-lane" {
+                &proofless
+            } else {
+                &gate
+            };
+            assert!(settling
+                .settle(
+                    "j",
+                    "a1",
+                    lane,
+                    "input",
+                    reason,
+                    store::HoldOrigin::Admission
+                )
+                .await
+                .unwrap());
+        }
+        let legacy: String = db
+            .query_one(
+                "SELECT fingerprint_json FROM check_compile_holds WHERE check_name='legacy-lane'",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap();
+        assert!(!legacy.contains("\"proof\""), "{legacy}");
+
+        // The library check passes on main past the break.
+        let passed = serde_json::to_string(&super::super::StoredCompileEvidence::Passed {
+            command: MAIN_COMPILE_COMMAND.into(),
+            compiled_crates: BTreeSet::from(["cairn-core".into()]),
+        })
+        .unwrap();
+        record("library-pass", "macos-compile", &tip, 0, passed).await;
+        assert!(
+            gate.for_lane("library-lane").await.is_none(),
+            "a fresh admission places"
+        );
+        assert!(gate.for_lane("tests-lane").await.is_some());
+
+        // A wave in flight keeps the rearm from spawning.
+        let slot = orch.try_begin_turn_end_checks("j", "a1").ok().unwrap();
+        super::super::recheck_compile_holds(&orch, Some("p"), None).await;
+        let held = store::held_for_head(&db, "j", &head).await.unwrap();
+        assert_eq!(
+            held.iter()
+                .map(|hold| hold.key.check_name.as_str())
+                .collect::<Vec<_>>(),
+            ["tests-lane"]
+        );
+        let demands = store::pending_rearms(&db, Some("p")).await.unwrap();
+        let mut released = demands
+            .iter()
+            .flat_map(|demand| demand.lanes.iter().map(|lane| lane.check_name.as_str()))
+            .collect::<Vec<_>>();
+        released.sort_unstable();
+        assert_eq!(released, ["legacy-lane", "library-lane"]);
+        drop(slot);
+    }
+
     #[test]
     fn absolute_windows_diagnostic_paths_need_a_measured_root() {
         let repo_path = "src-tauri/os/cairn-core/src/lib.rs";
@@ -1543,15 +2567,16 @@ note: function defined here
             "{SOURCE_ERROR}{lib}\nerror: script \x60check:external-host\x60 exited with code 101"
         );
         let parse = |text| {
-            compile_fingerprint(text, |path| normalize_source_path(path, None, &entries)).unwrap()
+            compile_failure(text, |path| normalize_source_path(path, None, &entries))
+                .unwrap()
+                .fingerprint
         };
         let observed = parse(&mac);
         assert_eq!(observed, parse(&linux));
         assert_eq!(observed.diagnostics.first().unwrap().sites.len(), 2);
         let clipped = format!("…\n{linux}");
         assert!(
-            compile_fingerprint(&clipped, |path| normalize_source_path(path, None, &entries))
-                .is_none()
+            compile_failure(&clipped, |path| normalize_source_path(path, None, &entries)).is_none()
         );
     }
 }

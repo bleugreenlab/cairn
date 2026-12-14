@@ -40,7 +40,7 @@ pub(crate) fn review_compile_proofs(
             if check.when != CheckWhen::Review {
                 return None;
             }
-            let crates = guaranteed_rust_compile(plan, check, inputs, changed, tree)?;
+            let compile = guaranteed_rust_compile(plan, check, inputs, changed, tree)?;
             // The eligible OS constraint narrows the same platform predicate the
             // queue applies. Keeping platforms for currently offline machines is
             // intentional: a check can stand for one to reattach.
@@ -54,7 +54,7 @@ pub(crate) fn review_compile_proofs(
                 .filter(|platform| required.is_none_or(|os| os.eq_ignore_ascii_case(platform)))
                 .map(|platform| platform.to_ascii_lowercase())
                 .collect::<BTreeSet<_>>();
-            (!platforms.is_empty()).then(|| (plan.name.clone(), LaneProof { platforms, crates }))
+            (!platforms.is_empty()).then(|| (plan.name.clone(), LaneProof { platforms, compile }))
         })
         .collect()
 }
@@ -90,9 +90,12 @@ impl ReviewCompileGate {
         };
         let mut fingerprint =
             serde_json::to_value(&reason.fingerprint).map_err(|error| error.to_string())?;
+        // A recheck judges the hold by the proof that admitted it.
         if let Some(proof) = self.proofs.get(name) {
             fingerprint["platforms"] =
                 serde_json::to_value(&proof.platforms).map_err(|error| error.to_string())?;
+            fingerprint["proof"] =
+                serde_json::to_value(&proof.compile).map_err(|error| error.to_string())?;
         }
         let evidence = HoldEvidence {
             project_id: self.project.clone(),
@@ -180,8 +183,8 @@ pub(crate) async fn attribute_review_compile(
     output: &str,
     publication: Option<&str>,
 ) -> Option<crate::execution::checks::CheckOutcome> {
-    use crate::execution::checks::{compile_fingerprint, reported_cargo_packages, CheckOutcome};
-    let raw = compile_fingerprint(output, |path| Some(path.to_string()))?;
+    use crate::execution::checks::{compile_failure, reported_cargo_packages, CheckOutcome};
+    let raw = compile_failure(output, |path| Some(path.to_string()))?.fingerprint;
     let packages = reported_cargo_packages(output);
     let coords = crate::execution::checks_turn_end::resolve_job_coords(&db, job)
         .await
@@ -220,10 +223,7 @@ pub(crate) async fn attribute_review_compile(
         head: head.into(),
         proofs: HashMap::from([(
             name.into(),
-            LaneProof {
-                platforms: BTreeSet::from([platform.into()]),
-                crates: signature.crates.clone(),
-            },
+            LaneProof::observed(BTreeSet::from([platform.into()]), &signature.crates),
         )]),
     };
     let reason = gate
@@ -370,28 +370,15 @@ pub(crate) async fn recheck_compile_holds(
         };
         let mut resolved = Vec::new();
         for hold in holds {
-            if hold.key.sealed_commit == head && hold.evidence.merge_base == *base {
-                // Re-evaluate against the original witness even at the same
-                // coordinates: a newer observation may now answer the lane.
-                let Ok(signature) = serde_json::from_str::<
-                    crate::execution::checks::CompileFingerprint,
-                >(&hold.evidence.fingerprint_json) else {
-                    continue;
-                };
+            // Re-evaluate against the original witness even at the same
+            // coordinates: a newer observation may now answer the lane. The
+            // lane keeps exactly the proof that admitted the hold; a hold
+            // recorded without one fails open.
+            let held_proof = (hold.key.sealed_commit == head && hold.evidence.merge_base == *base)
+                .then(|| held_proof(&hold.evidence.fingerprint_json))
+                .flatten();
+            if let Some((signature, proof)) = held_proof {
                 let name = &hold.key.check_name;
-                #[derive(serde::Deserialize)]
-                struct PlacementProof {
-                    platforms: BTreeSet<String>,
-                }
-                let Ok(PlacementProof { platforms }) =
-                    serde_json::from_str(&hold.evidence.fingerprint_json)
-                else {
-                    continue;
-                };
-                let proof = LaneProof {
-                    platforms,
-                    crates: signature.crates.clone(),
-                };
                 let proofs = HashMap::from([(name.clone(), proof)]);
                 let mode = match hold.evidence.origin {
                     HoldOrigin::Admission => CompileMatch::Admission(Some(&signature)),
@@ -499,6 +486,26 @@ pub(crate) async fn recheck_compile_holds(
         );
         Err(failed.join("; "))
     }
+}
+
+/// The signature a hold was settled on and the proof that admitted it.
+fn held_proof(
+    fingerprint_json: &str,
+) -> Option<(crate::execution::checks::CompileFingerprint, LaneProof)> {
+    #[derive(serde::Deserialize)]
+    struct PlacementProof {
+        platforms: BTreeSet<String>,
+        proof: crate::execution::inputs::RustCompileProof,
+    }
+    let signature = serde_json::from_str(fingerprint_json).ok()?;
+    let PlacementProof { platforms, proof } = serde_json::from_str(fingerprint_json).ok()?;
+    Some((
+        signature,
+        LaneProof {
+            platforms,
+            compile: proof,
+        },
+    ))
 }
 
 // The branch may still point at the broken tree. Use the tip only to

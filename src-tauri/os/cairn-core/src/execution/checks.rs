@@ -130,10 +130,10 @@ use failure::{
     with_build_service_advisory, FailureClassification,
 };
 pub(crate) use failure::{
-    check_result_from_cell_outcome, compile_fingerprint, host_ended_compile,
-    reported_cargo_packages, CheckExecutionFailure, CompileFingerprint, HostEnding, StopEnding,
-    StoredCompileEvidence, SubstrateFailure, SubstrateFailureShape, MAIN_COMPILE_LANES,
-    OUTPUT_TAIL_CHARS,
+    check_result_from_cell_outcome, compile_failure, host_ended_compile, reported_cargo_packages,
+    CheckExecutionFailure, CompileFailure, CompileFingerprint, CompileTarget, CompileTargets,
+    HostEnding, StopEnding, StoredCompileEvidence, SubstrateFailure, SubstrateFailureShape,
+    MAIN_COMPILE_LANES, OUTPUT_TAIL_CHARS,
 };
 #[cfg(test)]
 use failure::{

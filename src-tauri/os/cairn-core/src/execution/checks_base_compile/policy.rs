@@ -1,6 +1,29 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::execution::checks::{CompileTarget, CompileTargets};
+use crate::execution::inputs::RustCompileProof;
+
 use super::Candidate;
+
+/// Whether a lane certain to compile `proof` builds a target a recorded break
+/// failed in. A lane that reruns the recording `command` reaches it whatever
+/// the targets. Otherwise a library failure reaches a lane that builds the
+/// library, a library-test failure one that builds that test target, and a
+/// test, binary or binary-test failure only one that reported it itself.
+pub(super) fn reaches(
+    targets: &CompileTargets,
+    command: Option<&str>,
+    proof: &RustCompileProof,
+) -> bool {
+    if proof.replays.is_some() && proof.replays.as_deref() == command {
+        return true;
+    }
+    targets.iter().any(|(krate, kinds)| {
+        proof.all_targets.contains(krate)
+            || (kinds.contains(&CompileTarget::Lib) && proof.crates.contains(krate))
+            || (kinds.contains(&CompileTarget::LibTest) && proof.lib_tests.contains(krate))
+    })
+}
 
 /// Changes that make it unsafe to infer that a historical compiler failure
 /// still applies. A rename participates on both its old and new sides.
@@ -139,6 +162,59 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["linux"]
         );
+    }
+
+    #[test]
+    fn a_break_reaches_only_a_lane_that_builds_its_failing_target() {
+        use CompileTarget::*;
+        let set = |crates: &[&str]| crates.iter().map(|c| c.to_string()).collect();
+        let library = RustCompileProof {
+            crates: set(&["core"]),
+            ..Default::default()
+        };
+        let tests = RustCompileProof {
+            crates: set(&["core"]),
+            lib_tests: set(&["core"]),
+            ..Default::default()
+        };
+        let every = RustCompileProof {
+            crates: set(&["core"]),
+            lib_tests: set(&["core"]),
+            all_targets: set(&["core"]),
+            replays: None,
+        };
+        let failed = |kinds: &[CompileTarget]| {
+            CompileTargets::from([("core".to_string(), kinds.iter().copied().collect())])
+        };
+        for (kinds, expected) in [
+            (vec![Lib], [true, true, true]),
+            (vec![LibTest], [false, true, true]),
+            (vec![Test], [false, false, true]),
+            (vec![Bin], [false, false, true]),
+            (vec![BinTest], [false, false, true]),
+            (vec![Lib, LibTest], [true, true, true]),
+        ] {
+            let reached =
+                [&library, &tests, &every].map(|proof| reaches(&failed(&kinds), None, proof));
+            assert_eq!(reached, expected, "{kinds:?}");
+        }
+        // A lane on other crates is never reached.
+        let other = CompileTargets::from([("other".to_string(), [Lib].into())]);
+        assert!(!reaches(&other, None, &every));
+        // A replaying lane is reached only by its own command's failures,
+        // whatever their kind, and by nothing else it does not prove.
+        let rerun = RustCompileProof {
+            replays: Some("bun run check:rust".into()),
+            ..Default::default()
+        };
+        let test_only = failed(&[Test]);
+        assert!(reaches(&test_only, Some("bun run check:rust"), &rerun));
+        assert!(!reaches(
+            &test_only,
+            Some("cargo test --features agy-contract"),
+            &rerun
+        ));
+        assert!(!reaches(&failed(&[Lib, LibTest]), None, &rerun));
     }
 
     #[test]

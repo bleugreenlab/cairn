@@ -537,15 +537,72 @@ impl ResolvedInputs {
             .collect()
     }
 
-    /// A lower bound on crates compiled by an invocation that is already
-    /// proven to build the given roots' libraries. Reverse edges never enter
-    /// this proof. Dev edges apply only to roots whose tests are built.
+    /// The members `scripts/check-rust.ts` compiles: it runs clippy with
+    /// `--workspace --all-targets` whatever the diff, so a passing run of it
+    /// compiled whatever its own configuration enables in every member.
+    /// `None` when the script is absent or the graph is unmodeled.
+    pub(crate) fn rust_lint_workspace_members(
+        &self,
+        tree: &TreeSnapshot<'_>,
+    ) -> Option<BTreeSet<String>> {
+        let graph = self.rust_graph.as_ref()?;
+        let entries = tree.entries?;
+        (graph.unmodeled.is_none()
+            && entries
+                .iter()
+                .any(|(path, _)| path == "scripts/check-rust.ts"))
+        .then(|| graph.nodes.keys().cloned().collect())
+    }
+
+    /// The roots of every workspace crate the named crates build against,
+    /// transitively, through any declared edge, optional and dev ones
+    /// included. A repair of a break can live in any of them without the
+    /// diagnostic naming it: a removed export restored, say.
+    pub(super) fn rust_dependency_roots<'a>(
+        &self,
+        crates: impl IntoIterator<Item = &'a str>,
+    ) -> Option<BTreeSet<String>> {
+        let graph = self.rust_graph.as_ref()?;
+        if graph.unmodeled.is_some() {
+            return None;
+        }
+        let mut stack = crates.into_iter().collect::<Vec<_>>();
+        let mut seen = BTreeSet::new();
+        let mut roots = BTreeSet::new();
+        while let Some(name) = stack.pop() {
+            if !seen.insert(name) {
+                continue;
+            }
+            let node = graph.nodes.get(name)?;
+            if node.roots_unknown {
+                return None;
+            }
+            roots.extend(node.roots.iter().cloned());
+            let edges = &node.rust_compile;
+            stack.extend(
+                node.deps
+                    .iter()
+                    .chain(&edges.normal)
+                    .chain(&edges.dev)
+                    .chain(&edges.build)
+                    .map(String::as_str),
+            );
+        }
+        Some(roots)
+    }
+
+    /// A lower bound on what an invocation compiles when it is already proven
+    /// to build the given roots' libraries, and their library tests when
+    /// `test_roots`. Reverse edges never enter this proof. Dev edges apply
+    /// only to roots whose tests are built. No cargo invocation is proven to
+    /// build every target: a target with `required-features` the invocation
+    /// does not enable is skipped.
     pub(crate) fn guaranteed_rust_compile(
         &self,
         roots: &BTreeSet<String>,
         test_roots: bool,
         tree: &TreeSnapshot<'_>,
-    ) -> Option<BTreeSet<String>> {
+    ) -> Option<RustCompileProof> {
         let graph = self.rust_graph.as_ref()?;
         if graph.unmodeled.is_some() || roots.is_empty() {
             return None;
@@ -575,7 +632,15 @@ impl ResolvedInputs {
                 stack.extend(edges.build.iter().map(String::as_str));
             }
         }
-        Some(compiled)
+        Some(RustCompileProof {
+            crates: compiled,
+            lib_tests: if test_roots {
+                roots.clone()
+            } else {
+                BTreeSet::new()
+            },
+            ..RustCompileProof::default()
+        })
     }
 
     pub(super) fn rust_crate_root(&self, name: &str) -> Option<&str> {
@@ -632,6 +697,36 @@ impl ResolvedInputs {
         tree: &TreeSnapshot<'_>,
     ) -> InputSelector {
         resolve_one(check, &self.extra_inputs, tree)
+    }
+}
+
+/// What a resolved Rust invocation is certain to compile, by target kind.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RustCompileProof {
+    /// Libraries, the roots' and their certain forward dependencies'.
+    #[serde(default)]
+    pub(crate) crates: BTreeSet<String>,
+    /// Crates whose library test target is compiled.
+    #[serde(default)]
+    pub(crate) lib_tests: BTreeSet<String>,
+    /// Crates every one of whose targets is compiled. Only a lane that
+    /// reported failures in them proves this.
+    #[serde(default)]
+    pub(crate) all_targets: BTreeSet<String>,
+    /// A command whose selection and configuration do not depend on the
+    /// change: the invocation reruns it, so a failure that same command
+    /// recorded on the same platform recurs whatever its target kind.
+    #[serde(default)]
+    pub(crate) replays: Option<String>,
+}
+
+impl RustCompileProof {
+    /// Every crate the invocation compiles some target of.
+    pub(crate) fn touched(&self) -> BTreeSet<String> {
+        let mut crates = self.crates.clone();
+        crates.extend(self.lib_tests.iter().cloned());
+        crates.extend(self.all_targets.iter().cloned());
+        crates
     }
 }
 
