@@ -11572,6 +11572,13 @@ pub struct LearnedResourceEstimate {
 /// older executor still relays such a denial, and the runner refuses it by
 /// name rather than prompting, which replaces that item's body with the
 /// refusal; nothing else differs.
+///
+/// cairn/9279 does not move the number. `EXECUTOR_NAME_ENV` names a variable
+/// the executor sets in the environment of the commands it launches, from the
+/// identity it already advertises; no message between runner and executor
+/// changes. A command run by an older executor finds the variable unset and
+/// falls back to the OS hostname, so a runner gets nothing wrong from either
+/// peer.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 201;
 
 /// The version `build.rs` derived from the paragraphs above

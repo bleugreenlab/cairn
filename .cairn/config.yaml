@@ -125,6 +125,7 @@ checks:
     # reads through constant paths, which the input-reads audit cannot see.
     impact:
     - scripts/tool-pin.ts
+    - scripts/lib/cgroup-memory.ts
     - scripts/lib/managed-tools.ts
     - scripts/lib/cache-home.ts
     - scripts/lib/claude-cli-smoke.ts
@@ -203,6 +204,7 @@ checks:
     # As codex-pin's: tool-pin.ts's closure and the Rust runner's inputs.
     impact:
     - scripts/tool-pin.ts
+    - scripts/lib/cgroup-memory.ts
     - scripts/lib/managed-tools.ts
     - scripts/lib/cache-home.ts
     - scripts/lib/claude-cli-smoke.ts
@@ -284,6 +286,7 @@ checks:
     # As codex-pin's: tool-pin.ts's closure and the Rust runner's inputs.
     impact:
     - scripts/tool-pin.ts
+    - scripts/lib/cgroup-memory.ts
     - scripts/lib/managed-tools.ts
     - scripts/lib/cache-home.ts
     - scripts/lib/claude-cli-smoke.ts
@@ -341,6 +344,7 @@ checks:
     - src-tauri/rust-toolchain*
     - rust-toolchain*
     - scripts/check-fmt.ts
+    - scripts/lib/cgroup-memory.ts
     - scripts/lib/check-base.ts
     - scripts/lib/findings.ts
     - scripts/lib/rust-process-outcome.ts
@@ -430,6 +434,7 @@ checks:
     # and takes the private crates from mirror-os).
     - scripts/workspace-hack.ts
     - scripts/mirror-os.ts
+    - scripts/lib/cgroup-memory.ts
     - scripts/lib/workspace-hack.ts
     - scripts/lib/rust-related.ts
     - scripts/lib/check-base.ts
@@ -506,6 +511,7 @@ checks:
     - src-tauri/os/cairn-db/src/storage/migration_files.rs
     - src-tauri/os/cairn-db/src/storage/retention.rs
     - scripts/check-migrations.ts
+    - scripts/lib/cgroup-memory.ts
     - scripts/lib/check-base.ts
     - scripts/lib/findings.ts
     - scripts/lib/rust-process-outcome.ts
@@ -563,6 +569,7 @@ checks:
     - src-tauri/**/Cargo.toml
     - scripts/check-executor-protocol*
     - scripts/executor-wire-paths.json
+    - scripts/lib/cgroup-memory.ts
     - scripts/lib/executor-protocol-headings.ts
     - scripts/lib/executor-contract-side.ts
     - scripts/lib/policy-contract-parity.ts
@@ -678,6 +685,7 @@ checks:
     - api/**
     - scripts/test-api.ts
     - scripts/lib/bun-runtime-pin.ts
+    - scripts/lib/cgroup-memory.ts
     - scripts/lib/check-base.ts
     - scripts/lib/findings.ts
     - scripts/lib/rust-process-outcome.ts
@@ -826,6 +834,7 @@ checks:
     # check-lint.ts and its import closure, held whole by input-reads.test.ts.
     - scripts/check-lint.ts
     - scripts/lib/adapters/eslint.ts
+    - scripts/lib/cgroup-memory.ts
     - scripts/lib/check-base.ts
     - scripts/lib/eslint-lint-result.ts
     - scripts/lib/findings.ts
@@ -917,6 +926,7 @@ checks:
     - scripts/rust-cache-env.ts
     - scripts/lib/adapters/clippy.ts
     - scripts/lib/cache-home.ts
+    - scripts/lib/cgroup-memory.ts
     - scripts/lib/check-base.ts
     - scripts/lib/extra-inputs.ts
     - scripts/lib/findings.ts
@@ -983,6 +993,7 @@ checks:
     - scripts/rust-cache-env.ts
     - scripts/lib/adapters/clippy.ts
     - scripts/lib/cache-home.ts
+    - scripts/lib/cgroup-memory.ts
     - scripts/lib/check-base.ts
     - scripts/lib/extra-inputs.ts
     - scripts/lib/findings.ts
@@ -1535,6 +1546,7 @@ checks:
     - packages/ui/src/uri-wasm/**
     - scripts/build-uri-wasm.ts
     # The script's import closure, which input-reads holds a write check to.
+    - scripts/lib/cgroup-memory.ts
     - scripts/lib/json-schema-ts.ts
     - scripts/lib/wasm-tools.ts
     - scripts/lib/pinned-download.ts
@@ -1589,6 +1601,7 @@ checks:
     - src-tauri/os/cairn-uri-wasm/**
     - packages/ui/src/uri-wasm/**
     - scripts/build-uri-wasm.ts
+    - scripts/lib/cgroup-memory.ts
     - scripts/lib/json-schema-ts.ts
     - scripts/lib/wasm-tools.ts
     - scripts/lib/pinned-download.ts

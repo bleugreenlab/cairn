@@ -89,12 +89,18 @@ fn digest<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// The per-run noise in an evidence line replaced by placeholders: absolute
-/// paths (a cell's checkout differs per machine), hex runs of seven characters
-/// or more (commits, digests, cell ids), and digit runs (pids, ports, counts,
-/// durations, timestamps).
+/// The per-run noise in an evidence line replaced by placeholders: the machine
+/// a producer marker names (`CAIRN_…_EXIT: <tool> exited <code> on <host>`),
+/// absolute paths (a cell's checkout differs per machine), hex runs of seven
+/// characters or more (commits, digests, cell ids), and digit runs (pids,
+/// ports, counts, durations, timestamps).
 pub(crate) fn normalize_evidence(line: &str) -> String {
     use std::sync::LazyLock;
+    static MARKER_HOST: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"^(CAIRN_[A-Z_]+_EXIT: .*? (?:exited -?[0-9]+|on PATH) on )[^\s:;]+")
+            .expect("valid regex")
+    });
+    let line = MARKER_HOST.replace(line.trim(), "${1}<host>");
     static PATH: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r#"(^|[\s'"`(=])(?:[A-Za-z]:[\\/]|/)[^\s'"`)]+"#).expect("valid regex")
     });
@@ -104,7 +110,7 @@ pub(crate) fn normalize_evidence(line: &str) -> String {
         LazyLock::new(|| regex::Regex::new(r"[0-9]+").expect("valid regex"));
     static SPACE: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"\s+").expect("valid regex"));
-    let line = PATH.replace_all(line.trim(), "${1}<path>");
+    let line = PATH.replace_all(&line, "${1}<path>");
     let line = HEX.replace_all(&line, "<hex>");
     let line = DIGITS.replace_all(&line, "#");
     SPACE.replace_all(&line, " ").into_owned()
@@ -505,6 +511,36 @@ mod tests {
             "error: spawn /home/b/.cairn/build-slots/12/target/debug/x failed after 87ms (pid 19, cell 0b77e1fa3)",
         );
         assert_eq!(one, two);
+    }
+
+    #[test]
+    fn a_producer_marker_signs_the_same_on_every_machine() {
+        for (one, two) in [
+            (
+                "CAIRN_INFRASTRUCTURE_EXIT: cargo nextest exited 101 on bgsrv-ub2 without a compiler diagnostic or test failure",
+                "CAIRN_INFRASTRUCTURE_EXIT: cargo nextest exited 101 on Mitchs-MacBook-Pro.local without a compiler diagnostic or test failure",
+            ),
+            (
+                "CAIRN_UNCLASSIFIED_EXIT: clippy exited 101 on bgsrv-ub2",
+                "CAIRN_UNCLASSIFIED_EXIT: clippy exited 101 on bginf-studio",
+            ),
+            (
+                "CAIRN_INFRASTRUCTURE_EXIT: clippy exited 101 on bgsrv-ub2: a compiler error without a source span names an I/O failure, not the code",
+                "CAIRN_INFRASTRUCTURE_EXIT: clippy exited 101 on fedora: a compiler error without a source span names an I/O failure, not the code",
+            ),
+            (
+                "CAIRN_INFRASTRUCTURE_EXIT: cargo-nextest is not on PATH on bgsrv-ub2; install it for this account: cargo install cargo-nextest --locked",
+                "CAIRN_INFRASTRUCTURE_EXIT: cargo-nextest is not on PATH on bginf-sp2; install it for this account: cargo install cargo-nextest --locked",
+            ),
+        ] {
+            assert_eq!(normalize_evidence(one), normalize_evidence(two), "{one}");
+            assert!(normalize_evidence(one).contains(" on <host>"), "{one}");
+        }
+        // A different tool is a different failure, whatever the machine.
+        assert_ne!(
+            normalize_evidence("CAIRN_UNCLASSIFIED_EXIT: clippy exited 101 on a"),
+            normalize_evidence("CAIRN_UNCLASSIFIED_EXIT: cargo nextest exited 101 on a"),
+        );
     }
 
     #[test]
