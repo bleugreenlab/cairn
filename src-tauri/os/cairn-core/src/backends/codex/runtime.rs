@@ -58,6 +58,39 @@ fn admit_native_goal_turn(
         // nodeless lifecycle and must not be admitted as a goal successor.
         return Ok(None);
     };
+    // A goal continuation can start before its predecessor's turn-end tail has
+    // recomputed the job. When the admission below would decide on that
+    // status (an ordinary turn end, not a handoff or a Stop), wait for the
+    // job's lane first, outside launch authority: the tail's own steps take
+    // that lock. Only this reader settles its turns, so no tail can begin for
+    // this predecessor while it waits here.
+    if crate::execution::jobs::goal_admission_reads_job_status(
+        db.clone(),
+        &job_id,
+        orch.process_state.get_current_turn_id(run_id).as_deref(),
+        provider_turn_id,
+    )? {
+        if let Some(wait) = orch.turn_end_tails.wait_for_job(&job_id) {
+            crate::orchestrator::lifecycle::emit_turn_end_step(
+                "goal_admission_waited_on_tail",
+                run_id,
+                Some(&job_id),
+                None,
+                if wait.settled { "settled" } else { "unsettled" },
+                wait.waited.as_micros(),
+            );
+            // The wait lasts through the tail's retries, so a tail still
+            // unfinished here is out of them or panicked: the steps that write
+            // what this admission decides on (the recompute, and the
+            // follow-ups that fail or block the job) have not all run, and no
+            // one of them stands in for the rest. Refuse to decide.
+            if !wait.settled {
+                return Err(format!(
+                    "Codex goal turn on job {job_id}: its predecessor's turn-end tail stopped short, so the job's status may not be current"
+                ));
+            }
+        }
+    }
     let launch_lock = orch.job_launch_lock(&job_id);
     let _launch_guard = launch_lock
         .lock()
@@ -3124,6 +3157,279 @@ mod tests {
             2,
             "each fenced start reasserts the pause and interrupts exactly that turn"
         );
+    }
+    /// The reader waits for its predecessor's turn-end tail only when the goal
+    /// start's admission decides on the job's status, which that tail writes.
+    /// After a handoff the predecessor's own end fences the start, so the
+    /// reader answers at once while the tail is still held. After an ordinary
+    /// end it waits for the tail, then fences a job the tail ended and admits
+    /// one still running.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn goal_admission_waits_on_the_turn_end_tail_only_after_an_ordinary_end() {
+        use crate::orchestrator::lifecycle::test_hooks::{self, Seam};
+        use std::time::Duration;
+        for case in ["handoff", "ended", "running"] {
+            let (db, orch) = persistent_codex_turn(&format!("codex-tail-wait-{case}"), "").await;
+            let _requests = register_goal_provider(&orch);
+            orch.turn_end_tails.run_on_lanes();
+            let identity = orch.process_state.capture_process_identity("r").unwrap();
+            let owner = orch
+                .process_state
+                .capture_turn_owner_for_identity(&identity)
+                .unwrap();
+            // The tail's recompute has run; hold it before its next step, with
+            // the status this case's recompute derives.
+            let derived = match case {
+                "ended" => "complete",
+                _ => "running",
+            };
+            let (held_tx, held) = std::sync::mpsc::channel::<()>();
+            let (release, release_rx) = std::sync::mpsc::channel::<()>();
+            let (held_tx, release_rx) = (Mutex::new(held_tx), Mutex::new(release_rx));
+            let hook_db = db.clone();
+            let _hook = test_hooks::set(
+                &orch.db.local,
+                Seam::TurnEndTailStep("reduce_nodeless_child"),
+                Arc::new(move || {
+                    let db = hook_db.clone();
+                    crate::storage::run_db_blocking(move || async move {
+                        db.execute("UPDATE jobs SET status = ?1 WHERE id = 'j'", (derived,))
+                            .await
+                            .map_err(|error| error.to_string())
+                    })
+                    .unwrap();
+                    let _ = held_tx.lock().unwrap().send(());
+                    let _ = release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10));
+                }),
+            );
+            let reason =
+                (case == "handoff").then_some(crate::models::TurnEndReason::ArtifactHandoff);
+
+            assert!(
+                crate::orchestrator::lifecycle::transition_owned_completion_to_warm(
+                    &orch,
+                    &identity,
+                    Some(&owner),
+                    Some((crate::models::TurnState::Complete, reason)),
+                ),
+                "{case}"
+            );
+            held.recv_timeout(Duration::from_secs(10))
+                .expect("the tail is held after its recompute");
+            let admission = {
+                let (orch, db, identity) = (orch.clone(), db.clone(), identity.clone());
+                std::thread::spawn(move || {
+                    admit_native_goal_turn(&orch, &db, "r", Some("s"), "p2", &identity)
+                })
+            };
+            std::thread::sleep(Duration::from_millis(300));
+            if case == "handoff" {
+                assert!(
+                    admission.is_finished(),
+                    "a handoff's fence needs no tail: the reader does not wait"
+                );
+            } else {
+                assert!(
+                    !admission.is_finished(),
+                    "{case}: the reader waits for the tail that writes the status"
+                );
+            }
+            release.send(()).unwrap();
+            let admitted = admission.join().unwrap().unwrap();
+            match case {
+                "handoff" => assert!(matches!(
+                    admitted,
+                    Some(GoalTurnAdmission::Deferred {
+                        fence: GoalTurnFence::ArtifactHandoff,
+                        ..
+                    })
+                )),
+                "ended" => assert!(matches!(
+                    admitted,
+                    Some(GoalTurnAdmission::Deferred {
+                        fence: GoalTurnFence::JobEnded,
+                        ..
+                    })
+                )),
+                _ => assert!(matches!(admitted, Some(GoalTurnAdmission::Admitted { .. }))),
+            }
+            let tails = orch.turn_end_tails.clone();
+            tokio::task::spawn_blocking(move || tails.wait_idle())
+                .await
+                .unwrap();
+        }
+    }
+    /// The real reader settles its turn, hands the tail to the job's lane and
+    /// goes straight back to its stream: its warm transition returns within
+    /// 100 ms of the settle, and every later notification is consumed while the
+    /// tail is still held.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_reader_drains_its_stream_while_the_turn_end_tail_is_held() {
+        use crate::orchestrator::lifecycle::test_hooks::{self, Seam};
+        use std::time::{Duration, Instant};
+        let (db, orch) = persistent_codex_turn("codex-reader-tail-held", "").await;
+        orch.turn_end_tails.run_on_lanes();
+        let (arrived_tx, arrived) = std::sync::mpsc::channel::<Instant>();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let (arrived_tx, release_rx) = (Mutex::new(arrived_tx), Mutex::new(release_rx));
+        let _hook = test_hooks::set(
+            &orch.db.local,
+            Seam::TurnEndTailStep("recompute"),
+            Arc::new(move || {
+                let _ = arrived_tx.lock().unwrap().send(Instant::now());
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(20));
+            }),
+        );
+        let mut notifications = vec![
+            json!({"method":"turn/completed","params":{"turn":{"id":"p1","status":"completed"}}}),
+        ];
+        for n in 0..20 {
+            notifications.push(json!({"method":"item/completed","params":{
+                "turnId":"p1","item":{"type":"reasoning","id":format!("late-{n}")}
+            }}));
+        }
+
+        let reader = {
+            let (orch, db) = (orch.clone(), db.clone());
+            std::thread::spawn(move || {
+                read_notifications(&orch, &db, notifications);
+                Instant::now()
+            })
+        };
+        let tail_started = arrived
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the tail reaches its held recompute");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !reader.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "the reader is blocked behind its turn-end tail"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let returned = reader.join().unwrap();
+        assert!(
+            returned.saturating_duration_since(tail_started) < Duration::from_secs(1),
+            "the reader drained its stream {:?} after the tail started",
+            returned.saturating_duration_since(tail_started)
+        );
+        assert_eq!(
+            text(&db, "SELECT state FROM turns WHERE id='t'")
+                .await
+                .as_deref(),
+            Some("complete"),
+            "the reader settled the turn before handing off its tail"
+        );
+        let releases = orch.turn_end_tails.reader_releases();
+        assert_eq!(releases.len(), 1, "one warm transition");
+        assert!(
+            releases[0] < Duration::from_millis(100),
+            "the reader returned {:?} after its settle, with the tail held",
+            releases[0]
+        );
+
+        release.send(()).unwrap();
+        let tails = orch.turn_end_tails.clone();
+        tokio::task::spawn_blocking(move || tails.wait_idle())
+            .await
+            .unwrap();
+    }
+    /// A goal start after an ordinary end waits out its predecessor tail's
+    /// retries: a follow-up that fails once (as a missing-return settlement
+    /// that hit the database before writing its abandonment would) holds the
+    /// admission through the backoff, which then decides on what the retried
+    /// tail wrote. A tail that never finishes leaves the job's status unwritten,
+    /// and the admission refuses rather than decide on it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn goal_admission_waits_out_its_tails_retries_and_refuses_an_unfinished_one() {
+        use crate::orchestrator::lifecycle::test_hooks::{self, Seam};
+        use std::time::Duration;
+        for case in ["recovers", "never_finishes"] {
+            let (db, orch) = persistent_codex_turn(&format!("codex-tail-retry-{case}"), "").await;
+            let _requests = register_goal_provider(&orch);
+            orch.turn_end_tails.run_on_lanes();
+            let failing = match case {
+                "recovers" => {
+                    orch.turn_end_tails.inject_failure("missing_return", 1);
+                    "missing_return"
+                }
+                _ => {
+                    orch.turn_end_tails.inject_failure("recompute", usize::MAX);
+                    "recompute"
+                }
+            };
+            let (failing_tx, failing_at) = std::sync::mpsc::channel::<()>();
+            let failing_tx = Mutex::new(failing_tx);
+            let _hook = test_hooks::set(
+                &orch.db.local,
+                Seam::TurnEndTailStep(failing),
+                Arc::new(move || {
+                    let _ = failing_tx.lock().unwrap().send(());
+                }),
+            );
+            let identity = orch.process_state.capture_process_identity("r").unwrap();
+            let owner = orch
+                .process_state
+                .capture_turn_owner_for_identity(&identity)
+                .unwrap();
+
+            assert!(
+                crate::orchestrator::lifecycle::transition_owned_completion_to_warm(
+                    &orch,
+                    &identity,
+                    Some(&owner),
+                    Some((crate::models::TurnState::Complete, None)),
+                )
+            );
+            failing_at
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the tail reaches its failing step");
+            let admission = {
+                let (orch, db, identity) = (orch.clone(), db.clone(), identity.clone());
+                std::thread::spawn(move || {
+                    admit_native_goal_turn(&orch, &db, "r", Some("s"), "p2", &identity)
+                })
+            };
+            std::thread::sleep(Duration::from_millis(60));
+            assert!(
+                !admission.is_finished(),
+                "{case}: the reader waits through the tail's backoff"
+            );
+
+            let decided = admission.join().unwrap();
+            assert!(
+                !orch.turn_end_tails.live_jobs().contains("j"),
+                "{case}: the admission decided only once the lane ended"
+            );
+            if case == "recovers" {
+                assert!(
+                    decided.is_ok(),
+                    "the retried tail finished, so the admission decides: {:?}",
+                    decided.as_ref().err()
+                );
+            } else {
+                assert!(
+                    decided
+                        .as_ref()
+                        .is_err_and(|error| error.contains("stopped short")),
+                    "{:?}",
+                    decided.as_ref().err()
+                );
+                assert_eq!(
+                    db.query_opt_i64("SELECT COUNT(*) FROM turns", ())
+                        .await
+                        .unwrap(),
+                    Some(1),
+                    "no goal turn was admitted"
+                );
+            }
+        }
     }
     /// The handoff's process goes warm before its reader drains, so a follow-up
     /// can be delivered while the goal start P2 from before it is still

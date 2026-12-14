@@ -138,7 +138,8 @@ pub(crate) use snapshots::{
     AttentionDelivery,
 };
 pub(crate) use turns::{
-    admit_codex_goal_turn, goal_start_superseded_by_delivery, CodexGoalTurnAdmission,
+    admit_codex_goal_turn, goal_admission_reads_job_status, goal_start_superseded_by_delivery,
+    CodexGoalTurnAdmission,
 };
 // Delegation reaches the host-execution invariant here: a job that arrives at
 // delegation with no execution gets one carrying its OWN agent, not an empty

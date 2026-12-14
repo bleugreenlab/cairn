@@ -9,6 +9,7 @@ use crate::storage::{run_db_blocking, RowExt};
 
 use super::common::*;
 use super::review_push::{emit_for_turn_end, spawn_checks_settled_edge, spawn_turn_end_checks};
+use super::turn_end_tail::{TailClock, TailOrder, TailReport};
 
 /// Warm a run whose current turn is durably yielded to a provider-owned hold.
 /// The hold's owner writes the yield and the hold together; this only parks the
@@ -53,25 +54,66 @@ pub fn transition_to_warm_state(
     )
 }
 
-/// Settle and release only the turn accepted by the reader. The lock order is
-/// job launch authority, then short process-registry snapshots or database work,
-/// never the registry mutex across database work. All publication and turn-end
-/// callbacks run after launch authority is released: they can launch successors.
+/// Settle and release only the turn accepted by the reader, then hand the
+/// turn-end tail to the job's lane (`turn_end_tail`) and return. The lock order
+/// is job launch authority, then short process-registry snapshots or database
+/// work, never the registry mutex across database work. The tail runs after
+/// launch authority is released, off the reader: it can launch successors.
 pub fn transition_owned_completion_to_warm(
     orch: &Orchestrator,
     identity: &ProcessIdentity,
     owner: Option<&ProcessTurnOwner>,
     outcome: Option<(TurnState, Option<TurnEndReason>)>,
 ) -> bool {
-    if !release_owned_completion(orch, identity, owner, outcome, FailureOwner::Operator) {
+    let entered = std::time::Instant::now();
+    let Some(job_id) = release_completion(
+        orch,
+        identity,
+        owner,
+        outcome,
+        FailureOwner::Operator,
+        OweTail::Yes,
+    ) else {
         return false;
-    }
+    };
+    let run_id = identity.run_id();
+    let turn_id = owner.map(|owner| owner.turn_id());
+    // Stamped as the settle returns: what the reader still does from here,
+    // until it is back on its stream, is the cost the lane exists to bound.
+    let order = TailOrder::settled_now(run_id, job_id.clone(), turn_id);
+    let settled_at = order.settled_at;
     #[cfg(test)]
     super::watchdog_recovery::test_hooks::reach(
         &orch.db.local,
         super::watchdog_recovery::test_hooks::Seam::BeforeWarmTurnEnd,
     );
-    finish_warm_transition(orch, identity.run_id(), owner.map(|owner| owner.turn_id()))
+    log::info!(
+        "Run {} transitioned to warm state (process retained for potential follow-up)",
+        &run_id[..run_id.len().min(8)]
+    );
+    orch.turn_end_tails.submit(orch, order);
+    let after_settle = settled_at.elapsed();
+    // `step_us` is settle to return; `duration_us` is the whole transition,
+    // the settle's own database work included.
+    let mut released = crate::resume_timing::ResumeTimingEvent::new("turn_end_reader_released");
+    released.run_id = Some(run_id);
+    released.job_id = job_id.as_deref();
+    released.turn_id = turn_id;
+    released.reason = Some("reader");
+    released.step_us = Some(after_settle.as_micros());
+    released.duration_us = Some(entered.elapsed().as_micros());
+    released.emit();
+    #[cfg(test)]
+    orch.turn_end_tails.record_reader_release(after_settle);
+    true
+}
+
+/// Whether a release owes the turn a turn-end tail, and so writes its owed
+/// marker before settling it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OweTail {
+    Yes,
+    No,
 }
 
 /// `failure_owner` says who answers a failed `outcome`: the operator, unless
@@ -83,9 +125,51 @@ pub fn release_owned_completion(
     outcome: Option<(TurnState, Option<TurnEndReason>)>,
     failure_owner: FailureOwner,
 ) -> bool {
+    release_completion(orch, identity, owner, outcome, failure_owner, OweTail::No).is_some()
+}
+
+/// [`release_owned_completion`], answering the run's job when it released.
+/// With [`OweTail::Yes`], the turn's owed tail marker is written under launch
+/// authority before the settle; see [`release_completion_locked`].
+fn release_completion(
+    orch: &Orchestrator,
+    identity: &ProcessIdentity,
+    owner: Option<&ProcessTurnOwner>,
+    outcome: Option<(TurnState, Option<TurnEndReason>)>,
+    failure_owner: FailureOwner,
+    owe_tail: OweTail,
+) -> Option<Option<String>> {
+    let job_id = job_id_for_run(orch, identity.run_id());
+    release_completion_locked(
+        orch,
+        identity,
+        owner,
+        outcome,
+        failure_owner,
+        job_id.as_deref(),
+        owe_tail,
+    )
+    .then_some(job_id)
+}
+
+/// The owed marker is written only once this release has proved it owns the
+/// turn, and is rolled back only by the release that inserted it, before it
+/// gives up launch authority. A marker already standing belongs to an earlier
+/// release of the same turn whose tail is queued, so a later, rejected
+/// callback never touches it. A marker that cannot be written fails the
+/// release like a settle that cannot be written: nothing durable would owe the
+/// tail.
+fn release_completion_locked(
+    orch: &Orchestrator,
+    identity: &ProcessIdentity,
+    owner: Option<&ProcessTurnOwner>,
+    outcome: Option<(TurnState, Option<TurnEndReason>)>,
+    failure_owner: FailureOwner,
+    job_id: Option<&str>,
+    owe_tail: OweTail,
+) -> bool {
     let run_id = identity.run_id();
-    let job_id = job_id_for_run(orch, run_id);
-    let launch_lock = job_id.as_deref().map(|job_id| orch.job_launch_lock(job_id));
+    let launch_lock = job_id.map(|job_id| orch.job_launch_lock(job_id));
     let launch_guard = launch_lock
         .as_ref()
         .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
@@ -98,6 +182,28 @@ pub fn release_owned_completion(
     {
         return false;
     }
+    // Before the settle, so no crash leaves a settled turn whose tail nothing
+    // owes.
+    let inserted = match (owe_tail, job_id, owner) {
+        (OweTail::Yes, Some(job_id), Some(owner)) => {
+            match super::turn_end_tail::record_owed(orch, owner.turn_id(), job_id, run_id) {
+                Ok(inserted) => inserted.then(|| owner.turn_id()),
+                Err(error) => {
+                    log::error!(
+                        "Cannot record the owed turn-end tail of turn {}: {error}",
+                        owner.turn_id()
+                    );
+                    return false;
+                }
+            }
+        }
+        _ => None,
+    };
+    let roll_back = || {
+        if let Some(turn_id) = inserted {
+            super::turn_end_tail::delete_owed(orch, turn_id);
+        }
+    };
     let mut settled_turn = false;
     let change = if let (Some(owner), Some((state, reason))) = (owner, outcome) {
         // A durable park, operator stop or terminal tool may already have settled
@@ -105,6 +211,7 @@ pub fn release_owned_completion(
         // not permission to clear occupancy and advertise successful completion.
         let Some(current) = turn_state(orch, owner.turn_id()) else {
             log::error!("Cannot read completing turn {}", owner.turn_id());
+            roll_back();
             return false;
         };
         let Ok(current) = current.parse::<TurnState>() else {
@@ -112,6 +219,7 @@ pub fn release_owned_completion(
                 "Invalid state for completing turn {}: {current}",
                 owner.turn_id()
             );
+            roll_back();
             return false;
         };
         settled_turn = current.is_terminal() || state.is_terminal();
@@ -127,6 +235,7 @@ pub fn release_owned_completion(
                 Ok(change) => Some(change),
                 Err(error) => {
                     log::error!("Cannot settle completing turn {}: {error}", owner.turn_id());
+                    roll_back();
                     return false;
                 }
             }
@@ -138,6 +247,9 @@ pub fn release_owned_completion(
         Some(owner) => orch.process_state.transition_to_warm_if_owned(owner),
         None => orch.process_state.transition_to_warm_if_untracked(identity),
     };
+    if !warmed {
+        roll_back();
+    }
     drop(launch_guard);
     if !warmed {
         return false;
@@ -169,79 +281,208 @@ pub(super) fn tell_turn_settled(orch: &Orchestrator, run_id: &str, turn_id: &str
         .settle(run_id, turn_id, "turn_settled");
 }
 
-fn finish_warm_transition(orch: &Orchestrator, run_id: &str, turn_id: Option<&str>) -> bool {
-    log::info!(
-        "Run {} transitioned to warm state (process retained for potential follow-up)",
-        &run_id[..run_id.len().min(8)]
-    );
-
-    // The turn just completed (recorded above). Job status is a derived
-    // projection, so recompute it now that the turn is terminal — this is
-    // what derives Blocked (open `user` confirm gate), Complete, and the DAG
-    // advance. Previously the `return` tool's interrupt routed completion
-    // through `finalize_run`; with the interrupt gone, the clean warm
-    // transition is the turn-complete signal and must drive the recompute.
-    if let Some(job_id) = job_id_for_run(orch, run_id) {
-        // Turn-end project checks (when:review), detached so the suite never
-        // blocks the turn from ending. Detached review-cadence checks are
-        // child feedback and do not gate the parent review wake; semantic
-        // liveness remains owned by `issue_settled` in the recompute hook.
-        spawn_turn_end_checks(orch, &job_id, turn_id);
-        // Immediately after, so a turn end that arms NO wave still settles
-        // this node's watchers instead of leaving them asleep on lanes
-        // nothing will ever run (CAIRN-3437).
-        spawn_checks_settled_edge(orch, &job_id);
-        if let Err(e) = crate::execution::advancement::recompute_job(orch, &job_id) {
-            log::error!(
-                "Failed to recompute job {} after warm transition: {}",
-                job_id,
-                e
-            );
+/// Whether `turn_id` is still its job's head turn, so the tail of that turn
+/// still speaks for the job. A tail with no turn, or whose job's head cannot
+/// be read, keeps going: skipping a follow-up loses it, running a stale one
+/// costs at most an idempotent repeat.
+fn tail_still_owns_head(orch: &Orchestrator, job_id: &str, turn_id: Option<&str>) -> bool {
+    let Some(turn_id) = turn_id else {
+        return true;
+    };
+    let newer = run_db_blocking({
+        let dbs = orch.db.clone();
+        let (job_id, turn_id) = (job_id.to_string(), turn_id.to_string());
+        move || async move {
+            let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            db.query_opt_i64(
+                crate::execution::jobs::lifecycle::NEWER_HEAD_SQL,
+                (job_id, turn_id),
+            )
+            .await
+            .map_err(|error| error.to_string())
         }
-        reduce_nodeless_delegated_child(orch, &job_id);
-        settle_missing_return(orch, &job_id, run_id);
-        settle_missing_handoff(orch, &job_id, run_id);
-        reconcile_warm_codex_goal_from_job(orch, run_id, &job_id, turn_id);
-        // Turn-end: the agent went idle. Emit a fact-driven event so any
-        // in-flight `watch` learns the issue is actionable (or resolved)
-        // without depending on the recompute sweep poke that this work
-        // is replacing.
-        emit_for_turn_end(orch, &job_id);
-        // Flush any directs/side-channel notices queued mid-turn for this
+    });
+    newer.ok().flatten() != Some(1)
+}
+
+/// Whether the job's stored status is one no recompute moves it off.
+fn job_status_is_terminal(orch: &Orchestrator, job_id: &str) -> bool {
+    matches!(
+        blocking_text_lookup(
+            orch,
+            job_id,
+            "SELECT status FROM jobs WHERE id = ?1",
+            TextColumn::Optional,
+        )
+        .as_deref(),
+        Some("complete" | "failed" | "cancelled")
+    )
+}
+
+/// Whether the tail may run its run-facing `step`: no newer turn on the job
+/// has taken over. Asked before each such step, since an earlier one (the idle
+/// flush) can itself admit the successor.
+fn tail_may_run(
+    tail: &mut TailClock<'_>,
+    orch: &Orchestrator,
+    job_id: &str,
+    turn_id: Option<&str>,
+    step: &'static str,
+) -> bool {
+    if !tail.pending(step) || tail.is_superseded() {
+        return false;
+    }
+    if tail_still_owns_head(orch, job_id, turn_id) {
+        return true;
+    }
+    tail.supersede(step);
+    false
+}
+
+/// Everything a warm turn end owes once its turn is settled, as named, timed
+/// steps in a fixed order. It runs on the job's turn-end lane
+/// (`turn_end_tail::TurnEndTails`), never on the provider reader, one tail at
+/// a time per job.
+///
+/// Job status is a derived projection, so the tail opens by recomputing it now
+/// that the turn is terminal: that derives Blocked (an open `user` confirm
+/// gate), Complete, and the DAG advance. Terminal-tool completion (a child's
+/// `return`, CAIRN-1576) also ends here rather than in `finalize_run`, so the
+/// whole completion contract lives here too: the parent wake and the completion
+/// broadcast follow the recompute, so both observe the child's derived status.
+///
+/// The run-facing steps (the owed-output follow-ups, the goal reconcile, the
+/// idle flush, the call-child reap) speak for the turn that ended, so each runs
+/// only while that turn is still the job's head. A successor admitted while the
+/// tail waited owns the job; the job-level steps run regardless, being
+/// idempotent or self-gating. The check before a step is an early exit; each
+/// effect is fenced where it happens. The owed-output follow-ups decide from
+/// the job's latest work turn inside their own write, so a successor makes them
+/// owe nothing. The goal reconcile runs under the launch lock its check shares.
+/// The idle flush hands its launch the turn it expects at the head, checked
+/// under the launch lock. The reap rereads the head's state itself.
+///
+/// A step that fails for a reason a retry can mend (a recompute or follow-up
+/// the database refused, a flush that could not dispatch) stops the tail
+/// there: every later step may depend on it, the parent wake and the inline
+/// waiters' broadcast on the recompute above all. The owed marker stays, and a
+/// retry resumes at that step, never repeating one already done
+/// ([`TailOrder::done`]).
+pub(super) fn run_turn_end_tail(orch: &Orchestrator, order: &TailOrder) -> TailReport {
+    let mut tail = TailClock::start(order);
+    let run_id = order.run_id.as_str();
+    let turn_id = order.turn_id.as_deref();
+    if let Some(job_id) = order.job_id.as_deref() {
+        tail.step(orch, "turn_end_checks", || {
+            // Turn-end project checks (when:review), detached so the suite
+            // never blocks the turn from ending. Detached review-cadence
+            // checks are child feedback and do not gate the parent review
+            // wake; semantic liveness remains owned by `issue_settled` in the
+            // recompute hook.
+            spawn_turn_end_checks(orch, job_id, turn_id);
+            // Immediately after, so a turn end that arms NO wave still
+            // settles this node's watchers instead of leaving them asleep on
+            // lanes nothing will ever run (CAIRN-3437).
+            spawn_checks_settled_edge(orch, job_id);
+        });
+        let recomputed = tail.step(orch, "recompute", || {
+            crate::execution::advancement::recompute_job(orch, job_id)
+        });
+        if let Some(Err(error)) = recomputed {
+            log::error!("Failed to recompute job {job_id} after warm transition: {error}");
+            // The parent wake and the inline waiters act on the stored status.
+            // When that is already terminal, announcing it reports nothing the
+            // row does not already say, so they may run while the recompute is
+            // retried. Any other stored status may be one this recompute would
+            // have changed, and nothing that announces it may run.
+            if job_status_is_terminal(orch, job_id) {
+                tail.fail_without_stopping("recompute");
+            } else {
+                tail.fail("recompute");
+            }
+        }
+        tail.fallible_step(orch, "reduce_nodeless_child", || {
+            reduce_nodeless_delegated_child(orch, job_id)
+        });
+        if tail_may_run(&mut tail, orch, job_id, turn_id, "missing_return")
+            && !tail.fallible_step(orch, "missing_return", || {
+                settle_missing_return(orch, job_id, run_id)
+            })
+        {
+            // An abandonment commits before its own recompute and reduction,
+            // and a retry of the settlement reads it as owing nothing. The
+            // retry rederives from that durable abandonment instead.
+            tail.redo(&["recompute", "reduce_nodeless_child"]);
+        }
+        if tail_may_run(&mut tail, orch, job_id, turn_id, "missing_handoff") {
+            tail.fallible_step(orch, "missing_handoff", || {
+                settle_missing_handoff(orch, job_id, run_id)
+            });
+        }
+        if tail.pending("goal_reconcile") {
+            // The head check and the goal request share launch authority, so a
+            // warm delivery (which lifts a paused goal under the same lock)
+            // cannot slip between them. The reconcile takes no launch lock of
+            // its own: it reads the job and talks to the provider's control.
+            let launch_lock = orch.job_launch_lock(job_id);
+            let _launch_guard = launch_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if tail_may_run(&mut tail, orch, job_id, turn_id, "goal_reconcile") {
+                tail.step(orch, "goal_reconcile", || {
+                    reconcile_warm_codex_goal_from_job(orch, run_id, job_id, turn_id)
+                });
+            }
+        }
+        // The agent went idle: a fact-driven event tells any in-flight
+        // `watch` the issue is actionable (or resolved).
+        tail.step(orch, "turn_end_emit", || emit_for_turn_end(orch, job_id));
+        // Flush directs and side-channel notices queued mid-turn for this
         // run. If this turn was the run's last, no further prompt boundary
         // fires, so without this they would sit unclaimed (CAIRN-1297).
-        if let Err(error) = crate::messages::delivery::flush_pending_directs_on_idle(orch, run_id) {
-            log::warn!("turn-end queued delivery flush failed: {error}");
+        if tail_may_run(&mut tail, orch, job_id, turn_id, "idle_flush") {
+            use crate::messages::delivery::TurnEndFlush;
+            let flushed = tail.step(orch, "idle_flush", || {
+                crate::messages::delivery::flush_pending_directs_after_turn(orch, run_id, turn_id)
+            });
+            match flushed {
+                None | Some(Ok(TurnEndFlush::Done)) => {}
+                Some(Ok(TurnEndFlush::Superseded)) => tail.supersede("idle_flush"),
+                Some(Err(error)) => {
+                    log::warn!("turn-end queued delivery flush failed: {error}");
+                    tail.fail("idle_flush");
+                }
+            }
         }
     }
-
-    // CAIRN-1576 routes terminal-tool completion (e.g. a child's `return`)
-    // through this warm transition instead of `finalize_run`, so the full
-    // completion contract must live here too. Mirror `finalize_run`'s tail:
-    //
-    // 1. Wake a suspended delegated parent. A child that completes via the
-    //    terminal-tool warm path is recomputed to `complete` but its process
-    //    is retained warm — it never reaches stdout EOF, so `finalize_run`
-    //    never runs for it. Without this call the resume trigger is dropped
-    //    entirely and a suspended batch parent hangs forever. self-gates on
-    //    the packet/sibling terminal state, so it is a cheap no-op for
-    //    non-delegated jobs and every other warm-transition caller.
-    try_resume_delegated_parent(orch, run_id);
-
-    // 2. Signal the internal completion broadcast consumed by
-    //    `spawn_task_packets`' inline 45s wait so a child that finishes
-    //    fast is detected and the batch returns inline. This is the tokio
-    //    broadcast, NOT the frontend `run-completed` emit — the run is warm,
-    //    not exited, so the frontend keeps receiving `run-turn-completed`.
-    //    Harmless for top-level jobs: their run ids are never in an inline
-    //    wait's pending set.
-    let _ = orch.run_completions.send(run_id.to_string());
-
+    // A child that completes through this warm path keeps its process, so it
+    // never reaches stdout EOF and `finalize_run` never runs for it: without
+    // this wake a suspended batch parent hangs. Self-gating, so a cheap no-op
+    // for every job that is not a delegated child.
+    tail.step(orch, "parent_resume", || {
+        try_resume_delegated_parent(orch, run_id)
+    });
+    // The internal broadcast `spawn_task_packets`' inline wait reads, so a
+    // child that finishes fast returns inline. Not the frontend
+    // `run-completed`: the run is warm, so the frontend hears
+    // `run-turn-completed` from the reader.
+    tail.step(orch, "completion_broadcast", || {
+        let _ = orch.run_completions.send(run_id.to_string());
+    });
     // A one-shot ephemeral call child is never resumed; once its work is
     // done, reap it instead of leaving it in the warm pool (CAIRN-2543).
-    maybe_kill_completed_call_child(orch, run_id);
-
-    true
+    let reap = match order.job_id.as_deref() {
+        Some(job_id) => tail_may_run(&mut tail, orch, job_id, turn_id, "call_child_reap"),
+        None => true,
+    };
+    if reap {
+        tail.step(orch, "call_child_reap", || {
+            maybe_kill_completed_call_child(orch, run_id)
+        });
+    }
+    tail.finish()
 }
 
 /// End a retained physical process lifetime without losing its admission claim.
@@ -507,7 +748,7 @@ fn maybe_kill_completed_call_child(orch: &Orchestrator, run_id: &str) {
 /// without this its job stays `running` after its run finalizes and a durably
 /// suspended caller hangs forever (CAIRN-2559). Fail-closed: a failure here
 /// would silently strand the caller, so it is logged at `error`, not `warn`.
-fn reduce_nodeless_delegated_child(orch: &Orchestrator, job_id: &str) {
+fn reduce_nodeless_delegated_child(orch: &Orchestrator, job_id: &str) -> bool {
     match crate::execution::advancement::reduce_delegated_child_job(orch, job_id) {
         Ok(Some(status)) => log::info!(
             "Terminalized node-less delegated child job {} as {} (sweep-unreachable)",
@@ -515,11 +756,15 @@ fn reduce_nodeless_delegated_child(orch: &Orchestrator, job_id: &str) {
             status
         ),
         Ok(None) => {}
-        Err(e) => log::error!(
-            "Failed to terminalize node-less delegated child job {job_id}: {e} — \
-             a suspended caller may be stranded"
-        ),
+        Err(e) => {
+            log::error!(
+                "Failed to terminalize node-less delegated child job {job_id}: {e} — \
+                 a suspended caller may be stranded"
+            );
+            return false;
+        }
     }
+    true
 }
 
 /// A delegated task owes its parent a `return`: settle a turn end that left it
@@ -527,8 +772,9 @@ fn reduce_nodeless_delegated_child(orch: &Orchestrator, job_id: &str) {
 /// recompute that derives the missing output Blocked and before the idle flush
 /// that delivers a re-prompt it queues. An abandonment is recomputed here, so
 /// the failure it derives reaches the parent resume and the inline waiters that
-/// follow in the same turn end.
-fn settle_missing_return(orch: &Orchestrator, job_id: &str, run_id: &str) {
+/// follow in the same turn end. False when the settlement could not be made,
+/// so the turn end can retry it.
+fn settle_missing_return(orch: &Orchestrator, job_id: &str, run_id: &str) -> bool {
     use crate::execution::delegation::MissingReturn;
     let short = &job_id[..job_id.len().min(8)];
     match crate::execution::delegation::settle_missing_return(orch, job_id, run_id) {
@@ -542,21 +788,34 @@ fn settle_missing_return(orch: &Orchestrator, job_id: &str, run_id: &str) {
         }
         Ok(MissingReturn::Abandoned) => {
             log::info!("Task {short} ended without `return` after its re-prompt; failing it");
+            #[cfg(test)]
+            if orch
+                .turn_end_tails
+                .take_injected_failure("abandoned_recompute")
+            {
+                return false;
+            }
             if let Err(e) = crate::execution::advancement::recompute_job(orch, job_id) {
                 log::error!("Failed to recompute abandoned task {job_id}: {e}");
+                return false;
             }
-            reduce_nodeless_delegated_child(orch, job_id);
+            return reduce_nodeless_delegated_child(orch, job_id);
         }
         Ok(MissingReturn::NotOwed | MissingReturn::AwaitingReply) => {}
-        Err(error) => log::warn!("Failed to settle task {short}'s missing `return`: {error}"),
+        Err(error) => {
+            log::warn!("Failed to settle task {short}'s missing `return`: {error}");
+            return false;
+        }
     }
+    true
 }
 
 /// A recipe node owes its declared terminal artifact: settle a turn end that
 /// left it unwritten (`execution::handoff_followup`). Same placement as
 /// [`settle_missing_return`]: after the recompute that derives the missing
 /// output Blocked, before the idle flush that delivers the steer it queues.
-fn settle_missing_handoff(orch: &Orchestrator, job_id: &str, run_id: &str) {
+/// False when the settlement could not be made.
+fn settle_missing_handoff(orch: &Orchestrator, job_id: &str, run_id: &str) -> bool {
     use crate::execution::handoff_followup::MissingHandoff;
     let short = &job_id[..job_id.len().min(8)];
     match crate::execution::handoff_followup::settle_missing_handoff(orch, job_id, run_id) {
@@ -577,8 +836,12 @@ fn settle_missing_handoff(orch: &Orchestrator, job_id: &str, run_id: &str) {
             super::child_unhanded::tell_parent_unhanded(orch, job_id, &node);
         }
         Ok(MissingHandoff::NotOwed | MissingHandoff::AwaitingReply) => {}
-        Err(error) => log::warn!("Failed to settle node {short}'s missing handoff: {error}"),
+        Err(error) => {
+            log::warn!("Failed to settle node {short}'s missing handoff: {error}");
+            return false;
+        }
     }
+    true
 }
 
 /// Wake a delegated parent whose turn was suspended waiting on this job's run.
@@ -1599,6 +1862,9 @@ fn finalize_run_inner(
             // warm-transition turn-end caller above.
             spawn_turn_end_checks(orch, &job_id, turn_id.as_deref());
             spawn_checks_settled_edge(orch, &job_id);
+            // Timed like a tail step, though finalization's effects stay here:
+            // they run on process exit, with no stream left to starve.
+            let recompute_started = std::time::Instant::now();
             if let Err(e) = crate::execution::advancement::recompute_job(orch, &job_id) {
                 log::error!(
                     "Failed to recompute job {} after run finalize: {}",
@@ -1606,6 +1872,14 @@ fn finalize_run_inner(
                     e
                 );
             }
+            super::turn_end_tail::emit_step(
+                "turn_end_tail_step",
+                run_id,
+                Some(&job_id),
+                turn_id.as_deref(),
+                "finalize_recompute",
+                recompute_started.elapsed().as_micros(),
+            );
             reduce_nodeless_delegated_child(orch, &job_id);
             settle_missing_return(orch, &job_id, run_id);
             // Turn-end on any terminal run outcome (clean exit or crash): the
@@ -1991,9 +2265,22 @@ mod ordering_tests {
         );
     }
 
+    /// The parent wake and the inline waiters' broadcast must observe the
+    /// child's recomputed status, so both follow the recompute in the tail.
+    #[test]
+    fn the_tail_wakes_parents_after_its_recompute() {
+        let body = function_source("fn run_turn_end_tail(");
+        let at = |step: &str| {
+            body.find(&format!("\"{step}\""))
+                .unwrap_or_else(|| panic!("{step} step present"))
+        };
+        assert!(at("recompute") < at("parent_resume"));
+        assert!(at("parent_resume") < at("completion_broadcast"));
+    }
+
     #[test]
     fn turn_end_callers_evaluate_settlement_after_arming_the_wave() {
-        assert_settled_edge_after_spawn("fn finish_warm_transition(");
+        assert_settled_edge_after_spawn("fn run_turn_end_tail(");
         assert_settled_edge_after_spawn("fn finalize_run_inner(");
     }
 

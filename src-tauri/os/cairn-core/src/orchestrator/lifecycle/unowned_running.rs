@@ -505,12 +505,17 @@ pub(crate) fn sweep_unowned_running_in(
     db: &Arc<LocalDb>,
     now: i64,
 ) -> Result<UnownedSweep, String> {
-    let rederived = rederive_running_with_nothing_behind(orch, db, now)?;
+    // A job whose turn-end tail is live has an owner: the tail, which
+    // recomputes it, settles what it owes, and flushes what waits for it. It is
+    // held like a launch in flight, however long the tail takes.
+    let mut held = orch.turn_end_tails.live_jobs();
+    held.extend(orch.claimed_launch_job_ids());
+    let rederived = rederive_running_with_nothing_behind(orch, db, now, &held)?;
     let found = run_db_blocking({
         let processes = orch.process_state.clone();
         let db = db.clone();
-        let claimed = orch.claimed_launch_job_ids();
-        move || async move { unowned_jobs(&processes, &db, &claimed, now).await }
+        let held = held.clone();
+        move || async move { unowned_jobs(&processes, &db, &held, now).await }
     })?;
     let mut sweep = UnownedSweep {
         rederived,
@@ -569,12 +574,13 @@ pub(crate) fn sweep_unowned_running_in(
 
 /// Re-derive every job that reads `running` with nothing behind it and whose
 /// head ended more than [`UNOWNED_GRACE_SECS`] ago, through its execution's
-/// sweep. A job with a launch in flight is left to that launch. Returns the
-/// jobs whose status the re-derivation changed.
+/// sweep. A job in `held` (a launch in flight, or a turn-end tail owed) is left
+/// to its owner. Returns the jobs whose status the re-derivation changed.
 fn rederive_running_with_nothing_behind(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
     now: i64,
+    held: &HashSet<String>,
 ) -> Result<Vec<String>, String> {
     let found = run_db_blocking({
         let db = db.clone();
@@ -583,10 +589,9 @@ fn rederive_running_with_nothing_behind(
                 .await
         }
     })?;
-    let claimed = orch.claimed_launch_job_ids();
     let found: Vec<_> = found
         .into_iter()
-        .filter(|(job_id, _)| !claimed.contains(job_id))
+        .filter(|(job_id, _)| !held.contains(job_id))
         .collect();
     if found.is_empty() {
         return Ok(Vec::new());

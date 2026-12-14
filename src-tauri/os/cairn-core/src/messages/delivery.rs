@@ -1672,6 +1672,8 @@ struct DeclinedFlush {
 enum FlushOutcome {
     Resumed,
     Declined(FlushDecline),
+    /// The launch was for a turn that no longer heads the job.
+    Superseded,
 }
 
 /// Resume a run that has just gone idle to deliver anything still queued for it:
@@ -1687,12 +1689,40 @@ enum FlushOutcome {
 /// stamps every pending item (notices, queued messages, pushes); this function
 /// only decides whether to resume and carries no prompt of its own.
 pub fn flush_pending_directs_on_idle(orch: &Orchestrator, run_id: &str) -> Result<(), String> {
-    flush_on_idle(orch, run_id).map(|_| ())
+    flush_on_idle(orch, run_id, None).map(|_| ())
+}
+
+/// What a turn end's flush did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnEndFlush {
+    /// Resumed the run with what was queued, or found nothing to deliver.
+    Done,
+    /// A newer turn heads the job, and owns delivering what is queued.
+    Superseded,
+}
+
+/// [`flush_pending_directs_on_idle`] for the end of `turn_id`: the launch it
+/// dispatches goes ahead only while `turn_id` still heads the job, checked
+/// under the job's launch lock.
+pub fn flush_pending_directs_after_turn(
+    orch: &Orchestrator,
+    run_id: &str,
+    turn_id: Option<&str>,
+) -> Result<TurnEndFlush, String> {
+    match flush_on_idle(orch, run_id, turn_id)? {
+        FlushOutcome::Superseded => Ok(TurnEndFlush::Superseded),
+        FlushOutcome::Resumed | FlushOutcome::Declined(_) => Ok(TurnEndFlush::Done),
+    }
 }
 
 /// [`flush_pending_directs_on_idle`], reporting whether it resumed the run and,
-/// when it did not, why.
-fn flush_on_idle(orch: &Orchestrator, run_id: &str) -> Result<FlushOutcome, String> {
+/// when it did not, why. With `expected_head`, the resume is refused once
+/// another turn heads the job.
+fn flush_on_idle(
+    orch: &Orchestrator,
+    run_id: &str,
+    expected_head: Option<&str>,
+) -> Result<FlushOutcome, String> {
     let timing_started = std::time::Instant::now();
     let db = match run_db_blocking({
         let dbs = orch.db.clone();
@@ -1735,7 +1765,11 @@ fn flush_on_idle(orch: &Orchestrator, run_id: &str) -> Result<FlushOutcome, Stri
 
     let short = &pending.job_id[..pending.job_id.len().min(8)];
     let handoff_started = std::time::Instant::now();
-    match crate::execution::jobs::continue_job_impl(pending.cause, orch, &pending.job_id, None, None, None) {
+    let resume = expected_head.map(|turn| crate::execution::jobs::ResumeContext {
+        expected_head_turn_id: Some(turn.to_string()),
+        ..Default::default()
+    });
+    match crate::execution::jobs::continue_job_impl(pending.cause, orch, &pending.job_id, None, None, resume) {
         // `continue_job_impl` returns once the process is spawned, before the
         // provider's first handshake, so `Ok` is a dispatch, not a confirmed
         // launch. A start that fails afterwards settles on the run itself.
@@ -1746,6 +1780,10 @@ fn flush_on_idle(orch: &Orchestrator, run_id: &str) -> Result<FlushOutcome, Stri
             pending.notice_count,
             pending.queued_count
         ),
+        Err(e) if e == crate::execution::jobs::lifecycle::HEAD_MOVED_REFUSAL => {
+            log::info!("flush-on-idle: job {short} has a newer head turn; it delivers what is queued");
+            return Ok(FlushOutcome::Superseded);
+        }
         Err(e) => return Err(format!("flush-on-idle failed to resume job {short}: {e}")),
     }
     let mut event = crate::resume_timing::ResumeTimingEvent::new("continue_job_handoff")
@@ -2033,7 +2071,7 @@ fn nudge_unobserved(
     }
 
     let flushed = if let Some(run_id) = live_run_id.or_else(|| latest_run_for_job(&db, job_id)) {
-        match flush_on_idle(orch, &run_id) {
+        match flush_on_idle(orch, &run_id, None) {
             Ok(flushed) => flushed,
             Err(error) => return queue_held_or(&db, job_id, error),
         }
@@ -2085,6 +2123,9 @@ fn nudge_unobserved(
     };
     Ok(match flushed {
         FlushOutcome::Resumed => NudgeOutcome::Resumed,
+        FlushOutcome::Superseded => {
+            NudgeOutcome::Declined("a newer turn heads the job and delivers what is queued".into())
+        }
         FlushOutcome::Declined(FlushDecline::Refused(refusal)) => NudgeOutcome::Refused(refusal),
         FlushOutcome::Declined(FlushDecline::SelfSuspended) => {
             let job_id = job_id.to_string();
@@ -4177,7 +4218,7 @@ mod tests {
         seed_workflow_job_with_pending(&db, true).await;
 
         assert!(matches!(
-            flush_on_idle(&orch, "run-wf"),
+            flush_on_idle(&orch, "run-wf", None),
             Ok(FlushOutcome::Declined(FlushDecline::Refused(
                 DeliveryRefusal::WorkflowRuntime
             )))

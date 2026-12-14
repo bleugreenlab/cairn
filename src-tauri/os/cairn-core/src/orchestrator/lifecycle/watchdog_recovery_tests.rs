@@ -3739,9 +3739,22 @@ async fn codex_post_tool_interrupt_continues_the_job_whatever_its_goal() {
         // after a short one) starts a provider turn of its own (codex-contract
         // `interrupt_does_not_continue_an_active_goal`). A paused goal stays
         // paused, as it was before the cut.
-        // The reader's park and successor delivery can send their requests in either order.
-        assert_eq!(methods.len(), 3, "{state}");
-        for method in ["turn/interrupt", "thread/goal/get", "turn/start"] {
+        // The reader's park and successor delivery can send their requests in
+        // either order. A park whose turn-end tail finds the successor already
+        // heading the job leaves the goal to it and reads nothing.
+        let goal_reads = methods
+            .iter()
+            .filter(|seen| seen.as_str() == "thread/goal/get")
+            .count();
+        assert!(goal_reads <= 1, "{state}");
+        assert_eq!(methods.len(), 2 + goal_reads, "{state}");
+        assert!(
+            methods
+                .iter()
+                .all(|seen| seen != "thread/goal/set" && seen != "thread/goal/clear"),
+            "nothing writes the goal: {state}"
+        );
+        for method in ["turn/interrupt", "turn/start"] {
             assert_eq!(
                 methods
                     .iter()

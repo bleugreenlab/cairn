@@ -2915,7 +2915,29 @@ pub struct ResumeContext {
     /// without a push (a thread's opening, on a job that has never run). Its
     /// `user` event records the message's operator-input delivery.
     pub carried_thread_message_id: Option<String>,
+    /// Launch only while this turn is still the job's head, checked under the
+    /// job's launch lock: a turn end's flush speaks for the turn that ended,
+    /// and a successor admitted since owns the job's continuation. Refused
+    /// with [`HEAD_MOVED_REFUSAL`]. Not carried by a queue hold.
+    pub expected_head_turn_id: Option<String>,
 }
+
+/// The refusal of a launch whose [`ResumeContext::expected_head_turn_id`] is no
+/// longer the job's head.
+pub(crate) const HEAD_MOVED_REFUSAL: &str =
+    "the job's head turn moved past the turn this continuation was for";
+
+/// `1` when a turn newer than `?2` heads job `?1`, else `0`: the head is a
+/// different turn created after it. A head pointer that still names an older
+/// turn has not been taken by a successor.
+pub(crate) const NEWER_HEAD_SQL: &str = "SELECT COALESCE((
+       SELECT h.id != t.id
+              AND (h.created_at > t.created_at
+                   OR (h.created_at = t.created_at AND h.sequence > t.sequence))
+         FROM jobs j
+         JOIN turns h ON h.id = j.current_turn_id
+         JOIN turns t ON t.id = ?2
+        WHERE j.id = ?1), 0)";
 
 /// Persist refused continuation inputs and their cause, never credentials or
 /// operator identity. Queue and attention deliveries remain in their canonical queues.
@@ -3147,6 +3169,7 @@ pub(crate) fn continue_automatic_retry(
             restart_target_turn_id: None,
             carried_thread_message_id: None,
             leave_goal_untouched: false,
+            expected_head_turn_id: None,
         }),
     )
 }
@@ -3235,6 +3258,24 @@ fn continue_job_impl_with_intent(
     event.resume_id = Some(&resume_id);
     event.job_id = Some(job_id);
     event.emit();
+
+    if let Some(expected) = prompt_resume
+        .as_ref()
+        .and_then(|context| context.expected_head_turn_id.clone())
+    {
+        let newer = run_db({
+            let db = owning_db.clone();
+            let job_id = job_id.to_string();
+            async move {
+                db.query_opt_i64(NEWER_HEAD_SQL, (job_id, expected))
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+        })?;
+        if newer == Some(1) {
+            return Err(HEAD_MOVED_REFUSAL.to_string());
+        }
+    }
 
     // A pre-created retry or owned-wait successor turn is the caller's own
     // claimed turn (pending, validated below), not somebody else's launch.

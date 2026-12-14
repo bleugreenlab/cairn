@@ -135,6 +135,7 @@ pub async fn on_blocking<T: Send + 'static>(
 pub async fn end_turn(orch: &Orchestrator) {
     on_blocking(orch, |orch| {
         assert!(transition_to_warm_state(orch, "run-b", None));
+        orch.turn_end_tails.wait_idle();
     })
     .await;
 }

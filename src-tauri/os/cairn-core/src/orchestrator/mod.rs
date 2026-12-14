@@ -829,6 +829,7 @@ impl OrchestratorBuilder {
                 crate::mcp::handlers::read::overlay::ProjectOverlayRegistry::default(),
             ),
             park_slots: Arc::new(crate::orchestrator::lifecycle::ParkSlots::default()),
+            turn_end_tails: Arc::default(),
             batch_permission_waiters: Arc::default(),
             steerable_calls: Arc::default(),
             resolution_responses: Arc::default(),
@@ -1576,6 +1577,8 @@ pub struct Orchestrator {
     /// several of its calls at once is interrupted once, after the last of them
     /// has had its handoff grace. Shared across clones behind the `Arc`.
     pub(crate) park_slots: Arc<crate::orchestrator::lifecycle::ParkSlots>,
+    /// The per-job lanes that run turn-end tails off the provider readers.
+    pub(crate) turn_end_tails: Arc<crate::orchestrator::lifecycle::TurnEndTails>,
     pub(crate) batch_permission_waiters:
         Arc<crate::mcp::handlers::permission::BatchPermissionWaiters>,
     /// The `run` calls still waiting on their batches that an escalated
@@ -4130,6 +4133,20 @@ impl Orchestrator {
             }
         }
         crate::execution::advancement::heal_stuck_delegated_children(self).await;
+    }
+
+    /// Finish the turn-end tails the previous host process owed and never ran
+    /// (`lifecycle::turn_end_tail`). Runs after crashed runs have settled and
+    /// parked parents are healed, before the cut-turn resume.
+    pub async fn replay_owed_turn_end_tails(&self) {
+        let orch = self.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            crate::orchestrator::lifecycle::replay_owed_turn_end_tails(&orch)
+        })
+        .await
+        {
+            log::error!("Owed turn-end tail replay failed: {error}");
+        }
     }
 
     /// Deliver artifact revisions whose quiet-period timer was lost with the

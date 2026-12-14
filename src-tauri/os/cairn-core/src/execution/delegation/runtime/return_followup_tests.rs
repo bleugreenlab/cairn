@@ -161,6 +161,7 @@ pub async fn end_turn_without_return(orch: &Orchestrator, run_id: &str) {
     let run_id = run_id.to_string();
     tokio::task::spawn_blocking(move || {
         assert!(transition_to_warm_state(&orch, &run_id, None));
+        orch.turn_end_tails.wait_idle();
     })
     .await
     .unwrap();
@@ -182,6 +183,7 @@ pub async fn end_claude_task_turn(orch: &Orchestrator, run_id: &str) {
                 terminal_interrupt_ack_pending: false,
             },
         );
+        orch.turn_end_tails.wait_idle();
     })
     .await
     .unwrap();
@@ -291,6 +293,70 @@ pub async fn first_miss(orch: &Orchestrator, child: &str) -> (String, String) {
         "the re-prompt is what the child's next turn carried"
     );
     next
+}
+/// A runner that stops after settling a task's turn and before its turn-end
+/// tail leaves the tail owed, and boot finishes it: the missing `return` is
+/// asked for once, and the re-prompt is delivered into the child's next turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tail_cut_off_after_the_settle_is_finished_at_boot() {
+    use crate::models::TurnState;
+    let (orch, child, _requests) = spawn_and_park("return-followup-owed-tail.db").await;
+    open_child_turn(&orch, &child, "run-child", "child-turn-1").await;
+    say(&orch, "run-child", "child-turn-1", LAST_WORDS).await;
+    // What a stop between the settle and the tail leaves: the turn settled,
+    // the process released, and the tail owed but never run.
+    let owed_child = child.clone();
+    on_blocking_thread(&orch, move |orch| {
+        let identity = orch
+            .process_state
+            .capture_process_identity("run-child")
+            .unwrap();
+        let owner = orch
+            .process_state
+            .capture_turn_owner_for_identity(&identity);
+        assert!(crate::orchestrator::lifecycle::release_owned_completion(
+            orch,
+            &identity,
+            owner.as_ref(),
+            Some((TurnState::Complete, None)),
+            cairn_db::stored_status::notifications::FailureOwner::Operator,
+        ));
+        let db = orch.db.local.clone();
+        crate::storage::run_db_blocking(move || async move {
+            db.execute(
+                "INSERT INTO turn_end_tails_owed (turn_id, job_id, run_id, owed_at_ms)
+                 VALUES ('child-turn-1', ?1, 'run-child', ?2)",
+                params![owed_child, chrono::Utc::now().timestamp_millis()],
+            )
+            .await
+            .map_err(|error| error.to_string())
+        })
+        .unwrap();
+    })
+    .await;
+    assert_eq!(reprompts(&orch, &child).await, 0);
+
+    on_blocking_thread(&orch, |orch| {
+        crate::orchestrator::lifecycle::replay_owed_turn_end_tails(orch);
+    })
+    .await;
+
+    assert_eq!(
+        reprompts(&orch, &child).await,
+        1,
+        "asked for its return once"
+    );
+    let next = continued_turn(&orch, &child, "child-turn-1").await;
+    assert_eq!(
+        reprompt_delivered_into(&orch, &child).await.as_deref(),
+        Some(next.1.as_str()),
+        "the replayed flush delivered the re-prompt into the next turn"
+    );
+    assert_eq!(
+        count(&orch, "SELECT COUNT(*) FROM turn_end_tails_owed").await,
+        0,
+        "the replayed tail clears what it owed"
+    );
 }
 /// Replaying the turn end that sent the re-prompt, before the child has taken
 /// another turn, neither sends a second one nor abandons the task.
@@ -685,6 +751,67 @@ async fn a_task_the_watchdog_cut_twice_fails_saying_the_cut_did_it() {
     );
 }
 
+/// An abandonment commits before its own recompute. A turn-end tail whose
+/// settlement fails after that write, and whose retry then reads the task as
+/// owing nothing, still rederives the task from the durable abandonment: it
+/// fails, its parent is woken with the failure, and the marker is cleared.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_after_the_abandonment_write_is_rederived_on_retry() {
+    let (orch, child, _requests) = spawn_and_park("return-followup-abandon-retry.db").await;
+    open_child_turn(&orch, &child, "run-child", "child-turn-1").await;
+    say(&orch, "run-child", "child-turn-1", LAST_WORDS).await;
+    watchdog_cut(&orch, &child, "child-turn-1", 10, 60).await;
+    assert_eq!(
+        settle_directly(&orch, &child, "run-child").await,
+        MissingReturn::Asked
+    );
+    orch.db
+        .local
+        .execute_script(format!(
+            "UPDATE attention_pushes SET delivered_event_id = 'archived-delivery'
+              WHERE recipient = '{child}';
+             INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason,
+                               created_at, started_at, updated_at)
+               VALUES ('child-turn-2', 'session-child', 'run-child', '{child}', 2, 'running',
+                       'follow_up', 70, 70, 70);
+             UPDATE jobs SET current_turn_id = 'child-turn-2' WHERE id = '{child}';"
+        ))
+        .await
+        .unwrap();
+    watchdog_cut(&orch, &child, "child-turn-2", 70, 120).await;
+    orch.db
+        .local
+        .execute(
+            "INSERT INTO turn_end_tails_owed (turn_id, job_id, run_id, owed_at_ms)
+             VALUES ('child-turn-2', ?1, 'run-child', 1)",
+            params![child.clone()],
+        )
+        .await
+        .unwrap();
+    orch.turn_end_tails.inject_failure("abandoned_recompute", 1);
+
+    let owed_child = child.clone();
+    on_blocking_thread(&orch, move |orch| {
+        orch.turn_end_tails.submit(
+            orch,
+            crate::orchestrator::lifecycle::TailOrder::settled_now(
+                "run-child",
+                Some(owed_child),
+                Some("child-turn-2"),
+            ),
+        );
+    })
+    .await;
+
+    assert!(abandoned_at(&orch, &child).await.is_some());
+    assert_eq!(job_status(&orch, &child).await, "failed");
+    await_successor(&orch).await;
+    delivered_tool_result(&orch).await.expect("the failure");
+    assert_eq!(
+        count(&orch, "SELECT COUNT(*) FROM turn_end_tails_owed").await,
+        0
+    );
+}
 /// The operator stopped the task: that is their call, not a missing return.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_reprompt_after_an_operator_stop() {

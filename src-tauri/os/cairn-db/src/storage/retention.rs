@@ -431,6 +431,11 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
         "one cursor per project, removed with its project",
     ),
     owned_by(
+        "turn_end_tails_owed",
+        "cairn-core orchestrator::lifecycle::turn_end_tail",
+        "deleted when its tail ends; boot replays or drops the rest, and drops any older than a week",
+    ),
+    owned_by(
         "main_cadence_interruptions",
         "cairn-core execution::checks_main",
         "cleared when the cadence resumes",

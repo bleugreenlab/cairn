@@ -603,6 +603,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "tool_invocation_runs",
             "tool_invocations",
             "trigger_accumulator_state",
+            "turn_end_tails_owed",
             "turns",
             "upstream_contribution_acts",
             "upstream_contribution_settlements",

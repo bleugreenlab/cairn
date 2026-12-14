@@ -460,6 +460,7 @@ const SWEEP_EXCLUDED: &[(&str, &str)] = &[
     ("session_skyline_watermarks", "source tombstones must outlive a sweep, so a reused session id cannot match an earlier watermark"),
     ("skyline_vibe_mutations", "source tombstones must outlive a sweep, so a reused session id cannot match an earlier watermark"),
     ("main_cadence_interruptions", "this runner's own cancelled main-cadence pass, consumed and deleted by its next boot"),
+    ("turn_end_tails_owed", "this runner's turn-end tails not yet run, deleted as each ends and replayed or dropped by its next boot"),
     ("main_cadence_restart_streaks", "this runner's restart history for one main-cadence lane, cleared by the lane's next complete run"),
     ("check_lane_adoptions", "this runner's claim on a remote check attempt, settled by the granting runner at boot"),
     ("check_lane_adoption_waiters", "waiters on one of this runner's adoption claims, deleted with the claim"),

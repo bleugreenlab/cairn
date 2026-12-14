@@ -448,7 +448,7 @@ pub async fn turn_state(orch: &Orchestrator, id: &str) -> String {
         .await
         .unwrap()
 }
-async fn seed_top_level_run(
+pub(super) async fn seed_top_level_run(
     db: &LocalDb,
     run_id: &str,
     job_id: &str,

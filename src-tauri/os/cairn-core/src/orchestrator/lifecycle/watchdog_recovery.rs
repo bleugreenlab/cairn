@@ -55,6 +55,8 @@ pub(crate) mod test_hooks {
         /// Once recovery has written its outcome, before it recomputes the
         /// job its released claim leaves on a cut turn.
         OutcomeRecorded,
+        /// At the start of the named step of a turn-end tail.
+        TurnEndTailStep(&'static str),
     }
 
     pub(crate) type Hook = Arc<dyn Fn() + Send + Sync>;

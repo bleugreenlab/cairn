@@ -1659,10 +1659,8 @@ async fn terminal_predecessor_fence_conn(
         None => None,
     };
     drop(rows);
-    match end_reason.as_deref() {
-        Some("user_stop") => return Ok(Some(GoalTurnFence::UserStop)),
-        Some("artifact_handoff") => return Ok(Some(GoalTurnFence::ArtifactHandoff)),
-        _ => {}
+    if let Some(fence) = predecessor_end_fence(end_reason.as_deref()) {
+        return Ok(Some(fence));
     }
     let mut rows = conn
         .query("SELECT status FROM jobs WHERE id = ?1", (job_id,))
@@ -1675,6 +1673,81 @@ async fn terminal_predecessor_fence_conn(
         matches!(status.as_deref(), Some("complete" | "failed" | "cancelled"))
             .then_some(GoalTurnFence::JobEnded),
     )
+}
+
+/// The fence a terminal predecessor's own end reason sets, whatever its job's
+/// status: a Stop or a handoff of the terminal artifact. The reader writes
+/// both with the settle.
+fn predecessor_end_fence(
+    end_reason: Option<&str>,
+) -> Option<cairn_session::backends::codex::runtime::GoalTurnFence> {
+    use cairn_session::backends::codex::runtime::GoalTurnFence;
+    match end_reason {
+        Some("user_stop") => Some(GoalTurnFence::UserStop),
+        Some("artifact_handoff") => Some(GoalTurnFence::ArtifactHandoff),
+        _ => None,
+    }
+}
+
+/// Whether admitting `provider_turn_id` would decide on its job's status, the
+/// one fact a predecessor's turn-end tail writes after the reader moves on:
+/// the start is not already bound, its predecessor ([`admit_codex_goal_turn`]'s
+/// choice: `current_turn_id`, else the job's head) is settled, no durable wait
+/// owns that predecessor, and the predecessor's own end does not fence it. Every
+/// other admission reads only facts the reader has already written.
+pub(crate) fn goal_admission_reads_job_status(
+    db: Arc<LocalDb>,
+    job_id: &str,
+    current_turn_id: Option<&str>,
+    provider_turn_id: &str,
+) -> Result<bool, String> {
+    let job_id = job_id.to_string();
+    let current_turn_id = current_turn_id.map(str::to_string);
+    let marker_id = format!("codex-goal-turn:{provider_turn_id}");
+    run_db(async move {
+        db.read(|conn| {
+            let job_id = job_id.clone();
+            let current_turn_id = current_turn_id.clone();
+            let marker_id = marker_id.clone();
+            Box::pin(async move {
+                let mut bound = conn
+                    .query("SELECT 1 FROM events WHERE id = ?1", (marker_id.as_str(),))
+                    .await?;
+                if bound.next().await?.is_some() {
+                    return Ok(false);
+                }
+                drop(bound);
+                let predecessor = match current_turn_id {
+                    Some(turn_id) => turn_id,
+                    None => match get_head_turn_conn(conn, &job_id).await? {
+                        Some(head) => head.id,
+                        None => return Ok(false),
+                    },
+                };
+                let mut rows = conn
+                    .query(
+                        "SELECT state, end_reason FROM turns WHERE id = ?1",
+                        (predecessor.as_str(),),
+                    )
+                    .await?;
+                let Some(row) = rows.next().await? else {
+                    return Ok(false);
+                };
+                let settled = row
+                    .text(0)?
+                    .parse::<TurnState>()
+                    .is_ok_and(|state| state.is_terminal());
+                let end_reason = row.opt_text(1)?;
+                drop(rows);
+                if !settled || durable_wait_owns_turn_conn(conn, &job_id, &predecessor).await? {
+                    return Ok(false);
+                }
+                Ok(predecessor_end_fence(end_reason.as_deref()).is_none())
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())
+    })
 }
 
 /// Whether a provider start for `provider_turn_id` is a stale native start

@@ -697,8 +697,11 @@ fn select_owed_resumes(
             .map_err(|error| error.to_string())
         }
     })?;
+    // A job whose turn-end tail is live is that tail's, however long it takes.
+    let tailing = orch.turn_end_tails.live_jobs();
     let heads: Vec<_> = heads
         .into_iter()
+        .filter(|(job_id, ..)| !tailing.contains(job_id))
         .filter(|(_, _, _, _, status, session)| warm_or_resting(orch, status, session.as_deref()))
         .map(|(job_id, head, reason, predecessor, _, _)| (job_id, head, reason, predecessor))
         .collect();

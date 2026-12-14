@@ -32,6 +32,14 @@ mod process_lifetime;
 mod process_lifetime_tests;
 mod review_push;
 mod stop;
+mod turn_end_tail;
+#[cfg(test)]
+pub(crate) use turn_end_tail::TailOrder;
+pub(crate) use turn_end_tail::{
+    emit_step as emit_turn_end_step, replay_owed_turn_end_tails, TurnEndTails,
+};
+#[cfg(test)]
+pub(crate) use watchdog_recovery::test_hooks;
 mod unanswered_calls;
 #[cfg(test)]
 mod unanswered_calls_tests;
@@ -178,6 +186,8 @@ pub mod reseed_fallback_tests;
 /// parents hung forever.
 #[cfg(test)]
 mod thread_task_completion_tests;
+#[cfg(test)]
+mod turn_end_tail_tests;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod warm_completion_tests;
 

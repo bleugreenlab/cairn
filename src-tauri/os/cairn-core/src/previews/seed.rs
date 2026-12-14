@@ -409,6 +409,7 @@ const OPERATIONAL: &[&str] = &[
     "token_forecast_spend",
     "turn_embeddings",
     "turn_end_check_attempts",
+    "turn_end_tails_owed",
     "upstream_sync_episodes",
     "usage_window_readings",
     "vibe_axis_samples",

@@ -214,6 +214,10 @@ const EXPORT_EXCLUDED: &[(&str, &str)] = &[
         "this runner's own restart-cancelled main-cadence pass: written as the runner stops, read back and deleted by its next boot; it describes the runner, not shared project state, and a deletion sweep has nothing to do because the next boot consumes it",
     ),
     (
+        "turn_end_tails_owed",
+        "this runner's own turn-end tails not yet run: written by a provider reader, deleted when the tail ends, and replayed or dropped by the next boot; it describes the runner's in-flight work, not project state",
+    ),
+    (
         "main_cadence_restart_streaks",
         "how many times running this runner's own restarts cancelled one main-cadence lane, naming this install's builds and machines; a destination runner has neither, and the lane's next complete row there is what would clear it",
     ),
