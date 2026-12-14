@@ -556,6 +556,7 @@ async fn a_withheld_login_denied_inside_a_batch_is_refused_without_a_card_or_wai
         &orch,
         "executor-1",
         &typed,
+        None,
         &mut items,
     );
     assert_eq!(items[0].body, "first output");

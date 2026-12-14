@@ -1012,6 +1012,10 @@ impl OrchestratorBuilder {
         if let Err(error) = crate::operator_requests::search_upgrade::register(&orchestrator) {
             tracing::error!(%error, "search_upgrade consumer registration failed");
         }
+        // Filing and minting need only this database and the fleet's view.
+        if let Err(error) = crate::operator_requests::grant::register(&orchestrator) {
+            tracing::error!(%error, "grant consumer registration failed");
+        }
         orchestrator
     }
 }

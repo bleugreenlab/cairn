@@ -1365,6 +1365,7 @@ mod tests {
             inputs: definition.invalidation_inputs.to_vec(),
         };
         let floor = |probed: &str, current: &str| ContainmentObservations {
+            signed_in_accounts: Vec::new(),
             executor_build_id: "b".into(),
             boot_generation: "g".into(),
             platform: Some(RemotePlatform::DarwinArm64),

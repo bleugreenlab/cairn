@@ -2209,6 +2209,9 @@ fn assemble(
         executor_build_id: identity.build_id,
         boot_generation: identity.boot,
         platform: identity.platform,
+        // Read fresh with every assembly, like the current fingerprints: the
+        // account moves when the login files do.
+        signed_in_accounts: crate::standing_grant::signed_in_accounts(),
     }
 }
 
@@ -2348,6 +2351,7 @@ fn reprobe_from(
             break;
         };
         let now = ContainmentObservations {
+            signed_in_accounts: Vec::new(),
             executor_build_id: live.build_id.clone(),
             boot_generation: live.boot.clone(),
             platform: live.platform,

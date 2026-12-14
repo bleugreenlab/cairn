@@ -4134,6 +4134,7 @@ pub mod slot_publication_testing {
             })).unwrap();
         assert!(fence.is_active_among("project", [&cell]));
         let batch = ProcessBatch {
+            grant_widening: None,
             preview: None,
             files: Vec::new(),
             runtime_packages: Vec::new(),
@@ -4417,6 +4418,7 @@ pub mod slot_publication_testing {
                 .await
                 .unwrap();
         let mut settlement = RunBatchSettlement {
+            cited: None,
             request: request.clone(),
             run_context: Some(context),
             commit_msg: Some("the batch".into()),
@@ -7823,6 +7825,8 @@ pub(crate) struct ResolvedRunBatch {
     pub execution_residency: Option<cairn_common::executor_protocol::ResidencyFence>,
     /// The node scratch this batch's `$TMPDIR` is, wherever it lands.
     pub node_scratch: Option<cairn_common::executor_protocol::NodeScratchGrant>,
+    /// The widening of the standing grants this batch cites, if any.
+    pub grant_widening: Option<cairn_common::executor_protocol::GrantWidening>,
 }
 
 use crate::fleet::{CellOutcome, CellPriority, CellRequest, MutationPolicy};
@@ -8836,6 +8840,39 @@ async fn prepare_and_run_batch(
         }
         _ => (None, None),
     };
+    // A cited standing grant decides the machine and the widening before
+    // anything else reads the selector: a conflicting call-level selector is
+    // refused naming the grant's machine, and the batch is logged as a use.
+    let cited = if payload.grants.is_empty() {
+        None
+    } else {
+        let cited = match run_context.as_ref() {
+            None => Err("a standing grant is cited by an agent's run".to_string()),
+            Some(ctx) => crate::standing_grants::cite(orch, &ctx.run_id, &payload.grants).await,
+        }
+        .and_then(|cited| {
+            match payload.executor.as_ref() {
+                Some(asked) if asked.name.as_deref() != Some(cited.machine.as_str()) => Err(format!(
+                    "the cited grants live on {}, and this call asks for another machine; drop `executor`, or cite no grant",
+                    cited.machine
+                )),
+                _ => Ok(cited),
+            }
+        });
+        match cited {
+            Ok(cited) => {
+                payload.executor = Some(ExecutorSelector {
+                    name: Some(cited.machine.clone()),
+                    ..ExecutorSelector::default()
+                });
+                Some(cited)
+            }
+            Err(why) => {
+                let failure = RunFailure::NotExecuted(format!("{why}."));
+                return failure_envelope(failure.text(), failure.status());
+            }
+        }
+    };
     let effective = selector::EffectiveSelector::declared(payload.executor.as_ref(), node_default);
     // What the holders' affinity did with this batch. Carried to every
     // outcome, so a refusal on a holder's machine names the holder rather than
@@ -9180,8 +9217,10 @@ async fn prepare_and_run_batch(
                 // Filled per attempt with the execution home that attempt got.
                 execution_residency: None,
                 node_scratch: node_scratch.as_ref().map(|(grant, _)| grant.clone()),
+                grant_widening: cited.as_ref().map(|cited| cited.widening.clone()),
             };
             let settlement = RunBatchSettlement {
+                cited: cited.clone(),
                 node_scratch: node_scratch.map(|(_, resolved)| resolved.scratch),
                 scratch_affinity,
                 node_default,
@@ -9229,6 +9268,7 @@ async fn prepare_and_run_batch(
         stop_on_error,
     };
     let settlement = RunBatchSettlement {
+        cited: None,
         request: request.clone(),
         run_context,
         commit_msg: payload.commit_msg,
@@ -10170,6 +10210,9 @@ fn cannot_hold_refusal(cannot_hold: &CannotHold, home: &HomeFacts) -> String {
 /// function with the same context. That is what makes publication
 /// duration-invariant by construction rather than by two code paths agreeing.
 pub struct RunBatchSettlement {
+    /// The standing grants this batch cites, logged as uses once the
+    /// executor reports the items it ran.
+    cited: Option<crate::standing_grants::Cited>,
     request: McpCallbackRequest,
     run_context: Option<crate::mcp::handlers::RunContext>,
     commit_msg: Option<String>,
@@ -10496,6 +10539,9 @@ impl RunBatchSettlement {
             None => None,
         };
         let settlement = Self {
+            // A batch settled after a runner restart carries no citation in
+            // its persisted record, so its uses are not logged.
+            cited: None,
             request: persisted.request.clone(),
             run_context,
             commit_msg: persisted.commit_msg.clone(),
@@ -15354,6 +15400,7 @@ pub(crate) fn append_executor_withheld_logins(
     orch: &Orchestrator,
     executor: &str,
     typed: &[Option<String>],
+    grant_hint: Option<&crate::standing_grants::GrantHint>,
     items: &mut [cairn_common::executor_protocol::ProcessBatchItemOutcome],
 ) {
     for (index, item) in items.iter_mut().enumerate() {
@@ -15365,7 +15412,18 @@ pub(crate) fn append_executor_withheld_logins(
         };
         if let Some(provider) = item.withheld_login_provider.as_deref() {
             if let Some(tool) = tools.iter().copied().find(|tool| tool.provider == provider) {
-                process::append_withheld_login(&mut item.body, tool, offer());
+                // A held grant is the answer, so it replaces the run-request
+                // offer; otherwise the filing sits beside it.
+                let held = grant_hint.is_some_and(|hint| hint.held);
+                process::append_withheld_login(
+                    &mut item.body,
+                    tool,
+                    if held { None } else { offer() },
+                );
+                if let Some(hint) = grant_hint {
+                    item.body.push_str("\n\n");
+                    item.body.push_str(&hint.sentence);
+                }
             }
             continue;
         }
@@ -15473,7 +15531,42 @@ async fn settle_routed_run_batch(
                     })
                     .unwrap_or_default();
             let refused = process::profile_refused_commands(&items, &typed);
-            append_executor_withheld_logins(orch, &metadata.executor_id, &typed, &mut items);
+            let grant_hint = match items
+                .iter()
+                .find_map(|item| item.withheld_login_provider.as_deref())
+            {
+                Some(provider) => Some(
+                    crate::standing_grants::withheld_login_sentence(
+                        orch,
+                        settlement
+                            .run_context
+                            .as_ref()
+                            .map(|ctx| ctx.run_id.as_str()),
+                        provider,
+                    )
+                    .await,
+                ),
+                None => None,
+            };
+            append_executor_withheld_logins(
+                orch,
+                &metadata.executor_id,
+                &typed,
+                grant_hint.as_ref(),
+                &mut items,
+            );
+            if let (Some(cited), Some(ctx)) =
+                (settlement.cited.as_ref(), settlement.run_context.as_ref())
+            {
+                let used: Vec<crate::standing_grants::UsedCommand> = items
+                    .iter()
+                    .map(|item| crate::standing_grants::UsedCommand {
+                        command: item.header.clone(),
+                        exit_code: item.exit_code.map(i64::from),
+                    })
+                    .collect();
+                crate::standing_grants::record_uses(orch, cited, &ctx.run_id, "batch", &used).await;
+            }
             let (mut outcomes, took) = pace::time_batch(
                 items,
                 notes.pace.as_ref(),
@@ -18164,6 +18257,7 @@ pub mod host_batch_testing {
         // a repository this fixture does not have. Verdict-only settles through
         // the same publication-free tail a host batch's result reaches anyway.
         let settlement = RunBatchSettlement {
+            cited: None,
             request: request.clone(),
             run_context: Some(context.clone()),
             commit_msg: None,
@@ -20041,6 +20135,7 @@ pub(crate) mod host_batch_tests {
             originally_sequential: false,
             execution_residency: None,
             node_scratch: None,
+            grant_widening: None,
         };
         (settlement, batch)
     }

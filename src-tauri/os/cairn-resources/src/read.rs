@@ -2838,11 +2838,20 @@ async fn render_resource_body(
             Some("decisions") => crate::grants::read_decisions(&orch.db.local).await,
             Some("leases") => Ok(crate::grants::read_leases()),
             Some("incidents") => crate::grants::read_incidents(&orch.db.local).await,
+            Some("reach") => crate::grants::read_reach(orch, request.run_id.as_deref()).await,
+            Some("uses") => {
+                crate::grants::read_uses(
+                    orch,
+                    request.run_id.as_deref(),
+                    find_query_value(&params, "label"),
+                )
+                .await
+            }
             None | Some("grants") => crate::grants::read_grants(&orch.db.local).await,
             Some(other) => {
                 Err(format!(
                     "Unknown view '{other}' for cairn://grants; expected grants, decisions, \
-                     leases, or incidents"
+                     leases, incidents, reach, or uses"
                 ))
             }
         }}).await?,

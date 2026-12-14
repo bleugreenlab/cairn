@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use cairn_common::executor_protocol::{
     BlobGrant, BlobServing, DeploymentOperation, DeploymentPhaseReport, ExecutorMessage,
-    HeldWeight, HeldWeightRef, LocalWeight, MachineRole, PeerFeature, PeerSourceFailure,
-    WeightRootReport, MACHINE_READING_STALE_AFTER_MS,
+    HeldWeight, HeldWeightRef, LocalWeight, MachineRole, PeerSourceFailure, WeightRootReport,
+    MACHINE_READING_STALE_AFTER_MS,
 };
 use cairn_common::wire_vocabulary::CellPriority;
 use cairn_inference::control::gib;
@@ -383,9 +383,7 @@ impl Fleet {
             std::mem::replace(&mut *self.peer_weights.roots.lock().unwrap(), roots.clone());
         let connections = self.lock_connections();
         for (id, entry) in connections.iter() {
-            if before.get(id) != roots.get(id)
-                && entry.peer_protocol.supports(PeerFeature::LocalWeightReuse)
-            {
+            if before.get(id) != roots.get(id) {
                 let _ = entry.sender.send(ExecutorMessage::WeightRoots {
                     roots: roots.get(id).cloned().unwrap_or_default(),
                 });
@@ -416,16 +414,8 @@ impl Fleet {
     }
 
     /// The message that tells a newly attached machine its weight roots;
-    /// `None` for one given none, which an executor starts with, or one too
-    /// old to take it.
-    pub(super) fn weight_roots_message(
-        &self,
-        executor_id: &str,
-        peer: cairn_common::executor_protocol::PeerProtocol,
-    ) -> Option<ExecutorMessage> {
-        if !peer.supports(PeerFeature::LocalWeightReuse) {
-            return None;
-        }
+    /// `None` for one given none, which an executor starts with.
+    pub(super) fn weight_roots_message(&self, executor_id: &str) -> Option<ExecutorMessage> {
         let roots = self
             .peer_weights
             .roots

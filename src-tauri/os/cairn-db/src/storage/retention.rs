@@ -767,6 +767,9 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     keep("account_credential_events", IDENTITY),
     keep("authority_grants", IDENTITY),
     keep("authorization_events", IDENTITY),
+    // One row per run citing a standing grant: the operator's record of what
+    // ran under each label, the review the tenet moves after the run.
+    keep("grant_uses", SECURITY),
     keep("requests", IDENTITY),
     owned("request_requesters", "requests"),
     owned("request_waiting", "request_requesters"),

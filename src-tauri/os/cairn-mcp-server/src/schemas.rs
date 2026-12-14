@@ -337,6 +337,13 @@ pub struct RunInput {
     /// server, optional when one does, and never taken from the node default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor: Option<RunExecutorSelectorInput>,
+    /// Standing grants this batch cites by label (`["sgpd-rig"]`): a host
+    /// login or a signed-in tool your project holds, listed at `cairn://grants?view=reach`.
+    /// The batch runs on the grant's machine with that reach added to your own
+    /// fence, with no card. A label your project does not hold, a revoked one,
+    /// or an `executor` naming another machine is refused, naming why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<String>,
     /// A short written reason for committing files that contain literal Git
     /// conflict markers; without it such a commit is REFUSED and the working
     /// tree left intact. Only for a deliberate literal example in documentation

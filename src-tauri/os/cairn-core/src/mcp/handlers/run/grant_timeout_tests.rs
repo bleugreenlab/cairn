@@ -173,6 +173,7 @@ fn no_grant_sent(machine: &mut UnboundedReceiver<ExecutorMessage>) {
 
 fn batch() -> ProcessBatch {
     ProcessBatch {
+        grant_widening: None,
         preview: None,
         files: Vec::new(),
         runtime_packages: Vec::new(),
@@ -253,6 +254,7 @@ async fn claim_to_commit(
         placement.residence = BatchResidence::Detached;
         placement.hermetic_pin = Some(MACHINE.into());
         let resolved = ResolvedRunBatch {
+            grant_widening: None,
             request: call.clone(),
             run_context: Some(
                 crate::mcp::handlers::run_context::lookup_run_by_id(&orch.db.local, "run-feature")

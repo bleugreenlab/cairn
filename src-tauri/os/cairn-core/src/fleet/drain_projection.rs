@@ -661,6 +661,7 @@ mod tests {
             config,
             request: super::super::tests::targeted_request("macos"),
             batch: Some(ProcessBatch {
+                grant_widening: None,
                 preview: None,
                 files: Vec::new(),
                 sequential: true,

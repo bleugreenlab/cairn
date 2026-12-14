@@ -10,7 +10,7 @@ pub(crate) const REQUESTS_CONTRACT: ResourceContract = ResourceContract {
     description: "Durable requests on this install. Filing returns immediately and joins equal open requests. Origin and wake destination come from the authenticated live run, never the payload. Known kinds without a registered consumer refuse by name before creating work. Acceptance and decline are operator-proven desktop commands, not resource mutations.",
     read_projections: &[
         ProjectionSpec { key: "status", values: "open | accepted | acting | done | failed | declined | withdrawn" },
-        ProjectionSpec { key: "kind", values: "rebuild | lift_drain | fenced_command | secret_slot | upstream_contribution | create_thread | search_upgrade" },
+        ProjectionSpec { key: "kind", values: "rebuild | lift_drain | fenced_command | secret_slot | upstream_contribution | create_thread | search_upgrade | grant" },
         ProjectionSpec { key: "requester", values: "canonical requester origin URI" },
         ProjectionSpec { key: "waiting", values: "canonical waiting issue or thread URI" },
         ProjectionSpec { key: "offset", values: "requests skipped in recent update order (default 0)" },
@@ -21,14 +21,14 @@ pub(crate) const REQUESTS_CONTRACT: ResourceContract = ResourceContract {
     mutations: &[MutationSpec {
         mode: ChangeMode::Append,
         required: &[
-            KeySpec::new("kind", KeyType::Str, "rebuild | lift_drain | fenced_command (run one command once in the operator's shell; Cairn's own logs and this project's pull requests are reads, cairn://logs and cairn://p/PROJECT/pull-requests; a plain gh pr list of this repository is answered with the listing) | secret_slot (the operator stores a named secret for one consumer; you never see the value) | upstream_contribution (only from a job stewarding an upstream PR: the operator accepts one act on it). create_thread is filed only by appending {name, jurisdiction} to a threads collection, never here. search_upgrade is filed only by Cairn when a local index upgrade is pending"),
+            KeySpec::new("kind", KeyType::Str, "rebuild | lift_drain | fenced_command (run one command once in the operator's shell; Cairn's own logs and this project's pull requests are reads, cairn://logs and cairn://p/PROJECT/pull-requests; a plain gh pr list of this repository is answered with the listing) | secret_slot (the operator stores a named secret for one consumer; you never see the value) | upstream_contribution (only from a job stewarding an upstream PR: the operator accepts one act on it) | grant (a standing grant of reach under a label your project's runs then cite with run's grants:[label]: a host login over ssh, or a signed-in tool such as gh; check cairn://grants?view=reach first, ask when the reach will be needed again). create_thread is filed only by appending {name, jurisdiction} to a threads collection, never here. search_upgrade is filed only by Cairn when a local index upgrade is pending"),
             KeySpec::new("rationale", KeyType::Str, "nonblank requester rationale; untrusted content"),
         ],
         optional: &[
             KeySpec::new("command", KeyType::Str, "fenced_command: the exact bash command, run once in the operator's shell; its output returns to this call"),
             KeySpec::new("cwd", KeyType::Str, "fenced_command: directory inside your checkout, default its root; a directory elsewhere becomes a leading cd"),
             KeySpec::new("timeout", KeyType::Int, "fenced_command: ms; default and ceiling are the run batch ceiling"),
-            KeySpec::new("executor", KeyType::Str, "fenced_command: executor public name; default the operator's desktop machine"),
+            KeySpec::new("executor", KeyType::Str, "fenced_command or grant: executor public name; default the operator's desktop machine"),
             KeySpec::new("sandbox", KeyType::Str, "fenced_command: \"none\" to run with no sandbox, for a tool that refuses inside any sandbox (Apple log, ps, sudo, tccutil). Omitted, Cairn retries once with none if the tool refuses, from the start, so it can take up to twice the timeout"),
             KeySpec::new("declared", KeyType::Str, "fenced_command: a project-declared approved command by name, instead of command"),
             KeySpec::new("params", KeyType::Object, "fenced_command: the declared command's params by name"),
@@ -36,6 +36,9 @@ pub(crate) const REQUESTS_CONTRACT: ResourceContract = ResourceContract {
             KeySpec::new("suggestedImport", KeyType::Object, "secret_slot: {path, map:{field: ENV_KEY}}, a host env file the operator may import from"),
             KeySpec::new("rotate", KeyType::Bool, "secret_slot: replace a filled slot's value (default false: a filled, matching slot is reported as it is)"),
             KeySpec::new("act", KeyType::Str, "upstream_contribution: \"update\", fast-forward the upstream PR's head branch on origin to your branch's head; the PR, branch and commits come from your job, never the payload"),
+            KeySpec::new("label", KeyType::Str, "grant: the name runs cite (`sgpd-rig`): lowercase letters, digits, hyphens"),
+            KeySpec::new("reach", KeyType::Array(&KeyType::Object), "grant: what it opens, each {kind:\"host\", account:\"user@host\"} (ssh with the operator's keys) or {kind:\"tool\", tool:\"gh\", account?} (the account is observed on the machine, never taken from you)"),
+            KeySpec::new("lifetime", KeyType::Str, "grant: \"always\" (default: every run in your project until the operator revokes it) or \"once\" (this run only); the card says which, and the operator accepts or declines it"),
             KeySpec::new("waiting", KeyType::Array(&KeyType::Str), "canonical issue or thread URIs; defaults to your issue or thread"),
             KeySpec::new("wait", KeyType::Bool, "whether this call holds for the outcome; default true for fenced_command"),
             KeySpec::new("target", KeyType::Str, "lift_drain only: the canonical executor URI (cairn://executors/<name>)"),

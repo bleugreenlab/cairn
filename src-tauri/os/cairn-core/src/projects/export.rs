@@ -193,6 +193,7 @@ const EXPORT_EXCLUDED: &[(&str, &str)] = &[
     ("session_skyline_watermarks", "database-local event/vibe summaries and ABA tombstones; destination inserts maintain their own summaries"),
     ("skyline_vibe_mutations", "database-local vibe mutation journal including deletion tombstones; destination vibe inserts maintain their own journal"),
     ("requests", "install-local operator authorization/runtime evidence; must not export or delete with project"),
+    ("grant_uses", "install-local operator authorization/runtime evidence; must not export or delete with project"),
     ("request_requesters", "install-local operator authorization/runtime evidence; must not export or delete with project"),
     ("request_waiting", "install-local operator authorization/runtime evidence; must not export or delete with project"),
     ("request_cohorts", "install-local operator authorization/runtime evidence; must not export or delete with project"),

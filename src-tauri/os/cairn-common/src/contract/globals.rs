@@ -217,7 +217,7 @@ pub(crate) const GRANTS_CONTRACT: ResourceContract = ResourceContract {
     description: "Every journaled authority grant in this workspace: the normalized scope it covers (place plus action, e.g. workspace/default/tool/mcp/linear:write), its constraints, who it was issued to, its lifetime and status, and where it came from. A grant is what an operator's approval of a named authority boundary produces — installing or reconfiguring a workspace MCP server, or writing a capability-bearing workspace settings section. Ordinary project work needs no grant and appears nowhere here. Read cairn://grants/<id> for one grant and every decision that cited it; ?view=decisions lists the recent authorization journal instead of the grants, and ?view=leases lists the credential leases currently out — what a grant authorized, actually in someone's hands, with the destination it is bound to and when it expires. This is authorization, not containment: the logical namespace fence still owns host-path and sandbox crossings, and no grant here relaxes one.",
     read_projections: &[ProjectionSpec {
         key: "view",
-        values: "grants (default) | decisions — the authorization journal | leases — live credential leases",
+        values: "grants (default) | decisions — the authorization journal | leases — live credential leases | reach — the standing grants your project holds, with the label to cite in run's grants | uses — runs made under them (label= narrows to one)",
     }],
     related: NO_RELATED,
     cross_actions: NO_CROSS_ACTIONS,

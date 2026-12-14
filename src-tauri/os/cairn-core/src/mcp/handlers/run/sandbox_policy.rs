@@ -355,6 +355,7 @@ pub(crate) fn resident_sandbox_policy(
     policy: &sandbox::SandboxPolicy,
 ) -> cairn_common::executor_protocol::ResidentSandboxPolicy {
     cairn_common::executor_protocol::ResidentSandboxPolicy {
+        grant_widening: None,
         worktree: policy.worktree.to_string_lossy().into_owned(),
         writable_extra: policy
             .writable_extra

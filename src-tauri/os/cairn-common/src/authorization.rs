@@ -682,6 +682,14 @@ pub struct AuthorityFacts {
     /// the generation it would read. Set on every `SecretSlot` request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secret_slot: Option<SlotUse>,
+    /// Who a run citing a standing grant of reach is, read from its own job.
+    /// Set on every reach request ([`AuthorityRequest::requires_reach_binding`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holder: Option<crate::standing_grant::HolderFacts>,
+    /// The fingerprint of the widening a cited grant row stores beside it,
+    /// recomputed from that stored widening at use time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub widening: Option<String>,
 }
 
 /// Which consumer uses a slot. A fact the broker witnesses from the entry
@@ -1055,6 +1063,30 @@ impl AuthorityRequest {
         self
     }
 
+    /// Attach who the citing run is and the widening the cited row opens.
+    pub fn with_reach(
+        mut self,
+        holder: crate::standing_grant::HolderFacts,
+        widening_fingerprint: String,
+    ) -> Self {
+        self.facts.holder = Some(holder);
+        self.facts.widening = Some(widening_fingerprint);
+        self
+    }
+
+    /// Whether this request is a run citing a standing grant of reach (a host
+    /// login, a signed-in tool), and therefore may only be authorized by a
+    /// grant bound to a holder and to the exact widening the operator signed.
+    ///
+    /// Decided by the reach facts, not the place: `ExternalAccount + Run` also
+    /// names a model account's use, which a reach grant must never cover and
+    /// which needs no holder. The `Holder` and `Widening` constraints are
+    /// never vacuous, so a reach grant covers only a request carrying these
+    /// facts, and this floor keeps every other grant off a request that does.
+    pub fn requires_reach_binding(&self) -> bool {
+        self.facts.holder.is_some() || self.facts.widening.is_some()
+    }
+
     /// Whether this request uses a secret slot, and therefore may only be
     /// authorized by a grant bound to the consumer, audience and generation
     /// the operator stored it for.
@@ -1162,6 +1194,18 @@ pub enum AuthorityConstraint {
         audience: Option<crate::secret_slot::HttpOrigin>,
         generation: u64,
     },
+    /// Only a run inside this holder (a project, or the one run that asked).
+    /// Minted only by accepting a `grant` request; distinct from
+    /// [`Self::ActingThread`], which says who may move queue work and never
+    /// covers a reach.
+    Holder {
+        holder: crate::standing_grant::GrantHolder,
+    },
+    /// Only the widening the operator signed: the fingerprint of the
+    /// [`ReachWidening`](crate::standing_grant::ReachWidening) stored beside
+    /// the row. A row whose stored widening fingerprints differently covers
+    /// nothing.
+    Widening { fingerprint: String },
 }
 
 impl AuthorityConstraint {
@@ -1215,7 +1259,25 @@ impl AuthorityConstraint {
                         && used.generation == *generation
                 })
             }
+            // Never vacuous: a reach grant covers only a run citing it, never
+            // a model account's use or any other request at its place.
+            AuthorityConstraint::Holder { holder } => request
+                .facts
+                .holder
+                .as_ref()
+                .is_some_and(|facts| holder.covers(facts)),
+            AuthorityConstraint::Widening { fingerprint } => {
+                request.facts.widening.as_ref() == Some(fingerprint)
+            }
         }
+    }
+
+    fn is_holder(&self) -> bool {
+        matches!(self, AuthorityConstraint::Holder { .. })
+    }
+
+    fn is_widening(&self) -> bool {
+        matches!(self, AuthorityConstraint::Widening { .. })
     }
 
     fn is_slot_binding(&self) -> bool {
@@ -1299,6 +1361,13 @@ impl AuthorityConstraintSet {
                     .to_string(),
             );
         }
+        // A reach is minted only by accepting a `grant` request, from the
+        // widening it froze at filing; a prompt's approval never mints one.
+        if request.requires_reach_binding() {
+            return Err(
+                "a reach is granted only by the operator accepting a grant request".to_string(),
+            );
+        }
         let mut constraints = vec![AuthorityConstraint::MutationModes {
             modes: vec![request.mutation],
         }];
@@ -1329,6 +1398,26 @@ impl AuthorityConstraintSet {
             .iter()
             .find_map(|constraint| match constraint {
                 AuthorityConstraint::ActingThread { thread_id } => Some(thread_id.as_str()),
+                _ => None,
+            })
+    }
+
+    /// The holder a `Holder` constraint binds, if the set has one.
+    pub fn holder(&self) -> Option<&crate::standing_grant::GrantHolder> {
+        self.constraints
+            .iter()
+            .find_map(|constraint| match constraint {
+                AuthorityConstraint::Holder { holder } => Some(holder),
+                _ => None,
+            })
+    }
+
+    /// The widening fingerprint a `Widening` constraint binds, if any.
+    pub fn widening_fingerprint(&self) -> Option<&str> {
+        self.constraints
+            .iter()
+            .find_map(|constraint| match constraint {
+                AuthorityConstraint::Widening { fingerprint } => Some(fingerprint.as_str()),
                 _ => None,
             })
     }
@@ -1392,6 +1481,18 @@ impl AuthorityConstraintSet {
                 .constraints
                 .iter()
                 .any(AuthorityConstraint::is_slot_binding)
+        {
+            return false;
+        }
+        // And for a reach: a grant that names no holder or no widening says
+        // nothing about whose run may hold the reach or what it opens, so it
+        // authorizes no use of it, whoever minted it.
+        if request.requires_reach_binding()
+            && !(self.constraints.iter().any(AuthorityConstraint::is_holder)
+                && self
+                    .constraints
+                    .iter()
+                    .any(AuthorityConstraint::is_widening))
         {
             return false;
         }
@@ -3143,5 +3244,144 @@ mod slot_binding_tests {
             at_place.check(&recreated, &context, 2),
             Err(GrantMismatch::Scope)
         );
+    }
+}
+
+#[cfg(test)]
+mod reach_constraint_tests {
+    use super::*;
+    use crate::standing_grant::{GrantHolder, HolderFacts};
+
+    fn reach(project: &str, run: &str, widening: &str) -> AuthorityRequest {
+        AuthorityRequest::new(
+            AuthorityScope::new(
+                AuthorityPlace::ExternalAccount {
+                    provider: "ssh".into(),
+                    account_id: "dev@bgcar".into(),
+                },
+                AuthorityAction::Run,
+            ),
+            AuthorityMutation::Update,
+            "cite sgpd-rig".into(),
+        )
+        .with_reach(
+            HolderFacts {
+                project_id: project.into(),
+                run_id: run.into(),
+            },
+            widening.into(),
+        )
+    }
+
+    fn bound(holder: GrantHolder, widening: &str) -> AuthorityConstraintSet {
+        AuthorityConstraintSet::new(vec![
+            AuthorityConstraint::Holder { holder },
+            AuthorityConstraint::Widening {
+                fingerprint: widening.into(),
+            },
+        ])
+    }
+
+    fn project(id: &str) -> GrantHolder {
+        GrantHolder::Project {
+            project_id: id.into(),
+        }
+    }
+
+    #[test]
+    fn a_reach_is_covered_inside_its_holder_at_its_signed_widening_only() {
+        let set = bound(project("sgpd"), "w1");
+        assert!(set.covers(&reach("sgpd", "run-1", "w1")));
+        // Any run of the project, sub-agent tasks included, matches by project.
+        assert!(set.covers(&reach("sgpd", "run-2", "w1")));
+        assert!(!set.covers(&reach("cairn", "run-1", "w1")));
+        assert!(!set.covers(&reach("sgpd", "run-1", "w2")));
+        let once = bound(
+            GrantHolder::Run {
+                project_id: "sgpd".into(),
+                run_id: "run-1".into(),
+            },
+            "w1",
+        );
+        assert!(once.covers(&reach("sgpd", "run-1", "w1")));
+        assert!(!once.covers(&reach("sgpd", "run-2", "w1")));
+    }
+
+    /// A reach request that names no holder facts matches no holder, and a set
+    /// missing either binding covers no reach at all, however it was minted.
+    #[test]
+    fn a_reach_needs_both_bindings_and_its_facts() {
+        let mut unnamed = reach("sgpd", "run-1", "w1");
+        unnamed.facts.holder = None;
+        assert!(!bound(project("sgpd"), "w1").covers(&unnamed));
+        let request = reach("sgpd", "run-1", "w1");
+        assert!(!AuthorityConstraintSet::default().covers(&request));
+        assert!(
+            !AuthorityConstraintSet::new(vec![AuthorityConstraint::Holder {
+                holder: project("sgpd")
+            }])
+            .covers(&request)
+        );
+        assert!(
+            !AuthorityConstraintSet::new(vec![AuthorityConstraint::Widening {
+                fingerprint: "w1".into()
+            }])
+            .covers(&request)
+        );
+    }
+
+    #[test]
+    fn acting_thread_never_covers_a_reach_and_holder_never_covers_a_queue_move() {
+        let thread_only = AuthorityConstraintSet::new(vec![AuthorityConstraint::ActingThread {
+            thread_id: "t".into(),
+        }]);
+        assert!(!thread_only.covers(&reach("sgpd", "run-1", "w1")));
+        let queue = AuthorityRequest::new(
+            AuthorityScope::new(
+                AuthorityPlace::ExecutionQueue {
+                    workspace_id: "default".into(),
+                },
+                AuthorityAction::Write,
+            ),
+            AuthorityMutation::Update,
+            "move".into(),
+        )
+        .with_acting_thread("t");
+        assert!(!bound(project("sgpd"), "w1").covers(&queue));
+    }
+
+    /// A model account's use at the same place is not a reach: a reach grant
+    /// never covers it, and the grants that do cover it never cover a reach.
+    #[test]
+    fn a_reach_grant_and_a_model_account_grant_never_cover_each_other() {
+        let model_use = AuthorityRequest::new(
+            AuthorityScope::new(
+                AuthorityPlace::ExternalAccount {
+                    provider: "ssh".into(),
+                    account_id: "dev@bgcar".into(),
+                },
+                AuthorityAction::Run,
+            ),
+            AuthorityMutation::Update,
+            "use".into(),
+        );
+        assert!(!model_use.requires_reach_binding());
+        assert!(!bound(project("sgpd"), "w1").covers(&model_use));
+        assert!(AuthorityConstraintSet::default().covers(&model_use));
+        assert!(!AuthorityConstraintSet::default().covers(&reach("sgpd", "run-1", "w1")));
+    }
+
+    #[test]
+    fn no_prompt_approval_mints_a_reach_and_the_bindings_round_trip() {
+        let request = reach("sgpd", "run-1", "w1");
+        for lifetime in [AuthorityLifetimeKind::Once, AuthorityLifetimeKind::Standing] {
+            assert!(AuthorityConstraintSet::for_approval(&request, None, lifetime).is_err());
+        }
+        let set = bound(project("sgpd"), "w1");
+        let stored = serde_json::to_string(&set).unwrap();
+        let parsed = AuthorityConstraintSet::parse(&stored).unwrap();
+        assert_eq!(parsed, set);
+        assert_eq!(parsed.holder(), Some(&project("sgpd")));
+        assert_eq!(parsed.widening_fingerprint(), Some("w1"));
     }
 }

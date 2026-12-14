@@ -70,6 +70,7 @@ pub mod shell_words;
 pub mod signed_in_tool;
 pub mod skip_ledger;
 pub mod stack_sample;
+pub mod standing_grant;
 pub mod task;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_seal;

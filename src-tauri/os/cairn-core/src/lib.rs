@@ -61,6 +61,7 @@ pub mod runtime;
 pub mod scratch;
 pub mod search;
 pub mod sessions;
+pub mod standing_grants;
 pub use cairn_symbols::symbols;
 pub mod tenets;
 pub mod terminal_host;

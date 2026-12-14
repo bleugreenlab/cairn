@@ -134,11 +134,13 @@ pub enum FactField {
     ContributionReview,
     // create_thread
     ThreadAct,
+    // grant
+    GrantAct,
 }
 
 impl FactField {
     /// Every field, in declaration order.
-    pub const ALL: [FactField; 52] = [
+    pub const ALL: [FactField; 53] = [
         FactField::Availability,
         FactField::UnknownField,
         FactField::Requesters,
@@ -191,6 +193,7 @@ impl FactField {
         FactField::ContributionNotice,
         FactField::ContributionReview,
         FactField::ThreadAct,
+        FactField::GrantAct,
     ];
 
     /// The ruling. Exhaustive, so a new field has none until one is written.
@@ -203,7 +206,9 @@ impl FactField {
             // can only be an integrity failure, never a rebind.
             // A requested thread is its frozen act: name, parent, charter and
             // options, all from the requester.
-            FrozenAct | DrainTarget | SlotSuggestedImport | ThreadAct => Class::Frozen,
+            // A grant is its frozen act: label, holder, lifetime, machine,
+            // every resolved reach and its widening, all resolved at filing.
+            FrozenAct | DrainTarget | SlotSuggestedImport | ThreadAct | GrantAct => Class::Frozen,
             // Which act on which PR and which ref on origin: fixed by the
             // filing job, never by facts.
             ContributionTarget => Class::Frozen,
@@ -305,6 +310,7 @@ impl FactField {
             ContributionNotice => "notes",
             ContributionReview => "the review approving the head",
             ThreadAct => "the requested thread",
+            GrantAct => "the requested grant",
         }
     }
 }
@@ -520,7 +526,26 @@ fn actor_facts<W: Walk>(w: &mut W, kind: RequestKind, shown: &ActorFacts, curren
         RequestKind::UpstreamContribution => contribution_document(w, document, &current.document),
         RequestKind::CreateThread => thread_document(w, document, &current.document),
         RequestKind::SearchUpgrade => search_upgrade_document(w, document, &current.document),
+        RequestKind::Grant => grant_document(w, document, &current.document),
     }
+}
+
+/// A grant's card is its frozen act; the lines it prints derive from it.
+fn grant_document<W: Walk>(w: &mut W, shown: &Value, current: &Value) {
+    let (Ok(from), Ok(to)) = (
+        super::GrantFacts::deserialize(shown),
+        super::GrantFacts::deserialize(current),
+    ) else {
+        w.json(
+            FactField::UnknownField,
+            "document",
+            Some(shown),
+            Some(current),
+        );
+        return;
+    };
+    let super::GrantFacts { act, .. } = &from;
+    w.typed(FactField::GrantAct, "document.act", act, &to.act);
 }
 
 /// The target generation is the act: a different one is a different upgrade.
@@ -1737,7 +1762,8 @@ mod tests {
             | ContributionUpstream
             | ContributionNotice
             | ContributionReview
-            | ThreadAct => ordinal(field) < FactField::ALL.len(),
+            | ThreadAct
+            | GrantAct => ordinal(field) < FactField::ALL.len(),
         }
     }
 

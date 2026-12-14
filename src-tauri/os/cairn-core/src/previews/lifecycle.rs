@@ -2834,6 +2834,7 @@ async fn run_batch(orch: &Orchestrator, spec: BatchSpec<'_>) -> BatchOutcome {
         home_affinity: None,
     };
     let batch = ProcessBatch {
+        grant_widening: None,
         files: Vec::new(),
         sequential: true,
         stop_on_error: true,

@@ -710,6 +710,306 @@ pub async fn events_citing_grant(
     .await
 }
 
+// ============================================================================
+// Standing grants of reach: labelled rows and their use log
+// ============================================================================
+
+/// One labelled reach row with the widening stored beside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReachGrantRow {
+    pub grant: AuthorityGrant,
+    pub label: String,
+    pub holder_key: String,
+    pub widening: cairn_common::standing_grant::ReachWidening,
+}
+
+fn reach_row(row: &crate::turso::Row) -> DbResult<ReachGrantRow> {
+    Ok(ReachGrantRow {
+        grant: grant_from_row(row)?,
+        label: row.text(14)?,
+        holder_key: row.text(15)?,
+        widening: decode("widening", &row.text(16)?)?,
+    })
+}
+
+const REACH_COLUMNS: &str = "label,holder_key,widening_json";
+
+/// Mint one labelled reach row in the caller's transaction: the accepting
+/// `grant` request's own mint, and no other path. Refuses a row whose
+/// `Widening` constraint does not fingerprint the widening stored beside it.
+pub async fn insert_reach_grant_conn(
+    conn: &super::TrackedConnection,
+    grant: &AuthorityGrant,
+    label: &str,
+    holder_key: &str,
+    widening: &cairn_common::standing_grant::ReachWidening,
+) -> DbResult<()> {
+    if grant.constraints.widening_fingerprint() != Some(widening.fingerprint().as_str())
+        || grant.constraints.holder().is_none()
+    {
+        return Err(DbError::internal(
+            "a reach grant binds its holder and the fingerprint of the widening stored with it",
+        ));
+    }
+    insert_grant_conn(conn, grant).await?;
+    let widening_json = serde_json::to_string(widening)
+        .map_err(|e| DbError::internal(format!("widening is not serializable: {e}")))?;
+    conn.execute(
+        "UPDATE authority_grants SET label=?2, holder_key=?3, widening_json=?4 WHERE id=?1",
+        params![grant.id.as_str(), label, holder_key, widening_json],
+    )
+    .await?;
+    Ok(())
+}
+
+/// The unrevoked rows one holder holds under `label`, in the caller's
+/// transaction.
+pub async fn live_label_conn(
+    conn: &super::TrackedConnection,
+    workspace_id: &str,
+    holder_key: &str,
+    label: &str,
+) -> DbResult<Vec<ReachGrantRow>> {
+    let mut rows = conn
+        .query(
+            &format!(
+                "SELECT {GRANT_COLUMNS},{REACH_COLUMNS} FROM authority_grants \
+                 WHERE workspace_id=?1 AND holder_key=?2 AND label=?3 AND revoked_at IS NULL \
+                 ORDER BY created_at ASC"
+            ),
+            params![workspace_id, holder_key, label],
+        )
+        .await?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await? {
+        out.push(reach_row(&row)?);
+    }
+    Ok(out)
+}
+
+/// Every labelled reach row whose holder is in `project_id` (the project
+/// itself, or one of its runs), newest first; revoked rows too when
+/// `include_revoked`, so a listing can show what was taken back.
+pub async fn reach_grants_for_project(
+    db: &LocalDb,
+    workspace_id: &str,
+    project_id: &str,
+    include_revoked: bool,
+) -> DbResult<Vec<ReachGrantRow>> {
+    let live = if include_revoked {
+        ""
+    } else {
+        " AND revoked_at IS NULL"
+    };
+    db.query_all(
+        format!(
+            "SELECT {GRANT_COLUMNS},{REACH_COLUMNS} FROM authority_grants \
+             WHERE workspace_id=?1 AND label IS NOT NULL \
+             AND (holder_key=?2 OR holder_key LIKE ?3){live} \
+             ORDER BY created_at DESC, rowid DESC LIMIT 500"
+        ),
+        (
+            workspace_id.to_string(),
+            format!("project:{project_id}"),
+            format!("project:{project_id}/run:%"),
+        ),
+        reach_row,
+    )
+    .await
+}
+
+/// Every labelled reach row in a workspace, newest first, for the operator.
+pub async fn reach_grants(db: &LocalDb, workspace_id: &str) -> DbResult<Vec<ReachGrantRow>> {
+    db.query_all(
+        format!(
+            "SELECT {GRANT_COLUMNS},{REACH_COLUMNS} FROM authority_grants \
+             WHERE workspace_id=?1 AND label IS NOT NULL \
+             ORDER BY created_at DESC, rowid DESC LIMIT 500"
+        ),
+        (workspace_id.to_string(),),
+        reach_row,
+    )
+    .await
+}
+
+/// Revoke every live row one holder holds under `label`; the ids revoked.
+pub async fn revoke_label(
+    db: &LocalDb,
+    workspace_id: &str,
+    holder_key: &str,
+    label: &str,
+    revoked_by: &str,
+    now: i64,
+) -> DbResult<Vec<String>> {
+    let (workspace_id, holder_key, label, revoked_by) = (
+        workspace_id.to_string(),
+        holder_key.to_string(),
+        label.to_string(),
+        revoked_by.to_string(),
+    );
+    db.write(move |conn| {
+        let (workspace_id, holder_key, label, revoked_by) = (
+            workspace_id.clone(),
+            holder_key.clone(),
+            label.clone(),
+            revoked_by.clone(),
+        );
+        Box::pin(async move {
+            let rows = live_label_conn(conn, &workspace_id, &holder_key, &label).await?;
+            let mut revoked = Vec::new();
+            for row in rows {
+                if revoke_grant_conn(conn, &row.grant.id, &revoked_by, now).await? {
+                    revoked.push(row.grant.id);
+                }
+            }
+            Ok(revoked)
+        })
+    })
+    .await
+}
+
+/// One run made under a cited grant: evidence of use, never an approval.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantUse {
+    pub id: String,
+    pub workspace_id: String,
+    pub project_id: String,
+    pub label: String,
+    pub grant_ids: Vec<String>,
+    pub run_id: Option<String>,
+    pub job_id: Option<String>,
+    pub node_uri: Option<String>,
+    pub agent_principal: Option<PrincipalRef>,
+    pub executor_id: String,
+    /// `batch`, `terminal` or `repl`.
+    pub surface: String,
+    /// At most 2 KB of the command.
+    pub command: String,
+    /// The login Cairn observed at dispatch; `None` where the far side is not
+    /// observed (an ssh host).
+    pub observed_account: Option<String>,
+    pub started_at: i64,
+    pub ended_at: Option<i64>,
+    pub exit_code: Option<i64>,
+}
+
+/// The longest command a use row keeps.
+pub const GRANT_USE_COMMAND_BYTES: usize = 2048;
+
+fn bounded_command(command: &str) -> String {
+    if command.len() <= GRANT_USE_COMMAND_BYTES {
+        return command.to_string();
+    }
+    let mut end = GRANT_USE_COMMAND_BYTES;
+    while !command.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &command[..end])
+}
+
+pub async fn insert_grant_use(db: &LocalDb, use_row: &GrantUse) -> DbResult<()> {
+    let row = use_row.clone();
+    let grant_ids = serde_json::to_string(&row.grant_ids)
+        .map_err(|e| DbError::internal(format!("grant ids are not serializable: {e}")))?;
+    let agent = row
+        .agent_principal
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| DbError::internal(format!("agent principal is not serializable: {e}")))?;
+    let command = bounded_command(&row.command);
+    db.execute(
+        "INSERT INTO grant_uses (id,workspace_id,project_id,label,grant_ids_json,run_id,job_id,\
+         node_uri,agent_principal_json,executor_id,surface,command,observed_account,started_at,\
+         ended_at,exit_code) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+        params![
+            row.id,
+            row.workspace_id,
+            row.project_id,
+            row.label,
+            grant_ids,
+            row.run_id,
+            row.job_id,
+            row.node_uri,
+            agent,
+            row.executor_id,
+            row.surface,
+            command,
+            row.observed_account,
+            row.started_at,
+            row.ended_at,
+            row.exit_code
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Record how a logged use ended.
+pub async fn finish_grant_use(
+    db: &LocalDb,
+    id: &str,
+    ended_at: i64,
+    exit_code: Option<i64>,
+) -> DbResult<()> {
+    db.execute(
+        "UPDATE grant_uses SET ended_at=?2, exit_code=?3 WHERE id=?1 AND ended_at IS NULL",
+        params![id, ended_at, exit_code],
+    )
+    .await?;
+    Ok(())
+}
+
+fn grant_use_row(row: &crate::turso::Row) -> DbResult<GrantUse> {
+    Ok(GrantUse {
+        id: row.text(0)?,
+        workspace_id: row.text(1)?,
+        project_id: row.text(2)?,
+        label: row.text(3)?,
+        grant_ids: decode("grant ids", &row.text(4)?)?,
+        run_id: row.opt_text(5)?,
+        job_id: row.opt_text(6)?,
+        node_uri: row.opt_text(7)?,
+        agent_principal: row
+            .opt_text(8)?
+            .map(|json| decode("agent principal", &json))
+            .transpose()?,
+        executor_id: row.text(9)?,
+        surface: row.text(10)?,
+        command: row.text(11)?,
+        observed_account: row.opt_text(12)?,
+        started_at: row.i64(13)?,
+        ended_at: row.opt_i64(14)?,
+        exit_code: row.opt_i64(15)?,
+    })
+}
+
+/// A project's uses, newest first, optionally of one label.
+pub async fn list_grant_uses(
+    db: &LocalDb,
+    project_id: &str,
+    label: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> DbResult<Vec<GrantUse>> {
+    db.query_all(
+        "SELECT id,workspace_id,project_id,label,grant_ids_json,run_id,job_id,node_uri,\
+         agent_principal_json,executor_id,surface,command,observed_account,started_at,ended_at,\
+         exit_code FROM grant_uses WHERE project_id=?1 AND (?2 IS NULL OR label=?2) \
+         ORDER BY started_at DESC, rowid DESC LIMIT ?3 OFFSET ?4"
+            .to_string(),
+        (
+            project_id.to_string(),
+            label.map(str::to_string),
+            limit.clamp(1, 200),
+            offset.max(0),
+        ),
+        grant_use_row,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -776,6 +1076,121 @@ mod tests {
     fn request(scope: AuthorityScope) -> AuthorityRequest {
         AuthorityRequest::new(scope, AuthorityMutation::Update, "summary".to_string())
             .with_mcp_config(mcp_config())
+    }
+
+    /// A labelled reach row round-trips with its widening, a revoke of the
+    /// label revokes every row under it, and a row whose binding does not
+    /// fingerprint its stored widening is refused at insert.
+    #[tokio::test]
+    async fn reach_rows_revoke_by_label_and_log_their_uses() {
+        use cairn_common::standing_grant::{GrantExecutor, GrantHolder, ReachWidening};
+        let db = db().await;
+        let widening = ReachWidening {
+            executor: GrantExecutor {
+                runner_device_id: "r".into(),
+                executor_id: "local".into(),
+                device_id: "d".into(),
+            },
+            home_reads: vec![".ssh".into()],
+            lifted_logins: vec![],
+        };
+        let holder = GrantHolder::Project {
+            project_id: "sgpd".into(),
+        };
+        let row = |id: &str, fingerprint: String| {
+            let mut grant = grant(
+                id,
+                AuthorityScope::new(
+                    AuthorityPlace::ExternalAccount {
+                        provider: "ssh".into(),
+                        account_id: "dev@bgcar".into(),
+                    },
+                    AuthorityAction::Run,
+                ),
+                AuthorityLifetime::Standing,
+            );
+            grant.constraints = AuthorityConstraintSet::new(vec![
+                AuthorityConstraint::Holder {
+                    holder: holder.clone(),
+                },
+                AuthorityConstraint::Widening { fingerprint },
+            ]);
+            grant
+        };
+        let (good, bad) = (row("g1", widening.fingerprint()), row("g2", "other".into()));
+        let key = holder.key();
+        let w = widening.clone();
+        let refused = db
+            .write(move |conn| {
+                let (bad, key, w) = (bad.clone(), key.clone(), w.clone());
+                Box::pin(
+                    async move { insert_reach_grant_conn(conn, &bad, "sgpd-rig", &key, &w).await },
+                )
+            })
+            .await;
+        assert!(refused.is_err());
+        let (key, w) = (holder.key(), widening.clone());
+        db.write(move |conn| {
+            let (good, key, w) = (good.clone(), key.clone(), w.clone());
+            Box::pin(
+                async move { insert_reach_grant_conn(conn, &good, "sgpd-rig", &key, &w).await },
+            )
+        })
+        .await
+        .unwrap();
+        let held = reach_grants_for_project(&db, "default", "sgpd", false)
+            .await
+            .unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].label, "sgpd-rig");
+        assert_eq!(held[0].widening, widening);
+        assert!(reach_grants_for_project(&db, "default", "cairn", false)
+            .await
+            .unwrap()
+            .is_empty());
+        let revoked = revoke_label(&db, "default", &holder.key(), "sgpd-rig", "operator", 5)
+            .await
+            .unwrap();
+        assert_eq!(revoked, vec!["g1".to_string()]);
+        assert!(reach_grants_for_project(&db, "default", "sgpd", false)
+            .await
+            .unwrap()
+            .is_empty());
+
+        let mut use_row = GrantUse {
+            id: "u1".into(),
+            workspace_id: "default".into(),
+            project_id: "sgpd".into(),
+            label: "sgpd-rig".into(),
+            grant_ids: vec!["g1".into()],
+            run_id: Some("run".into()),
+            job_id: None,
+            node_uri: None,
+            agent_principal: None,
+            executor_id: "local".into(),
+            surface: "batch".into(),
+            command: "x".repeat(GRANT_USE_COMMAND_BYTES + 10),
+            observed_account: None,
+            started_at: 1,
+            ended_at: None,
+            exit_code: None,
+        };
+        insert_grant_use(&db, &use_row).await.unwrap();
+        use_row.id = "u2".into();
+        use_row.label = "github".into();
+        use_row.observed_account = Some("bleugreen".into());
+        insert_grant_use(&db, &use_row).await.unwrap();
+        let rig = list_grant_uses(&db, "sgpd", Some("sgpd-rig"), 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(rig.len(), 1);
+        assert_eq!(rig[0].observed_account, None);
+        assert!(rig[0].command.len() <= GRANT_USE_COMMAND_BYTES + 4);
+        let all = list_grant_uses(&db, "sgpd", None, 10, 0).await.unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all
+            .iter()
+            .any(|row| row.observed_account.as_deref() == Some("bleugreen")));
     }
 
     async fn db() -> LocalDb {

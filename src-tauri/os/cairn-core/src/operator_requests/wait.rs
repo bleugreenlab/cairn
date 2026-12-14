@@ -86,6 +86,8 @@ pub fn split_filing(payload: &Value) -> Result<ParsedFiling, String> {
     }
     let mut adjustments = super::fenced_command::lift_filing(&mut filing)
         .map_err(|error| format!("Invalid request filing: {error}"))?;
+    super::grant::lift_filing(&mut filing)
+        .map_err(|error| format!("Invalid request filing: {error}"))?;
     // A value-shaped filing is refused in exactly the one sentence.
     adjustments.extend(cairn_common::secret_slot::lift_filing(&mut filing)?);
     let input = serde_json::from_value(filing)
@@ -207,6 +209,9 @@ pub fn filed_reply(filed: &FiledOperatorRequest, adjustments: &[Adjustment]) -> 
                 }
                 RequestKind::SearchUpgrade => {
                     "waiting for the operator to accept the search index upgrade".into()
+                }
+                RequestKind::Grant => {
+                    "nothing is granted yet, and it waits for the operator to accept it; until then your runs cannot cite it".into()
                 }
             };
             format!(

@@ -10446,6 +10446,7 @@ pub(crate) mod tests {
             ContainmentObservations, EdgeDisposition, EdgeId, EdgeObservation, ObservedEffect,
         };
         let observations = |disposition| ContainmentObservations {
+            signed_in_accounts: Vec::new(),
             executor_build_id: "build".into(),
             boot_generation: "boot".into(),
             platform: None,
@@ -10491,6 +10492,7 @@ pub(crate) mod tests {
         let capabilities = &mut executor.health.advertisement.capabilities;
         assert_eq!(capabilities.os, "linux");
         capabilities.containment = Some(ContainmentObservations {
+            signed_in_accounts: Vec::new(),
             executor_build_id: "build".into(),
             boot_generation: "boot".into(),
             platform: None,
@@ -10532,6 +10534,7 @@ pub(crate) mod tests {
             inputs: definition.invalidation_inputs.to_vec(),
         };
         let matrix = |current: &str| ContainmentObservations {
+            signed_in_accounts: Vec::new(),
             executor_build_id: "b".into(),
             boot_generation: "g".into(),
             platform: Some(RemotePlatform::DarwinArm64),
@@ -10606,6 +10609,7 @@ pub(crate) mod tests {
             inputs: definition.invalidation_inputs.to_vec(),
         };
         let matrix = |current: &str| ContainmentObservations {
+            signed_in_accounts: Vec::new(),
             executor_build_id: "b".into(),
             boot_generation: "g".into(),
             platform: Some(RemotePlatform::DarwinArm64),
@@ -10747,6 +10751,7 @@ pub(crate) mod tests {
         let denials = "denials fire";
         let capabilities = &mut executor.health.advertisement.capabilities;
         capabilities.containment = Some(ContainmentObservations {
+            signed_in_accounts: Vec::new(),
             executor_build_id: "b".into(),
             boot_generation: "g".into(),
             platform: None,

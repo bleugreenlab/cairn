@@ -545,6 +545,12 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         "Withdraws existing authority rather than creating it",
     ),
     fixed(
+        "revoke_reach_label",
+        OperatorCredential,
+        Evidence::Any,
+        "Withdraws a standing grant of reach rather than creating it",
+    ),
+    fixed(
         "revoke_project_library_trust",
         OperatorCredential,
         Evidence::Any,

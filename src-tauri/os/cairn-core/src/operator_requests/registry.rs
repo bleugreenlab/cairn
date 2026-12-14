@@ -25,6 +25,7 @@ pub const REGISTERED_KINDS: &[&str] = &[
     "upstream_contribution",
     "create_thread",
     "search_upgrade",
+    "grant",
 ];
 
 use cairn_common::identity::VerificationLevel;
@@ -80,6 +81,12 @@ pub const DEFINITIONS: &[KindDefinition] = &[
         actor: super::search_upgrade::ACTOR,
         dependency: "the search_upgrade consumer, which every runner registers and which rebuilds the search index in process",
         verification_floor: RequestKind::SearchUpgrade.verification_floor(),
+    },
+    KindDefinition {
+        name: "grant",
+        actor: super::grant::ACTOR,
+        dependency: "the grant consumer, which every runner registers and which mints the labelled rows the request froze",
+        verification_floor: RequestKind::Grant.verification_floor(),
     },
 ];
 

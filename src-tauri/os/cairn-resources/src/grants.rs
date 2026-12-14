@@ -150,6 +150,24 @@ fn constraint_lines(grant: &AuthorityGrant, names: &HashMap<String, String>) -> 
                     None => format!("for {consumer}, generation {generation}"),
                 }
             }
+            cairn_common::authorization::AuthorityConstraint::Holder { holder } => match holder {
+                cairn_common::standing_grant::GrantHolder::Project { project_id } => {
+                    format!(
+                        "held by project {}",
+                        names.get(project_id).unwrap_or(project_id)
+                    )
+                }
+                cairn_common::standing_grant::GrantHolder::Run { run_id, .. } => {
+                    format!("held by run {run_id} only")
+                }
+            },
+            // The digest, never the widening: it names accounts and hosts.
+            cairn_common::authorization::AuthorityConstraint::Widening { fingerprint } => {
+                format!(
+                    "exactly the signed widening {}",
+                    fingerprint.get(..12).unwrap_or(fingerprint)
+                )
+            }
         })
         .collect()
 }
@@ -465,6 +483,72 @@ pub async fn read_grants(db: &LocalDb) -> Result<String, String> {
             out.push_str(&render_grant_row(grant, at, &names));
             out.push('\n');
         }
+    }
+    Ok(out)
+}
+
+/// `cairn://grants?view=reach` — the standing grants of reach (tenet 1531)
+/// the calling run's project holds, each with the label to cite.
+pub async fn read_reach(
+    orch: &cairn_core::internal::orchestrator::Orchestrator,
+    run_id: Option<&str>,
+) -> Result<String, String> {
+    let run_id = run_id.ok_or(
+        "view=reach lists what the calling run's project holds, so it is read from an agent's run",
+    )?;
+    let held = cairn_core::standing_grants::held_by_run(orch, run_id).await?;
+    let mut out = String::from("# Standing grants your project holds\n\n");
+    if held.is_empty() {
+        out.push_str(
+            "None. Ask for one with a `grant` request on cairn://requests when a reach will be needed again (a host login, or a signed-in tool such as `gh`).\n",
+        );
+        return Ok(out);
+    }
+    out.push_str("Cite one with `run({grants:[\"<label>\"], commands:[...]})`.\n\n");
+    out.push_str("| Label | Machine | Holder | Opens |\n|---|---|---|---|\n");
+    for label in held {
+        out.push_str(&format!(
+            "| `{}` | {} | {} | {} |\n",
+            label.label,
+            label.machine,
+            label.holder,
+            label.opens.join("; ")
+        ));
+    }
+    out.push_str("\nEach cited run is logged: cairn://grants?view=uses&label=<label>.\n");
+    Ok(out)
+}
+
+/// `cairn://grants?view=uses` — the runs made under the calling run's
+/// project's grants, newest first: evidence of use, never approvals.
+pub async fn read_uses(
+    orch: &cairn_core::internal::orchestrator::Orchestrator,
+    run_id: Option<&str>,
+    label: Option<&str>,
+) -> Result<String, String> {
+    let run_id = run_id.ok_or("view=uses is read from an agent's run")?;
+    let held = cairn_core::standing_grants::held_by_run(orch, run_id).await?;
+    let Some(project_id) = held.first().map(|held| held.project_id.clone()) else {
+        return Ok("# Grant uses\n\nYour project holds no standing grant.\n".into());
+    };
+    let uses =
+        cairn_db::storage::authority::list_grant_uses(&orch.db.local, &project_id, label, 100, 0)
+            .await
+            .map_err(|error| error.to_string())?;
+    let mut out = String::from("# Grant uses\n\nEvidence of use, never approvals. An empty account means Cairn did not observe the far side (an ssh host).\n\n| Started | Label | Surface | Node | Account | Command |\n|---|---|---|---|---|---|\n");
+    for row in uses {
+        let started = chrono::DateTime::from_timestamp(row.started_at, 0)
+            .map(|at| at.to_rfc3339())
+            .unwrap_or_default();
+        let command = row.command.replace('|', "\\|").replace('\n', " ");
+        out.push_str(&format!(
+            "| {started} | `{}` | {} | {} | {} | `{}` |\n",
+            row.label,
+            row.surface,
+            row.node_uri.as_deref().unwrap_or(""),
+            row.observed_account.as_deref().unwrap_or(""),
+            command.chars().take(160).collect::<String>()
+        ));
     }
     Ok(out)
 }

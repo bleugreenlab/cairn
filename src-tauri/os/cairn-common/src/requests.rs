@@ -30,10 +30,15 @@ pub enum RequestKind {
     /// agent; ordinary search keeps answering from the current index until
     /// the accepted upgrade publishes its replacement.
     SearchUpgrade,
+    /// An agent asks for a standing grant of reach (tenet 1531): a host it
+    /// logs in to or a signed-in tool, under a label its holder's runs cite.
+    /// Filing freezes the whole resolution (executor, widening, observed
+    /// account, lifetime); acceptance mints exactly those rows.
+    Grant,
 }
 impl RequestKind {
     /// Every kind, in the order the affordance lists them.
-    pub const ALL: [RequestKind; 7] = [
+    pub const ALL: [RequestKind; 8] = [
         Self::Rebuild,
         Self::LiftDrain,
         Self::FencedCommand,
@@ -41,6 +46,7 @@ impl RequestKind {
         Self::UpstreamContribution,
         Self::CreateThread,
         Self::SearchUpgrade,
+        Self::Grant,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -52,6 +58,7 @@ impl RequestKind {
             Self::UpstreamContribution => "upstream_contribution",
             Self::CreateThread => "create_thread",
             Self::SearchUpgrade => "search_upgrade",
+            Self::Grant => "grant",
         }
     }
 
@@ -72,7 +79,8 @@ impl RequestKind {
             | Self::LiftDrain
             | Self::FencedCommand
             | Self::SecretSlot
-            | Self::UpstreamContribution => VerificationLevel::LocalUserVerification,
+            | Self::UpstreamContribution
+            | Self::Grant => VerificationLevel::LocalUserVerification,
         }
     }
 }
@@ -513,6 +521,27 @@ pub struct CreateThreadOpening {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateThreadFacts {
     pub act: CreateThreadAct,
+}
+
+/// The facts a `grant` card shows: the frozen act and the lines derived from
+/// it, in the order the card prints them (the lifetime first).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantFacts {
+    pub act: crate::standing_grant::GrantAct,
+    pub headline: String,
+    pub lifetime_line: String,
+    pub reach_lines: Vec<String>,
+}
+
+impl GrantFacts {
+    pub fn of(act: crate::standing_grant::GrantAct) -> Self {
+        Self {
+            headline: act.headline(),
+            lifetime_line: act.lifetime_line(),
+            reach_lines: act.reach_lines(),
+            act,
+        }
+    }
 }
 
 /// A `search_upgrade` card: the [`ActorFacts::document`] its consumer

@@ -539,6 +539,15 @@ fn render_summary(
             .as_deref()
             .map(|target| format!("; search index: {}", single_line(target, usize::MAX)))
             .unwrap_or_default(),
+        RequestKind::Grant => operator_requests::grant::decode_act(request.target.as_deref())
+            .map(|act| {
+                format!(
+                    "; grant: {} on {}",
+                    single_line(&act.label, usize::MAX),
+                    single_line(&act.machine, usize::MAX)
+                )
+            })
+            .unwrap_or_default(),
     };
     format!(
         "{} | {} | {} | from: {} | {} | age: {}s{}",

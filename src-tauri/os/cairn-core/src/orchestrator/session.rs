@@ -3405,6 +3405,24 @@ pub fn start_agent_session(
                     }
                 }
 
+                // The standing grants this run's project holds, so a run that
+                // needs the reach cites it instead of filing a card. Omitted
+                // when nothing is held.
+                let standing = {
+                    let (orch, run_id) = (orch.clone(), run_id.to_string());
+                    crate::storage::run_db_blocking(move || async move {
+                        Ok(crate::standing_grants::launch_section(&orch, &run_id).await)
+                    })
+                    .ok()
+                    .flatten()
+                };
+                if let Some(section) = standing {
+                    if !content.is_empty() {
+                        content.push_str("\n\n");
+                    }
+                    content.push_str(&section);
+                }
+
                 // Available Terminals: the project's named terminal shortcuts.
                 // Absent when none are configured.
                 if let Some(terminal_commands) =

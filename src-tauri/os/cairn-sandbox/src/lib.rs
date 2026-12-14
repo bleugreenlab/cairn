@@ -40,6 +40,7 @@ pub mod page_call;
 mod preview;
 mod profile_refusal;
 pub mod scratch_refusal;
+pub mod standing_grant;
 pub mod withheld_login;
 mod write_refusal;
 

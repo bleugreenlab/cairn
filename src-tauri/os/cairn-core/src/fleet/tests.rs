@@ -2354,6 +2354,7 @@ fn a_placed_batch_hands_its_env_to_every_command_and_exempts_only_declared_check
     let serialize = |declared| {
         serialize_process_batch(
             ResolvedRunBatch {
+                grant_widening: None,
                 request: Default::default(),
                 run_context: None,
                 resolved: vec![
@@ -2468,6 +2469,7 @@ fn a_fenced_batch_with_a_declared_check_places_on_the_oldest_accepted_executor()
     let serialize = |mode| {
         serialize_process_batch(
             ResolvedRunBatch {
+                grant_widening: None,
                 request: Default::default(),
                 run_context: None,
                 resolved: vec![(
@@ -2559,6 +2561,7 @@ fn fenced_work_waits_for_an_executor_that_withholds_the_operators_logins() {
     let serialize = |commands: &[&str]| {
         serialize_process_batch(
             ResolvedRunBatch {
+                grant_widening: None,
                 request: Default::default(),
                 run_context: None,
                 resolved: commands
@@ -2687,6 +2690,7 @@ fn an_operator_act_needs_no_gate_for_the_login_shell() {
 fn a_placed_shell_batch_preserves_procedure_arguments() {
     let batch = serialize_process_batch(
         ResolvedRunBatch {
+            grant_widening: None,
             request: Default::default(),
             run_context: None,
             resolved: vec![(
@@ -2789,6 +2793,7 @@ fn every_item_of_a_cell_batch_is_pointed_at_the_compile_cache() {
     let injected = vec![("SCCACHE_SERVER_PORT".to_string(), "4227".to_string())];
     let batch = with_cell_client_env(
         ProcessBatch {
+            grant_widening: None,
             preview: None,
             files: Vec::new(),
             runtime_packages: Vec::new(),
@@ -3557,6 +3562,7 @@ async fn a_stated_admission_floors_resolved_evidence_and_never_becomes_a_measure
         ..cache_batch_item(Vec::new())
     };
     let batch = |sequential: bool, items: Vec<ProcessBatchItem>| ProcessBatch {
+        grant_widening: None,
         preview: None,
         files: Vec::new(),
         runtime_packages: Vec::new(),
@@ -3868,6 +3874,7 @@ async fn a_parallel_batch_is_charged_for_every_item_it_runs_at_once() {
     let mut request = provenance_request();
     request.command_class = CellCommandClass::Other;
     let batch = |sequential: bool, items: usize| ProcessBatch {
+        grant_widening: None,
         preview: None,
         files: Vec::new(),
         runtime_packages: Vec::new(),
@@ -4020,6 +4027,7 @@ async fn a_class_suites_build_jobs_never_price_an_ad_hoc_compile() {
         let (db, request, capabilities) = (db.clone(), request.clone(), capabilities.clone());
         async move {
             let batch = ProcessBatch {
+                grant_widening: None,
                 preview: None,
                 files: Vec::new(),
                 runtime_packages: Vec::new(),
@@ -4180,6 +4188,7 @@ async fn work_with_no_measurement_of_its_own_is_charged_its_class_prior() {
         let (db, request) = (db.clone(), request.clone());
         async move {
             let batch = ProcessBatch {
+                grant_widening: None,
                 preview: None,
                 files: Vec::new(),
                 runtime_packages: Vec::new(),
@@ -4329,6 +4338,7 @@ async fn a_proved_narrow_ad_hoc_compile_is_charged_the_narrow_prior() {
         .await;
     }
     let batch = ProcessBatch {
+        grant_widening: None,
         preview: None,
         files: Vec::new(),
         runtime_packages: Vec::new(),
@@ -4495,6 +4505,7 @@ async fn proved_heavy_ad_hoc_compiles_wait_for_a_capable_machine() {
         ]);
         announce_posted_rooms(&pool);
         let batch = ProcessBatch {
+            grant_widening: None,
             preview: None,
             files: Vec::new(),
             runtime_packages: Vec::new(),
@@ -4638,6 +4649,7 @@ async fn a_declared_reservation_is_refused_at_an_ungrouped_bound_by_its_measured
     )
     .await;
     let batch = ProcessBatch {
+        grant_widening: None,
         preview: None,
         files: Vec::new(),
         runtime_packages: Vec::new(),
@@ -6167,6 +6179,7 @@ fn resolved_process_batch(
     stop_on_error: bool,
 ) -> ResolvedRunBatch {
     ResolvedRunBatch {
+        grant_widening: None,
         execution_residency: None,
         request: crate::mcp::types::McpCallbackRequest {
             answer_bound_ms: None,
@@ -8491,6 +8504,7 @@ impl Fleet {
         Arc::make_mut(&mut connection.advertisement)
             .capabilities
             .containment = Some(cairn_common::executor_protocol::ContainmentObservations {
+            signed_in_accounts: Vec::new(),
             executor_build_id: "build-10".into(),
             boot_generation: "boot-2".into(),
             platform: None,
@@ -9415,6 +9429,7 @@ async fn a_terminal_command_a_batch_measured_is_judged_on_that_measurement() {
     // The same gate as an agent's batch item: the plan mints its identity,
     // and the run's 2.7 GiB is learned under it.
     let batch = ProcessBatch {
+        grant_widening: None,
         preview: None,
         files: Vec::new(),
         runtime_packages: Vec::new(),
@@ -9549,6 +9564,7 @@ async fn a_stated_floor_no_machine_admits_is_refused_at_once_naming_each_machine
     let (pool, db, request) = process_fit_fleet("stated-floor-nowhere.db", 32 * GIB, false).await;
     announce_posted_rooms(&pool);
     let batch = ProcessBatch {
+        grant_widening: None,
         preview: None,
         files: Vec::new(),
         runtime_packages: Vec::new(),
@@ -14677,6 +14693,7 @@ async fn scratch_submission_with_stop(
         ));
     }
     let batch = ProcessBatch {
+        grant_widening: None,
         preview: None,
         files: Vec::new(),
         runtime_packages: Vec::new(),
@@ -14742,6 +14759,7 @@ async fn claimed_operator_cell(
         );
     }
     let batch = ProcessBatch {
+        grant_widening: None,
         preview: None,
         files: Vec::new(),
         runtime_packages: Vec::new(),
@@ -14986,6 +15004,7 @@ async fn preview_and_operator_act_batches_reach_the_colocated_machine_without_th
     };
     let target = temp.path().join("previews/target").display().to_string();
     let batch = |sandbox_mode, preview| ProcessBatch {
+        grant_widening: None,
         preview,
         files: Vec::new(),
         runtime_packages: Vec::new(),
@@ -19993,6 +20012,7 @@ async fn an_identity_free_batch_teaches_each_items_suite_and_counts_its_kills() 
     request.command_resource_identity = None;
     let project_id = request.project_id.clone();
     let batch = ProcessBatch {
+        grant_widening: None,
         preview: None,
         files: Vec::new(),
         runtime_packages: Vec::new(),
@@ -20228,6 +20248,7 @@ async fn a_check_item_teaches_the_memory_class_its_runner_declared() {
     };
     request.command_resource_identity = None;
     let batch = ProcessBatch {
+        grant_widening: None,
         preview: None,
         files: Vec::new(),
         runtime_packages: Vec::new(),
@@ -23669,6 +23690,7 @@ async fn a_claim_the_runner_never_grants_leaves_no_object_authority_behind() {
     // the smallest pre-grant failure there is: binding that context is the
     // last fallible step between the claim and the grant.
     let batch = ProcessBatch {
+        grant_widening: None,
         preview: None,
         files: Vec::new(),
         runtime_packages: Vec::new(),
@@ -24312,6 +24334,7 @@ async fn oversized_launch_callers_refuse_without_disturbing_existing_state() {
             connection_generation: generation,
         };
         let batch = ProcessBatch {
+            grant_widening: None,
             preview: None,
             files: Vec::new(),
             runtime_packages: Vec::new(),

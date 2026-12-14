@@ -37,6 +37,11 @@ pub struct RunPayload {
     /// placement default names when it has one (`run::selector`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) executor: Option<ExecutorSelector>,
+    /// Standing grants this batch cites by label (tenet 1531). Each must be
+    /// held by the run's project (or the run itself); the batch lands on the
+    /// grant's machine with exactly the grant's widening of its own fence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) grants: Vec<String>,
     /// A written reason for committing files that contain literal Git conflict
     /// markers. Absent (the default) means the commit barrier refuses the seal
     /// and leaves the tree intact; see `cairn_common::conflict_scaffolding`.

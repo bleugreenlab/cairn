@@ -10515,6 +10515,9 @@ mod security_key_acceptance {
             RequestKind::SearchUpgrade => {
                 unreachable!("a search upgrade is filed by Cairn; its consumer's tests cover it")
             }
+            RequestKind::Grant => {
+                unreachable!("a grant's own consumer tests cover its acceptance")
+            }
         }
     }
 

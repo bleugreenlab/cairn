@@ -2487,6 +2487,7 @@ impl Fleet {
             }
         }
         ProcessBatch {
+            grant_widening: None,
             preview: None,
             files,
             runtime_packages: Vec::new(),
@@ -5766,6 +5767,7 @@ pub(super) fn serialize_process_batch(
                 .is_ok()
         })
     });
+    let grant_widening = batch.grant_widening.clone();
     let mut items = Vec::with_capacity(batch.resolved.len());
     for (index, (header, spec)) in batch.resolved.into_iter().enumerate() {
         let spec = spec.map_err(|error| format!("resolve process item {header}: {error}"))?;
@@ -5872,6 +5874,7 @@ pub(super) fn serialize_process_batch(
         Vec::new()
     };
     Ok(ProcessBatch {
+        grant_widening,
         preview: None,
         files: Vec::new(),
         runtime_packages,

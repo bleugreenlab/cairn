@@ -3576,9 +3576,152 @@ pub struct ContainmentObservations {
     /// Current value of each edge's declared invalidation inputs.
     pub current_fingerprints: Vec<EdgeFingerprint>,
     pub observations: Vec<EdgeObservation>,
+    /// The account each withheld signed-in tool's own local configuration
+    /// selects on this machine (for `gh`, the active `user:` of `github.com`
+    /// in `~/.config/gh/hosts.yml`), as this executor asserts it. It is not
+    /// verified with the provider: it is the account the tool will act as,
+    /// read from a file with no network and no token. Re-read on every
+    /// assembly, so it moves with the login files. Absent from an executor
+    /// that predates standing grants, which observes no account.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signed_in_accounts: Vec<SignedInAccount>,
+}
+
+/// One signed-in tool's account on a machine: the account its local
+/// configuration selects, or why none can be named.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SignedInAccount {
+    /// The tool's provider (`github`).
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Why no account is named: not signed in, an unreadable file, no active
+    /// `user:`, or an environment token that overrides the file. Never read
+    /// as "any account".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unobservable: Option<String>,
+}
+
+/// What a cited standing grant (tenet 1531) adds to one fenced spawn, applied
+/// by the executor after its own defaults with the operator credential floor
+/// still last.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantWidening {
+    /// Directories under the executor account's home that come off the read
+    /// denylist and are allowed for reads, never writes (`.ssh`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub home_reads: Vec<String>,
+    /// Withheld logins the spawn holds, by provider (`github`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifted_logins: Vec<String>,
+    /// The account each lifted login was granted for, by provider. The
+    /// executor re-reads the login immediately before the spawn and refuses
+    /// it when the account there is not this one, so a login that moved after
+    /// the citation, or while the batch waited, is never opened under a grant
+    /// of another account.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub expected_accounts: std::collections::BTreeMap<String, String>,
+}
+
+impl GrantWidening {
+    pub fn is_empty(&self) -> bool {
+        self.home_reads.is_empty() && self.lifted_logins.is_empty()
+    }
+
+    /// Refuse a widening no grant can name: a home read that is absolute,
+    /// empty or climbs out of the home, or a login no fenced run withholds.
+    pub fn validate(&self) -> Result<(), String> {
+        for read in &self.home_reads {
+            let path = std::path::Path::new(read);
+            let plain = !read.is_empty()
+                && path.is_relative()
+                && path
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)));
+            if !plain {
+                return Err(format!(
+                    "a granted home read is a plain path under the home, not `{read}`"
+                ));
+            }
+        }
+        for provider in &self.lifted_logins {
+            if crate::standing_grant::withheld_provider(provider).is_none() {
+                return Err(format!(
+                    "`{provider}` is not a login fenced runs are withheld, so no grant lifts it"
+                ));
+            }
+            if !self.expected_accounts.contains_key(provider) {
+                return Err(format!(
+                    "the grant lifting `{provider}` names no account, so it opens no login"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse when a lifted login's account, as observed now, is not the one
+    /// the grant names. Missing is a refusal, never "any account".
+    pub fn check_accounts(&self, observed: &[SignedInAccount]) -> Result<(), String> {
+        for provider in &self.lifted_logins {
+            let expected = self
+                .expected_accounts
+                .get(provider)
+                .ok_or_else(|| format!("the grant lifting `{provider}` names no account"))?;
+            let now = observed.iter().find(|entry| entry.provider == *provider);
+            match now {
+                Some(SignedInAccount {
+                    account: Some(account),
+                    ..
+                }) if account == expected => {}
+                Some(SignedInAccount {
+                    account: Some(account),
+                    ..
+                }) => {
+                    return Err(format!(
+                        "the `{provider}` login here is now {account}, not {expected} as the grant names, so it is not opened"
+                    ))
+                }
+                Some(SignedInAccount {
+                    unobservable: Some(why),
+                    ..
+                }) => {
+                    return Err(format!(
+                        "which account the `{provider}` login acts as cannot be read now ({why}), so it is not opened"
+                    ))
+                }
+                _ => {
+                    return Err(format!(
+                        "no `{provider}` account is observed here, so it is not opened"
+                    ))
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl ContainmentObservations {
+    /// The account this machine's `provider` login selects, or why none can
+    /// be named.
+    pub fn signed_in_account(&self, provider: &str) -> Result<&str, String> {
+        match self
+            .signed_in_accounts
+            .iter()
+            .find(|entry| entry.provider == provider)
+        {
+            Some(SignedInAccount {
+                account: Some(account),
+                ..
+            }) => Ok(account),
+            Some(SignedInAccount {
+                unobservable: Some(why),
+                ..
+            }) => Err(why.clone()),
+            _ => Err("this machine reports no account for it".into()),
+        }
+    }
     fn current_fingerprint(&self, edge: EdgeId) -> Option<&Fingerprint> {
         self.current_fingerprints
             .iter()
@@ -5044,6 +5187,9 @@ pub struct ResidentSandboxPolicy {
     #[serde(default)]
     pub writable_regex: Vec<String>,
     pub worktree_writable: bool,
+    /// A cited standing grant's widening ([`GrantWidening`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_widening: Option<GrantWidening>,
 }
 
 /// Why a managed object source could not serve a materialization, as the
@@ -11246,7 +11392,10 @@ pub struct LearnedResourceEstimate {
 /// `WeightRoots`, so it is never sent one; it reports neither field, so its
 /// machine's builds read as present only from its Hugging Face cache, and its
 /// starts reuse nothing.
-/// Older executors: gated by [`PeerFeature::LocalWeightReuse`].
+/// Older executors: raises the minimum to this version, because cairn/9088's
+/// version would otherwise widen the supported range past
+/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`], and every attached executor runs
+/// v200 or later (`cairn://executors`, 12-13).
 ///
 /// cairn/8518 does not move the number. A configured check that declares
 /// `narrowMemoryClass` may now be placed under a second command resource
@@ -11625,7 +11774,21 @@ pub struct LearnedResourceEstimate {
 /// request as sharing the machine where that executor still holds it alone:
 /// the filing note is advisory, and the executor's own hold, announced as
 /// before, is what admission obeys.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 202;
+///
+/// Version 203 (cairn/9088) carries a cited standing grant's widening to the
+/// executor ([`ProcessBatch::grant_widening`],
+/// [`ResidentSandboxPolicy::grant_widening`]) and has the executor report the
+/// account each withheld signed-in tool's local configuration selects
+/// ([`ContainmentObservations::signed_in_accounts`]). An executor at this
+/// version lifts the named home directories off a fenced spawn's read
+/// denylist and the named logins off its withheld set, after its own defaults
+/// and with the operator credential floor still last. What a runner gets
+/// wrong talking to an older executor: that executor drops the field and runs
+/// a cited batch narrower than its grant with no word why, and reports no
+/// account, so the runner places no cited work there and observes no account
+/// on it.
+/// Older executors: gated by [`PeerFeature::StandingGrants`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 203;
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -11731,10 +11894,6 @@ impl std::fmt::Display for PeerProtocol {
 /// version, the variant and its gate line are deleted together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
-    /// Local weight reuse: the executor takes [`ExecutorMessage::WeightRoots`]
-    /// and reports the model files its machine holds outside its own Hugging
-    /// Face snapshots. An older peer is never sent the roots.
-    LocalWeightReuse,
     /// A residency acquisition is not unclassified work ([`Need::of`]). An
     /// older peer still holds one behind a lane running alone, so the runner
     /// judges an acquisition there as that peer will.
@@ -11766,11 +11925,15 @@ pub enum PeerFeature {
     /// exported as its `$TMPDIR` and granted in its policy. An older peer
     /// exports the ungranted cell scratch instead, so no preview runs there.
     PreviewTemp,
+    /// A cited standing grant's widening ([`GrantWidening`]) and the
+    /// signed-in accounts the containment evidence reports. An older peer
+    /// drops the widening and reports no account, so no cited work is placed
+    /// there.
+    StandingGrants,
 }
 
 impl PeerFeature {
     pub const ALL: [Self; 8] = [
-        Self::LocalWeightReuse,
         Self::ResidencyBesideAlone,
         Self::BranchPreviewResidency,
         Self::StatedAdmission,
@@ -11778,6 +11941,7 @@ impl PeerFeature {
         Self::WithheldLogins,
         Self::OperatorActStop,
         Self::PreviewTemp,
+        Self::StandingGrants,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -11788,7 +11952,6 @@ impl PeerFeature {
     /// The variant's name, as a ledger gate line spells it.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::LocalWeightReuse => "LocalWeightReuse",
             Self::ResidencyBesideAlone => "ResidencyBesideAlone",
             Self::BranchPreviewResidency => "BranchPreviewResidency",
             Self::StatedAdmission => "StatedAdmission",
@@ -11796,13 +11959,13 @@ impl PeerFeature {
             Self::WithheldLogins => "WithheldLogins",
             Self::OperatorActStop => "OperatorActStop",
             Self::PreviewTemp => "PreviewTemp",
+            Self::StandingGrants => "StandingGrants",
         }
     }
 
     /// What it is, in the words a placement wait reason uses.
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::LocalWeightReuse => "weight files reused from elsewhere on the machine",
             Self::ResidencyBesideAlone => "a residency acquired beside a lane running alone",
             Self::BranchPreviewResidency => "a branch preview's residency and processes",
             Self::StatedAdmission => {
@@ -11816,6 +11979,7 @@ impl PeerFeature {
                 "an operator act's stop grace and the record of a stop Cairn made"
             }
             Self::PreviewTemp => "a branch preview process's own temp directory",
+            Self::StandingGrants => "a cited standing grant's widening",
         }
     }
 }
@@ -11934,8 +12098,8 @@ mod peer_protocol_tests {
         }
     }
 
-    /// The frames a deployed v194 executor sends, as v194's serializer writes
-    /// them (its wire shape is v184's recording with v194's number), read by
+    /// The frames a deployed v195 executor sends, as v195's serializer writes
+    /// them (its wire shape is v184's recording with v195's number), read by
     /// today's decoder. A field this build added to a frame
     /// an executor sends must default, or the oldest accepted executor stops
     /// decoding; re-recorded from the binding commit whenever the minimum rises.
@@ -11946,32 +12110,32 @@ mod peer_protocol_tests {
             document["frame"].to_string()
         }
         let hello = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v194/hello.json"
+            "../../../../fixtures/executor-protocol-peers/v195/hello.json"
         ));
         let claim = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v194/claim_report.json"
+            "../../../../fixtures/executor-protocol-peers/v195/claim_report.json"
         ));
         let result = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v194/process_batch_result.json"
+            "../../../../fixtures/executor-protocol-peers/v195/process_batch_result.json"
         ));
         let ExecutorMessage::Hello {
             protocol_version, ..
         } = decode_executor_message(&hello).unwrap()
         else {
-            panic!("a v194 Hello decodes as a Hello");
+            panic!("a v195 Hello decodes as a Hello");
         };
         assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
         assert!(PeerProtocol::accept(protocol_version).is_some());
         assert!(matches!(
             decode_executor_message(&claim).unwrap(),
-            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v194"
+            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v195"
         ));
         let ExecutorMessage::Result {
             outcome: CellOutcome::Completed { output, .. },
             ..
         } = decode_executor_message(&result).unwrap()
         else {
-            panic!("a v194 batch Result decodes as a completed outcome");
+            panic!("a v195 batch Result decodes as a completed outcome");
         };
         let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
         assert_eq!(items.len(), 1);
@@ -30699,6 +30863,11 @@ pub struct ProcessBatch {
     /// that mode and refused with any other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<PreviewSandbox>,
+    /// What a cited standing grant adds to each fenced item's policy
+    /// ([`GrantWidening`]). Placed only on a peer that supports
+    /// [`PeerFeature::StandingGrants`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_widening: Option<GrantWidening>,
 }
 
 /// The directories and loopback ports one branch-preview process may touch
@@ -30745,6 +30914,11 @@ impl ProcessBatch {
         }
         if self.sandbox_mode == ProcessSandboxMode::Preview {
             features.push(PeerFeature::PreviewTemp);
+        }
+        // An older executor would drop the widening and run the cited batch
+        // narrower with no word why.
+        if self.grant_widening.is_some() {
+            features.push(PeerFeature::StandingGrants);
         }
         if self
             .execution_residency
@@ -36096,6 +36270,7 @@ mod tests {
                 env: vec![("CAIRN_HOME".into(), "/home".into())],
                 sandbox_mode: ProcessSandboxMode::ReadOnlyCheckout,
                 sandbox_policy: Some(ResidentSandboxPolicy {
+                    grant_widening: None,
                     worktree: "/cell".into(),
                     writable_extra: vec!["/tmp".into()],
                     deny_read: vec!["/secrets".into()],
@@ -40157,6 +40332,7 @@ mod tests {
     /// disagreement it is testing rather than inherit one.
     fn matrix(observations: Vec<EdgeObservation>) -> ContainmentObservations {
         ContainmentObservations {
+            signed_in_accounts: Vec::new(),
             executor_build_id: "build".into(),
             boot_generation: "boot".into(),
             platform: Some(RemotePlatform::DarwinArm64),
@@ -41220,6 +41396,7 @@ mod stated_admission_tests {
         );
         // The peer gate is required exactly when an item states a floor or exclusive.
         let batch = |items: Vec<ProcessBatchItem>| ProcessBatch {
+            grant_widening: None,
             preview: None,
             files: Vec::new(),
             runtime_packages: Vec::new(),

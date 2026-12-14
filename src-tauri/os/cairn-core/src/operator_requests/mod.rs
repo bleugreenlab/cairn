@@ -10,6 +10,7 @@ pub(crate) mod chain;
 pub mod create_thread;
 pub(crate) mod delivery;
 pub mod fenced_command;
+pub mod grant;
 pub(crate) mod not_started;
 pub mod registry;
 pub(crate) mod republish;
@@ -637,6 +638,9 @@ async fn file_inner(
             &fenced_command::freeze(orch, request, input.target.as_ref()).await?,
         )?),
         RequestKind::SecretSlot => slot.as_ref().map(|slot| slot.slot.name.clone()),
+        RequestKind::Grant => Some(grant::encode_act(
+            &grant::freeze(orch, request, input.target.as_ref()).await?,
+        )?),
         RequestKind::UpstreamContribution => Some(match frozen {
             Some(frozen) => frozen,
             None => {
@@ -782,6 +786,20 @@ async fn file_inner(
                 upstream_contribution::coalescing_key(&filing),
                 None,
                 json!({"act": filing.act.as_str(), "executionId": filing.execution_id}),
+            )
+        }
+        RequestKind::Grant => {
+            if !requirements.commits.is_empty() {
+                return Err("requirements.commits is supported only for rebuild".into());
+            }
+            let encoded = target_text.clone().ok_or("grant requires its frozen act")?;
+            let act = grant::decode_act(Some(&encoded))?;
+            (
+                Some(encoded.clone()),
+                act.target_identity(),
+                grant::coalescing_key(&encoded),
+                None,
+                json!({"act": act}),
             )
         }
         RequestKind::CreateThread | RequestKind::SearchUpgrade => {
@@ -1660,6 +1678,14 @@ async fn check_snapshot(
                 || acceptance.target.as_deref() != Some(request.target_identity.as_str())
             {
                 return Err("The displayed upgrade differs from the request's target".into());
+            }
+        }
+        RequestKind::Grant => {
+            if acceptance.target != request.target
+                || grant::decode_act(acceptance.target.as_deref())?.target_identity()
+                    != request.target_identity
+            {
+                return Err("The displayed grant differs from the request's frozen act".into());
             }
         }
     }

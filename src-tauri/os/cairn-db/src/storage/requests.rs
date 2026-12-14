@@ -1671,6 +1671,26 @@ fn validate_acceptance(a: &RequestAcceptance) -> DbResult<()> {
                 ));
             }
         }
+        RequestKind::Grant => {
+            let target = a
+                .target
+                .as_deref()
+                .ok_or_else(|| error("a grant acceptance names its frozen act"))?;
+            let act: cairn_common::standing_grant::GrantAct = decode(target)?;
+            if encode(&act)? != target
+                || a.target_identity != act.target_identity()
+                || act.reach.is_empty()
+                || act.widening().is_none()
+                || cairn_common::standing_grant::validate_label(&act.label).is_err()
+                || a.drain.is_some()
+                || a.candidate_commit.is_some()
+                || a.fenced_command.is_some()
+            {
+                return Err(error(
+                    "grant acceptance requires its exact frozen act, label and holder",
+                ));
+            }
+        }
         RequestKind::CreateThread => {
             let target = a
                 .target
