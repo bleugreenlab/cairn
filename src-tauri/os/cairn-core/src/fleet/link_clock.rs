@@ -9,20 +9,30 @@
 //! peer. A suspended host misreads the same way (cairn/4819), with the judge
 //! asleep rather than busy.
 //!
-//! So a link carries three kinds of evidence, all on a monotonic clock that
+//! So a link carries four kinds of evidence, all on a monotonic clock that
 //! does not advance across host suspend:
 //!
-//! - `last_received`: the reader dequeued a frame. Evidence from the peer.
+//! - `last_heartbeat`: the reader dequeued a heartbeat, or the link attached.
+//!   Evidence that the peer is alive.
+//! - `last_received`: the reader dequeued any frame. Evidence that the link
+//!   delivers, and nothing more.
 //! - `reader_tick`: the reader's own timer ran. Evidence that the judge was
 //!   listening, kept apart from frame arrival on purpose, because a stamp that
 //!   mixes the two cannot say which one stopped.
 //! - the ingest phase: what the task applying this link's messages is doing
 //!   and since when, so a slow apply names itself.
 //!
-//! [`LinkClock::judge`] is the rule built on them: silence counts only while
-//! the judge was listening. A reader that was away for more than a few ticks
-//! hands the peer a fresh window when it resumes (the passive re-probe: an
-//! executor beats every [`EXECUTOR_HEARTBEAT_INTERVAL_MS`], well inside any
+//! A frame is not proof of life. On 12-14 bginf-studio's beat and sampler
+//! tasks had been dead for twenty minutes while its link kept sending room
+//! announcements and pings, and a judge that counted those read it fresh and
+//! kept offering it work it never answered. The beat is the executor's own
+//! assertion that it is alive, sent on a fixed cadence by a task that does
+//! nothing else, so liveness is judged on beats alone.
+//!
+//! [`LinkClock::judge`] is the rule built on them: beat silence counts only
+//! while the judge was listening. A reader that was away for more than a few
+//! ticks hands the peer a fresh window when it resumes (the passive re-probe:
+//! an executor beats every [`EXECUTOR_HEARTBEAT_INTERVAL_MS`], well inside any
 //! staleness bound), and a reader that is away right now cannot call anyone
 //! silent at all.
 
@@ -129,6 +139,7 @@ pub enum LinkJudgement {
 /// (which stamp it) and the fleet (which judges it), lock-free.
 #[derive(Debug, Default)]
 pub struct LinkClock {
+    last_heartbeat_ns: AtomicU64,
     last_received_ns: AtomicU64,
     reader_tick_ns: AtomicU64,
     judge_resumed_ns: AtomicU64,
@@ -171,10 +182,22 @@ impl LinkClock {
         self.facts_recomputed_ns.store(at, Ordering::Relaxed);
     }
 
+    /// The link attached. Counts as a beat, so a healthy executor is fresh
+    /// through the first interval before its first beat arrives, and one that
+    /// never beats goes silent one bound after it attached.
+    pub fn attached(&self) {
+        self.heartbeat_received_at(monotonic_now_ns());
+    }
+
     /// The reader received a heartbeat. Returns its sequence number, which
     /// ingest hands back to [`Self::heartbeat_applied`] once it is in.
     pub fn heartbeat_received(&self) -> u64 {
+        self.heartbeat_received_at(monotonic_now_ns());
         self.heartbeats_received.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn heartbeat_received_at(&self, now_ns: u64) {
+        self.last_heartbeat_ns.store(now_ns, Ordering::Relaxed);
     }
 
     /// Ingest applied heartbeat `sequence`. A beat superseded in the queue by
@@ -235,20 +258,31 @@ impl LinkClock {
             .map(|at| now_ns.saturating_sub(at) / NANOS_PER_MS)
     }
 
-    /// Stage a link whose reader last dequeued a frame `received_ago_ms` ago
-    /// and last ticked `reader_ago_ms` ago, having been listening without a
-    /// gap since the earlier of the two, for tests of the judgement's
-    /// consumers.
+    /// Stage a link whose reader last dequeued a frame, a heartbeat,
+    /// `received_ago_ms` ago and last ticked `reader_ago_ms` ago, having been
+    /// listening without a gap since the earlier of the two, for tests of the
+    /// judgement's consumers.
     #[cfg(test)]
     pub(crate) fn stage(&self, received_ago_ms: u64, reader_ago_ms: u64) {
+        self.stage_beats(received_ago_ms, received_ago_ms, reader_ago_ms);
+    }
+
+    /// [`Self::stage`] with the last heartbeat and the last frame of any kind
+    /// apart: a link that delivers frames from a peer that no longer beats.
+    #[cfg(test)]
+    pub(crate) fn stage_beats(&self, heartbeat_ago_ms: u64, frame_ago_ms: u64, reader_ago_ms: u64) {
         let now = monotonic_now_ns();
         let ago = |ms: u64| now - ms * NANOS_PER_MS;
+        self.last_heartbeat_ns
+            .store(ago(heartbeat_ago_ms), Ordering::Relaxed);
         self.last_received_ns
-            .store(ago(received_ago_ms), Ordering::Relaxed);
+            .store(ago(frame_ago_ms), Ordering::Relaxed);
         self.reader_tick_ns
             .store(ago(reader_ago_ms), Ordering::Relaxed);
-        self.judge_resumed_ns
-            .store(ago(received_ago_ms.max(reader_ago_ms)), Ordering::Relaxed);
+        self.judge_resumed_ns.store(
+            ago(heartbeat_ago_ms.max(frame_ago_ms).max(reader_ago_ms)),
+            Ordering::Relaxed,
+        );
     }
 
     fn frame_received_at(&self, now_ns: u64) {
@@ -269,10 +303,11 @@ impl LinkClock {
     /// stamp ingest writes when it applies a beat or a changed snapshot. It is
     /// the whole answer only while no reader has stamped this clock (a link the
     /// transport never served, which is how tests stage one); once one has, the
-    /// reader's monotonic stamps decide, because they are written when a frame
-    /// arrives rather than when ingest gets round to it.
+    /// reader's monotonic stamps decide, because they are written when a beat
+    /// arrives rather than when ingest gets round to it. Only a beat, or the
+    /// attach, answers for the peer; see the module documentation.
     pub fn judge(&self, now_ns: u64, wall_silence_ms: u64, bound_ms: u64) -> LinkJudgement {
-        let Some(received_at) = stamped(self.last_received_ns.load(Ordering::Relaxed)) else {
+        if stamped(self.last_received_ns.load(Ordering::Relaxed)).is_none() {
             return if wall_silence_ms > bound_ms {
                 LinkJudgement::PeerSilent {
                     silence_ms: wall_silence_ms,
@@ -291,7 +326,10 @@ impl LinkClock {
                 };
             }
         }
-        let listening_since = received_at.max(self.judge_resumed_ns.load(Ordering::Relaxed));
+        let listening_since = self
+            .last_heartbeat_ns
+            .load(Ordering::Relaxed)
+            .max(self.judge_resumed_ns.load(Ordering::Relaxed));
         let silence_ms = now_ns.saturating_sub(listening_since) / NANOS_PER_MS;
         if silence_ms > bound_ms {
             LinkJudgement::PeerSilent { silence_ms }
@@ -333,9 +371,67 @@ mod tests {
             clock.reader_ticked_at(at * MS);
             if beating && at.is_multiple_of(30_000) {
                 clock.frame_received_at(at * MS);
+                clock.heartbeat_received_at(at * MS);
             }
             at += 1_000;
         }
+    }
+
+    /// The 12-14 bginf-studio specimen: its beat task died while its link
+    /// kept delivering room announcements and pings. Frames are not beats, so
+    /// the peer goes silent one bound after its last beat.
+    #[test]
+    fn frames_without_heartbeats_go_peer_silent() {
+        let clock = LinkClock::default();
+        run(&clock, 1_000, 30_000, true);
+        for at in (31_000..=200_000).step_by(1_000) {
+            clock.reader_ticked_at(at * MS);
+            if at.is_multiple_of(5_000) {
+                clock.frame_received_at(at * MS);
+            }
+        }
+        assert_eq!(
+            clock.judge(200_000 * MS, 0, BOUND_MS),
+            LinkJudgement::PeerSilent {
+                silence_ms: 170_000
+            }
+        );
+    }
+
+    /// The attach counts as a beat: a link is fresh through its first
+    /// interval, frames or none, and silent one bound after attaching if no
+    /// beat ever follows.
+    #[test]
+    fn the_attach_is_the_first_beat() {
+        let clock = LinkClock::default();
+        clock.heartbeat_received_at(1_000 * MS);
+        for at in (1_000..=(1_000 + BOUND_MS + 1_000)).step_by(1_000) {
+            clock.reader_ticked_at(at * MS);
+            clock.frame_received_at(at * MS);
+        }
+        assert_eq!(
+            clock.judge((1_000 + BOUND_MS) * MS, 0, BOUND_MS),
+            LinkJudgement::Fresh
+        );
+        assert!(matches!(
+            clock.judge((2_000 + BOUND_MS) * MS, 0, BOUND_MS),
+            LinkJudgement::PeerSilent { .. }
+        ));
+    }
+
+    /// A reader gap while both frames and beats have stopped is the judge's
+    /// absence, never the peer's silence: judging by beats keeps the rule.
+    #[test]
+    fn a_reader_gap_with_frames_and_beats_stopped_is_judge_absent() {
+        let clock = LinkClock::default();
+        run(&clock, 1_000, 60_000, true);
+        assert!(matches!(
+            clock.judge(200_000 * MS, 0, BOUND_MS),
+            LinkJudgement::JudgeAbsent {
+                reader_silence_ms: 140_000,
+                ..
+            }
+        ));
     }
 
     #[test]

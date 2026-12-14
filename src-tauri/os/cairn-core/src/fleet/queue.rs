@@ -1373,6 +1373,57 @@ impl ExecutionQueue {
         disk: Option<DiskDecline>,
         now_unix_ms: u64,
     ) -> DeclineRecord {
+        self.decline_matching(
+            id,
+            executor_id,
+            generation,
+            None,
+            reason,
+            detail,
+            disk,
+            now_unix_ms,
+        )
+    }
+
+    /// The runner gives up on the offer it made at `offered_at_unix_ms`: the
+    /// entry returns to the queue exactly as a decline would, but only while
+    /// that offer is still the entry's state. A machine's own decline may
+    /// follow a claim, so [`Self::decline`] accepts a claimed entry; the
+    /// runner's timeout must not, or a claim committed after the waiter last
+    /// read the entry would be undone and the work offered twice.
+    pub(crate) fn expire_offer(
+        &self,
+        id: &str,
+        executor_id: &str,
+        generation: u64,
+        offered_at_unix_ms: u64,
+        detail: String,
+        now_unix_ms: u64,
+    ) -> DeclineRecord {
+        self.decline_matching(
+            id,
+            executor_id,
+            generation,
+            Some(offered_at_unix_ms),
+            DeclineReason::Unknown,
+            Some(detail),
+            None,
+            now_unix_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decline_matching(
+        &self,
+        id: &str,
+        executor_id: &str,
+        generation: u64,
+        offered_at_unix_ms: Option<u64>,
+        reason: DeclineReason,
+        detail: Option<String>,
+        disk: Option<DiskDecline>,
+        now_unix_ms: u64,
+    ) -> DeclineRecord {
         let mut state = self.entries.lock().unwrap();
         let Some(entry) = state.entries.get(id) else {
             return DeclineRecord::Stale;
@@ -1383,6 +1434,12 @@ impl ExecutionQueue {
         let entry = state.entries.get_mut(id).expect("offer is still live");
         if entry.state.executor_id() != Some(executor_id)
             || entry.state.generation() != Some(generation)
+            || offered_at_unix_ms.is_some_and(|offered_at| {
+                !matches!(
+                    entry.state,
+                    EntryState::Offered { at_unix_ms, .. } if at_unix_ms == offered_at
+                )
+            })
         {
             return DeclineRecord::Stale;
         }
@@ -3677,6 +3734,43 @@ pub(super) mod tests {
 
     fn is_decision_row(row: &QueueJournalRow) -> bool {
         row.scoring_json.starts_with("{\"placementDecision\":")
+    }
+
+    /// The runner's offer timeout reads the entry as offered, and the
+    /// machine's claim commits before the timeout acts. The expiry matches
+    /// only the offer still outstanding, so the claim stands; a later offer of
+    /// the same entry is not expired by a timer set for an earlier one.
+    #[test]
+    fn an_offer_expiry_never_undoes_a_claim_or_a_later_offer() {
+        let queue = ExecutionQueue::default();
+        let (entry, _waiter) = enqueue(&queue, "raced", PlacementMobility::SpillEligible);
+        assert!(queue.offer(&entry, "m", "m", 1, 1_000));
+        assert_eq!(queue.claim(&entry, "m", 1, 1_500), ClaimVerdict::Granted);
+        assert_eq!(
+            queue.expire_offer(&entry, "m", 1, 1_000, "timed out".into(), 11_000),
+            DeclineRecord::Stale
+        );
+        assert!(matches!(
+            queue.state_of(&entry),
+            Some(EntryState::Claimed { .. })
+        ));
+        // The generic decline, a machine's own answer, still applies.
+        assert!(matches!(
+            queue.decline(&entry, "m", 1, DeclineReason::Pressure, None, None, 12_000),
+            DeclineRecord::Recorded { .. }
+        ));
+
+        assert!(queue.offer(&entry, "m", "m", 1, 13_000));
+        assert_eq!(
+            queue.expire_offer(&entry, "m", 1, 1_000, "timed out".into(), 14_000),
+            DeclineRecord::Stale,
+            "a timer for an earlier offer"
+        );
+        assert!(matches!(
+            queue.expire_offer(&entry, "m", 1, 13_000, "timed out".into(), 23_000),
+            DeclineRecord::Recorded { .. }
+        ));
+        assert_eq!(queue.state_of(&entry), Some(EntryState::Queued));
     }
 
     /// The measured shape of the growth: a request parked for hours between

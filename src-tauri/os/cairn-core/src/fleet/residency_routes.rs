@@ -23,6 +23,9 @@ use super::{assignments, drain_projection, link_clock, placement, queue, resourc
 use cairn_config::fleet::COLOCATED_EXECUTOR_ID;
 use std::io::Write;
 
+/// How long a residency's runtime-config request waits to be placed.
+pub(super) const RUNTIME_CONFIG_WAIT_MS: u64 = 30_000;
+
 pub(super) fn residency_runtime_config_request(residency: &CellResidency) -> CellRequest {
     residency_placement_request(&ResidencyAcquireRequest {
         holder: residency.holder.clone(),
@@ -34,7 +37,7 @@ pub(super) fn residency_runtime_config_request(residency: &CellResidency) -> Cel
         footprint: residency.footprint,
         death_policy: residency.death_policy.clone(),
         priority: CellPriority::AgentInteractive,
-        wait_horizon_unix_ms: unix_time_ms().saturating_add(30_000),
+        wait_horizon_unix_ms: unix_time_ms().saturating_add(RUNTIME_CONFIG_WAIT_MS),
         waiting_since_unix_ms: unix_time_ms(),
     })
 }
@@ -1406,7 +1409,11 @@ impl Fleet {
                             &placement,
                             &prepared.placement_policy,
                             Some(&entry_id),
-                            vec![self.unanswered_offer_rejection(&selected.executor_id)],
+                            vec![self.unanswered_offer_rejection(
+                                &selected.executor_id,
+                                &entry_id,
+                                placement.wait_horizon_unix_ms,
+                            )],
                         )),
                     )
                 }

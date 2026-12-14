@@ -2077,6 +2077,9 @@ pub(crate) fn render_executor_with_kills(
 
     out.push_str("## Link\n");
     out.push_str(&format!("- Status: {}\n", link_summary(executor)));
+    if let Some(cooldown) = &executor.offer_cooldown {
+        out.push_str(&format!("- Offers: {}\n", cooldown.describe()));
+    }
     // A machine riding a tunnel inherits the tunnel's stalls as link losses,
     // which is invisible from either end without this line.
     if let Some(path) = &executor.link_path {

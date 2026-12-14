@@ -736,6 +736,7 @@ impl Fleet {
                     .queue
                     .claim(&entry_id, executor_id, generation, unix_time_ms());
                 self.answer_claim(&entry_id, executor_id, generation, verdict);
+                self.offer_answered(executor_id, generation);
                 false
             }
             // A truthful refusal. The entry returns to the queue and routes to
@@ -801,6 +802,9 @@ impl Fleet {
                     }
                     self.dispatcher_declined(&entry_id, executor_id);
                 }
+                // Even a decline the entry has moved past proves the machine
+                // answers offers.
+                self.offer_answered(executor_id, generation);
                 false
             }
             ExecutorMessage::ResidencyResponse {
@@ -4152,7 +4156,11 @@ impl Fleet {
                         &request,
                         &placement_policy,
                         Some(&entry_id),
-                        vec![self.unanswered_offer_rejection(&selected.executor_id)],
+                        vec![self.unanswered_offer_rejection(
+                            &selected.executor_id,
+                            &entry_id,
+                            request.wait_horizon_unix_ms,
+                        )],
                     );
                     self.queue
                         .take(&key, queue::TerminalState::Expired, unix_time_ms());

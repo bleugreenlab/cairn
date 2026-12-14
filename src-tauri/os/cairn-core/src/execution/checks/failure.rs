@@ -565,6 +565,7 @@ pub(super) fn transient_placement_refusal(
     match reason {
         Reason::ConnectionClosed
         | Reason::ConnectionStale { .. }
+        | Reason::OfferUnanswered { .. }
         | Reason::RunnerNotListening { .. }
         | Reason::Reconnecting { .. }
         | Reason::TelemetryGap { .. }

@@ -7594,6 +7594,15 @@ pub struct LearnedResourceEstimate {
 /// `None` as it always has. The number moves as a rollout trigger, as 137 and
 /// 151 did: without it no attached machine would run the corrected forecast.
 ///
+/// cairn/9448 does not move the number. The runner times out an unanswered
+/// offer after its own short bound rather than the link-freshness bound,
+/// judges a link's liveness by the executor's heartbeats rather than by any
+/// frame, and passes over a machine that left an offer unanswered for a
+/// bounded cooldown, recorded as [`PlacementRejectionReason::OfferUnanswered`].
+/// Placement rejections are the runner's own decision record, which no
+/// executor decodes, and the executor already beats on its own cadence; no
+/// frame, and no field an executor reads or sends, changes.
+///
 /// cairn/8815 does not move the number. The runner's account of a queued
 /// request now names the machine a pinned request is pinned to and the
 /// machines that pin alone keeps it off, and renders a recorded
@@ -25660,6 +25669,17 @@ pub fn describe_clock(unix_ms: u64) -> String {
     format!("{:02}:{:02} UTC", minutes / 60, minutes % 60)
 }
 
+/// [`describe_clock`] to the second, for spans shorter than a few minutes.
+pub fn describe_clock_seconds(unix_ms: u64) -> String {
+    let seconds = (unix_ms / 1_000) % 86_400;
+    format!(
+        "{:02}:{:02}:{:02} UTC",
+        seconds / 3_600,
+        (seconds / 60) % 60,
+        seconds % 60
+    )
+}
+
 /// One piece of work a draining machine's update waits on.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -26572,6 +26592,11 @@ pub struct ExecutorInspection {
     /// object-plane mirror. `None` unless the machine is an assigned mirror.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object_mirror: Option<ObjectMirrorCounters>,
+    /// While this link is passed over for leaving an offer unanswered, why
+    /// and until when: always [`PlacementRejectionReason::OfferUnanswered`].
+    /// `None` when no cooldown holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer_cooldown: Option<PlacementRejectionReason>,
 }
 
 /// The journal's counters, journal-wide or for one mirror. `routed` and
@@ -29549,11 +29574,24 @@ pub enum PlacementRejectionReason {
     AbsenceExpired { absent_since_unix_ms: u64 },
     /// The link to this machine is gone.
     ConnectionClosed,
-    /// The transport remains attached, but no message has crossed it within the
-    /// executor progress liveness bound.
+    /// The transport remains attached, but no heartbeat has crossed it within
+    /// the executor progress liveness bound. Other frames do not count: a
+    /// wedged executor can keep sending them after its beat has stopped.
     ConnectionStale {
         silence_ms: u64,
         stale_after_ms: u64,
+    },
+    /// The machine left an offer unanswered past the runner's offer-answer
+    /// bound while its link was fresh, and is passed over until
+    /// `until_unix_ms`. `strikes` counts such misses in a row on this link;
+    /// the cooldown doubles with each. Any answer to an offer, or a new link,
+    /// clears it. A fact about the machine's offer path, which can be broken
+    /// while its heartbeat is not.
+    OfferUnanswered {
+        strikes: u32,
+        answer_timeout_ms: u64,
+        since_unix_ms: u64,
+        until_unix_ms: u64,
     },
     /// The runner's own reader for this link has not run for
     /// `reader_silence_ms`, so it cannot have heard the machine and charges it
@@ -29911,7 +29949,20 @@ impl PlacementRejectionReason {
                 silence_ms,
                 stale_after_ms,
             } => format!(
-                "connection published no progress for {silence_ms}ms, past the {stale_after_ms}ms liveness bound"
+                "no heartbeat for {}s, past the {}s liveness bound",
+                silence_ms / 1_000,
+                stale_after_ms / 1_000
+            ),
+            Self::OfferUnanswered {
+                strikes,
+                answer_timeout_ms,
+                since_unix_ms,
+                until_unix_ms,
+            } => format!(
+                "did not answer an offer within {}s at {}; passed over until {} (strike {strikes})",
+                answer_timeout_ms / 1_000,
+                describe_clock_seconds(*since_unix_ms),
+                describe_clock_seconds(*until_unix_ms)
             ),
             Self::RunnerNotListening {
                 reader_silence_ms,

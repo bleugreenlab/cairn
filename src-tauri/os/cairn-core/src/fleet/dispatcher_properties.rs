@@ -149,6 +149,23 @@ fn machine(
     answer_offers(fleet, id, generation, frames, Arc::default()).0
 }
 
+/// The side of a machine whose offer path is wedged: every offer it is sent
+/// is counted and never answered. Its link stays open for the test.
+fn ignore_offers(mut frames: mpsc::UnboundedReceiver<ExecutorMessage>) -> Arc<AtomicUsize> {
+    let offers = Arc::new(AtomicUsize::new(0));
+    cairn_common::task::spawn({
+        let offers = offers.clone();
+        async move {
+            while let Some(frame) = frames.recv().await {
+                if matches!(frame, ExecutorMessage::Offer { .. }) {
+                    offers.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+    });
+    offers
+}
+
 fn refusing(fleet: &Fleet, id: &str, os: &str, room_now: AnnouncedRoom) -> Arc<AtomicUsize> {
     machine(fleet, id, os, |_| {}, room_now)
 }
@@ -969,6 +986,174 @@ async fn a_room_frame_repeating_its_figures_offers_work_admit_turned_away() {
         other => panic!("{other:?}"),
     }
     drop(frames);
+}
+
+const OFFER_ANSWER: Duration = Duration::from_millis(400);
+
+/// A silent machine offered a service-horizon request first, and a healthy
+/// one that claims. Returns the two machines' offer counts once the request
+/// has landed, and how long it took.
+async fn silent_then_healthy(fleet: &Fleet) -> (Arc<AtomicUsize>, Arc<AtomicUsize>, Duration) {
+    let (silent, silent_frames) = attach(fleet, "silent", "linux", |_| {});
+    fleet.dispatcher_attached("silent", silent);
+    let silent_offers = ignore_offers(silent_frames);
+    let (healthy, healthy_frames) = attach(fleet, "healthy", "linux", |_| {});
+    fleet.dispatcher_attached("healthy", healthy);
+    let (healthy_offers, _) = answer_offers(
+        fleet,
+        "healthy",
+        healthy,
+        healthy_frames,
+        Arc::new(AtomicBool::new(true)),
+    );
+    announce(fleet, "silent", room(8, 500));
+
+    let mut request = movable("service");
+    request.wait_horizon_unix_ms =
+        unix_time_ms() + super::service_placement::ACQUIRE_WAIT.as_millis() as u64;
+    let started = StdInstant::now();
+    let waiting = cairn_common::task::spawn(wait_for_a_machine(fleet.clone(), request, None));
+    until("the silent machine is offered the request", || {
+        silent_offers.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    // The healthy machine has room only once the offer is out, so the silent
+    // one is the first offered whatever the dispatcher's order.
+    announce(fleet, "healthy", room(8, 500));
+    tokio::time::timeout(super::service_placement::ACQUIRE_WAIT, waiting)
+        .await
+        .expect("the request lands inside its service horizon")
+        .unwrap();
+    (silent_offers, healthy_offers, started.elapsed())
+}
+
+/// cairn/9448: an offer a machine never answers goes back to the queue after
+/// the offer-answer bound, not the link-freshness bound, so a request with a
+/// service residency's 30 s horizon still reaches a machine that answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unanswered_offer_fails_over_inside_a_service_horizon() {
+    let fleet = Fleet::default();
+    fleet.shorten_offer_timings_for_test(OFFER_ANSWER, Duration::from_secs(60));
+    let (silent_offers, healthy_offers, took) = silent_then_healthy(&fleet).await;
+    assert_eq!(silent_offers.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        healthy_offers.load(Ordering::SeqCst),
+        1,
+        "the healthy machine claimed it"
+    );
+    assert!(
+        took < 2 * OFFER_ANSWER + Duration::from_secs(3),
+        "failover took {took:?}"
+    );
+}
+
+/// cairn/9448: a machine whose beat has stopped is not offered work however
+/// many room frames it sends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_machine_announcing_room_without_beating_is_not_offered_work() {
+    let fleet = Fleet::default();
+    let (wedged, wedged_frames) = attach(&fleet, "wedged", "linux", |entry| {
+        entry
+            .link_clock
+            .stage_beats(EXECUTOR_PROGRESS_FRESHNESS_MS + 5_000, 0, 0);
+    });
+    fleet.dispatcher_attached("wedged", wedged);
+    let wedged_offers = ignore_offers(wedged_frames);
+    let (healthy, healthy_frames) = attach(&fleet, "healthy", "linux", |_| {});
+    fleet.dispatcher_attached("healthy", healthy);
+    let (healthy_offers, _) = answer_offers(
+        &fleet,
+        "healthy",
+        healthy,
+        healthy_frames,
+        Arc::new(AtomicBool::new(true)),
+    );
+    for _ in 0..3 {
+        announce(&fleet, "wedged", room(8, 500));
+    }
+    announce(&fleet, "healthy", room(4, 100));
+
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        wait_for_a_machine(fleet.clone(), movable("work"), None),
+    )
+    .await
+    .expect("the request lands");
+    announce(&fleet, "wedged", room(8, 500));
+    settled(&fleet).await;
+    assert_eq!(wedged_offers.load(Ordering::SeqCst), 0);
+    assert_eq!(healthy_offers.load(Ordering::SeqCst), 1);
+}
+
+/// cairn/9448: after a machine lets an offer go unanswered, the next request
+/// routes around it rather than paying the bound again. When the cooldown
+/// runs out, exactly one of the requests waiting for it is offered there as a
+/// probe, though its room holds both; the probe's silence earns a second,
+/// longer cooldown, and any answer from the machine clears what is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unanswered_offer_cools_the_machine_down_for_the_next_request() {
+    let fleet = Fleet::default();
+    let cooldown = Duration::from_secs(2);
+    fleet.shorten_offer_timings_for_test(OFFER_ANSWER, cooldown);
+    let (silent_offers, _, _) = silent_then_healthy(&fleet).await;
+    let cooled_at = StdInstant::now();
+    assert!(matches!(
+        fleet.lock_connections()["silent"].offer_silence,
+        Some(super::selection::OfferSilence { strikes: 1, .. })
+    ));
+
+    // Both machines have room; only the one that answers is chosen.
+    announce(&fleet, "silent", room(8, 500));
+    announce(&fleet, "healthy", room(4, 100));
+    assert_eq!(
+        lands(&fleet, &movable("next")).await.ok().as_deref(),
+        Some("healthy")
+    );
+    assert_eq!(silent_offers.load(Ordering::SeqCst), 1);
+
+    // The healthy machine is now full. Two requests join during the
+    // cooldown; the silent machine's room holds both.
+    let waiting: Vec<_> = ["probe-a", "probe-b"]
+        .map(|id| cairn_common::task::spawn(wait_for_a_machine(fleet.clone(), movable(id), None)))
+        .into();
+    until("the cooldown ends and one probe is offered", || {
+        silent_offers.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    assert!(
+        cooled_at.elapsed() + Duration::from_millis(100) >= cooldown,
+        "offered before the cooldown ended"
+    );
+    until("the probe's silence is a second strike", || {
+        matches!(
+            fleet.lock_connections()["silent"].offer_silence,
+            Some(super::selection::OfferSilence { strikes: 2, .. })
+        )
+    })
+    .await;
+    settled(&fleet).await;
+    assert_eq!(
+        silent_offers.load(Ordering::SeqCst),
+        2,
+        "one probe, not one offer per waiting request"
+    );
+    for task in waiting {
+        task.abort();
+    }
+
+    // A decline, for any entry, proves the offer path works.
+    let generation = fleet.lock_connections()["silent"].generation;
+    fleet.handle_executor_message(
+        "silent",
+        generation,
+        ExecutorMessage::Decline {
+            entry_id: "some-other-entry".into(),
+            reason: DeclineReason::Pressure,
+            detail: None,
+            disk: None,
+        },
+    );
+    assert!(fleet.lock_connections()["silent"].offer_silence.is_none());
 }
 
 /// "Can never fit" is judged against what a machine can ever hold. Work that

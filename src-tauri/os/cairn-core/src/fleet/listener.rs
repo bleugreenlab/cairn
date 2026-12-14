@@ -464,6 +464,9 @@ impl Fleet {
             model_residents: Vec::new(),
             preparation_refusals: HashMap::new(),
             link_clock: Arc::default(),
+            offer_silence: None,
+            offer_answers: 0,
+            offer_probe: None,
             link_path: None,
             // A link has no room until it announces one.
             room: None,
@@ -471,6 +474,10 @@ impl Fleet {
         // The facts a link opens with are judged from the moment it attached,
         // so a link whose facts never change still has a freeze to measure.
         connection.link_clock.facts_recomputed();
+        // The attach is the link's first beat, so a healthy executor is fresh
+        // until its own first beat arrives, and one that never beats goes
+        // silent one liveness bound after attaching, whatever else it sends.
+        connection.link_clock.attached();
         // A refusal outlives the link only while the machine still advertises
         // the environment it was recorded against: a re-attach with the
         // toolchain present is the repair, identical evidence is not.

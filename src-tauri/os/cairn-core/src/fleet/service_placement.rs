@@ -21,7 +21,7 @@ const ONE_SHOT_KEY: &str = "service-one-shot";
 /// purpose: the lease runs whatever command the service asks of it, so the only
 /// honest thing this process can claim is that it is one.
 pub(super) const ONE_SHOT_ROLE: &str = "command";
-const ACQUIRE_WAIT: Duration = Duration::from_secs(30);
+pub(super) const ACQUIRE_WAIT: Duration = Duration::from_secs(30);
 const RENEW_INTERVAL: Duration = Duration::from_secs(30);
 /// How often a lease waiting on its machine checks whether the machine has
 /// outlasted the lease grace. Only an outage's first report depends on it.

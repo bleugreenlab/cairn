@@ -1396,6 +1396,9 @@ pub struct Fleet {
     /// on exactly such a runtime. Absent on a fleet built off any runtime,
     /// which `Fleet::default()` is; its leaders run on the caller's runtime.
     host_runtime: Option<tokio::runtime::Handle>,
+    /// The offer-answer bound and the unanswered-offer cooldown's base, which
+    /// tests shorten; see [`selection::OFFER_ANSWER_TIMEOUT_MS`].
+    offer_timings: Arc<selection::OfferTimings>,
     /// Executions carried across a link gap that the reattached connection has
     /// not yet accounted for, with the generation that owes the accounting.
     ///
@@ -2093,6 +2096,18 @@ struct ExecutorConnectionState {
     /// judged here. See [`link_clock`] for why the judge's own presence is
     /// part of the evidence.
     link_clock: Arc<link_clock::LinkClock>,
+    /// Whether this link is passed over for leaving an offer unanswered, and
+    /// until when. Per link: a new generation starts without one, and any
+    /// `Claim` or `Decline` on this one clears it.
+    offer_silence: Option<selection::OfferSilence>,
+    /// `Claim`s and `Decline`s this link has delivered. An offer timeout reads
+    /// it before expiring the offer and charges a miss only if it has not
+    /// moved, so an answer that arrives just after the expiry still counts.
+    offer_answers: u64,
+    /// The entry out as this link's one probe after a cooldown ran out, taken
+    /// when its offer is sent and released when that offer's wait ends. While
+    /// it is out, placement passes the machine over for other movable work.
+    offer_probe: Option<String>,
     /// The network path this connection took, when the runner's executor
     /// listener accepted it.
     link_path: Option<cairn_common::executor_protocol::ExecutorLinkPath>,

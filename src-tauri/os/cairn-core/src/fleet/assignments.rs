@@ -732,6 +732,7 @@ fn clears_with_time(reason: &PlacementRejectionReason) -> bool {
     matches!(
         reason,
         PlacementRejectionReason::ConnectionStale { .. }
+            | PlacementRejectionReason::OfferUnanswered { .. }
             | PlacementRejectionReason::RunnerNotListening { .. }
             | PlacementRejectionReason::PipeDegraded { .. }
     )

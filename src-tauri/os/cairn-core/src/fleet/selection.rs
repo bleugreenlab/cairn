@@ -32,6 +32,146 @@ use super::{
 
 use cairn_common::executor_protocol::PeerFeature;
 use cairn_config::fleet::{MachineRole, PlacementStance, COLOCATED_EXECUTOR_ID};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// How long a machine has to answer an offer before its entry goes back to
+/// the queue for another machine.
+///
+/// The answer is an in-memory admission check on the executor, so a healthy
+/// machine answers in milliseconds plus the runner's ingest of the `Claim`;
+/// ten seconds leaves room for that ingest to apply a `Claim` queued behind a
+/// slow snapshot apply. It bounds one offer and says nothing about the link,
+/// which [`judge_link`] judges by heartbeats against its own, longer bound.
+pub(super) const OFFER_ANSWER_TIMEOUT_MS: u64 = 10_000;
+
+// Two failovers fit inside every short wait horizon, so a request offered
+// first to a machine that never answers still reaches a second and a third.
+const _: () = assert!(
+    2 * OFFER_ANSWER_TIMEOUT_MS < super::service_placement::ACQUIRE_WAIT.as_millis() as u64
+);
+const _: () =
+    assert!(2 * OFFER_ANSWER_TIMEOUT_MS < super::residency_routes::RUNTIME_CONFIG_WAIT_MS);
+const _: () = assert!(OFFER_ANSWER_TIMEOUT_MS < EXECUTOR_PROGRESS_FRESHNESS_MS);
+
+/// How long a machine is first passed over after leaving an offer unanswered.
+/// Each further miss in a row doubles it, up to [`OFFER_COOLDOWN_CAP_MS`].
+pub(super) const OFFER_COOLDOWN_BASE_MS: u64 = 60_000;
+pub(super) const OFFER_COOLDOWN_CAP_MS: u64 = 300_000;
+
+/// How long the link's ingest may sit in one phase before an unanswered offer
+/// is put down to the runner's own backlog rather than to the machine.
+const INGEST_BACKLOG_EXCUSE_MS: u64 = 2_000;
+
+/// A machine passed over for leaving offers unanswered on its current link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct OfferSilence {
+    /// Misses in a row on this link, none answered since.
+    pub(super) strikes: u32,
+    pub(super) answer_timeout_ms: u64,
+    pub(super) since_unix_ms: u64,
+    pub(super) until_unix_ms: u64,
+}
+
+impl OfferSilence {
+    /// The cooldown a miss at `now_unix_ms` earns after `previous`.
+    pub(super) fn after(
+        previous: Option<Self>,
+        now_unix_ms: u64,
+        answer_timeout_ms: u64,
+        base_ms: u64,
+    ) -> Self {
+        let strikes = previous.map_or(1, |previous| previous.strikes.saturating_add(1));
+        Self {
+            strikes,
+            answer_timeout_ms,
+            since_unix_ms: now_unix_ms,
+            until_unix_ms: now_unix_ms.saturating_add(offer_cooldown_ms(strikes, base_ms)),
+        }
+    }
+
+    pub(super) fn holds_at(&self, now_unix_ms: u64) -> bool {
+        now_unix_ms < self.until_unix_ms
+    }
+
+    pub(super) fn rejection(&self) -> PlacementRejectionReason {
+        PlacementRejectionReason::OfferUnanswered {
+            strikes: self.strikes,
+            answer_timeout_ms: self.answer_timeout_ms,
+            since_unix_ms: self.since_unix_ms,
+            until_unix_ms: self.until_unix_ms,
+        }
+    }
+}
+
+/// `base_ms` doubled for each strike after the first, capped at five times
+/// the base (with the real base, [`OFFER_COOLDOWN_CAP_MS`]).
+pub(super) fn offer_cooldown_ms(strikes: u32, base_ms: u64) -> u64 {
+    let cap_ms = OFFER_COOLDOWN_CAP_MS / OFFER_COOLDOWN_BASE_MS * base_ms;
+    let doublings = strikes.saturating_sub(1).min(16);
+    base_ms.saturating_mul(1 << doublings).min(cap_ms)
+}
+
+/// A bound in the words a decline detail uses.
+fn describe_bound(ms: u64) -> String {
+    if ms.is_multiple_of(1_000) {
+        format!("{}s", ms / 1_000)
+    } else {
+        format!("{ms}ms")
+    }
+}
+
+/// A link's one recovery probe, held while its offer is out. Dropping it,
+/// however the offer's wait ended (an answer, a timeout, the horizon, the
+/// waiter cancelled), releases the probe and walks the machine again, so work
+/// passed over while it was out is reconsidered there.
+pub(super) struct OfferProbe {
+    fleet: Fleet,
+    executor_id: String,
+    generation: u64,
+    entry_id: String,
+}
+
+impl Drop for OfferProbe {
+    fn drop(&mut self) {
+        let released = self
+            .fleet
+            .lock_connections()
+            .get_mut(&self.executor_id)
+            .filter(|entry| entry.generation == self.generation)
+            .is_some_and(|entry| {
+                if entry.offer_probe.as_deref() == Some(self.entry_id.as_str()) {
+                    entry.offer_probe = None;
+                    true
+                } else {
+                    false
+                }
+            });
+        if released {
+            self.fleet.machine_facts_posted(&self.executor_id);
+        }
+    }
+}
+
+/// The offer clocks, which tests shorten. Zero means the constant.
+#[derive(Debug, Default)]
+pub(super) struct OfferTimings {
+    answer_timeout_ms: AtomicU64,
+    cooldown_base_ms: AtomicU64,
+}
+
+/// Whether an offer left unanswered on this link is the machine's doing: its
+/// heartbeat is fresh, and nothing on the runner's side of the link (a beat
+/// not yet applied, ingest stuck in one phase) could have held its answer up.
+fn offer_miss_is_the_peers(entry: &ExecutorConnectionState, now_unix_ms: u64) -> bool {
+    let (phase, phase_age_ms) = entry
+        .link_clock
+        .ingest_state(link_clock::monotonic_now_ns());
+    matches!(
+        judge_link(entry, now_unix_ms, EXECUTOR_PROGRESS_FRESHNESS_MS),
+        link_clock::LinkJudgement::Fresh
+    ) && !entry.link_clock.heartbeat_pending()
+        && (phase == link_clock::IngestPhase::Idle || phase_age_ms < INGEST_BACKLOG_EXCUSE_MS)
+}
 
 pub(super) fn queued_placement_evidence(decision: &PlacementDecision) -> QueuedPlacementEvidence {
     let selected = match &decision.outcome {
@@ -852,7 +992,91 @@ impl Fleet {
     }
 
     /// Offer this entry to the chosen machine and wait for its answer.
+    ///
+    /// A machine coming out of an unanswered-offer cooldown takes one movable
+    /// probe at a time. The probe is taken here, at the offer, because
+    /// `admit` is also asked speculatively and is no place to spend it; an
+    /// entry assigned there while another holds the probe goes back to wait,
+    /// and placement passes the machine over until the probe's wait ends.
     pub(super) async fn offer_once(
+        &self,
+        entry_id: &str,
+        attempt_request: &CellRequest,
+        selected: &SelectedExecutor,
+        decision: &mut PlacementDecision,
+        headroom: Option<cairn_common::executor_protocol::HeadroomAuthorization>,
+        shared_charge_id: Option<u64>,
+    ) -> OfferAnswer {
+        let pinned =
+            attempt_request.pinned_executor_id.as_deref() == Some(selected.executor_id.as_str());
+        let _probe = match self.take_offer_probe(
+            &selected.executor_id,
+            selected.generation,
+            entry_id,
+            pinned,
+            unix_time_ms(),
+        ) {
+            Ok(probe) => probe,
+            Err(()) => {
+                self.dispatcher_requeued(entry_id);
+                return OfferAnswer::Requeued;
+            }
+        };
+        self.offer_and_await(
+            entry_id,
+            attempt_request,
+            selected,
+            decision,
+            headroom,
+            shared_charge_id,
+        )
+        .await
+    }
+
+    /// The probe `entry_id` holds on its machine's link while it is offered
+    /// there, when the link is coming out of a cooldown. `Err` while the
+    /// cooldown still runs or another entry holds the probe: an assignment
+    /// delivered before a strike was recorded reaches here after it, and must
+    /// not offer into the cooldown the strike started.
+    pub(super) fn take_offer_probe(
+        &self,
+        executor_id: &str,
+        generation: u64,
+        entry_id: &str,
+        pinned: bool,
+        now_unix_ms: u64,
+    ) -> Result<Option<OfferProbe>, ()> {
+        if pinned {
+            return Ok(None);
+        }
+        let mut connections = self.lock_connections();
+        let Some(entry) = connections
+            .get_mut(executor_id)
+            .filter(|entry| entry.generation == generation)
+        else {
+            return Ok(None);
+        };
+        let Some(silence) = entry.offer_silence else {
+            return Ok(None);
+        };
+        if silence.holds_at(now_unix_ms) {
+            return Err(());
+        }
+        match &entry.offer_probe {
+            Some(held) if held != entry_id => Err(()),
+            _ => {
+                entry.offer_probe = Some(entry_id.to_string());
+                Ok(Some(OfferProbe {
+                    fleet: self.clone(),
+                    executor_id: executor_id.to_string(),
+                    generation,
+                    entry_id: entry_id.to_string(),
+                }))
+            }
+        }
+    }
+
+    async fn offer_and_await(
         &self,
         entry_id: &str,
         attempt_request: &CellRequest,
@@ -984,8 +1208,8 @@ impl Fleet {
     /// function reads, because a claim can also be undone by a generation
     /// ending, and a single place has to observe all of it. The entry's own
     /// wake ends each wait, so nothing else's claim or refusal does, and the
-    /// only clocks are this entry's: the link-freshness budget after the
-    /// offer, and the requester's horizon.
+    /// only clocks are this entry's: the offer-answer bound after the offer
+    /// ([`OFFER_ANSWER_TIMEOUT_MS`]), and the requester's horizon.
     pub(super) async fn await_offer_answer(
         &self,
         entry_id: &str,
@@ -1017,28 +1241,41 @@ impl Fleet {
                     if now >= horizon_unix_ms {
                         return OfferAnswer::Expired;
                     }
-                    // A machine that has not answered within the link-freshness
-                    // budget is not answering this offer. The entry goes back to
+                    // A machine that has not answered within the offer-answer
+                    // bound is not answering this offer. The entry goes back to
                     // the queue rather than waiting out a longer clock, because
                     // another machine can take it now.
-                    let unanswered_at = at_unix_ms.saturating_add(EXECUTOR_PROGRESS_FRESHNESS_MS);
+                    let answer_timeout_ms = self.offer_answer_timeout_ms();
+                    let unanswered_at = at_unix_ms.saturating_add(answer_timeout_ms);
                     if now >= unanswered_at {
-                        // The machine's own refusal may have ended the offer
-                        // since it was read: the queue then calls this
-                        // decline stale, and the dispatcher, which heard that
-                        // refusal, is not told twice. A claim landing in the
-                        // same window is not told apart: the queue matches a
-                        // claimed entry by machine and link as well.
-                        let recorded = self.queue.decline(
+                        // The machine's answer may have ended the offer since
+                        // it was read. The expiry matches only this offer, so
+                        // a claim or refusal that won the queue first stands,
+                        // the expiry is stale, and the next pass reads the
+                        // answer. The answers counted on the link before the
+                        // expiry tell a late answer, which arrives after it,
+                        // from silence.
+                        let answers_seen = self.offer_answers(&executor_id, generation);
+                        let recorded = self.queue.expire_offer(
                             entry_id,
                             &executor_id,
                             generation,
-                            DeclineReason::Unknown,
-                            Some("the machine did not answer the offer".into()),
-                            None,
+                            at_unix_ms,
+                            format!(
+                                "the machine did not answer the offer within {}",
+                                describe_bound(answer_timeout_ms)
+                            ),
                             now,
                         );
                         if matches!(recorded, queue::DeclineRecord::Recorded { .. }) {
+                            if let Some(answers_seen) = answers_seen {
+                                self.offer_went_unanswered(
+                                    &executor_id,
+                                    generation,
+                                    answers_seen,
+                                    now,
+                                );
+                            }
                             self.dispatcher_declined(entry_id, &executor_id);
                             return OfferAnswer::Requeued;
                         }
@@ -1125,7 +1362,27 @@ impl Fleet {
         outcome
     }
 
-    pub(super) fn unanswered_offer_rejection(&self, executor_id: &str) -> PlacementRejection {
+    /// The row for the machine an entry was out to when its horizon came.
+    /// Reached only when the horizon arrived inside the offer-answer bound,
+    /// so it says how close to the horizon the offer went out.
+    pub(super) fn unanswered_offer_rejection(
+        &self,
+        executor_id: &str,
+        entry_id: &str,
+        horizon_unix_ms: u64,
+    ) -> PlacementRejection {
+        let offered_at = match self.queue.state_of(entry_id) {
+            Some(queue::EntryState::Offered { at_unix_ms, .. }) => Some(at_unix_ms),
+            _ => None,
+        };
+        let account = match offered_at {
+            Some(at) => format!(
+                "offered to this machine {}s before the wait horizon; no answer had arrived when the horizon came",
+                horizon_unix_ms.saturating_sub(at) / 1_000
+            ),
+            None => "offered to this machine; no answer had arrived when the wait horizon came"
+                .to_string(),
+        };
         PlacementRejection {
             unreadable_memory: Vec::new(),
             drain_blockers: Vec::new(),
@@ -1134,11 +1391,137 @@ impl Fleet {
             executor_name: self
                 .executor_public_name(executor_id)
                 .unwrap_or_else(|| executor_id.into()),
-            reason: PlacementRejectionReason::WaitingForRoom {
-                account:
-                    "offered to this machine, but the offer remained unanswered at the wait horizon"
-                        .into(),
-            },
+            reason: PlacementRejectionReason::WaitingForRoom { account },
+        }
+    }
+
+    pub(super) fn offer_answer_timeout_ms(&self) -> u64 {
+        match self.offer_timings.answer_timeout_ms.load(Ordering::Relaxed) {
+            0 => OFFER_ANSWER_TIMEOUT_MS,
+            ms => ms,
+        }
+    }
+
+    fn offer_cooldown_base_ms(&self) -> u64 {
+        match self.offer_timings.cooldown_base_ms.load(Ordering::Relaxed) {
+            0 => OFFER_COOLDOWN_BASE_MS,
+            ms => ms,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn shorten_offer_timings_for_test(&self, answer: Duration, cooldown_base: Duration) {
+        self.offer_timings
+            .answer_timeout_ms
+            .store(answer.as_millis() as u64, Ordering::Relaxed);
+        self.offer_timings
+            .cooldown_base_ms
+            .store(cooldown_base.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// A machine left an offer on link `generation` unanswered. When that is
+    /// the machine's doing ([`offer_miss_is_the_peers`]) it is passed over for
+    /// a cooldown, so the next request does not pay the same bound there; a
+    /// miss the runner's own backlog explains charges nothing. `answers_seen`
+    /// is [`Self::offer_answers`] read before the offer was expired: an answer
+    /// counted since then came late, after the expiry, and proves the offer
+    /// path works, so nothing is charged. Returns the cooldown charged.
+    pub(super) fn offer_went_unanswered(
+        &self,
+        executor_id: &str,
+        generation: u64,
+        answers_seen: u64,
+        now_unix_ms: u64,
+    ) -> Option<OfferSilence> {
+        let answer_timeout_ms = self.offer_answer_timeout_ms();
+        let base_ms = self.offer_cooldown_base_ms();
+        let silence = {
+            let mut connections = self.lock_connections();
+            let entry = connections
+                .get_mut(executor_id)
+                .filter(|entry| entry.generation == generation)?;
+            if entry.offer_answers != answers_seen {
+                log::info!(
+                    "executor_id={executor_id} generation={generation} answered an offer after the runner gave up on one; no cooldown charged"
+                );
+                return None;
+            }
+            if !offer_miss_is_the_peers(entry, now_unix_ms) {
+                log::info!(
+                    "executor_id={executor_id} generation={generation} left an offer unanswered while the runner's side of its link was behind; no cooldown charged"
+                );
+                return None;
+            }
+            let silence =
+                OfferSilence::after(entry.offer_silence, now_unix_ms, answer_timeout_ms, base_ms);
+            entry.offer_silence = Some(silence);
+            silence
+        };
+        log::warn!(
+            "executor_id={executor_id} generation={generation} {}",
+            silence.rejection().describe()
+        );
+        let fleet = self.clone();
+        let executor_id = executor_id.to_string();
+        let wait = Duration::from_millis(silence.until_unix_ms.saturating_sub(unix_time_ms()));
+        let wake = async move {
+            tokio::time::sleep(wait).await;
+            fleet.offer_cooldown_ended(&executor_id, generation, silence.until_unix_ms);
+        };
+        match &self.host_runtime {
+            Some(runtime) => {
+                cairn_common::task::spawn_on(runtime, wake);
+            }
+            None => {
+                cairn_common::task::spawn(wake);
+            }
+        }
+        Some(silence)
+    }
+
+    /// How many `Claim`s and `Decline`s link `generation` has delivered, or
+    /// `None` once it is gone. Read and compared under the connection lock
+    /// [`Self::offer_answered`] counts under, which is the ordering point
+    /// between a timeout charging a miss and a late answer clearing it.
+    pub(super) fn offer_answers(&self, executor_id: &str, generation: u64) -> Option<u64> {
+        self.lock_connections()
+            .get(executor_id)
+            .filter(|entry| entry.generation == generation)
+            .map(|entry| entry.offer_answers)
+    }
+
+    /// A cooldown ran out. Work `admit` turned away from the machine while it
+    /// lasted is walked again there, so it is offered once more.
+    fn offer_cooldown_ended(&self, executor_id: &str, generation: u64, until_unix_ms: u64) {
+        let current = self
+            .lock_connections()
+            .get(executor_id)
+            .filter(|entry| entry.generation == generation)
+            .and_then(|entry| entry.offer_silence)
+            .is_some_and(|silence| silence.until_unix_ms == until_unix_ms);
+        if current {
+            self.machine_facts_posted(executor_id);
+        }
+    }
+
+    /// The machine answered an offer on link `generation`, so its offer path
+    /// works: any cooldown ends now. A heartbeat does not do this, because the
+    /// executor beats from a task of its own.
+    pub(super) fn offer_answered(&self, executor_id: &str, generation: u64) {
+        let cleared = self
+            .lock_connections()
+            .get_mut(executor_id)
+            .filter(|entry| entry.generation == generation)
+            .and_then(|entry| {
+                entry.offer_answers += 1;
+                entry.offer_silence.take()
+            });
+        if let Some(silence) = cleared {
+            log::info!(
+                "executor_id={executor_id} generation={generation} answered an offer; its unanswered-offer cooldown (strike {}) is cleared",
+                silence.strikes
+            );
+            self.machine_facts_posted(executor_id);
         }
     }
 
@@ -2001,6 +2384,14 @@ pub(super) fn candidate_rejection(
         Some(PlacementRejectionReason::AvoidedInfrastructure)
     } else if entry.sender.is_closed() {
         Some(PlacementRejectionReason::ConnectionClosed)
+    } else if let Some(silence) = entry.offer_silence.filter(|silence| {
+        !pinned_here && (silence.holds_at(now_unix_ms) || entry.offer_probe.is_some())
+    }) {
+        // The machine left an offer unanswered on this link. Movable work
+        // goes elsewhere until the cooldown ends, and then while the one
+        // probe sent there is out; pinned work has nowhere else to go, so it
+        // is offered and pays the answer bound if need be.
+        Some(silence.rejection())
     } else {
         match judge_link(entry, now_unix_ms, EXECUTOR_PROGRESS_FRESHNESS_MS) {
             link_clock::LinkJudgement::Fresh => None,
@@ -2539,6 +2930,7 @@ pub(super) fn placement_rejection_signature(reason: &PlacementRejectionReason) -
         PlacementRejectionReason::AbsenceExpired { .. } => "absenceExpired",
         PlacementRejectionReason::ConnectionClosed => "connectionClosed",
         PlacementRejectionReason::ConnectionStale { .. } => "connectionStale",
+        PlacementRejectionReason::OfferUnanswered { .. } => "offerUnanswered",
         PlacementRejectionReason::RunnerNotListening { .. } => "runnerNotListening",
         PlacementRejectionReason::SelectorMismatch { .. } => "selectorMismatch",
         PlacementRejectionReason::PinMismatch { .. } => "pinMismatch",
@@ -2652,6 +3044,7 @@ pub(super) fn answered_by_journal(reason: &PlacementRejectionReason) -> bool {
         PlacementRejectionReason::Declined { .. }
             | PlacementRejectionReason::Held { .. }
             | PlacementRejectionReason::ConnectionStale { .. }
+            | PlacementRejectionReason::OfferUnanswered { .. }
             | PlacementRejectionReason::RunnerNotListening { .. }
             | PlacementRejectionReason::TelemetryGap { .. }
             | PlacementRejectionReason::TelemetryStale { .. }

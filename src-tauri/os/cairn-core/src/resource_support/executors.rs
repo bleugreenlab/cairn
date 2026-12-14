@@ -147,6 +147,7 @@ pub mod testing {
             project_eligibility: Vec::new(),
             room: None,
             object_mirror: None,
+            offer_cooldown: None,
         }
     }
 }

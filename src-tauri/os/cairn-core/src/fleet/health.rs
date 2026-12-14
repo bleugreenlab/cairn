@@ -904,6 +904,10 @@ impl Fleet {
                     project_eligibility: project_eligibility(entry, &known_projects),
                     room: entry.room.as_deref().cloned(),
                     object_mirror: None,
+                    offer_cooldown: entry
+                        .offer_silence
+                        .filter(|silence| silence.holds_at(captured_at_unix_ms))
+                        .map(|silence| silence.rejection()),
                 })
                 .collect()
         };

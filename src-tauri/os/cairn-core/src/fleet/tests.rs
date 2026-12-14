@@ -6503,6 +6503,202 @@ fn a_link_silent_while_the_runner_listened_is_stale_and_bounced() {
     ));
 }
 
+/// The 12-14 bginf-studio specimen: its link kept delivering room
+/// announcements and pings for twenty minutes after its beat stopped. Frames
+/// are not beats, so placement and the status every page shows read it
+/// stale, and a reader that is away still charges it nothing.
+#[test]
+fn a_link_delivering_frames_without_beats_is_stale() {
+    let (pool, generation, ..) = colocated_link_with_executing_leader(0);
+    let clock = pool.link_clock(COLOCATED_EXECUTOR_ID, generation).unwrap();
+    let beat_ago = EXECUTOR_LINK_STALE_AFTER_MS + 60_000;
+    clock.stage_beats(beat_ago, 1_000, 0);
+    let now = unix_time_ms();
+    let request = spillable_request();
+    {
+        let connections = pool.lock_connections();
+        let entry = connections.get(COLOCATED_EXECUTOR_ID).unwrap();
+        assert!(matches!(
+            candidate_rejection(entry, PlacementScope::of(&request), now),
+            Some(PlacementRejectionReason::ConnectionStale { .. })
+        ));
+        assert_eq!(
+            executor_link_status(entry, now),
+            ExecutorHealthStatus::Stale
+        );
+    }
+
+    clock.stage_beats(beat_ago, 1_000, link_clock::READER_ABSENT_AFTER_MS + 1_000);
+    let connections = pool.lock_connections();
+    let entry = connections.get(COLOCATED_EXECUTOR_ID).unwrap();
+    assert!(matches!(
+        candidate_rejection(entry, PlacementScope::of(&request), now),
+        Some(PlacementRejectionReason::RunnerNotListening { .. })
+    ));
+}
+
+/// A cooldown passes a machine over for movable work, never for work pinned
+/// there, which has nowhere else to go.
+#[test]
+fn an_offer_cooldown_passes_over_movable_work_but_not_pinned_work() {
+    let (pool, generation, ..) = colocated_link_with_executing_leader(0);
+    pool.link_clock(COLOCATED_EXECUTOR_ID, generation)
+        .unwrap()
+        .stage(0, 0);
+    let now = unix_time_ms();
+    pool.lock_connections()
+        .get_mut(COLOCATED_EXECUTOR_ID)
+        .unwrap()
+        .offer_silence = Some(super::selection::OfferSilence::after(
+        None, now, 10_000, 60_000,
+    ));
+    let movable = spillable_request();
+    let mut pinned = spillable_request();
+    pinned.pinned_executor_id = Some(COLOCATED_EXECUTOR_ID.into());
+
+    let connections = pool.lock_connections();
+    let entry = connections.get(COLOCATED_EXECUTOR_ID).unwrap();
+    let rejection = candidate_rejection(entry, PlacementScope::of(&movable), now);
+    assert!(
+        matches!(
+            rejection,
+            Some(PlacementRejectionReason::OfferUnanswered { strikes: 1, .. })
+        ),
+        "{rejection:?}"
+    );
+    let rejection = rejection.unwrap().describe();
+    assert!(
+        rejection.starts_with("did not answer an offer within 10s at ")
+            && rejection.ends_with("(strike 1)"),
+        "{rejection}"
+    );
+    assert_eq!(
+        candidate_rejection(entry, PlacementScope::of(&pinned), now),
+        None
+    );
+    assert_eq!(
+        candidate_rejection(entry, PlacementScope::of(&movable), now + 60_000),
+        None,
+        "the cooldown ends on its own"
+    );
+}
+
+/// An offer left unanswered while a beat the reader took is still waiting on
+/// ingest is the runner's backlog, not the machine: no cooldown is charged.
+/// Once ingest is caught up the same miss is the machine's.
+#[tokio::test]
+async fn an_unanswered_offer_behind_the_runners_backlog_charges_no_cooldown() {
+    let (pool, generation, ..) = colocated_link_with_executing_leader(0);
+    let clock = pool.link_clock(COLOCATED_EXECUTOR_ID, generation).unwrap();
+    clock.stage(0, 0);
+    let sequence = clock.heartbeat_received();
+    let now = unix_time_ms();
+    assert_eq!(
+        pool.offer_went_unanswered(COLOCATED_EXECUTOR_ID, generation, 0, now),
+        None
+    );
+    assert!(pool.lock_connections()[COLOCATED_EXECUTOR_ID]
+        .offer_silence
+        .is_none());
+
+    clock.heartbeat_applied(sequence);
+    // An answer that arrived after the timeout read the count, here before
+    // the miss is charged, means the offer path works.
+    let seen = pool
+        .offer_answers(COLOCATED_EXECUTOR_ID, generation)
+        .unwrap();
+    pool.offer_answered(COLOCATED_EXECUTOR_ID, generation);
+    assert_eq!(
+        pool.offer_went_unanswered(COLOCATED_EXECUTOR_ID, generation, seen, now),
+        None,
+        "a late answer clears the strike its timeout would charge"
+    );
+
+    let seen = pool
+        .offer_answers(COLOCATED_EXECUTOR_ID, generation)
+        .unwrap();
+    let charged = pool
+        .offer_went_unanswered(COLOCATED_EXECUTOR_ID, generation, seen, now)
+        .expect("a miss on a caught-up link is the machine's");
+    assert_eq!(charged.strikes, 1);
+    assert_eq!(
+        pool.lock_connections()[COLOCATED_EXECUTOR_ID].offer_silence,
+        Some(charged)
+    );
+
+    // Any answer clears it; a different link's answer does not.
+    pool.offer_answered(COLOCATED_EXECUTOR_ID, generation + 1);
+    assert!(pool.lock_connections()[COLOCATED_EXECUTOR_ID]
+        .offer_silence
+        .is_some());
+    pool.offer_answered(COLOCATED_EXECUTOR_ID, generation);
+    assert!(pool.lock_connections()[COLOCATED_EXECUTOR_ID]
+        .offer_silence
+        .is_none());
+}
+
+/// The offer boundary is where a cooldown binds work the dispatcher already
+/// delivered. An assignment held until after a strike is recorded is turned
+/// back rather than offered into the cooldown; pinned work is not; once the
+/// cooldown runs out exactly one probe is out at a time, and a failed probe's
+/// longer cooldown binds the same way.
+#[tokio::test]
+async fn an_assignment_delivered_before_a_strike_is_not_offered_into_its_cooldown() {
+    let (pool, generation, ..) = colocated_link_with_executing_leader(0);
+    pool.link_clock(COLOCATED_EXECUTOR_ID, generation)
+        .unwrap()
+        .stage(0, 0);
+    let now = unix_time_ms();
+    let strike = |at| {
+        let seen = pool
+            .offer_answers(COLOCATED_EXECUTOR_ID, generation)
+            .unwrap();
+        pool.offer_went_unanswered(COLOCATED_EXECUTOR_ID, generation, seen, at)
+            .expect("the miss is the machine's")
+    };
+    let take = |entry: &str, pinned, at| {
+        pool.take_offer_probe(COLOCATED_EXECUTOR_ID, generation, entry, pinned, at)
+    };
+
+    assert!(
+        matches!(take("before", false, now), Ok(None)),
+        "no cooldown, no probe"
+    );
+    let first = strike(now);
+    assert!(take("delivered-earlier", false, now + 1).is_err());
+    assert!(matches!(take("pinned", true, now + 1), Ok(None)));
+
+    let after = first.until_unix_ms;
+    let probe = take("probe", false, after).expect("an expired cooldown issues a probe");
+    assert!(probe.is_some());
+    assert!(take("second", false, after).is_err(), "one probe at a time");
+    let second = strike(after + 1);
+    drop(probe);
+    assert_eq!(second.strikes, 2);
+    assert!(
+        take("second", false, after + 2).is_err(),
+        "a failed probe's longer cooldown binds at the offer too"
+    );
+    assert!(matches!(
+        take("second", false, second.until_unix_ms),
+        Ok(Some(_))
+    ));
+}
+
+#[test]
+fn offer_cooldowns_double_per_strike_and_stop_at_the_cap() {
+    use super::selection::{offer_cooldown_ms, OfferSilence, OFFER_COOLDOWN_BASE_MS};
+    let base = OFFER_COOLDOWN_BASE_MS;
+    assert_eq!(
+        [1, 2, 3, 4, 40].map(|strikes| offer_cooldown_ms(strikes, base)),
+        [60_000, 120_000, 240_000, 300_000, 300_000]
+    );
+    let first = OfferSilence::after(None, 1_000, 10_000, base);
+    let second = OfferSilence::after(Some(first), 70_000, 10_000, base);
+    assert_eq!((first.strikes, first.until_unix_ms), (1, 61_000));
+    assert_eq!((second.strikes, second.until_unix_ms), (2, 190_000));
+}
+
 #[test]
 fn an_unattached_colocated_link_is_not_a_link_to_bounce() {
     let pool = Fleet::default();
@@ -8666,6 +8862,9 @@ pub(super) fn fleet_entry_at(
             colocated: id == COLOCATED_EXECUTOR_ID,
             preparation_refusals: HashMap::new(),
             link_clock: Arc::default(),
+            offer_silence: None,
+            offer_answers: 0,
+            offer_probe: None,
             link_path: None,
             room: None,
         },
@@ -20818,14 +21017,14 @@ async fn an_unanswered_offer_horizon_names_the_machine_in_outcome_and_rejection(
             &request,
             &ActivePlacementPolicy::default_profile(),
             Some(&entry_id),
-            vec![pool.unanswered_offer_rejection("remote")],
+            vec![pool.unanswered_offer_rejection("remote", &entry_id, now)],
         );
         let CellOutcome::Unavailable { diagnostic, .. } = outcome else {
             panic!("an unanswered offer must expire: {outcome:?}");
         };
         assert!(diagnostic.contains(&name), "{diagnostic}");
         assert!(
-            diagnostic.contains("offer remained unanswered"),
+            diagnostic.contains("no answer had arrived when the horizon came"),
             "{diagnostic}"
         );
         assert!(
@@ -20847,7 +21046,7 @@ async fn an_unanswered_offer_horizon_names_the_machine_in_outcome_and_rejection(
         assert!(matches!(
             &rejection.reason,
             PlacementRejectionReason::WaitingForRoom { account }
-                if account.contains("offer remained unanswered")
+                if account.contains("no answer had arrived when the horizon came")
                     && !account.contains("never in line for its room")
         ));
     }
