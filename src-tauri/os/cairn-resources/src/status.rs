@@ -108,6 +108,7 @@ fn status_source(kind: K) -> StatusSource {
         | K::Searches
         | K::NodeSearches
         | K::ProjectIssues
+        | K::ProjectPullRequests
         | K::Posts
         | K::ProjectPosts
         | K::ProjectTenets

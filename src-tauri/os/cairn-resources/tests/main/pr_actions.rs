@@ -702,16 +702,13 @@ async fn landed_archive_survives_external_refresh_and_later_target_advance() {
     // Refresh records the resolution. Reconciliation is the production entry
     // point that tears down a resolved PR's issue; the landing range is not
     // passed in here because no Cairn publication produced one.
-    let generation = match ctx.issue_id.clone() {
-        Some(issue_id) => db
-            .query_opt_i64(
-                "SELECT resolution_generation FROM issues WHERE id = ?1",
-                (issue_id,),
-            )
-            .await
-            .unwrap(),
-        None => None,
-    };
+    let generation = db
+        .query_opt_i64(
+            "SELECT resolution_generation FROM issues WHERE id = ?1",
+            (issue.clone(),),
+        )
+        .await
+        .unwrap();
     actions::reconcile_after_merge(
         orch.clone(),
         orch.db.local.clone(),

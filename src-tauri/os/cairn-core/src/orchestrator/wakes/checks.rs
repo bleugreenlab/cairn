@@ -212,6 +212,7 @@ pub(crate) async fn route_checks_settled_edge(
             log::warn!("checks-settled edge for {uri}: routing failed ({error})");
             format!("{uri}: routing failed ({error})")
         })
+        .map(|_| ())
 }
 
 /// Route the settled edge for every node of an issue that has just resolved.

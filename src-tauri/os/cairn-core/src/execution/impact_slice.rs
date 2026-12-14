@@ -377,6 +377,7 @@ impl EnvFootprint {
 /// environment as too large, say how large and which variable dominates, so an
 /// `os error 7` names what was too long.
 fn spawn_failure(error: &std::io::Error, command: &str, footprint: &EnvFootprint) -> String {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut message = format!("spawn the slice lane: {error}");
     #[cfg(unix)]
     if error.raw_os_error() == Some(nix::errno::Errno::E2BIG as i32) {
