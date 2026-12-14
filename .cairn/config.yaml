@@ -1967,6 +1967,15 @@ approvedCommands:
       paths: [package.json, src-tauri/tauri.conf.json, src-tauri/Cargo.toml, src-tauri/Cargo.lock, changelog/**]
       message: "Bump version to {version}"
     then: rebuild
+  # The pre-cutover rehearsal (docs/releases.md, "Rehearsal before cutover").
+  rehearse-main:
+    label: Rehearse Cairn's desktop release from main
+    consequence: >-
+      Rehearses main's snapshot (the commit this approval was given at), at the version its
+      package.json names, on the real desktopRelease publishers in shadow mode: builds and
+      signs every fleet target, and creates no tag or draft, uploads nothing and publishes
+      nothing public. A failed leg messages the publish.desktop.notify thread.
+    action: {publish: {kind: desktopRelease, version: main, rehearsal: true}}
 # Measured, never gating: the /checks header reports each review wave's wall
 # time against this, with the critical cell's queue/compile/test split.
 checkBudgets:
@@ -1979,6 +1988,10 @@ publish:
   liveTargets:
   - x86_64-unknown-linux-gnu
   - aarch64-unknown-linux-gnu
+  # Only `notify` until the cutover: with no `targets` a live desktop release
+  # stays refused, while rehearsals report here (docs/releases.md).
+  desktop:
+    notify: cairn://p/cairn/devops
 # When a merged change counts as live, which is when an issue's success
 # criteria start their clock (docs/metrics.md, "Success criteria"): the first
 # stamped runner boot whose build contains the merge. Read from the target
