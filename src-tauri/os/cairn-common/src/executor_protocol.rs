@@ -11834,6 +11834,24 @@ pub struct LearnedResourceEstimate {
 /// be met. An older executor would ignore the requirement and could run with
 /// stale or missing input. Ordinary scratch grants are unchanged.
 /// Older executors: gated by [`PeerFeature::HeldScratchInput`].
+///
+/// cairn/9356 does not move the number. The executor's storage guard no
+/// longer stops running work on lost capacity accounting (a slow, hung or
+/// failed probe, or a stalled or failed mount inventory): that holds new
+/// admission through the standing stop, and only an observed floor or inode
+/// breach stops a running command, preparation or resident. A command the
+/// guard ends is no longer reported among its stopped commands as
+/// `Cancelled`; the request's `StorageFailure` outcome is its record. No
+/// frame, field, variant or threshold changes. The two peers can differ in a
+/// lifecycle outcome, because an older executor still ends running work on an
+/// accounting blip with a `StorageFailure` carrying `AccountingUnavailable`,
+/// but they never disagree about what an interaction means: the runner judges
+/// neither when an executor stops its own work nor what that work wrote, and
+/// reads the same outcome the same way from either. Which running workloads
+/// an executor stops is its own decision, as cairn/8206, cairn/8258 and
+/// cairn/9163 record. So a runner gets nothing wrong talking to an older
+/// executor; it sees that executor's blips as storage failures, as it
+/// always has.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 204;
 
 /// The version `build.rs` derived from the paragraphs above
