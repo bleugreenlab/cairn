@@ -605,3 +605,60 @@ fn an_uninstalled_cli_is_set_aside_and_an_older_release_still_selects() {
     );
     assert!(refused.contains("Codex is not installed"), "{refused}");
 }
+
+/// An added Claude with no account Cairn holds is set aside in its band, so a
+/// ready Ollama beside it selects; alone, Claude refuses naming the missing
+/// sign-in. The first-run wizard relies on exactly this: it offers a model
+/// for threads whenever the preview refuses, rather than guessing readiness.
+#[test]
+fn a_signed_out_claude_gives_way_to_ollama_in_its_band_and_alone_refuses() {
+    let store = cairn_models::accounts::CredentialStore {
+        user_id: "operator".into(),
+        accounts: Vec::new(),
+        git_identities: Vec::new(),
+        project_overrides: Default::default(),
+        retired_logins: Vec::new(),
+        config_dir: std::path::PathBuf::new(),
+    };
+    let mut catalog = catalog();
+    catalog
+        .providers
+        .push(provider("ollama", vec![discovered("qwen3:32b", &[], None)]));
+    let select_over = |ladder: Vec<cairn_config::allotment::Rung>| {
+        let models = ModelsConfig {
+            pools: vec![band("lg")],
+            ladder,
+            ..ModelsConfig::default()
+        };
+        select(
+            &SelectionContext {
+                models: &models,
+                catalog: &catalog,
+                requirements: &NoLaunchRequirements,
+                supply: SupplyInputs {
+                    store: Some(&store),
+                    project_id: None,
+                    assignments: &[],
+                    provider_windows: &no_windows,
+                    now: NOW,
+                },
+            },
+            &parse_allotment(&["lg"]).unwrap(),
+            VerbKind::Session,
+            &ResolvedConstraints::default(),
+            &TopOfAllotment,
+        )
+    };
+
+    let record = select_over(vec![
+        rung("claude/opus", "lg"),
+        rung("ollama/qwen3:32b", "lg"),
+    ])
+    .unwrap();
+    assert_eq!(chosen(&record), "ollama/qwen3:32b");
+
+    let refused = select_over(vec![rung("claude/opus", "lg")])
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("account is signed in"), "{refused}");
+}
