@@ -61,6 +61,7 @@ not published; `cairn-models` defines the `Subscriptions` seam a host implements
 | `cairn-platform` | Filesystem and process support shared by Cairn hosts |
 | `cairn-tls` | The process's one TLS client trust configuration: the platform root store, loaded once, and the HTTP and WebSocket client configs built on it |
 | `cairn-checkenv` | Check execution provenance and source-sensitive implementation identity |
+| `cairn-cfg-gates` | Rust source gated to one operating system, found from a crate's module tree |
 
 ## Using these crates
 

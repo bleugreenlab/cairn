@@ -6826,6 +6826,7 @@ mod tests {
                 terminal_reason: None,
                 wave_state: None,
                 retired: None,
+                platform_gaps: Vec::new(),
             };
             let pr = snapshot.lane_account(None).lines.join("\n");
             for rendered in [node, pr] {

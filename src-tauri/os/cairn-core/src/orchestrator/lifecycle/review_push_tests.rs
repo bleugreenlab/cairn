@@ -109,6 +109,7 @@ fn waited_on_lanes(
         terminal_reason: None,
         wave_state: None,
         retired: None,
+        platform_gaps: Vec::new(),
     }
 }
 

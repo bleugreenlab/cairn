@@ -125,6 +125,7 @@ cairn-codec = { path = "../cairn-codec" }
 # Serving executors' object fetches: the build coalescer and its pack cache.
 cairn-object-serve = { path = "../cairn-object-serve" }
 cairn-vcs = { path = "../cairn-vcs" }
+cairn-cfg-gates = { path = "../cairn-cfg-gates" }
 cairn-cell = { path = "../cairn-cell" }
 
 # The database layer (domain models, table records, and the storage engine with

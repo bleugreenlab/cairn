@@ -945,6 +945,7 @@ async fn one_checks_settlement_is_one_message_per_watcher_however_often_routed()
             terminal_reason: None,
             wave_state: None,
             retired: None,
+            platform_gaps: Vec::new(),
         }
     };
     let told = |run: &'static str| {
@@ -1035,6 +1036,7 @@ fn handoff_snapshot(
         terminal_reason: None,
         wave_state: Some("completed".to_string()),
         retired: None,
+        platform_gaps: Vec::new(),
     }
 }
 
@@ -1420,6 +1422,7 @@ async fn checks_settled_wake_fires_once_for_its_own_node_then_is_consumed() {
         terminal_reason: None,
         wave_state: None,
         retired: None,
+        platform_gaps: Vec::new(),
     };
     assert!(matches!(snapshot.settlement, Settlement::Settled { .. }));
 
@@ -1576,6 +1579,7 @@ fn checks_settled_message_carries_verdict_tally_lanes_and_gaps() {
         terminal_reason: Some("issue merged before submission".to_string()),
         wave_state: None,
         retired: None,
+        platform_gaps: Vec::new(),
     };
     let uri = "cairn://p/p/1/1/builder/checks";
     let message = format_checks_settled_message("builder", uri, &snapshot);
@@ -1617,6 +1621,7 @@ fn compile_hold_settlement_reports_no_review_yet_only_for_an_all_held_wave() {
             terminal_reason: None,
             wave_state: None,
             retired: None,
+            platform_gaps: Vec::new(),
         };
         let wake = format_checks_settled_message(
             "builder",
@@ -1679,6 +1684,7 @@ fn every_lane_surface_ends_a_verdict_line_with_the_same_observation_citation() {
         terminal_reason: None,
         wave_state: None,
         retired: None,
+        platform_gaps: Vec::new(),
     };
     let wake =
         format_checks_settled_message("builder", "cairn://p/cairn/1/1/builder/checks", &snapshot);
@@ -1765,12 +1771,14 @@ fn checks_settled_message_leads_with_attention_and_rolls_up_lanes_that_did_not_r
         lane("windows-tests", NodeCheckState::NotApplicable, "main"),
     ];
     let names: Vec<String> = statuses.iter().map(|status| status.name.clone()).collect();
+    let gapped_statuses = statuses.clone();
     let snapshot = ChecksSnapshot {
         settlement: classify(&statuses, HeadTurn::Idle, false),
         statuses,
         terminal_reason: Some("the wave was withdrawn".to_string()),
         wave_state: None,
         retired: None,
+        platform_gaps: Vec::new(),
     };
     let message =
         format_checks_settled_message("builder", "cairn://p/p/1/1/builder/checks", &snapshot);
@@ -1804,6 +1812,77 @@ fn checks_settled_message_leads_with_attention_and_rolls_up_lanes_that_did_not_r
             "{name} is missing from:\n{message}"
         );
     }
+
+    // Platform-gated code leads what did not run, once, and adds nothing else.
+    let gap = crate::execution::platform_gaps::PlatformGap {
+        os: "macos".to_string(),
+        files: vec![crate::execution::platform_gaps::GapFile {
+            file: "src-tauri/os/cairn-core/src/rebuilds.rs".to_string(),
+            module: "rebuilds::relaunch".to_string(),
+            target: "lib".to_string(),
+            tests: false,
+            lanes: vec!["macos-compile".to_string(), "macos-tests".to_string()],
+            runners: Vec::new(),
+            recommended: vec!["macos-compile".to_string()],
+            answered_by: None,
+        }],
+        answered: false,
+    };
+    let gapped = |statuses: Vec<NodeCheckStatus>| ChecksSnapshot {
+        settlement: classify(&statuses, HeadTurn::Idle, false),
+        statuses,
+        terminal_reason: Some("the wave was withdrawn".to_string()),
+        wave_state: None,
+        retired: None,
+        platform_gaps: vec![gap.clone()],
+    };
+    let with_gap = format_checks_settled_message(
+        "builder",
+        "cairn://p/p/1/1/builder/checks",
+        &gapped(gapped_statuses.clone()),
+    );
+    let gap_line = "- macOS-only code changed, compiled by no branch lane: \
+         src-tauri/os/cairn-core/src/rebuilds.rs (rebuilds::relaunch). \
+         First verdict: main's macos-compile, macos-tests after merge. \
+         To answer it on this head now: append {suite:\"macos-compile\"} to cairn:~/checks, \
+         then waitFor the request URI.";
+    assert_eq!(with_gap.matches(gap_line).count(), 1, "{with_gap}");
+    let gap_at = with_gap.find(gap_line).unwrap();
+    assert!(
+        with_gap.find("- main cadence only (3)").unwrap() > gap_at
+            && with_gap.find("- api [passed]").unwrap() < gap_at,
+        "{with_gap}"
+    );
+    assert_eq!(
+        with_gap.replacen(&format!("{gap_line}\n"), "", 1),
+        message,
+        "the gap line is the only difference"
+    );
+    // A verdict on the head from a lane that answers it answers the gap.
+    let mut answered_statuses = gapped_statuses;
+    let compile = answered_statuses
+        .iter_mut()
+        .find(|status| status.name == "macos-compile")
+        .unwrap();
+    compile.state = NodeCheckState::Passed;
+    compile.notice = None;
+    compile.citation = Some("[macos-compile@abc](cairn://p/p/check-observations/9)".to_string());
+    let answered = format_checks_settled_message(
+        "builder",
+        "cairn://p/p/1/1/builder/checks",
+        &gapped(answered_statuses),
+    );
+    assert!(
+        answered.contains(
+            "- macOS-only code changed: macos-compile passed \
+             [macos-compile@abc](cairn://p/p/check-observations/9) on this head."
+        ),
+        "{answered}"
+    );
+    assert!(
+        !answered.contains("compiled by no branch lane"),
+        "{answered}"
+    );
 }
 
 /// The cairn/8862 specimen: a review wave that could not be prepared because
@@ -1970,6 +2049,7 @@ fn a_node_merged_before_any_plan_wakes_with_one_line() {
             outcome: "merged".to_string(),
             head: None,
         }),
+        platform_gaps: Vec::new(),
     };
     let uri = "cairn://p/p/1/1/builder/checks";
     assert_eq!(
@@ -4676,6 +4756,7 @@ mod settled_endings {
             terminal_reason: None,
             wave_state: Some("completed".to_string()),
             retired: None,
+            platform_gaps: Vec::new(),
         };
         assert_eq!(
             route_checks_settled(&orch, "builder", WATCHED, &snapshot)
@@ -4824,6 +4905,7 @@ mod settled_endings {
                 terminal_reason: Some(reason.to_string()),
                 wave_state: Some(wave.to_string()),
                 retired: None,
+                platform_gaps: Vec::new(),
             }
         };
 

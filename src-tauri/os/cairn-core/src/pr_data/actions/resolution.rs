@@ -66,6 +66,13 @@ pub struct LaneSnapshot {
     /// Why the lanes could not be read when the resolution recorded them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unread: Option<String>,
+    /// The change's platform-gated code ([`crate::execution::platform_gaps`]),
+    /// every gap with each file's answering lane if one had a verdict on the
+    /// head. Recorded for an agent's merge only; absent on an operator's, on
+    /// rows journaled before it was, and when no planned or projected range
+    /// matched the merged head.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform_gaps: Option<Vec<crate::execution::platform_gaps::PlatformGap>>,
 }
 
 /// Why a lane that applied to the change had no verdict of its own on the
@@ -514,6 +521,7 @@ impl LaneSnapshot {
             credited: json_part(&value, "credited"),
             credit_unread: json_part(&value, "creditUnread"),
             unread: json_part(&value, "unread"),
+            platform_gaps: json_part(&value, "platformGaps"),
         }
     }
 
@@ -1076,6 +1084,22 @@ async fn lane_snapshot_for_job(
                 snapshot.credit_unread = read.err();
             }
             snapshot.credited = Some(snapshot.credited_lanes());
+            let gaps = tokio::time::timeout(
+                PLATFORM_GAP_BOUND,
+                crate::execution::checks_status::platform_gaps_for_job(
+                    orch,
+                    job_id,
+                    snapshot.head.as_deref(),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                log::debug!(
+                    "PR owner {job_id}: platform gaps unread within {PLATFORM_GAP_BOUND:?}"
+                );
+                Vec::new()
+            });
+            snapshot.platform_gaps = Some(answered_gaps(gaps, &snapshot.systematic_checks));
         }
         snapshot.unverified = Some(snapshot.unverified_lanes());
     }
@@ -1116,6 +1140,34 @@ pub(crate) async fn lane_snapshot_for_test(
 /// over eight days (16.4 s of 4,152; p99 4.0 s), so a bound that fires is a
 /// stuck projection rather than a slow one.
 pub(crate) const LANE_SNAPSHOT_BOUND: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// How long an agent's merge waits for its platform gaps. They are usually
+/// remembered from the handoff notice; a cold read walks the touched crates'
+/// module trees, and one that outlasts this records no gaps.
+const PLATFORM_GAP_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Every gap, each file marked with the lane whose verdict on the merged head,
+/// red or green, answered it. All are stored, answered or not, so the share
+/// of gated merges that had a platform verdict can be read from the record;
+/// the reply names only what stayed unanswered.
+fn answered_gaps(
+    gaps: Vec<crate::execution::platform_gaps::PlatformGap>,
+    lanes: &[LaneAtResolution],
+) -> Vec<crate::execution::platform_gaps::PlatformGap> {
+    let has_verdict = |name: &str| {
+        lanes.iter().any(|lane| {
+            lane.name == name
+                && lane.no_verdict.is_none()
+                && matches!(lane.state.as_str(), "passed" | "failed")
+        })
+    };
+    gaps.into_iter()
+        .map(|mut gap| {
+            gap.answer(&has_verdict);
+            gap
+        })
+        .collect()
+}
 
 // Credit is supplemental: allow about two p99 projection reads without
 // delaying the authoritative resolution behind an arbitrarily long chain.
@@ -5299,6 +5351,7 @@ mod tests {
             credit_unread: None,
             unread: None,
             landed_head: None,
+            platform_gaps: None,
             execution: None,
             head: Some("feedfacecafe0123".to_string()),
             systematic_checks: [
@@ -5345,6 +5398,7 @@ mod tests {
             credit_unread: None,
             unread: None,
             landed_head: None,
+            platform_gaps: None,
             execution: Some(ExecutionAtResolution {
                 id: Some("exec-1".to_string()),
                 execution_status: Some("running".to_string()),
@@ -5406,6 +5460,7 @@ mod tests {
             credit_unread: None,
             unread: None,
             landed_head: None,
+            platform_gaps: None,
             execution: Some(ExecutionAtResolution {
                 id: Some("exec-1".to_string()),
                 execution_status: Some("running".to_string()),
@@ -5489,6 +5544,7 @@ mod tests {
             credit_unread: None,
             unread: None,
             landed_head: None,
+            platform_gaps: None,
             execution: Some(ExecutionAtResolution {
                 id: Some("exec".to_string()),
                 execution_status: Some("running".to_string()),
@@ -5769,6 +5825,7 @@ mod tests {
             credit_unread: None,
             unread: None,
             landed_head: None,
+            platform_gaps: None,
             execution: None,
             head: Some("feedfacecafe0123".to_string()),
             systematic_checks: lanes,

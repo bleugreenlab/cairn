@@ -1015,6 +1015,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-cfg-gates"
+version = "0.14.1"
+dependencies = [
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cairn-channels"
 version = "0.14.1"
 dependencies = [
@@ -1163,6 +1172,7 @@ dependencies = [
  "cairn-analytics",
  "cairn-attention",
  "cairn-cell",
+ "cairn-cfg-gates",
  "cairn-channels",
  "cairn-checkenv",
  "cairn-codec",

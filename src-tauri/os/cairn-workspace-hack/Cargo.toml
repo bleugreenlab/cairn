@@ -9,7 +9,7 @@
 #
 # A Cargo.lock or member-manifest change makes this file stale, and the
 # workspace-hack check then fails until it is regenerated.
-# inputs-fingerprint: 4a3e82006e1bc283f6c3374c536e8e58c982a083b768f040bd36c31d60790ba1
+# inputs-fingerprint: 6392703985dfeb23db7f56b22b070094cceefb242f1b730706ab45c1c7bcd29d
 
 [package]
 name = "cairn-workspace-hack"

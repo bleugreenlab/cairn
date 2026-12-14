@@ -232,6 +232,7 @@ pub async fn route_own_checks_settled(
         terminal_reason: None,
         wave_state: None,
         retired: None,
+        platform_gaps: Vec::new(),
     };
     crate::orchestrator::wakes::route_checks_settled(orch, "builder", OWN_CHECKS, &snapshot)
         .await

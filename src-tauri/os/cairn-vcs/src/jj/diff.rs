@@ -87,6 +87,17 @@ pub fn logical_changed_files(
     base: &str,
     head: &str,
 ) -> Result<Vec<GraphFileChange>, String> {
+    logical_range_patch(jj, repository, base, head).map(|patch| parse_git_diff(&patch))
+}
+
+/// The `--git` patch [`logical_changed_files`] parses, for a caller that also
+/// needs its hunks ([`parse_changed_lines`]).
+pub fn logical_range_patch(
+    jj: &JjEnv,
+    repository: &Path,
+    base: &str,
+    head: &str,
+) -> Result<String, String> {
     if !is_jj_dir(repository) {
         return Err(format!("`{}` is not a jj repository", repository.display()));
     }
@@ -104,7 +115,79 @@ pub fn logical_changed_files(
         ],
         "jj diff --git (logical range)",
     )
-    .map(|patch| parse_git_diff(&patch))
+}
+
+/// The lines each file of a `--git` patch adds or modifies, numbered on the
+/// new side as sorted inclusive ranges. A pure deletion is anchored to the line
+/// that now follows it, so code removed from a region still touches it. A
+/// deleted file has no new side and is left out.
+pub fn parse_changed_lines(diff: &str) -> Vec<(String, Vec<(u32, u32)>)> {
+    let mut files: Vec<(String, Vec<(u32, u32)>)> = Vec::new();
+    let mut current: Option<(Option<String>, Vec<u32>, bool)> = None;
+    let mut in_hunk = false;
+    let mut new_line = 0u32;
+    let finish = |files: &mut Vec<(String, Vec<(u32, u32)>)>,
+                  done: Option<(Option<String>, Vec<u32>, bool)>| {
+        let Some((Some(path), mut lines, false)) = done else {
+            return;
+        };
+        lines.sort_unstable();
+        lines.dedup();
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        for line in lines {
+            match ranges.last_mut() {
+                Some((_, end)) if *end + 1 >= line => *end = line,
+                _ => ranges.push((line, line)),
+            }
+        }
+        if !ranges.is_empty() {
+            files.push((path, ranges));
+        }
+    };
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            finish(&mut files, current.take());
+            current = Some((parse_diff_header_paths(rest).1, Vec::new(), false));
+            in_hunk = false;
+            continue;
+        }
+        let Some((path, lines, deleted)) = current.as_mut() else {
+            continue;
+        };
+        if let Some(header) = line.strip_prefix("@@ ") {
+            in_hunk = true;
+            new_line = header
+                .split_whitespace()
+                .find_map(|part| part.strip_prefix('+'))
+                .and_then(|range| range.split(',').next())
+                .and_then(|start| start.parse().ok())
+                .unwrap_or(1);
+            continue;
+        }
+        if !in_hunk {
+            if let Some(p) = line.strip_prefix("+++ ") {
+                if p == "/dev/null" {
+                    *deleted = true;
+                } else {
+                    *path = Some(strip_diff_prefix(p));
+                }
+            } else if let Some(p) = line.strip_prefix("rename to ") {
+                *path = Some(unquote_diff_path(p));
+            }
+            continue;
+        }
+        match line.as_bytes().first() {
+            Some(b'+') => {
+                lines.push(new_line);
+                new_line += 1;
+            }
+            Some(b'-') => lines.push(new_line.max(1)),
+            Some(b'\\') => {}
+            _ => new_line += 1,
+        }
+    }
+    finish(&mut files, current.take());
+    files
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

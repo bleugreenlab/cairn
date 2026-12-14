@@ -1243,7 +1243,7 @@ checks:
   # cairn-core's macOS-gated lib tests (rebuilds::consumer, the operator's
   # self-rebuild path, among them). `--os-gated macos:cairn-core` selects those
   # mechanically each run: every module and #[test] fn whose cfg requires
-  # target_os = "macos" (scripts/lib/os-gated-tests.ts, held by its test). No
+  # target_os = "macos" (the cairn-cfg-gates walk, held by its tests). No
   # branch lane compiles them, so a branch's Linux verdict does not speak for
   # them (tenet 1525): their reds surface here, after the merge. Measured 12-11:
   # 665 s on bgsrv-mac and 669 s on bginf-studio, 1,029 tests, against 49 s and
@@ -1272,6 +1272,8 @@ checks:
     - src-tauri/.config/nextest.toml
     - src-tauri/skip-manifest.toml
     - src-tauri/os/cairn-db/plan-audit-allowlist.toml
+    # The walk `--os-gated` runs (scripts/lib/os-gated-tests.ts builds it).
+    - src-tauri/os/cairn-cfg-gates/**
     - package.json
     mainCadence:
       platforms:

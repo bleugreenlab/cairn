@@ -67,6 +67,78 @@ pub(crate) struct NodeCheckStatusCache {
     ranges: Arc<RangeMemo>,
     settled_projection_reads: AtomicU64,
     live_window_reads: AtomicU64,
+    /// [`platform_gaps_at`] per (repository, head, base): a pure function of
+    /// two immutable commits and the contract the head declares.
+    platform_gaps: Arc<Mutex<PlatformGapMemo>>,
+    /// The ranges each job's lanes were projected over, so its platform gaps
+    /// describe the range its lanes do.
+    projected_ranges: Mutex<HashMap<String, ProjectedRanges>>,
+}
+
+/// A job's projected ranges: the base each head was measured from, and the
+/// range its live projection last read. Keyed by head, because a resolution
+/// reads the merged head and then, for lanes without a verdict there, an older
+/// wave's head; one slot per job would let the second overwrite the first.
+#[derive(Default)]
+struct ProjectedRanges {
+    by_head: HashMap<String, String>,
+    live: Option<(String, String)>,
+}
+
+/// How many heads a job's [`ProjectedRanges`] keeps.
+const PROJECTED_HEADS: usize = 16;
+
+type PlatformGapMemo =
+    HashMap<(String, String, String), Arc<Vec<crate::execution::platform_gaps::PlatformGap>>>;
+
+impl NodeCheckStatusCache {
+    fn with_job_ranges<T>(&self, job_id: &str, f: impl FnOnce(&mut ProjectedRanges) -> T) -> T {
+        let mut ranges = self
+            .projected_ranges
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if ranges.len() >= CONTRACT_MEMO_LIMIT && !ranges.contains_key(job_id) {
+            ranges.clear();
+        }
+        f(ranges.entry(job_id.to_string()).or_default())
+    }
+
+    /// `head` was projected measured from `base`.
+    fn remember_projected_range(&self, job_id: &str, head: &str, base: &str) {
+        self.with_job_ranges(job_id, |ranges| {
+            if ranges.by_head.len() >= PROJECTED_HEADS && !ranges.by_head.contains_key(head) {
+                ranges.by_head.clear();
+            }
+            ranges.by_head.insert(head.to_string(), base.to_string());
+        });
+    }
+
+    /// The node's live projection read `head` from `base`.
+    fn remember_live_range(&self, job_id: &str, head: &str, base: &str) {
+        self.with_job_ranges(job_id, |ranges| {
+            ranges.live = Some((head.to_string(), base.to_string()));
+        });
+    }
+
+    /// The range projected at `head`, or the live projection's range.
+    pub(crate) fn projected_range(
+        &self,
+        job_id: &str,
+        head: Option<&str>,
+    ) -> Option<(String, String)> {
+        let ranges = self
+            .projected_ranges
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ranges = ranges.get(job_id)?;
+        match head {
+            Some(head) => ranges
+                .by_head
+                .get(head)
+                .map(|base| (head.to_string(), base.clone())),
+            None => ranges.live.clone(),
+        }
+    }
 }
 
 /// How long one live projection serves every observer of a job while a check
@@ -1066,6 +1138,8 @@ impl Default for NodeCheckStatusCache {
             ranges: Arc::new(RangeMemo::default()),
             settled_projection_reads: AtomicU64::new(0),
             live_window_reads: AtomicU64::new(0),
+            platform_gaps: Arc::new(Mutex::new(HashMap::new())),
+            projected_ranges: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -2490,6 +2564,202 @@ pub(crate) async fn applicable_names_at(
     .ok()?
 }
 
+/// A head's files read through the store, each read once.
+struct CommitSources<'a> {
+    reader: &'a crate::jj::ObjectReader,
+    head: &'a str,
+    read: std::cell::RefCell<HashMap<String, Option<String>>>,
+}
+
+impl cairn_cfg_gates::ReadSource for CommitSources<'_> {
+    fn read(&self, path: &str) -> Option<String> {
+        if let Some(source) = self.read.borrow().get(path) {
+            return source.clone();
+        }
+        let source = self
+            .reader
+            .read_commit_file(self.head, path)
+            .ok()
+            .flatten()
+            .and_then(|bytes| String::from_utf8(bytes).ok());
+        self.read
+            .borrow_mut()
+            .insert(path.to_string(), source.clone());
+        source
+    }
+}
+
+/// The platform gaps of `head`'s change from `base`
+/// ([`crate::execution::platform_gaps`]), each with the main lanes that apply
+/// to its files as [`applicable_names_at`] decides applicability. Read from
+/// the store by commit and remembered per range, since both commits are
+/// immutable. Empty, and not remembered, when anything is unreadable: a gap
+/// is a courtesy, never a reason to delay the notice it rides in.
+pub(crate) async fn platform_gaps_at(
+    orch: &Orchestrator,
+    coords: &JobCoords,
+    head: &str,
+    base: &str,
+) -> Vec<crate::execution::platform_gaps::PlatformGap> {
+    let key = (
+        coords.repository_path.clone(),
+        head.to_string(),
+        base.to_string(),
+    );
+    let memo = orch.node_check_status_cache.platform_gaps.clone();
+    if let Some(gaps) = memo
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+    {
+        return gaps.as_ref().clone();
+    }
+    let Ok(db) =
+        crate::execution::routing::owning_db_for_project(&orch.db, &coords.project_id).await
+    else {
+        return Vec::new();
+    };
+    let project_root = std::path::PathBuf::from(&coords.repository_path);
+    let Some(contract) = orch
+        .node_check_status_cache
+        .contract_at_commit(
+            &db,
+            &orch.config_dir,
+            &coords.project_id,
+            &project_root,
+            head,
+        )
+        .await
+    else {
+        return Vec::new();
+    };
+    let repository = crate::jj::project_store_dir(&orch.config_dir, &project_root);
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let (head, base) = (head.to_string(), base.to_string());
+    let gaps = tokio::task::spawn_blocking(move || {
+        let started = Instant::now();
+        let jj = jj
+            .pin_immutable_read(&repository, &[head.as_str(), base.as_str()])
+            .inspect_err(|error| log::debug!("platform gaps: store read unavailable: {error}"))
+            .ok()?;
+        let patch = crate::jj::logical_range_patch(&jj, &repository, &base, &head)
+            .inspect_err(|error| log::debug!("platform gaps: {base}..{head} unreadable: {error}"))
+            .ok()?;
+        let checks = &contract.contract.checks;
+        let entries = if any_check_declares_inputs(checks.values()) {
+            crate::jj::tree_entries(&jj, &repository, &head).ok()
+        } else {
+            None
+        };
+        let blobs = TreeBlobs {
+            jj: &jj,
+            repository: &repository,
+        };
+        let snapshot = TreeSnapshot::new(entries.as_deref(), &blobs);
+        let inputs = ResolvedInputs::resolve(checks, &contract.contract.extra_inputs, &snapshot);
+        let reader = crate::jj::ObjectReader::open(&repository)
+            .inspect_err(|error| log::debug!("platform gaps: object store unavailable: {error}"))
+            .ok()?;
+        let sources = CommitSources {
+            reader: &reader,
+            head: &head,
+            read: Default::default(),
+        };
+        // An integration test's directory is listed only when a change lies
+        // under one, from one listing of the head's tree.
+        let listing = std::cell::OnceCell::new();
+        let list = |dir: &str| -> Vec<String> {
+            let entries = listing.get_or_init(|| {
+                entries
+                    .clone()
+                    .or_else(|| crate::jj::tree_entries(&jj, &repository, &head).ok())
+                    .unwrap_or_default()
+            });
+            let prefix = format!("{dir}/");
+            entries
+                .iter()
+                .map(|(path, _)| path)
+                .filter(|path| {
+                    path.strip_prefix(&prefix)
+                        .is_some_and(|name| name.ends_with(".rs") && !name.contains('/'))
+                })
+                .cloned()
+                .collect()
+        };
+        let tree = crate::execution::platform_gaps::HeadTree {
+            read: &sources,
+            list: &list,
+        };
+        let workspace = contract.workspace_policy.is_some();
+        let gaps =
+            crate::execution::platform_gaps::platform_gaps(&patch, &tree, checks, &|files| {
+                let changed: Vec<crate::jj::GraphFileChange> = files
+                    .iter()
+                    .map(|path| crate::jj::GraphFileChange {
+                        path: path.clone(),
+                        previous_path: None,
+                        status: "modified".to_string(),
+                        additions: 1,
+                        deletions: 0,
+                    })
+                    .collect();
+                applicable_check_names(checks, &inputs, &changed, &project_root, workspace)
+            });
+        log::debug!(
+            "platform gaps of {base}..{head}: {} gap(s), {} file(s) read, in {:?}",
+            gaps.len(),
+            sources.read.borrow().len(),
+            started.elapsed()
+        );
+        // Remembered here, not by the awaiting caller: a caller that stops
+        // waiting at its bound still leaves the answer for the next read.
+        let mut memo = memo.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if memo.len() >= CONTRACT_MEMO_LIMIT {
+            memo.clear();
+        }
+        memo.insert(key, Arc::new(gaps.clone()));
+        Some(gaps)
+    })
+    .await
+    .ok()
+    .flatten();
+    gaps.unwrap_or_default()
+}
+
+/// [`platform_gaps_at`] for a job, over the range
+/// [`crate::execution::platform_gaps::job_range`] chooses: the range its
+/// lanes were planned or projected for, never one resolved again from the
+/// live branch.
+pub(crate) async fn platform_gaps_for_job(
+    orch: &Orchestrator,
+    job_id: &str,
+    head: Option<&str>,
+) -> Vec<crate::execution::platform_gaps::PlatformGap> {
+    let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, job_id).await else {
+        return Vec::new();
+    };
+    let Ok(Some(coords)) = resolve_job_coords(&db, job_id).await else {
+        return Vec::new();
+    };
+    let plan = match head {
+        Some(head) => recorded_wave_plan_at(&db, job_id, head)
+            .await
+            .map(|plan| (plan.head, plan.base)),
+        None => match retired_node_in(&db, job_id).await {
+            Ok(Some(retired)) => retired
+                .plan
+                .as_ref()
+                .map(|plan| (plan.head.clone(), plan.base.clone())),
+            _ => None,
+        },
+    };
+    let projected = orch.node_check_status_cache.projected_range(job_id, head);
+    match crate::execution::platform_gaps::job_range(head, plan, projected) {
+        Some((head, base)) => platform_gaps_at(orch, &coords, &head, &base).await,
+        None => Vec::new(),
+    }
+}
+
 /// The exact settled projection: what applies to this head and which verdict
 /// answers each check, resolved against the same sealed tree the runners key by.
 /// It is computed once per generation, so its VCS work is paid once per
@@ -2532,6 +2802,8 @@ async fn settled_statuses(
     if base.as_deref() == Some(logical_head.as_str()) {
         if let Ok(Some(plan)) = latest_recorded_wave_plan(db, job_id).await {
             if plan.head != logical_head {
+                orch.node_check_status_cache
+                    .remember_live_range(job_id, &plan.head, &plan.base);
                 return statuses_at_range(
                     orch,
                     job_id,
@@ -2546,6 +2818,10 @@ async fn settled_statuses(
                 .await;
             }
         }
+    }
+    if let Some(base) = &base {
+        orch.node_check_status_cache
+            .remember_live_range(job_id, &logical_head, base);
     }
     statuses_at_range(
         orch,
@@ -2663,6 +2939,10 @@ async fn statuses_at_range(
 ) -> Option<Vec<NodeCheckStatus>> {
     let project_root = std::path::PathBuf::from(&coords.repository_path);
     let logical_repository = crate::jj::project_store_dir(&orch.config_dir, &project_root);
+    if let Some(base) = &base {
+        orch.node_check_status_cache
+            .remember_projected_range(job_id, &logical_head, base);
+    }
     let live_base = base.clone();
     let handoff_head = logical_head.clone();
     // The status a node renders must be the suite its own cadences plan, so the
@@ -6167,6 +6447,7 @@ pub(crate) mod complete_input_projection_tests {
                 terminal_reason: None,
                 wave_state: None,
                 retired: None,
+                platform_gaps: Vec::new(),
             }
         }
 
@@ -8338,5 +8619,36 @@ mod capture_provenance_tests {
         let decoded: WavePlan =
             serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
         assert_eq!(decoded, plan);
+    }
+}
+
+#[cfg(test)]
+mod projected_range_tests {
+    use super::NodeCheckStatusCache;
+
+    /// A resolution reads the merged head, then an older wave's head for the
+    /// lanes without a verdict there; the second read must not cost the first
+    /// its range, and neither replaces the live projection's.
+    #[test]
+    fn an_older_waves_read_keeps_the_merged_heads_range_and_the_live_one() {
+        let cache = NodeCheckStatusCache::default();
+        cache.remember_live_range("job", "live", "base");
+        cache.remember_projected_range("job", "merged", "base");
+        cache.remember_projected_range("job", "older-wave", "older-base");
+        assert_eq!(
+            cache.projected_range("job", Some("merged")),
+            Some(("merged".to_string(), "base".to_string()))
+        );
+        assert_eq!(
+            cache.projected_range("job", Some("older-wave")),
+            Some(("older-wave".to_string(), "older-base".to_string()))
+        );
+        assert_eq!(
+            cache.projected_range("job", None),
+            Some(("live".to_string(), "base".to_string()))
+        );
+        // A head no projection read, such as one a landing created, has none.
+        assert_eq!(cache.projected_range("job", Some("landed")), None);
+        assert_eq!(cache.projected_range("other", None), None);
     }
 }

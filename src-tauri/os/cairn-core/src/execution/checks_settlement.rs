@@ -16,8 +16,14 @@
 
 use crate::execution::checks_status::{
     format_status_annotation, main_only_notice, main_only_rollup, node_check_statuses,
-    node_retirement, NodeCheckState, NodeCheckStatus, RetiredNode,
+    node_retirement, platform_gaps_for_job, NodeCheckState, NodeCheckStatus, RetiredNode,
 };
+use crate::execution::platform_gaps::{notice_lines, LaneVerdict, PlatformGap};
+
+/// How long a settled snapshot waits for its platform gaps. They enrich the
+/// notice and never delay it: a read that outlasts this still finishes in the
+/// background and is remembered for the next snapshot.
+const PLATFORM_GAP_BOUND: std::time::Duration = std::time::Duration::from_secs(3);
 use crate::messages::delivery::HeadTurn;
 use crate::orchestrator::Orchestrator;
 
@@ -161,6 +167,10 @@ pub(crate) struct ChecksSnapshot {
     /// are then the ones recorded for its last planned head, and nothing will
     /// move them again.
     pub(crate) retired: Option<Retirement>,
+    /// The change's platform-gated code ([`crate::execution::platform_gaps`]),
+    /// read for a settled whole-node snapshot only, since nothing renders it
+    /// before the lanes settle.
+    pub(crate) platform_gaps: Vec<PlatformGap>,
 }
 
 /// How a node stopped being a place lanes can run.
@@ -466,8 +476,13 @@ impl ChecksSnapshot {
         if !main_only.is_empty() {
             not_run.insert(0, format!("- {}", main_only_rollup(&main_only)));
         }
+        // Code no branch lane compiled leads what did not run: it is the one
+        // entry here that names a request the agent can make now.
+        let gaps = self.platform_gap_lines();
+        let gap_count = gaps.len();
+        not_run.splice(0..0, gaps);
         if !excluded.is_empty() {
-            let at = usize::from(!main_only.is_empty());
+            let at = gap_count + usize::from(!main_only.is_empty());
             not_run.insert(
                 at,
                 format!(
@@ -481,6 +496,30 @@ impl ChecksSnapshot {
         attention.extend(not_run);
         account.lines = attention;
         account
+    }
+
+    /// The platform gaps' lines, each file answered by a verdict on this head
+    /// from one of its own lanes, which a check request for it records.
+    fn platform_gap_lines(&self) -> Vec<String> {
+        let verdict = |lane: &str| {
+            self.statuses
+                .iter()
+                .find(|status| {
+                    status.name == lane
+                        && matches!(
+                            status.state,
+                            NodeCheckState::Passed | NodeCheckState::Failed
+                        )
+                })
+                .map(|status| LaneVerdict {
+                    state: status.state.settled_label().to_string(),
+                    citation: status.citation_suffix(),
+                })
+        };
+        self.platform_gaps
+            .iter()
+            .flat_map(|gap| notice_lines(gap, &verdict))
+            .collect()
     }
 
     /// The bracketed state a lane line shows.
@@ -730,12 +769,26 @@ pub(crate) async fn node_checks_settlement(
             || orch.turn_end_checks_in_flight(job_id)
             || orch.write_checks_in_flight(job_id));
     let settlement = classify(&statuses, turn, wave_in_flight);
+    let platform_gaps = if suite.is_none() && settlement.is_settled() {
+        tokio::time::timeout(
+            PLATFORM_GAP_BOUND,
+            platform_gaps_for_job(orch, job_id, None),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            log::debug!("node {job_id}: platform gaps unread within {PLATFORM_GAP_BOUND:?}");
+            Vec::new()
+        })
+    } else {
+        Vec::new()
+    };
     Ok(ChecksSnapshot {
         statuses,
         settlement,
         terminal_reason,
         wave_state,
         retired: retired.as_ref().map(Retirement::from),
+        platform_gaps,
     })
 }
 
@@ -1094,6 +1147,7 @@ mod tests {
             terminal_reason: None,
             wave_state: None,
             retired: None,
+            platform_gaps: Vec::new(),
         }
     }
 
@@ -1203,6 +1257,7 @@ mod tests {
                 terminal_reason: None,
                 wave_state: None,
                 retired: None,
+                platform_gaps: Vec::new(),
             }
         };
         assert_eq!(

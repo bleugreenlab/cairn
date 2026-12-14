@@ -1938,6 +1938,7 @@ mod tests {
             terminal_reason: Some("issue merged before submission".to_string()),
             wave_state: None,
             retired: None,
+            platform_gaps: Vec::new(),
         };
         let uri = "cairn://p/cairn/3427/1/builder/checks";
         let value: serde_json::Value =
@@ -1967,6 +1968,7 @@ mod tests {
             terminal_reason: None,
             wave_state: None,
             retired: None,
+            platform_gaps: Vec::new(),
         };
         let value: serde_json::Value =
             serde_json::from_str(&settled_result(uri, Some("rust-tests"), &clean, 5)).unwrap();
@@ -1994,6 +1996,7 @@ mod tests {
             terminal_reason: Some(reason.to_string()),
             wave_state: Some("conflicts_with_base".to_string()),
             retired: None,
+            platform_gaps: Vec::new(),
         };
         let rendered = settled_result(uri, None, &conflicted, 5);
         assert_eq!(rendered.matches("Cargo.toml").count(), 2, "{rendered}");

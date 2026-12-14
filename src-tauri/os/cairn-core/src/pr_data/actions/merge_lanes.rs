@@ -86,8 +86,18 @@ pub(super) fn merge_lanes_paragraph(
                 .map(|own| main_own_clause(&lane.name, own))
         })
         .collect::<Vec<_>>();
+    // Code no branch lane compiles, which no main lane had answered on the
+    // head: said right after the summary, whatever the lanes read. The record
+    // keeps answered gaps too; only the unanswered files are named.
+    let gap_lines: String = snapshot
+        .platform_gaps
+        .iter()
+        .flatten()
+        .flat_map(crate::execution::platform_gaps::merge_lines)
+        .map(|line| format!("\n{line}"))
+        .collect();
     if applicable.is_empty() {
-        return format!("Branch lanes: none applies to this change on {head}.");
+        return format!("Branch lanes: none applies to this change on {head}.{gap_lines}");
     }
     let on_head = applicable.len() - unverified.len() - credited - main_own.len();
     let all_answered = unverified.is_empty() && red.is_empty() && main_own.is_empty();
@@ -123,6 +133,7 @@ pub(super) fn merge_lanes_paragraph(
         }
         summary
     };
+    out.push_str(&gap_lines);
     for lane in &unverified {
         out.push_str(&format!("\n- {}: {}", lane.name, no_verdict_reason(lane)));
     }
@@ -600,6 +611,81 @@ mod tests {
              Main's own: rust-lint is held by a main compile break (main does not compile at `abc`; repair cairn://p/cairn/9024); \
              rust-tests failed only tests red on main at the base `feedfacecafe` (cairn://p/cairn/check-observations/7)."
         );
+    }
+
+    fn mac_gap() -> crate::execution::platform_gaps::PlatformGap {
+        crate::execution::platform_gaps::PlatformGap {
+            os: "macos".into(),
+            files: vec![crate::execution::platform_gaps::GapFile {
+                file: "src-tauri/os/cairn-core/src/rebuilds.rs".into(),
+                module: "rebuilds::consumer".into(),
+                target: "lib".into(),
+                tests: true,
+                lanes: vec!["macos-tests".into()],
+                runners: vec!["macos-tests".into()],
+                recommended: vec!["macos-tests".into()],
+                answered_by: None,
+            }],
+            answered: false,
+        }
+    }
+
+    /// An unanswered gap is said right after the summary; a snapshot with no
+    /// gaps, or only answered ones (stored for the measure), reads as before.
+    #[test]
+    fn an_unanswered_platform_gap_follows_the_summary() {
+        let mut lanes = snapshot(vec![
+            lane("rust-tests", "review", "passed", None),
+            lane("typecheck", "review", "pending", Some(NoVerdict::NeverRan)),
+        ]);
+        let before = merge_lanes_paragraph(Ok(&lanes), &AGENT);
+        lanes.platform_gaps = Some(Vec::new());
+        assert_eq!(merge_lanes_paragraph(Ok(&lanes), &AGENT), before);
+        let mut answered = mac_gap();
+        answered.answer(&|lane| lane == "macos-tests");
+        lanes.platform_gaps = Some(vec![answered]);
+        assert_eq!(merge_lanes_paragraph(Ok(&lanes), &AGENT), before);
+        lanes.platform_gaps = Some(vec![mac_gap()]);
+        let reply = merge_lanes_paragraph(Ok(&lanes), &AGENT);
+        assert!(
+            reply.starts_with(
+                "Branch lanes on the merged head `060f1aee6d16`: 1 of 2 that apply to this change had no verdict.\n\
+                 - macOS-only code merged with no macOS verdict on this head: \
+                 rebuilds.rs (rebuilds::consumer); main's macos-tests is its first.\n\
+                 - typecheck: never ran on this head"
+            ),
+            "{reply}"
+        );
+        let none_apply = LaneSnapshot {
+            head: Some("060f1aee6d16cafe".into()),
+            platform_gaps: Some(vec![mac_gap()]),
+            ..LaneSnapshot::default()
+        };
+        assert_eq!(
+            merge_lanes_paragraph(Ok(&none_apply), &AGENT),
+            "Branch lanes: none applies to this change on the merged head `060f1aee6d16`.\n\
+             - macOS-only code merged with no macOS verdict on this head: \
+             rebuilds.rs (rebuilds::consumer); main's macos-tests is its first."
+        );
+    }
+
+    #[test]
+    fn platform_gaps_round_trip_and_an_older_row_has_none() {
+        let mut lanes = snapshot(vec![lane("rust-tests", "review", "passed", None)]);
+        lanes.platform_gaps = Some(vec![mac_gap()]);
+        let stored = serde_json::to_string(&lanes).unwrap();
+        assert!(
+            stored.contains("\"platformGaps\":[{\"os\":\"macos\""),
+            "{stored}"
+        );
+        assert_eq!(
+            LaneSnapshot::parse(&stored).platform_gaps,
+            lanes.platform_gaps
+        );
+        lanes.platform_gaps = None;
+        let older = serde_json::to_string(&lanes).unwrap();
+        assert!(!older.contains("platformGaps"), "{older}");
+        assert_eq!(LaneSnapshot::parse(&older).platform_gaps, None);
     }
 
     #[test]

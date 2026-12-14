@@ -7,6 +7,7 @@ members = [
   "os/cairn-attention",
   "os/cairn-build-id",
   "os/cairn-cell",
+  "os/cairn-cfg-gates",
   "os/cairn-channels",
   "os/cairn-checkenv",
   "os/cairn-cmd",

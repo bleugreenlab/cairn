@@ -58,6 +58,7 @@ pub mod model_selection;
 pub mod operator_compact;
 pub mod pacing;
 pub mod placement;
+pub mod platform_gaps;
 pub mod provider_change;
 #[cfg(test)]
 mod purity_guard;
