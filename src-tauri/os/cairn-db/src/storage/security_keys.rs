@@ -31,15 +31,16 @@ use super::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use crate::turso::{Row, Value};
 
 const ID_PREFIX: &str = "security-key:sk_";
+const MAC_ID_PREFIX: &str = "mac-key:mk_";
 const SCOPE_MAX_BYTES: usize = 200;
 const LABEL_MAX_CHARS: usize = 64;
 const CREDENTIAL_ID_MAX_BYTES: usize = 1023;
 const ATTESTATION_FORMAT_MAX_BYTES: usize = 32;
 
-/// The opaque registry reference, `security-key:sk_<32 lowercase hex>`: a
-/// typed record id (`sk_` and 32 hex) as Cairn's credential references admit
-/// one. Random, never derived from the credential, so it reveals nothing about
-/// the key.
+/// The opaque registry reference: `security-key:sk_<32 lowercase hex>` for a
+/// FIDO2 key, `mac-key:mk_<32 lowercase hex>` for a Mac Secure Enclave key.
+/// A typed record id as Cairn's credential references admit one. Random,
+/// never derived from the credential, so it reveals nothing about the key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
 pub struct SecurityKeyId(String);
@@ -50,8 +51,15 @@ impl SecurityKeyId {
         Self(format!("{ID_PREFIX}{}", hex(&bytes)))
     }
 
+    pub fn mint_mac() -> Self {
+        let bytes: [u8; 16] = rand::random();
+        Self(format!("{MAC_ID_PREFIX}{}", hex(&bytes)))
+    }
+
     pub fn parse(text: &str) -> Option<Self> {
-        let digits = text.strip_prefix(ID_PREFIX)?;
+        let digits = text
+            .strip_prefix(ID_PREFIX)
+            .or_else(|| text.strip_prefix(MAC_ID_PREFIX))?;
         (digits.len() == 32
             && digits
                 .bytes()
@@ -61,6 +69,25 @@ impl SecurityKeyId {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Whether this names a Mac Secure Enclave key rather than a FIDO2 key.
+    pub fn is_mac_key(&self) -> bool {
+        self.0.starts_with(MAC_ID_PREFIX)
+    }
+
+    /// A Mac key's bare record id, `mk_<32 hex>`: the form on the wire between
+    /// the runner and the desktop, and the one its signatures cover
+    /// (`mac_key::assertion_message`). `None` for a FIDO2 key.
+    pub fn mac_record_id(&self) -> Option<&str> {
+        self.0
+            .strip_prefix("mac-key:")
+            .filter(|_| self.is_mac_key())
+    }
+
+    /// The registry reference for a Mac key's bare record id.
+    pub fn from_mac_record_id(record: &str) -> Option<Self> {
+        Self::parse(&format!("mac-key:{record}")).filter(Self::is_mac_key)
     }
 }
 
@@ -256,12 +283,16 @@ impl SecurityKeyState {
         }
     }
 
-    fn parse(text: &str) -> DbResult<Self> {
+    pub(super) fn parse(text: &str) -> DbResult<Self> {
         [Self::Pending, Self::Active, Self::Revoked]
             .into_iter()
             .find(|state| state.as_str() == text)
             .ok_or_else(|| DbError::internal(format!("unknown security key state {text}")))
     }
+}
+
+pub(super) fn parse_state(text: &str) -> DbResult<SecurityKeyState> {
+    SecurityKeyState::parse(text)
 }
 
 fn algorithm_str(algorithm: KeyAlgorithm) -> &'static str {
@@ -281,10 +312,20 @@ fn parse_algorithm(text: &str) -> DbResult<KeyAlgorithm> {
     }
 }
 
-/// A key as the settings list shows it: no credential id, public key or
+/// The registry's one value for a FIDO2 key's `kind`, so a listing reader
+/// never mistakes a Mac key for a USB key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum Fido2Kind {
+    #[default]
+    #[serde(rename = "fido2")]
+    Fido2,
+}
+
+/// A FIDO2 key as the settings list shows it: no credential id, public key or
 /// counter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SecurityKeySummary {
+    pub kind: Fido2Kind,
     pub id: SecurityKeyId,
     pub label: SecurityKeyLabel,
     pub state: SecurityKeyState,
@@ -361,6 +402,7 @@ fn summary(row: &Row) -> DbResult<SecurityKeySummary> {
         return Err(DbError::internal("unreadable security key aaguid"));
     }
     Ok(SecurityKeySummary {
+        kind: Fido2Kind::Fido2,
         id: SecurityKeyId::parse(&id)
             .ok_or_else(|| DbError::internal("unreadable security key id"))?,
         label: SecurityKeyLabel::new(&row.text(1)?)
@@ -396,13 +438,13 @@ fn protected(row: &Row) -> DbResult<ProtectedSecurityKey> {
     })
 }
 
-fn scoped(scope: &SecurityKeyScope, mut values: Vec<Value>) -> Vec<Value> {
+pub(super) fn scoped(scope: &SecurityKeyScope, mut values: Vec<Value>) -> Vec<Value> {
     values.push(Value::Text(scope.installation_id.clone()));
     values.push(Value::Text(scope.credential_scope.clone()));
     values
 }
 
-async fn first<T>(
+pub(super) async fn first<T>(
     conn: &TrackedConnection,
     sql: &str,
     params: Vec<Value>,
@@ -415,7 +457,7 @@ async fn first<T>(
     }
 }
 
-async fn all<T>(
+pub(super) async fn all<T>(
     conn: &TrackedConnection,
     sql: &str,
     params: Vec<Value>,
@@ -456,7 +498,7 @@ pub async fn insert_pending_conn(
     let enrolled = first(
         conn,
         "SELECT 1 FROM security_keys \
-         WHERE credential_id=?1 AND installation_id=?2 AND credential_scope=?3",
+         WHERE kind='fido2' AND credential_id=?1 AND installation_id=?2 AND credential_scope=?3",
         scoped(
             &key.scope,
             vec![Value::Blob(key.material.credential_id.clone())],
@@ -474,10 +516,10 @@ pub async fn insert_pending_conn(
         key.attestation.chain_sha256,
     );
     conn.execute(
-        "INSERT INTO security_keys (id,installation_id,credential_scope,label,credential_id,\
+        "INSERT INTO security_keys (id,kind,installation_id,credential_scope,label,credential_id,\
          public_key_cose,algorithm,rp_id,sign_count,attestation_format,aaguid,\
          attestation_chain_sha256,state,created_at_ms) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'pending',?13)",
+         VALUES (?1,'fido2',?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'pending',?13)",
         vec![
             Value::Text(id.0.clone()),
             Value::Text(key.scope.installation_id.clone()),
@@ -516,7 +558,22 @@ pub async fn discard_pending(
     Ok(changed == 1)
 }
 
+/// The verification a FIDO2 key's enrollment or removal needs: a fresh
+/// device-owner check where no Mac key is active, or this Mac's key.
+const FIDO2_MANAGEMENT: &[VerificationMethod] = &[
+    VerificationMethod::DeviceOwnerAuthentication,
+    VerificationMethod::MacSecureEnclaveUserPresence,
+];
+
 fn attribution(principal: &PrincipalRef, appearance: &AppearanceSnapshot) -> DbResult<()> {
+    attribution_by(principal, appearance, FIDO2_MANAGEMENT)
+}
+
+pub(super) fn attribution_by(
+    principal: &PrincipalRef,
+    appearance: &AppearanceSnapshot,
+    admits: &[VerificationMethod],
+) -> DbResult<()> {
     let refused =
         |why: String| DbError::internal(format!("invalid security key attribution: {why}"));
     principal
@@ -530,17 +587,17 @@ fn attribution(principal: &PrincipalRef, appearance: &AppearanceSnapshot) -> DbR
         return Err(refused("the operator must act directly".into()));
     }
     let verification = &appearance.evidence().verification;
-    if verification.method() != VerificationMethod::DeviceOwnerAuthentication
+    if !admits.contains(&verification.method())
         || verification.status() != VerificationStatus::Verified
     {
         return Err(refused(
-            "enrollment and removal need a fresh device-owner verification".into(),
+            "enrollment and removal need a fresh local user verification".into(),
         ));
     }
     Ok(())
 }
 
-fn to_json<T: Serialize>(value: &T) -> DbResult<String> {
+pub(super) fn to_json<T: Serialize>(value: &T) -> DbResult<String> {
     serde_json::to_string(value).map_err(|e| DbError::internal(e.to_string()))
 }
 
@@ -550,21 +607,38 @@ fn to_json<T: Serialize>(value: &T) -> DbResult<String> {
 pub enum SecurityKeyAct {
     Enrolled,
     Revoked,
+    /// A first Mac key enrolled on a device-owner check alone, with no
+    /// security key to vouch for it; announced to the operator.
+    MacKeyEnrolledUnvouched,
+    ForcedRemovalRequested,
+    ForcedRemovalCancelled,
+    ForcedRemovalCompleted,
 }
 
 impl SecurityKeyAct {
-    fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Enrolled => "enrolled",
             Self::Revoked => "revoked",
+            Self::MacKeyEnrolledUnvouched => "mac_key_enrolled_unvouched",
+            Self::ForcedRemovalRequested => "forced_removal_requested",
+            Self::ForcedRemovalCancelled => "forced_removal_cancelled",
+            Self::ForcedRemovalCompleted => "forced_removal_completed",
         }
     }
 
     fn parse(text: &str) -> DbResult<Self> {
-        [Self::Enrolled, Self::Revoked]
-            .into_iter()
-            .find(|act| act.as_str() == text)
-            .ok_or_else(|| DbError::internal(format!("unknown security key act {text}")))
+        [
+            Self::Enrolled,
+            Self::Revoked,
+            Self::MacKeyEnrolledUnvouched,
+            Self::ForcedRemovalRequested,
+            Self::ForcedRemovalCancelled,
+            Self::ForcedRemovalCompleted,
+        ]
+        .into_iter()
+        .find(|act| act.as_str() == text)
+        .ok_or_else(|| DbError::internal(format!("unknown security key act {text}")))
     }
 }
 
@@ -583,9 +657,9 @@ pub struct SecurityKeyEvent {
     pub at_ms: i64,
 }
 
-const EVENT_COLUMNS: &str = "e.id,e.key_id,e.act,e.at_ms";
+pub(super) const EVENT_COLUMNS: &str = "e.id,e.key_id,e.act,e.at_ms";
 
-fn event(row: &Row) -> DbResult<SecurityKeyEvent> {
+pub(super) fn event(row: &Row) -> DbResult<SecurityKeyEvent> {
     Ok(SecurityKeyEvent {
         id: row.text(0)?,
         key_id: SecurityKeyId::parse(&row.text(1)?)
@@ -596,7 +670,7 @@ fn event(row: &Row) -> DbResult<SecurityKeyEvent> {
 }
 
 /// Journal an act and return the entry exactly as stored.
-async fn journal_conn(
+pub(super) async fn journal_conn(
     conn: &TrackedConnection,
     id: &SecurityKeyId,
     act: SecurityKeyAct,
@@ -662,7 +736,7 @@ async fn state_conn(
     let row = first(
         conn,
         "SELECT state,sign_count FROM security_keys \
-         WHERE id=?1 AND installation_id=?2 AND credential_scope=?3",
+         WHERE kind='fido2' AND id=?1 AND installation_id=?2 AND credential_scope=?3",
         scoped(scope, vec![Value::Text(id.0.clone())]),
         |row| Ok((row.text(0)?, row.i64(1)?)),
     )
@@ -864,30 +938,36 @@ pub async fn advance_counter_conn(
     })
 }
 
-/// What key management reads, in one snapshot: every key in the scope, oldest
-/// first with revoked tombstones included, and the scope's newest
-/// [`JOURNAL_READ_BOUND`] journal entries, newest first.
+/// What key management reads, in one snapshot: every FIDO2 key and every Mac
+/// key in the scope, oldest first with revoked tombstones included, and the
+/// scope's newest [`JOURNAL_READ_BOUND`] journal entries, newest first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SecurityKeyRegistry {
     pub keys: Vec<SecurityKeySummary>,
+    pub mac_keys: Vec<super::mac_keys::MacKeySummary>,
     pub journal: Vec<SecurityKeyEvent>,
 }
 
+/// Settles a forced removal that has come due first, so the listing never
+/// shows a key the runner's clock has already removed.
 pub async fn registry(db: &LocalDb, scope: &SecurityKeyScope) -> DbResult<SecurityKeyRegistry> {
     let scope = scope.clone();
-    db.read(move |conn| {
+    db.write(move |conn| {
         let scope = scope.clone();
         Box::pin(async move {
+            super::mac_keys::settle_due_conn(conn, &scope, super::mac_keys::now_ms()).await?;
             let keys = all(
                 conn,
                 &format!(
                     "SELECT {SUMMARY_COLUMNS} FROM security_keys \
-                     WHERE installation_id=?1 AND credential_scope=?2 ORDER BY created_at_ms, id"
+                     WHERE kind='fido2' AND installation_id=?1 AND credential_scope=?2 \
+                     ORDER BY created_at_ms, id"
                 ),
                 scoped(&scope, Vec::new()),
                 summary,
             )
             .await?;
+            let mac_keys = super::mac_keys::summaries_conn(conn, &scope).await?;
             // The journal has no scope of its own: an entry belongs to the
             // scope of the key it names.
             let journal = all(
@@ -905,7 +985,11 @@ pub async fn registry(db: &LocalDb, scope: &SecurityKeyScope) -> DbResult<Securi
                 event,
             )
             .await?;
-            Ok(SecurityKeyRegistry { keys, journal })
+            Ok(SecurityKeyRegistry {
+                keys,
+                mac_keys,
+                journal,
+            })
         })
     })
     .await
@@ -921,7 +1005,7 @@ pub async fn summary_conn(
         conn,
         &format!(
             "SELECT {SUMMARY_COLUMNS} FROM security_keys \
-             WHERE id=?1 AND installation_id=?2 AND credential_scope=?3"
+             WHERE kind='fido2' AND id=?1 AND installation_id=?2 AND credential_scope=?3"
         ),
         scoped(scope, vec![Value::Text(id.0.clone())]),
         summary,
@@ -929,7 +1013,8 @@ pub async fn summary_conn(
     .await
 }
 
-/// The scope's active keys: the allow-list a ceremony offers.
+/// The scope's active FIDO2 keys: the allow-list a ceremony offers. Mac keys
+/// are never on it.
 pub async fn active_keys(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -950,7 +1035,7 @@ pub async fn active_keys_conn(
         conn,
         &format!(
             "SELECT {PROTECTED_COLUMNS} FROM security_keys \
-             WHERE state='active' AND installation_id=?1 AND credential_scope=?2 \
+             WHERE kind='fido2' AND state='active' AND installation_id=?1 AND credential_scope=?2 \
              ORDER BY created_at_ms, id"
         ),
         scoped(scope, Vec::new()),
@@ -983,7 +1068,7 @@ pub async fn protected_by_credential_conn(
         conn,
         &format!(
             "SELECT {PROTECTED_COLUMNS} FROM security_keys \
-             WHERE credential_id=?1 AND installation_id=?2 AND credential_scope=?3"
+             WHERE kind='fido2' AND credential_id=?1 AND installation_id=?2 AND credential_scope=?3"
         ),
         scoped(scope, vec![Value::Blob(credential_id.to_vec())]),
         protected,
@@ -1001,7 +1086,7 @@ pub async fn protected_conn(
         conn,
         &format!(
             "SELECT {PROTECTED_COLUMNS} FROM security_keys \
-             WHERE id=?1 AND installation_id=?2 AND credential_scope=?3"
+             WHERE kind='fido2' AND id=?1 AND installation_id=?2 AND credential_scope=?3"
         ),
         scoped(scope, vec![Value::Text(id.0.clone())]),
         protected,
@@ -1301,6 +1386,7 @@ mod tests {
             registry(&db, &other).await.unwrap(),
             SecurityKeyRegistry {
                 keys: Vec::new(),
+                mac_keys: Vec::new(),
                 journal: Vec::new()
             }
         );
@@ -1396,10 +1482,10 @@ mod tests {
                 for n in 0..JOURNAL_READ_BOUND {
                     let key = format!("{ID_PREFIX}{n:032x}");
                     conn.execute(
-                        "INSERT INTO security_keys (id,installation_id,credential_scope,label,\
+                        "INSERT INTO security_keys (id,kind,installation_id,credential_scope,label,\
                          credential_id,public_key_cose,algorithm,rp_id,sign_count,\
                          attestation_format,aaguid,state,created_at_ms,activated_at_ms) \
-                         VALUES (?1,'install-1','desktop_operator_credential','Bulk',?2,\
+                         VALUES (?1,'fido2','install-1','desktop_operator_credential','Bulk',?2,\
                          ?3,'ed25519','cairn',0,'none',?4,'active',10,10)",
                         vec![
                             Value::Text(key.clone()),

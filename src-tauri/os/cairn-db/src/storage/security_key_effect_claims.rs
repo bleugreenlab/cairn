@@ -77,7 +77,8 @@ fn act_of(context: &CeremonyContext) -> Option<&'static str> {
         CeremonyContext::OperatorAct { .. }
         | CeremonyContext::OperatorRequest(_)
         | CeremonyContext::EnrollmentRegistration { .. }
-        | CeremonyContext::EnrollmentPossession { .. } => None,
+        | CeremonyContext::EnrollmentPossession { .. }
+        | CeremonyContext::MacKeyEnrollment { .. } => None,
     }
 }
 
@@ -132,8 +133,8 @@ pub async fn claim(
             conn.execute(
                 "INSERT INTO security_key_effect_claims(ceremony_id,act,key_id,algorithm,protocol,\
                  user_verified,sign_count,coverage_json,client_data_hash,authenticator_data,\
-                 signature,claimed_at_ms,outcome,settled_at_ms) \
-                 VALUES(?1,?2,?3,?4,'ctap2',?5,?6,?7,?8,?9,?10,?11,'claimed',NULL)",
+                 signature,claimed_at_ms,outcome,settled_at_ms,pq_signature) \
+                 VALUES(?1,?2,?3,?4,?12,?5,?6,?7,?8,?9,?10,?11,'claimed',NULL,?13)",
                 vec![
                     Value::Text(proof.ceremony_id.as_str().to_string()),
                     Value::Text(act.to_string()),
@@ -146,6 +147,8 @@ pub async fn claim(
                     Value::Blob(proof.authenticator_data.clone()),
                     Value::Blob(proof.signature.clone()),
                     Value::Integer(now_ms),
+                    Value::Text(proof.algorithm.protocol().to_string()),
+                    proof.pq_signature.clone().map_or(Value::Null, Value::Blob),
                 ],
             )
             .await?;

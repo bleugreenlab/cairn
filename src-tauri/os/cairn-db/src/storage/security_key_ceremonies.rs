@@ -84,11 +84,13 @@ pub enum CeremonyPurpose {
     EnrollmentPossession,
     SecretSlotSupply,
     SecretStore,
+    MacKeyEnrollment,
 }
 
 impl CeremonyPurpose {
     fn as_str(self) -> &'static str {
         match self {
+            Self::MacKeyEnrollment => "mac_key_enrollment",
             Self::OperatorAct => "operator_act",
             Self::OperatorRequest => "operator_request",
             Self::EnrollmentRegistration => "enrollment_registration",
@@ -189,11 +191,20 @@ pub enum CeremonyContext {
     },
     SecretSlotSupply(SlotSupplyCeremony),
     SecretStore(SecretStoreAct),
+    /// A Mac key about to be created, and the verification that admitted its
+    /// enrollment: a security key's (`vouched`) or the device-owner check.
+    MacKeyEnrollment {
+        label: String,
+        vouched: bool,
+        principal: PrincipalRef,
+        appearance: AppearanceSnapshot,
+    },
 }
 
 impl CeremonyContext {
     pub fn purpose(&self) -> CeremonyPurpose {
         match self {
+            Self::MacKeyEnrollment { .. } => CeremonyPurpose::MacKeyEnrollment,
             Self::OperatorAct { .. } => CeremonyPurpose::OperatorAct,
             Self::OperatorRequest(_) => CeremonyPurpose::OperatorRequest,
             Self::EnrollmentRegistration { .. } => CeremonyPurpose::EnrollmentRegistration,
@@ -264,12 +275,39 @@ impl Burn {
     }
 }
 
+/// Which kind of key must answer a ceremony. A Mac key ceremony is bound to
+/// the one key it was issued for (for an enrollment, the id minted for the key
+/// about to be created), so a FIDO2 assertion never settles it, nor a Mac
+/// signature a FIDO2 ceremony.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CeremonySigner {
+    SecurityKey,
+    MacKey(SecurityKeyId),
+}
+
+impl CeremonySigner {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::SecurityKey => "security_key",
+            Self::MacKey(_) => "mac_key",
+        }
+    }
+
+    fn key_id(&self) -> Option<&SecurityKeyId> {
+        match self {
+            Self::SecurityKey => None,
+            Self::MacKey(id) => Some(id),
+        }
+    }
+}
+
 /// A ceremony to issue. The caller mints the id first, because the hash the
 /// key signs is computed over it.
 #[derive(Debug, Clone)]
 pub struct NewCeremony {
     pub id: CeremonyId,
     pub scope: SecurityKeyScope,
+    pub signer: CeremonySigner,
     pub context: CeremonyContext,
     pub client_data_hash: [u8; 32],
     pub created_at_ms: i64,
@@ -282,6 +320,7 @@ pub struct NewCeremony {
 pub struct Ceremony {
     pub id: CeremonyId,
     pub scope: SecurityKeyScope,
+    pub signer: CeremonySigner,
     pub context: CeremonyContext,
     pub client_data_hash: [u8; 32],
     pub state: CeremonyState,
@@ -291,7 +330,7 @@ pub struct Ceremony {
 }
 
 const COLUMNS: &str = "id,installation_id,credential_scope,purpose,client_data_hash,\
-     context_json,state,created_at_ms,expires_at_ms,settled_at_ms";
+     context_json,state,created_at_ms,expires_at_ms,settled_at_ms,signer,key_id";
 
 fn ceremony(row: &Row) -> DbResult<Ceremony> {
     let id = row.text(0)?;
@@ -300,10 +339,20 @@ fn ceremony(row: &Row) -> DbResult<Ceremony> {
     if context.purpose().as_str() != row.text(3)? {
         return Err(refused("a ceremony's context disagrees with its purpose"));
     }
+    let signer = match (row.text(10)?.as_str(), row.opt_text(11)?) {
+        ("security_key", None) => CeremonySigner::SecurityKey,
+        ("mac_key", Some(key)) => CeremonySigner::MacKey(
+            SecurityKeyId::parse(&key)
+                .filter(SecurityKeyId::is_mac_key)
+                .ok_or_else(|| refused("unreadable ceremony key"))?,
+        ),
+        _ => return Err(refused("unreadable ceremony signer")),
+    };
     Ok(Ceremony {
         id: CeremonyId::parse(&id).ok_or_else(|| refused("unreadable ceremony id"))?,
         scope: SecurityKeyScope::new(row.text(1)?, row.text(2)?)
             .map_err(|e| refused(e.to_string()))?,
+        signer,
         context,
         client_data_hash: row
             .blob(4)?
@@ -342,6 +391,19 @@ pub async fn prepare_conn(conn: &TrackedConnection, new: &NewCeremony) -> DbResu
     {
         return Err(refused("a ceremony lives at most two minutes"));
     }
+    let mac_enrollment = new.context.purpose() == CeremonyPurpose::MacKeyEnrollment;
+    let fido2_enrollment = matches!(
+        new.context.purpose(),
+        CeremonyPurpose::EnrollmentRegistration | CeremonyPurpose::EnrollmentPossession
+    );
+    if (mac_enrollment && new.signer == CeremonySigner::SecurityKey)
+        || (fido2_enrollment && new.signer != CeremonySigner::SecurityKey)
+        || new.signer.key_id().is_some_and(|id| !id.is_mac_key())
+    {
+        return Err(refused(
+            "a ceremony's signer does not fit what it was issued for",
+        ));
+    }
     let context = serde_json::to_string(&new.context)
         .map_err(|e| refused(format!("ceremony context encoding: {e}")))?;
     conn.execute(
@@ -352,7 +414,7 @@ pub async fn prepare_conn(conn: &TrackedConnection, new: &NewCeremony) -> DbResu
     )
     .await?;
     conn.execute(
-        &format!("INSERT INTO security_key_ceremonies({COLUMNS}) VALUES(?1,?2,?3,?4,?5,?6,'open',?7,?8,NULL)"),
+        &format!("INSERT INTO security_key_ceremonies({COLUMNS}) VALUES(?1,?2,?3,?4,?5,?6,'open',?7,?8,NULL,?9,?10)"),
         vec![
             Value::Text(new.id.0.clone()),
             Value::Text(new.scope.installation_id().to_string()),
@@ -362,6 +424,10 @@ pub async fn prepare_conn(conn: &TrackedConnection, new: &NewCeremony) -> DbResu
             Value::Text(context),
             Value::Integer(new.created_at_ms),
             Value::Integer(new.expires_at_ms),
+            Value::Text(new.signer.as_str().to_string()),
+            new.signer
+                .key_id()
+                .map_or(Value::Null, |id| Value::Text(id.as_str().to_string())),
         ],
     )
     .await?;
@@ -518,12 +584,28 @@ pub(super) async fn consume_for_proof_conn(
             "the security-key proof does not cover the ceremony's issued challenge",
         ));
     }
+    let ProofKeyAlgorithm::Fido2(algorithm) = proof.algorithm else {
+        // A Mac key: the ceremony must have been issued for exactly this key,
+        // which must still be the scope's active Mac key.
+        if ceremony.signer != CeremonySigner::MacKey(proof.key_id.clone()) {
+            return Err(refused("this ceremony was issued for another signer"));
+        }
+        if !super::mac_keys::mark_used_conn(conn, scope, &proof.key_id, now_ms).await? {
+            return Err(refused(
+                "this Mac's key is not enrolled and active on this installation",
+            ));
+        }
+        return Ok(ceremony);
+    };
+    if ceremony.signer != CeremonySigner::SecurityKey {
+        return Err(refused("this ceremony was issued for another signer"));
+    }
     let inactive = || refused("the security key is not enrolled and active on this installation");
     let key = protected_conn(conn, scope, &proof.key_id)
         .await?
         .filter(|key| key.state == SecurityKeyState::Active)
         .ok_or_else(inactive)?;
-    if key.algorithm() != proof.algorithm {
+    if key.algorithm() != algorithm {
         return Err(refused(
             "the assertion algorithm does not match the enrolled key",
         ));
@@ -567,13 +649,39 @@ pub async fn consume_operator_act(
     .await
 }
 
+/// The key algorithm a proof was verified with: a FIDO2 key's, or a Mac key's
+/// P-256 and ML-DSA-65 pair, both required.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProofKeyAlgorithm {
+    Fido2(KeyAlgorithm),
+    P256MlDsa65,
+}
+
+impl From<KeyAlgorithm> for ProofKeyAlgorithm {
+    fn from(algorithm: KeyAlgorithm) -> Self {
+        Self::Fido2(algorithm)
+    }
+}
+
+impl ProofKeyAlgorithm {
+    pub(super) fn protocol(self) -> &'static str {
+        match self {
+            Self::Fido2(_) => "ctap2",
+            Self::P256MlDsa65 => "mac_enclave",
+        }
+    }
+}
+
 /// What the runner checked for one consumed ceremony. Never the raw credential
-/// id: the key is named by its registry reference.
+/// id: the key is named by its registry reference. A Mac key proof has no
+/// authenticator data and no counter, its user verification is macOS
+/// `.userPresence`, `signature` is its DER P-256 half and `pq_signature` its
+/// ML-DSA-65 half.
 #[derive(Clone, PartialEq, Eq)]
 pub struct KeyProof {
     pub ceremony_id: CeremonyId,
     pub key_id: SecurityKeyId,
-    pub algorithm: KeyAlgorithm,
+    pub algorithm: ProofKeyAlgorithm,
     pub user_verified: bool,
     /// The counter the assertion reported; 0 means the key keeps none.
     pub sign_count: u32,
@@ -582,6 +690,7 @@ pub struct KeyProof {
     pub client_data_hash: [u8; 32],
     pub authenticator_data: Vec<u8>,
     pub signature: Vec<u8>,
+    pub pq_signature: Option<Vec<u8>>,
     pub verified_at_ms: i64,
 }
 
@@ -604,16 +713,26 @@ pub struct StoredProof {
     pub authorization_event_id: String,
 }
 
-pub(super) fn algorithm_str(algorithm: KeyAlgorithm) -> &'static str {
+pub(super) fn algorithm_str(algorithm: ProofKeyAlgorithm) -> &'static str {
     match algorithm {
-        KeyAlgorithm::Es256 => "es256",
-        KeyAlgorithm::Ed25519 => "ed25519",
+        ProofKeyAlgorithm::Fido2(KeyAlgorithm::Es256) => "es256",
+        ProofKeyAlgorithm::Fido2(KeyAlgorithm::Ed25519) => "ed25519",
+        ProofKeyAlgorithm::P256MlDsa65 => "p256_mldsa65",
     }
+}
+
+pub(super) fn parse_algorithm(text: &str) -> Option<ProofKeyAlgorithm> {
+    Some(match text {
+        "es256" => ProofKeyAlgorithm::Fido2(KeyAlgorithm::Es256),
+        "ed25519" => ProofKeyAlgorithm::Fido2(KeyAlgorithm::Ed25519),
+        "p256_mldsa65" => ProofKeyAlgorithm::P256MlDsa65,
+        _ => return None,
+    })
 }
 
 const PROOF_COLUMNS: &str = "ceremony_id,key_id,algorithm,user_verified,sign_count,\
      coverage_json,client_data_hash,authenticator_data,signature,verified_at_ms,\
-     attempt_id,authorization_event_id";
+     attempt_id,authorization_event_id,pq_signature";
 
 fn stored_proof(row: &Row) -> DbResult<StoredProof> {
     let unreadable = || refused("unreadable security-key proof");
@@ -621,17 +740,14 @@ fn stored_proof(row: &Row) -> DbResult<StoredProof> {
         proof: KeyProof {
             ceremony_id: CeremonyId::parse(&row.text(0)?).ok_or_else(unreadable)?,
             key_id: SecurityKeyId::parse(&row.text(1)?).ok_or_else(unreadable)?,
-            algorithm: match row.text(2)?.as_str() {
-                "es256" => KeyAlgorithm::Es256,
-                "ed25519" => KeyAlgorithm::Ed25519,
-                _ => return Err(unreadable()),
-            },
+            algorithm: parse_algorithm(&row.text(2)?).ok_or_else(unreadable)?,
             user_verified: row.i64(3)? != 0,
             sign_count: u32::try_from(row.i64(4)?).map_err(|_| unreadable())?,
             coverage: serde_json::from_str(&row.text(5)?).map_err(|_| unreadable())?,
             client_data_hash: row.blob(6)?.try_into().map_err(|_| unreadable())?,
             authenticator_data: row.blob(7)?,
             signature: row.blob(8)?,
+            pq_signature: row.opt_blob(12)?,
             verified_at_ms: row.i64(9)?,
         },
         attempt_id: row.text(10)?,
@@ -649,7 +765,7 @@ pub(super) async fn insert_proof_conn(
     conn.execute(
         &format!(
             "INSERT INTO security_key_proofs({PROOF_COLUMNS},protocol) \
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'ctap2')"
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)"
         ),
         vec![
             Value::Text(proof.ceremony_id.0.clone()),
@@ -667,6 +783,8 @@ pub(super) async fn insert_proof_conn(
             Value::Integer(proof.verified_at_ms),
             Value::Text(attempt_id.to_string()),
             Value::Text(authorization_event_id.to_string()),
+            proof.pq_signature.clone().map_or(Value::Null, Value::Blob),
+            Value::Text(proof.algorithm.protocol().to_string()),
         ],
     )
     .await?;

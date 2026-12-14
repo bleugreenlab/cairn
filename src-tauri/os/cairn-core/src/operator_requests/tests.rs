@@ -5663,6 +5663,34 @@ mod secret_slot_supply {
         )
     }
 
+    /// While this Mac's key is active a fresh device-owner timestamp supplies
+    /// nothing and stores nothing; once the key is removed the same supply
+    /// stores the values.
+    #[tokio::test]
+    async fn a_timestamp_supplies_nothing_while_this_macs_key_is_active() {
+        use super::security_key_acceptance::scope as key_scope;
+        use crate::security::security_key_acts::test_mac_key::TestMacKey;
+        let orch = installed().await;
+        let name = "s3.mac-held";
+        let filed = file_slot(&orch, name, false).await;
+        let (_, owner) = device_owner(chrono::Utc::now().timestamp_millis());
+        let key = TestMacKey::new(5)
+            .enroll(&orch.db.local, &key_scope(&orch), &owner)
+            .await;
+        assert_eq!(
+            supply(&orch, &filed.request, SECRET).await.unwrap_err(),
+            crate::security::local_verification::MAC_KEY_ACTIVE_REFUSAL
+        );
+        assert!(
+            crate::security::broker::slot::stored(&SlotScope::Workspace, name)
+                .unwrap()
+                .is_none()
+        );
+        TestMacKey::revoke(&orch.db.local, &key_scope(&orch), &key).await;
+        let done = supply(&orch, &filed.request, SECRET).await.unwrap();
+        assert_eq!(done.state, RequestState::Done);
+    }
+
     fn stored(name: &str) -> cairn_secret_store::SlotMeta {
         crate::security::broker::slot::stored(&SlotScope::Workspace, name)
             .unwrap()
@@ -5755,8 +5783,9 @@ mod secret_slot_supply {
     #[tokio::test]
     async fn a_key_tap_claims_its_slot_supply_before_writing_and_settles_once() {
         use super::security_key_acceptance::{
-            desktop, enroll, proof_attempts, scope as key_scope, Authenticator,
+            desktop, enroll, fido, proof_attempts, scope as key_scope, Authenticator,
         };
+        use crate::security::security_key_acts::{PresentedProof, Signer};
         use cairn_db::storage::security_key_ceremonies::CeremonyId;
         use cairn_db::storage::security_key_effect_claims::{self as claims, ClaimOutcome};
         use sha2::{Digest, Sha256};
@@ -5790,7 +5819,7 @@ mod secret_slot_supply {
         let keyed = |presented| {
             Some(secret_slot::SupplyKey {
                 scope: scope.clone(),
-                presented,
+                presented: PresentedProof::SecurityKey(presented),
             })
         };
         let (principal, template) = desktop();
@@ -5810,9 +5839,11 @@ mod secret_slot_supply {
             }
         };
 
-        let challenge = secret_slot::prepare_supply_with_key(&orch, &input(None), &scope)
-            .await
-            .unwrap();
+        let challenge =
+            secret_slot::prepare_supply_with_key(&orch, &input(None), &scope, Signer::SecurityKey)
+                .await
+                .map(fido)
+                .unwrap();
         let mut forged = challenge.clone();
         forged.client_data_hash = Sha256::digest(b"").into();
         let refused = secret_slot::supply(
@@ -5839,9 +5870,11 @@ mod secret_slot_supply {
             }))
             .await
             .unwrap();
-        let challenge = secret_slot::prepare_supply_with_key(&orch, &input(None), &scope)
-            .await
-            .unwrap();
+        let challenge =
+            secret_slot::prepare_supply_with_key(&orch, &input(None), &scope, Signer::SecurityKey)
+                .await
+                .map(fido)
+                .unwrap();
         let lost = authenticator.tap(&challenge, 3);
         let failed =
             secret_slot::supply(&orch, input(keyed(lost.clone())), &principal, &template).await;
@@ -5872,9 +5905,11 @@ mod secret_slot_supply {
         let claim = claims::get(&orch.db.local, &scope, &id).await.unwrap();
         assert_eq!(claim.unwrap().outcome, ClaimOutcome::Claimed);
 
-        let challenge = secret_slot::prepare_supply_with_key(&orch, &input(None), &scope)
-            .await
-            .unwrap();
+        let challenge =
+            secret_slot::prepare_supply_with_key(&orch, &input(None), &scope, Signer::SecurityKey)
+                .await
+                .map(fido)
+                .unwrap();
         let presented = authenticator.tap(&challenge, 5);
         let done = accepted(
             secret_slot::supply(
@@ -10009,7 +10044,11 @@ mod security_key_acceptance {
     use super::fenced_command_acceptance::{act, card_document, device_owner, filed_with};
     use super::restart_carry::{machine_back, remeasured, restart};
     use super::*;
-    use crate::security::security_key_acts::DESKTOP_OPERATOR_CREDENTIAL_REF;
+    use crate::security::local_verification::MAC_KEY_ACTIVE_REFUSAL;
+    use crate::security::security_key_acts::test_mac_key::TestMacKey;
+    use crate::security::security_key_acts::{
+        IssuedChallenge, PresentedProof, Signer, DESKTOP_OPERATOR_CREDENTIAL_REF,
+    };
     use cairn_common::identity::SignedCoverage;
     use cairn_common::requests::materiality::FactField;
     use cairn_common::security_key::{
@@ -10185,7 +10224,19 @@ mod security_key_acceptance {
         (get(orch, &card.id).await.unwrap().unwrap(), consumer)
     }
 
-    async fn prepare(orch: &Orchestrator, card: &OperatorRequest) -> Result<ActChallenge, String> {
+    /// The security-key challenge of a prepare that chose the security key.
+    pub(super) fn fido(issued: IssuedChallenge) -> ActChallenge {
+        match issued {
+            IssuedChallenge::SecurityKey(challenge) => challenge,
+            IssuedChallenge::MacKey(_) => panic!("a security-key prepare issued a Mac challenge"),
+        }
+    }
+
+    async fn prepare_with(
+        orch: &Orchestrator,
+        card: &OperatorRequest,
+        signer: Signer,
+    ) -> Result<IssuedChallenge, String> {
         let (principal, template) = desktop();
         match prepare_request_key_verification(
             orch,
@@ -10194,6 +10245,7 @@ mod security_key_acceptance {
             card.facts.as_ref().unwrap().version,
             &principal,
             &template,
+            signer,
         )
         .await?
         {
@@ -10202,10 +10254,16 @@ mod security_key_acceptance {
         }
     }
 
-    async fn submit(
+    async fn prepare(orch: &Orchestrator, card: &OperatorRequest) -> Result<ActChallenge, String> {
+        prepare_with(orch, card, Signer::SecurityKey)
+            .await
+            .map(fido)
+    }
+
+    async fn submit_proof(
         orch: &Orchestrator,
         card: &OperatorRequest,
-        presented: &ActAssertion,
+        presented: &PresentedProof,
     ) -> Result<AcceptOutcome, String> {
         let (principal, template) = desktop();
         accept_request_key_verification(
@@ -10218,6 +10276,74 @@ mod security_key_acceptance {
             presented,
         )
         .await
+    }
+
+    async fn submit(
+        orch: &Orchestrator,
+        card: &OperatorRequest,
+        presented: &ActAssertion,
+    ) -> Result<AcceptOutcome, String> {
+        submit_proof(orch, card, &PresentedProof::SecurityKey(presented.clone())).await
+    }
+
+    /// While this Mac's key is active a fresh device-owner timestamp accepts
+    /// nothing; once the key is removed the same press accepts.
+    #[tokio::test]
+    async fn a_timestamp_accepts_nothing_while_this_macs_key_is_active() {
+        let orch = fixture().await;
+        let (card, _consumer) = filed_card(&orch).await;
+        let now = chrono::Utc::now().timestamp_millis();
+        let (principal, owner) = device_owner(now);
+        let key = TestMacKey::new(2)
+            .enroll(&orch.db.local, &scope(&orch), &owner)
+            .await;
+        let version = card.facts.as_ref().unwrap().version;
+        let refused = accept(&orch, &card.id, card.revision, version, &principal, &owner).await;
+        assert_eq!(refused.unwrap_err(), MAC_KEY_ACTIVE_REFUSAL);
+        assert!(proof_attempts(&orch).await.is_empty());
+        TestMacKey::revoke(&orch.db.local, &scope(&orch), &key).await;
+        let (principal, owner) = device_owner(chrono::Utc::now().timestamp_millis());
+        let accepted =
+            accepted(accept(&orch, &card.id, card.revision, version, &principal, &owner).await)
+                .unwrap();
+        assert_eq!(accepted.state, RequestState::Accepted);
+    }
+
+    /// This Mac's key accepts the card it signed through the same ceremony
+    /// and settlement as a security key: the record is the Mac key method,
+    /// its proof is stored beside the acceptance, and a replay accepts nothing.
+    #[tokio::test]
+    async fn this_macs_key_accepts_its_card_once() {
+        let orch = fixture().await;
+        let (card, _consumer) = filed_card(&orch).await;
+        let (_, owner) = device_owner(chrono::Utc::now().timestamp_millis());
+        let mac = TestMacKey::new(4);
+        mac.enroll(&orch.db.local, &scope(&orch), &owner).await;
+        let IssuedChallenge::MacKey(challenge) =
+            prepare_with(&orch, &card, Signer::MacKey).await.unwrap()
+        else {
+            panic!("a Mac key prepare issues a Mac key challenge");
+        };
+        let presented = PresentedProof::MacKey(mac.answer(&challenge));
+        let accepted = accepted(submit_proof(&orch, &card, &presented).await).unwrap();
+        assert_eq!(accepted.state, RequestState::Accepted);
+        let attempts = proof_attempts(&orch).await;
+        assert_eq!(attempts.len(), 1);
+        let attempt = store::get_attempt(&orch.db.local, &attempts[0])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            attempt
+                .acceptance
+                .appearance
+                .evidence()
+                .verification
+                .method(),
+            VerificationMethod::MacSecureEnclaveUserPresence
+        );
+        assert!(submit_proof(&orch, &card, &presented).await.is_err());
+        assert_eq!(proof_attempts(&orch).await.len(), 1);
     }
 
     async fn ceremony(orch: &Orchestrator, challenge: &ActChallenge) -> CeremonyState {
@@ -10599,6 +10725,7 @@ mod keyed_secret_store_acts {
     use crate::security::secret_store_escrow::{
         self as escrow, KeyApproval, KeyedAct, RestoreRequest,
     };
+    use crate::security::security_key_acts::{PresentedProof, Signer};
     use cairn_common::security_key::{ActAssertion, ActChallenge};
     use cairn_db::storage::secret_store_events;
     use cairn_db::storage::security_key_ceremonies::CeremonyId;
@@ -10660,14 +10787,18 @@ mod keyed_secret_store_acts {
                 let act = KeyedAct::IssueRecoveryCode {
                     replacing_code_id: None,
                 };
-                escrow::prepare_with_key(orch, &scope, act).await
+                escrow::prepare_with_key(orch, &scope, Signer::SecurityKey, act).await
             }
-            Act::Reset => escrow::prepare_with_key(orch, &scope, KeyedAct::Reset).await,
+            Act::Reset => {
+                escrow::prepare_with_key(orch, &scope, Signer::SecurityKey, KeyedAct::Reset).await
+            }
             Act::Restore { backup, code } => {
                 let request = restore_request(backup, code);
-                escrow::prepare_with_key(orch, &scope, KeyedAct::Restore(&request)).await
+                let act = KeyedAct::Restore(&request);
+                escrow::prepare_with_key(orch, &scope, Signer::SecurityKey, act).await
             }
         }
+        .map(super::security_key_acceptance::fido)
         .unwrap()
     }
 
@@ -10679,9 +10810,10 @@ mod keyed_secret_store_acts {
     ) -> Result<(), String> {
         let scope = key_scope(orch);
         let (_, template) = desktop();
+        let presented = PresentedProof::SecurityKey(presented.clone());
         let key = KeyApproval {
             scope: &scope,
-            presented,
+            presented: &presented,
             template: &template,
         };
         let store = store.clone();

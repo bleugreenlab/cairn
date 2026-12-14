@@ -1754,8 +1754,14 @@ pub async fn accept_request(db: &LocalDb, a: &RequestAcceptance) -> DbResult<Req
     .await
 }
 
+/// Whether a key's verification (a USB security key's or this Mac's key)
+/// stands behind `appearance`.
 fn key_verified(appearance: &AppearanceSnapshot) -> bool {
-    appearance.evidence().verification.method() == VerificationMethod::Fido2SecurityKeyUserPresence
+    matches!(
+        appearance.evidence().verification.method(),
+        VerificationMethod::Fido2SecurityKeyUserPresence
+            | VerificationMethod::MacSecureEnclaveUserPresence
+    )
 }
 
 /// A security-key appearance is evidence only beside the proof its ceremony
@@ -1773,14 +1779,25 @@ fn refuse_unsettled_key_verification(appearance: &AppearanceSnapshot) -> DbResul
 /// same ceremony, key, algorithm and signed projection, proven undelegated over
 /// the authenticated desktop.
 fn key_proof_matches(appearance: &AppearanceSnapshot, proof: &KeyProof) -> bool {
+    use super::security_key_ceremonies::ProofKeyAlgorithm;
     use cairn_common::security_key::KeyAlgorithm;
     let evidence = appearance.evidence();
     let verification = &evidence.verification;
-    let algorithm = match proof.algorithm {
-        KeyAlgorithm::Es256 => ProofAlgorithm::P256EcdsaSha256,
-        KeyAlgorithm::Ed25519 => ProofAlgorithm::Ed25519,
+    let (algorithm, method) = match proof.algorithm {
+        ProofKeyAlgorithm::Fido2(KeyAlgorithm::Es256) => (
+            ProofAlgorithm::P256EcdsaSha256,
+            VerificationMethod::Fido2SecurityKeyUserPresence,
+        ),
+        ProofKeyAlgorithm::Fido2(KeyAlgorithm::Ed25519) => (
+            ProofAlgorithm::Ed25519,
+            VerificationMethod::Fido2SecurityKeyUserPresence,
+        ),
+        ProofKeyAlgorithm::P256MlDsa65 => (
+            ProofAlgorithm::MlDsa65P256,
+            VerificationMethod::MacSecureEnclaveUserPresence,
+        ),
     };
-    key_verified(appearance)
+    verification.method() == method
         && verification.status() == VerificationStatus::Verified
         && evidence.transport == AppearanceTransport::AuthenticatedDesktop
         && appearance.delegation().is_empty()
@@ -7334,6 +7351,7 @@ mod tests {
                 &NewCeremony {
                     id: id.clone(),
                     scope: scope(),
+                    signer: ceremonies::CeremonySigner::SecurityKey,
                     context: CeremonyContext::OperatorRequest(RequestCeremony {
                         workspace_id: a.workspace_id.clone(),
                         cohort_id: a.cohort_id.clone(),
@@ -7379,13 +7397,14 @@ mod tests {
             let proof = KeyProof {
                 ceremony_id: ceremony.clone(),
                 key_id: key.clone(),
-                algorithm: KeyAlgorithm::Ed25519,
+                algorithm: KeyAlgorithm::Ed25519.into(),
                 user_verified: false,
                 sign_count: counter,
                 coverage: PROJECTION,
                 client_data_hash: hash,
                 authenticator_data: vec![0; 37],
                 signature: vec![1; 64],
+                pq_signature: None,
                 verified_at_ms: now_ms(),
             };
             (

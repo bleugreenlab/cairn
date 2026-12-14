@@ -33,15 +33,36 @@ impl FloorRule {
     }
 }
 
+/// Which local verifications a command's floor admits. Whether a device-owner
+/// timestamp is admissible at all in a scope is decided separately by the
+/// runner's device-owner choke point: never while a Mac key is active, except
+/// its two named carve-outs.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Evidence {
     Any,
-    DeviceOwnerOnly,
+    /// The Mac itself: a device-owner check, or this Mac's enrolled key. A
+    /// security key never vouches for another key's management.
+    DeviceOwner,
+    /// A runner-verified signature, by this Mac's key or an enrolled security
+    /// key; never a timestamp.
+    Signature,
 }
 
 impl Evidence {
     pub fn admits(self, method: VerificationMethod) -> bool {
-        self == Self::Any || method == VerificationMethod::DeviceOwnerAuthentication
+        match self {
+            Self::Any => true,
+            Self::DeviceOwner => matches!(
+                method,
+                VerificationMethod::DeviceOwnerAuthentication
+                    | VerificationMethod::MacSecureEnclaveUserPresence
+            ),
+            Self::Signature => matches!(
+                method,
+                VerificationMethod::MacSecureEnclaveUserPresence
+                    | VerificationMethod::Fido2SecurityKeyUserPresence
+            ),
+        }
     }
 }
 
@@ -82,8 +103,44 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
     fixed(
         "security_keys_revoke",
         LocalUserVerification,
-        Evidence::DeviceOwnerOnly,
+        Evidence::DeviceOwner,
         "Changes which keys can verify future acts",
+    ),
+    fixed(
+        "mac_key_status",
+        OperatorCredential,
+        Evidence::Any,
+        "Reads this Mac's key state without changing it",
+    ),
+    fixed(
+        "mac_key_prepare_enrollment",
+        LocalUserVerification,
+        Evidence::Any,
+        "Enrolling a key creates lasting authority: a security key vouches when one is active, otherwise the first-key carve-out admits a device-owner check and announces it",
+    ),
+    fixed(
+        "mac_key_finish_enrollment",
+        OperatorCredential,
+        Evidence::Any,
+        "Consumes only the single-use ceremony a verified prepare issued, with the new key's possession signatures",
+    ),
+    fixed(
+        "mac_key_remove",
+        LocalUserVerification,
+        Evidence::Signature,
+        "Removes the key at once, so it needs a runner-verifiable signature",
+    ),
+    fixed(
+        "mac_key_request_forced_removal",
+        LocalUserVerification,
+        Evidence::DeviceOwner,
+        "The lost-key recovery path: a device-owner check under its carve-out, effective only after 72 hours",
+    ),
+    fixed(
+        "mac_key_cancel_forced_removal",
+        LocalUserVerification,
+        Evidence::Signature,
+        "Cancelling a forced removal must not be forgeable",
     ),
     OperatorFloor {
         command: "accept_operator_request",
@@ -780,9 +837,9 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
     ),
     fixed(
         "security_keys_prepare_enrollment",
-        OperatorCredential,
-        Evidence::Any,
-        "Begins the native key enrollment ceremony",
+        LocalUserVerification,
+        Evidence::DeviceOwner,
+        "Enrolling a key creates lasting authority: this Mac's own verification, its enrolled key once one is active",
     ),
     fixed(
         "security_keys_stage_registration",
@@ -852,6 +909,11 @@ pub fn local_verification_refusal(command: &str) -> String {
         "set_conversation_agent_text" => "Changing who can send agent text",
         "supply_secret_slot" => "Supplying a secret",
         "security_keys_revoke" => "Removing a security key",
+        "security_keys_prepare_enrollment" => "Enrolling a security key",
+        "mac_key_prepare_enrollment" => "Enrolling this Mac's key",
+        "mac_key_remove" => "Removing this Mac's key",
+        "mac_key_request_forced_removal" => "Requesting removal of this Mac's key",
+        "mac_key_cancel_forced_removal" => "Cancelling the removal of this Mac's key",
         "secret_store_issue_recovery_code" | "secret_store_issue_recovery_code_key_prepare" => {
             "Issuing a secret-store recovery code"
         }
@@ -859,12 +921,11 @@ pub fn local_verification_refusal(command: &str) -> String {
         "secret_store_restore" | "secret_store_restore_key_prepare" => "Restoring the secret store",
         other => other,
     };
-    let methods =
-        if declaration(command).is_some_and(|entry| entry.evidence == Evidence::DeviceOwnerOnly) {
-            "Touch ID or the Mac password"
-        } else {
-            "Touch ID, the Mac password, or an enrolled security key"
-        };
+    let methods = match declaration(command).map(|entry| entry.evidence) {
+        Some(Evidence::DeviceOwner) => "Touch ID or the Mac password",
+        Some(Evidence::Signature) => "this Mac's enrolled key or an enrolled security key",
+        _ => "Touch ID, the Mac password, or an enrolled security key",
+    };
     let mut refusal = format!(
         "{act} requires local user verification on top of the operator credential: use {methods} in the macOS desktop. Signing in as an owner or admin supplies an operator credential, not local verification."
     );
@@ -999,7 +1060,30 @@ mod tests {
 
     #[test]
     fn a_security_key_cannot_vouch_for_another_key() {
-        assert!(!Evidence::DeviceOwnerOnly.admits(VerificationMethod::Fido2SecurityKeyUserPresence));
-        assert!(Evidence::DeviceOwnerOnly.admits(VerificationMethod::DeviceOwnerAuthentication));
+        assert!(!Evidence::DeviceOwner.admits(VerificationMethod::Fido2SecurityKeyUserPresence));
+        assert!(Evidence::DeviceOwner.admits(VerificationMethod::DeviceOwnerAuthentication));
+        assert!(Evidence::DeviceOwner.admits(VerificationMethod::MacSecureEnclaveUserPresence));
+    }
+
+    /// Removing or keeping a Mac key needs a signature, never a timestamp.
+    #[test]
+    fn signature_evidence_admits_no_timestamp() {
+        for (command, evidence) in [
+            ("mac_key_remove", Evidence::Signature),
+            ("mac_key_cancel_forced_removal", Evidence::Signature),
+            ("mac_key_request_forced_removal", Evidence::DeviceOwner),
+        ] {
+            assert!(
+                declaration(command).unwrap().evidence == evidence,
+                "{command}"
+            );
+        }
+        assert!(!Evidence::Signature.admits(VerificationMethod::DeviceOwnerAuthentication));
+        assert!(Evidence::Signature.admits(VerificationMethod::MacSecureEnclaveUserPresence));
+        assert!(Evidence::Signature.admits(VerificationMethod::Fido2SecurityKeyUserPresence));
+        assert_eq!(
+            floor_for("mac_key_status", &json!({})),
+            Some(OperatorCredential)
+        );
     }
 }

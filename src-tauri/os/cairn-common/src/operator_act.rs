@@ -21,6 +21,16 @@ pub enum OperatorActType {
     FenceWidenAgent,
     #[serde(rename = "fence.accept_command")]
     FenceAcceptCommand,
+    #[serde(rename = "mac_key.enroll")]
+    MacKeyEnroll,
+    #[serde(rename = "mac_key.remove")]
+    MacKeyRemove,
+    #[serde(rename = "mac_key.forced_removal_cancel")]
+    MacKeyForcedRemovalCancel,
+    #[serde(rename = "security_key.enroll")]
+    SecurityKeyEnroll,
+    #[serde(rename = "security_key.revoke")]
+    SecurityKeyRevoke,
 }
 
 impl OperatorActType {
@@ -32,6 +42,11 @@ impl OperatorActType {
             Self::ConversationAgentTextSet => "conversation.agent_text.set",
             Self::FenceWidenAgent => "fence.widen_agent",
             Self::FenceAcceptCommand => "fence.accept_command",
+            Self::MacKeyEnroll => "mac_key.enroll",
+            Self::MacKeyRemove => "mac_key.remove",
+            Self::MacKeyForcedRemovalCancel => "mac_key.forced_removal_cancel",
+            Self::SecurityKeyEnroll => "security_key.enroll",
+            Self::SecurityKeyRevoke => "security_key.revoke",
         }
     }
 }
@@ -66,6 +81,29 @@ pub enum OperatorAct<'a> {
     FenceAcceptCommand {
         project_id: &'a str,
         command: &'a str,
+    },
+    /// Enrolling this Mac's key, signed by an enrolled security key.
+    MacKeyEnroll {
+        key_label: &'a str,
+    },
+    /// Removing this Mac's key now; `key_id` is its bare `mk_` record id.
+    MacKeyRemove {
+        key_id: &'a str,
+        key_label: &'a str,
+    },
+    MacKeyForcedRemovalCancel {
+        key_id: &'a str,
+        key_label: &'a str,
+    },
+    /// Enrolling a security key, signed by this Mac's key.
+    SecurityKeyEnroll {
+        key_label: &'a str,
+    },
+    /// Removing a security key, signed by this Mac's key; `key_id` is its
+    /// registry reference.
+    SecurityKeyRevoke {
+        key_id: &'a str,
+        key_label: &'a str,
     },
 }
 
@@ -147,6 +185,24 @@ impl<'a> OperatorAct<'a> {
             } => (
                 FenceAcceptCommand,
                 vec![("project_id", Text(project_id)), ("command", Text(command))],
+            ),
+            Self::MacKeyEnroll { key_label } => {
+                (MacKeyEnroll, vec![("key_label", Text(key_label))])
+            }
+            Self::MacKeyRemove { key_id, key_label } => (
+                MacKeyRemove,
+                vec![("key_id", Text(key_id)), ("key_label", Text(key_label))],
+            ),
+            Self::MacKeyForcedRemovalCancel { key_id, key_label } => (
+                MacKeyForcedRemovalCancel,
+                vec![("key_id", Text(key_id)), ("key_label", Text(key_label))],
+            ),
+            Self::SecurityKeyEnroll { key_label } => {
+                (SecurityKeyEnroll, vec![("key_label", Text(key_label))])
+            }
+            Self::SecurityKeyRevoke { key_id, key_label } => (
+                SecurityKeyRevoke,
+                vec![("key_id", Text(key_id)), ("key_label", Text(key_label))],
             ),
         }
     }
@@ -355,6 +411,44 @@ mod tests {
         )
         .unwrap();
         assert_vector(encoded);
+        let mac = "mk_00000000000000000000000000000001";
+        for (act, summary) in [
+            (
+                OperatorAct::MacKeyEnroll {
+                    key_label: "This Mac",
+                },
+                "Enroll this Mac's key \"This Mac\"",
+            ),
+            (
+                OperatorAct::MacKeyRemove {
+                    key_id: mac,
+                    key_label: "This Mac",
+                },
+                "Remove this Mac's key \"This Mac\"",
+            ),
+            (
+                OperatorAct::MacKeyForcedRemovalCancel {
+                    key_id: mac,
+                    key_label: "This Mac",
+                },
+                "Cancel the forced removal of this Mac's key \"This Mac\"",
+            ),
+            (
+                OperatorAct::SecurityKeyEnroll {
+                    key_label: "YubiKey",
+                },
+                "Enroll security key \"YubiKey\"",
+            ),
+            (
+                OperatorAct::SecurityKeyRevoke {
+                    key_id: "security-key:sk_00000000000000000000000000000002",
+                    key_label: "YubiKey",
+                },
+                "Remove security key \"YubiKey\"",
+            ),
+        ] {
+            assert_vector(fixture(&act, summary).unwrap());
+        }
         assert!(vectors.next().is_none(), "extra published vector");
     }
 

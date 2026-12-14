@@ -2988,6 +2988,12 @@ impl Orchestrator {
         if let Err(error) = crate::operator_requests::secret_slot::install(self) {
             tracing::error!(%error, "secret_slot component registration failed");
         }
+        {
+            let orch = self.clone();
+            cairn_common::task::spawn(async move {
+                crate::security::mac_key_notices::refresh(&orch).await;
+            });
+        }
         if let Err(error) = crate::operator_requests::upstream_contribution::install(self) {
             tracing::error!(%error, "upstream_contribution consumer registration failed");
         }

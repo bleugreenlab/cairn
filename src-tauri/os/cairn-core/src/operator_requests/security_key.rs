@@ -1,4 +1,5 @@
-//! Accepting an operator request on a security-key tap.
+//! Accepting an operator request on a key signature: an enrolled security
+//! key's tap, or this Mac's enrolled key (`security_key_acts::Signer`).
 //!
 //! [`prepare_request_key_verification`] recomputes the card's facts before any
 //! prompt. When they moved materially it answers `changed` and issues nothing;
@@ -28,7 +29,6 @@ use cairn_common::requests::materiality::{
     self, compare, needs_reask, summary, Class, Current, Shown,
 };
 use cairn_common::requests::*;
-use cairn_common::security_key::{ActAssertion, ActChallenge};
 use cairn_db::storage::requests::KeyProofSettlement;
 use cairn_db::storage::security_key_ceremonies::{
     self as ceremonies, Burn, CeremonyContext, CeremonyId, CeremonyPurpose, RequestCeremony,
@@ -41,7 +41,7 @@ use super::{
     uncovered_commits, validate_operator, ActorFacts, FACTS_REPLACED,
 };
 use crate::orchestrator::Orchestrator;
-use crate::security::security_key_acts as acts;
+use crate::security::security_key_acts::{self as acts, IssuedChallenge, PresentedProof, Signer};
 
 /// What a press that chose the key gets before any touch: the challenge to
 /// sign, or the card's current facts when they moved since it was shown.
@@ -50,18 +50,14 @@ use crate::security::security_key_acts as acts;
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum RequestKeyChallenge {
-    Issued(ActChallenge),
+    Issued(IssuedChallenge),
     Changed(Box<AcceptOutcome>),
 }
 
 /// The local installation and desktop operator credential the keys and
 /// ceremonies of this runner belong to.
 fn scope(orch: &Orchestrator) -> Result<SecurityKeyScope, String> {
-    SecurityKeyScope::new(
-        orch.anon_device_manager.device_id(),
-        acts::DESKTOP_OPERATOR_CREDENTIAL_REF,
-    )
-    .map_err(|error| error.to_string())
+    crate::security::local_verification::operator_scope(orch)
 }
 
 fn now_ms() -> i64 {
@@ -78,6 +74,7 @@ pub async fn prepare_request_key_verification(
     facts_version: i64,
     principal: &PrincipalRef,
     template: &AppearanceSnapshot,
+    signer: Signer,
 ) -> Result<RequestKeyChallenge, String> {
     validate_operator(principal, template)?;
     acts::desktop_template(template)?;
@@ -176,9 +173,16 @@ pub async fn prepare_request_key_verification(
             .map_err(|error| error.to_string())?
             .coverage(),
     });
-    acts::issue(&orch.db.local, &scope, ceremony, context, signed.digest())
-        .await
-        .map(RequestKeyChallenge::Issued)
+    acts::issue(
+        &orch.db.local,
+        &scope,
+        signer,
+        ceremony,
+        context,
+        signed.digest(),
+    )
+    .await
+    .map(RequestKeyChallenge::Issued)
 }
 
 /// Accept the card a ceremony was issued for, on the key's assertion over it.
@@ -193,13 +197,13 @@ pub async fn accept_request_key_verification(
     facts_version: i64,
     principal: &PrincipalRef,
     template: &AppearanceSnapshot,
-    presented: &ActAssertion,
+    presented: &PresentedProof,
 ) -> Result<AcceptOutcome, String> {
     validate_operator(principal, template)?;
     let scope = scope(orch)?;
     let db = &orch.db.local;
     let ceremony_id =
-        CeremonyId::parse(&presented.ceremony_id).ok_or("That is not a security-key ceremony")?;
+        CeremonyId::parse(presented.ceremony_id()).ok_or("That is not a key-approval ceremony")?;
     let issued = ceremonies::get(db, &scope, &ceremony_id)
         .await
         .map_err(|error| error.to_string())?

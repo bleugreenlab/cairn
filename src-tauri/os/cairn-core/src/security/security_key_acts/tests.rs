@@ -51,6 +51,27 @@ fn desktop(method: VerificationMethod) -> AppearanceSnapshot {
     .unwrap()
 }
 
+async fn prepare_fido(
+    db: &LocalDb,
+    scope: &SecurityKeyScope,
+    context: CeremonyContext,
+    act: &SecretAct<'_>,
+) -> Result<ActChallenge, String> {
+    match prepare(
+        db,
+        scope,
+        Signer::SecurityKey,
+        CeremonyId::mint(),
+        context,
+        act,
+    )
+    .await?
+    {
+        IssuedChallenge::SecurityKey(challenge) => Ok(challenge),
+        IssuedChallenge::MacKey(_) => panic!("a security-key prepare issued a Mac key challenge"),
+    }
+}
+
 async fn enrolled(db: &LocalDb) {
     let owner = desktop(VerificationMethod::DeviceOwnerAuthentication);
     enroll(db, &scope(), &owner).await;
@@ -161,20 +182,15 @@ async fn a_tap_verifies_its_exact_act_and_claims_it_once() {
     let template = desktop(VerificationMethod::DesktopCredential);
 
     let typed = values("first");
-    let challenge = prepare(
-        &db,
-        &scope,
-        CeremonyId::mint(),
-        supply_context(),
-        &supply(&typed),
-    )
-    .await
-    .unwrap();
+    let challenge = prepare_fido(&db, &scope, supply_context(), &supply(&typed))
+        .await
+        .unwrap();
     assert_eq!(challenge.allow_credentials, vec![CREDENTIAL.to_vec()]);
-    let presented = ActAssertion {
+    let presented: PresentedProof = ActAssertion {
         ceremony_id: challenge.ceremony_id.clone(),
         assertion: assert_over(&challenge.client_data_hash, 5),
-    };
+    }
+    .into();
     let swapped = values("second");
     let outcome = verify(
         &db,
@@ -197,25 +213,27 @@ async fn a_tap_verifies_its_exact_act_and_claims_it_once() {
         replacing_code_id: Some("R-7F3K"),
     };
     let context = CeremonyContext::SecretStore(act.clone());
-    let challenge = prepare(&db, &scope, CeremonyId::mint(), context.clone(), &encoded)
+    let challenge = prepare_fido(&db, &scope, context.clone(), &encoded)
         .await
         .unwrap();
-    let presented = ActAssertion {
+    let presented: PresentedProof = ActAssertion {
         ceremony_id: challenge.ceremony_id.clone(),
         assertion: assert_over(&challenge.client_data_hash, 5),
-    };
+    }
+    .into();
     let owner = desktop(VerificationMethod::DeviceOwnerAuthentication);
     assert!(matches!(
         verify(&db, &scope, &presented, &context, &encoded, &owner).await,
         Err(Refusal::Refused(_))
     ));
-    let challenge = prepare(&db, &scope, CeremonyId::mint(), context.clone(), &encoded)
+    let challenge = prepare_fido(&db, &scope, context.clone(), &encoded)
         .await
         .unwrap();
-    let presented = ActAssertion {
+    let presented: PresentedProof = ActAssertion {
         ceremony_id: challenge.ceremony_id.clone(),
         assertion: assert_over(&challenge.client_data_hash, 5),
-    };
+    }
+    .into();
     let verified = verify(&db, &scope, &presented, &context, &encoded, &template)
         .await
         .unwrap();
@@ -256,19 +274,19 @@ async fn a_tap_verifies_its_exact_act_and_claims_it_once() {
         .unwrap());
 
     // The claim applied counter 5; a later tap reporting 5 again is refused.
-    let challenge = prepare(
+    let challenge = prepare_fido(
         &db,
         &scope,
-        CeremonyId::mint(),
         CeremonyContext::SecretStore(SecretStoreAct::Reset),
         &SecretAct::Reset,
     )
     .await
     .unwrap();
-    let replayed = ActAssertion {
+    let replayed: PresentedProof = ActAssertion {
         ceremony_id: challenge.ceremony_id,
         assertion: assert_over(&challenge.client_data_hash, 5),
-    };
+    }
+    .into();
     assert!(matches!(
         verify(
             &db,
@@ -287,19 +305,14 @@ async fn a_tap_verifies_its_exact_act_and_claims_it_once() {
     // refused and leaves no claim, so nothing is written; and the tap's
     // salt is spent, so it cannot be verified again.
     let typed = values("first");
-    let challenge = prepare(
-        &db,
-        &scope,
-        CeremonyId::mint(),
-        supply_context(),
-        &supply(&typed),
-    )
-    .await
-    .unwrap();
-    let presented = ActAssertion {
+    let challenge = prepare_fido(&db, &scope, supply_context(), &supply(&typed))
+        .await
+        .unwrap();
+    let presented: PresentedProof = ActAssertion {
         ceremony_id: challenge.ceremony_id.clone(),
         assertion: assert_over(&challenge.client_data_hash, 9),
-    };
+    }
+    .into();
     let verified = verify(
         &db,
         &scope,
@@ -341,4 +354,183 @@ async fn a_tap_verifies_its_exact_act_and_claims_it_once() {
     )
     .await
     .is_err());
+}
+
+mod mac_signer {
+    use super::super::test_mac_key::TestMacKey;
+    use super::*;
+    use cairn_db::storage::mac_keys;
+
+    async fn prepare_mac(
+        db: &LocalDb,
+        scope: &SecurityKeyScope,
+        context: CeremonyContext,
+        act: &SecretAct<'_>,
+    ) -> Result<mac_key::Challenge, String> {
+        match prepare(db, scope, Signer::MacKey, CeremonyId::mint(), context, act).await? {
+            IssuedChallenge::MacKey(challenge) => Ok(challenge),
+            IssuedChallenge::SecurityKey(_) => panic!("a Mac key prepare issued a FIDO2 challenge"),
+        }
+    }
+
+    fn store_act() -> (CeremonyContext, SecretAct<'static>) {
+        (
+            CeremonyContext::SecretStore(SecretStoreAct::IssueRecoveryCode {
+                replacing_code_id: None,
+            }),
+            SecretAct::IssueRecoveryCode {
+                replacing_code_id: None,
+            },
+        )
+    }
+
+    /// A Mac key ceremony is bound to the active key and names it on the wire
+    /// by its bare record id; its signature pair raises the desktop's
+    /// appearance to the Mac key method and claims its exact act once. A
+    /// replay, a signature over another hash, and a FIDO2 assertion on a Mac
+    /// ceremony (or the reverse) are refused, as is any signature once the
+    /// key is removed.
+    #[tokio::test]
+    async fn a_mac_key_signature_claims_its_exact_act_once() {
+        let db = migrated_test_db("mac-key-acts").await;
+        let scope = scope();
+        let template = desktop(VerificationMethod::DesktopCredential);
+        let owner = desktop(VerificationMethod::DeviceOwnerAuthentication);
+        let (context, act) = store_act();
+
+        // No Mac key yet: the chosen signer is refused, never substituted.
+        assert!(prepare_mac(&db, &scope, context.clone(), &act)
+            .await
+            .is_err());
+        let mac = TestMacKey::new(7);
+        let key_id = mac.enroll(&db, &scope, &owner).await;
+        enrolled(&db).await;
+
+        let challenge = prepare_mac(&db, &scope, context.clone(), &act)
+            .await
+            .unwrap();
+        assert_eq!(Some(challenge.key_id.as_str()), key_id.mac_record_id());
+        let presented = PresentedProof::MacKey(mac.answer(&challenge));
+        let verified = verify(&db, &scope, &presented, &context, &act, &template)
+            .await
+            .unwrap();
+        let record = &verified.appearance.evidence().verification;
+        assert_eq!(
+            record.method(),
+            VerificationMethod::MacSecureEnclaveUserPresence
+        );
+        assert_eq!(
+            record.credential_ref().map(CredentialRef::as_str),
+            Some(key_id.as_str())
+        );
+        assert_eq!(verified.proof.algorithm, ProofKeyAlgorithm::P256MlDsa65);
+        assert_eq!(verified.proof.sign_count, 0);
+        assert!(verified.proof.authenticator_data.is_empty());
+        assert!(verified.proof.pq_signature.is_some());
+        claims::claim(&db, &scope, &verified.proof, &context)
+            .await
+            .unwrap();
+        assert!(
+            claims::claim(&db, &scope, &verified.proof, &context)
+                .await
+                .is_err(),
+            "a replayed Mac key proof claims nothing"
+        );
+
+        // A signature over another hash than the one issued.
+        let challenge = prepare_mac(&db, &scope, context.clone(), &act)
+            .await
+            .unwrap();
+        let mut forged = mac.answer(&challenge);
+        forged.signatures = mac.sign(&challenge.key_id, &challenge.ceremony_id, &[0; 32]);
+        assert!(matches!(
+            verify(&db, &scope, &forged.into(), &context, &act, &template).await,
+            Err(Refusal::Refused(_))
+        ));
+
+        // A FIDO2 assertion on a Mac ceremony, and a Mac signature on a
+        // FIDO2 ceremony.
+        let challenge = prepare_mac(&db, &scope, context.clone(), &act)
+            .await
+            .unwrap();
+        let fido: PresentedProof = ActAssertion {
+            ceremony_id: challenge.ceremony_id.clone(),
+            assertion: assert_over(&challenge.client_data_hash, 20),
+        }
+        .into();
+        assert!(verify(&db, &scope, &fido, &context, &act, &template)
+            .await
+            .is_err());
+        let fido_challenge = prepare_fido(&db, &scope, context.clone(), &act)
+            .await
+            .unwrap();
+        let wrong = mac_key::Challenge {
+            ceremony_id: fido_challenge.ceremony_id.clone(),
+            key_id: challenge.key_id.clone(),
+            client_data_hash: fido_challenge.client_data_hash,
+            expires_at_ms: fido_challenge.expires_at_ms,
+        };
+        assert!(verify(
+            &db,
+            &scope,
+            &PresentedProof::MacKey(mac.answer(&wrong)),
+            &context,
+            &act,
+            &template
+        )
+        .await
+        .is_err());
+
+        // Another key's signature, and any signature once the key is removed.
+        let challenge = prepare_mac(&db, &scope, context.clone(), &act)
+            .await
+            .unwrap();
+        let stranger = TestMacKey::new(8).answer(&challenge);
+        assert!(
+            verify(&db, &scope, &stranger.into(), &context, &act, &template)
+                .await
+                .is_err()
+        );
+        let challenge = prepare_mac(&db, &scope, context.clone(), &act)
+            .await
+            .unwrap();
+        let signed = verify(
+            &db,
+            &scope,
+            &PresentedProof::MacKey(mac.answer(&challenge)),
+            &context,
+            &act,
+            &template,
+        )
+        .await
+        .unwrap();
+        let (remove_scope, remove_id) = (scope.clone(), key_id.clone());
+        let appearance = signed.appearance.clone();
+        db.write(move |conn| {
+            let (scope, id, appearance) =
+                (remove_scope.clone(), remove_id.clone(), appearance.clone());
+            Box::pin(async move {
+                mac_keys::revoke_conn(
+                    conn,
+                    &scope,
+                    &id,
+                    appearance.principal(),
+                    &appearance,
+                    now_ms(),
+                )
+                .await
+            })
+        })
+        .await
+        .unwrap();
+        assert!(
+            claims::claim(&db, &scope, &signed.proof, &context)
+                .await
+                .is_err(),
+            "a removed key's verified signature settles nothing"
+        );
+        assert!(prepare_mac(&db, &scope, context.clone(), &act)
+            .await
+            .is_err());
+    }
 }

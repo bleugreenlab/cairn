@@ -268,6 +268,12 @@ pub const AUDITED_TRIGGERS: &[AuditedTrigger] = &[
         ROW_CHECK,
     ),
     trigger("security_key_effect_claims_kept", "security_key_effect_claims", IMMUTABLE),
+    trigger(
+        "mac_key_forced_removals_settle_once",
+        "mac_key_forced_removals",
+        ROW_CHECK,
+    ),
+    trigger("mac_key_forced_removals_kept", "mac_key_forced_removals", IMMUTABLE),
     trigger("request_attempt_members_no_update", "request_attempt_members", IMMUTABLE),
     trigger("request_attempt_members_no_delete", "request_attempt_members", IMMUTABLE),
     trigger("request_attempt_inputs_immutable", "request_attempts", ROW_CHECK),

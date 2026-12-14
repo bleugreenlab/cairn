@@ -40,7 +40,6 @@ use cairn_common::secret_slot::{
     HttpOrigin, SecretSlotBinding, SecretSlotFacts, SecretSlotPresence, SecretSlotSpec,
     SecretSlotTarget, SlotConsumerSpec, SlotMcpFacts, SlotScope, SlotSource,
 };
-use cairn_common::security_key::{ActAssertion, ActChallenge};
 use cairn_db::storage::secret_slots::{self, SecretSlotRow};
 use cairn_db::storage::security_key_ceremonies::{
     CeremonyContext, CeremonyId, RequestCeremony, SlotSupplyCeremony,
@@ -51,7 +50,8 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::security::security_key_acts::{
-    self as key_acts, SecretAct, SECRET_ACT_ENCODING_VERSION,
+    self as key_acts, IssuedChallenge, PresentedProof, SecretAct, Signer,
+    SECRET_ACT_ENCODING_VERSION,
 };
 
 use super::registry::{ConsumerReport, ExecutorTarget};
@@ -401,11 +401,11 @@ pub struct Supply {
     pub security_key: Option<SupplyKey>,
 }
 
-/// A key's assertion over a supply's issued challenge, and the operator
+/// A key's signature over a supply's issued challenge, and the operator
 /// credential's key scope it was issued in.
 pub struct SupplyKey {
     pub scope: SecurityKeyScope,
-    pub presented: ActAssertion,
+    pub presented: PresentedProof,
 }
 
 /// The non-secret terms a key signs for a supply, in the text the encoding
@@ -508,7 +508,8 @@ pub async fn prepare_supply_with_key(
     orch: &Orchestrator,
     input: &Supply,
     scope: &SecurityKeyScope,
-) -> Result<ActChallenge, String> {
+    signer: Signer,
+) -> Result<IssuedChallenge, String> {
     let request = super::require_request(orch, &input.id).await?;
     if request.kind != RequestKind::SecretSlot || request.state != RequestState::Open {
         return Err("Only an open secret_slot request can be supplied".into());
@@ -555,6 +556,7 @@ pub async fn prepare_supply_with_key(
     key_acts::prepare(
         &orch.db.local,
         scope,
+        signer,
         id,
         terms.ceremony(&request, input.facts_version, spec),
         &terms.act(projection.digest(), &spec.name, input),
@@ -596,6 +598,7 @@ pub async fn supply(
     // the desktop credential's, which the key raises.
     if input.security_key.is_none() {
         super::meets_policy(RequestKind::SecretSlot, appearance, Some(now_ms))?;
+        crate::security::local_verification::admit_appearance(orch, appearance, None).await?;
     }
     // The destination is the slot's name on the card and the scope the card
     // shows now; everything below is read fresh under that slot's lock.
@@ -743,7 +746,7 @@ pub async fn supply(
                     revision: request.revision,
                     uncovered_commits: &[],
                 },
-                &key.presented.ceremony_id,
+                key.presented.ceremony_id(),
             )
             .map_err(|error| super::refused(orch, &request, error.to_string()))?;
             match key_acts::verify(

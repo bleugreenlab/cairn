@@ -47,6 +47,7 @@ pub mod cut_resume_ledger;
 pub mod events;
 pub mod history_pack;
 pub mod host_network;
+pub mod mac_keys;
 pub mod merge_queue;
 pub mod message_replacements;
 pub mod metrics;
@@ -202,6 +203,7 @@ pub const PROTECTED_TABLES: &[&str] = &[
     "security_key_ceremonies",
     "security_key_proofs",
     "security_key_effect_claims",
+    "mac_key_forced_removals",
 ];
 
 /// The protected table `sql` names, if any. A case-insensitive substring

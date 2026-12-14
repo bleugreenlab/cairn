@@ -29,7 +29,7 @@ use cairn_common::security_key::{
 };
 use cairn_db::storage::security_key_ceremonies::{
     self as ceremonies, Burn, Ceremony, CeremonyContext, CeremonyId, CeremonyPurpose,
-    CeremonyState, NewCeremony, CEREMONY_LIFETIME_MS,
+    CeremonySigner, CeremonyState, NewCeremony, CEREMONY_LIFETIME_MS,
 };
 use cairn_db::storage::security_keys::{
     self as store, Activation, CredentialMaterial, NewSecurityKey, PendingInsert, SecurityKeyEvent,
@@ -238,9 +238,17 @@ async fn prepare_at(
             Box::pin(async move {
                 require_device_owner(&scope, &principal, &appearance, now)
                     .map_err(DbError::internal)?;
+                if super::security_keys::is_timestamp(&appearance) {
+                    super::local_verification::device_owner_admissible_conn(
+                        conn, &scope, now, None,
+                    )
+                    .await?
+                    .map_err(DbError::internal)?;
+                }
                 let new = NewCeremony {
                     id,
                     scope,
+                    signer: CeremonySigner::SecurityKey,
                     context,
                     client_data_hash,
                     created_at_ms: now,
@@ -403,6 +411,7 @@ async fn stage_inner(
                     &NewCeremony {
                         id: possession_id,
                         scope: scope.clone(),
+                        signer: CeremonySigner::SecurityKey,
                         context: CeremonyContext::EnrollmentPossession {
                             key_id: key_id.as_str().to_string(),
                             principal,
@@ -607,7 +616,8 @@ pub async fn cancel_enrollment(
         CeremonyContext::OperatorAct { .. }
         | CeremonyContext::OperatorRequest(_)
         | CeremonyContext::SecretSlotSupply(_)
-        | CeremonyContext::SecretStore(_) => return Ok(false),
+        | CeremonyContext::SecretStore(_)
+        | CeremonyContext::MacKeyEnrollment { .. } => return Ok(false),
     };
     let burned = ceremonies::burn(db, scope, id, Burn::Cancelled, system_clock()()).await?;
     if burned {

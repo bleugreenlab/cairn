@@ -186,6 +186,7 @@ const CREDENTIAL: &[&str] = &[
     "human_base_merge_policy_events",
     "ingress_endpoints",
     "ingress_events",
+    "mac_key_forced_removals",
     "model_requests",
     "object_grant_events",
     "permission_requests",

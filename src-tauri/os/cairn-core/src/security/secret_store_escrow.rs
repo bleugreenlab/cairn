@@ -47,7 +47,6 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
-use cairn_common::security_key::{ActAssertion, ActChallenge};
 use cairn_db::storage::security_key_ceremonies::{CeremonyContext, CeremonyId, SecretStoreAct};
 use cairn_db::storage::security_key_effect_claims::{self as effect_claims, ClaimOutcome};
 use cairn_db::storage::security_keys::SecurityKeyScope;
@@ -55,7 +54,9 @@ use cairn_db::storage::security_keys::SecurityKeyScope;
 use super::registry::registry;
 use super::secret::{SecretCategory, SecretId, SecretMaterial};
 use super::secret_store;
-use super::security_key_acts::{self as key_acts, SecretAct};
+use super::security_key_acts::{
+    self as key_acts, IssuedChallenge, PresentedProof, SecretAct, Signer,
+};
 use crate::authorization::WORKSPACE_ID;
 use crate::orchestrator::Orchestrator;
 use cairn_common::security::shown::{recovery_code_forms, ShownHold, SHOWN_FOR};
@@ -148,6 +149,7 @@ pub async fn issue_recovery_code(
     principal: &PrincipalRef,
     appearance: &AppearanceSnapshot,
 ) -> Result<IssuedRecoveryCode, String> {
+    super::local_verification::admit_appearance(orch, appearance, None).await?;
     issue(
         orch,
         secret_store::sealed()?,
@@ -271,6 +273,13 @@ pub async fn restore(
     principal: &PrincipalRef,
     appearance: &AppearanceSnapshot,
 ) -> Result<RestoreReport, RestoreRefused> {
+    super::local_verification::admit_appearance(orch, appearance, None)
+        .await
+        .map_err(|message| RestoreRefused {
+            reason: "unattributed",
+            message,
+            needs: None,
+        })?;
     let store = secret_store::sealed().map_err(unavailable)?;
     restore_claimed(orch, store, request, principal, appearance, None).await
 }
@@ -436,6 +445,7 @@ pub async fn reset(
     principal: &PrincipalRef,
     appearance: &AppearanceSnapshot,
 ) -> Result<String, String> {
+    super::local_verification::admit_appearance(orch, appearance, None).await?;
     reset_claimed(orch, secret_store::sealed()?, principal, appearance, None).await
 }
 
@@ -515,7 +525,7 @@ impl KeyedAct<'_> {
 /// credential-proven appearance the key raises.
 pub struct KeyApproval<'a> {
     pub scope: &'a SecurityKeyScope,
-    pub presented: &'a ActAssertion,
+    pub presented: &'a PresentedProof,
     pub template: &'a AppearanceSnapshot,
 }
 
@@ -523,11 +533,13 @@ pub struct KeyApproval<'a> {
 pub async fn prepare_with_key(
     orch: &Orchestrator,
     scope: &SecurityKeyScope,
+    signer: Signer,
     act: KeyedAct<'_>,
-) -> Result<ActChallenge, String> {
+) -> Result<IssuedChallenge, String> {
     key_acts::prepare(
         &orch.db.local,
         scope,
+        signer,
         CeremonyId::mint(),
         CeremonyContext::SecretStore(act.stored()),
         &act.encoded(),

@@ -1372,12 +1372,12 @@ pub async fn accept(
     principal: &PrincipalRef,
     appearance: &AppearanceSnapshot,
 ) -> Result<AcceptOutcome, String> {
-    if appearance.evidence().verification.method()
-        == VerificationMethod::Fido2SecurityKeyUserPresence
-    {
-        return Err(
-            "A security-key acceptance is settled only through its verified ceremony".into(),
-        );
+    if matches!(
+        appearance.evidence().verification.method(),
+        VerificationMethod::Fido2SecurityKeyUserPresence
+            | VerificationMethod::MacSecureEnclaveUserPresence
+    ) {
+        return Err("A key-signed acceptance is settled only through its verified ceremony".into());
     }
     accept_with(
         orch,
@@ -1420,6 +1420,11 @@ pub(crate) async fn accept_with(
         appearance,
         Some(chrono::Utc::now().timestamp_millis()),
     )?;
+    if request.kind.verification_floor()
+        != cairn_common::identity::VerificationLevel::OperatorCredential
+    {
+        crate::security::local_verification::admit_appearance(orch, appearance, None).await?;
+    }
     let adapter = consumer(orch, request.kind).await?;
     if request.state != RequestState::Open {
         return Err("Only an open operator request can be accepted".into());

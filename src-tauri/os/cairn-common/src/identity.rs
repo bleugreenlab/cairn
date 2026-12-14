@@ -446,6 +446,20 @@ pub const SECURITY_KEY_CREDENTIAL_REF_PREFIX: &str = "security-key:";
 
 const SECURITY_KEY_RECORD_PREFIX: &str = "sk";
 
+/// The only scheme a [`VerificationMethod::MacSecureEnclaveUserPresence`]
+/// record names: a P-256 and ML-DSA-65 key pair the desktop generated in this
+/// Mac's Secure Enclave and enrolled with the runner.
+pub const MAC_KEY_ISSUER: &str = "macos_secure_enclave";
+
+/// The descriptive strength of a Mac key record. Not a rank.
+pub const MAC_KEY_STRENGTH: &str = "mac_secure_enclave_user_presence";
+
+/// What every Mac key credential reference starts with. The rest is the
+/// enrolment registry's record id, `mk_` and 32 lowercase hex digits.
+pub const MAC_KEY_CREDENTIAL_REF_PREFIX: &str = "mac-key:";
+
+const MAC_KEY_RECORD_PREFIX: &str = "mk";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerificationMethod {
@@ -514,6 +528,29 @@ pub enum VerificationMethod {
     /// one. It never stands in for [`Self::SecureEnclaveUserPresence`] or
     /// satisfies a provably-human gate.
     Fido2SecurityKeyUserPresence,
+    /// The desktop signed one runner-issued challenge with this Mac's enrolled
+    /// key pair, P-256 and ML-DSA-65 under one macOS `.userPresence` prompt,
+    /// and the runner verified both signatures. `issuer` names the scheme
+    /// ([`MAC_KEY_ISSUER`]), `session` the single-use ceremony,
+    /// `credential_ref` the enrolment registry record (`mac-key:mk_<32 hex>`),
+    /// `algorithms` exactly `[ml_dsa_65_p256]`, and `signed` the act encoding
+    /// covered and its digest. `subject` is absent: the key is evidence on the
+    /// installation's appearance, never a principal.
+    ///
+    /// What the runner observed: possession of the enrolled key pair and a
+    /// fresh signature by both halves over the act encoding it issued. What it
+    /// did not observe: that the private keys live in the Secure Enclave and
+    /// that `.userPresence` gates them. macOS offers no attestation of Enclave
+    /// origin, so those are the enrolment contract, accepted on trust on first
+    /// use when the desktop enrolled the key.
+    ///
+    /// The prompt's reason text is drawn by the host, and any process running
+    /// as this user can load the key blob and raise the same prompt with any
+    /// text, so the display is not independent. `.userPresence` does not say
+    /// whether Touch ID or the password answered, and the record does not
+    /// either. It never stands in for [`Self::SecureEnclaveUserPresence`] or
+    /// satisfies a provably-human gate.
+    MacSecureEnclaveUserPresence,
 }
 
 /// The minimum verification an operator act requires, in increasing order.
@@ -562,12 +599,13 @@ impl VerificationMethod {
     /// | JWT or desktop credential | no | no | no | none | no |
     /// | Device-owner authentication | yes | no | no | verified | no |
     /// | FIDO2 security key | yes | yes | no | presence | no |
+    /// | Enrolled Mac Secure Enclave key | yes | yes | no | verified | no |
     /// | Enrolled phone | yes | yes | yes | verified | yes |
     ///
     /// Device-owner authentication is trusted because the credential carries it.
     ///
-    /// A Mac Secure Enclave signature verified by the runner would remain
-    /// local verification without an independent display. A Sigpad signature
+    /// The Mac key's signature is runner-verified but its prompt is drawn by
+    /// the host, so it stays local verification. A Sigpad signature
     /// with an independent display could reach the top rung if it also
     /// verifies the user and binds an enrolled Human. Post-quantum strength
     /// depends on the recorded proof algorithms and does not affect rank.
@@ -590,6 +628,11 @@ impl VerificationMethod {
                 properties.per_act = true;
                 properties.runner_verifies_signature = true;
                 properties.user_verification = UserVerification::PresenceOnly;
+            }
+            Self::MacSecureEnclaveUserPresence => {
+                properties.per_act = true;
+                properties.runner_verifies_signature = true;
+                properties.user_verification = UserVerification::Verified;
             }
             Self::SecureEnclaveUserPresence => {
                 properties.per_act = true;
@@ -732,13 +775,21 @@ impl CredentialRef {
     /// Whether this names a security-key enrolment record, exactly
     /// `security-key:sk_<32 lowercase hex>`.
     pub fn is_security_key(&self) -> bool {
-        self.0
-            .strip_prefix(SECURITY_KEY_CREDENTIAL_REF_PREFIX)
-            .is_some_and(|id| {
-                is_record_id_segment(id)
-                    && id.split_once('_').map(|(prefix, _)| prefix)
-                        == Some(SECURITY_KEY_RECORD_PREFIX)
-            })
+        self.names_record(
+            SECURITY_KEY_CREDENTIAL_REF_PREFIX,
+            SECURITY_KEY_RECORD_PREFIX,
+        )
+    }
+    /// Whether this names a Mac key enrolment record, exactly
+    /// `mac-key:mk_<32 lowercase hex>`.
+    pub fn is_mac_key(&self) -> bool {
+        self.names_record(MAC_KEY_CREDENTIAL_REF_PREFIX, MAC_KEY_RECORD_PREFIX)
+    }
+    fn names_record(&self, label: &str, record_prefix: &str) -> bool {
+        self.0.strip_prefix(label).is_some_and(|id| {
+            is_record_id_segment(id)
+                && id.split_once('_').map(|(prefix, _)| prefix) == Some(record_prefix)
+        })
     }
 }
 
@@ -1030,6 +1081,7 @@ fn signature_proof_count(method: VerificationMethod) -> Option<usize> {
         VerificationMethod::JwtOperator => Some(1),
         VerificationMethod::SecureEnclaveUserPresence => Some(2),
         VerificationMethod::Fido2SecurityKeyUserPresence => Some(1),
+        VerificationMethod::MacSecureEnclaveUserPresence => Some(1),
         VerificationMethod::DesktopCredential
         | VerificationMethod::ChannelAllowlist
         | VerificationMethod::NodeSession
@@ -1040,12 +1092,16 @@ fn signature_proof_count(method: VerificationMethod) -> Option<usize> {
 }
 
 /// Whether `method` can sign with these algorithms. A security key signs with
-/// what CTAP offers: ES256 or EdDSA, matching its enrolled key.
+/// what CTAP offers: ES256 or EdDSA, matching its enrolled key. A Mac key is
+/// hybrid only: both halves were required and both verified.
 fn admits_algorithms(method: VerificationMethod, algorithms: &[ProofAlgorithm]) -> bool {
     match method {
         VerificationMethod::Fido2SecurityKeyUserPresence => algorithms
             .iter()
             .all(|a| matches!(a, ProofAlgorithm::P256EcdsaSha256 | ProofAlgorithm::Ed25519)),
+        VerificationMethod::MacSecureEnclaveUserPresence => {
+            algorithms.iter().all(|a| *a == ProofAlgorithm::MlDsa65P256)
+        }
         _ => true,
     }
 }
@@ -1053,11 +1109,15 @@ fn admits_algorithms(method: VerificationMethod, algorithms: &[ProofAlgorithm]) 
 /// Whether records of `method` were stored before `algorithms` existed, and so
 /// may decode with none. A method added after it never may.
 fn predates_algorithms(method: VerificationMethod) -> bool {
-    !matches!(method, VerificationMethod::Fido2SecurityKeyUserPresence)
+    !matches!(
+        method,
+        VerificationMethod::Fido2SecurityKeyUserPresence
+            | VerificationMethod::MacSecureEnclaveUserPresence
+    )
 }
 
 /// A signed digest belongs only on a verified record of a method that signs
-/// one: required for a security key, which signs both encodings, and optional
+/// one: required for a security key or a Mac key, which sign every encoding, and optional
 /// for a phone approval, which may predate it and signs only material
 /// projections.
 fn validate_signed(
@@ -1066,9 +1126,11 @@ fn validate_signed(
     signed: Option<&SignedDigest>,
 ) -> Result<(), IdentityValidationError> {
     let valid = match (status, method) {
-        (VerificationStatus::Verified, VerificationMethod::Fido2SecurityKeyUserPresence) => {
-            signed.is_some()
-        }
+        (
+            VerificationStatus::Verified,
+            VerificationMethod::Fido2SecurityKeyUserPresence
+            | VerificationMethod::MacSecureEnclaveUserPresence,
+        ) => signed.is_some(),
         (VerificationStatus::Verified, VerificationMethod::SecureEnclaveUserPresence) => signed
             .is_none_or(|signed| {
                 matches!(signed.coverage(), SignedCoverage::MaterialProjection { .. })
@@ -1162,6 +1224,30 @@ impl VerificationRecord {
             VerificationStrength::new(SECURITY_KEY_USER_PRESENCE_STRENGTH)?,
             verified_at,
             vec![algorithm],
+            Some(signed),
+            AlgorithmsRule::Written,
+        )
+    }
+
+    /// A verified Mac key record, written by the runner after it has verified
+    /// both signatures: `session` is the single-use ceremony, `credential_ref`
+    /// the enrolment record and `signed` what the signatures covered.
+    pub fn mac_key_user_presence(
+        session: String,
+        credential_ref: CredentialRef,
+        signed: SignedDigest,
+        verified_at: i64,
+    ) -> Result<Self, IdentityValidationError> {
+        Self::validated(
+            VerificationMethod::MacSecureEnclaveUserPresence,
+            VerificationStatus::Verified,
+            Some(MAC_KEY_ISSUER.to_string()),
+            None,
+            Some(session),
+            Some(credential_ref),
+            VerificationStrength::new(MAC_KEY_STRENGTH)?,
+            verified_at,
+            vec![ProofAlgorithm::MlDsa65P256],
             Some(signed),
             AlgorithmsRule::Written,
         )
@@ -1271,6 +1357,15 @@ impl VerificationRecord {
                             .is_some_and(CredentialRef::is_security_key)
                         && strength.as_str() == SECURITY_KEY_USER_PRESENCE_STRENGTH
                 }
+                VerificationMethod::MacSecureEnclaveUserPresence => {
+                    issuer.as_deref() == Some(MAC_KEY_ISSUER)
+                        && subject.is_none()
+                        && session.is_some()
+                        && credential_ref
+                            .as_ref()
+                            .is_some_and(CredentialRef::is_mac_key)
+                        && strength.as_str() == MAC_KEY_STRENGTH
+                }
             },
         };
         if !method_fields_valid {
@@ -1350,7 +1445,8 @@ impl VerificationRecord {
     pub fn signed_act(&self) -> SignedAct<'_> {
         match self.method {
             VerificationMethod::SecureEnclaveUserPresence
-            | VerificationMethod::Fido2SecurityKeyUserPresence => match &self.signed {
+            | VerificationMethod::Fido2SecurityKeyUserPresence
+            | VerificationMethod::MacSecureEnclaveUserPresence => match &self.signed {
                 Some(signed) => SignedAct::Covers(signed),
                 None => SignedAct::Unrecorded,
             },
@@ -1728,6 +1824,7 @@ mod tests {
             (DesktopCredential, Some(OperatorCredential)),
             (DeviceOwnerAuthentication, Some(LocalUserVerification)),
             (Fido2SecurityKeyUserPresence, Some(LocalUserVerification)),
+            (MacSecureEnclaveUserPresence, Some(LocalUserVerification)),
             (SecureEnclaveUserPresence, Some(ProvablyHuman)),
             (ChannelAllowlist, None),
             (NodeSession, None),
@@ -1780,6 +1877,10 @@ mod tests {
             serde_json::to_string(&VerificationMethod::DeviceOwnerAuthentication).unwrap(),
             "\"device_owner_authentication\""
         );
+        assert_eq!(
+            serde_json::to_string(&VerificationMethod::MacSecureEnclaveUserPresence).unwrap(),
+            "\"mac_secure_enclave_user_presence\""
+        );
     }
 
     #[test]
@@ -1792,6 +1893,7 @@ mod tests {
             VerificationMethod::NodeSession,
             VerificationMethod::DeviceOwnerAuthentication,
             VerificationMethod::Fido2SecurityKeyUserPresence,
+            VerificationMethod::MacSecureEnclaveUserPresence,
         ] {
             VerificationRecord::new(
                 method,
@@ -2042,6 +2144,91 @@ mod tests {
             .unwrap_err(),
             IdentityValidationError::InvalidSignedDigest
         );
+    }
+
+    const MAC_KEY_REF: &str = "mac-key:mk_33c0dabe7ef94071a321966b3819b3e5";
+
+    /// A Mac key record names its scheme, ceremony, registry record, the one
+    /// hybrid algorithm and what it signed; it is runner-verified local
+    /// verification and never post-quantum-less or provably human.
+    #[test]
+    fn a_mac_key_record_round_trips_and_refuses_every_malformed_field() {
+        let record = VerificationRecord::mac_key_user_presence(
+            "skc_1".into(),
+            CredentialRef::new(MAC_KEY_REF).unwrap(),
+            signed_projection(),
+            10,
+        )
+        .unwrap();
+        let wire = serde_json::to_value(&record).unwrap();
+        assert_eq!(wire["method"], "mac_secure_enclave_user_presence");
+        assert_eq!(wire["issuer"], MAC_KEY_ISSUER);
+        assert_eq!(wire["strength"], MAC_KEY_STRENGTH);
+        assert_eq!(wire["algorithms"], json!(["ml_dsa_65_p256"]));
+        assert_eq!(
+            serde_json::from_value::<VerificationRecord>(wire.clone()).unwrap(),
+            record
+        );
+        assert_eq!(record.signed_act(), SignedAct::Covers(&signed_projection()));
+        let properties = record.method_properties().unwrap();
+        assert!(properties.runner_verifies_signature && properties.post_quantum);
+        assert!(!properties.independent_display && !properties.binds_enrolled_human);
+        assert_eq!(
+            record.method().level(),
+            Some(VerificationLevel::LocalUserVerification)
+        );
+        for (label, field, value) in [
+            (
+                "security-key issuer",
+                "issuer",
+                json!(FIDO2_SECURITY_KEY_ISSUER),
+            ),
+            ("subject", "subject", json!("mitch")),
+            ("no session", "session", json!(null)),
+            ("no credential", "credential_ref", json!(null)),
+            (
+                "security-key record",
+                "credential_ref",
+                json!(SECURITY_KEY_REF),
+            ),
+            (
+                "another record kind",
+                "credential_ref",
+                json!("mac-key:sk_33c0dabe7ef94071a321966b3819b3e5"),
+            ),
+            (
+                "other strength",
+                "strength",
+                json!(SECURITY_KEY_USER_PRESENCE_STRENGTH),
+            ),
+            ("no algorithm", "algorithms", json!([])),
+            ("P-256 only", "algorithms", json!(["p256_ecdsa_sha256"])),
+            ("ML-DSA only", "algorithms", json!(["ml_dsa_65"])),
+            (
+                "two algorithms",
+                "algorithms",
+                json!(["ml_dsa_65_p256", "ml_dsa_65_p256"]),
+            ),
+            ("no coverage", "signed", json!(null)),
+        ] {
+            let mut malformed = wire.clone();
+            malformed[field] = value;
+            assert!(
+                serde_json::from_value::<VerificationRecord>(malformed).is_err(),
+                "accepted a Mac key record with {label}"
+            );
+        }
+        for missing in ["algorithms", "signed"] {
+            let mut value = wire.clone();
+            value.as_object_mut().unwrap().remove(missing);
+            assert!(
+                serde_json::from_value::<VerificationRecord>(value).is_err(),
+                "a Mac key record without {missing} decoded"
+            );
+        }
+        let mac = CredentialRef::new(MAC_KEY_REF).unwrap();
+        assert!(mac.is_mac_key() && !mac.is_security_key());
+        assert!(!CredentialRef::new(SECURITY_KEY_REF).unwrap().is_mac_key());
     }
 
     /// The registry form is admitted by the shared `CredentialRef` rule as a

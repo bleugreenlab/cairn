@@ -836,6 +836,10 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     keep("security_key_proofs", IDENTITY),
     // One row per key-authorized secret-store act; explains its journal entry.
     keep("security_key_effect_claims", IDENTITY),
+    // At most one pending forced removal per Mac key, requested by hand on a
+    // lost key; kept to explain the revocation it caused or why it was
+    // cancelled.
+    keep("mac_key_forced_removals", IDENTITY),
     keep("served_api_clients", IDENTITY),
     keep("subscription_periods", IDENTITY),
     keep("github_app", IDENTITY),

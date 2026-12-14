@@ -28,6 +28,15 @@
 //! (`security_key_effect_claims::claim`). A slot's acceptance transaction
 //! settles that exact claim without consuming or advancing the counter again
 //! (`requests::supply_secret_slot_with_key_proof`).
+//!
+//! # Signers
+//!
+//! Every ceremony is issued for one [`Signer`]: an enrolled FIDO2 security
+//! key, or this Mac's enrolled Secure Enclave key, bound by id. A ceremony
+//! settles only on a [`PresentedProof`] from the signer it was issued for, so
+//! a FIDO2 assertion never answers a Mac key ceremony, nor the reverse. Only
+//! a FIDO2 key keeps a counter; a Mac key's replay defence is the ceremony's
+//! single-use consumption alone.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
@@ -37,17 +46,69 @@ use cairn_common::identity::{
     ProofAlgorithm, SecretActPurpose, SignedCoverage, SignedDigest, VerificationMethod,
     VerificationRecord, VerificationStatus,
 };
+use cairn_common::mac_key;
 use cairn_common::security_key::{ActAssertion, ActChallenge, KeyAlgorithm};
+use cairn_db::storage::mac_keys;
 use cairn_db::storage::security_key_ceremonies::{
     self as ceremonies, Burn, Ceremony, CeremonyContext, CeremonyId, CeremonyPurpose,
-    CeremonyState, KeyProof, NewCeremony, CEREMONY_LIFETIME_MS,
+    CeremonySigner, CeremonyState, KeyProof, NewCeremony, ProofKeyAlgorithm, CEREMONY_LIFETIME_MS,
 };
 use cairn_db::storage::security_keys::{self as keys, SecurityKeyScope, SecurityKeyState};
 use cairn_db::storage::LocalDb;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use super::mac_key_verification::{self as mac_verifier, EnrolledMacKey};
 use super::security_key_verification::{self as verifier, Rejected};
+
+/// Which enrolled key the operator chose to sign an act with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Signer {
+    #[default]
+    SecurityKey,
+    MacKey,
+}
+
+/// What a prepare hands the native side to sign: the challenge shape of the
+/// signer it was issued for, serialized bare.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum IssuedChallenge {
+    SecurityKey(ActChallenge),
+    MacKey(mac_key::Challenge),
+}
+
+/// What the native side presents for one act ceremony.
+#[derive(Debug, Clone)]
+pub enum PresentedProof {
+    SecurityKey(ActAssertion),
+    MacKey(mac_key::Assertion),
+}
+
+impl PresentedProof {
+    pub fn ceremony_id(&self) -> &str {
+        match self {
+            Self::SecurityKey(assertion) => &assertion.ceremony_id,
+            Self::MacKey(assertion) => &assertion.ceremony_id,
+        }
+    }
+}
+
+impl From<ActAssertion> for PresentedProof {
+    fn from(assertion: ActAssertion) -> Self {
+        Self::SecurityKey(assertion)
+    }
+}
+
+impl From<mac_key::Assertion> for PresentedProof {
+    fn from(assertion: mac_key::Assertion) -> Self {
+        Self::MacKey(assertion)
+    }
+}
+
+const NOT_A_CEREMONY: &str = "That is not a key-approval ceremony";
 
 /// The version of every secret-act encoding. A verification record names it
 /// as the version of what its signature covered.
@@ -212,15 +273,16 @@ fn now_ms() -> i64 {
 
 /// Issue a ceremony for `act`, superseding any other open one in the scope,
 /// and return what the native side asks the key to sign. Refused with nothing
-/// issued when the scope has no active key: the operator chose the key, so the
-/// press fails rather than quietly asking for Touch ID instead.
+/// issued when the scope has no active key of the chosen signer: the operator
+/// chose the key, so the press fails rather than quietly asking for another.
 pub async fn prepare(
     db: &LocalDb,
     scope: &SecurityKeyScope,
+    signer: Signer,
     id: CeremonyId,
     context: CeremonyContext,
     act: &SecretAct<'_>,
-) -> Result<ActChallenge, String> {
+) -> Result<IssuedChallenge, String> {
     let mut salt = Zeroizing::new([0u8; 32]);
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, salt.as_mut());
     let client_data_hash = act.client_data_hash(&id, scope, &salt);
@@ -232,7 +294,7 @@ pub async fn prepare(
             (salt, created_at_ms + CEREMONY_LIFETIME_MS),
         );
     });
-    let issued = issue(db, scope, id.clone(), context, client_data_hash).await;
+    let issued = issue(db, scope, signer, id.clone(), context, client_data_hash).await;
     if issued.is_err() {
         salts(|salts| salts.remove(id.as_str()));
     }
@@ -240,42 +302,79 @@ pub async fn prepare(
 }
 
 /// Issue a ceremony whose key must sign `client_data_hash`, superseding any
-/// other open one in the scope, and return the challenge with the scope's
-/// active credentials as its allow-list. Refused with nothing issued when the
-/// scope has no active key: the operator chose the key, so the press fails
-/// rather than quietly asking for Touch ID instead.
+/// other open one in the scope, and return the challenge: for a security key
+/// with the scope's active credentials as its allow-list, for the Mac key
+/// bound to the scope's one active Mac key. Refused with nothing issued when
+/// the scope has no active key of that signer: the operator chose the key, so
+/// the press fails rather than quietly asking for another.
 pub(crate) async fn issue(
     db: &LocalDb,
     scope: &SecurityKeyScope,
+    signer: Signer,
     id: CeremonyId,
     context: CeremonyContext,
     client_data_hash: [u8; 32],
-) -> Result<ActChallenge, String> {
-    issue_at(db, scope, id, context, client_data_hash, now_ms()).await
+) -> Result<IssuedChallenge, String> {
+    issue_at(db, scope, signer, id, context, client_data_hash, now_ms()).await
 }
 
 async fn issue_at(
     db: &LocalDb,
     scope: &SecurityKeyScope,
+    signer: Signer,
     id: CeremonyId,
     context: CeremonyContext,
     client_data_hash: [u8; 32],
     created_at_ms: i64,
-) -> Result<ActChallenge, String> {
-    let active = keys::active_keys(db, scope)
-        .await
-        .map_err(|error| error.to_string())?;
-    if active.is_empty() {
-        return Err(
-            "No security key is enrolled on this Mac; choose Touch ID or the Mac password".into(),
-        );
-    }
+) -> Result<IssuedChallenge, String> {
     let expires_at_ms = created_at_ms + CEREMONY_LIFETIME_MS;
+    let (ceremony_signer, challenge) = match signer {
+        Signer::SecurityKey => {
+            let active = keys::active_keys(db, scope)
+                .await
+                .map_err(|error| error.to_string())?;
+            if active.is_empty() {
+                return Err(
+                    "No security key is enrolled on this Mac; choose another way to approve".into(),
+                );
+            }
+            (
+                CeremonySigner::SecurityKey,
+                IssuedChallenge::SecurityKey(ActChallenge {
+                    ceremony_id: id.as_str().to_string(),
+                    client_data_hash,
+                    allow_credentials: active.into_iter().map(|key| key.credential_id).collect(),
+                    expires_at_ms,
+                }),
+            )
+        }
+        Signer::MacKey => {
+            let key = active_mac_key(db, scope, created_at_ms)
+                .await
+                .map_err(|error| error.to_string())?
+                .ok_or("This Mac has no enrolled key; choose another way to approve")?;
+            let record = key
+                .id
+                .mac_record_id()
+                .ok_or("This Mac's key has an unreadable id")?
+                .to_string();
+            (
+                CeremonySigner::MacKey(key.id),
+                IssuedChallenge::MacKey(mac_key::Challenge {
+                    ceremony_id: id.as_str().to_string(),
+                    key_id: record,
+                    client_data_hash,
+                    expires_at_ms,
+                }),
+            )
+        }
+    };
     ceremonies::prepare(
         db,
         &NewCeremony {
-            id: id.clone(),
+            id,
             scope: scope.clone(),
+            signer: ceremony_signer,
             context,
             client_data_hash,
             created_at_ms,
@@ -284,21 +383,28 @@ async fn issue_at(
     )
     .await
     .map_err(|error| error.to_string())?;
-    Ok(ActChallenge {
-        ceremony_id: id.as_str().to_string(),
-        client_data_hash,
-        allow_credentials: active.into_iter().map(|key| key.credential_id).collect(),
-        expires_at_ms,
-    })
+    Ok(challenge)
+}
+
+/// The scope's active Mac key after settling any forced removal due at `now`,
+/// so a key whose cooldown has passed is never bound or verified.
+async fn active_mac_key(
+    db: &LocalDb,
+    scope: &SecurityKeyScope,
+    now: i64,
+) -> cairn_db::storage::DbResult<Option<mac_keys::ProtectedMacKey>> {
+    mac_keys::signers(db, scope, now).await?;
+    mac_keys::active(db, scope).await
 }
 
 /// Issue an operator-act challenge with the actual persisted nonce and times.
 pub async fn prepare_operator_act(
     db: &LocalDb,
     scope: &SecurityKeyScope,
+    signer: Signer,
     command: &str,
     encode: impl FnOnce(&CeremonyId, i64, i64) -> Result<cairn_common::operator_act::EncodedAct, String>,
-) -> Result<(ActChallenge, String), String> {
+) -> Result<(IssuedChallenge, String), String> {
     let id = CeremonyId::mint();
     let now = now_ms();
     let encoded = encode(&id, now, now + CEREMONY_LIFETIME_MS)?;
@@ -307,23 +413,32 @@ pub async fn prepare_operator_act(
         version: u32::from(cairn_common::operator_act::VERSION),
         command: command.into(),
     };
-    let challenge = issue_at(db, scope, id, context, encoded.client_data_hash(), now).await?;
+    let challenge = issue_at(
+        db,
+        scope,
+        signer,
+        id,
+        context,
+        encoded.client_data_hash(),
+        now,
+    )
+    .await?;
     Ok((challenge, encoded.summary))
 }
 
-/// Rebuild the issued hash from current facts, verify the assertion and
+/// Rebuild the issued hash from current facts, verify the signature and
 /// spend the challenge before any handler is allowed to apply its act.
 pub async fn claim_operator_act(
     db: &LocalDb,
     scope: &SecurityKeyScope,
     command: &str,
-    presented: &ActAssertion,
+    presented: &PresentedProof,
     template: &AppearanceSnapshot,
     encode: impl FnOnce(&CeremonyId, i64, i64) -> Result<cairn_common::operator_act::EncodedAct, String>,
 ) -> Result<AppearanceSnapshot, Refusal> {
     desktop_template(template).map_err(Refusal::Refused)?;
-    let id = CeremonyId::parse(&presented.ceremony_id)
-        .ok_or_else(|| Refusal::Refused("That is not a security-key ceremony".into()))?;
+    let id = CeremonyId::parse(presented.ceremony_id())
+        .ok_or_else(|| Refusal::Refused(NOT_A_CEREMONY.into()))?;
     let ceremony = open_ceremony(db, scope, &id, CeremonyPurpose::OperatorAct).await?;
     let encoded = encode(&id, ceremony.created_at_ms, ceremony.expires_at_ms);
     let matches = encoded.is_ok_and(|encoded| {
@@ -408,15 +523,14 @@ pub(crate) fn desktop_template(template: &AppearanceSnapshot) -> Result<(), Stri
 pub async fn verify(
     db: &LocalDb,
     scope: &SecurityKeyScope,
-    presented: &ActAssertion,
+    presented: &PresentedProof,
     expected: &CeremonyContext,
     act: &SecretAct<'_>,
     template: &AppearanceSnapshot,
 ) -> Result<VerifiedAct, Refusal> {
     let refused = |why: &str| Refusal::Refused(why.to_string());
     desktop_template(template).map_err(Refusal::Refused)?;
-    let id = CeremonyId::parse(&presented.ceremony_id)
-        .ok_or_else(|| refused("That is not a security-key ceremony"))?;
+    let id = CeremonyId::parse(presented.ceremony_id()).ok_or_else(|| refused(NOT_A_CEREMONY))?;
     // Taken, not read: whatever follows, this ceremony is never verified
     // again, so a duplicate completion cannot reach the effect.
     let salt = salts(|salts| salts.remove(id.as_str()));
@@ -481,13 +595,13 @@ async fn open_ceremony(
 pub(crate) async fn verify_issued(
     db: &LocalDb,
     scope: &SecurityKeyScope,
-    presented: &ActAssertion,
+    presented: &PresentedProof,
     purpose: CeremonyPurpose,
     template: &AppearanceSnapshot,
 ) -> Result<VerifiedAct, Refusal> {
     desktop_template(template).map_err(Refusal::Refused)?;
-    let id = CeremonyId::parse(&presented.ceremony_id)
-        .ok_or_else(|| Refusal::Refused("That is not a security-key ceremony".into()))?;
+    let id = CeremonyId::parse(presented.ceremony_id())
+        .ok_or_else(|| Refusal::Refused(NOT_A_CEREMONY.into()))?;
     let ceremony = open_ceremony(db, scope, &id, purpose).await?;
     verify_ceremony(db, scope, id, &ceremony, presented, template).await
 }
@@ -514,7 +628,8 @@ fn coverage(context: &CeremonyContext) -> Option<SignedCoverage> {
             version: SECRET_ACT_ENCODING_VERSION,
         }),
         CeremonyContext::EnrollmentRegistration { .. }
-        | CeremonyContext::EnrollmentPossession { .. } => None,
+        | CeremonyContext::EnrollmentPossession { .. }
+        | CeremonyContext::MacKeyEnrollment { .. } => None,
     }
 }
 
@@ -523,7 +638,7 @@ async fn verify_ceremony(
     scope: &SecurityKeyScope,
     id: CeremonyId,
     ceremony: &Ceremony,
-    presented: &ActAssertion,
+    presented: &PresentedProof,
     template: &AppearanceSnapshot,
 ) -> Result<VerifiedAct, Refusal> {
     let refused = |why: &str| Refusal::Refused(why.to_string());
@@ -532,13 +647,71 @@ async fn verify_ceremony(
         return Err(refused("An enrollment ceremony approves no act"));
     };
     let now = now_ms();
+    let identity_error = |error: cairn_common::identity::IdentityValidationError| {
+        Refusal::Refused(error.to_string())
+    };
+    let signed = SignedDigest::new(coverage, ceremony.client_data_hash).map_err(identity_error)?;
+    let (record, proof) = match presented {
+        PresentedProof::SecurityKey(presented) => {
+            if ceremony.signer != CeremonySigner::SecurityKey {
+                burn(db, scope, &id, Burn::Failed).await;
+                return Err(refused(
+                    "This approval was issued for this Mac's key, not a security key; nothing was done",
+                ));
+            }
+            verify_security_key(db, scope, &id, ceremony, presented, signed, now).await?
+        }
+        PresentedProof::MacKey(presented) => {
+            let CeremonySigner::MacKey(bound) = &ceremony.signer else {
+                burn(db, scope, &id, Burn::Failed).await;
+                return Err(refused(
+                    "This approval was issued for a security key, not this Mac's key; nothing was done",
+                ));
+            };
+            verify_mac_key(db, scope, &id, ceremony, bound, presented, signed, now).await?
+        }
+    };
+    let evidence = template.evidence();
+    let evidence = AppearanceEvidence::new(
+        AppearanceTransport::AuthenticatedDesktop,
+        evidence.address.clone(),
+        record,
+        now,
+        None,
+    )
+    .map_err(identity_error)?;
+    let principal = template.principal().clone();
+    let appearance = AppearanceSnapshot::new(principal.clone(), evidence, Vec::new(), None)
+        .map_err(identity_error)?;
+    Ok(VerifiedAct {
+        proof,
+        principal,
+        appearance,
+    })
+}
+
+/// A FIDO2 assertion over the ceremony's hash by an active security key whose
+/// counter, when it keeps one, rises.
+async fn verify_security_key(
+    db: &LocalDb,
+    scope: &SecurityKeyScope,
+    id: &CeremonyId,
+    ceremony: &Ceremony,
+    presented: &ActAssertion,
+    signed: SignedDigest,
+    now: i64,
+) -> Result<(VerificationRecord, KeyProof), Refusal> {
+    let refused = |why: &str| Refusal::Refused(why.to_string());
+    let identity_error = |error: cairn_common::identity::IdentityValidationError| {
+        Refusal::Refused(error.to_string())
+    };
     let assertion = &presented.assertion;
     let key = keys::protected_by_credential(db, scope, &assertion.credential_id)
         .await
         .map_err(|error| Refusal::Refused(error.to_string()))?
         .filter(|key| key.state == SecurityKeyState::Active);
     let Some(key) = key else {
-        burn(db, scope, &id, Burn::Failed).await;
+        burn(db, scope, id, Burn::Failed).await;
         return Err(refused(
             "That security key is not enrolled and active on this Mac",
         ));
@@ -555,7 +728,7 @@ async fn verify_ceremony(
     }) {
         Ok(checked) => checked,
         Err(rejected) => {
-            burn(db, scope, &id, Burn::Failed).await;
+            burn(db, scope, id, Burn::Failed).await;
             return Err(Refusal::Refused(rejected_message(rejected)));
         }
     };
@@ -563,45 +736,102 @@ async fn verify_ceremony(
         KeyAlgorithm::Es256 => ProofAlgorithm::P256EcdsaSha256,
         KeyAlgorithm::Ed25519 => ProofAlgorithm::Ed25519,
     };
-    let identity_error = |error: cairn_common::identity::IdentityValidationError| {
-        Refusal::Refused(error.to_string())
-    };
+    let coverage = *signed.coverage();
     let record = VerificationRecord::security_key_user_presence(
         id.as_str().to_string(),
         CredentialRef::new(key.id.as_str()).map_err(identity_error)?,
         algorithm,
-        SignedDigest::new(coverage, ceremony.client_data_hash).map_err(identity_error)?,
+        signed,
         now,
     )
     .map_err(identity_error)?;
-    let evidence = template.evidence();
-    let evidence = AppearanceEvidence::new(
-        AppearanceTransport::AuthenticatedDesktop,
-        evidence.address.clone(),
-        record,
+    let proof = KeyProof {
+        ceremony_id: id.clone(),
+        key_id: key.id,
+        algorithm: ProofKeyAlgorithm::Fido2(checked.algorithm()),
+        user_verified: checked.user_verified(),
+        sign_count: checked.counter(),
+        coverage,
+        client_data_hash: ceremony.client_data_hash,
+        authenticator_data: assertion.authenticator_data.clone(),
+        signature: assertion.signature.clone(),
+        pq_signature: None,
+        verified_at_ms: now,
+    };
+    Ok((record, proof))
+}
+
+/// Both halves of a Mac key signature over the ceremony's hash, by the one
+/// key the ceremony was bound to, which must still be the scope's active Mac
+/// key once any forced removal due now has settled. The signed message names
+/// the key by its bare record id.
+#[allow(clippy::too_many_arguments)]
+async fn verify_mac_key(
+    db: &LocalDb,
+    scope: &SecurityKeyScope,
+    id: &CeremonyId,
+    ceremony: &Ceremony,
+    bound: &keys::SecurityKeyId,
+    presented: &mac_key::Assertion,
+    signed: SignedDigest,
+    now: i64,
+) -> Result<(VerificationRecord, KeyProof), Refusal> {
+    let identity_error = |error: cairn_common::identity::IdentityValidationError| {
+        Refusal::Refused(error.to_string())
+    };
+    let key = active_mac_key(db, scope, now)
+        .await
+        .map_err(|error| Refusal::Refused(error.to_string()))?
+        .filter(|key| &key.id == bound && key.state == SecurityKeyState::Active);
+    let Some((key, record_id)) = key.and_then(|key| {
+        let record = key.id.mac_record_id()?.to_string();
+        Some((key, record))
+    }) else {
+        burn(db, scope, id, Burn::Failed).await;
+        return Err(Refusal::Refused(
+            "This Mac's key is not enrolled and active on this installation; nothing was done"
+                .into(),
+        ));
+    };
+    let enrolled = EnrolledMacKey {
+        key_id: &record_id,
+        p256: &key.p256,
+        mldsa65: &key.mldsa65,
+    };
+    if let Err(rejected) = mac_verifier::verify(
+        &enrolled,
+        &presented.key_id,
+        id.as_str(),
+        &ceremony.client_data_hash,
+        &presented.signatures,
+    ) {
+        burn(db, scope, id, Burn::Failed).await;
+        return Err(Refusal::Refused(format!("{rejected}; nothing was done")));
+    }
+    let coverage = *signed.coverage();
+    let record = VerificationRecord::mac_key_user_presence(
+        id.as_str().to_string(),
+        CredentialRef::new(key.id.as_str()).map_err(identity_error)?,
+        signed,
         now,
-        None,
     )
     .map_err(identity_error)?;
-    let principal = template.principal().clone();
-    let appearance = AppearanceSnapshot::new(principal.clone(), evidence, Vec::new(), None)
-        .map_err(identity_error)?;
-    Ok(VerifiedAct {
-        proof: KeyProof {
-            ceremony_id: id,
-            key_id: key.id,
-            algorithm: checked.algorithm(),
-            user_verified: checked.user_verified(),
-            sign_count: checked.counter(),
-            coverage,
-            client_data_hash: ceremony.client_data_hash,
-            authenticator_data: assertion.authenticator_data.clone(),
-            signature: assertion.signature.clone(),
-            verified_at_ms: now,
-        },
-        principal,
-        appearance,
-    })
+    let proof = KeyProof {
+        ceremony_id: id.clone(),
+        key_id: key.id,
+        algorithm: ProofKeyAlgorithm::P256MlDsa65,
+        // macOS `.userPresence` gated the signing; which factor answered is
+        // not recorded.
+        user_verified: true,
+        sign_count: 0,
+        coverage,
+        client_data_hash: ceremony.client_data_hash,
+        authenticator_data: Vec::new(),
+        signature: presented.signatures.p256.clone(),
+        pq_signature: Some(presented.signatures.mldsa65.clone()),
+        verified_at_ms: now,
+    };
+    Ok((record, proof))
 }
 
 fn rejected_message(rejected: Rejected) -> String {
@@ -619,6 +849,10 @@ pub async fn abandon(db: &LocalDb, scope: &SecurityKeyScope, id: &CeremonyId) {
 #[cfg(any(test, feature = "test-utils"))]
 #[path = "security_key_acts/test_authenticator.rs"]
 pub mod test_authenticator;
+
+#[cfg(any(test, feature = "test-utils"))]
+#[path = "security_key_acts/test_mac_key.rs"]
+pub mod test_mac_key;
 
 #[cfg(test)]
 #[path = "security_key_acts/tests.rs"]

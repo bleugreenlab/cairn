@@ -103,6 +103,10 @@
 pub mod broker;
 pub mod crossing;
 pub mod lease;
+pub mod local_verification;
+pub mod mac_key_enrollment;
+pub mod mac_key_notices;
+pub mod mac_key_verification;
 pub mod prose_scrub;
 pub mod remediation;
 pub mod sanitize;
