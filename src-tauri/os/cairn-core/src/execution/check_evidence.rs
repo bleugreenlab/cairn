@@ -97,7 +97,17 @@ pub(crate) struct Transfers {
     pub(crate) self_skips: usize,
     pub(crate) ledger_only_skips: usize,
     pub(crate) tier_overlap: usize,
+    /// First-attempt failed rows replaced by the same identity's row from the
+    /// runner's in-place rerun ([`RERUN_PASS`]), which enumerates them again.
+    pub(crate) rerun_superseded: usize,
+    /// Rerun rows that passed only by self-skipping: dropped, so the first
+    /// attempt's failure stands.
+    pub(crate) rerun_declined: usize,
 }
+
+/// The pass name of the rust runner's in-place rerun of a few fast failures in
+/// the same build (docs/checks.md, "Rerunning a few fast failures").
+pub(crate) const RERUN_PASS: &str = "rerun";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -124,6 +134,11 @@ pub struct EvidenceAccounting {
     pub(crate) blocked_by: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) uninstrumented: Vec<String>,
+    /// The Summary line the runner's in-place rerun printed, whether its rows
+    /// were folded in (a [`RERUN_PASS`] pass) or the rerun was void. The lane's
+    /// output prints it after the pass's own Summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rerun_summary: Option<String>,
 }
 
 /// The accounting contract this core reads.
@@ -162,7 +177,13 @@ impl EvidenceAccounting {
         }
         accounting.blocked_by = accounting.blocked_by.as_deref().map(cap);
         accounting.uninstrumented = cap_ids(&accounting.uninstrumented);
+        accounting.rerun_summary = accounting.rerun_summary.as_deref().map(cap);
         Some(accounting)
+    }
+
+    /// Whether a rerun's rows were folded into the handed-off rows.
+    pub(crate) fn folded_rerun(&self) -> bool {
+        self.passes.iter().any(|pass| pass.pass == RERUN_PASS)
     }
 }
 
@@ -547,18 +568,34 @@ pub fn reconcile_evidence(inputs: EvidenceInputs<'_>) -> EvidenceReconciliation 
                 transfers.tier_overlap,
                 "global-pass rows were dropped for an identity the local pass holds",
             ),
+            (
+                transfers.rerun_superseded,
+                "first-attempt failures were superseded by a rerun of the same identity in the same build",
+            ),
+            (
+                transfers.rerun_declined,
+                "rerun rows were dropped because the test self-skipped on its rerun; its first-attempt failure stands",
+            ),
         ] {
             if count > 0 {
                 notes.push(format!("{count} {what}"));
             }
         }
         // Runner terminals -> handed-off rows, under the named transfers.
+        // A rerun enumerates its identities a second time; each keeps one row.
+        // A superseded first attempt was a failure, and a declined rerun row
+        // was a pass, so both transfers are exact by status.
         let expected_rows =
             (enumerated.total() + transfers.ledger_only_skips + collection + stderr_only)
-                .checked_sub(transfers.tier_overlap);
+                .checked_sub(
+                    transfers.tier_overlap + transfers.rerun_superseded + transfers.rerun_declined,
+                );
         let expected_status = (transfers.tier_overlap == 0).then(|| StatusCounts {
-            passed: enumerated.passed.saturating_sub(transfers.self_skips),
-            failed: enumerated.failed + collection + stderr_only,
+            passed: enumerated
+                .passed
+                .saturating_sub(transfers.self_skips + transfers.rerun_declined),
+            failed: (enumerated.failed + collection + stderr_only)
+                .saturating_sub(transfers.rerun_superseded),
             skipped: enumerated.skipped + transfers.self_skips + transfers.ledger_only_skips,
             deferred: enumerated.deferred,
         });
@@ -763,6 +800,67 @@ impl EvidenceReconciliation {
             ));
         }
         lines
+    }
+}
+
+/// A whole-suite rust-tests lane whose runner reran two of its failures in the
+/// same build: one passed on attempt 2 (flaky), one failed again. The output is
+/// the lane's as the executor hands it back, both Summaries and the result line.
+#[cfg(test)]
+pub(crate) mod rerun_fixture {
+    use crate::execution::check_parsers::RESULT_ARTIFACT_JSON_MARKER;
+    use serde_json::json;
+
+    pub(crate) const FLAKY: &str = "cairn-models::cairn_models$tests::flaky";
+    pub(crate) const FAILS: &str = "cairn-models::cairn_models$tests::fails";
+    const FIRST: &str = "Summary [   1.000s] 3 tests run: 1 passed, 2 failed, 0 skipped";
+    const RERUN: &str = "Summary [   0.100s] 2 tests run: 1 passed, 1 failed, 1 skipped";
+
+    /// The result document, with or without the rerun's named transfer.
+    pub(crate) fn artifact(rerun_superseded: usize) -> serde_json::Value {
+        let pass = |name: &str,
+                    started: usize,
+                    enumerated: [usize; 2],
+                    runner: [usize; 4],
+                    filtered: usize| {
+            let [passed, failed] = enumerated;
+            let [total, r_passed, r_failed, r_skipped] = runner;
+            json!({
+                "pass": name, "processes": 1, "started": started,
+                "enumerated": {"passed": passed, "failed": failed, "skipped": 0, "deferred": 0},
+                "unresolved": 0, "unresolvedIds": [],
+                "runner": {"source": "nextest-summary", "total": total, "passed": r_passed,
+                    "failed": r_failed, "skipped": r_skipped, "timedOut": 0},
+                "runnerReconciled": true, "filteredSkips": filtered, "skipWitnesses": 0,
+                "terminalWithoutStart": 0, "retried": 0, "collectionFailures": 0, "stderrOnlyFailures": 0,
+            })
+        };
+        json!({
+            "schemaVersion": 1, "parser": "nextest", "complete": true, "selection": "full", "undeclaredSkips": 0,
+            "report": format!("{FIRST}\nnextest enumeration: 1 passed, 2 failed, 0 skipped, 0 deferred; 0 filtered skips\n{RERUN}\nnextest rerun (same build): 1 of 2 failing test(s) passed on attempt 2 and are recorded flaky: {FLAKY}; 1 failed again: {FAILS}"),
+            "tests": [
+                {"id": "cairn-models::cairn_models$tests::passes", "status": "passed", "durationMs": 5, "attempts": 1, "retried": false, "flaky": false},
+                {"id": FLAKY, "status": "passed", "durationMs": 7, "attempts": 2, "retried": true, "flaky": true},
+                {"id": FAILS, "status": "failed", "durationMs": 9, "attempts": 2, "retried": true, "flaky": false,
+                    "failureMessage": "thread 'tests::fails' panicked at src/lib.rs:9:5:\nboom"},
+            ],
+            "accounting": {
+                "version": 1,
+                "inventory": {"state": "unavailable", "reason": "nextest enumerates at run time"},
+                "passes": [pass("full", 3, [1, 2], [3, 1, 2, 0], 0), pass("rerun", 2, [1, 1], [3, 1, 1, 1], 1)],
+                "transfers": {"selfSkips": 0, "ledgerOnlySkips": 0, "tierOverlap": 0,
+                    "rerunSuperseded": rerun_superseded, "rerunDeclined": 0},
+                "final": {"passed": 2, "failed": 1, "skipped": 0, "deferred": 0, "rows": 3, "duplicateIds": 0},
+                "rerunSummary": RERUN,
+            },
+        })
+    }
+
+    /// The lane's output: the pass's Summary, the rerun's after it, then the result.
+    pub(crate) fn lane_output(artifact: &serde_json::Value) -> String {
+        format!(
+            "        FAIL [   0.020s] cairn-models tests::flaky\n     {FIRST}\nℹ️  rerunning 2 failing test(s) in the same build\n        SKIP [         ] cairn-models tests::passes\n     {RERUN}\n{RESULT_ARTIFACT_JSON_MARKER}{artifact}\n"
+        )
     }
 }
 
@@ -1220,6 +1318,31 @@ mod tests {
         assert_eq!(classify(Some(true)), EvidenceClass::NoResultAuthority);
         assert_eq!(classify(None), EvidenceClass::ExitStatusOnly);
         assert_eq!(classify(Some(false)), EvidenceClass::NoEnumerationExpected);
+    }
+
+    /// A rerun enumerates its targets a second time; the rows follow from the
+    /// two passes only under the transfer that names the superseded attempts.
+    #[test]
+    fn a_rerun_reconciles_only_under_its_named_transfer() {
+        let lane = |superseded: usize| {
+            let artifact = rerun_fixture::artifact(superseded);
+            parse_check_output(COMMAND, &rerun_fixture::lane_output(&artifact)).unwrap()
+        };
+        let named = lane(2);
+        let evidence = reconcile(Some(&named), Some(&stored(2, 1, 0, 0)));
+        assert_eq!(evidence.class, EvidenceClass::Accounted, "{evidence:#?}");
+        assert!(evidence.findings.is_empty());
+        assert!(evidence
+            .notes
+            .iter()
+            .any(|note| note.contains("2 first-attempt failures were superseded by a rerun")));
+
+        let unnamed = reconcile(Some(&lane(0)), Some(&stored(2, 1, 0, 0)));
+        assert_eq!(unnamed.class, EvidenceClass::Incomplete);
+        assert!(unnamed
+            .findings
+            .iter()
+            .any(|finding| finding.contains("under the named transfers")));
     }
 
     #[test]

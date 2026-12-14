@@ -53,7 +53,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::execution::check_evidence::{EvidenceAccounting, Ingestion, NAMED_IDS};
+use crate::execution::check_evidence::{EvidenceAccounting, Ingestion, NAMED_IDS, RERUN_PASS};
 
 /// Chars of failure detail inlined per failing check into either surface (the
 /// write-cadence inline summary and the turn-end `### Systematic checks`
@@ -856,7 +856,12 @@ fn reconcile_nextest_summary(mut parsed: ParsedCheckResult, output: &str) -> Par
         return parsed;
     }
     let report = parsed.report.as_deref().unwrap_or("");
-    let Some(summary) = witnessed_pass_summary(report, output) else {
+    let rerun_summary = parsed
+        .accounting
+        .as_ref()
+        .and_then(|accounting| accounting.rerun_summary.clone());
+    let Some((summary, rerun)) = witnessed_pass_summary(report, output, rerun_summary.as_deref())
+    else {
         if format!("{output}\n{report}")
             .lines()
             .any(|line| strip_ansi(line).trim_start().starts_with("Summary ["))
@@ -875,21 +880,37 @@ fn reconcile_nextest_summary(mut parsed: ParsedCheckResult, output: &str) -> Par
         .filter(|test| test.status == "skipped" && test.skip_reason.is_some())
         .count();
     // nextest tallies a test its filter left out as skipped but reports no row
-    // for it; the producer names those as its passes' `filteredSkips`.
+    // for it; the producer names those as its passes' `filteredSkips`. A
+    // rerun's own filtered skips belong to the rerun's Summary, not this one.
     let filtered_skips: usize = parsed.accounting.as_ref().map_or(0, |accounting| {
         accounting
             .passes
             .iter()
+            .filter(|pass| pass.pass != RERUN_PASS)
             .map(|pass| pass.filtered_skips)
             .sum()
     });
-    let matched = parsed.passed.checked_add(self_skipped) == Some(summary.passed)
-        && parsed.failed == summary.failed + summary.timed_out
-        && parsed
-            .skipped
-            .checked_sub(self_skipped)
-            .and_then(|skipped| skipped.checked_add(filtered_skips))
-            == Some(summary.skipped)
+    // A folded rerun moved each failure whose rerun passed (less the reruns
+    // that passed only by self-skipping) from failed to passed.
+    let folded = parsed
+        .accounting
+        .as_ref()
+        .filter(|accounting| accounting.folded_rerun());
+    let promoted = match (folded, rerun) {
+        (None, _) => Some(0),
+        (Some(accounting), Some(rerun)) => rerun
+            .passed
+            .checked_sub(accounting.transfers.rerun_declined),
+        (Some(_), None) => None,
+    };
+    let matched = promoted.is_some_and(|promoted| {
+        parsed.passed.checked_add(self_skipped) == summary.passed.checked_add(promoted)
+            && parsed.failed.checked_add(promoted) == Some(summary.failed + summary.timed_out)
+    }) && parsed
+        .skipped
+        .checked_sub(self_skipped)
+        .and_then(|skipped| skipped.checked_add(filtered_skips))
+        == Some(summary.skipped)
         && parsed.deferred == 0;
     if !matched {
         parsed.complete = false;
@@ -1824,7 +1845,15 @@ static NEXTEST_SUMMARY_QUALIFIER: LazyLock<Regex> =
 /// report naming an earlier pass, a line the runner never printed, or two lines
 /// at once is not witnessed. A report that names no Summary (an older producer)
 /// needs the output's one unambiguous Summary.
-fn witnessed_pass_summary(report: &str, output: &str) -> Option<NextestSummaryCounts> {
+///
+/// The one later Summary allowed is the runner's in-place rerun's, which the
+/// producer names as `rerun_summary`: the output must then end with the pass's
+/// Summary followed by that one, and its counts come back beside the pass's.
+fn witnessed_pass_summary(
+    report: &str,
+    output: &str,
+    rerun_summary: Option<&str>,
+) -> Option<(NextestSummaryCounts, Option<NextestSummaryCounts>)> {
     let summary_rows = |text: &str| -> Vec<String> {
         strip_ansi(text)
             .lines()
@@ -1833,16 +1862,41 @@ fn witnessed_pass_summary(report: &str, output: &str) -> Option<NextestSummaryCo
             .map(str::to_string)
             .collect()
     };
+    let rerun = rerun_summary.map(|line| strip_ansi(line).trim().to_string());
     let mut claimed = summary_rows(report);
+    // The rerun's line is the report's last occurrence of it. Only that one is
+    // set aside: a rerun that failed the same test in the same time prints a
+    // Summary byte-identical to the pass's, which still claims the pass.
+    if let Some(at) = rerun
+        .as_ref()
+        .and_then(|rerun| claimed.iter().rposition(|line| line == rerun))
+    {
+        claimed.remove(at);
+    }
     claimed.sort_unstable();
     claimed.dedup();
-    match claimed.as_slice() {
-        [] => nextest_summary_counts(output),
-        [line] => (summary_rows(output).last() == Some(line))
-            .then(|| nextest_summary_counts(line))
-            .flatten(),
-        _ => None,
+    let claim = match claimed.as_slice() {
+        [] if rerun.is_none() => {
+            return nextest_summary_counts(output).map(|counts| (counts, None))
+        }
+        [line] => line.clone(),
+        _ => return None,
+    };
+    let tail: Vec<&String> = std::iter::once(&claim).chain(rerun.as_ref()).collect();
+    let printed = summary_rows(output);
+    let witnessed = printed.len() >= tail.len()
+        && printed[printed.len() - tail.len()..]
+            .iter()
+            .zip(&tail)
+            .all(|(printed, claimed)| printed == *claimed);
+    if !witnessed {
+        return None;
     }
+    let rerun = match &rerun {
+        Some(line) => Some(nextest_summary_counts(line)?),
+        None => None,
+    };
+    Some((nextest_summary_counts(&claim)?, rerun))
 }
 
 /// One unambiguous Summary witness. The retained report may repeat the same
@@ -3000,6 +3054,95 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
         let output = format!("{first}\n{first}\n{RESULT_ARTIFACT_JSON_MARKER}{repeated}\n");
         assert!(
             parse_check_output("bun run test:rust", &output)
+                .unwrap()
+                .complete
+        );
+    }
+
+    /// A rerun prints a second Summary after the pass's own. It is witnessed
+    /// only when the producer names it, and only in that order; then the
+    /// pass's Summary reconciles with rows a rerun moved from failed to passed.
+    #[test]
+    fn a_named_rerun_summary_is_witnessed_after_the_pass_and_its_promotions_reconcile() {
+        use crate::execution::check_evidence::rerun_fixture;
+        let artifact = rerun_fixture::artifact(2);
+        let parsed =
+            parse_check_output("bun run test:rust", &rerun_fixture::lane_output(&artifact))
+                .unwrap();
+        assert!(parsed.complete, "{:?}", parsed.report);
+        assert_eq!((parsed.passed, parsed.failed, parsed.skipped), (2, 1, 0));
+
+        // The producer did not name the rerun's Summary: two claims, no witness.
+        let mut unnamed = artifact.clone();
+        unnamed["accounting"]
+            .as_object_mut()
+            .unwrap()
+            .remove("rerunSummary");
+        let parsed =
+            parse_check_output("bun run test:rust", &rerun_fixture::lane_output(&unnamed)).unwrap();
+        assert!(!parsed.complete);
+        assert!(parsed.report.unwrap().starts_with(AMBIGUOUS_SUMMARY));
+
+        // The rerun's Summary printed before the pass's: not the lane's order.
+        let output = rerun_fixture::lane_output(&artifact);
+        let lines: Vec<&str> = output.lines().collect();
+        let reordered = [lines[0], lines[4], lines[2], lines[3], lines[1], lines[5]].join("\n");
+        let parsed = parse_check_output("bun run test:rust", &reordered).unwrap();
+        assert!(!parsed.complete);
+
+        // A rerun that promoted nothing cannot explain a pass the Summary lacks.
+        let mut unpromoted = artifact.clone();
+        unpromoted["accounting"]["rerunSummary"] =
+            "Summary [   0.100s] 2 tests run: 0 passed, 2 failed, 1 skipped".into();
+        let output = rerun_fixture::lane_output(&unpromoted).replace(
+            "Summary [   0.100s] 2 tests run: 1 passed, 1 failed, 1 skipped",
+            "Summary [   0.100s] 2 tests run: 0 passed, 2 failed, 1 skipped",
+        );
+        let parsed = parse_check_output("bun run test:rust", &output).unwrap();
+        assert!(!parsed.complete);
+        assert!(parsed
+            .report
+            .unwrap()
+            .starts_with("nextest Summary/enumeration mismatch"));
+    }
+
+    /// A fixed suite whose one failure failed again on its rerun, in the same
+    /// rounded time: both passes print the same Summary, and both are witnessed.
+    #[test]
+    fn a_rerun_summary_identical_to_the_pass_still_witnesses_both() {
+        use serde_json::json;
+        let summary = "Summary [   0.010s] 1 test run: 0 passed, 1 failed, 0 skipped";
+        let pass = |name: &str| {
+            json!({
+                "pass": name, "processes": 1, "started": 1,
+                "enumerated": {"passed": 0, "failed": 1, "skipped": 0, "deferred": 0},
+                "unresolved": 0, "unresolvedIds": [],
+                "runner": {"source": "nextest-summary", "total": 1, "passed": 0, "failed": 1, "skipped": 0, "timedOut": 0},
+                "runnerReconciled": true, "filteredSkips": 0,
+            })
+        };
+        let artifact = json!({
+            "schemaVersion": 1, "parser": "nextest", "complete": true, "selection": "full", "undeclaredSkips": 0,
+            "report": format!("{summary}\nnextest enumeration: 0 passed, 1 failed\n{summary}\nnextest rerun (same build): 0 of 1 failing test(s) passed on attempt 2"),
+            "tests": [{"id": "c::c$t", "status": "failed", "attempts": 2, "retried": true, "flaky": false, "failureMessage": "boom"}],
+            "accounting": {
+                "version": 1,
+                "inventory": {"state": "unavailable", "reason": "x"},
+                "passes": [pass("targeted"), pass("rerun")],
+                "transfers": {"rerunSuperseded": 1},
+                "final": {"passed": 0, "failed": 1, "skipped": 0, "deferred": 0, "rows": 1, "duplicateIds": 0},
+                "rerunSummary": summary,
+            },
+        });
+        let output =
+            format!("     {summary}\n     {summary}\n{RESULT_ARTIFACT_JSON_MARKER}{artifact}\n");
+        let parsed = parse_check_output("bun run test:rust suite -p c --lib", &output).unwrap();
+        assert!(parsed.complete, "{:?}", parsed.report);
+        assert_eq!((parsed.passed, parsed.failed), (0, 1));
+        // The same lane that printed the Summary only once has lost a pass.
+        let once = format!("     {summary}\n{RESULT_ARTIFACT_JSON_MARKER}{artifact}\n");
+        assert!(
+            !parse_check_output("bun run test:rust suite -p c --lib", &once)
                 .unwrap()
                 .complete
         );

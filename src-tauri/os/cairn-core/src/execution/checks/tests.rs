@@ -3874,6 +3874,21 @@ fn outcome(name: &str, passed: bool, exit_code: Option<i32>) -> CheckOutcome {
     }
 }
 
+/// A lane the runner turned green by rerunning a failure in the same build is
+/// never served again: its flaky row is evidence about this run alone.
+#[test]
+fn a_lane_green_on_a_rerun_is_never_reused() {
+    use crate::execution::check_evidence::rerun_fixture;
+    let parsed = crate::execution::check_parsers::parse_check_output(
+        "bun run test:rust",
+        &rerun_fixture::lane_output(&rerun_fixture::artifact(2)),
+    )
+    .unwrap();
+    assert!(parsed.complete);
+    let decision = check_reuse_decision("bun run test:rust", None, Some(&parsed));
+    assert!(!decision.reusable);
+}
+
 #[test]
 fn an_off_pin_green_reads_unverified_inline_and_is_never_reused() {
     let output = "Ran 716 tests across 56 files.\nCAIRN_CHECK_RESULT_JSON={\"schemaVersion\":1,\"parser\":\"bun-test\",\"unverified\":\"runtime bun 1.3.13 ≠ pinned 1.4.4\"}\n";

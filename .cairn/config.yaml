@@ -139,6 +139,7 @@ checks:
     - scripts/lib/lane-phases.ts
     - scripts/lib/nextest-heartbeat.ts
     - scripts/lib/nextest-output.ts
+    - scripts/lib/nextest-rerun.ts
     - scripts/lib/os-gated-tests.ts
     - scripts/lib/plan-audit.ts
     - scripts/lib/rust-cfg-test.ts
@@ -147,6 +148,7 @@ checks:
     - scripts/lib/rust-test-scratch.ts
     - scripts/lib/skip-ledger.ts
     - scripts/lib/source-scans.ts
+    - scripts/lib/whole-surface-guards.ts
     - scripts/lib/static-reads.ts
     - scripts/lib/structured-test-result.ts
     - scripts/lib/vitest-failures.ts
@@ -218,6 +220,7 @@ checks:
     - scripts/lib/lane-phases.ts
     - scripts/lib/nextest-heartbeat.ts
     - scripts/lib/nextest-output.ts
+    - scripts/lib/nextest-rerun.ts
     - scripts/lib/os-gated-tests.ts
     - scripts/lib/plan-audit.ts
     - scripts/lib/rust-cfg-test.ts
@@ -226,6 +229,7 @@ checks:
     - scripts/lib/rust-test-scratch.ts
     - scripts/lib/skip-ledger.ts
     - scripts/lib/source-scans.ts
+    - scripts/lib/whole-surface-guards.ts
     - scripts/lib/static-reads.ts
     - scripts/lib/structured-test-result.ts
     - scripts/lib/vitest-failures.ts
@@ -300,6 +304,7 @@ checks:
     - scripts/lib/lane-phases.ts
     - scripts/lib/nextest-heartbeat.ts
     - scripts/lib/nextest-output.ts
+    - scripts/lib/nextest-rerun.ts
     - scripts/lib/os-gated-tests.ts
     - scripts/lib/plan-audit.ts
     - scripts/lib/rust-cfg-test.ts
@@ -308,6 +313,7 @@ checks:
     - scripts/lib/rust-test-scratch.ts
     - scripts/lib/skip-ledger.ts
     - scripts/lib/source-scans.ts
+    - scripts/lib/whole-surface-guards.ts
     - scripts/lib/static-reads.ts
     - scripts/lib/structured-test-result.ts
     - scripts/lib/vitest-failures.ts
@@ -446,6 +452,7 @@ checks:
     - scripts/lib/rust-process-outcome.ts
     - scripts/lib/skip-ledger.ts
     - scripts/lib/source-scans.ts
+    - scripts/lib/whole-surface-guards.ts
     - scripts/lib/static-reads.ts
     - scripts/lib/structured-test-result.ts
     - scripts/lib/vitest-failures.ts
@@ -941,6 +948,7 @@ checks:
     - scripts/lib/rust-related.ts
     - scripts/lib/skip-ledger.ts
     - scripts/lib/source-scans.ts
+    - scripts/lib/whole-surface-guards.ts
     - scripts/lib/static-reads.ts
     - scripts/lib/structured-test-result.ts
     - scripts/lib/vitest-failures.ts
@@ -1008,6 +1016,7 @@ checks:
     - scripts/lib/rust-related.ts
     - scripts/lib/skip-ledger.ts
     - scripts/lib/source-scans.ts
+    - scripts/lib/whole-surface-guards.ts
     - scripts/lib/static-reads.ts
     - scripts/lib/structured-test-result.ts
     - scripts/lib/vitest-failures.ts

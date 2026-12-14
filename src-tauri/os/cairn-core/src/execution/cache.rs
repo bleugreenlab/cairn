@@ -5850,6 +5850,63 @@ pub(crate) mod tests {
             }
         );
     }
+    /// A lane whose runner reran two failures in the same build, from its
+    /// output through ingestion to the store: the flaky pass and the repeat
+    /// failure persist whole with both attempts, and the observation reads back
+    /// accounted for.
+    #[tokio::test]
+    async fn a_rerun_lane_persists_its_flaky_and_repeat_failures_with_both_attempts() {
+        use crate::execution::check_evidence::{
+            reconcile_evidence, rerun_fixture, EvidenceClass, EvidenceInputs,
+        };
+        let db = cache_db().await;
+        let parsed = crate::execution::check_parsers::parse_check_output(
+            "bun run test:rust",
+            &rerun_fixture::lane_output(&rerun_fixture::artifact(2)),
+        )
+        .unwrap();
+        let mut write = observation("obs-rerun", "commit-rerun", "env-rerun");
+        write.selection = Some("full".to_string());
+        write.verdict = "failed".into();
+        write.exit_code = 100;
+        write.reusable = false;
+        write.target_results_json = Some(serde_json::to_string(&parsed).unwrap());
+        write.tests = parsed.tests.iter().map(CheckTestResultRow::from).collect();
+        record_fresh_check_observation(db.clone(), write.clone()).unwrap();
+
+        for (id, status, flaky) in [
+            (rerun_fixture::FLAKY, "passed", 1),
+            (rerun_fixture::FAILS, "failed", 0),
+        ] {
+            let stored = db
+                .query_opt_i64(
+                    "SELECT COUNT(*) FROM check_test_results WHERE observation_id='obs-rerun' AND test_id=?1 AND status=?2 AND flaky=?3 AND attempt_count=2",
+                    (id, status, flaky),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                stored,
+                Some(1),
+                "{id} is stored {status}, flaky={flaky}, on attempt 2"
+            );
+        }
+        let projection =
+            get_check_result_observation_by_handle(db.clone(), "project-a", &write.public_handle)
+                .unwrap()
+                .unwrap();
+        let evidence = reconcile_evidence(EvidenceInputs {
+            parsed: projection.verdict_result.as_ref(),
+            failure_kind: projection.failure_kind.as_deref(),
+            expects_enumeration: Some(true),
+            persisted: Some(&projection.persisted_counts),
+            reused_from: None,
+            retained_tally_mismatch: None,
+        });
+        assert_eq!(evidence.class, EvidenceClass::Accounted, "{evidence:#?}");
+        assert!(evidence.findings.is_empty());
+    }
+
     /// The observation read carries the compact result, accounting included,
     /// and the shared classification reconciles it against the stored rows. The
     /// second observation is the negative control: its writer was handed one
