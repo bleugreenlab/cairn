@@ -2818,6 +2818,19 @@ pub(super) mod background_completion_tests {
             "dependency suspension must not masquerade as user_stop"
         );
 
+        // Installed before the final child settles: with two children the
+        // successor launches when `j-c2` settles, not on the `j-c1` calls below.
+        if fail_goal_event {
+            orch.db
+                .local
+                .execute_script(
+                    "CREATE TRIGGER fail_goal_event BEFORE INSERT ON events
+                       WHEN NEW.event_type = 'system:codex_goal_reactivated'
+                     BEGIN SELECT RAISE(ABORT, 'scripted transcript failure'); END;",
+                )
+                .await
+                .unwrap();
+        }
         set_job_status(&orch.db.local, "j-c1", "complete").await;
         if child_artifact.is_none() {
             for _ in 0..2 {
@@ -2844,17 +2857,6 @@ pub(super) mod background_completion_tests {
             for _ in 0..2 {
                 resume_suspended_parent_after_task_completion(&orch, "j-c2").unwrap();
             }
-        }
-        if fail_goal_event {
-            orch.db
-                .local
-                .execute_script(
-                    "CREATE TRIGGER fail_goal_event BEFORE INSERT ON events
-                       WHEN NEW.event_type = 'system:codex_goal_reactivated'
-                     BEGIN SELECT RAISE(ABORT, 'scripted transcript failure'); END;",
-                )
-                .await
-                .unwrap();
         }
         resume_suspended_parent_after_task_completion(&orch, "j-c1")
             .expect("the terminal child should launch its waiting parent");
@@ -2978,7 +2980,8 @@ pub(super) mod background_completion_tests {
     /// the release's write and its launch, and must not start a successor of
     /// its own: the release holds the job's launch lock across that window.
     /// The one successor is the release's: one provider turn, led by the
-    /// set-aside answer, with the goal reactivated before it, the spawning call
+    /// set-aside answer, with the goal reactivated right after that turn
+    /// starts (so Codex cannot open a goal turn that takes it as a steer), the spawning call
     /// answered with that answer, and the steered message delivered.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_set_aside_release_owns_the_sole_successor_while_a_child_settles() {
@@ -3127,12 +3130,13 @@ pub(super) mod background_completion_tests {
             prompt.contains("was set aside so a message from cairn://p/prj/7/1/coordinator"),
             "{prompt}"
         );
+        let lifts_pause = |request: &serde_json::Value| {
+            request["method"] == "thread/goal/set" && request["params"]["status"] == "active"
+        };
         assert!(
-            sent[..starts[0]]
-                .iter()
-                .any(|request| request["method"] == "thread/goal/set"
-                    && request["params"]["status"] == "active"),
-            "the dependency wait's goal pause is released before the successor: {sent:?}"
+            !sent[..starts[0]].iter().any(lifts_pause)
+                && sent.get(starts[0] + 1).is_some_and(lifts_pause),
+            "the dependency wait's goal pause is lifted only after the successor's turn/start: {sent:?}"
         );
         let answer = orch
             .db
