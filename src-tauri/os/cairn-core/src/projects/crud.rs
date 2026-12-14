@@ -1536,13 +1536,10 @@ mod tests {
             );
             assert!(message.contains("creation-test"), "{message}");
             assert!(db
-                .query_opt_text(
-                    "SELECT id FROM threads WHERE project_id = ?1 AND name = 'general'",
-                    (id,)
-                )
+                .query_opt_text("SELECT id FROM threads WHERE project_id = ?1", (id,))
                 .await
                 .unwrap()
-                .is_some());
+                .is_none());
         }
     }
 
