@@ -1686,6 +1686,11 @@ impl WriteStops {
             .is_some_and(|entries| entries.iter().any(|delivery| delivery.stop_requested()))
     }
 
+    /// Whether any write of `run_id` is still being served.
+    pub(crate) fn serves_run(&self, run_id: &str) -> bool {
+        self.deliveries().keys().any(|(run, _)| run == run_id)
+    }
+
     /// Whether a delivery of this call is still being served.
     pub(crate) fn is_applying(&self, run_id: &str, tool_use_id: &str) -> bool {
         self.deliveries()

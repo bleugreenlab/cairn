@@ -3914,6 +3914,208 @@ async fn owned_failure_guard_keeps_no_process_operator_stop_cancellation() {
         Some("cancelled"),
     );
 }
+/// cairn/9404, through the real Codex app-server reader: the model issues
+/// `run {waitFor}` (an `mcpToolCall` item that never completes), the callback
+/// reaches the real handler, and Codex sends `turn/completed` while the wait
+/// is still inside its inline budget. The wait must survive the turn: a
+/// durable wait row exists for the call, the call is answered in the
+/// transcript, and when the duration elapses its result reaches the job as
+/// a notice and a turn starts to carry it. Before the fix none of that
+/// happened: no row, no answer, no wake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn codex_completing_a_turn_over_an_inline_wait_keeps_the_wait_and_wakes_the_job() {
+    use crate::mcp::handlers::run::{WaitDuration, WaitFor};
+    use crate::mcp::types::McpCallbackRequest;
+    use std::time::Duration;
+
+    let db = test_db().await;
+    seed_top_level_run(&db, "r", "j", "t", "none").await;
+    db.execute_script(
+        "INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at)
+           VALUES('s','j','codex','native-thread','open',1,1,1);
+         UPDATE jobs SET current_session_id='s',model='gpt-5.5' WHERE id='j';
+         UPDATE runs SET session_id='s',project_id='p-attn',issue_id='i-attn' WHERE id='r';
+         UPDATE turns SET session_id='s' WHERE id='t';",
+    )
+    .await
+    .unwrap();
+    let (orch, emitter) = test_orchestrator_with_emitter(db, None);
+    let client = Arc::new(
+        cairn_models::codex::app_server::AppServerClient::for_test_scripted(
+            vec![Ok(serde_json::json!({"result":{"goal":null}})); 32],
+            Arc::new(Mutex::new(Vec::new())),
+        ),
+    );
+    let provider_turn = Arc::new(Mutex::new(None));
+    let stdin = cairn_models::session::codex::CodexControl::new(
+        client.clone(),
+        "native-thread".into(),
+        "/tmp/prj".into(),
+        None,
+        None,
+        None,
+        provider_turn.clone(),
+    );
+    let mut handle = RunHandle::new(
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(Some(Box::new(stdin)))),
+        Some("s".into()),
+        Some("j".into()),
+    );
+    handle.backend = Some("codex".into());
+    handle.model = Some("gpt-5.5".into());
+    handle.begin_turn("t");
+    orch.process_state
+        .processes
+        .lock()
+        .unwrap()
+        .register("r".into(), handle);
+
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let reader_orch = orch.clone();
+    let reader_turn = provider_turn.clone();
+    let _reader = tokio::task::spawn_blocking(move || {
+        crate::backends::codex::CodexBackend::reader_thread_app_server(
+            &reader_orch,
+            &reader_orch.services.emitter,
+            "r",
+            Some("s".into()),
+            rx,
+            client,
+            reader_turn,
+            None,
+            "gpt-5.5".into(),
+            reader_orch.db.local.clone(),
+            None,
+        );
+    });
+    tx.send(serde_json::json!({"method":"turn/started","params":{"turn":{"id":"P"}}}))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while provider_turn.lock().unwrap().as_deref() != Some("P") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the reader starts P under t");
+
+    // The model's call, as Codex reports it: started, never completed.
+    let arguments = serde_json::json!({"commands": [{"waitFor": {"duration": "2s"}}]});
+    tx.send(
+        serde_json::json!({"method":"item/started","params":{"turnId":"P","item":{
+            "id":"exec-wait","type":"mcpToolCall","server":"cairn","tool":"run",
+            "arguments": arguments.clone()
+        }}}),
+    )
+    .unwrap();
+    let call_count = |sql: &'static str| {
+        let orch = orch.clone();
+        async move {
+            orch.db
+                .local
+                .query_opt_i64(sql, ())
+                .await
+                .unwrap()
+                .unwrap_or(0)
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while call_count(
+            "SELECT COUNT(*) FROM events WHERE event_type='assistant' AND data LIKE '%exec-wait%'",
+        )
+        .await
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the call is in the transcript");
+
+    // Its callback reaches the real handler and waits inline.
+    let request: McpCallbackRequest = serde_json::from_value(serde_json::json!({
+        "cwd":"/tmp/prj","run_id":"r","tool":"run","payload": arguments,
+        "tool_use_id":"exec-wait"
+    }))
+    .unwrap();
+    let call = cairn_common::task::spawn({
+        let orch = orch.clone();
+        async move {
+            let wait = WaitFor::Duration {
+                duration: WaitDuration::Human("2s".into()),
+            };
+            crate::mcp::handlers::owned_wait::handle_owned_wait(&orch, &request, &wait, &[]).await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!call.is_finished(), "the wait is inside its inline budget");
+
+    // Codex completes the turn without completing the call.
+    tx.send(serde_json::json!({"method":"turn/completed","params":{"turn":{"id":"P","status":"completed"}}}))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while emitter.events_named("run-turn-completed").is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the turn completes");
+    assert_eq!(turn_state(&orch, "t").await, "complete");
+
+    assert_eq!(
+        call_count("SELECT COUNT(*) FROM agent_waits WHERE tool_use_id='exec-wait'").await,
+        1,
+        "the accepted wait is kept past its turn"
+    );
+    assert_eq!(
+        call_count(
+            "SELECT COUNT(*) FROM events WHERE event_type='tool_result' AND json_extract(data,'$.toolUseId')='exec-wait'",
+        )
+        .await,
+        1,
+        "the ended call is answered once"
+    );
+    tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .expect("the handler returns once the wait is kept")
+        .unwrap();
+
+    // The duration elapses: the result reaches the job as one notice, and a
+    // turn starts to carry it.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while call_count(
+            "SELECT COUNT(*) FROM suppressed_wakes WHERE job_id='j' AND source_kind='durable_wait' AND content LIKE '%elapsed%'",
+        )
+        .await
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the wait's result reaches the job");
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while call_count("SELECT COUNT(*) FROM turns WHERE job_id='j' AND sequence>1").await == 0 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("a turn starts to carry the wait's result");
+    assert_eq!(
+        call_count(
+            "SELECT COUNT(*) FROM suppressed_wakes WHERE job_id='j' AND source_kind='durable_wait'"
+        )
+        .await,
+        1,
+        "exactly one notice"
+    );
+    assert_eq!(
+        call_count("SELECT COUNT(*) FROM turns WHERE job_id='j' AND sequence>1").await,
+        1,
+        "exactly one turn carries it"
+    );
+}
+
 /// A foreground answer rotates the host turn inside a still-running provider
 /// turn. Its terminal must follow that authorized rotation, but not a later
 /// provider's ordinary turn attachment.

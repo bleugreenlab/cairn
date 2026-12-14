@@ -953,8 +953,9 @@ pub(super) fn try_mark_owed_by_notice(
 /// What a task wait set aside for a steered message from `from` says, as the
 /// spawning call's answer and as the lead of the turn that continues (tenet
 /// 1439): one sentence each that the tasks are still running, where their
-/// results arrive, and that spawning them again would duplicate them.
-pub(super) fn set_aside_tasks_text(addresses: &[String], from: &str) -> String {
+/// results arrive, and that spawning them again would duplicate them. With no
+/// `from`, the wait was set aside because its turn ended before it answered.
+pub(super) fn set_aside_tasks_text(addresses: &[String], from: Option<&str>) -> String {
     let (tasks, are, them) = if addresses.len() == 1 {
         ("task", "is", "it")
     } else {
@@ -971,6 +972,11 @@ pub(super) fn set_aside_tasks_text(addresses: &[String], from: &str) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         )
+    };
+    let Some(from) = from else {
+        return format!(
+            "Your turn ended before the wait on your sub-agent {tasks}{at} answered, so Cairn set the wait aside. The {tasks} {are} still running, and each address shows where its task stands now. Their results arrive in this job as a notice when they settle. Spawning {them} again would start the same work a second time."
+        );
     };
     format!(
         "The wait on your sub-agent {tasks}{at} was set aside so a message from {from} could reach you, and that message follows. The {tasks} {are} still running, and each address shows where its task stands now. Their results arrive in this job as a notice when they settle. Spawning {them} again would start the same work a second time; if the message means you no longer need one, stop it at its address with action:\"stop\"."
@@ -1051,7 +1057,7 @@ pub(crate) fn release_task_wait_for_message(
         }
     })?;
     let _ = orch.services.emitter.emit("db-change", change);
-    let text = set_aside_tasks_text(&addresses, &message.from);
+    let text = set_aside_tasks_text(&addresses, Some(&message.from));
     let mut suppress_user_event = false;
     if let (Some(run_id), Some(session_id)) = (origin_run_id.as_deref(), session_id.as_deref()) {
         let now = chrono::Utc::now().timestamp() as i32;
@@ -2399,7 +2405,7 @@ mod tests {
     fn the_set_aside_text_says_the_tasks_run_on_and_not_to_spawn_them_again() {
         let text = set_aside_tasks_text(
             &["cairn://p/prj/1/1/builder/task/probe".into()],
-            "the operator",
+            Some("the operator"),
         );
         for expected in [
             "`cairn://p/prj/1/1/builder/task/probe`",

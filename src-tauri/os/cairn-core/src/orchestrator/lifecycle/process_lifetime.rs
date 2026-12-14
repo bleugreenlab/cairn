@@ -361,6 +361,12 @@ pub fn retire_unowned_idle(
     {
         return Err(NotRetired::WorkInProcess);
     }
+    // A call of the run's own turn still open in this host: tearing the
+    // process down would drop its callback unanswered. The end of its turn
+    // sets such a call aside, so this holds only until that settles.
+    if orch.steerable_calls.has_open(run_id) {
+        return Err(NotRetired::WorkInProcess);
+    }
     if !orch.process_state.is_warm(run_id) {
         return Err(NotRetired::NotIdle);
     }

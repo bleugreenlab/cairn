@@ -1309,6 +1309,16 @@ pub(crate) fn steered_unplaced_answer_text(handle: &str, from: &str, waiting: &s
     )
 }
 
+/// What a call answers with when the turn that made it ended before its batch
+/// did. The turn's end-of-turn settlement writes the agent's own answer
+/// ([`crate::orchestrator::lifecycle::unanswered_calls`]); this one goes to a
+/// socket nobody reads, and says the same.
+pub(crate) fn turn_ended_answer_text(handle: &str) -> String {
+    format!(
+        "Your turn ended before this call answered. Cairn kept its batch running; its result arrives in this job as a notice when it settles, and `{handle}` shows where it stands now. Do not run it again."
+    )
+}
+
 /// What a call answers with when its batch finished after a sibling call
 /// suspended its turn and its carrier ended the call with it. Nobody reads this
 /// reply; the result itself went to the job as a notice.

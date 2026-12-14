@@ -66,6 +66,18 @@ pub fn transition_owned_completion_to_warm(
     outcome: Option<(TurnState, Option<TurnEndReason>)>,
 ) -> bool {
     let entered = std::time::Instant::now();
+    // A turn ending cleanly may leave calls of its own open: their replies
+    // would reach nobody. They are set aside and answered while the turn is
+    // still the job's running head, so no successor can be admitted before
+    // its prompt can carry those answers. A turn a durable park already
+    // yielded is no longer running and is resumed by its own waits.
+    if let (Some(owner), Some((TurnState::Complete, _))) = (owner, outcome.as_ref()) {
+        if orch.process_state.is_turn_owner_current(owner)
+            && turn_state(orch, owner.turn_id()).as_deref() == Some("running")
+        {
+            super::set_aside_calls_open_at_turn_end(orch, identity.run_id(), owner.turn_id());
+        }
+    }
     let Some(job_id) = release_completion(
         orch,
         identity,

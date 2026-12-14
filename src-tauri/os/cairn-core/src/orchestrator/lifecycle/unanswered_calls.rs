@@ -47,6 +47,17 @@ pub(crate) enum InterruptCause {
     Resolution {
         exit_reason: String,
     },
+    /// The turn ended cleanly while calls of its own were still open on
+    /// Cairn: its provider closed it without taking their answers, and its
+    /// process lives on. Each was first set aside where it could be
+    /// ([`crate::mcp::handlers::run::set_aside_open_calls`]), so a wait is kept
+    /// and a batch runs on; the answer says so, or what was lost. A call
+    /// `still_open` in the live registry is still deciding and is skipped.
+    TurnEnded {
+        still_open: crate::mcp::handlers::run::StillOpen,
+        /// Each `run` call asked to detach, as `(tool_use_id, request_id)`.
+        detaching: std::collections::BTreeMap<String, String>,
+    },
 }
 
 /// What a restart's answer knows about a call's effect, recorded as
@@ -259,6 +270,9 @@ const RESTART_OUTCOME_UNKNOWN: &str =
     "Its outcome is unknown. Check what it touched before retrying it.";
 
 const PROCESS_END_WRITE_STILL_RUNNING: &str = "It was still finishing when this answer was written, so it may yet take effect. Look for its commit message in `cairn:@/vcs/log` and read its targets before re-sending it.";
+
+/// The opening of every answer the end-of-turn settlement writes.
+const TURN_ENDED_OPENING: &str = "Your turn ended before this call answered.";
 
 const PROCESS_END_WRITE_OUTSIDE_UNKNOWN: &str = "Files it targets outside the worktree are written as it goes and never rolled back, so some may have been written. Read them before re-sending it.";
 
@@ -778,8 +792,127 @@ async fn drain_open_writes(orch: &Orchestrator, run_id: &str, open: &[RecordedCa
     }
 }
 
+/// The waits of `run_id` set aside at their turn's end, by the call each
+/// belongs to, with the label and deadline its answer names. Whatever their
+/// state, the call's answer is the end-of-turn settlement's.
+async fn set_aside_waits(
+    db: &LocalDb,
+    run_id: &str,
+) -> DbResult<HashMap<String, (String, Option<i64>)>> {
+    let rows = db
+        .query_all(
+            "SELECT tool_use_id, condition_json, deadline_ms FROM agent_waits WHERE run_id = ?1 AND hold = 'set_aside'",
+            (run_id.to_string(),),
+            |row| Ok((row.text(0)?, row.text(1)?, row.opt_i64(2)?)),
+        )
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(tool_use_id, condition, deadline)| {
+            let label = serde_json::from_str::<crate::mcp::handlers::durable_suspend::Condition>(
+                &condition,
+            )
+            .map(|condition| condition.label())
+            .unwrap_or_else(|_| "waitFor".to_string());
+            (tool_use_id, (label, deadline))
+        })
+        .collect())
+}
+
+/// The calls of `run_id` a `tool_result` event has answered.
+async fn answered_call_ids(db: &LocalDb, run_id: &str) -> DbResult<HashSet<String>> {
+    let ids = db
+        .query_all(
+            "SELECT json_extract(data, '$.toolUseId') FROM events WHERE run_id = ?1 AND event_type = 'tool_result'",
+            (run_id.to_string(),),
+            |row| row.opt_text(0),
+        )
+        .await?;
+    Ok(ids.into_iter().flatten().collect())
+}
+
+/// Whether a `run` call's input is a `waitFor`.
+fn is_wait_call(input: &serde_json::Value) -> bool {
+    input
+        .get("commands")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|items| items.iter().any(|item| item.get("waitFor").is_some()))
+}
+
+/// What the end-of-turn settlement can say about a call that a set-aside
+/// speaks for, as `(text, effect, is_error)`: a wait kept as a set-aside
+/// durable wait, a wait that could not be kept, or a `run` batch, detached or
+/// answered on a socket nobody read. A batch is found by the request
+/// `detaching` names (the set-aside asked it to detach), else by its call's
+/// request row. `None` for any other call, which is answered as a lost call.
+async fn turn_ended_answer(
+    db: &LocalDb,
+    run_id: &str,
+    tool: &ToolUseInfo,
+    kept: Option<&(String, Option<i64>)>,
+    detaching: Option<&str>,
+) -> DbResult<Option<(String, CallEffect, bool)>> {
+    use crate::mcp::handlers::durable_suspend::{kept_wait_answer, SET_ASIDE_UNAVAILABLE};
+    use crate::mcp::handlers::run::detached;
+    if let Some((label, deadline)) = kept {
+        return Ok(Some((
+            kept_wait_answer(label, *deadline),
+            CallEffect::None,
+            false,
+        )));
+    }
+    if !normalized_tool_name(&tool.name).eq_ignore_ascii_case("run") {
+        return Ok(None);
+    }
+    if is_wait_call(&tool.input) {
+        return Ok(Some((
+            SET_ASIDE_UNAVAILABLE.to_string(),
+            CallEffect::None,
+            true,
+        )));
+    }
+    let request_id = match detaching {
+        Some(request_id) => Some(request_id.to_string()),
+        None => {
+            db.query_opt(
+                "SELECT request_id FROM run_batch_requests WHERE run_id = ?1 AND tool_use_id = ?2",
+                (run_id.to_string(), tool.id.clone()),
+                |row| row.text(0),
+            )
+            .await?
+        }
+    };
+    let Some(request_id) = request_id else {
+        return Ok(None);
+    };
+    let detached_state = db
+        .query_opt(
+            "SELECT state FROM run_batch_detached WHERE request_id = ?1",
+            (request_id.clone(),),
+            |row| row.text(0),
+        )
+        .await?;
+    let handle = detached::batch_handle(None, None, &request_id);
+    Ok(Some(match detached_state.as_deref() {
+        Some("parked" | "running") => (
+            detached::turn_ended_answer_text(&handle),
+            CallEffect::Unknown,
+            false,
+        ),
+        _ => (
+            format!(
+                "{TURN_ENDED_OPENING} Its batch finished, or is finishing, but its result could not reach you. `{handle}` holds its output and its whole lifecycle; read it before running the batch again."
+            ),
+            CallEffect::Unknown,
+            true,
+        ),
+    }))
+}
+
 /// Every call of the turn nothing has answered and no active wait speaks for,
-/// answered as `cause` (a restart or a process end) allows.
+/// answered as `cause` (a restart, a process end, or the turn's own end)
+/// allows. At a turn's end a wait set aside for it is answered too: its row
+/// keeps the wait, not the call.
 ///
 /// Answers are gathered per run, not per turn: a recorded tool result does not
 /// always carry its turn, and a false answer laid over a real result would be
@@ -798,12 +931,57 @@ async fn lost_call_results(
     let closed = answered_or_actively_owned_ids(db, run_id)
         .await
         .map_err(|e| e.to_string())?;
+    let turn_ended = matches!(cause, InterruptCause::TurnEnded { .. });
+    let (deciding, detaching) = match cause {
+        InterruptCause::TurnEnded {
+            still_open,
+            detaching,
+        } => (still_open.clone(), detaching.clone()),
+        _ => Default::default(),
+    };
+    let kept = if turn_ended {
+        set_aside_waits(db, run_id)
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        HashMap::new()
+    };
+    let answered = if kept.is_empty() {
+        HashSet::new()
+    } else {
+        answered_call_ids(db, run_id)
+            .await
+            .map_err(|e| e.to_string())?
+    };
     let mut seen = HashSet::new();
     let open: Vec<RecordedCall> = calls
         .into_iter()
-        .filter(|call| !closed.contains(&call.tool.id) && seen.insert(call.tool.id.clone()))
+        .filter(|call| {
+            let id = &call.tool.id;
+            let is_open = if kept.contains_key(id) {
+                !answered.contains(id)
+            } else {
+                !closed.contains(id)
+            };
+            // A call still deciding is its handler's to settle; one the
+            // registry cannot name might be any `run` call.
+            let deciding = deciding.ids.contains(id)
+                || (deciding.unidentified && is_run_tool_call(&call.tool.name, &call.tool.input));
+            is_open && !deciding && seen.insert(id.clone())
+        })
         .collect();
     let (reason, exit_reason, opening) = match cause {
+        // The process lives on and serves its writes to their end: wait for
+        // each, bounded, so its ledger row decides the answer. Nothing is
+        // stopped, since a write that finishes is one that took effect.
+        InterruptCause::TurnEnded { .. } => {
+            drain_open_writes(orch, run_id, &open).await;
+            (
+                TURN_ENDED_REASON,
+                None,
+                Some(TURN_ENDED_OPENING.to_string()),
+            )
+        }
         InterruptCause::ProcessLost { exit_reason }
         | InterruptCause::Resolution { exit_reason } => {
             // The host outlives the process, so its writes are still being
@@ -835,6 +1013,32 @@ async fn lost_call_results(
     let mut results = Vec::with_capacity(open.len());
     for call in &open {
         let tool = &call.tool;
+        if turn_ended {
+            let said = turn_ended_answer(
+                db,
+                run_id,
+                tool,
+                kept.get(&tool.id),
+                detaching.get(&tool.id).map(String::as_str),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            if let Some((text, effect, is_error)) = said {
+                results.push(PendingToolResult {
+                    tool_use_id: tool.id.clone(),
+                    tool_name: tool.name.clone(),
+                    session_id: call.session_id.clone(),
+                    parent_tool_use_id: call.parent_tool_use_id.clone(),
+                    result: text,
+                    is_error,
+                    reason,
+                    effect: Some(effect),
+                    exit_reason: None,
+                    seal_report: None,
+                });
+                continue;
+            }
+        }
         let is_write = is_write_tool_call(&tool.name);
         let loss = match opening.as_deref() {
             Some(opening) if matches!(cause, InterruptCause::RunnerOutage(_)) => {
@@ -908,6 +1112,9 @@ pub(crate) const HOST_RESTART_REASON: &str = "host_restart";
 
 /// `raw.reason` of a result a process teardown's settlement wrote.
 pub(crate) const PROCESS_LOST_REASON: &str = "process_lost";
+
+/// `raw.reason` of a result the end-of-turn settlement wrote.
+pub(crate) const TURN_ENDED_REASON: &str = "turn_ended";
 pub(crate) const USER_STOP_REASON: &str = "user_stop";
 pub(crate) const USER_STOP_AFTER_WRITE_EFFECT_REASON: &str = "user_stop_after_write_effect";
 
@@ -969,7 +1176,8 @@ fn pending_tool_results(
                 InterruptCause::HostRestart
                 | InterruptCause::RunnerOutage(_)
                 | InterruptCause::ProcessLost { .. }
-                | InterruptCause::Resolution { .. } => {
+                | InterruptCause::Resolution { .. }
+                | InterruptCause::TurnEnded { .. } => {
                     lost_call_results(&orch, &db, &run_id, &turn_id, &cause).await
                 }
             }
@@ -1118,6 +1326,150 @@ pub(crate) fn settle_calls_cut_off_by_process_end(
     };
     if let Err(error) = settle_unanswered_calls(orch, run_id, turn_id, cause) {
         log::warn!("Could not answer the calls a process end ({exit_reason}) cut off on turn {turn_id}: {error}");
+    }
+}
+
+/// How long the end of a turn waits for the calls it set aside to commit what
+/// became of them (a wait's row, a batch's detached row) before it answers the
+/// rest. A call still deciding past this is left unanswered rather than
+/// answered falsely.
+#[cfg(not(test))]
+const TURN_END_SET_ASIDE_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(test)]
+const TURN_END_SET_ASIDE_DRAIN: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Answer the call a turn-end set-aside just finished deciding, once its
+/// handler has left the live registry: the owner of that call's answer when
+/// the decision outlasted [`TURN_END_SET_ASIDE_DRAIN`], so the end of the
+/// turn skipped it. `own` is the call's `(tool_use_id, request_id)` when it is
+/// a detached batch. The settlement is idempotent: a call the end of the turn
+/// already answered is not answered again, and calls still deciding are left
+/// to their own handlers. Returns once the answers are persisted, so the
+/// caller arms the call's result only after its answer exists.
+pub(crate) async fn settle_late_set_aside(
+    orch: &Orchestrator,
+    run_id: &str,
+    turn_id: &str,
+    own: Option<(String, String)>,
+) {
+    let (orch, run_id, turn_id) = (orch.clone(), run_id.to_string(), turn_id.to_string());
+    let settled = tokio::task::spawn_blocking({
+        let (run_id, turn_id) = (run_id.clone(), turn_id.clone());
+        move || {
+            let cause = InterruptCause::TurnEnded {
+                still_open: orch.steerable_calls.still_open(&run_id),
+                detaching: own.into_iter().collect(),
+            };
+            settle_unanswered_calls(&orch, &run_id, &turn_id, cause)
+        }
+    })
+    .await;
+    let error = match settled {
+        Ok(Ok(_)) => return,
+        Ok(Err(error)) => error,
+        Err(error) => error.to_string(),
+    };
+    log::warn!(
+        "turn_end_set_aside_failed: could not answer a late set-aside call of turn {turn_id} of run {run_id}: {error}"
+    );
+}
+
+/// Set aside every call `turn_id` of `run_id` left open when it ended cleanly,
+/// then answer each call it left open, so none is silently dropped.
+///
+/// A provider can close a turn without taking a call's answer (Codex has done
+/// so with `waitFor` calls inside their inline budget, and with calls whose
+/// handler had already answered). A reply then reaches nobody. So an open wait
+/// becomes a set-aside durable wait whose result reaches the job as a notice,
+/// an open `run` batch detaches and reports the same way, and the turn's
+/// transcript answers each call it left open with a `turn_ended` result saying
+/// which of those happened, or what is known about a call nothing kept.
+///
+/// Synchronous, and run before the turn is released: the turn is still the
+/// job's running head, so no successor can be admitted, and its prompt (which
+/// carries these answers through `lost_calls_note`) is composed only after
+/// they exist. Each set-aside call stays in the live registry until its row
+/// commits, which is what the drain waits for; a call still deciding when the
+/// drain ends is not answered here, so no answer contradicts a row that
+/// commits a moment later. The open calls come from the live registries and
+/// from the turn's own transcript, which the provider writes before it reports
+/// the turn complete; a turn with none of either costs one indexed read.
+pub(crate) fn set_aside_calls_open_at_turn_end(orch: &Orchestrator, run_id: &str, turn_id: &str) {
+    let registered = orch.steerable_calls.has_open(run_id);
+    let mut detaching = std::collections::BTreeMap::new();
+    if registered {
+        let steering = crate::mcp::handlers::run::set_aside_open_calls(
+            orch,
+            run_id,
+            &crate::mcp::handlers::run::SetAside::TurnEnded,
+        );
+        log::info!(
+            "Turn {turn_id} of run {run_id} ended with calls still open: {} batch(es) detached, {} wait(s) and {} task(s) set aside, {} left",
+            steering.detached.len(),
+            steering.ended_waits.len(),
+            steering.set_aside_tasks.len(),
+            steering.kept.len()
+        );
+        detaching = steering.detaching;
+        let drained = run_db_blocking({
+            let orch = orch.clone();
+            let run_id = run_id.to_string();
+            move || async move {
+                let deadline = tokio::time::Instant::now() + TURN_END_SET_ASIDE_DRAIN;
+                while orch.steerable_calls.has_open(&run_id)
+                    && tokio::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                Ok::<_, String>(())
+            }
+        });
+        if let Err(error) = drained {
+            log::warn!("turn_end_set_aside_failed: waiting on the calls turn {turn_id} of run {run_id} set aside failed: {error}");
+        }
+    } else if !orch.write_stops.serves_run(run_id) {
+        let open = run_db_blocking({
+            let dbs = orch.db.clone();
+            let (run_id, turn_id) = (run_id.to_string(), turn_id.to_string());
+            move || async move {
+                let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                open_call_names(&db, &run_id, &turn_id)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+        });
+        match open {
+            Ok(open) if open.is_empty() => return,
+            Ok(_) => {}
+            Err(error) => {
+                log::warn!("turn_end_set_aside_failed: could not read the calls turn {turn_id} of run {run_id} left open: {error}");
+                return;
+            }
+        }
+    }
+    let still_open = orch.steerable_calls.still_open(run_id);
+    if !still_open.is_empty() {
+        log::warn!(
+            "turn_end_set_aside_failed: calls of turn {turn_id} of run {run_id} were still deciding after {TURN_END_SET_ASIDE_DRAIN:?} and are left unanswered: {still_open:?}"
+        );
+    }
+    match settle_unanswered_calls(
+        orch,
+        run_id,
+        turn_id,
+        InterruptCause::TurnEnded {
+            still_open,
+            detaching,
+        },
+    ) {
+        Ok(answered) => log::info!(
+            "Answered {answered} call(s) turn {turn_id} of run {run_id} left open at its end"
+        ),
+        Err(error) => log::warn!(
+            "turn_end_set_aside_failed: could not answer the calls turn {turn_id} of run {run_id} left open: {error}"
+        ),
     }
 }
 

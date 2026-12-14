@@ -561,6 +561,9 @@ const DETACHED_FOR_MESSAGE_OUTCOME: &str = "detached_for_message";
 pub const STEERED_WHILE_RUNNING: &str =
     "its call was answered early to deliver a message while the batch ran";
 
+/// Why a call open at its turn's end left its batch a detached row.
+pub const TURN_ENDED_WHILE_RUNNING: &str = "its turn ended while the batch ran";
+
 /// The result a parked `run` call returns when a steered message sets its
 /// turn's park aside: the batch carries on where it was (still waiting for a
 /// machine when `waiting` says so), and its result reaches the job as a
@@ -1903,6 +1906,112 @@ enum Establish {
     /// A call held open on its socket: the row lands with `hold='inline'` and
     /// the turn keeps running.
     Hold,
+    /// A wait whose turn ended before it answered: the row lands with
+    /// [`SET_ASIDE_HOLD`] and nothing is yielded, since the turn is over.
+    SetAside,
+}
+
+/// `agent_waits.hold` of a wait set aside at its turn's end. Its turn neither
+/// yields nor resumes: the result reaches the job as a notice
+/// ([`notify_job_of_result`]), and the call's own answer is the end-of-turn
+/// settlement's, never this row's.
+const SET_ASIDE_HOLD: &str = "set_aside";
+
+/// Establish a wait whose turn ended while it was still inside its inline
+/// budget. The provider closed the turn without taking the call's answer, so
+/// there is no turn to yield and no call to resume: the row exists so the wait
+/// survives (a restart re-arms it like any other) and its result reaches the
+/// job as a notice, which starts a turn when the job is at rest.
+pub(crate) async fn set_aside(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    record: &Record,
+) -> Result<(), String> {
+    if record.tool_use_id.trim().is_empty() {
+        log::warn!(
+            "refusing to set aside a wait of run {} on no bound tool call",
+            record.run_id
+        );
+        return Err(SET_ASIDE_UNAVAILABLE.to_string());
+    }
+    supersede_abandoned(orch, db, record)
+        .await
+        .map_err(|_| SET_ASIDE_UNAVAILABLE.to_string())?;
+    #[cfg(test)]
+    test_holds::reach("set_aside_insert", &record.tool_use_id).await;
+    insert_as(db, record, Establish::SetAside)
+        .await
+        .map(|_| ())
+        .map_err(|_| SET_ASIDE_UNAVAILABLE.to_string())
+}
+
+/// A test's hold at a named point of a call's handling, keyed by the point and
+/// the call's provider id: `set_aside_insert` (a set-aside wait's insert) and
+/// `inline_select` (an inline wait, registered, before it races its outcomes).
+#[cfg(test)]
+pub(crate) mod test_holds {
+    type Barrier = (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    );
+    static BARRIERS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, Barrier>>,
+    > = std::sync::LazyLock::new(Default::default);
+
+    /// Hold the next pass of `point` for `tool_use_id`: the first receiver
+    /// fires when it is reached, and sending on the second releases it.
+    pub(crate) fn hold(
+        point: &str,
+        tool_use_id: &str,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        BARRIERS
+            .lock()
+            .unwrap()
+            .insert(format!("{point}:{tool_use_id}"), (entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+
+    pub(crate) async fn reach(point: &str, tool_use_id: &str) {
+        let barrier = BARRIERS
+            .lock()
+            .unwrap()
+            .remove(&format!("{point}:{tool_use_id}"));
+        if let Some((entered, release)) = barrier {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+    }
+}
+
+/// What a wait that could not be set aside at its turn's end answers.
+pub(crate) const SET_ASIDE_UNAVAILABLE: &str = "Your turn ended before this wait answered, and Cairn could not keep it, so nothing is waiting. Issue it again if it still matters.";
+
+/// What a wait set aside at its turn's end answers: it is kept, and when its
+/// result arrives. A duration wait names the clock time it fires.
+pub(crate) fn kept_at_turn_end_answer(record: &Record) -> String {
+    kept_wait_answer(&record.condition.label(), record.deadline)
+}
+
+/// [`kept_at_turn_end_answer`] from a wait's label and deadline, as the
+/// end-of-turn settlement reads them from the row.
+pub(crate) fn kept_wait_answer(label: &str, deadline_ms: Option<i64>) -> String {
+    let when = deadline_ms
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|at| {
+            format!(
+                " at {}",
+                at.with_timezone(&chrono::Local).format("%H:%M %:z")
+            )
+        })
+        .unwrap_or_else(|| " when it fires".to_string());
+    format!(
+        "Your turn ended before this call answered. Cairn kept the wait ({label}) and will resume you with its result{when}, as a notice. Do not issue it again."
+    )
 }
 
 /// Persist the suspension and, for a park, yield its turn in one write,
@@ -1935,13 +2044,17 @@ async fn insert_as(db: &LocalDb, r: &Record, establish: Establish) -> Result<boo
             return Err(DbError::internal("another write of this job is already parked on a resume gate"));
         }
         let columns=ConditionColumns::of(&r.condition,r.deadline).map_err(DbError::internal)?;
-        let hold = (establish == Establish::Hold).then_some("inline");
+        let hold = match establish {
+            Establish::Park => None,
+            Establish::Hold => Some("inline"),
+            Establish::SetAside => Some(SET_ASIDE_HOLD),
+        };
         c.execute(INSERT_WAIT_SQL,params![r.id.as_str(),r.job_id.as_str(),r.run_id.as_str(),r.session_id.as_str(),r.turn_id.as_str(),r.tool_use_id.as_str(),columns.json.as_str(),r.deadline,columns.kind,columns.due_at_ms,columns.next_poll_at_ms,columns.pending_prompt_id.as_deref(),r.created,hold]).await?;
         {
             use cairn_db::stored_status::jobs::{add_open_cairn_waits, wait_delta};
             let _ = add_open_cairn_waits(c, &r.job_id, wait_delta(None, Some(("pending", Some(columns.kind))))).await?;
         }
-        if establish == Establish::Hold {
+        if establish != Establish::Park {
             return Ok(false);
         }
         let yielded=yield_turn_for_host(c,&r.turn_id,TurnYieldReason::Wait).await.map_err(|e|DbError::internal(e.to_string()))?;
@@ -2677,6 +2790,12 @@ async fn resolve_inner(
     if matches!(r.condition, Condition::OperatorRequest { .. }) && is_abandonment(Some(result)) {
         return Ok(());
     }
+    // A wait set aside at its turn's end has no call left to answer (the
+    // end-of-turn settlement answered it) and no turn to resume: its result
+    // goes to the job as a notice and nowhere else.
+    if is_set_aside(db, &r.id).await? {
+        return notify_job_of_result(orch, db, r, result, true).await;
+    }
     // The stored flag belongs to the stored text: a replay answers as the
     // resolver that recorded them would have.
     let is_error = match stored_result {
@@ -2885,7 +3004,7 @@ async fn divert_to_job(
     replay: bool,
 ) -> Result<(), String> {
     let Condition::RunBatch { request_id, .. } = r.condition.clone() else {
-        return notify_job_of_result(orch, db, r, result).await;
+        return notify_job_of_result(orch, db, r, result, false).await;
     };
     let (id, job_id, run_id, condition) = (
         r.id.clone(),
@@ -2975,6 +3094,34 @@ fn moved_past_notice(label: &str, result: &str) -> String {
     )
 }
 
+/// What the result of a wait set aside at its turn's end says when it reaches
+/// the job: Cairn's sentence naming the wait and when it was issued, then
+/// exactly what the wait resolved with.
+fn set_aside_notice(label: &str, issued_ms: i64, result: &str) -> String {
+    let issued = chrono::DateTime::from_timestamp_millis(issued_ms)
+        .map(|at| {
+            format!(
+                " issued at {}",
+                at.with_timezone(&chrono::Local).format("%H:%M %:z")
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        "Your wait ({label}){issued} has finished. The turn that issued it ended before it answered, so Cairn kept it and delivers its result here. Act on this result.\n\n{result}"
+    )
+}
+
+/// Whether wait `id` was set aside at its turn's end ([`SET_ASIDE_HOLD`]).
+async fn is_set_aside(db: &LocalDb, id: &str) -> Result<bool, String> {
+    db.query_opt_i64(
+        "SELECT 1 FROM agent_waits WHERE id=?1 AND hold=?2",
+        (id.to_string(), SET_ASIDE_HOLD),
+    )
+    .await
+    .map(|found| found.is_some())
+    .map_err(|error| error.to_string())
+}
+
 /// Whether a stored resolution is a result the agent is owed. An abandonment
 /// replaced the call's turn, a transfer handed the call to an inner wait that
 /// answers it, and an inline delivery already answered it on its own socket:
@@ -3019,19 +3166,28 @@ async fn queue_wait_notice_conn(
 /// the job moved on to has delivered anything: the result stays owed until a
 /// turn's prompt claims it, and the periodic sweep re-wakes the job while it
 /// is.
+///
+/// A wait `set_aside` at its turn's end carries only its own result: each
+/// call set aside with it reports by its own notice, since none of them
+/// resumes the turn together.
 async fn notify_job_of_result(
     orch: &Orchestrator,
     db: &LocalDb,
     r: &Record,
     result: &str,
+    set_aside: bool,
 ) -> Result<(), String> {
-    let body = resume_prompt_for_turn(db, r, result).await;
-    let label = if body == result {
-        r.condition.label()
+    let notice = if set_aside {
+        set_aside_notice(&r.condition.label(), r.created, result)
     } else {
-        "several calls of one turn".to_string()
+        let body = resume_prompt_for_turn(db, r, result).await;
+        let label = if body == result {
+            r.condition.label()
+        } else {
+            "several calls of one turn".to_string()
+        };
+        moved_past_notice(&label, &body)
     };
-    let notice = moved_past_notice(&label, &body);
     let (id, job_id) = (r.id.clone(), r.job_id.clone());
     let queued = db
         .write(|c| {
@@ -3085,7 +3241,7 @@ async fn notify_job_of_result(
 /// job still open that has not run a turn since, with no notice queued for any
 /// call of that turn. A run batch is left out: its diversion already handed it
 /// to its detached row.
-const STRANDED_RESOLUTIONS_SQL: &str = "SELECT w.id,w.job_id,w.condition_json,w.resolution_json FROM agent_waits w JOIN jobs j ON j.id=w.job_id WHERE w.state='resolved' AND w.resolved_at IS NOT NULL AND w.successor_turn_id IS NULL AND COALESCE(w.kind,'')<>'run_batch' AND j.status NOT IN ('complete','cancelled','failed') AND EXISTS (SELECT 1 FROM turns s WHERE s.predecessor_id=w.predecessor_turn_id AND s.start_reason<>'wait_resolved' AND s.created_at*1000<w.resolved_at) AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.job_id=w.job_id AND t.created_at*1000>=w.resolved_at) AND NOT EXISTS (SELECT 1 FROM agent_waits o JOIN suppressed_wakes sw ON sw.source_kind=?1 AND sw.source_ref=o.id WHERE o.job_id=w.job_id AND o.predecessor_turn_id=w.predecessor_turn_id)";
+const STRANDED_RESOLUTIONS_SQL: &str = "SELECT w.id,w.job_id,w.condition_json,w.resolution_json FROM agent_waits w JOIN jobs j ON j.id=w.job_id WHERE w.state='resolved' AND w.resolved_at IS NOT NULL AND w.successor_turn_id IS NULL AND COALESCE(w.kind,'')<>'run_batch' AND j.status NOT IN ('cancelled','failed') AND EXISTS (SELECT 1 FROM turns s WHERE s.predecessor_id=w.predecessor_turn_id AND s.start_reason<>'wait_resolved' AND s.created_at*1000<w.resolved_at) AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.job_id=w.job_id AND t.created_at*1000>=w.resolved_at) AND NOT EXISTS (SELECT 1 FROM agent_waits o JOIN suppressed_wakes sw ON sw.source_kind=?1 AND sw.source_ref=o.id WHERE o.job_id=w.job_id AND o.predecessor_turn_id=w.predecessor_turn_id)";
 
 /// Deliver, once, each result [`STRANDED_RESOLUTIONS_SQL`] finds in `db`, and
 /// wake its job. Returns how many it queued. Startup runs it so a job stranded
@@ -4075,10 +4231,12 @@ async fn drive_claimed(
 
 /// Why this suspension's node can no longer take a turn, or `None` if it can.
 ///
-/// These are the permanent refusals: a terminal job (a terminal issue settles
-/// its jobs), a job that has moved on to a newer session than the one this
-/// call parked in, and a current session that refuses every further turn. A
-/// read failure is not evidence of any of them.
+/// These are the permanent refusals: a cancelled or failed job, a job that has
+/// moved on to a newer session than the one this call parked in, and a current
+/// session that refuses every further turn (a resolved issue closes its
+/// jobs' sessions). A `complete` job is not one: it is at rest, and a message
+/// or its own wait still starts its next turn. A read failure is not evidence
+/// of any of them.
 async fn unresumable_cause(db: &LocalDb, record: &Record) -> Option<String> {
     let job = db
         .query_opt(
@@ -4092,7 +4250,7 @@ async fn unresumable_cause(db: &LocalDb, record: &Record) -> Option<String> {
         Ok(None) => return Some("its node no longer exists".into()),
         Err(_) => return None,
     };
-    if matches!(status.as_str(), "complete" | "failed" | "cancelled") {
+    if matches!(status.as_str(), "failed" | "cancelled") {
         return Some(format!("its node's job is {status}"));
     }
     if current_session
@@ -8842,7 +9000,7 @@ mod tests {
         register_warm(&orch);
         orch.db
             .local
-            .execute("UPDATE jobs SET status='complete' WHERE id='job-1'", ())
+            .execute("UPDATE jobs SET status='cancelled' WHERE id='job-1'", ())
             .await
             .unwrap();
         arm_result_append_failures(&record.id, 50);
@@ -9449,6 +9607,72 @@ mod tests {
             .local
             .query_one(
                 "SELECT COUNT(*) FROM turns WHERE job_id='job-1' AND sequence>2",
+                (),
+                |r| r.i64(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(started, 1, "exactly one turn starts to carry the result");
+        assert!(
+            notices[0].1.is_some(),
+            "the started turn's prompt claimed the notice"
+        );
+    }
+    /// A wait set aside at its turn's end, on a job that has since come to
+    /// rest as `complete`: its result is not written into the ended call and
+    /// does not resume that turn. It reaches the job as one notice, which
+    /// starts exactly one turn to carry it.
+    #[tokio::test]
+    async fn a_set_aside_wait_wakes_its_complete_job_once_with_a_notice() {
+        let (orch, record, _) = durable_env().await;
+        set_aside(&orch, &orch.db.local, &record).await.unwrap();
+        assert_eq!(
+            turn_state_of(&orch, "pred-turn").await,
+            "running",
+            "a set-aside wait yields nothing"
+        );
+        assert_eq!(
+            orch.db
+                .local
+                .query_opt_text("SELECT hold FROM agent_waits WHERE id='wait-1'", ())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(SET_ASIDE_HOLD)
+        );
+        for sql in [
+            "UPDATE turns SET state='complete' WHERE id='pred-turn'",
+            "UPDATE jobs SET status='complete' WHERE id='job-1'",
+        ] {
+            orch.db.local.execute(sql, ()).await.unwrap();
+        }
+        register_warm(&orch);
+
+        for _ in 0..2 {
+            resolve(&orch, &orch.db.local, &record, ELAPSED, false)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(wait_state(&orch).await, "resolved");
+        assert_eq!(
+            tool_result_count(&orch).await,
+            0,
+            "the call's answer is the end-of-turn settlement's"
+        );
+        assert!(wait_resolved_turns(&orch).await.is_empty());
+        let notices = durable_wait_notices(&orch).await;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].0.contains(ELAPSED), "{notices:?}");
+        assert!(
+            notices[0].0.contains("ended before it answered"),
+            "{notices:?}"
+        );
+        let started: i64 = orch
+            .db
+            .local
+            .query_one(
+                "SELECT COUNT(*) FROM turns WHERE job_id='job-1' AND sequence>1",
                 (),
                 |r| r.i64(0),
             )

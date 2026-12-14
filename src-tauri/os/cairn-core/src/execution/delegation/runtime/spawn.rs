@@ -1186,6 +1186,7 @@ async fn wait_for_tasks_completion(
     let homes = task_homes(orch, parent_ctx, &materialized).await;
     let mut steerable = Some(orch.steerable_calls.open_wait(
         &parent_ctx.run_id,
+        None,
         crate::mcp::handlers::run::InlineWaitKind::Tasks {
             addresses: homes.clone(),
         },
@@ -1219,9 +1220,9 @@ async fn wait_for_tasks_completion(
             },
             None => Ok(tokio::time::timeout_at(deadline, &mut all_settled).await),
         };
-        let message = match waited {
+        let cause = match waited {
             Ok(settled) => break settled,
-            Err(message) => message,
+            Err(cause) => cause,
         };
         steerable = None;
         // The call answers without the results only once they are owed, or
@@ -1236,19 +1237,27 @@ async fn wait_for_tasks_completion(
             Ok(()) => {
                 deliver_owed_batch_if_settled(orch.clone(), materialized[0].job_id.clone());
                 log::info!(
-                    "Delegated wait of parent job {} set aside for message {}; its results arrive as a notice",
+                    "Delegated wait of parent job {} set aside for {}; its results arrive as a notice",
                     parent_ctx.job_id,
-                    message.message_id
+                    cause.describe()
                 );
                 return CallbackResponse {
-                    result: set_aside_tasks_text(&homes, &message.from),
+                    result: set_aside_tasks_text(
+                        &homes,
+                        match &cause {
+                            crate::mcp::handlers::run::SetAside::Message(message) => {
+                                Some(message.from.as_str())
+                            }
+                            crate::mcp::handlers::run::SetAside::TurnEnded => None,
+                        },
+                    ),
                     ..Default::default()
                 };
             }
             Err(error) => log::warn!(
-                "Delegated wait of parent job {} keeps waiting despite message {}: {error}",
+                "Delegated wait of parent job {} keeps waiting despite {}: {error}",
                 parent_ctx.job_id,
-                message.message_id
+                cause.describe()
             ),
         }
     };

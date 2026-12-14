@@ -5705,6 +5705,10 @@ pub(crate) const HOST_RESTART_RESUME_NOTE: &str = "Cairn restarted while your pr
 /// were in flight, above the list of what each of those calls did.
 pub(crate) const PROCESS_LOST_RESUME_NOTE: &str = "The agent process serving your previous turn ended while some of its tool calls were in flight, so their results never reached you. Cairn has answered each of them below with what is known about its effect, and that list is authoritative: do not re-send a call it says took effect. Then continue your work.";
 
+/// Told to an agent whose last turn ended while some of its own calls were
+/// still open, above the list of what became of each.
+pub(crate) const TURN_ENDED_RESUME_NOTE: &str = "Your previous turn ended while some of its tool calls were still open, so their results never reached you. Cairn has answered each of them below. A wait or batch it kept reports to you as a notice when it finishes, so do not issue it again.";
+
 /// Told to an agent whose queued turn a host restart cancelled before it
 /// started, whether the turn was runless (`orphaned_pending`) or bound to a
 /// stale run that never began it (`host_restart` with no `started_at`). Nothing
@@ -5869,8 +5873,16 @@ fn restart_resume_note_for_turn(
                     USER_STOP_AFTER_WRITE_EFFECT_REASON,
                 ]
             };
-            calls_note(run_id, turn_id, reasons)
+            calls_note(run_id.clone(), turn_id.clone(), reasons)
                 .map(|calls| format!("{PROCESS_LOST_RESUME_NOTE}\n\n{calls}"))
+                .or_else(|| {
+                    calls_note(
+                        run_id,
+                        turn_id,
+                        &[crate::orchestrator::lifecycle::TURN_ENDED_REASON],
+                    )
+                    .map(|calls| format!("{TURN_ENDED_RESUME_NOTE}\n\n{calls}"))
+                })
         }
         Ok(_) => None,
         Err(error) => {

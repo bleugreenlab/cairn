@@ -25,6 +25,8 @@ use std::{sync::Arc, time::Duration};
 /// callback that failed sooner than this budget cannot have armed anything
 /// (`cairn_mcp_server::output::wait_arming`), because a dropped connection
 /// aborts this handler with it. Arming earlier would make that verdict wrong.
+/// The one wait that arms sooner is one whose turn ended first
+/// ([`keep_past_turn_end`]), and no turn reads that call's verdict.
 const INLINE_BUDGET: Duration = cairn_common::callback_contract::INLINE_DURABLE_WAIT_BUDGET;
 const MAX_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
@@ -295,6 +297,7 @@ async fn serve_owned_wait(
     let steerable = super::run::known_own_call(orch, request).then(|| {
         orch.steerable_calls.open_wait(
             &record.run_id,
+            Some(record.tool_use_id.clone()),
             super::run::InlineWaitKind::WaitFor {
                 label: record.condition.label(),
             },
@@ -306,6 +309,8 @@ async fn serve_owned_wait(
             None => std::future::pending().await,
         }
     };
+    #[cfg(test)]
+    durable_suspend::test_holds::reach("inline_select", &record.tool_use_id).await;
     // The fast path remains wholly inside the live predecessor turn. Only a
     // budget expiry establishes durable suspension; the slow trigger reuses the
     // absolute deadline or level-triggered terminal state.
@@ -314,14 +319,68 @@ async fn serve_owned_wait(
         triggered = tokio::time::timeout(
             INLINE_BUDGET,
             trigger(orch.clone(), db.clone(), record.clone()),
-        ) => triggered,
-        message = steered => {
+        ) => Ok(triggered),
+        cause = steered => Err(cause),
+    };
+    // The registry entry outlives a turn-end set-aside until its row has
+    // committed: the end-of-turn settlement and the idle sweep both read its
+    // presence as "this call is still being decided", so neither answers it
+    // as lost nor tears its process down while the row is being written.
+    //
+    // A turn-end set-aside already accepted outranks an inline outcome that
+    // was ready on the same poll: the select is biased toward the trigger, and
+    // its result returned here would go to a socket nobody reads. The outcome
+    // is handed to the set-aside wait instead, which reports it by notice.
+    let turn_ended = steerable
+        .as_ref()
+        .and_then(|open| open.set_aside_cause())
+        .is_some_and(|cause| matches!(cause, super::run::SetAside::TurnEnded));
+    let inline = match inline {
+        Ok(triggered) if turn_ended => {
+            let known = match triggered {
+                Ok(Ok(result)) => Some(result),
+                Ok(Err(error)) => {
+                    Some(serde_json::json!({"outcome":"error","error":error}).to_string())
+                }
+                Err(_) => None,
+            };
+            return keep_past_turn_end(
+                orch,
+                &db,
+                record,
+                asked,
+                resume_adjustments,
+                known,
+                steerable,
+            )
+            .await;
+        }
+        Err(super::run::SetAside::TurnEnded) => {
+            return keep_past_turn_end(
+                orch,
+                &db,
+                record,
+                asked,
+                resume_adjustments,
+                None,
+                steerable,
+            )
+            .await;
+        }
+        inline => inline,
+    };
+    let inline = match inline {
+        Ok(triggered) => triggered,
+        Err(super::run::SetAside::Message(message)) => {
             log::info!(
                 "waitFor of run {} ended inside its inline budget for message {}",
                 record.run_id,
                 message.message_id
             );
             return durable_suspend::superseded_by_message_result(&message);
+        }
+        Err(super::run::SetAside::TurnEnded) => {
+            unreachable!("a turn-end set-aside was handled above")
         }
     };
     drop(steerable);
@@ -373,6 +432,75 @@ async fn serve_owned_wait(
             suspension_reply(note.as_deref())
         }
     }
+}
+
+/// Keep a wait whose turn ended inside its inline budget: the provider closed
+/// the turn without taking the call's answer, so no reply on this socket
+/// reaches the agent. The wait becomes a set-aside durable wait
+/// ([`durable_suspend::set_aside`]): there is no turn left to yield, and its
+/// result reaches the job as a notice, which starts a turn when the job is at
+/// rest. `known` is an outcome the wait already reached as its turn ended; it
+/// resolves the row at once instead of the trigger.
+///
+/// The order is the contract. The call's registry entry (`steerable`) is held
+/// until the row has committed or failed, so neither the end-of-turn
+/// settlement nor the idle sweep acts on a call still being decided. It is
+/// then released and the call's transcript answer persisted
+/// ([`crate::orchestrator::lifecycle::settle_late_set_aside`], a no-op when
+/// the end of the turn already answered it), and only then is the resolver
+/// armed, so the result can never wake the job before the answer exists. The
+/// reply returned here goes to a socket nobody reads.
+async fn keep_past_turn_end(
+    orch: &Orchestrator,
+    db: &std::sync::Arc<LocalDb>,
+    record: Record,
+    asked: &WaitFor,
+    resume_adjustments: Vec<cairn_common::adjustment::Adjustment>,
+    known: Option<String>,
+    steerable: Option<super::run::OpenInlineWait>,
+) -> String {
+    let (run_id, turn_id) = (record.run_id.clone(), record.turn_id.clone());
+    let kept = match bind_call(db, record.clone(), asked).await {
+        Ok(record) => durable_suspend::set_aside(orch, db, &record)
+            .await
+            .map(|()| record),
+        Err(refusal) => Err(refusal),
+    };
+    drop(steerable);
+    crate::orchestrator::lifecycle::settle_late_set_aside(orch, &run_id, &turn_id, None).await;
+    let record = match kept {
+        Ok(record) => record,
+        Err(error) => {
+            log::warn!(
+                "turn_end_set_aside_failed: waitFor of run {} ({}) could not be kept after its turn {} ended: {error}",
+                record.run_id,
+                record.condition.label(),
+                record.turn_id
+            );
+            return error;
+        }
+    };
+    log::info!(
+        "waitFor {} of run {} was set aside at its turn's end; its result reaches job {} as a notice",
+        record.id,
+        record.run_id,
+        record.job_id
+    );
+    let (owned_orch, owned_db, owned_record) = (orch.clone(), db.clone(), record.clone());
+    cairn_common::task::spawn(async move {
+        let result = match known {
+            Some(result) => result,
+            None => match trigger(owned_orch.clone(), owned_db.clone(), owned_record.clone()).await
+            {
+                Ok(result) => result,
+                Err(error) => serde_json::json!({"outcome":"error","error":error}).to_string(),
+            },
+        };
+        let result = cairn_common::adjustment::with_summary(result, &resume_adjustments);
+        durable_suspend::drive_resolution(&owned_orch, &owned_db, &owned_record, &result, false)
+            .await;
+    });
+    durable_suspend::kept_at_turn_end_answer(&record)
 }
 
 /// Whether this run's turn already holds an active wait identical to the one
@@ -2504,6 +2632,228 @@ mod tests {
                 .unwrap(),
             Some(0)
         );
+    }
+
+    /// A provider can end a turn while its `waitFor` is still inside the
+    /// inline budget (Codex did, on a handed-off builder). Through the real
+    /// completion entry, with the wait's insert held past the end of turn's
+    /// drain: the turn is released without answering the still-deciding call
+    /// (nothing false is written), and the idle sweep cannot retire the
+    /// process while it decides. Once the row commits, the call is answered
+    /// `turn_ended` exactly once, and the wait's result later reaches the job
+    /// as a notice, never as an answer into the ended call or a resumed turn.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_wait_open_when_its_turn_ends_is_kept_and_reports_by_notice() {
+        use crate::mcp::handlers::run::host_batch_testing;
+        let orch = host_batch_testing::env().await;
+        let db = orch.db.local.clone();
+        let input = serde_json::json!({"commands": [{"waitFor": {"duration": "1s"}}]});
+        db.execute(
+            "INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,created_at) VALUES('ev-wait','run-1','session-1','pred-turn',1,1,'assistant',?1,1)",
+            (serde_json::json!({"eventType": "assistant", "isError": false, "toolUses": [
+                {"id": "tool-1", "name": "mcp__cairn__run", "input": input.clone()}
+            ]})
+            .to_string(),),
+        )
+        .await
+        .unwrap();
+        let call = cairn_common::task::spawn({
+            let orch = orch.clone();
+            async move {
+                let wait = WaitFor::Duration {
+                    duration: WaitDuration::Human("1s".into()),
+                };
+                let request = host_batch_testing::call_request(input);
+                handle_owned_wait(&orch, &request, &wait, &[]).await
+            }
+        });
+        for _ in 0..200 {
+            if orch.steerable_calls.has_open("run-1") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            orch.steerable_calls.has_open("run-1"),
+            "the wait is open inline"
+        );
+
+        let (entered, release) = durable_suspend::test_holds::hold("set_aside_insert", "tool-1");
+        let completed = tokio::task::spawn_blocking({
+            let orch = orch.clone();
+            move || crate::orchestrator::lifecycle::transition_to_warm_state(&orch, "run-1", None)
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered)
+            .await
+            .expect("the turn's end sets the wait aside")
+            .unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(15), completed)
+            .await
+            .expect("the turn is released once its drain ends")
+            .unwrap());
+        let retired = tokio::task::spawn_blocking({
+            let orch = orch.clone();
+            move || {
+                crate::orchestrator::lifecycle::retire_unowned_idle(
+                    &orch,
+                    "run-1",
+                    crate::orchestrator::lifecycle::RetireGrounds::CliReplaced,
+                )
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            retired.err(),
+            Some(crate::orchestrator::lifecycle::NotRetired::WorkInProcess),
+            "a call still being set aside keeps its process"
+        );
+        assert_eq!(
+            db.query_opt_i64(
+                "SELECT COUNT(*) FROM events WHERE event_type='tool_result'",
+                ()
+            )
+            .await
+            .unwrap(),
+            Some(0),
+            "nothing answers the call while its row is being written"
+        );
+        release.send(()).unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .expect("the wait answers as soon as it is kept")
+            .unwrap();
+        assert!(reply.contains("Cairn kept the wait"), "{reply}");
+        assert!(!orch.steerable_calls.has_open("run-1"));
+        let (hold, tool_use_id) = db
+            .query_one("SELECT hold, tool_use_id FROM agent_waits", (), |row| {
+                Ok((row.opt_text(0)?, row.text(1)?))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            (hold.as_deref(), tool_use_id.as_str()),
+            (Some("set_aside"), "tool-1")
+        );
+
+        let answers = || async {
+            db.query_all(
+                "SELECT json_extract(data,'$.raw.reason'), json_extract(data,'$.toolResult') FROM events WHERE event_type='tool_result'",
+                (),
+                |row| Ok((row.opt_text(0)?, row.opt_text(1)?)),
+            )
+            .await
+            .unwrap()
+        };
+        // The handler persists the call's answer before it arms the wait's
+        // resolver, so the answer exists before any notice can.
+        let answered = answers().await;
+        assert_eq!(answered.len(), 1, "{answered:?}");
+        assert_eq!(answered[0].0.as_deref(), Some("turn_ended"));
+        assert!(
+            answered[0]
+                .1
+                .as_deref()
+                .is_some_and(|text| text.contains("Cairn kept the wait")),
+            "{answered:?}"
+        );
+
+        let notices = || async {
+            db.query_all(
+                "SELECT content FROM suppressed_wakes WHERE job_id='job-1' AND source_kind=?1",
+                (crate::orchestrator::wakes::SOURCE_KIND_DURABLE_WAIT,),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap()
+        };
+        let mut queued = Vec::new();
+        for _ in 0..400 {
+            queued = notices().await;
+            if !queued.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(queued.len(), 1, "the wait's result reaches the job once");
+        assert!(queued[0].contains("elapsed"), "{queued:?}");
+        assert_eq!(
+            answers().await.len(),
+            1,
+            "nothing answers the ended call again"
+        );
+        assert_eq!(
+            db.query_opt_i64(
+                "SELECT COUNT(*) FROM turns WHERE start_reason='wait_resolved'",
+                ()
+            )
+            .await
+            .unwrap(),
+            Some(0),
+            "the ended turn is not resumed"
+        );
+    }
+
+    /// A wait whose outcome is ready on the very poll its turn's end reaches
+    /// it: the set-aside, already accepted, outranks the inline outcome, so the
+    /// result is not returned to the unread socket but kept and reported by
+    /// notice. The wait is held registered until its deadline has passed and
+    /// the turn's end has signalled it, so both outcomes are ready together.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_wait_that_fires_as_its_turn_ends_still_reports_by_notice() {
+        use crate::mcp::handlers::run::{host_batch_testing, set_aside_open_calls, SetAside};
+        let orch = host_batch_testing::env().await;
+        let db = orch.db.local.clone();
+        let (entered, release) = durable_suspend::test_holds::hold("inline_select", "tool-1");
+        let call = cairn_common::task::spawn({
+            let orch = orch.clone();
+            async move {
+                let wait = WaitFor::Duration {
+                    duration: WaitDuration::Milliseconds(1),
+                };
+                let request = host_batch_testing::call_request(
+                    serde_json::json!({"commands": [{"waitFor": {"duration": 1}}]}),
+                );
+                handle_owned_wait(&orch, &request, &wait, &[]).await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered)
+            .await
+            .expect("the wait opens")
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        set_aside_open_calls(&orch, "run-1", &SetAside::TurnEnded);
+        release.send(()).unwrap();
+
+        let reply = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .expect("the wait answers")
+            .unwrap();
+        assert!(reply.contains("Cairn kept the wait"), "{reply}");
+        assert_eq!(
+            db.query_opt_text("SELECT hold FROM agent_waits", ())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("set_aside")
+        );
+        let mut queued = Vec::new();
+        for _ in 0..200 {
+            queued = db
+                .query_all(
+                    "SELECT content FROM suppressed_wakes WHERE job_id='job-1' AND source_kind=?1",
+                    (crate::orchestrator::wakes::SOURCE_KIND_DURABLE_WAIT,),
+                    |row| row.text(0),
+                )
+                .await
+                .unwrap();
+            if !queued.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(queued.len(), 1, "the outcome reaches the job once");
+        assert!(queued[0].contains("elapsed"), "{queued:?}");
     }
 
     #[tokio::test]

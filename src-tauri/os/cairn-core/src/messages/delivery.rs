@@ -1927,7 +1927,7 @@ impl NudgeOutcome {
 /// - A turn in the middle of its calls: each open `run` call whose batch can
 ///   run on detached answers now with its `cairn:~/batches/<id>` handle, and
 ///   each inline `waitFor` or sub-agent task wait ends
-///   ([`crate::mcp::handlers::run::steer_open_calls`]). The message is read at
+///   ([`crate::mcp::handlers::run::set_aside_open_calls`]). The message is read at
 ///   the tool boundary that follows.
 /// - A turn parked on its own `waitFor` calls and `run` batches resumes with
 ///   the message ([`crate::mcp::handlers::durable_suspend::steer_parked_waits`]),
@@ -2026,9 +2026,11 @@ fn nudge_unobserved(
                 waiting_steered_message_sync(&db, job_id),
                 live_run_id.as_deref(),
             ) {
-                (Some(message), Some(run_id)) => {
-                    crate::mcp::handlers::run::steer_open_calls(orch, run_id, &message)
-                }
+                (Some(message), Some(run_id)) => crate::mcp::handlers::run::set_aside_open_calls(
+                    orch,
+                    run_id,
+                    &crate::mcp::handlers::run::SetAside::Message(message),
+                ),
                 _ if urgency == DeliveryUrgency::Steer => {
                     return Ok(NudgeOutcome::QueuedForActiveTurn)
                 }

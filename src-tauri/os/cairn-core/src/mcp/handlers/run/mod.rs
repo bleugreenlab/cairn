@@ -12204,7 +12204,7 @@ pub struct BatchControl {
     /// window ([`Background::Now`]).
     backgrounded: tokio::sync::Notify,
     /// The steered message that asked the open call to answer now.
-    steered_by: std::sync::Mutex<Option<crate::messages::delivery::MessageRef>>,
+    steered_by: std::sync::Mutex<Option<SetAside>>,
     /// Fired with `steered_by`, so the call's wait answers with the handle.
     steered: tokio::sync::Notify,
     #[cfg(any(test, feature = "test-utils"))]
@@ -12399,12 +12399,15 @@ impl BatchControl {
     /// `complete`/`image`/`speak` item), whose task runs on exactly as one
     /// that went to the background does ([`Self::steerable`]). A host batch
     /// of only items capped at the window keeps its call, which answers
-    /// within that window; `Err` says so, for the sender.
-    fn steer(&self, message: &crate::messages::delivery::MessageRef) -> Result<(), &'static str> {
-        if !self.steerable() {
+    /// within that window; `Err` says so, for the sender. The end of the
+    /// call's turn detaches every batch: no tool boundary is left for the
+    /// call to reach, so its answer within the window would reach nobody, and
+    /// only the detached row's notice carries its result.
+    fn steer(&self, cause: &SetAside) -> Result<(), &'static str> {
+        if !self.steerable() && matches!(cause, SetAside::Message(_)) {
             return Err(UNSTEERED_CAPPED_HOST_BATCH);
         }
-        *self.steered_by.lock().unwrap_or_else(|p| p.into_inner()) = Some(message.clone());
+        *self.steered_by.lock().unwrap_or_else(|p| p.into_inner()) = Some(cause.clone());
         self.steered.notify_one();
         Ok(())
     }
@@ -12426,7 +12429,7 @@ impl BatchControl {
         }
     }
 
-    fn steered_by(&self) -> Option<crate::messages::delivery::MessageRef> {
+    fn steered_by(&self) -> Option<SetAside> {
         self.steered_by
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -13905,10 +13908,26 @@ pub(crate) struct SteerableCalls(
     std::sync::Mutex<std::collections::HashMap<String, SteerableEntry>>,
 );
 
-/// One open call and the run whose turn issued it.
+/// One open call, the run whose turn issued it, and the provider's id for the
+/// call when the callback carried one.
 struct SteerableEntry {
     run_id: String,
+    tool_use_id: Option<String>,
     call: SteerableCall,
+}
+
+/// The calls of a run still open in the registry: the provider ids known, and
+/// whether any open call came without one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StillOpen {
+    pub(crate) ids: std::collections::BTreeSet<String>,
+    pub(crate) unidentified: bool,
+}
+
+impl StillOpen {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ids.is_empty() && !self.unidentified
+    }
 }
 
 #[derive(Clone)]
@@ -13930,25 +13949,47 @@ pub(crate) enum InlineWaitKind {
     Tasks { addresses: Vec<String> },
 }
 
-/// An inline wait's handle: a steered message sets `steered_by` and fires
-/// `steered`, and the wait ends with that message's name in its answer.
+/// Why an open call of a turn is set aside before it answers.
+#[derive(Clone)]
+pub(crate) enum SetAside {
+    /// A steered message must reach the turn at its next tool boundary
+    /// (tenet 1439).
+    Message(crate::messages::delivery::MessageRef),
+    /// The turn that made the call ended while the call was still open, so an
+    /// answer on the call's socket would reach nobody. A wait is kept durably
+    /// and a batch runs on detached; each reports to the job as a notice.
+    TurnEnded,
+}
+
+impl SetAside {
+    /// What set the call aside, for a log line.
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            Self::Message(message) => format!("steered message {}", message.message_id),
+            Self::TurnEnded => "the end of its turn".to_string(),
+        }
+    }
+}
+
+/// An inline wait's handle: setting it aside records the cause in
+/// `steered_by` and fires `steered`, and the wait ends as that cause says.
 pub(crate) struct InlineWait {
     what: InlineWaitKind,
-    steered_by: std::sync::OnceLock<crate::messages::delivery::MessageRef>,
+    steered_by: std::sync::OnceLock<SetAside>,
     steered: tokio::sync::Notify,
 }
 
 impl InlineWait {
-    fn steer(&self, message: &crate::messages::delivery::MessageRef) {
-        let _ = self.steered_by.set(message.clone());
+    fn steer(&self, cause: &SetAside) {
+        let _ = self.steered_by.set(cause.clone());
         self.steered.notify_one();
     }
 
-    /// Resolves once a steered message sets this wait aside, with that message.
-    pub(crate) async fn steered(&self) -> crate::messages::delivery::MessageRef {
+    /// Resolves once this wait is set aside, with the cause.
+    pub(crate) async fn steered(&self) -> SetAside {
         loop {
-            if let Some(message) = self.steered_by.get() {
-                return message.clone();
+            if let Some(cause) = self.steered_by.get() {
+                return cause.clone();
             }
             self.steered.notified().await;
         }
@@ -13964,22 +14005,26 @@ pub(crate) struct OpenInlineWait {
 }
 
 impl OpenInlineWait {
-    /// Resolves once a steered message sets this wait aside, with that message.
-    pub(crate) async fn steered(
-        &self,
-        orch: &Orchestrator,
-        model_facing: bool,
-    ) -> crate::messages::delivery::MessageRef {
+    /// Resolves once this wait is set aside, with the cause: a steered message,
+    /// including one already waiting when the wait opened, or its turn's end.
+    pub(crate) async fn steered(&self, orch: &Orchestrator, model_facing: bool) -> SetAside {
         tokio::select! {
             biased;
-            message = self.wait.steered() => return message,
+            cause = self.wait.steered() => return cause,
             pending = pending_steer_at_open(orch, &self.run_id), if model_facing => {
                 if let Some(message) = pending {
-                    self.wait.steer(&message);
+                    self.wait.steer(&SetAside::Message(message));
                 }
             }
         }
         self.wait.steered().await
+    }
+}
+
+impl OpenInlineWait {
+    /// What this wait was already set aside for, if anything, without waiting.
+    pub(crate) fn set_aside_cause(&self) -> Option<SetAside> {
+        self.wait.steered_by.get().cloned()
     }
 }
 
@@ -13990,11 +14035,18 @@ impl Drop for OpenInlineWait {
 }
 
 impl SteerableCalls {
-    fn open(&self, run_id: &str, label: Option<String>, control: &std::sync::Arc<BatchControl>) {
+    fn open(
+        &self,
+        run_id: &str,
+        tool_use_id: Option<String>,
+        label: Option<String>,
+        control: &std::sync::Arc<BatchControl>,
+    ) {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).insert(
             control.request_id.clone(),
             SteerableEntry {
                 run_id: run_id.to_string(),
+                tool_use_id,
                 call: SteerableCall::Batch {
                     label,
                     control: control.clone(),
@@ -14007,6 +14059,7 @@ impl SteerableCalls {
     pub(crate) fn open_wait(
         self: &std::sync::Arc<Self>,
         run_id: &str,
+        tool_use_id: Option<String>,
         what: InlineWaitKind,
     ) -> OpenInlineWait {
         let key = Uuid::new_v4().to_string();
@@ -14019,6 +14072,7 @@ impl SteerableCalls {
             key.clone(),
             SteerableEntry {
                 run_id: run_id.to_string(),
+                tool_use_id: tool_use_id.filter(|id| !id.is_empty()),
                 call: SteerableCall::Wait(wait.clone()),
             },
         );
@@ -14034,14 +14088,44 @@ impl SteerableCalls {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).remove(key);
     }
 
-    fn of_run(&self, run_id: &str) -> Vec<SteerableCall> {
+    fn of_run(&self, run_id: &str) -> Vec<(Option<String>, SteerableCall)> {
         self.0
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .values()
             .filter(|entry| entry.run_id == run_id)
-            .map(|entry| entry.call.clone())
+            .map(|entry| (entry.tool_use_id.clone(), entry.call.clone()))
             .collect()
+    }
+
+    /// Whether a call of `run_id`'s turn is still open: its process may yet
+    /// have to carry that call's answer, or set it aside.
+    pub(crate) fn has_open(&self, run_id: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .any(|entry| entry.run_id == run_id)
+    }
+
+    /// The calls of `run_id` still open, by provider id where known.
+    pub(crate) fn still_open(&self, run_id: &str) -> StillOpen {
+        let mut open = StillOpen::default();
+        for entry in self
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .filter(|entry| entry.run_id == run_id)
+        {
+            match &entry.tool_use_id {
+                Some(id) => {
+                    open.ids.insert(id.clone());
+                }
+                None => open.unidentified = true,
+            }
+        }
+        open
     }
 }
 
@@ -14061,6 +14145,10 @@ pub(crate) struct Steering {
     pub(crate) ended_waits: Vec<String>,
     /// Each sub-agent task whose inline wait was set aside, by its address.
     pub(crate) set_aside_tasks: Vec<String>,
+    /// Each `run` call asked to detach whose provider id is known, as
+    /// `(tool_use_id, request_id)`: what the end-of-turn settlement reads its
+    /// batch's state by.
+    pub(crate) detaching: std::collections::BTreeMap<String, String>,
 }
 
 #[cfg(test)]
@@ -14074,28 +14162,30 @@ impl Steering {
     }
 }
 
-/// Set aside every open call of `run_id`'s turn that runs on by itself, for a
-/// steered message (tenet 1439), so the turn reaches the tool boundary that
-/// carries the message instead of waiting out a declared timeout or an inline
-/// budget. Each `run` call answers now with its batch's handle, and its batch
-/// keeps running detached exactly as a call that cannot take its answer leaves
-/// it ([`CallAnswer::detach_for_message`]); a batch still waiting for a machine
-/// keeps its place in the queue. Each inline `waitFor` ends, and each inline
-/// task wait answers while its tasks run on and report by notice. Reports each
-/// steered batch's address beneath its owner's home, which the sender can
-/// read, each wait and task set aside, and each call it left, with why and
-/// since when.
-pub(crate) fn steer_open_calls(
+/// Set aside every open call of `run_id`'s turn that runs on by itself, for
+/// `cause`: a steered message (tenet 1439), so the turn reaches the tool
+/// boundary that carries the message instead of waiting out a declared timeout
+/// or an inline budget, or the end of the turn itself, after which an answer on
+/// the call's socket would reach nobody. Each `run` call answers now with its
+/// batch's handle, and its batch keeps running detached exactly as a call that
+/// cannot take its answer leaves it ([`CallAnswer::detach_for_message`]); a
+/// batch still waiting for a machine keeps its place in the queue. Each inline
+/// `waitFor` ends for a message, or becomes a durable wait whose result reaches
+/// the job as a notice when its turn ended, and each inline task wait answers
+/// while its tasks run on and report by notice. Reports each set-aside batch's
+/// address beneath its owner's home, which a sender can read, each wait and
+/// task set aside, and each call it left, with why and since when.
+pub(crate) fn set_aside_open_calls(
     orch: &Orchestrator,
     run_id: &str,
-    message: &crate::messages::delivery::MessageRef,
+    cause: &SetAside,
 ) -> Steering {
     let mut steering = Steering::default();
-    for call in orch.steerable_calls.of_run(run_id) {
+    for (tool_use_id, call) in orch.steerable_calls.of_run(run_id) {
         let (label, control) = match call {
             SteerableCall::Batch { label, control } => (label, control),
             SteerableCall::Wait(wait) => {
-                wait.steer(message);
+                wait.steer(cause);
                 match &wait.what {
                     InlineWaitKind::WaitFor { label } => steering.ended_waits.push(label.clone()),
                     InlineWaitKind::Tasks { addresses } => {
@@ -14105,7 +14195,13 @@ pub(crate) fn steer_open_calls(
                 continue;
             }
         };
-        match control.steer(message) {
+        let steered = control.steer(cause);
+        if let (Ok(()), Some(tool_use_id)) = (&steered, tool_use_id) {
+            steering
+                .detaching
+                .insert(tool_use_id, control.request_id.clone());
+        }
+        match steered {
             Ok(()) => steering
                 .detached
                 .push(match control.owner().and_then(|owner| owner.home) {
@@ -14904,9 +15000,10 @@ impl CallAnswer {
         self.detach(reason).await
     }
 
-    /// Answer now with the batch's handle, for the steered message that
-    /// steered this call (tenet 1439), so the turn reaches its next tool
-    /// boundary and reads it. The batch becomes a detached one exactly as
+    /// Answer now with the batch's handle, for what set this call aside: a
+    /// steered message (tenet 1439), so the turn reaches its next tool
+    /// boundary and reads it, or the end of the turn that made the call, whose
+    /// socket no longer leads to a reader. The batch becomes a detached one exactly as
     /// [`Self::detach`] makes it: it keeps running, a committing batch holds
     /// its branch through its row until it settles, and its result reaches the
     /// job as one notice. A held call's row is settled as answered on its
@@ -14916,9 +15013,15 @@ impl CallAnswer {
     /// written, the message waits for the call's return instead: a message is
     /// never a reason to cancel a batch, so this has no cancelling fallback.
     async fn detach_for_message(&mut self) -> Option<String> {
-        use crate::mcp::handlers::durable_suspend::STEERED_WHILE_RUNNING;
-        let message = self.control.steered_by()?;
+        use crate::mcp::handlers::durable_suspend::{
+            STEERED_WHILE_RUNNING, TURN_ENDED_WHILE_RUNNING,
+        };
+        let cause = self.control.steered_by()?;
         self.rx.as_ref()?;
+        let reason = match &cause {
+            SetAside::Message(_) => STEERED_WHILE_RUNNING,
+            SetAside::TurnEnded => TURN_ENDED_WHILE_RUNNING,
+        };
         let record = match self.detached.take() {
             Some(record) => record,
             None => {
@@ -14929,29 +15032,24 @@ impl CallAnswer {
                     .unwrap_or(self.deadlines.answer);
                 match tokio::time::timeout_at(
                     by,
-                    record_detached(
-                        &self.orch,
-                        &self.request,
-                        &self.control,
-                        STEERED_WHILE_RUNNING,
-                    ),
+                    record_detached(&self.orch, &self.request, &self.control, reason),
                 )
                 .await
                 {
                     Ok(Ok(record)) => record,
                     Ok(Err(error)) => {
                         log::warn!(
-                            "run batch {} keeps its call for steered message {}: it could not be recorded as detached ({error})",
+                            "run batch {} keeps its call for {}: it could not be recorded as detached ({error})",
                             self.control.request_id,
-                            message.message_id
+                            cause.describe()
                         );
                         return None;
                     }
                     Err(_) => {
                         log::warn!(
-                            "run batch {} keeps its call for steered message {}: its detached record could not be written in time",
+                            "run batch {} keeps its call for {}: its detached record could not be written in time",
                             self.control.request_id,
-                            message.message_id
+                            cause.describe()
                         );
                         return None;
                     }
@@ -14959,8 +15057,7 @@ impl CallAnswer {
             }
         };
         if let Err(error) =
-            detached::detach_inline(&record.db, &self.control.request_id, STEERED_WHILE_RUNNING)
-                .await
+            detached::detach_inline(&record.db, &self.control.request_id, reason).await
         {
             log::warn!("could not record run batch steering: {error}");
         }
@@ -14968,24 +15065,45 @@ impl CallAnswer {
             release_steered_hold(&self.orch, held).await;
         }
         log::info!(
-            "run batch {} answered its call early for steered message {}; it keeps running detached",
+            "run batch {} answered its call early for {}; it keeps running detached",
             self.control.request_id,
-            message.message_id
+            cause.describe()
         );
-        let text = match self.control.unplaced() {
-            Some(waiting) => detached::steered_unplaced_answer_text(
-                &self.control.handle(),
-                &message.from,
-                &waiting,
-            ),
-            None => detached::steered_answer_text(&self.control.handle(), &message.from),
+        let handle = self.control.handle();
+        let text = match (&cause, self.control.unplaced()) {
+            (SetAside::Message(message), Some(waiting)) => {
+                detached::steered_unplaced_answer_text(&handle, &message.from, &waiting)
+            }
+            (SetAside::Message(message), None) => {
+                detached::steered_answer_text(&handle, &message.from)
+            }
+            (SetAside::TurnEnded, _) => detached::turn_ended_answer_text(&handle),
         };
         let rx = self
             .rx
             .take()
             .expect("an unanswered call holds its receiver");
+        let reply = self.finish(AnswerOutcome::Detached, run_envelope(text, Vec::new()));
+        // At a turn's end, the call leaves the registry (above), its answer is
+        // persisted, and only then does the batch's result become able to wake
+        // the job: the end of the turn may have answered it already, or
+        // stopped waiting for it to decide.
+        if let (SetAside::TurnEnded, Some(run_id), Some(turn_id)) =
+            (&cause, self.request.run_id.clone(), self.turn_id.clone())
+        {
+            crate::orchestrator::lifecycle::settle_late_set_aside(
+                &self.orch,
+                &run_id,
+                &turn_id,
+                self.request
+                    .tool_use_id
+                    .clone()
+                    .map(|id| (id, self.control.request_id.clone())),
+            )
+            .await;
+        }
         spawn_detached_resolver(&self.orch, self.control.clone(), record, rx);
-        Some(self.finish(AnswerOutcome::Detached, run_envelope(text, Vec::new())))
+        Some(reply)
     }
 
     /// Answer now with the batch's handle and let it run to its own end.
@@ -15067,9 +15185,13 @@ impl CallAnswer {
                 why: UNPARKED_HOST_BATCH_WHY,
             });
         }
+        // Only the end of its turn sets such a call aside (a message cannot:
+        // `BatchControl::steer` refuses it), and then it detaches.
         let give_up = self.give_up();
-        if let Some(answer) = self.wait_until(give_up).await {
-            return self.answer(answer).await;
+        match self.wait_steerable(give_up).await {
+            Ok(Some(answer)) => return self.answer(answer).await,
+            Ok(None) => {}
+            Err(reply) => return reply,
         }
         self.cancel_in_time(reason).await
     }
@@ -15200,13 +15322,17 @@ pub async fn answer_call(
             return;
         }
         control.prepared_for_steering.notified().await;
-        orch.steerable_calls
-            .open(run_id, batch_label(&request.payload), &control);
+        orch.steerable_calls.open(
+            run_id,
+            request.tool_use_id.clone(),
+            batch_label(&request.payload),
+            &control,
+        );
         if !request.is_model_facing() {
             return;
         }
         if let Some(message) = pending_steer_at_open(orch, run_id).await {
-            let _ = control.steer(&message);
+            let _ = control.steer(&SetAside::Message(message));
         }
     };
     // Identification and the post-registration read run beside the same answer
@@ -21447,6 +21573,164 @@ pub(crate) mod host_batch_tests {
         (outcome, envelope_text(&text), escalated.elapsed(), held)
     }
 
+    /// A `run` call open when its turn ends, ended through the real completion
+    /// entry once `ready` says the call is where the test wants it: the call's
+    /// answer, and every `tool_result` the transcript then holds as
+    /// `(raw.reason, text)`, read the moment the turn is released.
+    async fn end_the_turn_of_an_open_call(
+        orch: &Orchestrator,
+        control: &std::sync::Arc<BatchControl>,
+        rx: tokio::sync::oneshot::Receiver<BatchAnswer>,
+        held: bool,
+    ) -> (String, Vec<(Option<String>, Option<String>)>) {
+        control.prepared_for_steering.notify_one();
+        seed_open_run_call(orch).await;
+        let request = call_request(declared_payload());
+        let deadlines = CallDeadlines::new(
+            tokio::time::Instant::now(),
+            ms(100),
+            ms(200),
+            ms(60_000),
+            Some(ms(600_000)),
+        );
+        let call = cairn_common::task::spawn({
+            let (orch, control) = (orch.clone(), control.clone());
+            async move { answer_call(&orch, &request, deadlines, control, rx).await }
+        });
+        if held {
+            eventually(Duration::from_secs(3), || held_row(orch))
+                .await
+                .expect("past grace the call is held on its socket");
+        } else {
+            eventually(Duration::from_secs(3), || async {
+                orch.steerable_calls.has_open("run-1").then_some(())
+            })
+            .await
+            .expect("the call is open");
+            // Past grace, where a capped host batch waits out its window.
+            tokio::time::sleep(ms(400)).await;
+        }
+        let completed = tokio::task::spawn_blocking({
+            let orch = orch.clone();
+            move || crate::orchestrator::lifecycle::transition_to_warm_state(&orch, "run-1", None)
+        })
+        .await
+        .unwrap();
+        assert!(completed, "the turn completes");
+        let answers = orch
+            .db
+            .local
+            .query_all(
+                "SELECT json_extract(data,'$.raw.reason'), json_extract(data,'$.toolResult') FROM events WHERE event_type='tool_result'",
+                (),
+                |row| Ok((row.opt_text(0)?, row.opt_text(1)?)),
+            )
+            .await
+            .unwrap();
+        let text = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .expect("the call answers once its turn ends")
+            .unwrap();
+        (envelope_text(&text), answers)
+    }
+
+    /// A `run` call held on its socket when its turn ends cleanly detaches:
+    /// before the turn is released its call is answered `turn_ended` with the
+    /// batch's handle, the batch is not cancelled, and its result reaches the
+    /// job as exactly one notice.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_end_detaches_a_held_run_call_and_its_batch_reports_once() {
+        let orch = env().await;
+        let control = BatchControl::new(false);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+
+        let (text, answers) = end_the_turn_of_an_open_call(&orch, &control, rx, true).await;
+
+        assert_eq!(text, detached::turn_ended_answer_text(&control.handle()));
+        assert_eq!(answers.len(), 1, "{answers:?}");
+        assert_eq!(answers[0].0.as_deref(), Some("turn_ended"));
+        assert!(
+            answers[0]
+                .1
+                .as_deref()
+                .is_some_and(|text| text.contains("Cairn kept its batch running")),
+            "{answers:?}"
+        );
+        assert!(control.begin_settling(), "the batch was not cancelled");
+        deliver_and_expect_one_notice(&orch, &control.request_id, tx, "the build finished").await;
+    }
+
+    /// A host batch of only items capped at the window keeps its call for a
+    /// message, but the end of its turn leaves no tool boundary for that
+    /// answer to reach: it detaches too, and its result reaches the job as
+    /// exactly one notice.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_end_detaches_a_capped_host_batch_and_it_reports_once() {
+        let orch = env().await;
+        let control = BatchControl::new(false);
+        control.set_facts(BatchFacts {
+            store_lock: None,
+            host: true,
+            may_park: false,
+            verdict_only: false,
+            background: Background::Never,
+        });
+        let (tx, rx) = tokio::sync::oneshot::channel();
+
+        let (text, answers) = end_the_turn_of_an_open_call(&orch, &control, rx, false).await;
+
+        assert_eq!(text, detached::turn_ended_answer_text(&control.handle()));
+        assert_eq!(answers.len(), 1, "{answers:?}");
+        assert_eq!(answers[0].0.as_deref(), Some("turn_ended"));
+        deliver_and_expect_one_notice(&orch, &control.request_id, tx, "labelled").await;
+    }
+
+    /// A call whose handler is gone from both live registries, which the
+    /// provider never answered (a read here), is found from the turn's own
+    /// transcript and answered `turn_ended` before the turn is released.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_end_answers_a_call_only_its_transcript_still_shows_open() {
+        let orch = env().await;
+        orch.db
+            .local
+            .execute(
+                "INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,created_at) VALUES('ev-read','run-1','session-1','pred-turn',1,1,'assistant',?1,1)",
+                (json!({"eventType": "assistant", "isError": false, "toolUses": [
+                    {"id": "tool-read", "name": "mcp__cairn__read", "input": {"paths": ["file:a.rs"]}}
+                ]})
+                .to_string(),),
+            )
+            .await
+            .unwrap();
+        assert!(!orch.steerable_calls.has_open("run-1"));
+
+        let completed = tokio::task::spawn_blocking({
+            let orch = orch.clone();
+            move || crate::orchestrator::lifecycle::transition_to_warm_state(&orch, "run-1", None)
+        })
+        .await
+        .unwrap();
+        assert!(completed);
+
+        let answers = orch
+            .db
+            .local
+            .query_all(
+                "SELECT json_extract(data,'$.toolUseId'), json_extract(data,'$.raw.reason') FROM events WHERE event_type='tool_result'",
+                (),
+                |row| Ok((row.opt_text(0)?, row.opt_text(1)?)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            answers,
+            vec![(
+                Some("tool-read".to_string()),
+                Some("turn_ended".to_string())
+            )]
+        );
+    }
+
     /// Bug sink #865: an escalated message to a turn whose `run` call declared
     /// a timeout. The call is held open on its socket rather than parked, so
     /// only answering it early lets the turn reach the tool boundary that
@@ -21500,7 +21784,7 @@ pub(crate) mod host_batch_tests {
         assert_eq!(successor_turns(&orch).await, 0, "nothing resumes the turn");
         assert!(control.begin_settling(), "the batch was not cancelled");
         assert!(
-            steer_open_calls(&orch, "run-1", &escalation()).is_empty(),
+            set_aside_open_calls(&orch, "run-1", &SetAside::Message(escalation())).is_empty(),
             "an answered call is no longer open to steer"
         );
 
@@ -21892,7 +22176,8 @@ pub(crate) mod host_batch_tests {
                 reply = &mut call => panic!("the first registration poll cannot answer: {reply}"),
                 () = std::future::ready(()) => {}
             }
-            let steering = steer_open_calls(&orch, "run-1", &message);
+            let steering =
+                set_aside_open_calls(&orch, "run-1", &SetAside::Message(message.clone()));
             drop(record_guard);
             if may_park {
                 assert_eq!(steering.detached, vec![control.handle()]);
@@ -22020,7 +22305,7 @@ pub(crate) mod host_batch_tests {
         // The transcript read retries for a second before it settles on none.
         tokio::time::sleep(Duration::from_millis(1_500)).await;
 
-        assert!(steer_open_calls(&orch, "run-1", &escalation()).is_empty());
+        assert!(set_aside_open_calls(&orch, "run-1", &SetAside::Message(escalation())).is_empty());
         assert!(!call.is_finished(), "the nested call keeps waiting");
         call.abort();
     }
@@ -22180,9 +22465,9 @@ pub(crate) mod host_batch_tests {
             background: Background::Never,
         });
         orch.steerable_calls
-            .open("run-1", Some("classify".into()), &control);
+            .open("run-1", None, Some("classify".into()), &control);
 
-        let steering = steer_open_calls(&orch, "run-1", &escalation());
+        let steering = set_aside_open_calls(&orch, "run-1", &SetAside::Message(escalation()));
         assert!(steering.detached.is_empty());
         assert_eq!(
             steering.kept,
@@ -22212,33 +22497,39 @@ pub(crate) mod host_batch_tests {
         let orch = env().await;
         let wait = orch.steerable_calls.open_wait(
             "run-1",
+            None,
             InlineWaitKind::WaitFor {
                 label: "waitFor: duration".into(),
             },
         );
         let tasks = orch.steerable_calls.open_wait(
             "run-1",
+            None,
             InlineWaitKind::Tasks {
                 addresses: vec!["cairn://p/prj/1/1/builder/task/probe".into()],
             },
         );
         let other_run = orch.steerable_calls.open_wait(
             "run-2",
+            None,
             InlineWaitKind::WaitFor {
                 label: "waitFor: duration".into(),
             },
         );
 
-        let steering = steer_open_calls(&orch, "run-1", &escalation());
+        let steering = set_aside_open_calls(&orch, "run-1", &SetAside::Message(escalation()));
         assert_eq!(steering.ended_waits, vec!["waitFor: duration".to_string()]);
         assert_eq!(
             steering.set_aside_tasks,
             vec!["cairn://p/prj/1/1/builder/task/probe".to_string()]
         );
         for open in [&wait, &tasks] {
-            let message = tokio::time::timeout(Duration::from_secs(1), open.steered(&orch, true))
+            let cause = tokio::time::timeout(Duration::from_secs(1), open.steered(&orch, true))
                 .await
                 .expect("the wait is told at once");
+            let SetAside::Message(message) = cause else {
+                panic!("the wait was set aside for the message");
+            };
             assert_eq!(message.message_id, "msg-1");
         }
         assert!(
@@ -22249,7 +22540,7 @@ pub(crate) mod host_batch_tests {
         );
         drop((wait, tasks));
         assert!(
-            steer_open_calls(&orch, "run-1", &escalation()).is_empty(),
+            set_aside_open_calls(&orch, "run-1", &SetAside::Message(escalation())).is_empty(),
             "a closed wait is no longer open to steer"
         );
     }

@@ -2327,6 +2327,19 @@ impl CodexRuntime {
                     let Some(owner) = owners.accept(completed_provider_turn_id.as_deref()) else {
                         continue;
                     };
+                    // Codex closed the turn over tool calls it never completed.
+                    // The host sets aside whatever of them is still open on its
+                    // side; this line is the provider's half of that evidence.
+                    if !pending_tool_ids.is_empty() {
+                        let mut open: Vec<&String> = pending_tool_ids.iter().collect();
+                        open.sort();
+                        log::info!(
+                            "Codex turn {:?} completed with {} tool call(s) it never completed: {:?}",
+                            completed_provider_turn_id,
+                            open.len(),
+                            open
+                        );
+                    }
                     if let Some(usage) = owners.take_accounting_only_usage(
                         completed_provider_turn_id.as_deref(),
                         owner.as_ref(),
