@@ -19,25 +19,10 @@ const ENVIRONMENT_IDENTITY_VERSION: &str = "check-environment-v1";
 const VERDICT_ENVIRONMENT_IDENTITY_VERSION: &str = "verdict-environment-v1";
 const VERDICT_RUNTIME_IDENTITY_VERSION: &str = "verdict-runtime-v1";
 
-/// The toolchains [`toolchain_identity`] and [`toolchain_identity_in`] probe,
-/// by the name a check declares one as a runtime instrument under (`runtime:`
-/// in its definition), in the order a composed identity carries them. Every
-/// identity composed now carries exactly these; one recorded before an
-/// instrument joined simply lacks it, and reads it as `unrecorded`.
-///
-/// Probed is not the same as declarable: `node` is measured and recorded on
-/// every row, but no verdict key carries it yet (see `RuntimeInstrument` in
-/// `cairn-domain`), because the runner's expectation cannot resolve the pinned
-/// Node an executor's lane runs.
+/// The instruments the probe records, in the order a composed identity carries them.
 pub const RUNTIME_INSTRUMENTS: &[&str] = &["rustc", "bun", "node"];
 
-/// The probed instruments a verdict's keys and environment fingerprints may
-/// carry: the declarable ones (`RuntimeInstrument::ALL` in `cairn-domain`, held
-/// equal by a `cairn-core` test). Every key and fingerprint is built from
-/// [`keyed_identity`]; the full identity, Node included, is the recorded
-/// runtime and nothing else. A runner-side key built from the full identity
-/// would move whenever the runner's host Node did (a `brew upgrade node`) and
-/// strand every stored verdict.
+/// The probed instruments that can enter verdict keys and environment fingerprints.
 pub const KEYED_INSTRUMENTS: &[&str] = &["rustc", "bun"];
 
 /// The version an instrument reads as when the run's toolchain was never
@@ -231,12 +216,29 @@ fn identity_fields(identity: &str) -> Option<Vec<(&'static str, &str)>> {
 /// composed before Node was probed. A value that is not a composed identity is
 /// returned as it is.
 pub fn keyed_identity(identity: &str) -> String {
+    keyed_identity_for(identity, KEYED_INSTRUMENTS)
+}
+
+/// The keyable fields selected by the lane, in probe order.
+pub fn keyed_identity_for(identity: &str, instruments: &[&str]) -> String {
+    if instruments.is_empty() {
+        return String::new();
+    }
     let Some(fields) = identity_fields(identity) else {
-        return identity.to_string();
+        // Preserve the legacy encoding for an unstructured identity only
+        // when keeping every keyable field.
+        return if KEYED_INSTRUMENTS
+            .iter()
+            .all(|name| instruments.contains(name))
+        {
+            identity.to_string()
+        } else {
+            String::new()
+        };
     };
     fields
         .into_iter()
-        .filter(|(name, _)| KEYED_INSTRUMENTS.contains(name))
+        .filter(|(name, _)| KEYED_INSTRUMENTS.contains(name) && instruments.contains(name))
         .map(|(name, value)| format!("{name}={value}"))
         .collect::<Vec<_>>()
         .join(";")

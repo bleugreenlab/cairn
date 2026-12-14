@@ -3475,7 +3475,7 @@ pub(super) fn needs_execution(
     input_hash: &str,
     effective_env: &[(String, String)],
 ) -> bool {
-    if !plan.workspace_inputs_reusable {
+    if !plan.allows_key_reuse() {
         return true;
     }
     get_reusable_check_result(

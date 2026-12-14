@@ -653,8 +653,9 @@ fn plan(member: &str, head: &str) -> (CheckPlan, String) {
             verdict_executor_ids: None,
             config_error: None,
             verdict_platforms: vec![crate::execution::check_identity::gating_platform().into()],
+            reuse_refusal: None,
             verdict_runtime: crate::execution::check_identity::expected_verdict_runtime(
-                &configured,
+                &crate::execution::check_identity::verdict_runtime(&configured),
                 crate::execution::checks::check_toolchain_identity(),
             ),
             memory_class: Default::default(),

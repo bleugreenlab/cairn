@@ -3145,6 +3145,7 @@ async fn every_move_of_a_review_waves_board_announces_a_check_change() {
         resource_class: crate::config::project_settings::CheckResourceClass::Shared,
         verdict_environment_names: Vec::new(),
         verdict_platforms: Vec::new(),
+        reuse_refusal: None,
         verdict_runtime: Vec::new(),
         verdict_executor_ids: None,
         config_error: None,

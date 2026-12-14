@@ -296,7 +296,6 @@ mod tests {
             executor: None,
             verdict_environment: Vec::new(),
             verdict_platforms: None,
-            runtime: None,
             fixes: false,
             base_relative: false,
             main_cadence: None,

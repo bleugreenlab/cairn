@@ -6174,7 +6174,7 @@ pub(crate) mod complete_input_projection_tests {
     };
     use crate::execution::checks_settlement::{classify, owes_a_review_wave, ChecksSnapshot};
     use crate::execution::gates::vocabulary::{
-        check_verdict_evidence, CheckVerdictCoordinate, GateOutcome,
+        check_verdict_evidence, CheckVerdictCoordinate, CheckVerdictScope, GateOutcome,
     };
     use crate::execution::inputs::fixtures::TreeFixture;
     use crate::messages::delivery::HeadTurn;
@@ -6220,7 +6220,7 @@ pub(crate) mod complete_input_projection_tests {
             )
             .build();
             let check = serde_yaml::from_str(
-                "command: bun run check:migrations\nwhen: review\npolicy: gate\nbaseRelative: true\nimpact: [src-tauri/**]\n"
+                "command: bun run check:migrations\nwhen: review\npolicy: gate\nbaseRelative: true\nimpact: [src-tauri/**]\nexecutor: {requiredToolchains: [bun]}\n"
             ).unwrap();
             Self {
                 root,
@@ -6314,7 +6314,10 @@ pub(crate) mod complete_input_projection_tests {
                     crate::execution::check_identity::verdict_environment_names(check),
                     |name| std::env::var(name).ok(),
                 ),
-                &crate::execution::check_identity::expected_verdict_runtime(check, &self.tools),
+                &crate::execution::check_identity::expected_verdict_runtime(
+                    &crate::execution::check_identity::verdict_runtime(check),
+                    &self.tools,
+                ),
             )
         }
 
@@ -6463,6 +6466,7 @@ pub(crate) mod complete_input_projection_tests {
                         &self.checks[&self.name],
                     ),
                     verdict_environment_hash: self.environment(),
+                    scope: CheckVerdictScope::ByKey,
                 },
                 Some(&serde_json::json!("passed")),
             )
@@ -6676,8 +6680,10 @@ pub(crate) mod complete_input_projection_tests {
                         verdict_executor_ids: None,
                         config_error: None,
                         verdict_platforms: Vec::new(),
+                        reuse_refusal: None,
                         verdict_runtime: crate::execution::check_identity::expected_verdict_runtime(
-                            configured, TOOLS,
+                            &crate::execution::check_identity::verdict_runtime(configured),
+                            TOOLS,
                         ),
                         memory_class: Default::default(),
                     },
@@ -7388,7 +7394,7 @@ mod moved_wave_projection_tests {
         std::fs::create_dir_all(repo.join("src-tauri/turso_migrations")).unwrap();
         init_project(&repo);
         std::fs::write(repo.join(".cairn/config.yaml"),
-            "checks:\n  migrations:\n    command: bun run check:migrations\n    when: review\n    policy: gate\n    baseRelative: true\n    impact: [src-tauri/**]\n").unwrap();
+            "checks:\n  migrations:\n    command: bun run check:migrations\n    executor: {requiredToolchains: [bun]}\n    when: review\n    policy: gate\n    baseRelative: true\n    impact: [src-tauri/**]\n").unwrap();
         let path = repo.join("src-tauri/turso_migrations/0291_shared.sql");
         std::fs::write(&path, "original\n").unwrap();
         git(&repo, &["add", "-A"]);
@@ -7511,7 +7517,7 @@ mod moved_wave_projection_tests {
         let Some(bin) = jj_bin() else { return };
         let mut f = Fixture::new("validate").await;
         f.orch.jj_binary_path = bin.clone();
-        let yaml = "command: echo ok\nwhen: write\ntree: impact\nbaseRelative: true\nimpact: [input.txt]\n";
+        let yaml = "command: echo ok\nwhen: write\ntree: impact\nbaseRelative: true\nimpact: [input.txt]\nexecutor: {requiredToolchains: [bun]}\n";
         f.checks = HashMap::from([("validate".into(), serde_yaml::from_str(yaml).unwrap())]);
         let repo = f.root.path().join("repo");
         std::fs::create_dir_all(repo.join(".cairn")).unwrap();
@@ -7659,7 +7665,7 @@ mod moved_wave_projection_tests {
         let Some(bin) = jj_bin() else { return };
         let check = |command: &str, impact: &str| -> CheckCommand {
             serde_yaml::from_str(&format!(
-                "command: {command}\nwhen: review\npolicy: advisory\nimpact: [{impact}]\n"
+                "command: {command}\nwhen: review\npolicy: advisory\nimpact: [{impact}]\nexecutor: {{requiredToolchains: [bun]}}\n"
             ))
             .unwrap()
         };
@@ -7685,11 +7691,11 @@ mod moved_wave_projection_tests {
             ("docs-c", "bun run docs-c", "docs/**"),
         ] {
             config.push_str(&format!(
-                "  {name}:\n    command: {command}\n    when: review\n    policy: advisory\n    impact: [{impact}]\n"
+                "  {name}:\n    command: {command}\n    when: review\n    policy: advisory\n    executor: {{requiredToolchains: [bun]}}\n    impact: [{impact}]\n"
             ));
         }
         config.push_str(
-            "  write-d:\n    command: bun run write-d\n    when: write\n    policy: advisory\n    impact: ['src/**']\n",
+            "  write-d:\n    command: bun run write-d\n    executor: {requiredToolchains: [bun]}\n    when: write\n    policy: advisory\n    impact: ['src/**']\n",
         );
         std::fs::write(repo.join(".cairn/config.yaml"), config).unwrap();
         std::fs::write(repo.join("src/lib.txt"), "one").unwrap();
@@ -7899,7 +7905,7 @@ mod moved_wave_projection_tests {
             ("docs-c", "docs/**"),
         ] {
             let yaml = format!(
-                "command: bun run {name}\nwhen: review\npolicy: advisory\nimpact: ['{impact}']\n"
+                "command: bun run {name}\nwhen: review\npolicy: advisory\nimpact: ['{impact}']\nexecutor: {{requiredToolchains: [bun]}}\n"
             );
             f.checks
                 .insert(name.into(), serde_yaml::from_str(&yaml).unwrap());

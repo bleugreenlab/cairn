@@ -128,6 +128,32 @@ async fn a_slice_uses_the_sealed_pin_and_attests_the_lane_path() {
         cairn_checkenv::instrument_version(identity, "bun"),
         Some("1.4.4")
     );
+
+    use crate::execution::{checks, inputs, selection};
+    let configured = serde_yaml::from_str(
+        "command: bun run check:migrations\nexecutor: {requiredToolchains: [bun]}",
+    )
+    .unwrap();
+    let checks_by_name = std::collections::HashMap::from([("migrations".into(), configured)]);
+    let inputs = inputs::ResolvedInputs::resolve(
+        &checks_by_name,
+        &Default::default(),
+        &inputs::TreeSnapshot::empty(),
+    );
+    let expected = "rustc=rustc 1.97.1;bun=1.4.4";
+    let plan = selection::plan_checks(&checks_by_name, &inputs, &[], expected)
+        .pop()
+        .unwrap();
+    let declared = provenance.verdict_environment_hash.unwrap();
+    let observed =
+        checks::observed_verdict_environment_hash(&plan, Some(declared.clone()), Some(identity));
+    assert_eq!(
+        observed,
+        Some(cairn_checkenv::verdict_environment_with_runtime(
+            &declared,
+            &plan.verdict_runtime
+        ))
+    );
 }
 
 fn walkdir(dir: &std::path::Path) -> Vec<std::path::PathBuf> {

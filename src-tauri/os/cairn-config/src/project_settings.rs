@@ -105,7 +105,7 @@ pub struct MaterializationSettings {
 use crate::models::{read_declared_check, DeclaredCheck};
 pub use crate::models::{
     CheckCommand, CheckPolicy, CheckResourceClass, CheckScopeSelector, CheckTree, CheckVocabulary,
-    CheckWhen, MainCadence, NarrowMemoryClass, PopulateConfig, RuntimeInstrument, UnsupportedCheck,
+    CheckWhen, MainCadence, NarrowMemoryClass, PopulateConfig, UnsupportedCheck,
 };
 
 /// Policy for a future upstream contribution, separate from normal project checks.

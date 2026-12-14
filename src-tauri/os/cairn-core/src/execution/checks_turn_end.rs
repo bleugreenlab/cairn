@@ -7232,7 +7232,7 @@ pinBumps:
                 plan.verdict_environment_names =
                     crate::execution::check_identity::verdict_environment_names(&configured);
                 plan.verdict_runtime = crate::execution::check_identity::expected_verdict_runtime(
-                    &configured,
+                    &crate::execution::check_identity::verdict_runtime(&configured),
                     crate::execution::checks::check_toolchain_identity(),
                 );
                 (plan, input)
@@ -7865,6 +7865,7 @@ pinBumps:
                 verdict_executor_ids: None,
                 config_error: None,
                 verdict_platforms: Vec::new(),
+                reuse_refusal: None,
                 verdict_runtime: Vec::new(),
                 memory_class: Default::default(),
             },

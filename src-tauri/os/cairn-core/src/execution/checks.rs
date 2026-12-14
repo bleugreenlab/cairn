@@ -2650,7 +2650,12 @@ fn fresh_observation_write(
         meta.executor_id != crate::fleet::COLOCATED_EXECUTOR_ID
             && meta.environment_fingerprint.is_empty()
     });
-    let reuse = if !plan.workspace_inputs_reusable {
+    let reuse = if let Some(reason) = &plan.reuse_refusal {
+        CheckReuseDecision {
+            reusable: false,
+            reason: Some(reason.clone()),
+        }
+    } else if !plan.workspace_inputs_reusable {
         CheckReuseDecision {
             reusable: false,
             reason: Some("Workspace population reads mutable checkout inputs".into()),
@@ -2824,7 +2829,7 @@ fn nested_sandbox_lane(
 /// Bun 1.3.14 machine is a Bun 1.3.14 verdict, and only a lookup expecting
 /// 1.3.14 may be answered by it. `None` when the run reported no declared
 /// environment (an older executor, a lost report), which no lookup matches.
-fn observed_verdict_environment_hash(
+pub(super) fn observed_verdict_environment_hash(
     plan: &CheckPlan,
     declared: Option<String>,
     toolchain_fingerprint: Option<&str>,
@@ -3021,7 +3026,10 @@ pub(crate) fn check_command_identity(
             device_id: None,
             // Projected here as well, so no caller can key a verdict by a
             // recorded-only instrument.
-            capabilities: vec![cairn_checkenv::keyed_identity(toolchain)],
+            capabilities: vec![cairn_checkenv::keyed_identity_for(
+                toolchain,
+                crate::execution::check_identity::verdict_runtime(check).instruments(),
+            )],
             runner_build_id: Some(build.to_string()),
             variable_names: crate::execution::check_identity::verdict_environment_names(check),
         },
@@ -3187,7 +3195,7 @@ pub(crate) fn reusable_verdict_for_plan(
     input_hash: &str,
     effective_env: &[(String, String)],
 ) -> Option<ReusedCheckVerdict> {
-    if !plan.workspace_inputs_reusable {
+    if !plan.allows_key_reuse() {
         return None;
     }
     reusable_verdict(
@@ -3223,12 +3231,16 @@ pub(crate) async fn reusable_verdict_for_check_conn(
     input_hash: &str,
     expected_toolchain: &str,
 ) -> Option<ReusedCheckVerdict> {
+    let runtime = crate::execution::check_identity::verdict_runtime(check);
+    if runtime.reuse_refusal().is_some() {
+        return None;
+    }
     let environment_hash = cairn_checkenv::verdict_environment_with_runtime(
         &cairn_checkenv::verdict_environment_hash(
             crate::execution::check_identity::verdict_environment_names(check),
             |variable| std::env::var(variable).ok(),
         ),
-        &crate::execution::check_identity::expected_verdict_runtime(check, expected_toolchain),
+        &crate::execution::check_identity::expected_verdict_runtime(&runtime, expected_toolchain),
     );
     reusable_verdict_conn(
         conn,

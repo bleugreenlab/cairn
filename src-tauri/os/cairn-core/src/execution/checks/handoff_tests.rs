@@ -184,10 +184,12 @@ fn a_newer_head_supersedes_an_older_lane_only_when_its_inputs_changed() {
 const CONTRACT: &str = "checks:
   a-lane:
     command: echo a
+    executor: {requiredToolchains: [bun]}
     when: write
     impact: [a/**]
   b-lane:
     command: echo b
+    executor: {requiredToolchains: [bun]}
     when: write
     impact: [b/**]
   heavy:
@@ -526,7 +528,13 @@ fn a_carried_head_runs_its_changed_write_lane_and_reuses_the_unchanged_one() {
     crate::stack_headroom::within_budget("carried head lanes", move || async move {
         let f = fixture(&bin).await;
         let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
-        let generation = f.orch.fleet.attach_announced_executor(sender);
+        let generation = f
+            .orch
+            .fleet
+            .attach_executor_with_toolchains(sender, &["bun"]);
+        f.orch
+            .fleet
+            .announce_room_for_test(crate::fleet::COLOCATED_EXECUTOR_ID, generation);
         let fleet = f.orch.fleet.clone();
         let runs = Arc::new(AtomicUsize::new(0));
         let offers = Arc::new(AtomicUsize::new(0));

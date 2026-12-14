@@ -48,7 +48,7 @@ use serde_json::Value;
 
 use crate::config::project_settings::ChecksContract;
 use crate::execution::cache::{
-    get_reusable_check_result, CheckResultCacheEntry, ReusableCheckLookup,
+    get_exact_check_observation, get_reusable_check_result, ReusableCheckLookup,
 };
 use crate::execution::check_identity::{
     verdict_environment_names, verdict_platforms, workspace_input_hash, workspace_inputs_reusable,
@@ -1798,6 +1798,13 @@ pub(crate) struct CheckVerdictCoordinate {
     pub governing_revision: ConfigRevision,
     pub verdict_platforms: Vec<String>,
     pub verdict_environment_hash: String,
+    pub scope: CheckVerdictScope,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum CheckVerdictScope {
+    ByKey,
+    ExactHead { commit: String, tree_hash: String },
 }
 
 /// Whether the store holds an authoritative verdict for this coordinate.
@@ -1805,10 +1812,11 @@ pub(crate) struct CheckVerdictCoordinate {
 /// The reuse guard supplies `reusable`, `complete`, `failure_kind IS NULL`,
 /// the declared platform set, `result_schema_version`, `runner_build_id`, and
 /// `verdict_environment_hash` (declared variables and runtime-instrument
-/// versions). Exactly ONE condition is added on top, and the content identity
-/// is not it.
+/// versions). Lanes that cannot reuse by key require an observation on the
+/// exact head and governing revision instead. Neither path admits a narrowed
+/// selection.
 ///
-/// ## Why there is no whole-tree comparison
+/// ## Why reuse by key does not compare the whole tree
 ///
 /// The plan asked for a match on `tree_hash` rather than `commit_sha`, so that
 /// a rebase does not invalidate a verdict. `input_hash` already delivers that
@@ -1839,33 +1847,33 @@ pub(crate) fn check_verdict_evidence(
     coordinate: &CheckVerdictCoordinate,
     expected: Option<&Value>,
 ) -> Result<GateOutcome, String> {
-    let Some(reused) = get_reusable_check_result(
-        db,
-        ReusableCheckLookup {
-            project_id: &coordinate.project_id,
-            check_name: &coordinate.check_name,
-            input_hash: &coordinate.input_hash,
-            verdict_platforms: &coordinate.verdict_platforms,
-            executor_ids: None,
-            implementation_identity: cairn_checkenv::implementation_identity(),
-            verdict_environment_hash: &coordinate.verdict_environment_hash,
-            result_schema_version: CHECK_RESULT_SCHEMA_VERSION as i64,
-            governing_revision: &coordinate.governing_revision,
-        },
-    )?
-    else {
+    let lookup = ReusableCheckLookup {
+        project_id: &coordinate.project_id,
+        check_name: &coordinate.check_name,
+        input_hash: &coordinate.input_hash,
+        verdict_platforms: &coordinate.verdict_platforms,
+        executor_ids: None,
+        implementation_identity: cairn_checkenv::implementation_identity(),
+        verdict_environment_hash: &coordinate.verdict_environment_hash,
+        result_schema_version: CHECK_RESULT_SCHEMA_VERSION as i64,
+        governing_revision: &coordinate.governing_revision,
+    };
+    let evidence = match &coordinate.scope {
+        CheckVerdictScope::ByKey => get_reusable_check_result(db, lookup)?
+            .map(|result| (result.entry.passed, result.entry.target_results_json)),
+        CheckVerdictScope::ExactHead { commit, tree_hash } => {
+            get_exact_check_observation(db, lookup, commit, tree_hash)?
+        }
+    };
+    let Some((passed, parsed)) = evidence else {
         return Ok(GateOutcome::NoEvidence);
     };
-    if selection_is_narrowed(&reused.entry) {
+    if selection_is_narrowed(parsed.as_deref()) {
         return Ok(GateOutcome::NoEvidence);
     }
-    let verdict = if reused.entry.passed {
-        "passed"
-    } else {
-        "failed"
-    };
+    let verdict = if passed { "passed" } else { "failed" };
     Ok(match expected {
-        None if reused.entry.passed => GateOutcome::Satisfied,
+        None if passed => GateOutcome::Satisfied,
         None => GateOutcome::Refuted,
         Some(expected) if value_matches(&Value::String(verdict.into()), expected) => {
             GateOutcome::Satisfied
@@ -1897,10 +1905,8 @@ pub(crate) fn check_verdict_evidence(
 /// verdict environment carries the versions of the check's declared runtime
 /// instruments, so a verdict produced under another version of one of them
 /// never reaches here.
-fn selection_is_narrowed(entry: &CheckResultCacheEntry) -> bool {
-    entry
-        .target_results_json
-        .as_deref()
+fn selection_is_narrowed(parsed: Option<&str>) -> bool {
+    parsed
         .and_then(|json| serde_json::from_str::<ParsedCheckResult>(json).ok())
         .is_some_and(|parsed| matches!(parsed.selection.as_str(), "filtered" | "empty" | "fast"))
 }
@@ -2074,18 +2080,28 @@ async fn check_verdict_coordinate(
         Some(policy) => workspace_input_hash(&input_hash, check, policy, &extra_inputs),
         None => input_hash,
     };
+    let runtime = crate::execution::check_identity::verdict_runtime(check);
+    let scope = if runtime.reuse_refusal().is_some() {
+        CheckVerdictScope::ExactHead { commit, tree_hash }
+    } else {
+        CheckVerdictScope::ByKey
+    };
     let expected_toolchain = cairn_checkenv::expected_toolchain_identity_in(&repository);
     Some(CheckVerdictCoordinate {
         project_id,
         check_name: check_name.to_string(),
         input_hash,
         governing_revision,
+        scope,
         verdict_platforms: verdict_platforms(check),
         verdict_environment_hash: cairn_checkenv::verdict_environment_with_runtime(
             &cairn_checkenv::verdict_environment_hash(verdict_environment_names(check), |name| {
                 std::env::var(name).ok()
             }),
-            &crate::execution::check_identity::expected_verdict_runtime(check, &expected_toolchain),
+            &crate::execution::check_identity::expected_verdict_runtime(
+                &runtime,
+                &expected_toolchain,
+            ),
         ),
     })
 }
@@ -2894,6 +2910,7 @@ mod tests {
             governing_revision: ConfigRevision::InTreeCommit("commit-gated".to_string()),
             verdict_platforms: vec!["linux".to_string()],
             verdict_environment_hash: ENVIRONMENT.to_string(),
+            scope: CheckVerdictScope::ByKey,
         }
     }
 
@@ -2923,6 +2940,61 @@ mod tests {
 
     fn passed() -> Value {
         text("passed")
+    }
+
+    #[tokio::test]
+    async fn a_non_reusable_check_gate_needs_a_full_verdict_on_its_exact_head() {
+        let (_orch, db) = gate_env("gate-check-exact-head.db").await;
+        let input = "input-exact-head";
+        let mut gate = coordinate(input);
+        gate.scope = CheckVerdictScope::ExactHead {
+            commit: "commit-gated".to_string(),
+            tree_hash: TREE.to_string(),
+        };
+        let non_reusable = |id| {
+            let mut row = observation(id, input);
+            row.reusable = false;
+            row.non_reusable_reason = Some("no declared toolchains".to_string());
+            row
+        };
+        // Even the same tree and input hash cannot answer for another commit.
+        let mut sibling = non_reusable("obs-other-head");
+        sibling.commit_sha = "commit-sibling".to_string();
+        sibling.governing_revision = ConfigRevision::InTreeCommit(sibling.commit_sha.clone());
+        record_fresh_check_observation(db.clone(), reseal(sibling)).unwrap();
+        assert_eq!(
+            check_verdict_evidence(db.clone(), &gate, Some(&passed())).unwrap(),
+            GateOutcome::NoEvidence
+        );
+
+        let mut filtered = parsed_as(non_reusable("obs-own-filtered"), "filtered");
+        filtered.ran_at += 1;
+        record_fresh_check_observation(db.clone(), reseal(filtered)).unwrap();
+        assert_eq!(
+            check_verdict_evidence(db.clone(), &gate, Some(&passed())).unwrap(),
+            GateOutcome::NoEvidence
+        );
+
+        let mut partial = non_reusable("obs-own-partial");
+        partial.selection = Some("partial".to_string());
+        partial.ran_at += 2;
+        record_fresh_check_observation(db.clone(), reseal(partial)).unwrap();
+        assert_eq!(
+            check_verdict_evidence(db.clone(), &gate, Some(&passed())).unwrap(),
+            GateOutcome::NoEvidence
+        );
+
+        let mut own = non_reusable("obs-own-full");
+        own.ran_at += 3;
+        record_fresh_check_observation(db.clone(), reseal(own)).unwrap();
+        assert_eq!(
+            check_verdict_evidence(db.clone(), &gate, Some(&passed())).unwrap(),
+            GateOutcome::Satisfied
+        );
+        assert_eq!(
+            check_verdict_evidence(db, &coordinate(input), Some(&passed())).unwrap(),
+            GateOutcome::NoEvidence
+        );
     }
 
     #[tokio::test]

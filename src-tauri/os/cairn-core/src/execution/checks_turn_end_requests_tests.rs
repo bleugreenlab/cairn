@@ -44,7 +44,7 @@ fn review_contract() -> String {
     let mut config = String::from("checks:\n");
     for suite in SUITES {
         config.push_str(&format!(
-            "  {suite}:\n    command: echo {suite}\n    when: review\n    impact:\n      - \"**\"\n"
+            "  {suite}:\n    command: echo {suite}\n    executor: {{requiredToolchains: [bun]}}\n    when: review\n    impact:\n      - \"**\"\n"
         ));
     }
     config
@@ -53,6 +53,7 @@ fn review_contract() -> String {
 /// The colocated machine's answer to a one-item batch: the item ran and
 /// exited zero.
 fn passed_batch(request: &CellRequest, header: &str, generation: u64) -> CellOutcome {
+    let toolchain = crate::execution::checks::check_toolchain_identity();
     let item = ProcessBatchItemOutcome {
         teardown: None,
         header: header.into(),
@@ -75,7 +76,7 @@ fn passed_batch(request: &CellRequest, header: &str, generation: u64) -> CellOut
         environment_fingerprint: String::new(),
         verdict_platform: None,
         verdict_arch: None,
-        toolchain_fingerprint: None,
+        toolchain_fingerprint: Some(toolchain.into()),
         verdict_environment_hash: None,
         stop: None,
         build_jobs: None,
@@ -116,7 +117,7 @@ fn passed_batch(request: &CellRequest, header: &str, generation: u64) -> CellOut
             verdict_arch: None,
             verdict_environment_hash: None,
             sandbox: None,
-            toolchain_fingerprint: None,
+            toolchain_fingerprint: Some(toolchain.into()),
             containment: None,
             stop: None,
             cell_origin: None,
@@ -259,7 +260,9 @@ async fn each_missed_suite_is_its_own_request_recorded_as_it_settles_and_deliver
     // answers every suite at once except beta, whose result it holds until
     // the test releases it.
     let (sender, mut executor) = mpsc::unbounded_channel();
-    let generation = orch.fleet.attach_announced_executor(sender);
+    let generation = orch.fleet.attach_executor_with_toolchains(sender, &["bun"]);
+    orch.fleet
+        .announce_room_for_test(crate::fleet::COLOCATED_EXECUTOR_ID, generation);
     let fleet = orch.fleet.clone();
     let (grants_tx, mut grants) = mpsc::unbounded_channel::<Grant>();
     let (release_held, held_released) = oneshot::channel::<()>();
@@ -411,8 +414,8 @@ async fn each_missed_suite_is_its_own_request_recorded_as_it_settles_and_deliver
 /// its head against a newer base would key it differently.
 fn base_relative_contract() -> String {
     let contract = review_contract().replace(
-        "  gamma:\n    command: echo gamma\n    when: review\n    impact:\n      - \"**\"\n",
-        "  gamma:\n    command: echo gamma\n    when: review\n    baseRelative: true\n    impact:\n      - \"**/*.rs\"\n",
+        "  gamma:\n    command: echo gamma\n    executor: {requiredToolchains: [bun]}\n    when: review\n    impact:\n      - \"**\"\n",
+        "  gamma:\n    command: echo gamma\n    executor: {requiredToolchains: [bun]}\n    when: review\n    baseRelative: true\n    impact:\n      - \"**/*.rs\"\n",
     );
     assert!(contract.contains("baseRelative: true"), "{contract}");
     contract
@@ -422,7 +425,9 @@ fn base_relative_contract() -> String {
 /// granted suite. It stays attached for the life of the test.
 fn passing_machine(orch: &Orchestrator) -> mpsc::UnboundedReceiver<String> {
     let (sender, mut executor) = mpsc::unbounded_channel();
-    let generation = orch.fleet.attach_announced_executor(sender);
+    let generation = orch.fleet.attach_executor_with_toolchains(sender, &["bun"]);
+    orch.fleet
+        .announce_room_for_test(crate::fleet::COLOCATED_EXECUTOR_ID, generation);
     let fleet = orch.fleet.clone();
     let (grants_tx, grants) = mpsc::unbounded_channel::<String>();
     cairn_common::task::spawn(async move {

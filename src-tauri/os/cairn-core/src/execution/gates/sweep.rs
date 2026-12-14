@@ -1431,7 +1431,8 @@ pub(crate) mod tests {
     use super::*;
 
     use crate::execution::gates::vocabulary::{
-        test_support::green_observation, CheckVerdictCoordinate, CheckVerdictFact, GateFact,
+        test_support::green_observation, CheckVerdictCoordinate, CheckVerdictFact,
+        CheckVerdictScope, GateFact,
     };
     use crate::execution::recipe::LaunchIntent;
     use crate::mcp::handlers::executions::{patch_execution_gates, GatePatch};
@@ -2352,6 +2353,7 @@ pub(crate) mod tests {
             ),
             verdict_platforms: vec!["linux".to_string()],
             verdict_environment_hash: "env-gated".to_string(),
+            scope: CheckVerdictScope::ByKey,
         })));
 
         assert!(sweep_with(&env.orch, &vocabulary, now())

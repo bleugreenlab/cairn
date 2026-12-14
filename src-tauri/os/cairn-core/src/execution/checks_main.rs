@@ -2942,6 +2942,9 @@ async fn attempt_lane(
             lane,
             RowFilter {
                 input_hash: Some(&contract.context.input_hash),
+                // Own-head observations still count, but a non-keyable lane
+                // cannot borrow main coverage from another commit.
+                commit: (!contract.cadence_inputs_reusable()).then_some(context.commit),
                 main_chain: Some(&chain),
                 adopted_observations: Some(&adopted),
                 ..Default::default()
@@ -9356,6 +9359,7 @@ mod tests {
             verdict_executor_ids: None,
             config_error: None,
             verdict_platforms: vec!["linux".into()],
+            reuse_refusal: None,
             verdict_runtime: vec![],
             memory_class: Default::default(),
         };

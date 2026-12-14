@@ -2211,7 +2211,7 @@ fn related_request_against_whole_suite(recorded: WholeSuite) {
         &repo,
         &[(
             ".cairn/config.yaml",
-            "checks:\n  rust-tests:\n    command: echo {changedFiles}\n    fullCommand: echo all\n    when: review\n  unit:\n    command: echo {changedFiles}\n    fullCommand: echo all\n    when: review\n",
+            "checks:\n  rust-tests:\n    command: echo {changedFiles}\n    fullCommand: echo all\n    executor: {requiredToolchains: [bun]}\n    when: review\n  unit:\n    command: echo {changedFiles}\n    fullCommand: echo all\n    executor: {requiredToolchains: [bun]}\n    when: review\n",
         )],
         "declare the suites",
     );
@@ -2297,7 +2297,9 @@ fn related_request_against_whole_suite(recorded: WholeSuite) {
                 .await
                 .unwrap();
             let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
-            orch.fleet.attach_announced_executor(sender);
+            let generation = orch.fleet.attach_executor_with_toolchains(sender, &["bun"]);
+            orch.fleet
+                .announce_room_for_test(crate::fleet::COLOCATED_EXECUTOR_ID, generation);
             let filed = file_check_request(&orch, spec(suite, Some(&head)))
                 .await
                 .unwrap();

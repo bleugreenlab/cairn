@@ -212,13 +212,16 @@ pub struct CheckPlan {
     /// Platforms whose observations the project accepts as this check's verdict.
     pub(crate) verdict_platforms: Vec<String>,
     /// The runtime this plan's verdict is about: each toolchain the check
-    /// declares as a runtime instrument, paired with the version a check
+    /// declares in its executor requirements, paired with the version a check
     /// launched in the planned checkout resolves
     /// ([`crate::execution::check_identity::expected_verdict_runtime`]). A
     /// stored verdict answers this plan only if it was produced under exactly
     /// these versions; a fresh one records the versions its own run measured
     /// for the same instruments.
     pub(crate) verdict_runtime: Vec<(String, String)>,
+    /// Why the lane cannot answer a different evaluation by key.
+    #[serde(default)]
+    pub(crate) reuse_refusal: Option<String>,
     /// The machines whose observations may answer this plan, when a request
     /// named one. `None` admits any machine on a trusted platform; an empty
     /// list admits none, which is the honest answer for a name nothing this
@@ -242,6 +245,12 @@ pub struct CheckPlan {
     /// `{changedFiles}` run its check's `narrowMemoryClass` proves small.
     #[serde(default)]
     pub(crate) memory_class: MemoryClass,
+}
+
+impl CheckPlan {
+    pub(crate) fn allows_key_reuse(&self) -> bool {
+        self.workspace_inputs_reusable && self.reuse_refusal.is_none()
+    }
 }
 
 fn workspace_reuse_default() -> bool {
@@ -303,6 +312,7 @@ fn unexpandable_plan(
          form of this command to fall back to."
     );
     log::warn!("{error}");
+    let runtime = crate::execution::check_identity::verdict_runtime(check);
     CheckPlan {
         workspace_inputs_reusable: true,
         name: name.to_string(),
@@ -315,9 +325,10 @@ fn unexpandable_plan(
         ),
         verdict_platforms: crate::execution::check_identity::verdict_platforms(check),
         verdict_runtime: crate::execution::check_identity::expected_verdict_runtime(
-            check,
+            &runtime,
             expected_toolchain,
         ),
+        reuse_refusal: runtime.reuse_refusal().map(str::to_owned),
         verdict_executor_ids: None,
         config_error: Some(error),
         memory_class: MemoryClass::Heavy,
@@ -333,8 +344,9 @@ fn plan_one(
     expected_toolchain: &str,
 ) -> CheckPlan {
     let selector = inputs.for_check(name);
+    let runtime = crate::execution::check_identity::verdict_runtime(check);
     let verdict_runtime =
-        || crate::execution::check_identity::expected_verdict_runtime(check, expected_toolchain);
+        || crate::execution::check_identity::expected_verdict_runtime(&runtime, expected_toolchain);
     // An un-narrowed plan never carries a raw selector template: a placeholder
     // that reaches the shell unexpanded is a literal token the runner reads as a
     // file belonging to nothing, so it runs zero tests. A selector check carries
@@ -368,6 +380,7 @@ fn plan_one(
             ),
             verdict_platforms: crate::execution::check_identity::verdict_platforms(check),
             verdict_runtime: verdict_runtime(),
+            reuse_refusal: runtime.reuse_refusal().map(str::to_owned),
             verdict_executor_ids: None,
             config_error,
             memory_class: MemoryClass::Heavy,
@@ -432,6 +445,7 @@ fn plan_one(
             ),
             verdict_platforms: crate::execution::check_identity::verdict_platforms(check),
             verdict_runtime: verdict_runtime(),
+            reuse_refusal: runtime.reuse_refusal().map(str::to_owned),
             verdict_executor_ids: None,
             config_error: None,
             memory_class: inputs.memory_class(check, &matched),
@@ -467,6 +481,7 @@ fn plan_one(
                         crate::execution::check_identity::verdict_environment_names(check),
                     verdict_platforms: crate::execution::check_identity::verdict_platforms(check),
                     verdict_runtime: verdict_runtime(),
+                    reuse_refusal: runtime.reuse_refusal().map(str::to_owned),
                     verdict_executor_ids: None,
                     config_error: None,
                     memory_class: MemoryClass::Heavy,
@@ -487,6 +502,7 @@ fn plan_one(
                         crate::execution::check_identity::verdict_environment_names(check),
                     verdict_platforms: crate::execution::check_identity::verdict_platforms(check),
                     verdict_runtime: verdict_runtime(),
+                    reuse_refusal: runtime.reuse_refusal().map(str::to_owned),
                     verdict_executor_ids: None,
                     config_error: None,
                     memory_class: MemoryClass::Heavy,
@@ -917,7 +933,6 @@ mod tests {
             executor: None,
             verdict_environment: Vec::new(),
             verdict_platforms: None,
-            runtime: None,
             fixes: false,
             base_relative: false,
             main_cadence: None,

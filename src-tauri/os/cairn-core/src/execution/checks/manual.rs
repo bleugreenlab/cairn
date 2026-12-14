@@ -811,7 +811,7 @@ pub(crate) async fn resolve_check_contract_at_revision(
             commit_sha: commit,
             tree_hash,
             input_hash,
-            cacheable: plan.workspace_inputs_reusable,
+            cacheable: plan.allows_key_reuse(),
             entry,
         },
         sealed_coordinate,
@@ -1518,7 +1518,7 @@ pub(super) async fn record_request_resolution(
     // it. `None` when its inputs are never reusable.
     let reuse_environment = contract
         .plan
-        .workspace_inputs_reusable
+        .allows_key_reuse()
         .then(|| super::planning::effective_verdict_environment_hash(&contract.plan, &[]));
     let updated = db
         .execute(
@@ -1853,6 +1853,7 @@ async fn recorded_whole_suite_green_at_tree(
     contract: &CheckContractSnapshot,
 ) -> Option<ManualConfiguredCheckResult> {
     if !matches!(contract.governing_revision, ConfigRevision::InTreeCommit(_))
+        || !contract.plan.allows_key_reuse()
         || contract.related.is_none()
         || !crate::execution::lint_baseline::whole_suite_green_answers_related(&contract.plan.name)
     {
@@ -2707,6 +2708,7 @@ impl CheckContractSnapshot {
                 resource_class: crate::config::project_settings::CheckResourceClass::Shared,
                 verdict_environment_names: vec![],
                 verdict_platforms: vec![platform.into()],
+                reuse_refusal: None,
                 verdict_runtime: vec![],
                 verdict_executor_ids: None,
                 config_error: None,

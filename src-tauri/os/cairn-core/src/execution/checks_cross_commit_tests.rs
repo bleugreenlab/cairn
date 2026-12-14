@@ -95,7 +95,7 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
     std::fs::create_dir_all(repo.join(".cairn")).unwrap();
     std::fs::write(repo.join("checked.txt"), "unchanged check input\n").unwrap();
     std::fs::write(repo.join(".cairn/config.yaml"),
-        "checks:\n  smoke:\n    command: echo smoke\n    impact: [checked.txt]\n    executor: {os: linux}\n    verdictPlatforms: [linux]\n    mainCadence:\n      platforms: [linux]\n      notify: testing\n"
+        "checks:\n  smoke:\n    command: echo smoke\n    impact: [checked.txt]\n    executor: {os: linux, requiredToolchains: [rust]}\n    verdictPlatforms: [linux]\n    mainCadence:\n      platforms: [linux]\n      notify: testing\n"
     ).unwrap();
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "physical A"]);
@@ -211,6 +211,7 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
     };
     request.pinned_executor_id = Some(REMOTE.into());
     request.verdict_platforms = ca.plan.verdict_platforms.clone();
+    request.executor = ca.placement.selector.clone();
     request.placement_work_class = crate::fleet::PlacementWorkClass::ReviewChecks;
     request.requesting_job_id = Some("manual-a".into());
     request.wait_horizon_unix_ms = u64::MAX;
@@ -284,6 +285,7 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
         request.pinned_executor_id = Some(REMOTE.into());
         request.placement_work_class = crate::fleet::PlacementWorkClass::ReviewChecks;
         request.requesting_job_id = Some("main:p".into());
+        request.executor = ca.placement.selector.clone();
         request.wait_horizon_unix_ms = u64::MAX;
         let item = batch_item("smoke", &input, "main-cadence:p:smoke:linux");
         let co = orch.clone();

@@ -10,6 +10,7 @@ fn request() -> PlannedCheckRequest {
         resource_class: crate::config::project_settings::CheckResourceClass::Shared,
         verdict_environment_names: vec!["SECRET".into()],
         verdict_platforms: vec!["macos".into()],
+        reuse_refusal: None,
         verdict_runtime: Vec::new(),
         verdict_executor_ids: None,
         config_error: None,

@@ -272,7 +272,7 @@ async fn stacked_child_is_measured_against_its_parent_branch() {
     assert_eq!(value(&env, BASE_CONTENT_CONTENT_ENV), None);
 }
 
-const LINT_CONFIG: &str = "checks:\n  lint:\n    command: bun run check:lint\n    when: review\n    impact:\n    - src/**\n";
+const LINT_CONFIG: &str = "checks:\n  lint:\n    command: bun run check:lint\n    executor: {requiredToolchains: [bun]}\n    when: review\n    impact:\n    - src/**\n";
 
 /// One lane's entry in the shipped baseline document, which names each entry
 /// by the parser that lane's script writes.
@@ -315,7 +315,7 @@ fn lint_row(baseline: &serde_json::Value, check: &str, parser: &str, findings: &
     )
 }
 
-const BOTH_LINTS_CONFIG: &str = "checks:\n  lint:\n    command: bun run check:lint\n    when: review\n    impact:\n    - src/**\n  rust-lint:\n    command: bun run check:rust\n    when: review\n    impact:\n    - src-tauri/**/*.rs\n";
+const BOTH_LINTS_CONFIG: &str = "checks:\n  lint:\n    command: bun run check:lint\n    executor: {requiredToolchains: [bun]}\n    when: review\n    impact:\n    - src/**\n  rust-lint:\n    command: bun run check:rust\n    executor: {requiredToolchains: [bun, rust]}\n    when: review\n    impact:\n    - src-tauri/**/*.rs\n";
 
 /// rust-lint is the second base-subtracting check (tenet 1515). A branch's
 /// rust-lint lane carries only its own entry, read from rows recorded under
@@ -575,7 +575,7 @@ async fn lint_lane(
     .await
     .unwrap();
     let lint: CheckCommand =
-        serde_yaml::from_str("command: bun run check:lint\nwhen: review\nimpact:\n- src/**\n")
+        serde_yaml::from_str("command: bun run check:lint\nexecutor: {requiredToolchains: [bun]}\nwhen: review\nimpact:\n- src/**\n")
             .unwrap();
     let key = check_input_hash(
         &lint,

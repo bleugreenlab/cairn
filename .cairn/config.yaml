@@ -66,7 +66,6 @@ checks:
     when: review
     executor:
       requiredToolchains:
-      - bun
       - node
       - npm
     verdictPlatforms:
@@ -485,8 +484,9 @@ checks:
   # The benchmark fit and the neighbours loaders, offline: the additive fit's
   # recovery, shrinkage, anchor stability, license wall and determinism
   # (ladder.py), and every loader against its fixtures with the ship rules
-  # (ingest.py). uv is not a probed toolchain: it is executor-managed and leads
-  # every cell's PATH, so the lane needs only the bun that runs the script.
+  # (ingest.py). The executor supplies uv, and package.json requires an exact
+  # uv-managed CPython release. Both pins are impact inputs; Bun is the host
+  # toolchain that launches the check.
   # At review: the fit's numpy/pandas self-test takes about 2 s warm, and fewer
   # draws would weaken the test rather than speed it up.
   benchmark-ladder:
@@ -501,6 +501,7 @@ checks:
     impact:
     - bench/neighbours/**
     - src-tauri/os/cairn-models-types/data/identity/**
+    - scripts/lib/pinned-tools.ts
     - package.json
   migrations:
     command: bun run check:migrations
@@ -700,7 +701,7 @@ checks:
     - scripts/lib/vitest-failures.ts
     - package.json
   typecheck:
-    command: bunx --bun tsc --noEmit
+    command: bun ./node_modules/.bin/tsc --noEmit
     executor:
       requiredToolchains:
       - bun
@@ -714,7 +715,7 @@ checks:
       - linux
       notify: testing
   typecheck-ui:
-    command: cd packages/ui && bunx --bun tsc --noEmit
+    command: cd packages/ui && bun ../../node_modules/.bin/tsc --noEmit
     executor:
       requiredToolchains:
       - bun
@@ -733,7 +734,7 @@ checks:
   # cadence because otherwise its red on main is first seen from a stranger's
   # branch (cairn/5846).
   typecheck-page-kit:
-    command: cd packages/page-kit && bunx --bun tsc --noEmit
+    command: cd packages/page-kit && bun ../../node_modules/.bin/tsc --noEmit
     executor:
       requiredToolchains:
       - bun
@@ -763,7 +764,7 @@ checks:
       - linux
       notify: testing
   typecheck-sdk:
-    command: cd packages/sdk && bunx --bun tsc --noEmit
+    command: cd packages/sdk && bun ../../node_modules/.bin/tsc --noEmit
     executor:
       requiredToolchains:
       - bun
@@ -777,7 +778,7 @@ checks:
       - linux
       notify: testing
   typecheck-scripts:
-    command: bunx --bun tsc --noEmit -p scripts/tsconfig.json
+    command: bun ./node_modules/.bin/tsc --noEmit -p scripts/tsconfig.json
     executor:
       requiredToolchains:
       - bun
@@ -792,7 +793,7 @@ checks:
       - linux
       notify: testing
   typecheck-harness:
-    command: cd packages/harness && bunx --bun tsc --noEmit
+    command: cd packages/harness && bun ../../node_modules/.bin/tsc --noEmit
     executor:
       requiredToolchains:
       - bun
@@ -806,7 +807,7 @@ checks:
       - linux
       notify: testing
   typecheck-web:
-    command: cd web && bunx --bun tsc --noEmit
+    command: cd web && bun ../node_modules/.bin/tsc --noEmit
     executor:
       requiredToolchains:
       - bun
@@ -1662,7 +1663,7 @@ checks:
     - bunfig.toml
     - tsconfig.json
   frontend-build:
-    command: bunx --bun vite build
+    command: bun ./node_modules/.bin/vite build
     executor:
       requiredToolchains:
       - bun

@@ -1,6 +1,6 @@
 use sha2::{Digest, Sha256};
 
-use crate::config::project_settings::{CheckCommand, RuntimeInstrument};
+use crate::config::project_settings::CheckCommand;
 use crate::execution::inputs::InputSelector;
 
 pub const CHECK_RESULT_SCHEMA_VERSION: u32 = 1;
@@ -83,40 +83,67 @@ pub fn verdict_environment_names(check: &CheckCommand) -> Vec<String> {
     names
 }
 
-/// The toolchains whose version is part of this check's verdict environment, by
-/// the name the probe records them under, sorted.
-///
-/// Undeclared resolves to every probed toolchain. A check that says nothing
-/// about its runtime may depend on any of it, and the two ways to be wrong are
-/// not symmetric: keying on a toolchain the check never touches costs a re-run
-/// when that toolchain changes version, while omitting one it does touch lets a
-/// verdict from one version answer for another (a Bun 1.4.4 green standing in
-/// for a Bun 1.3.14 run in which 101 tests fail).
-pub fn verdict_runtime_instruments(check: &CheckCommand) -> Vec<&'static str> {
-    let mut instruments = check
-        .runtime
-        .as_deref()
-        .unwrap_or(RuntimeInstrument::ALL)
-        .iter()
-        .map(|instrument| instrument.as_str())
-        .collect::<Vec<_>>();
-    instruments.sort_unstable();
-    instruments.dedup();
-    instruments
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum VerdictRuntime {
+    Keyed(Vec<&'static str>),
+    NotReusable(String),
 }
 
-/// The runtime a lookup expects `check`'s verdict to have been produced under:
-/// each of its instruments at the version `expected_toolchain` (from
-/// `cairn_checkenv::expected_toolchain_identity_in`) records.
-///
-/// Every reuse key is built from this function, whether the caller holds a
-/// plan (which carries the result, computed when it was planned) or the
-/// configured check, so the two entry points cannot disagree.
-pub fn expected_verdict_runtime(
-    check: &CheckCommand,
+// Placement names mapped to the names recorded by cairn-checkenv.
+const KEYED_TOOLCHAINS: &[(&str, &str)] = &[("bun", "bun"), ("rust", "rustc")];
+
+pub(crate) fn verdict_runtime(check: &CheckCommand) -> VerdictRuntime {
+    let toolchains = check
+        .executor
+        .as_ref()
+        .map_or(&[][..], |executor| executor.required_toolchains.as_slice());
+    if toolchains.is_empty() {
+        return VerdictRuntime::NotReusable(
+            "declares no toolchains in executor.requiredToolchains, so no runtime can key its verdict".into(),
+        );
+    }
+    let mut instruments = Vec::new();
+    for toolchain in toolchains {
+        let Some((_, instrument)) = KEYED_TOOLCHAINS
+            .iter()
+            .find(|(name, _)| *name == toolchain.as_str())
+        else {
+            return VerdictRuntime::NotReusable(format!(
+                "declares {toolchain}, a host toolchain no verdict key can carry yet"
+            ));
+        };
+        instruments.push(*instrument);
+    }
+    instruments.sort_unstable();
+    instruments.dedup();
+    VerdictRuntime::Keyed(instruments)
+}
+
+impl VerdictRuntime {
+    pub(crate) fn instruments(&self) -> &[&'static str] {
+        match self {
+            Self::Keyed(instruments) => instruments,
+            Self::NotReusable(_) => &[],
+        }
+    }
+
+    pub(crate) fn reuse_refusal(&self) -> Option<&str> {
+        match self {
+            Self::Keyed(_) => None,
+            Self::NotReusable(reason) => Some(reason),
+        }
+    }
+}
+
+/// The lane's keyed instruments at the versions expected in the checkout.
+pub(crate) fn expected_verdict_runtime(
+    runtime: &VerdictRuntime,
     expected_toolchain: &str,
 ) -> Vec<(String, String)> {
-    cairn_checkenv::runtime_versions(verdict_runtime_instruments(check), Some(expected_toolchain))
+    cairn_checkenv::runtime_versions(
+        runtime.instruments().iter().copied(),
+        Some(expected_toolchain),
+    )
 }
 
 /// The toolchain identity a plan set run in `checkout` expects, for
@@ -609,72 +636,76 @@ mod tests {
         assert_ne!(implicit, impact);
     }
 
-    /// Every instrument a check can declare is one the probe measures, so a
-    /// declared instrument never reads as `unrecorded` on a run that was
-    /// measured.
     #[test]
-    fn every_declarable_instrument_is_probed() {
-        for instrument in RuntimeInstrument::ALL {
-            assert!(
-                cairn_checkenv::RUNTIME_INSTRUMENTS.contains(&instrument.as_str()),
-                "{instrument:?} is declarable but never probed"
-            );
-        }
-        assert_eq!(
-            verdict_runtime_instruments(&command("command: bun run lint\n")),
-            ["bun", "rustc"],
-            "an undeclared check depends on every declarable toolchain"
-        );
-        let mut declarable = RuntimeInstrument::ALL
+    fn every_keyable_toolchain_is_probed() {
+        let mut instruments = KEYED_TOOLCHAINS
             .iter()
-            .map(|instrument| instrument.as_str())
+            .map(|&(_, instrument)| instrument)
             .collect::<Vec<_>>();
         let mut keyed = cairn_checkenv::KEYED_INSTRUMENTS.to_vec();
-        declarable.sort_unstable();
+        instruments.sort_unstable();
         keyed.sort_unstable();
-        assert_eq!(
-            declarable, keyed,
-            "keys and fingerprints carry exactly the declarable instruments"
-        );
-    }
-
-    /// The runner expects the Node its own PATH resolves (Homebrew's 26 on a
-    /// desktop), and an executor's lane records the pinned 24.22.2 in its bin.
-    /// Node is recorded on both sides but keys neither, so the two still name
-    /// one verdict environment; were Node in an undeclared check's key, no
-    /// executor verdict would ever answer this runner's lookup or gate.
-    #[test]
-    fn a_runners_host_node_and_an_executors_pinned_node_key_one_verdict() {
-        let rustc = "rustc=rustc 1.97.1 (8bab26f4f 2026-07-14)\nhost: aarch64-apple-darwin";
-        let expected = format!("{rustc};bun=1.4.4;node=26.12.1");
-        let measured = format!("{rustc};bun=1.4.4;node=24.22.2");
-        let check = command("command: bun run test:frontend:scoped\n");
-        let key = |runtime: &[(String, String)]| {
-            cairn_checkenv::verdict_environment_with_runtime("declared", runtime)
-        };
-        let lookup = key(&expected_verdict_runtime(&check, &expected));
-        let row = key(&cairn_checkenv::runtime_versions(
-            verdict_runtime_instruments(&check),
-            Some(&measured),
-        ));
-        assert_eq!(lookup, row);
-        assert_eq!(
-            cairn_checkenv::instrument_version(&measured, "node"),
-            Some("24.22.2"),
-            "the row still records which Node ran"
-        );
+        assert_eq!(instruments, keyed);
+        assert!(keyed
+            .iter()
+            .all(|name| cairn_checkenv::RUNTIME_INSTRUMENTS.contains(name)));
     }
 
     #[test]
-    fn declared_instruments_are_the_whole_runtime_and_empty_means_none() {
-        assert!(
-            verdict_runtime_instruments(&command("command: node --test\nruntime: []\n")).is_empty()
-        );
-        let expected = expected_verdict_runtime(
-            &command("command: bun run test:api\nruntime: [bun]\n"),
-            "rustc=rustc 1.97.1 (8bab26f4f 2026-07-14)\nhost: x;bun=1.3.14",
-        );
-        assert_eq!(expected, vec![("bun".to_string(), "1.3.14".to_string())]);
+    fn only_declared_toolchain_versions_move_the_lookup_environment_and_input_key() {
+        use crate::execution::checks::{check_command_identity, CheckChange};
+
+        let base = "rustc=rustc 1.97.1;bun=1.3.14;node=24.22.2";
+        let other_rust = base.replace("1.97.1", "1.99.1");
+        let other_bun = base.replace("1.3.14", "1.4.4");
+        let selector = InputSelector::from_globs(&["**".into()]);
+        for (names, rust_matters) in [("bun", false), ("rust, bun", true)] {
+            let check = command(&format!(
+                "command: bun run check\nexecutor: {{requiredToolchains: [{names}]}}"
+            ));
+            let runtime = verdict_runtime(&check);
+            let expected = |tools| {
+                cairn_checkenv::verdict_environment_with_runtime(
+                    "declared",
+                    &expected_verdict_runtime(&runtime, tools),
+                )
+            };
+            let key = |tools| {
+                check_command_identity(
+                    &check,
+                    &selector,
+                    None,
+                    "tree",
+                    "linux-x86_64",
+                    tools,
+                    CheckChange::unknown("test"),
+                    "build",
+                )
+            };
+            assert_eq!(expected(base) != expected(&other_rust), rust_matters);
+            assert_eq!(key(base) != key(&other_rust), rust_matters);
+            assert_ne!(expected(base), expected(&other_bun));
+            assert_ne!(key(base), key(&other_bun));
+            if rust_matters {
+                let content = content_identity(&check, &selector, None, "tree", None, false);
+                let former_environment = environment_identity(
+                    CheckEnvironmentInput {
+                        os: "linux".into(),
+                        arch: "x86_64".into(),
+                        executor_id: None,
+                        device_id: None,
+                        capabilities: vec![cairn_checkenv::keyed_identity(base)],
+                        runner_build_id: Some("build".into()),
+                        variable_names: vec![],
+                    },
+                    |_| None,
+                );
+                assert_eq!(
+                    key(base),
+                    combined_result_key(&content, &former_environment)
+                );
+            }
+        }
     }
 
     #[test]

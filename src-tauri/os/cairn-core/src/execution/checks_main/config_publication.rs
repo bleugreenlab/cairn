@@ -450,7 +450,7 @@ mod tests {
                 &[StoreEffect::Write {
                     path: "config.yaml".into(),
                     bytes: format!(
-                        "checks:\n  unit:\n    command: 'true'\n    verdictPlatforms: [{platform}]\n"
+                        "checks:\n  unit:\n    command: 'true'\n    executor: {{requiredToolchains: [bun]}}\n    verdictPlatforms: [{platform}]\n"
                     )
                     .into_bytes(),
                 }],

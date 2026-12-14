@@ -544,6 +544,12 @@ fn base_key(
             format!("the base declares no `{check_name}` check"),
         );
     };
+    if let Some(reason) = crate::execution::check_identity::verdict_runtime(check).reuse_refusal() {
+        return missing(
+            transport,
+            format!("the base's `{check_name}` check {reason}"),
+        );
+    }
     // The base's row was recorded by a run of the base itself, against a change
     // this lookup does not know. A base-subtracting check is not base-relative,
     // so its key never reads the change, and that run shipped no finding set,

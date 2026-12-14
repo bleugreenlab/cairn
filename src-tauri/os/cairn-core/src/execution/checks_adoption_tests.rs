@@ -206,6 +206,7 @@ fn contract(orch: &Orchestrator, home: &Path) -> CheckContractSnapshot {
             verdict_executor_ids: None,
             config_error: None,
             verdict_platforms: vec!["linux".into()],
+            reuse_refusal: None,
             verdict_runtime: vec![],
             memory_class: Default::default(),
         },
@@ -1357,6 +1358,7 @@ fn recording_plan(
         verdict_executor_ids: None,
         config_error: None,
         verdict_platforms: vec!["linux".into()],
+        reuse_refusal: None,
         verdict_runtime: vec![],
         memory_class: Default::default(),
     };
@@ -2429,7 +2431,10 @@ async fn direct_write_settlement(withdraw_first: bool, reject_settlement: bool) 
 
     // The race: another lane recorded a reusable verdict for the same input
     // after the wave's miss filter and before the engine's cache phase.
-    let configured: CheckCommand = serde_yaml::from_str("command: \"echo smoke\"\n").unwrap();
+    let configured: CheckCommand = serde_yaml::from_str(
+        "command: \"echo smoke\"\nexecutor: {requiredToolchains: [bun, rust]}\n",
+    )
+    .unwrap();
     let plan = CheckPlan {
         workspace_inputs_reusable: true,
         name: "smoke".into(),
@@ -2443,8 +2448,9 @@ async fn direct_write_settlement(withdraw_first: bool, reject_settlement: bool) 
         verdict_executor_ids: None,
         config_error: None,
         verdict_platforms: vec![crate::execution::check_identity::gating_platform().to_string()],
+        reuse_refusal: None,
         verdict_runtime: crate::execution::check_identity::expected_verdict_runtime(
-            &configured,
+            &crate::execution::check_identity::verdict_runtime(&configured),
             check_toolchain_identity(),
         ),
         memory_class: Default::default(),
@@ -2648,12 +2654,7 @@ fn reusable_smoke_observation(input_hash: &str, environment: String) -> FreshChe
         verdict_arch: Some(std::env::consts::ARCH.to_string()),
         verdict_environment_hash: Some(cairn_checkenv::verdict_environment_with_runtime(
             &cairn_checkenv::verdict_environment_hash(Vec::<String>::new(), |_| None),
-            &cairn_checkenv::runtime_versions(
-                crate::config::project_settings::RuntimeInstrument::ALL
-                    .iter()
-                    .map(|instrument| instrument.as_str()),
-                Some(check_toolchain_identity()),
-            ),
+            &cairn_checkenv::runtime_versions(["bun", "rustc"], Some(check_toolchain_identity())),
         )),
     }
 }

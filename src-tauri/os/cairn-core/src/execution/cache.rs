@@ -1025,6 +1025,74 @@ pub(crate) fn get_reusable_check_result(
     })
 }
 
+/// An exact-head gate reads the immutable observation, never a cache row or alias
+/// that could have been stamped onto this head by an evaluation elsewhere.
+pub(crate) fn get_exact_check_observation(
+    db: Arc<LocalDb>,
+    lookup: ReusableCheckLookup<'_>,
+    commit: &str,
+    tree_hash: &str,
+) -> Result<Option<(bool, Option<String>)>, String> {
+    if !lookup.is_answerable()
+        || lookup
+            .governing_revision
+            .validate_for_project(lookup.project_id)
+            .is_err()
+    {
+        return Ok(None);
+    }
+    let owned = OwnedReusableCheckLookup::new(&lookup);
+    let (commit, tree_hash) = (commit.to_string(), tree_hash.to_string());
+    run_checkpoint_cache_db(async move {
+        db.read(move |conn| {
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        "SELECT verdict, verdict_result_json, verdict_platform, executor_id,
+                                json_object('source',config_source,'commit',defined_by_commit_sha,
+                                            'project',config_project_id,'store',config_store_sha)
+                           FROM check_result_observations
+                          WHERE project_id=?1 AND commit_sha=?2 AND check_name=?3
+                            AND input_hash=?4 AND tree_hash=?5 AND result_schema_version=?6
+                            AND runner_build_id=?7 AND verdict_environment_hash=?8
+                            AND complete=1 AND failure_kind IS NULL
+                            AND (selection IS NULL OR selection NOT IN ('partial','filtered','empty','fast'))
+                          ORDER BY ran_at DESC, rowid DESC",
+                        params![
+                            owned.project_id,
+                            commit,
+                            owned.check_name,
+                            owned.input_hash,
+                            tree_hash,
+                            owned.result_schema_version,
+                            owned.implementation_identity,
+                            owned.verdict_environment_hash
+                        ],
+                    )
+                    .await?;
+                while let Some(row) = rows.next().await? {
+                    if !row
+                        .opt_text(2)?
+                        .is_some_and(|platform| owned.verdict_platforms.contains(&platform))
+                        || read_revision(&row, 4)?.as_ref() != Some(&owned.governing_revision)
+                    {
+                        continue;
+                    }
+                    if let Some(executors) = &owned.executor_ids {
+                        if !row.opt_text(3)?.is_some_and(|id| executors.contains(&id)) {
+                            continue;
+                        }
+                    }
+                    return Ok(Some((row.text(0)? == "passed", row.opt_text(1)?)));
+                }
+                Ok(None)
+            })
+        })
+        .await
+        .map_err(|err| format!("Failed to load exact check observation: {err}"))
+    })
+}
+
 /// The newest reusable verdict for one lane, admitted by `platforms` trusted
 /// verdict platforms and, when `executors` is set, only that many machines.
 fn reusable_check_result_sql(

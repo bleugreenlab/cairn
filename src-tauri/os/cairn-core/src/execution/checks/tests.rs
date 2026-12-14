@@ -1580,7 +1580,7 @@ async fn manual_selector_check_executes_its_whole_suite_with_nonzero_tests() {
     std::fs::create_dir_all(repo.join(".cairn")).unwrap();
     std::fs::write(
         repo.join(".cairn/config.yaml"),
-        "checks:\n  selected:\n    command: sh sel.sh {changedFiles}\n    fullCommand: sh sel.sh --all\n    impact:\n      - sel.sh\n",
+        "checks:\n  selected:\n    command: sh sel.sh {changedFiles}\n    fullCommand: sh sel.sh --all\n    executor: {requiredToolchains: [bun]}\n    impact:\n      - sel.sh\n",
     )
     .unwrap();
     git(&repo, &["add", "sel.sh", ".cairn/config.yaml"]);
@@ -2386,7 +2386,10 @@ async fn a_sweep_dropped_before_it_ran_leaves_its_store_unswept() {
 
 #[test]
 fn result_key_is_impact_filtered_and_includes_definition_platform_and_toolchain() {
-    let mut definition = check("cargo test", Some(&["src/**"]), CheckWhen::Review);
+    let mut definition: CheckCommand = serde_yaml::from_str(
+        "command: cargo test\nimpact: [src/**]\nexecutor: {requiredToolchains: [rust]}",
+    )
+    .unwrap();
     let base = vec![
         ("src/lib.rs".to_string(), "blob-a".to_string()),
         ("docs/readme.md".to_string(), "docs-a".to_string()),
@@ -2927,6 +2930,7 @@ fn main_health_full_tree_planning_uses_explicit_full_command() {
         resource_class: CheckResourceClass::Shared,
         verdict_environment_names: Vec::new(),
         verdict_platforms: vec![crate::execution::check_identity::gating_platform().to_string()],
+        reuse_refusal: None,
         verdict_runtime: Vec::new(),
         verdict_executor_ids: None,
         config_error: None,
@@ -2954,12 +2958,11 @@ fn repository_checks_declare_only_the_toolchains_their_lanes_require() {
             .unwrap_or_else(|| panic!("{name} must declare required toolchains"))
             .required_toolchains;
         assert!(
-            !check.command.split_whitespace().any(|word| word == "bunx")
-                || check.command.contains("bunx --bun "),
-            "{name} must force Bun when invoking package executables through bunx"
+            !check.command.split_whitespace().any(|word| word == "bunx"),
+            "{name} must pass package entry points directly to Bun; bunx can reach host Node"
         );
         let expected: &[&str] = match name.as_str() {
-            "infra-stacks" => &["bun", "node", "npm"],
+            "infra-stacks" => &["node", "npm"],
             "rust-fmt"
             | "lockfile"
             | "licenses"
@@ -2993,6 +2996,61 @@ fn repository_checks_declare_only_the_toolchains_their_lanes_require() {
             ),
         };
         assert_eq!(declared, expected, "{name} overdeclares its toolchains");
+    }
+}
+
+#[test]
+fn provisioned_runtime_pins_and_their_runner_enter_repository_check_keys() {
+    use crate::execution::inputs::fixtures::real_workspace;
+
+    let (settings, _) = crate::config::project_settings::parse_project_settings(include_str!(
+        "../../../../../../.cairn/config.yaml"
+    ))
+    .unwrap();
+    let contract = crate::config::project_settings::checks_contract_from(settings).unwrap();
+    for (names, path) in [
+        (
+            &[
+                "frontend-tests",
+                "skip-census",
+                "input-reads",
+                "benchmark-ladder",
+            ][..],
+            "scripts/lib/pinned-tools.ts",
+        ),
+        (
+            &["frontend-tests", "skip-census", "input-reads"][..],
+            "scripts/test-frontend.ts",
+        ),
+    ] {
+        let key = |name: &str, version| {
+            let fixture = real_workspace().source(path, version);
+            let entries = fixture.entries();
+            let snapshot = TreeSnapshot::new(Some(&entries), &fixture);
+            let check = &contract.checks[name];
+            let selector =
+                crate::execution::inputs::resolve_one(check, &contract.extra_inputs, &snapshot);
+            // The whole-tree lane gets a new tree ID when any blob changes;
+            // filtered lanes must move even without consulting that ID.
+            let tree = crate::execution::selection::check_input_hash(
+                &entries,
+                &InputSelector::from_globs(&["**".into()]),
+            );
+            check_input_hash(
+                check,
+                &selector,
+                Some(&entries),
+                &tree,
+                CheckChange::unknown(name),
+            )
+        };
+        for name in names {
+            assert_ne!(
+                key(name, "v1"),
+                key(name, "v2"),
+                "{name} must key on {path}"
+            );
+        }
     }
 }
 
@@ -3085,7 +3143,6 @@ fn check(command: &str, impact: Option<&[&str]>, when: CheckWhen) -> CheckComman
         executor: None,
         verdict_environment: Vec::new(),
         verdict_platforms: None,
-        runtime: None,
         fixes: false,
         base_relative: false,
         main_cadence: None,
@@ -6748,8 +6805,10 @@ async fn cache_db() -> Arc<LocalDb> {
 }
 
 fn plan(name: &str, command: &str) -> CheckPlan {
-    let configured: CheckCommand =
-        serde_yaml::from_str(&format!("command: {command:?}\n")).unwrap();
+    let configured: CheckCommand = serde_yaml::from_str(&format!(
+        "command: {command:?}\nexecutor: {{requiredToolchains: [bun, rust]}}\n"
+    ))
+    .unwrap();
     CheckPlan {
         name: name.to_string(),
         applies: true,
@@ -6763,8 +6822,9 @@ fn plan(name: &str, command: &str) -> CheckPlan {
         verdict_executor_ids: None,
         config_error: None,
         verdict_platforms: vec![crate::execution::check_identity::gating_platform().to_string()],
+        reuse_refusal: None,
         verdict_runtime: crate::execution::check_identity::expected_verdict_runtime(
-            &configured,
+            &crate::execution::check_identity::verdict_runtime(&configured),
             test_expected_toolchain(),
         ),
         memory_class: Default::default(),
@@ -6779,11 +6839,13 @@ fn test_expected_toolchain() -> &'static str {
 }
 
 /// The input hash every plan, `/checks` read, and gate coordinate keys by
-/// does not move with the runner's host Node, and is the key main made
-/// from a `rustc=…;bun=…` identity.
+/// does not move with the runner's host Node.
 #[test]
 fn a_check_result_key_ignores_the_hosts_node() {
-    let check: CheckCommand = serde_yaml::from_str("command: bun run test:frontend\n").unwrap();
+    let check: CheckCommand = serde_yaml::from_str(
+        "command: bun run test:frontend\nexecutor: {requiredToolchains: [bun]}\n",
+    )
+    .unwrap();
     let selector = InputSelector::from_globs(&["**".to_string()]);
     let key = |toolchain: &str| {
         check_result_key(
@@ -6808,18 +6870,11 @@ fn a_check_result_key_ignores_the_hosts_node() {
     );
 }
 
-/// A declared-variable hash as a test plan's lookup keys it for a check
-/// that declares no runtime: extended by every declarable instrument at
-/// [`test_expected_toolchain`]'s version.
+/// A declared-variable hash extended by both toolchains, as in [`plan`].
 fn test_verdict_environment(declared: &str) -> String {
     cairn_checkenv::verdict_environment_with_runtime(
         declared,
-        &cairn_checkenv::runtime_versions(
-            crate::config::project_settings::RuntimeInstrument::ALL
-                .iter()
-                .map(|instrument| instrument.as_str()),
-            Some(test_expected_toolchain()),
-        ),
+        &cairn_checkenv::runtime_versions(["bun", "rustc"], Some(test_expected_toolchain())),
     )
 }
 
@@ -8107,16 +8162,15 @@ const BUN_1_3_14: &str =
     "rustc=rustc 1.97.1 (8bab26f4f 2026-07-14)\nhost: x86_64-unknown-linux-gnu;bun=1.3.14";
 const BUN_1_4_4: &str =
     "rustc=rustc 1.97.1 (8bab26f4f 2026-07-14)\nhost: x86_64-unknown-linux-gnu;bun=1.4.4";
-const BUN_DECLARED: &str = "command: bun run test:api\nruntime: [bun]\n";
-const RUSTC_DECLARED: &str = "command: cargo check --locked\nruntime: [rustc]\n";
+const BUN_DECLARED: &str = "command: bun run test:api\nexecutor:\n  requiredToolchains: [bun]\n";
+const RUSTC_DECLARED: &str =
+    "command: cargo check --locked\nexecutor:\n  requiredToolchains: [rust]\n";
 
 /// `yaml`'s check planned in a checkout whose toolchain is `expected`.
 fn runtime_plan(yaml: &str, expected: &str) -> CheckPlan {
-    let configured: CheckCommand = serde_yaml::from_str(yaml).unwrap();
-    let mut planned = plan("lane", &configured.command);
-    planned.verdict_runtime =
-        crate::execution::check_identity::expected_verdict_runtime(&configured, expected);
-    planned
+    let checks = HashMap::from([("lane".into(), serde_yaml::from_str(yaml).unwrap())]);
+    let inputs = ResolvedInputs::resolve(&checks, &HashMap::new(), &TreeSnapshot::empty());
+    plan_checks(&checks, &inputs, &[], expected).pop().unwrap()
 }
 
 /// A green verdict for `planned`, recorded the way the production writer
@@ -8202,6 +8256,16 @@ async fn an_impact_slice_verdict_misses_when_its_measured_bun_differs() {
         Some("slice-bun")
     );
     assert_eq!(answered_by(&db, yaml, BUN_1_4_4), None);
+    assert_eq!(
+        answered_by(
+            &db,
+            yaml,
+            &BUN_1_3_14.replace("rustc 1.97.1", "rustc 1.99.1")
+        )
+        .as_deref(),
+        Some("slice-bun"),
+        "the slice's Rust version is not part of the migrations verdict",
+    );
 }
 
 /// The other half of the ruling: only declared instruments separate
@@ -8226,16 +8290,55 @@ async fn a_rustc_declared_check_is_not_separated_by_bun() {
     );
 }
 
-/// A check that declares nothing is keyed on every probed toolchain, so a
-/// Bun change separates it too.
 #[tokio::test]
-async fn an_undeclared_check_is_separated_by_every_probed_toolchain() {
-    const UNDECLARED: &str = "command: bun run check:dead\n";
-    let db = greens_a_bun_release_apart(UNDECLARED).await;
-    assert_eq!(
-        answered_by(&db, UNDECLARED, BUN_1_3_14).as_deref(),
-        Some("obs-1314")
-    );
+async fn missing_or_unkeyable_toolchains_refuse_to_write_and_read_reusable_evidence() {
+    let db = cache_db().await;
+    let governing = ConfigRevision::InTreeCommit("commit-source".into());
+    for (suffix, reason) in [
+        ("", "declares no toolchains in executor.requiredToolchains, so no runtime can key its verdict"),
+        ("executor: {requiredToolchains: []}", "declares no toolchains in executor.requiredToolchains, so no runtime can key its verdict"),
+        ("executor: {requiredToolchains: [node, npm]}", "declares node, a host toolchain no verdict key can carry yet"),
+    ] {
+        let yaml = format!("command: 'true'\n{suffix}");
+        let configured: CheckCommand = serde_yaml::from_str(&yaml).unwrap();
+        let planned = runtime_plan(&yaml, BUN_1_4_4);
+        let coordinate = crate::execution::cache::SealedCheckCoordinate::new(
+            "commit-target",
+            governing.clone(),
+            "tree-target",
+            "input-runtime",
+        );
+        let write = fresh_observation_write(
+            "project-a", &coordinate, &planned, "job",
+            &CheckProducer::new(CheckConsumer::TurnEnd, "consumer"),
+            0, None, 12, "ok", ObservedOn::Coordinator, None,
+            CheckReuseDecision { reusable: true, reason: None },
+            Vec::new(),
+        );
+        assert!(!write.reusable);
+        assert_eq!(write.non_reusable_reason.as_deref(), Some(reason));
+
+        // A matching legacy green would be eligible if not for the declaration.
+        if suffix.is_empty() {
+            let old = green_measured_under(&planned, "legacy-green", BUN_1_4_4, 100);
+            record_fresh_check_observation(db.clone(), old).unwrap();
+            let mut without_refusal = planned.clone();
+            without_refusal.reuse_refusal = None;
+            assert!(reusable_verdict_for_plan(db.clone(), "project-a", &governing, &without_refusal, "input-runtime", &[]).is_some());
+        }
+        assert_eq!(answered_by(&db, &yaml, BUN_1_4_4), None);
+        assert!(needs_execution(db.clone(), "project-a", &governing, &planned, "input-runtime", &[]));
+        let refused = db.read(|conn| {
+            let configured = configured.clone();
+            let governing = governing.clone();
+            Box::pin(async move {
+                Ok(reusable_verdict_for_check_conn(
+                    conn, "project-a", &governing, "lane", &configured, "input-runtime", BUN_1_4_4,
+                ).await.is_none())
+            })
+        }).await.unwrap();
+        assert!(refused);
+    }
 }
 
 /// The `/checks` projection borrows from another tree by the same key: a
@@ -8627,7 +8730,10 @@ fn frontend_head_verdicts(
 ) -> Vec<CheckResultCacheEntry> {
     let checks = HashMap::from([(
         "frontend".to_string(),
-        check("bunx vitest run", None, CheckWhen::Review),
+        serde_yaml::from_str(
+            "command: bunx vitest run\nexecutor: {requiredToolchains: [bun, rust]}",
+        )
+        .unwrap(),
     )]);
     let input_hashes = HashMap::from([("frontend".to_string(), "ih-frontend".to_string())]);
     head_verdicts(
