@@ -56,8 +56,12 @@ fn executor_task(spec: &ServiceSpec) -> Option<ExecutorTask<'_>> {
 
 pub fn install(spec: &ServiceSpec) -> Result<ServiceChange, String> {
     if let Some(task) = executor_task(spec) {
-        return windows_task::install(&task, &SystemTaskHost, StartWait::default())
-            .map(|ended| ServiceChange { ended });
+        return windows_task::install(&task, &SystemTaskHost, StartWait::default()).map(|ended| {
+            ServiceChange {
+                ended,
+                retained_registration: None,
+            }
+        });
     }
     cleanup_legacy(spec);
     write_run_value(spec.windows.name(), &windows_run_command(spec))?;
@@ -67,8 +71,10 @@ pub fn install(spec: &ServiceSpec) -> Result<ServiceChange, String> {
 
 pub fn uninstall(spec: &ServiceSpec) -> Result<ServiceChange, String> {
     if let Some(task) = executor_task(spec) {
-        return windows_task::uninstall(&task, &SystemTaskHost)
-            .map(|ended| ServiceChange { ended });
+        return windows_task::uninstall(&task, &SystemTaskHost).map(|ended| ServiceChange {
+            ended,
+            retained_registration: None,
+        });
     }
     delete_run_value_named(spec.windows.name())?;
     if let Some(legacy) = spec.legacy.as_ref().and_then(|l| l.run_value.as_deref()) {

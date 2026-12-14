@@ -64,7 +64,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use super::{xml_escape, ServiceRuntime, TerminatedProcess};
+use super::{fill_placeholders, xml_escape, ServiceRuntime, TerminatedProcess};
 
 /// The task, as the setup script registers it. `@NAME@` placeholders are filled
 /// by [`executor_task_xml`] here and by the script's own substitution there.
@@ -156,32 +156,6 @@ pub fn executor_task_xml(executable: &Path, config: &Path, user_sid: &str) -> St
 /// the same for a Windows path whatever host computes it.
 fn directory_of(path: &str) -> &str {
     path.rfind(['\\', '/']).map_or("", |at| &path[..at])
-}
-
-/// One pass over `template`, so a value that itself contains `@NAME@` is never
-/// substituted again.
-fn fill_placeholders(template: &str, values: &[(&str, String)]) -> String {
-    let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(at) = rest.find('@') {
-        out.push_str(&rest[..at]);
-        let after = &rest[at + 1..];
-        match values
-            .iter()
-            .find(|(name, _)| after.starts_with(name) && after[name.len()..].starts_with('@'))
-        {
-            Some((name, value)) => {
-                out.push_str(value);
-                rest = &after[name.len() + 1..];
-            }
-            None => {
-                out.push('@');
-                rest = after;
-            }
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
 /// The scheduler's account of the task, as the real host reads it through

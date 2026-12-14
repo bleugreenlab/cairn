@@ -1,13 +1,26 @@
-//! launchd LaunchAgent lifecycle (macOS): write the plist under
-//! `~/Library/LaunchAgents` and bootstrap/bootout it in the per-user GUI domain.
-//! No elevation — a per-user agent so it reads that user's `~/.cairn`.
+//! launchd lifecycle (macOS), in the two registrations the executor may have
+//! ([`Registration`]).
+//!
+//! The LaunchAgent: write the plist under `~/Library/LaunchAgents` and
+//! bootstrap/bootout it in the per-user GUI domain. No elevation — a per-user
+//! agent so it reads that user's `~/.cairn`. The runner is always one, and so
+//! is the executor on an account with a login session.
+//!
+//! The executor's LaunchDaemon, for an account with none, is sequenced in
+//! [`super::launchd_daemon`]; what lives here is [`SystemDaemonHost`], its real
+//! launchd and `plutil`, and the dispatch that picks a registration per call.
 
-use std::path::PathBuf;
+use std::ffi::CStr;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use super::launchd_daemon::{
+    self, daemon_label, daemon_plist_path, launchd_registration, DaemonAccount, DaemonHost,
+    DaemonWait, ExecutorDaemon, Registration,
+};
 use super::{
-    parse_launchd_plist_json, plist_contents, resolved_unit_dir, LegacyIdentity, RegisteredUnit,
-    ServiceSpec,
+    parse_launchd_plist_json, plist_contents, resolved_unit_dir, LegacyIdentity, MacosAutostart,
+    RegisteredUnit, RegistrationReport, ServiceChange, ServiceRegistration, ServiceSpec,
 };
 
 fn unit_dir() -> Result<PathBuf, String> {
@@ -35,7 +48,153 @@ fn gui_domain() -> String {
     format!("gui/{uid}")
 }
 
-pub fn install(spec: &ServiceSpec) -> Result<(), String> {
+/// This account as the password database and `confstr` describe it, never
+/// `$HOME` or `$USER`, which a daemon is started without and a shell may set
+/// to anything.
+fn this_account() -> Result<DaemonAccount, String> {
+    // SAFETY: getuid() is infallible and has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    let mut buffer = vec![0 as libc::c_char; 16 * 1024];
+    // SAFETY: an all-zero passwd is a valid value for getpwuid_r to fill.
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: every pointer is to storage owned here, which outlives the call,
+    // and `buffer.len()` is its true size.
+    let status = unsafe {
+        libc::getpwuid_r(
+            uid,
+            &mut entry,
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut found,
+        )
+    };
+    if status != 0 || found.is_null() || entry.pw_name.is_null() || entry.pw_dir.is_null() {
+        return Err(format!(
+            "uid {uid} has no password entry (getpwuid_r: {status})"
+        ));
+    }
+    // SAFETY: on success both point at NUL-terminated strings inside `buffer`.
+    let (name, home) = unsafe {
+        (
+            CStr::from_ptr(entry.pw_name).to_string_lossy().into_owned(),
+            CStr::from_ptr(entry.pw_dir).to_string_lossy().into_owned(),
+        )
+    };
+    Ok(DaemonAccount {
+        name,
+        group: group_name(entry.pw_gid)?,
+        home: PathBuf::from(home),
+        temp_dir: darwin_user_temp_dir()?,
+    })
+}
+
+fn group_name(gid: libc::gid_t) -> Result<String, String> {
+    let mut buffer = vec![0 as libc::c_char; 16 * 1024];
+    // SAFETY: an all-zero group is a valid value for getgrgid_r to fill.
+    let mut entry: libc::group = unsafe { std::mem::zeroed() };
+    let mut found: *mut libc::group = std::ptr::null_mut();
+    // SAFETY: as for getpwuid_r above.
+    let status = unsafe {
+        libc::getgrgid_r(
+            gid,
+            &mut entry,
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut found,
+        )
+    };
+    if status != 0 || found.is_null() || entry.gr_name.is_null() {
+        return Err(format!(
+            "gid {gid} has no group entry (getgrgid_r: {status})"
+        ));
+    }
+    // SAFETY: on success `gr_name` points at a NUL-terminated string in `buffer`.
+    Ok(unsafe { CStr::from_ptr(entry.gr_name) }
+        .to_string_lossy()
+        .into_owned())
+}
+
+/// `confstr(_CS_DARWIN_USER_TEMP_DIR)`, which `getconf DARWIN_USER_TEMP_DIR`
+/// prints for the setup script: the same value, so the two renders agree.
+fn darwin_user_temp_dir() -> Result<String, String> {
+    let mut buffer = vec![0 as libc::c_char; libc::PATH_MAX as usize];
+    // SAFETY: the buffer is writable for its stated length.
+    let needed = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            buffer.as_mut_ptr(),
+            buffer.len(),
+        )
+    };
+    if needed == 0 || needed > buffer.len() {
+        return Err(format!(
+            "confstr(_CS_DARWIN_USER_TEMP_DIR) failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: confstr wrote a NUL-terminated string that fits the buffer.
+    Ok(unsafe { CStr::from_ptr(buffer.as_ptr()) }
+        .to_string_lossy()
+        .into_owned())
+}
+
+/// Which registration `spec` is under for this account right now.
+enum Mode<'a> {
+    Agent,
+    Daemon(DaemonAccount, &'a Path),
+    Unavailable(DaemonAccount, &'a Path),
+}
+
+fn mode(spec: &ServiceSpec) -> Mode<'_> {
+    let MacosAutostart::AgentOrDaemon { config } = &spec.macos else {
+        return Mode::Agent;
+    };
+    let account = match this_account() {
+        Ok(account) => account,
+        Err(error) => {
+            tracing::warn!(%error, "cannot describe this account, so the executor's LaunchDaemon is not considered");
+            return Mode::Agent;
+        }
+    };
+    let present = daemon_plist_path(&daemon_label(&account.name)).exists();
+    // Asked only when it can decide anything: a daemon wins regardless.
+    let gui = !present && super::Launchctl::print(&SystemLaunchctl, &gui_domain()).is_some();
+    match launchd_registration(&spec.macos, present, gui) {
+        Registration::Agent => Mode::Agent,
+        Registration::Daemon => Mode::Daemon(account, config),
+        Registration::Unavailable => Mode::Unavailable(account, config),
+    }
+}
+
+fn daemon<'a>(
+    spec: &'a ServiceSpec,
+    account: &'a DaemonAccount,
+    config: &'a Path,
+) -> ExecutorDaemon<'a> {
+    ExecutorDaemon {
+        account,
+        executable: &spec.exe,
+        config,
+    }
+}
+
+pub fn install(spec: &ServiceSpec) -> Result<ServiceChange, String> {
+    match mode(spec) {
+        Mode::Daemon(account, config) => launchd_daemon::install(
+            &daemon(spec, &account, config),
+            &SystemDaemonHost,
+            DaemonWait::default(),
+        )
+        .map(|()| ServiceChange::default()),
+        Mode::Unavailable(account, config) => Err(launchd_daemon::unavailable_refusal(&daemon(
+            spec, &account, config,
+        ))),
+        Mode::Agent => install_agent(spec).map(|()| ServiceChange::default()),
+    }
+}
+
+fn install_agent(spec: &ServiceSpec) -> Result<(), String> {
     let dir = unit_dir()?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
 
@@ -63,6 +222,83 @@ pub fn install(spec: &ServiceSpec) -> Result<(), String> {
 
 /// The real `launchctl`, in this user's GUI domain.
 struct SystemLaunchctl;
+
+/// The real launchd and `plutil`, for the executor's LaunchDaemon. Nothing
+/// here writes to the system domain.
+struct SystemDaemonHost;
+
+impl DaemonHost for SystemDaemonHost {
+    fn read_plist(&self, path: &Path) -> Result<Option<serde_json::Value>, String> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let out = Command::new("plutil")
+            .args(["-convert", "json", "-o", "-"])
+            .arg(path)
+            .output()
+            .map_err(|error| format!("plutil {}: {error}", path.display()))?;
+        if !out.status.success() {
+            return Err(format!(
+                "plutil could not read {}: {}",
+                path.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        serde_json::from_slice(&out.stdout)
+            .map(Some)
+            .map_err(|error| format!("parse {} as plutil rendered it: {error}", path.display()))
+    }
+
+    fn print(&self, target: &str) -> Result<Option<String>, String> {
+        let out = Command::new("launchctl")
+            .args(["print", target])
+            .output()
+            .map_err(|error| format!("launchctl print {target} could not run: {error}"))?;
+        if out.status.success() {
+            return Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()));
+        }
+        // 113 is launchd's "Could not find service in domain": an answer, not
+        // a failure to ask.
+        if out.status.code() == Some(113) {
+            return Ok(None);
+        }
+        Err(format!(
+            "launchctl print {target} failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+
+    fn terminate(&self, pid: u32) -> Result<(), String> {
+        let pid = libc::pid_t::try_from(pid).map_err(|_| format!("pid {pid} is out of range"))?;
+        // SAFETY: kill has no memory preconditions.
+        if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(());
+        }
+        Err(format!("SIGTERM pid {pid}: {error}"))
+    }
+
+    fn evict_agent(&self, label: &str) -> Result<bool, String> {
+        let had = plist_path(label).is_ok_and(|path| path.exists())
+            || super::Launchctl::print(&SystemLaunchctl, &format!("{}/{label}", gui_domain()))
+                .is_some();
+        if had {
+            evict_legacy(&LegacyIdentity {
+                label: Some(label.to_string()),
+                ..LegacyIdentity::default()
+            })?;
+        }
+        Ok(had)
+    }
+
+    fn sleep(&self, duration: std::time::Duration) {
+        std::thread::sleep(duration);
+    }
+}
 
 fn launchctl_outcome(
     verb: &str,
@@ -116,10 +352,28 @@ impl super::Launchctl for SystemLaunchctl {
 /// Never runs for cargo/dev/manual invocations: those are not launchd children
 /// (parent pid != 1), and must not clobber the installed service's plist with
 /// their own exe path and environment.
+///
+/// The executor's LaunchDaemon is root's, so it is never rewritten: drift is
+/// logged with the root command that renders it again, and the job keeps
+/// running under the plist it has.
 pub fn refresh_if_stale(spec: &ServiceSpec) {
     // SAFETY: getppid() is infallible and has no preconditions.
     if unsafe { libc::getppid() } != 1 {
         return;
+    }
+    match mode(spec) {
+        Mode::Agent => {}
+        Mode::Daemon(account, config) => {
+            let drift = daemon_drift(&daemon(spec, &account, config));
+            if !drift.is_empty() {
+                tracing::warn!(
+                    drift = %drift.join("; "),
+                    "this executor's LaunchDaemon differs from what this build runs; it keeps running as registered"
+                );
+            }
+            return;
+        }
+        Mode::Unavailable(..) => return,
     }
     let Ok(path) = plist_path(&spec.label) else {
         return;
@@ -140,7 +394,111 @@ pub fn refresh_if_stale(spec: &ServiceSpec) {
     }
 }
 
-pub fn uninstall(spec: &ServiceSpec) -> Result<(), String> {
+/// The plist's drift, plus a log file launchd would append to that this
+/// account does not own: the root step creates both logs as the account, and
+/// one owned by root (or a symlink) means it did not.
+fn daemon_drift(daemon: &ExecutorDaemon<'_>) -> Vec<String> {
+    use std::os::unix::fs::MetadataExt;
+    let remedy = launchd_daemon::daemon_setup_remedy(
+        &daemon.account.name,
+        &launchd_daemon::daemon_setup_overrides(daemon),
+    );
+    let mut drift: Vec<String> = launchd_daemon::drift(daemon, &SystemDaemonHost)
+        .into_iter()
+        .map(|entry| format!("{entry}; to register it again, {remedy}"))
+        .collect();
+    // SAFETY: getuid() is infallible and has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    for stream in ["out", "err"] {
+        let log = daemon.log_file(stream);
+        match std::fs::symlink_metadata(&log) {
+            Ok(meta) if meta.file_type().is_symlink() => drift.push(format!(
+                "the launchd log {} is a symlink; to recreate it, {remedy}",
+                log.display()
+            )),
+            Ok(meta) if meta.uid() != uid => drift.push(format!(
+                "the launchd log {} is owned by uid {}, not {}; to recreate it, {remedy}",
+                log.display(),
+                meta.uid(),
+                daemon.account.name
+            )),
+            _ => {}
+        }
+    }
+    drift
+}
+
+pub fn uninstall(spec: &ServiceSpec) -> Result<ServiceChange, String> {
+    match mode(spec) {
+        Mode::Daemon(account, config) => launchd_daemon::withdraw(
+            &daemon(spec, &account, config),
+            &SystemDaemonHost,
+            DaemonWait::default(),
+        )
+        .map(|removal| ServiceChange {
+            retained_registration: Some(removal),
+            ..ServiceChange::default()
+        }),
+        Mode::Agent | Mode::Unavailable(..) => {
+            uninstall_agent(spec).map(|()| ServiceChange::default())
+        }
+    }
+}
+
+pub fn unregister_from_within(spec: &ServiceSpec) -> Result<(), String> {
+    match mode(spec) {
+        Mode::Daemon(account, config) => launchd_daemon::unregister_from_within(
+            &daemon(spec, &account, config),
+            &SystemDaemonHost,
+        ),
+        Mode::Agent | Mode::Unavailable(..) => uninstall_agent(spec),
+    }
+}
+
+pub fn registration_withdrawn(spec: &ServiceSpec) -> Option<String> {
+    let Mode::Daemon(account, config) = mode(spec) else {
+        return None;
+    };
+    let daemon = daemon(spec, &account, config);
+    let marker = daemon.marker();
+    (!marker.exists()).then(|| {
+        format!(
+            "this executor's LaunchDaemon {} is registered but its installed marker {} is absent, \
+             so it is not installed; `cairn-exec service install` starts it",
+            daemon.label(),
+            marker.display()
+        )
+    })
+}
+
+pub fn registration_report(spec: &ServiceSpec) -> RegistrationReport {
+    match mode(spec) {
+        Mode::Daemon(account, config) => {
+            let daemon = daemon(spec, &account, config);
+            RegistrationReport {
+                launchd_domain: Some("system".into()),
+                registration: Some(ServiceRegistration {
+                    label: daemon.label(),
+                    path: daemon.plist_path(),
+                }),
+                drift: daemon_drift(&daemon),
+            }
+        }
+        Mode::Agent => RegistrationReport {
+            launchd_domain: Some(gui_domain()),
+            registration: plist_path(&spec.label)
+                .ok()
+                .map(|path| ServiceRegistration {
+                    label: spec.label.clone(),
+                    path,
+                }),
+            drift: Vec::new(),
+        },
+        Mode::Unavailable(..) => RegistrationReport::default(),
+    }
+}
+
+fn uninstall_agent(spec: &ServiceSpec) -> Result<(), String> {
     let target = format!("{}/{}", gui_domain(), spec.label);
     let _ = Command::new("launchctl")
         .args(["bootout", &target])
@@ -156,7 +514,18 @@ pub fn uninstall(spec: &ServiceSpec) -> Result<(), String> {
 /// `launchctl bootout` the job and its pre-rename label. Bootout both stops the
 /// process and removes the job from the GUI domain, so `KeepAlive` has nothing
 /// left to respawn until the next login or bootstrap.
+///
+/// The executor's LaunchDaemon cannot be booted out by its account; it is
+/// stopped as an uninstall stops it, by withdrawing its marker.
 pub fn stop(spec: &ServiceSpec) -> Result<(), String> {
+    if let Mode::Daemon(account, config) = mode(spec) {
+        return launchd_daemon::withdraw(
+            &daemon(spec, &account, config),
+            &SystemDaemonHost,
+            DaemonWait::default(),
+        )
+        .map(|_| ());
+    }
     let domain = gui_domain();
     let legacy = spec
         .legacy
@@ -194,7 +563,13 @@ pub fn stop(spec: &ServiceSpec) -> Result<(), String> {
 /// rewrite, no bootout/bootstrap flap. Falls back to a full [`install`] when the
 /// job is on disk but not bootstrapped in this GUI domain (kickstart then fails
 /// to resolve the service).
+///
+/// The executor's LaunchDaemon restarts through [`install`], which SIGTERMs
+/// the running process and lets PathState start the next.
 pub fn restart(spec: &ServiceSpec) -> Result<(), String> {
+    if !matches!(mode(spec), Mode::Agent) {
+        return install(spec).map(|_| ());
+    }
     let target = format!("{}/{}", gui_domain(), spec.label);
     let out = kickstart_command(&target, true)
         .output()
@@ -206,28 +581,52 @@ pub fn restart(spec: &ServiceSpec) -> Result<(), String> {
         "launchctl kickstart {target} failed ({}); falling back to bootstrap via install",
         String::from_utf8_lossy(&out.stderr).trim()
     );
-    install(spec)
+    install_agent(spec)
 }
 
+/// For the executor's LaunchDaemon: registered, and installed by `service
+/// install` since the last uninstall. The registration outlives an uninstall,
+/// so its existence alone would read every uninstalled executor as installed.
 pub fn is_installed(spec: &ServiceSpec) -> bool {
-    plist_path(&spec.label).map(|p| p.exists()).unwrap_or(false)
+    match mode(spec) {
+        Mode::Daemon(account, config) => daemon(spec, &account, config).marker().is_file(),
+        Mode::Agent | Mode::Unavailable(..) => {
+            plist_path(&spec.label).map(|p| p.exists()).unwrap_or(false)
+        }
+    }
 }
 
+/// The `launchctl print` target `spec` is answered from.
+fn print_target(spec: &ServiceSpec) -> String {
+    match mode(spec) {
+        Mode::Daemon(account, config) => daemon(spec, &account, config).target(),
+        Mode::Agent | Mode::Unavailable(..) => format!("{}/{}", gui_domain(), spec.label),
+    }
+}
+
+/// For the executor's LaunchDaemon: loaded in `system` and armed by its
+/// installed marker, as the Windows task counts only while its marker stands.
+/// A withdrawn daemon stays loaded, because only root can boot it out, yet
+/// launchd runs nothing for it; reading it as loaded would make a rollback
+/// that withdrew it look like one that failed.
 pub fn is_loaded(spec: &ServiceSpec) -> bool {
-    let target = format!("{}/{}", gui_domain(), spec.label);
-    Command::new("launchctl")
-        .args(["print", &target])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    if let Mode::Daemon(account, config) = mode(spec) {
+        let daemon = daemon(spec, &account, config);
+        return daemon.marker().is_file()
+            && super::Launchctl::print(&SystemLaunchctl, &daemon.target()).is_some();
+    }
+    super::Launchctl::print(&SystemLaunchctl, &print_target(spec)).is_some()
 }
 
 pub fn location(spec: &ServiceSpec) -> Option<PathBuf> {
-    plist_path(&spec.label).ok()
+    match mode(spec) {
+        Mode::Daemon(account, config) => Some(daemon(spec, &account, config).plist_path()),
+        Mode::Agent | Mode::Unavailable(..) => plist_path(&spec.label).ok(),
+    }
 }
 
 pub fn runtime(spec: &ServiceSpec) -> Option<super::ServiceRuntime> {
-    let target = format!("{}/{}", gui_domain(), spec.label);
+    let target = print_target(spec);
     let out = Command::new("launchctl")
         .args(["print", &target])
         .output()
@@ -239,7 +638,11 @@ pub fn runtime(spec: &ServiceSpec) -> Option<super::ServiceRuntime> {
 }
 
 pub fn recent_log(spec: &ServiceSpec, lines: usize) -> Option<String> {
-    let log = std::fs::read(spec.log_path("err")).ok()?;
+    let path = match mode(spec) {
+        Mode::Daemon(account, config) => daemon(spec, &account, config).log_file("err"),
+        Mode::Agent | Mode::Unavailable(..) => PathBuf::from(spec.log_path("err")),
+    };
+    let log = std::fs::read(path).ok()?;
     Some(super::tail_lines(&String::from_utf8_lossy(&log), lines))
 }
 

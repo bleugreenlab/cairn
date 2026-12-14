@@ -10,6 +10,7 @@ fn spec() -> ServiceSpec {
         label: "computer.cairn.test".to_string(),
         unit_name: "cairn-test.service".to_string(),
         windows: WindowsAutostart::RunValue("CairnTest".to_string()),
+        macos: MacosAutostart::LaunchAgent,
         description: "Cairn test daemon".to_string(),
         exe: PathBuf::from("/opt/cairn/cairn-test"),
         args: vec!["run".to_string()],

@@ -10,7 +10,10 @@
 //! starts it at the user's logon. The executor runs on a headless account that
 //! never logs on, so it is a Task Scheduler task an administrator registers
 //! once per machine and the executor account then operates
-//! ([`windows_task`]). What differs between the two daemons is otherwise the
+//! ([`windows_task`]). On macOS the executor is a LaunchAgent where its account
+//! has a login session, and otherwise a system-domain LaunchDaemon registered
+//! and operated the same way as the Windows task ([`MacosAutostart`],
+//! [`launchd_daemon`]). What differs between the two daemons is otherwise the
 //! [`ServiceSpec`]: the identity it registers under, the command it launches,
 //! and how the service manager should supervise it.
 //!
@@ -33,6 +36,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+pub mod launchd_daemon;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -68,6 +72,8 @@ pub struct ServiceSpec {
     pub unit_name: String,
     /// How the daemon starts on Windows.
     pub windows: WindowsAutostart,
+    /// Whether the daemon may run as a system-domain LaunchDaemon on macOS.
+    pub macos: MacosAutostart,
     /// systemd `Description=`.
     pub description: String,
     /// Absolute path to the executable the unit launches.
@@ -259,6 +265,19 @@ impl WindowsAutostart {
     }
 }
 
+/// A daemon's macOS autostart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MacosAutostart {
+    /// Always the per-user LaunchAgent [`ServiceSpec::label`] in `gui/<uid>`:
+    /// the runner, which serves a person who logs in.
+    LaunchAgent,
+    /// This account's LaunchDaemon when root has registered one, otherwise the
+    /// LaunchAgent (see [`launchd_daemon::launchd_registration`]): the
+    /// executor, which may run on an account that never logs in. The daemon
+    /// runs [`ServiceSpec::exe`] against `config`.
+    AgentOrDaemon { config: PathBuf },
+}
+
 /// A pre-rename identity that must be evicted before the current one starts, so
 /// two generations never run against the same data directory.
 #[derive(Debug, Clone, Default)]
@@ -340,6 +359,29 @@ pub struct ServiceChange {
     /// Processes it ended because nothing else would: an earlier generation's
     /// Run-value daemon, or a stray instance of the executor.
     pub ended: Vec<TerminatedProcess>,
+    /// A registration the uninstall stopped but could not remove, because only
+    /// root can: the command that removes it. The macOS LaunchDaemon's.
+    pub retained_registration: Option<String>,
+}
+
+/// The launchd job a daemon is registered as: its label and plist.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceRegistration {
+    pub label: String,
+    pub path: PathBuf,
+}
+
+/// Which launchd registration a daemon runs under, and how it differs from
+/// what this binary needs. Empty off macOS and when the spec has none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RegistrationReport {
+    /// `system` for the LaunchDaemon, `gui/<uid>` for the LaunchAgent.
+    pub launchd_domain: Option<String>,
+    pub registration: Option<ServiceRegistration>,
+    /// Each way the registration has drifted, with its remedy. Only the
+    /// LaunchDaemon reports drift: a LaunchAgent rewrites itself.
+    pub drift: Vec<String>,
 }
 
 /// What a registration says it launches, read from the registration itself.
@@ -1043,6 +1085,34 @@ pub(crate) fn tail_lines(text: &str, lines: usize) -> String {
     all[all.len().saturating_sub(lines)..].join("\n")
 }
 
+/// Fill `@NAME@` placeholders in one pass, so a value that itself contains
+/// `@NAME@` is never substituted again. Shared by the committed unit templates
+/// ([`windows_task::EXECUTOR_TASK_TEMPLATE`],
+/// [`launchd_daemon::EXECUTOR_DAEMON_TEMPLATE`]).
+pub(crate) fn fill_placeholders(template: &str, values: &[(&str, String)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(at) = rest.find('@') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        match values
+            .iter()
+            .find(|(name, _)| after.starts_with(name) && after[name.len()..].starts_with('@'))
+        {
+            Some((name, value)) => {
+                out.push_str(value);
+                rest = &after[name.len() + 1..];
+            }
+            None => {
+                out.push('@');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Escape the five XML predefined entities. `&` first so later replacements do
 /// not double-escape it.
 pub(crate) fn xml_escape(s: &str) -> String {
@@ -1140,31 +1210,60 @@ pub use linux::{current_user, SystemLinger};
 /// scheduled task, which only an administrator can register, this confirms
 /// the registration instead and starts the daemon through it.
 pub fn install(spec: &ServiceSpec) -> Result<ServiceChange, String> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     return sys::install(spec);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     sys::install(spec).map(|()| ServiceChange::default())
 }
 
-/// Unregister and remove the per-user OS service.
+/// Unregister and remove the per-user OS service. A registration only root
+/// can remove (the macOS LaunchDaemon) is stopped instead, and the change
+/// names the command that removes it.
 pub fn uninstall(spec: &ServiceSpec) -> Result<ServiceChange, String> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     return sys::uninstall(spec);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     sys::uninstall(spec).map(|()| ServiceChange::default())
 }
 
 /// Remove the registration from inside the process it supervises, which is
-/// about to exit. The difference from [`uninstall`] is Windows's: ending the
-/// executor's scheduled task would end the caller through the supervisor's
-/// job, and the account could never register it again, so the task is neither
-/// ended nor deleted; the home's removal (with the installed marker in it) is
-/// what keeps the tick from starting anything. Elsewhere the two are the same.
+/// about to exit. The difference from [`uninstall`] is the Windows task's and
+/// the macOS LaunchDaemon's: neither is ended, since that would end the caller,
+/// nor deleted, since the account could never register it again. Withdrawing
+/// the installed marker is what keeps either from starting anything. Elsewhere
+/// the two are the same.
 pub fn unregister_from_within(spec: &ServiceSpec) -> Result<(), String> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     return sys::unregister_from_within(spec);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     sys::uninstall(spec)
+}
+
+/// Why a resident daemon this registration started must not run: on macOS,
+/// the executor's LaunchDaemon is registered and its installed marker is
+/// absent, so the process is a start nothing asked for (a stray `launchctl
+/// kickstart`, or launchd seeing the marker an instant before it went). It
+/// exits 0, and launchd, with the marker gone, does not start it again.
+/// `None` everywhere else.
+pub fn registration_withdrawn(spec: &ServiceSpec) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    return sys::registration_withdrawn(spec);
+    #[allow(unreachable_code)]
+    {
+        let _ = spec;
+        None
+    }
+}
+
+/// Which launchd registration `spec` is under on this machine, and its drift.
+pub fn registration_report(spec: &ServiceSpec) -> RegistrationReport {
+    #[cfg(target_os = "macos")]
+    return sys::registration_report(spec);
+    #[allow(unreachable_code)]
+    {
+        let _ = spec;
+        RegistrationReport::default()
+    }
 }
 
 /// Stop the running service and keep its manager from restarting it, without

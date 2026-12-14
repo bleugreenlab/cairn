@@ -97,6 +97,12 @@ pub struct LeftOnHost {
     pub service: String,
     /// The whole account in one sentence, for a surface to show as it is.
     pub summary: String,
+    /// A registration the executor stops but cannot remove, because only root
+    /// can, with the command that removes it: the macOS LaunchDaemon root
+    /// registers for an account with no login session. Removal never reaches
+    /// the host, so this is what the host may hold, not what it was seen to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_registration: Option<String>,
 }
 
 impl LeftOnHost {
@@ -119,9 +125,24 @@ impl LeftOnHost {
         // The executor account can never register the task again, so the
         // executor stops it and leaves it registered; without the binary its
         // tick runs nothing.
-        let registration = match config.platform {
-            RemotePlatform::WindowsX86_64 => " The scheduled task stays registered, running nothing once the binary is gone, until an administrator removes it with the Windows setup script.",
-            _ => "",
+        // Removal does not reach the host, so which macOS registration it ran
+        // under is unknown here: a LaunchAgent, or the LaunchDaemon root
+        // registered for an account with no login session, which the executor
+        // stops and only root can remove.
+        let daemon_removal = (config.platform == RemotePlatform::DarwinArm64).then(|| {
+            cairn_common::service::launchd_daemon::daemon_removal_command(&config.ssh_user)
+        });
+        let service = match &daemon_removal {
+            Some(_) => format!(
+                "{service} or, if root registered one, the LaunchDaemon {}",
+                cairn_common::service::launchd_daemon::daemon_label(&config.ssh_user)
+            ),
+            None => service,
+        };
+        let registration = match (config.platform, &daemon_removal) {
+            (RemotePlatform::WindowsX86_64, _) => " The scheduled task stays registered, running nothing once the binary is gone, until an administrator removes it with the Windows setup script.".to_string(),
+            (_, Some(command)) => format!(" A LaunchDaemon stays registered, running nothing once the executor has withdrawn its marker, until an administrator removes it from a Cairn checkout: {command}."),
+            _ => String::new(),
         };
         let summary = format!(
             "{host} still holds the executor binary at {binary}, its home at {home} with its credential, and {service}. The executor removes them itself the next time it dials in and is refused as revoked.{registration} A build from before self-uninstall (cairn/5705) only stops on that refusal and keeps retrying, so on such a machine, or one that never comes back, remove them by hand.",
@@ -134,6 +155,7 @@ impl LeftOnHost {
             cairn_home: config.cairn_home.clone(),
             service,
             summary,
+            retained_registration: daemon_removal,
         }
     }
 }
@@ -3476,6 +3498,45 @@ mod tests {
     use crate::services::testing::TestServicesBuilder;
     use crate::storage::{LocalDb, SearchIndex};
     use cairn_common::executor_protocol::ExecutorMessage;
+
+    /// A removed Mac may have run under the LaunchDaemon root registered for
+    /// its account, which outlives the removal; the report says so, with the
+    /// root command, as what the host may hold. Elsewhere there is none.
+    #[test]
+    fn a_removed_macs_report_names_the_launch_daemon_root_must_remove() {
+        let mac = RemoteExecutorConfig {
+            host: "bgsrv-mac".into(),
+            ssh_user: "cairnrelease".into(),
+            platform: RemotePlatform::DarwinArm64,
+            binary_path: "/Users/cairnrelease/.local/bin/cairn-exec".into(),
+            cairn_home: "/Users/cairnrelease/.cairn-exec".into(),
+            executor_id: "cairn-release-mac".into(),
+            device_id: "cairn-release-mac-device".into(),
+            display_name: "cairn-release-mac".into(),
+            project_ids: Vec::new(),
+            bootstrapped_at_unix_ms: None,
+            legacy_retired_at_unix_ms: None,
+            legacy_tunnel_port: None,
+            extra_ssh_args: Vec::new(),
+        };
+        let left = LeftOnHost::after_removal(&mac);
+        let command = "sudo scripts/setup-self-hosted-runner-macos.sh --remove-executor-daemon-user cairnrelease";
+        assert_eq!(left.retained_registration.as_deref(), Some(command));
+        assert!(left.summary.contains(command), "{}", left.summary);
+        assert!(
+            left.service
+                .contains("LaunchDaemon computer.cairn.exec.cairnrelease"),
+            "{}",
+            left.service
+        );
+
+        let linux = LeftOnHost::after_removal(&RemoteExecutorConfig {
+            platform: RemotePlatform::LinuxX86_64,
+            ..mac
+        });
+        assert_eq!(linux.retained_registration, None);
+        assert!(!linux.summary.contains("LaunchDaemon"));
+    }
 
     async fn test_orchestrator(config_dir: &std::path::Path) -> Orchestrator {
         let local = LocalDb::open_migrated_for_test(config_dir.join("management.db"))

@@ -11800,6 +11800,15 @@ pub struct LearnedResourceEstimate {
 /// [`EnrollmentRejectionReason::Unenrolled`] reason (no uninstall) that every
 /// peer already reads. An older executor handles that refusal as it handles an
 /// unknown grant today, so a runner gets nothing wrong from either peer.
+///
+/// cairn/9417 does not move the number. On macOS an executor whose account has
+/// no login session runs under a system-domain LaunchDaemon that root registers
+/// once, and `service install`, `uninstall` and the self-uninstall operate it
+/// through its installed marker. [`ResidentExecutorStatus`] gains optional
+/// `launchdDomain`, `registration` and `drift`, which `service status --json`
+/// reports over the ceremony's ssh session, never the link; an older executor
+/// omits them and they read as absent. No frame between runner and executor
+/// changes.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 203;
 
 /// The version `build.rs` derived from the paragraphs above
@@ -17647,6 +17656,17 @@ pub struct ResidentExecutorStatus {
     /// The last lines the service's process wrote to its error stream.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_log: Option<String>,
+    /// On macOS, the launchd domain the executor is registered in: `system`
+    /// for its LaunchDaemon, `gui/<uid>` for its LaunchAgent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launchd_domain: Option<String>,
+    /// The launchd job it is registered as.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration: Option<crate::service::ServiceRegistration>,
+    /// How a registration only root can rewrite differs from what this
+    /// executor needs, each with the root command that renders it again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drift: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
