@@ -221,7 +221,12 @@ impl Fleet {
         let Some(entry) = connections.get_mut(executor_id) else {
             return false;
         };
-        if entry.generation != generation || advertisement.identity != entry.identity {
+        // The runner can rename the enrolled executor without changing its
+        // local executor.json label.
+        if entry.generation != generation
+            || advertisement.identity.executor_id != entry.identity.executor_id
+            || advertisement.identity.device_id != entry.identity.device_id
+        {
             return false;
         }
         if advertisement.liveness_observed_at_unix_ms

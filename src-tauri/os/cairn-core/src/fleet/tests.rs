@@ -8804,6 +8804,145 @@ fn an_enrolled_machine_is_selected_by_its_enrolled_name_and_follows_a_rename() {
     );
 }
 
+#[test]
+fn renamed_executor_telemetry_applies_when_enrolled_before_attach() {
+    assert_renamed_executor_telemetry("bginf-halo");
+}
+
+#[test]
+fn renamed_executor_telemetry_applies_after_live_rename() {
+    assert_renamed_executor_telemetry("fedora");
+}
+
+fn attach_telemetry_test_executor(
+    fleet: &Fleet,
+    enrolled_name: &str,
+) -> (u64, ExecutorAdvertisement) {
+    fleet.declare_enrolled_remote("fedora", enrolled_name, "linux", "x86_64");
+    let (_, entry) = fleet_entry("fedora", "linux", 0, &[]);
+    let mut advertisement = Arc::unwrap_or_clone(entry.advertisement);
+    advertisement.identity.device_id = "fedora-device".into();
+    let generation = fleet
+        .attach_advertised_executor(
+            ExecutorHello::current(advertisement.clone()),
+            entry.sender,
+            false,
+        )
+        .unwrap();
+    (generation, advertisement)
+}
+
+fn assert_renamed_executor_telemetry(enrolled_name: &str) {
+    use cairn_common::executor_protocol::{
+        BuildPrerequisiteCheck, BuildPrerequisiteStatus, UpdateState,
+    };
+
+    let fleet = Fleet::default();
+    let (generation, mut advertisement) = attach_telemetry_test_executor(&fleet, enrolled_name);
+    if enrolled_name != "bginf-halo" {
+        fleet.declare_enrolled_remote("fedora", "bginf-halo", "linux", "x86_64");
+    }
+
+    advertisement.observed_at_unix_ms += 30_000;
+    advertisement.liveness_observed_at_unix_ms = Some(advertisement.observed_at_unix_ms);
+    advertisement.capabilities.build_prerequisites =
+        Some(prerequisites(BuildPrerequisiteStatus::Missing));
+    let report = UpdateReport {
+        state: UpdateState::Succeeded,
+        from_build: "old".into(),
+        to_distribution_id: "release".into(),
+        to_build: "new".into(),
+        cause: None,
+        at_unix_ms: advertisement.observed_at_unix_ms,
+    };
+    let assert_stored = |expected: &ExecutorAdvertisement| {
+        assert_eq!(
+            fleet.executor_public_name("fedora").as_deref(),
+            Some("bginf-halo")
+        );
+        let connections = fleet.lock_connections();
+        let entry = &connections["fedora"];
+        assert_eq!(entry.advertisement.identity.display_name, "fedora");
+        assert_eq!(entry.advertisement.as_ref(), expected);
+        assert_eq!(entry.last_update.as_ref(), Some(&report));
+    };
+
+    assert!(fleet.handle_executor_message(
+        "fedora",
+        generation,
+        ExecutorMessage::Heartbeat {
+            advertisement: advertisement.clone(),
+            health: ExecutorSubstrateReport::default(),
+            last_update: Some(report.clone()),
+            machine: None,
+        },
+    ));
+    assert_stored(&advertisement);
+    let reading = fleet
+        .executor_health(advertisement.observed_at_unix_ms + 500)
+        .remove(0);
+    assert_eq!(reading.heartbeat_age_ms, 500);
+    assert_eq!(reading.liveness_age_ms, Some(500));
+
+    advertisement.observed_at_unix_ms += 30_000;
+    advertisement.capabilities.build_prerequisites = Some(BuildPrerequisiteCheck {
+        status: BuildPrerequisiteStatus::Satisfied,
+        detail: String::new(),
+        ..prerequisites(BuildPrerequisiteStatus::Missing)
+    });
+    assert!(fleet.handle_executor_message(
+        "fedora",
+        generation,
+        ExecutorMessage::AdvertisementUpdated {
+            advertisement: advertisement.clone(),
+        },
+    ));
+    assert_stored(&advertisement);
+}
+
+#[test]
+fn renamed_executor_telemetry_still_requires_machine_ids_and_current_generation() {
+    let fleet = Fleet::default();
+    let (generation, advertisement) = attach_telemetry_test_executor(&fleet, "fedora");
+    let (stored_advertisement, stored_health, stored_progress, stored_report) = {
+        let connections = fleet.lock_connections();
+        let entry = &connections["fedora"];
+        (
+            entry.advertisement.clone(),
+            entry.health.clone(),
+            entry.last_progress_unix_ms,
+            entry.last_update.clone(),
+        )
+    };
+
+    let mut wrong_executor = advertisement.clone();
+    wrong_executor.identity.executor_id = "other-executor".into();
+    let mut wrong_device = advertisement.clone();
+    wrong_device.identity.device_id = "other-device".into();
+    for (generation, advertisement) in [
+        (generation, wrong_executor),
+        (generation, wrong_device),
+        (generation - 1, advertisement),
+    ] {
+        assert!(!fleet.handle_executor_message(
+            "fedora",
+            generation,
+            ExecutorMessage::Heartbeat {
+                advertisement,
+                health: ExecutorSubstrateReport::default(),
+                last_update: None,
+                machine: None,
+            },
+        ));
+        let connections = fleet.lock_connections();
+        let entry = &connections["fedora"];
+        assert!(Arc::ptr_eq(&entry.advertisement, &stored_advertisement));
+        assert!(Arc::ptr_eq(&entry.health, &stored_health));
+        assert_eq!(entry.last_progress_unix_ms, stored_progress);
+        assert_eq!(entry.last_update, stored_report);
+    }
+}
+
 /// cairn/5360's acceptance at placement: a job's environment is on
 /// `bginf-halo` and a batch names `fedora`. Unpinned (the run path detaches
 /// it), only fedora can take it. Pinned to the environment (the one case a

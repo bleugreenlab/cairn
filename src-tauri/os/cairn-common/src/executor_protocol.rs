@@ -11788,6 +11788,11 @@ pub struct LearnedResourceEstimate {
 /// account, so the runner places no cited work there and observes no account
 /// on it.
 /// Older executors: gated by [`PeerFeature::StandingGrants`].
+///
+/// cairn/9353 does not move the number. The runner checks the executor ID,
+/// device ID and connection generation on telemetry, not its own enrolled
+/// display name. Older executors already send these IDs and can keep sending
+/// their local name. No frame or field changes.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 203;
 
 /// The version `build.rs` derived from the paragraphs above
