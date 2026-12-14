@@ -29,7 +29,6 @@ use super::fold_health::{self, FoldBlocker, FoldEdge, FoldHealthSnapshot, FoldSt
 use super::migration::{is_provisional_version, Migration};
 use super::plan_audit::{self, PlanAudit};
 
-static SCHEMA_CHANGE_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
 // Leave headroom below the measured 200-object cold-open slowdown.
 const FOLD_AT_SCHEMA_STATEMENTS: usize = 32;
 const MAX_SCHEMA_CHANGE_BUDGET: Duration = Duration::from_secs(2);
@@ -952,6 +951,7 @@ pub struct LocalDb {
     /// The log size from which a fold is one the log needed:
     /// [`FOLD_AT_LOG_BYTES`] outside tests, which lower it.
     fold_required_at: AtomicU64,
+    schema_change_lock: AsyncMutex<()>,
     unfolded_schema_statements: AtomicUsize,
 }
 
@@ -1062,6 +1062,7 @@ impl LocalDb {
             announcements: Arc::default(),
             fold_streak: Mutex::new(FoldStreak::default()),
             fold_required_at: AtomicU64::new(FOLD_AT_LOG_BYTES),
+            schema_change_lock: AsyncMutex::new(()),
             unfolded_schema_statements: AtomicUsize::new(0),
         };
         Ok(db)
@@ -2185,8 +2186,9 @@ impl LocalDb {
         self.pooled_write(Location::caller(), WriteMode::Exclusive, f)
     }
 
-    /// Run a runtime DDL batch under the process-wide schema lock and
-    /// `BEGIN IMMEDIATE`. Supply the number of DDL statements in the batch
+    /// Queue runtime DDL on this handle and run it under `BEGIN IMMEDIATE`.
+    /// The engine arbitrates writes between independently opened handles.
+    /// Supply the number of DDL statements in the batch
     /// so maintenance can fold even a small log before its schema tail grows.
     ///
     /// The budget (capped at two seconds) includes queueing, retries and
@@ -2213,7 +2215,7 @@ impl LocalDb {
             }
             let deadline = tokio::time::Instant::now() + budget.min(MAX_SCHEMA_CHANGE_BUDGET);
             let _permit = within_schema_budget(Some(deadline), async {
-                Ok(SCHEMA_CHANGE_LOCK.lock().await)
+                Ok(self.schema_change_lock.lock().await)
             })
             .await?;
             let mut body = TxValue::new(f);
@@ -6397,6 +6399,71 @@ mod tests {
                 .unwrap(),
             12
         );
+    }
+
+    #[tokio::test]
+    async fn schema_change_queues_on_its_handle_without_blocking_another_file() {
+        let temp = tempdir().unwrap();
+        let a = LocalDb::open(temp.path().join("a.db")).await.unwrap();
+        let b = LocalDb::open(temp.path().join("b.db")).await.unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let held = a.schema_change(
+            NonZeroUsize::MIN,
+            |conn| {
+                let entered = entered.clone();
+                let release = release.clone();
+                Box::pin(async move {
+                    conn.execute("CREATE TABLE first (id INTEGER)", ()).await?;
+                    entered.notify_one();
+                    release.notified().await;
+                    Ok(())
+                })
+            },
+            MAX_SCHEMA_CHANGE_BUDGET,
+        );
+        let check = async {
+            entered.notified().await;
+            let same_handle = a.schema_change(
+                NonZeroUsize::MIN,
+                |conn| {
+                    Box::pin(async move {
+                        assert!(conn.prepare("SELECT id FROM first").await.is_ok());
+                        conn.execute("CREATE TABLE second (id INTEGER)", ()).await?;
+                        Ok(())
+                    })
+                },
+                MAX_SCHEMA_CHANGE_BUDGET,
+            );
+            tokio::pin!(same_handle);
+            assert!(futures_util::poll!(&mut same_handle).is_pending());
+            assert!(a.schema_change_lock.try_lock().is_err());
+
+            b.schema_change(
+                NonZeroUsize::MIN,
+                |conn| {
+                    Box::pin(async move {
+                        conn.execute("CREATE TABLE independent (id INTEGER)", ())
+                            .await?;
+                        Ok(())
+                    })
+                },
+                MAX_SCHEMA_CHANGE_BUDGET,
+            )
+            .await
+            .unwrap();
+
+            assert!(futures_util::poll!(&mut same_handle).is_pending());
+            release.notify_one();
+            same_handle.await.unwrap();
+        };
+        let (held, ()) = tokio::time::timeout(MAX_SCHEMA_CHANGE_BUDGET, async {
+            tokio::join!(held, check)
+        })
+        .await
+        .expect("schema changes should settle within the budget");
+        held.unwrap();
     }
 
     #[tokio::test]

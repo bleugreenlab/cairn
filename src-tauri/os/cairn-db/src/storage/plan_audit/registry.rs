@@ -153,6 +153,18 @@ const TOOL_ANALYTICS: &str = "upserts the invocation's hour bucket by its id and
 
 /// Every trigger the migrations create.
 pub const AUDITED_TRIGGERS: &[AuditedTrigger] = &[
+    trigger("_cairn_intent_touch", "thread_intent",
+        "stamps the changed row by its (thread_id,id) primary key"),
+    trigger("_cairn_intent_singleton", "thread_intent",
+        "probes the parent thread by its id primary key before protecting the singleton"),
+    trigger("_cairn_journal_resolve", "thread_journal",
+        "stamps the resolved row by its (thread_id,id) primary key"),
+    trigger("_cairn_headlines_cap", "thread_headlines",
+        "counts one thread's live range using _cairn_headlines_live (thread_id,until)"),
+    trigger("_cairn_headlines_ref_insert", "thread_headlines", ROW_CHECK),
+    trigger("_cairn_headlines_ref_update", "thread_headlines", ROW_CHECK),
+    trigger("_cairn_headlines_until_insert", "thread_headlines", ROW_CHECK),
+    trigger("_cairn_headlines_until_update", "thread_headlines", ROW_CHECK),
     trigger("check_result_cache_config_revision_insert", "check_result_cache", ROW_CHECK),
     trigger("check_result_cache_config_revision_update", "check_result_cache", ROW_CHECK),
     trigger("check_result_observations_config_revision_insert", "check_result_observations", ROW_CHECK),

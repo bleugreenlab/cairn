@@ -24,6 +24,7 @@ pub mod eras;
 pub mod headlines;
 pub mod intent_import;
 pub mod moves;
+pub mod namespace;
 pub mod record;
 pub mod reporting;
 pub mod search_rows;

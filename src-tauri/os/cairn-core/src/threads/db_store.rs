@@ -1292,7 +1292,7 @@ const CHECK_FAILED: &str = "CHECK constraint failed: ";
 /// the column, the rule and its allowed values when it is a starter table's
 /// rule, and as the table's own expression otherwise. `None` for any other
 /// failure. The write is one transaction, so nothing of it was applied.
-fn check_failure_fix(engine: &str, table: Option<&str>) -> Option<String> {
+pub(super) fn check_failure_fix(engine: &str, table: Option<&str>) -> Option<String> {
     let at = engine.find(CHECK_FAILED)?;
     let expression = engine[at + CHECK_FAILED.len()..].trim();
     let expression = expression.strip_suffix("(19)").unwrap_or(expression).trim();

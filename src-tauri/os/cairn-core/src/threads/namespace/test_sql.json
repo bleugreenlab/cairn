@@ -1,0 +1,562 @@
+[
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_grants.rs:37",
+    "sql": "\n    INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)\n      VALUES ('project-elsewhere', 'default', 'Elsewhere', 'elsewhere', '/tmp/elsewhere', 1, 1);\n    INSERT INTO issues(id, project_id, number, title, status, attention, created_at, updated_at)\n      VALUES ('i-1', 'project-grants', 1, 'Mission', 'active', 'none', 1, 1),\n             ('i-2', 'project-grants', 2, 'Done', 'closed', 'none', 1, 1),\n             ('i-x', 'project-elsewhere', 1, 'Foreign', 'active', 'none', 1, 1);\n    INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq)\n      VALUES ('exec-1', 'coordinator', 'i-1', 'project-grants', 'running', 1, 1);\n    INSERT INTO jobs(id, execution_id, issue_id, project_id, parent_job_id, node_name, status, uri_segment, created_at, updated_at)\n      VALUES ('job-builder', 'exec-1', 'i-1', 'project-grants', NULL, 'builder', 'running', 'builder', 1, 1),\n             ('job-reviewer', 'exec-1', 'i-1', 'project-grants', NULL, 'reviewer', 'running', 'reviewer', 1, 1),\n             ('job-task', 'exec-1', 'i-1', 'project-grants', 'job-builder', 'Explore', 'running', 'probe', 2, 2);\n    INSERT INTO runs(id, issue_id, project_id, job_id, status, created_at, updated_at)\n      VALUES ('run-builder', 'i-1', 'project-grants', 'job-builder', 'live', 1, 1),\n             ('run-reviewer', 'i-1', 'project-grants', 'job-reviewer', 'live', 1, 1),\n             ('run-task', NULL, 'project-grants', 'job-task', 'live', 2, 2);\n"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_grants.rs:79",
+    "sql": "CREATE TABLE coord_children(id INTEGER PRIMARY KEY, name TEXT, status TEXT, note TEXT);\n             CREATE TABLE coord_journal(id INTEGER PRIMARY KEY, name TEXT, note TEXT);\n             CREATE TABLE other(id INTEGER PRIMARY KEY, note TEXT)"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_grants.rs:163",
+    "sql": "SELECT 'AUDIT[' || COALESCE(group_concat(node || ' ' || action || ' ' || table_name || ' ' || COALESCE(row_key, '-') || ' ' || changed, '~'), '') || ']' AS a FROM (SELECT * FROM _cairn_grant_writes ORDER BY id)"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_grants.rs:344",
+    "sql": "INSERT INTO coord_children(name) VALUES ('sql')"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_grants.rs:345",
+    "sql": "CREATE TABLE sneaky(id INTEGER)"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_grants.rs:508",
+    "sql": "INSERT INTO jobs(id, execution_id, issue_id, project_id, node_name, status, uri_segment, created_at, updated_at)\n               VALUES ('job-rerun', 'exec-1', 'i-1', 'project-grants', 'rerun', 'running', 'rerun', 3, 3);\n             INSERT INTO runs(id, issue_id, project_id, job_id, status, created_at, updated_at)\n               VALUES ('run-rerun', 'i-1', 'project-grants', 'job-rerun', 'live', 3, 3);"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_grants.rs:533",
+    "sql": "DROP TABLE coord_journal"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_resources.rs:45",
+    "sql": "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes(body) VALUES (?); INSERT INTO notes(body) VALUES (?)"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_resources.rs:54",
+    "sql": "INSERT INTO notes(body) VALUES (?)"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_resources.rs:62",
+    "sql": "INSERT INTO notes(body) VALUES (?); INSERT INTO missing(body) VALUES (?)"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_resources.rs:71",
+    "sql": "SELECT body FROM notes ORDER BY id"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_resources.rs:92",
+    "sql": "CREATE TABLE posts(post INTEGER PRIMARY KEY, why TEXT); INSERT INTO posts(post, why) VALUES (206, 'start')"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_resources.rs:99",
+    "sql": "UPDATE posts SET why = ? WHERE post = ?"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_resources.rs:107",
+    "sql": "SELECT why FROM posts WHERE post = 206"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_resources.rs:121",
+    "sql": "SELECT why FROM posts WHERE post = 206"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_resources.rs:206",
+    "sql": "SELECT COUNT(*) FROM attention_pushes\n                     WHERE recipient = ?1 AND key LIKE 'condition:%'"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_resources.rs:230",
+    "sql": "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes(body) VALUES ('first');"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_resources.rs:247",
+    "sql": "SELECT id, body FROM notes"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_resources.rs:252",
+    "sql": "CREATE TABLE doomed(id INTEGER); INSERT INTO missing_table VALUES (1);"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_resources.rs:264",
+    "sql": "INSERT INTO notes(body) VALUES ('second')"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_resources.rs:276",
+    "sql": "BEGIN; INSERT INTO notes(body) VALUES ('forbidden'); COMMIT;"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_resources.rs:282",
+    "sql": "SELECT COUNT(*) AS count FROM notes"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_resources.rs:306",
+    "sql": "SELECT id FROM signals WHERE ready = 1"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_resources.rs:321",
+    "sql": "CREATE TABLE signals(id INTEGER PRIMARY KEY, ready INTEGER)"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_resources.rs:331",
+    "sql": "INSERT INTO signals(id, ready) VALUES (1, 1)"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_resources.rs:359",
+    "sql": "CREATE TABLE hits(id INTEGER PRIMARY KEY, ready INTEGER)"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_resources.rs:367",
+    "sql": "SELECT id FROM hits WHERE ready = 1"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_resources.rs:390",
+    "sql": "SELECT content FROM messages WHERE id IN (SELECT message_id FROM message_recipients WHERE recipient_run_id = ?1) AND sender_name = 'system'\n             ORDER BY created_at DESC LIMIT 1"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_resources.rs:431",
+    "sql": "CREATE TABLE ledger(id INTEGER PRIMARY KEY, note TEXT); INSERT INTO ledger(note) VALUES ('owned')"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_resources.rs:435",
+    "sql": "SELECT note FROM ledger"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_resources.rs:441",
+    "sql": "INSERT INTO ledger(note) VALUES ('intruder')"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_resources.rs:462",
+    "sql": "SELECT COUNT(*) AS count FROM ledger"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_rows.rs:117",
+    "sql": "CREATE TABLE commits(sha TEXT PRIMARY KEY, subject TEXT NOT NULL, release TEXT, landed_at INTEGER)"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_rows.rs:143",
+    "sql": "CREATE TABLE attempts(id INTEGER PRIMARY KEY, problem TEXT NOT NULL, created_at INTEGER)"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_rows.rs:208",
+    "sql": "CREATE TABLE briefs(id INTEGER PRIMARY KEY, current_intent TEXT, working TEXT, updated_at TEXT)"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_rows.rs:460",
+    "sql": "CREATE TABLE kv(k PRIMARY KEY, v, score)"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_rows.rs:495",
+    "sql": "CREATE TABLE attempts(id INTEGER PRIMARY KEY, problem TEXT)"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_rows.rs:519",
+    "sql": "CREATE TABLE attempts(id INTEGER PRIMARY KEY, problem TEXT); CREATE TABLE notes(body TEXT)"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_rows.rs:567",
+    "sql": "INSERT INTO attempts(problem) VALUES ('a'); DELETE FROM notes; SELECT 1"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_rows.rs:709",
+    "sql": "INSERT INTO journal(kind, body, refs) VALUES ('event', 'x', '[]')"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_rows.rs:726",
+    "sql": "INSERT INTO journal(kind, note, refs) VALUES ('event', 'x', 'a b')"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_rows.rs:735",
+    "sql": "INSERT INTO jornal(kind) VALUES ('event')"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_rows.rs:745",
+    "sql": "CREATE TABLE notes(id INTEGER PRIMARY KEY, meta TEXT CHECK (json_valid(meta) AND json_type(meta) = 'object'))"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_rows.rs:991",
+    "sql": "CREATE TABLE journal(id INTEGER PRIMARY KEY, body TEXT)"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_rows.rs:1073",
+    "sql": "CREATE TABLE journal(id INTEGER PRIMARY KEY, kind TEXT, body TEXT, refs TEXT, at INTEGER)"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_rows.rs:1219",
+    "sql": "INSERT INTO headline_read_cursors (reader, thread_id, seen_through_id, seen_at)\n             VALUES ('operator', ?1, ?2, 0)"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_rows.rs:1232",
+    "sql": "SELECT id FROM headlines WHERE until > strftime('%Y-%m-%dT%H:%M:%SZ','now') ORDER BY id"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_rows.rs:1296",
+    "sql": "SELECT until FROM headlines WHERE id = 1"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_rows.rs:1301",
+    "sql": "SELECT sql FROM sqlite_schema WHERE name = '_cairn_headlines_cap'"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_rows.rs:1341",
+    "sql": "INSERT INTO headlines(line, ref) VALUES ('x', 'cairn://p/thread-rows/1')"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_rows.rs:1362",
+    "sql": "SELECT until FROM headlines WHERE id = 4"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_rows.rs:1451",
+    "sql": "CREATE TABLE links(id INTEGER PRIMARY KEY, refs TEXT CHECK(json_valid(refs)))"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/thread_db_rows.rs:1564",
+    "sql": "INSERT INTO journal(kind,note,resolution) VALUES ('decision','Raw.','Outcome.')"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/from_core/project_services_thread_db.rs:127",
+    "sql": "CREATE TABLE attempts (id INTEGER PRIMARY KEY, passed INTEGER)"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/from_core/project_services_thread_db.rs:146",
+    "sql": "CREATE TABLE stolen (id INTEGER PRIMARY KEY)"
+  },
+  {
+    "source": "src-tauri/os/cairn-resources/tests/main/from_core/project_services_thread_db.rs:184",
+    "sql": "CREATE TABLE x (id INTEGER PRIMARY KEY)"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1350",
+    "sql": "ATTACH 'other.db' AS other"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1350",
+    "sql": "DETACH other"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1355",
+    "sql": "VACUUM INTO '/tmp/export.db'"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1358",
+    "sql": "PRAGMA journal_mode=delete"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1366",
+    "sql": "DROP TABLE _cairn_open_questions"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1367",
+    "sql": "DROP TABLE \"_cairn_open_questions\""
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1368",
+    "sql": "ALTER TABLE `_cairn_open_questions` ADD COLUMN extra TEXT"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1369",
+    "sql": "CREATE INDEX [_cairn_private] ON x(id)"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1375",
+    "sql": "INSERT INTO _cairn_open_questions(question) VALUES ('x')"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1376",
+    "sql": "UPDATE \"_cairn_open_questions\" SET question = 'x'"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1377",
+    "sql": "DELETE FROM [_cairn_open_questions]"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1386",
+    "sql": "DROP TABLE journal"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1387",
+    "sql": "DROP TABLE IF EXISTS \"intent\""
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1388",
+    "sql": "ALTER TABLE journal ADD COLUMN extra TEXT"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1389",
+    "sql": "ALTER TABLE notes RENAME TO journal"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1390",
+    "sql": "CREATE TABLE IF NOT EXISTS Intent(id INTEGER)"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1391",
+    "sql": "CREATE VIEW journal AS SELECT 1"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1392",
+    "sql": "CREATE INDEX mine ON journal(note)"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1393",
+    "sql": "CREATE TRIGGER mine AFTER INSERT ON main.intent BEGIN SELECT 1; END"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1394",
+    "sql": "DROP TABLE cairn_schema_migrations"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1395",
+    "sql": "DROP TRIGGER _cairn_journal_resolve"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1402",
+    "sql": "INSERT INTO journal(kind, note) VALUES ('event', 'x')"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1403",
+    "sql": "UPDATE intent SET working = 'x' WHERE id = 1"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1404",
+    "sql": "CREATE TABLE tasks(id INTEGER PRIMARY KEY, intent TEXT, journal TEXT)"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1405",
+    "sql": "CREATE TABLE journal_notes(id INTEGER)"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1406",
+    "sql": "CREATE TABLE digest AS SELECT note FROM journal"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1407",
+    "sql": "CREATE TRIGGER mine AFTER INSERT ON notes BEGIN INSERT INTO journal(kind, note) VALUES ('event', NEW.body); END"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1408",
+    "sql": "ALTER TABLE notes RENAME COLUMN body TO note"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1417",
+    "sql": "INSERT INTO _cairn_rulings(slug) VALUES ('x')"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1418",
+    "sql": "UPDATE \"_cairn_rulings\" SET slug = 'x'"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1419",
+    "sql": "DELETE FROM [_CAIRN_RULINGS]"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1420",
+    "sql": "DROP TABLE _cairn_rulings"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1429",
+    "sql": "INSERT INTO notes(body) VALUES ('_cairn_rulings')"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1434 (call at 1468)",
+    "sql": "INSERT INTO _cairn_rulings(slug,text,status,rationale,provenance)\n             VALUES ('kept-ruling','A ruling','accepted','Because','[\"cairn://p/cairn/1\"]')"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1434 (call at 1488)",
+    "sql": "INSERT INTO _cairn_rulings(slug,text,status,rationale,provenance)\n             VALUES ('imported-ruling','A ruling','accepted','Because','[\"cairn://p/cairn/1\"]')"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1443",
+    "sql": "SELECT version FROM cairn_schema_migrations ORDER BY version"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1514",
+    "sql": "INSERT INTO _cairn_arc_imports(id) VALUES (1)"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1537",
+    "sql": "INSERT INTO _cairn_arc_imports(id, rulings_copied) VALUES (1, 0)"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1554",
+    "sql": "SELECT updated_at FROM intent WHERE id = 1"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1560",
+    "sql": "UPDATE intent SET current_intent = 'Ship it' WHERE id = 1"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1567",
+    "sql": "DELETE FROM intent WHERE id = 1"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1573",
+    "sql": "INSERT INTO intent(id) VALUES (2)"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1578",
+    "sql": "INSERT INTO journal(kind, note) VALUES ('ruling', 'x')"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1583",
+    "sql": "INSERT INTO journal(kind, note, resolution) VALUES ('event', 'x', 'done')"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1590",
+    "sql": "INSERT INTO journal(kind, note, refs) VALUES ('event', 'x', 'a b')"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1596",
+    "sql": "INSERT INTO journal(kind, note) VALUES ('watch', 'Lease renewal')"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1602",
+    "sql": "UPDATE journal SET resolution = 'Renewed' WHERE kind = 'watch'"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1609",
+    "sql": "SELECT ts, refs, resolved_at FROM journal WHERE kind = 'watch'"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1630",
+    "sql": "INSERT INTO _cairn_open_questions(question, provenance, created_at)\n                 VALUES ('Who owns aliases?', '[\"cairn://p/cairn/1\"]', 1762387200);\n                 INSERT INTO _cairn_open_questions(question) VALUES ('Second?');"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1638",
+    "sql": "CREATE TABLE journal(id INTEGER PRIMARY KEY, at TEXT NOT NULL, entry TEXT NOT NULL);\n                 CREATE INDEX journal_at ON journal(at);\n                 CREATE TABLE journal_own(id INTEGER);"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1645",
+    "sql": "INSERT INTO journal(at, entry) VALUES ('11-05', 'mine')"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1653",
+    "sql": "SELECT ts, note, refs FROM journal WHERE kind = 'question' ORDER BY id"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1670",
+    "sql": "SELECT entry FROM journal_own_2"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1678",
+    "sql": "SELECT note FROM journal WHERE kind = 'event'"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1686",
+    "sql": "SELECT COUNT(*) FROM sqlite_schema WHERE name = '_cairn_open_questions'"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1700",
+    "sql": "SELECT COUNT(*) FROM journal"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1714",
+    "sql": "CREATE TABLE headlines(id INTEGER PRIMARY KEY, line TEXT, link TEXT, created_at TEXT, retired_at TEXT);\n                 CREATE TABLE headline_cursor(id INTEGER);"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1721",
+    "sql": "INSERT INTO headlines(line, link) VALUES ('Mine', 'cairn://p/cairn/1');\n                 INSERT INTO journal(kind, note) VALUES ('decision', 'Kept');"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1731",
+    "sql": "SELECT line FROM headlines_own"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1738",
+    "sql": "SELECT COUNT(*) FROM headlines"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1745",
+    "sql": "SELECT note FROM journal WHERE kind = 'event'"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1753",
+    "sql": "SELECT note FROM journal WHERE kind = 'decision'"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1765",
+    "sql": "SELECT COUNT(*) FROM journal WHERE kind = 'event'"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1782",
+    "sql": "INSERT INTO headlines(line, ref) VALUES (?1, ?2)"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1810",
+    "sql": "UPDATE headlines SET until = '2099-11-11 08:00:00' WHERE line = 'Line 2'"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1817",
+    "sql": "UPDATE headlines SET ref = 'cairn:~/db' WHERE line = 'Line 2'"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1827",
+    "sql": "UPDATE headlines SET until = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE line = 'Line 2'"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1837",
+    "sql": "SELECT COUNT(*) FROM headlines"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1860",
+    "sql": "CREATE TABLE xcairn_notes(id INTEGER); INSERT INTO xcairn_notes VALUES (1)"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1874",
+    "sql": "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1906",
+    "sql": "CREATE TABLE board(id INTEGER PRIMARY KEY, note TEXT)"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1916 (call at 1941)",
+    "sql": "INSERT INTO board VALUES (1, 'note')  RETURNING id"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1916 (call at 1942)",
+    "sql": "INSERT INTO board VALUES (2, 'note')  RETURNING id"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1916 (call at 1951)",
+    "sql": "INSERT INTO board VALUES (1, 'note') ON CONFLICT(id) DO UPDATE SET note = 'updated' RETURNING id"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1916 (call at 1978)",
+    "sql": "INSERT INTO board VALUES (3, 'note')  RETURNING id"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1916 (call at 1979)",
+    "sql": "INSERT INTO board VALUES (1, 'note')  RETURNING id"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1916 (call at 1997)",
+    "sql": "INSERT INTO board VALUES (4, 'note')  RETURNING id"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1916 (call at 2009)",
+    "sql": "INSERT INTO board VALUES (5, 'note')  RETURNING id"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1961",
+    "sql": "SELECT grant_id, issue, node, run_id, table_name, action, row_key, changed FROM _cairn_grant_writes ORDER BY id"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1986",
+    "sql": "SELECT COUNT(*) FROM board"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:1992",
+    "sql": "SELECT COUNT(*) FROM _cairn_grant_writes"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:2001",
+    "sql": "SELECT COUNT(*) FROM _cairn_grant_writes"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:2007",
+    "sql": "CREATE TRIGGER reject_audit BEFORE INSERT ON _cairn_grant_writes BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END"
+  },
+  {
+    "source": "src-tauri/os/cairn-core/src/threads/db_store.rs:2014",
+    "sql": "SELECT COUNT(*) FROM board WHERE id = 5"
+  }
+]

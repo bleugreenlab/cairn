@@ -1,0 +1,30 @@
+[
+  {
+    "source": "thread-db skill SQL block 1",
+    "sql": "SELECT CASE\n    WHEN EXISTS (SELECT 1 FROM thread_moves WHERE thread_id = ?1 AND at <= unixepoch(?2))\n      THEN (SELECT to_parent_id FROM thread_moves WHERE thread_id = ?1 AND at <= unixepoch(?2)\n             ORDER BY at DESC, rowid DESC LIMIT 1)\n    WHEN EXISTS (SELECT 1 FROM thread_moves WHERE thread_id = ?1)\n      THEN (SELECT from_parent_id FROM thread_moves WHERE thread_id = ?1\n             ORDER BY at, rowid LIMIT 1)\n    ELSE (SELECT parent_thread_id FROM threads WHERE id = ?1)\n  END"
+  },
+  {
+    "source": "thread-db skill SQL block 2",
+    "sql": "INSERT INTO journal(ts, kind, note, refs)\nSELECT ts,\n       CASE kind WHEN 'ruling' THEN 'decision' ELSE kind END,\n       note,\n       CASE WHEN refs IS NULL OR trim(refs) = '' THEN '[]'\n            ELSE '[\"' || replace(trim(refs), ' ', '\",\"') || '\"]' END\nFROM notes ORDER BY id;"
+  },
+  {
+    "source": "thread-db skill SQL block 3",
+    "sql": "INSERT INTO headlines(ts, line, ref, until)\nSELECT ts, line, ref, until FROM (\n  SELECT strftime('%Y-%m-%dT%H:%M:%SZ', created_at) AS ts, line, link AS ref,\n         strftime('%Y-%m-%dT%H:%M:%SZ','now','+3 days') AS until, id\n  FROM headlines_own WHERE retired_at IS NULL ORDER BY id DESC LIMIT 10\n) ORDER BY id;"
+  },
+  {
+    "source": "thread-db skill inline SQL",
+    "sql": "SELECT * FROM _cairn_grant_writes ORDER BY id DESC"
+  },
+  {
+    "source": "thread-db skill inline SQL",
+    "sql": "SELECT tool_name, count(*) FROM tool_invocations WHERE ts > unixepoch('now','-14 days') GROUP BY tool_name"
+  },
+  {
+    "source": "thread-db skill inline SQL",
+    "sql": "SELECT * FROM journal WHERE resolved_at IS NULL AND kind IN ('watch','question','queue') ORDER BY id DESC"
+  },
+  {
+    "source": "thread-db skill inline SQL",
+    "sql": "SELECT * FROM headlines WHERE until > strftime('%Y-%m-%dT%H:%M:%SZ','now') ORDER BY id DESC"
+  }
+]

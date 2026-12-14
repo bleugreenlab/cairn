@@ -14,6 +14,8 @@
 //! address an agent can read, resource kinds and sources outside the
 //! database alike.
 
+use crate::storage::retention::is_thread_namespace;
+
 /// Why a table is never indexed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
@@ -52,6 +54,7 @@ pub struct CatalogGroup {
     pub class: &'static str,
     pub coverage: Coverage,
     pub tables: &'static [&'static str],
+    pub table_family: Option<fn(&str) -> bool>,
 }
 
 const fn indexed(
@@ -63,6 +66,7 @@ const fn indexed(
         class,
         coverage: Coverage::Indexed { kind },
         tables,
+        table_family: None,
     }
 }
 
@@ -75,6 +79,7 @@ const fn later(
         class,
         coverage: Coverage::Later { why },
         tables,
+        table_family: None,
     }
 }
 
@@ -87,6 +92,7 @@ const fn never(
         class,
         coverage: Coverage::Never(reason),
         tables,
+        table_family: None,
     }
 }
 
@@ -112,6 +118,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             parent: "events",
         },
         tables: &["operator_deliveries"],
+        table_family: None,
     },
     indexed("Messages", "message", &["messages"]),
     CatalogGroup {
@@ -121,6 +128,21 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             parent: "messages",
         },
         tables: &["message_recipients"],
+        table_family: None,
+    },
+    CatalogGroup {
+        table_family: Some(is_thread_namespace),
+        ..never(
+            "Thread records in the application database",
+            Reason::Derived,
+            &[
+                "thread_grant_writes",
+                "thread_headlines",
+                "thread_intent",
+                "thread_journal",
+                "thread_objects",
+            ],
+        )
     },
     // Later: each is a named follow-up of cairn/8484.
     later(
@@ -656,6 +678,13 @@ mod tests {
                 *seen.entry(table).or_default() += 1;
             }
         }
+        for table in tables {
+            for family in catalog.iter().filter_map(|group| group.table_family) {
+                if family(table) {
+                    *seen.entry(table).or_default() += 1;
+                }
+            }
+        }
         CatalogAudit {
             unclassified: tables
                 .iter()
@@ -697,6 +726,11 @@ mod tests {
     #[tokio::test]
     async fn an_unclassified_table_fails_the_audit() {
         let db = crate::storage::migrated_test_db("search-catalog-injected.db").await;
+        db.execute_script(include_str!(
+            "../../../cairn-db/src/storage/reclaim/thread_namespace_fixture.sql"
+        ))
+        .await
+        .unwrap();
         db.execute_script("CREATE TABLE injected_unclassified (id INTEGER PRIMARY KEY)")
             .await
             .unwrap();
@@ -706,8 +740,11 @@ mod tests {
             Reason::Bookkeeping,
             &["injected_stale"],
         ));
-        let audit = audit(&catalog, &tables(&db).await);
+        let tables = tables(&db).await;
+        assert!(tables.contains("thread_obj_1"));
+        let audit = audit(&catalog, &tables);
         assert_eq!(audit.unclassified, ["injected_unclassified"]);
+        assert!(audit.duplicated.is_empty());
         assert_eq!(audit.stale, ["injected_stale"]);
     }
 

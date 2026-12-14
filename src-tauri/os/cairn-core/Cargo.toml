@@ -136,6 +136,9 @@ cairn-cell = { path = "../cairn-cell" }
 # crypto-provider install through `storage::install_crypto_provider`), so it no
 # longer names either crate in this manifest.
 cairn-db = { path = "../cairn-db" }
+# The namespace parser must match the dialect executed by cairn-db.
+turso_ast = { git = "https://github.com/bleugreen/turso", rev = "40154056c571220cb1463c6f843f337bbcd2f4f3" }
+turso_parser = { git = "https://github.com/bleugreen/turso", rev = "40154056c571220cb1463c6f843f337bbcd2f4f3" }
 
 # Optional: test utilities (mocking)
 mockall = { version = "0.13", optional = true }

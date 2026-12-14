@@ -1246,6 +1246,8 @@ dependencies = [
  "tokio-tungstenite 0.26.2",
  "toml",
  "tracing",
+ "turso_ast",
+ "turso_parser",
  "unigram",
  "url",
  "uuid",
@@ -9616,7 +9618,7 @@ dependencies = [
 [[package]]
 name = "turso"
 version = "0.9.0-pre.9"
-source = "git+https://github.com/bleugreen/turso?rev=57a84cb22132f1868dd5e0a4199249a000f2b2af#57a84cb22132f1868dd5e0a4199249a000f2b2af"
+source = "git+https://github.com/bleugreen/turso?rev=40154056c571220cb1463c6f843f337bbcd2f4f3#40154056c571220cb1463c6f843f337bbcd2f4f3"
 dependencies = [
  "thiserror 2.0.18",
  "tracing",
@@ -9628,7 +9630,7 @@ dependencies = [
 [[package]]
 name = "turso_ast"
 version = "0.9.0-pre.9"
-source = "git+https://github.com/bleugreen/turso?rev=57a84cb22132f1868dd5e0a4199249a000f2b2af#57a84cb22132f1868dd5e0a4199249a000f2b2af"
+source = "git+https://github.com/bleugreen/turso?rev=40154056c571220cb1463c6f843f337bbcd2f4f3#40154056c571220cb1463c6f843f337bbcd2f4f3"
 dependencies = [
  "bitflags 2.13.2",
  "miette",
@@ -9641,7 +9643,7 @@ dependencies = [
 [[package]]
 name = "turso_core"
 version = "0.9.0-pre.9"
-source = "git+https://github.com/bleugreen/turso?rev=57a84cb22132f1868dd5e0a4199249a000f2b2af#57a84cb22132f1868dd5e0a4199249a000f2b2af"
+source = "git+https://github.com/bleugreen/turso?rev=40154056c571220cb1463c6f843f337bbcd2f4f3#40154056c571220cb1463c6f843f337bbcd2f4f3"
 dependencies = [
  "aegis",
  "aes",
@@ -9711,7 +9713,7 @@ dependencies = [
 [[package]]
 name = "turso_ext"
 version = "0.9.0-pre.9"
-source = "git+https://github.com/bleugreen/turso?rev=57a84cb22132f1868dd5e0a4199249a000f2b2af#57a84cb22132f1868dd5e0a4199249a000f2b2af"
+source = "git+https://github.com/bleugreen/turso?rev=40154056c571220cb1463c6f843f337bbcd2f4f3#40154056c571220cb1463c6f843f337bbcd2f4f3"
 dependencies = [
  "chrono",
  "getrandom 0.4.3",
@@ -9721,7 +9723,7 @@ dependencies = [
 [[package]]
 name = "turso_macros"
 version = "0.9.0-pre.9"
-source = "git+https://github.com/bleugreen/turso?rev=57a84cb22132f1868dd5e0a4199249a000f2b2af#57a84cb22132f1868dd5e0a4199249a000f2b2af"
+source = "git+https://github.com/bleugreen/turso?rev=40154056c571220cb1463c6f843f337bbcd2f4f3#40154056c571220cb1463c6f843f337bbcd2f4f3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -9731,7 +9733,7 @@ dependencies = [
 [[package]]
 name = "turso_parser"
 version = "0.9.0-pre.9"
-source = "git+https://github.com/bleugreen/turso?rev=57a84cb22132f1868dd5e0a4199249a000f2b2af#57a84cb22132f1868dd5e0a4199249a000f2b2af"
+source = "git+https://github.com/bleugreen/turso?rev=40154056c571220cb1463c6f843f337bbcd2f4f3#40154056c571220cb1463c6f843f337bbcd2f4f3"
 dependencies = [
  "memchr",
  "turso_ast",
@@ -9741,7 +9743,7 @@ dependencies = [
 [[package]]
 name = "turso_sdk_kit"
 version = "0.9.0-pre.9"
-source = "git+https://github.com/bleugreen/turso?rev=57a84cb22132f1868dd5e0a4199249a000f2b2af#57a84cb22132f1868dd5e0a4199249a000f2b2af"
+source = "git+https://github.com/bleugreen/turso?rev=40154056c571220cb1463c6f843f337bbcd2f4f3#40154056c571220cb1463c6f843f337bbcd2f4f3"
 dependencies = [
  "bindgen",
  "env_logger",
@@ -9759,7 +9761,7 @@ dependencies = [
 [[package]]
 name = "turso_sdk_kit_macros"
 version = "0.9.0-pre.9"
-source = "git+https://github.com/bleugreen/turso?rev=57a84cb22132f1868dd5e0a4199249a000f2b2af#57a84cb22132f1868dd5e0a4199249a000f2b2af"
+source = "git+https://github.com/bleugreen/turso?rev=40154056c571220cb1463c6f843f337bbcd2f4f3#40154056c571220cb1463c6f843f337bbcd2f4f3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -9769,7 +9771,7 @@ dependencies = [
 [[package]]
 name = "turso_sqlite"
 version = "0.9.0-pre.9"
-source = "git+https://github.com/bleugreen/turso?rev=57a84cb22132f1868dd5e0a4199249a000f2b2af#57a84cb22132f1868dd5e0a4199249a000f2b2af"
+source = "git+https://github.com/bleugreen/turso?rev=40154056c571220cb1463c6f843f337bbcd2f4f3#40154056c571220cb1463c6f843f337bbcd2f4f3"
 dependencies = [
  "turso_core",
  "turso_parser",

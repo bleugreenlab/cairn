@@ -214,6 +214,7 @@ address given.
 | Questions to the operator and answers | `.../NODE/questions/SEG` | Later: a `question` kind (about 2.4k rows). |
 | Thread eras and compaction overviews | `.../NODE/eras/SEQ` | Later: an `era` kind (about 3k rows). |
 | Threads | `cairn://p/P/THREAD`, `cairn://p/P/threads` | Later: a `thread` kind for name and jurisdiction, the text that finds an owner. |
+| Thread records in the application database | `cairn://db?sql=` | Never indexed separately. The file-backed thread databases are the source for thread-row search. The shared starter tables, object registry and `thread_obj_` runtime table family belong to the application database's coverage catalog. |
 | Operator run requests | `cairn://requests/ID` | Later: the report is JSON and needs a rendering. |
 | Permission asks and decisions | `.../NODE/permissions/SEG` | Later, with chat tool inputs: both are tool-input JSON. |
 | Check observations and failures | `cairn://p/P/check-observations/N` | Later: one row per test per run, so it needs deduplication by failure signature first. |

@@ -17,14 +17,15 @@
 //! over a seed mints a fresh one on first boot; anything it records is
 //! distinguishable from the live installation's history.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::storage::reclaim::{copy_selected, CopyProgress, ReclaimLimits};
-use crate::storage::retention::table_names;
-use crate::storage::LocalDb;
+use crate::storage::retention::{is_thread_namespace, table_names};
+use crate::storage::{LocalDb, RowExt};
 
 /// The seed's database file, inside its directory.
 pub const SEED_DB: &str = "cairn.db";
@@ -149,6 +150,11 @@ const COPY: &[&str] = &[
     "thread_eras",
     "thread_moves",
     "thread_read_positions",
+    "thread_grant_writes",
+    "thread_headlines",
+    "thread_intent",
+    "thread_journal",
+    "thread_objects",
     "threads",
     "todos",
     "token_rollup",
@@ -539,14 +545,18 @@ pub async fn build_seed(
             out.display()
         )));
     }
-    let unclassified = unclassified_tables(source).await?;
-    if !unclassified.is_empty() {
-        return Err(SeedError::Unclassified(unclassified));
-    }
+    let registered = classify_source(source).await?;
     let staging = staging_dir(out)?;
     std::fs::create_dir_all(&staging)
         .map_err(|error| SeedError::Refused(format!("creating {}: {error}", staging.display())))?;
-    let built = copy_into_staging(source, &staging, &progress_path(out), provenance).await;
+    let built = copy_into_staging(
+        source,
+        &staging,
+        &progress_path(out),
+        provenance,
+        &registered,
+    )
+    .await;
     let published = built.and_then(|manifest| {
         std::fs::rename(&staging, out).map_err(|error| {
             SeedError::Refused(format!("publishing {}: {error}", out.display()))
@@ -559,17 +569,42 @@ pub async fn build_seed(
     published
 }
 
-async fn unclassified_tables(source: &Path) -> Result<Vec<String>, SeedError> {
+async fn classify_source(source: &Path) -> Result<BTreeSet<String>, SeedError> {
     let db = LocalDb::open(source)
         .await
         .map_err(|error| SeedError::Refused(format!("opening {}: {error}", source.display())))?;
     let mut tables = table_names(&db)
         .await
         .map_err(|error| SeedError::Refused(format!("listing tables: {error}")))?;
-    drop(db);
-    tables.retain(|table| seed_class(table).is_none());
-    tables.sort();
-    Ok(tables)
+    let mut registered = BTreeSet::new();
+    if tables.iter().any(|table| table == "thread_objects") {
+        registered = db
+            .query_all(
+                "SELECT 'thread_obj_' || n FROM thread_objects WHERE kind = 'table'",
+                (),
+                |row| row.text(0),
+            )
+            .await
+            .map_err(|error| {
+                SeedError::Refused(format!("listing registered thread tables: {error}"))
+            })?
+            .into_iter()
+            .collect();
+    }
+    tables.retain(|table| preview_seed_class(table, &registered).is_none());
+    if !tables.is_empty() {
+        tables.sort();
+        return Err(SeedError::Unclassified(tables));
+    }
+    Ok(registered)
+}
+
+fn preview_seed_class(table: &str, registered: &BTreeSet<String>) -> Option<SeedClass> {
+    if is_thread_namespace(table) && registered.contains(table) {
+        Some(SeedClass::Copy)
+    } else {
+        seed_class(table)
+    }
 }
 
 fn staging_dir(out: &Path) -> Result<PathBuf, SeedError> {
@@ -630,8 +665,9 @@ async fn copy_into_staging(
     staging: &Path,
     progress: &Path,
     provenance: &SeedProvenance,
+    registered: &BTreeSet<String>,
 ) -> Result<SeedManifest, SeedError> {
-    let carries = |table: &str| seed_class(table) == Some(SeedClass::Copy);
+    let carries = |table: &str| preview_seed_class(table, registered) == Some(SeedClass::Copy);
     let load_start = crate::pressure::platform::host_load_average();
     let mut writer = ProgressWriter {
         path: progress.to_path_buf(),
@@ -775,6 +811,13 @@ mod tests {
     async fn a_seed_carries_content_and_no_credential_rows() {
         let dir = tempfile::tempdir().unwrap();
         let source = migrated_source(dir.path()).await;
+        let db = LocalDb::open(&source).await.unwrap();
+        db.execute_batch(include_str!(
+            "../../../cairn-db/src/storage/reclaim/thread_namespace_fixture.sql"
+        ))
+        .await
+        .unwrap();
+        drop(db);
         let out = dir.path().join("seed");
         let provenance = SeedProvenance {
             build_id: Some("build-a".into()),
@@ -796,6 +839,48 @@ mod tests {
 
         let seed = LocalDb::open(out.join(SEED_DB)).await.unwrap();
         assert_eq!(count(&seed, "vibe_axes").await, 1);
+        let journal = seed
+            .query_one(
+                "SELECT r.db_root, j.note FROM thread_journal j
+                 JOIN thread_db_roots r ON r.thread_id = j.thread_id WHERE j.id = 1",
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            journal,
+            (
+                "cairn://p/live_ns/live-namespace/db".into(),
+                "shared journal record".into(),
+            )
+        );
+        assert_eq!(count(&seed, "thread_objects").await, 4);
+        assert!(manifest.tables.contains(&("thread_obj_1".into(), 1)));
+        let original = seed
+            .query_one("SELECT body FROM thread_obj_3 WHERE id = 7", (), |row| {
+                row.text(0)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            original, "original",
+            "copying rows must not fire the trigger"
+        );
+        let duplicate = seed
+            .execute("INSERT INTO thread_obj_1 VALUES (8, 'original')", ())
+            .await;
+        assert!(duplicate.is_err(), "the unique index must survive seeding");
+        seed.execute("INSERT INTO thread_obj_1 VALUES (8, 'new')", ())
+            .await
+            .unwrap();
+        let inserted = seed
+            .query_one("SELECT body FROM thread_obj_3 WHERE id = 8", (), |row| {
+                row.text(0)
+            })
+            .await
+            .unwrap();
+        assert_eq!(inserted, "new!");
         // The table exists, so the runner's device identity is minted fresh
         // in it at first boot rather than carried from the live install.
         assert_eq!(count(&seed, "anon_device").await, 0);
@@ -811,16 +896,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let source = migrated_source(dir.path()).await;
         let db = LocalDb::open(&source).await.unwrap();
-        db.execute("CREATE TABLE operator_tokens (token TEXT)", ())
-            .await
-            .unwrap();
+        db.execute_batch(
+            "CREATE TABLE operator_tokens (token TEXT);
+             CREATE TABLE thread_obj_99 (secret TEXT);",
+        )
+        .await
+        .unwrap();
         drop(db);
         let out = dir.path().join("seed");
         let error = build_seed(&source, &out, &SeedProvenance::default())
             .await
             .unwrap_err();
         assert!(
-            matches!(&error, SeedError::Unclassified(tables) if tables == &["operator_tokens".to_string()]),
+            matches!(&error, SeedError::Unclassified(tables) if tables == &["operator_tokens", "thread_obj_99"]),
             "{error}"
         );
         assert!(!out.exists());

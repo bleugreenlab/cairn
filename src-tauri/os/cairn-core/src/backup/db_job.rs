@@ -441,7 +441,13 @@ fn expected(manifest: &DbManifest) -> Expected {
 
 /// The tables a restore report counts, where they exist.
 const COUNTED_TABLES: &[&str] = &[
-    "projects", "issues", "jobs", "threads", "messages", "events",
+    "projects",
+    "issues",
+    "jobs",
+    "threads",
+    "thread_journal",
+    "messages",
+    "events",
 ];
 
 /// Open a restored set and check it: the engine's integrity check, that this

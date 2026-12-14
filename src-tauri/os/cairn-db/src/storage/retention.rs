@@ -229,6 +229,11 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("cut_resume_ledger", "turns"),
     owned("cut_resume_pack_backfill", "turns"),
     keep("threads", SKELETON),
+    owned("thread_intent", "threads"),
+    owned("thread_journal", "threads"),
+    owned("thread_headlines", "threads"),
+    owned("thread_grant_writes", "threads"),
+    owned("thread_objects", "threads"),
     keep("camps", SKELETON),
     keep("merge_requests", SKELETON),
     // About 0.15 GB once snapshots name their skills' prompts by sha256
@@ -959,10 +964,24 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
 
 /// The rule for `table`, if it has one.
 pub fn retention_for(table: &str) -> Option<&'static TableRetention> {
-    TABLE_RETENTION.iter().find(|entry| entry.table == table)
+    TABLE_RETENTION
+        .iter()
+        .find(|entry| entry.table == table)
+        .or_else(|| is_thread_namespace(table).then_some(&THREAD_NAMESPACE_RETENTION))
 }
 
+/// Whether a schema name belongs to the runtime thread family. This matches
+/// the family even for unregistered names; only the registry proves ownership.
+pub fn is_thread_namespace(name: &str) -> bool {
+    name.strip_prefix("thread_obj_")
+        .and_then(|suffix| suffix.as_bytes().first())
+        .is_some_and(u8::is_ascii_digit)
+}
+
+static THREAD_NAMESPACE_RETENTION: TableRetention = owned("thread_obj_<n>", "threads");
+
 /// Every table `db` holds, as `sqlite_master` lists it, less the engine's own.
+/// Runtime tables stay in the inventory; callers classify them by family.
 pub async fn table_names(db: &LocalDb) -> DbResult<Vec<String>> {
     db.query_all(
         "SELECT name FROM sqlite_master WHERE type = 'table' \
@@ -999,7 +1018,7 @@ pub fn audit(tables: &BTreeSet<String>) -> RetentionAudit {
     }
     audit.unruled = tables
         .iter()
-        .filter(|table| !seen.contains(table.as_str()))
+        .filter(|table| !seen.contains(table.as_str()) && !is_thread_namespace(table))
         .cloned()
         .collect();
     audit

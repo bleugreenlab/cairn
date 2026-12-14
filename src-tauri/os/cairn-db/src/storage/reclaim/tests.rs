@@ -421,7 +421,29 @@ async fn a_trigger_listed_twice_reclaims_and_verifies_naming_the_duplicate() {
 
 #[tokio::test]
 async fn an_unruled_table_is_named_without_failing_the_copy() {
+    use crate::storage::retention::{retention_for, Retention};
+
     let (temp, source) = seeded_source().await;
+    let db = LocalDb::open_unsynced_for_test(&source).await.unwrap();
+    db.execute_batch(include_str!("thread_namespace_fixture.sql"))
+        .await
+        .unwrap();
+    db.execute_batch(
+        "INSERT INTO thread_objects(n,thread_id,kind,name) VALUES (5,'live_t','table','Shadow');
+         CREATE TABLE thread_obj_5 (rowid TEXT, body TEXT);
+         INSERT INTO thread_obj_5(_rowid_,rowid,body) VALUES
+           (11,'same','first'),(29,'same','second');",
+    )
+    .await
+    .unwrap();
+    let audit = audit_tables(&db).await.unwrap();
+    assert!(audit.unruled.iter().any(|table| table == "reclaim_child"));
+    assert!(!audit.unruled.iter().any(|table| table == "thread_obj_1"));
+    assert_eq!(
+        retention_for("thread_obj_1").map(|entry| entry.rule),
+        Some(Retention::Owned { parent: "threads" })
+    );
+    drop(db);
     let dest = temp.path().join("copy.db");
     let report = copy_with_reader(&source, &dest, small_pages(), &unbounded, |_| {})
         .await
@@ -437,6 +459,25 @@ async fn an_unruled_table_is_named_without_failing_the_copy() {
         "{:?}",
         verification.unruled_tables
     );
+    assert!(!verification
+        .unruled_tables
+        .iter()
+        .any(|table| table == "thread_obj_1"));
+    let runtime = verification
+        .tables
+        .iter()
+        .find(|table| table.table == "thread_obj_1")
+        .unwrap();
+    assert_eq!(runtime.dest_rows, 1);
+    assert!(runtime.matches());
+    let shadow = verification
+        .tables
+        .iter()
+        .find(|table| table.table == "thread_obj_5")
+        .unwrap();
+    assert_eq!(shadow.dest_rows, 2);
+    assert_eq!(shadow.dest_max_rowid, Some(29));
+    assert!(shadow.matches());
 }
 
 #[tokio::test]

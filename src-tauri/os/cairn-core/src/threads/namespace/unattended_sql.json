@@ -1,0 +1,258 @@
+[
+  {
+    "source": "anonymous unattended-source corpus 1",
+    "sql": "WITH r AS (SELECT alias, ts, rss_mb, rss_mb - LAG(rss_mb) OVER (PARTITION BY alias ORDER BY ts) AS d FROM rss_log), latest AS (SELECT alias, max(ts) AS ts FROM rss_log GROUP BY alias), last3 AS (SELECT alias, d, ROW_NUMBER() OVER (PARTITION BY alias ORDER BY ts DESC) AS n FROM r) SELECT r.alias, r.ts, r.rss_mb FROM r JOIN latest l ON l.alias = r.alias AND l.ts = r.ts WHERE r.ts >= strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 hours') AND (r.rss_mb > 1600 OR (SELECT count(*) FROM last3 x WHERE x.alias = r.alias AND x.n <= 3 AND x.d > 80) = 3)"
+  },
+  {
+    "source": "anonymous unattended-source corpus 2",
+    "sql": "SELECT 1 FROM board_refresh WHERE refreshed_at > 1793420000000"
+  },
+  {
+    "source": "anonymous unattended-source corpus 3",
+    "sql": "SELECT day, total_outage_s, total_logouts, damaged FROM (SELECT substr(ts,1,10) AS day, SUM(outage_s) AS total_outage_s, SUM(logouts) AS total_logouts, SUM(CASE WHEN damage <> 'none' THEN 1 ELSE 0 END) AS damaged FROM flip_episodes GROUP BY substr(ts,1,10)) WHERE total_outage_s > 900 OR damaged > 0"
+  },
+  {
+    "source": "anonymous unattended-source corpus 4",
+    "sql": "SELECT id, kind, title FROM events WHERE triage='new'"
+  },
+  {
+    "source": "anonymous unattended-source corpus 5",
+    "sql": "SELECT id FROM asks WHERE status = 'answered' AND handled_at IS NULL"
+  },
+  {
+    "source": "anonymous unattended-source corpus 6",
+    "sql": "SELECT tool, upstream FROM pin_observations WHERE handled=0"
+  },
+  {
+    "source": "anonymous unattended-source corpus 7",
+    "sql": "SELECT id, title FROM bug_reports WHERE notified=0"
+  },
+  {
+    "source": "anonymous unattended-source corpus 8",
+    "sql": "SELECT sha, subject, pr, issue, landed_at FROM commits WHERE release = '1.2.3' ORDER BY landed_at DESC"
+  },
+  {
+    "source": "anonymous unattended-source corpus 9",
+    "sql": "SELECT sha, subject, pr, issue, landed_at FROM commits WHERE release IS NULL ORDER BY landed_at DESC"
+  },
+  {
+    "source": "anonymous unattended-source corpus 10",
+    "sql": "SELECT k FROM run_metrics"
+  },
+  {
+    "source": "anonymous unattended-source corpus 11",
+    "sql": "SELECT * FROM run_events ORDER BY at DESC LIMIT 15"
+  },
+  {
+    "source": "anonymous unattended-source corpus 12",
+    "sql": "SELECT * FROM run_gates ORDER BY ord"
+  },
+  {
+    "source": "anonymous unattended-source corpus 13",
+    "sql": "SELECT * FROM run_metrics ORDER BY ord"
+  },
+  {
+    "source": "anonymous unattended-source corpus 14",
+    "sql": "INSERT OR REPLACE INTO roster_live(alias,state,goal,commit_sha,ledger_ticks,ledger_hours,base_xp_to_go,skills_left,total_level,deaths,online,note,updated_at,checked_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+  },
+  {
+    "source": "anonymous unattended-source corpus 15",
+    "sql": "SELECT COALESCE(MAX(id),0) AS cursor FROM bug_reports"
+  },
+  {
+    "source": "anonymous unattended-source corpus 16",
+    "sql": "INSERT INTO bug_reports(id,status,created_at,title,category,agent_type,tool_name,cairn_version,os,description,first_seen_at,last_seen_at,notified) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,last_seen_at=excluded.last_seen_at"
+  },
+  {
+    "source": "anonymous unattended-source corpus 17",
+    "sql": "INSERT OR IGNORE INTO pin_observations(tool, upstream, published) VALUES(?,?,?)"
+  },
+  {
+    "source": "anonymous unattended-source corpus 18",
+    "sql": "SELECT id, shape_like, status, live_since FROM refusal_loop ORDER BY id"
+  },
+  {
+    "source": "anonymous unattended-source corpus 19",
+    "sql": "UPDATE refusal_loop SET last_reading = ?, last_read_at = ? WHERE id = ?"
+  },
+  {
+    "source": "anonymous unattended-source corpus 20",
+    "sql": "INSERT INTO refusal_readings (loop_id, at, n, window_start) VALUES (?, ?, ?, ?)"
+  },
+  {
+    "source": "anonymous unattended-source corpus 21",
+    "sql": "INSERT INTO refusal_loop (shape_like, what, baseline_14d, baseline_at, status, note, last_reading, last_read_at) VALUES (?, ?, ?, ?, 'unread', ?, ?, ?)"
+  },
+  {
+    "source": "anonymous unattended-source corpus 22",
+    "sql": "SELECT * FROM sources WHERE access='plain' AND active=1 ORDER BY id"
+  },
+  {
+    "source": "anonymous unattended-source corpus 23",
+    "sql": "SELECT name FROM people"
+  },
+  {
+    "source": "anonymous unattended-source corpus 24",
+    "sql": "UPDATE sources SET last_checked=? WHERE id=?"
+  },
+  {
+    "source": "anonymous unattended-source corpus 25",
+    "sql": "INSERT INTO events(source_id,person_id,org_id,kind,title,url) VALUES(?,?,?,?,?,?)"
+  },
+  {
+    "source": "anonymous unattended-source corpus 26",
+    "sql": "UPDATE sources SET last_state=?, last_checked=? WHERE id=?"
+  },
+  {
+    "source": "anonymous unattended-source corpus 27",
+    "sql": "SELECT * FROM sources WHERE kind='x-notifications' AND active=1"
+  },
+  {
+    "source": "anonymous unattended-source corpus 28",
+    "sql": "INSERT INTO events(source_id,kind,title,url,summary,person_id) VALUES(?,?,?,?,?,COALESCE((SELECT person_id FROM contact_points WHERE kind='x' AND lower(value)=lower(?) LIMIT 1),(SELECT id FROM people WHERE lower(name)=lower(?) LIMIT 1)))"
+  },
+  {
+    "source": "anonymous unattended-source corpus 29",
+    "sql": "SELECT * FROM sources WHERE kind='x-list' AND active=1"
+  },
+  {
+    "source": "anonymous unattended-source corpus 30",
+    "sql": "INSERT INTO events(source_id,kind,title,url,summary,person_id) VALUES(?,?,?,?,?,(SELECT person_id FROM contact_points WHERE kind='x' AND lower(value)=lower(?) LIMIT 1))"
+  },
+  {
+    "source": "anonymous unattended-source corpus 31",
+    "sql": "UPDATE sources SET last_state=?, last_checked=datetime('now') WHERE id=?"
+  },
+  {
+    "source": "anonymous unattended-source corpus 32",
+    "sql": "SELECT type, name, tbl_name, length(sql) AS sql_len FROM sqlite_schema ORDER BY type, name"
+  },
+  {
+    "source": "anonymous unattended-source corpus 33",
+    "sql": "SELECT id, substr(note,1,700) FROM journal WHERE note LIKE '%sample%' ORDER BY id DESC LIMIT 4"
+  },
+  {
+    "source": "anonymous unattended-source corpus 34",
+    "sql": "SELECT * FROM rss_log ORDER BY rowid DESC LIMIT 8"
+  },
+  {
+    "source": "anonymous unattended-source corpus 35",
+    "sql": "SELECT id, substr(note,1,500) FROM journal WHERE note LIKE '%sample%' OR note LIKE '%stage%src-%' ORDER BY id DESC LIMIT 4"
+  },
+  {
+    "source": "anonymous unattended-source corpus 36",
+    "sql": "SELECT id, ts, substr(note,1,160) AS note FROM journal WHERE note LIKE '%KEEP%' AND id >= 850 ORDER BY id DESC"
+  },
+  {
+    "source": "anonymous unattended-source corpus 37",
+    "sql": "SELECT bot,count(*),sum(ticks) FROM goal_ticks GROUP BY bot"
+  },
+  {
+    "source": "anonymous unattended-source corpus 38",
+    "sql": "SELECT id,bot,predicted_ticks FROM predictions WHERE bot IN ('a','b','c','d')"
+  },
+  {
+    "source": "anonymous unattended-source corpus 39",
+    "sql": "SELECT * FROM bots ORDER BY rowid DESC LIMIT 8"
+  },
+  {
+    "source": "anonymous unattended-source corpus 40",
+    "sql": "SELECT id,bot,predicted_ticks,substr(note,1,160) FROM predictions WHERE id>=12 ORDER BY id"
+  },
+  {
+    "source": "anonymous unattended-source corpus 41",
+    "sql": "SELECT id, substr(note,1,600) FROM journal WHERE note LIKE '%safe-stop%' OR note LIKE '%stop-request%' OR note LIKE '%safestop%' ORDER BY id DESC LIMIT 8"
+  },
+  {
+    "source": "anonymous unattended-source corpus 42",
+    "sql": "SELECT id, created_at, agent_type, tool_name, description FROM bug_reports WHERE id=945"
+  },
+  {
+    "source": "anonymous unattended-source corpus 43",
+    "sql": "SELECT * FROM xmas_wishlist ORDER BY slot, status, id"
+  },
+  {
+    "source": "anonymous unattended-source corpus 44",
+    "sql": "SELECT * FROM xmas_wishlist ORDER BY slot, status, id"
+  },
+  {
+    "source": "anonymous unattended-source corpus 45",
+    "sql": "SELECT * FROM xmas_wishlist ORDER BY slot, status, id"
+  },
+  {
+    "source": "anonymous unattended-source corpus 46",
+    "sql": "SELECT * FROM bug_reports WHERE id=944"
+  },
+  {
+    "source": "anonymous unattended-source corpus 47",
+    "sql": "SELECT id, substr(note,1,600) AS note FROM journal WHERE note LIKE '%one-off%' OR note LIKE '%sample%' OR note LIKE '%oneoff%' ORDER BY id DESC LIMIT 6"
+  },
+  {
+    "source": "anonymous unattended-source corpus 48",
+    "sql": "SELECT v, hex(v) FROM probe943"
+  },
+  {
+    "source": "anonymous unattended-source corpus 49",
+    "sql": "INSERT INTO rss_log(ts, alias, pid, rss_mb, goal) VALUES (?,?,?,?,?),(?,?,?,?,?),(?,?,?,?,?),(?,?,?,?,?)"
+  },
+  {
+    "source": "anonymous unattended-source corpus 50",
+    "sql": "UPDATE journal SET resolution='redacted', resolved_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=(SELECT max(id) FROM journal WHERE note LIKE '%sample%')"
+  },
+  {
+    "source": "anonymous unattended-source corpus 51",
+    "sql": "INSERT INTO journal (ts, kind, note, refs) VALUES (strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'lesson', ?, ?)"
+  },
+  {
+    "source": "anonymous unattended-source corpus 52",
+    "sql": "INSERT INTO journal (ts, kind, note, refs) VALUES (strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'decision', ?, ?)"
+  },
+  {
+    "source": "anonymous unattended-source corpus 53",
+    "sql": "INSERT INTO headlines(line, ref) VALUES(?, ?); INSERT INTO journal(kind, note, refs) VALUES('watch', ?, '[\"cairn://p/sample/messages/1\"]')"
+  },
+  {
+    "source": "anonymous unattended-source corpus 54",
+    "sql": "INSERT INTO journal(kind, note, refs) VALUES('watch', ?, '[\"cairn://p/sample/messages/2\"]')"
+  },
+  {
+    "source": "anonymous unattended-source corpus 55",
+    "sql": "INSERT INTO rss_log(ts, alias, pid, rss_mb, goal) VALUES (?,?,?,?,?),(?,?,?,?,?),(?,?,?,?,?),(?,?,?,?,?),(?,?,?,?,?),(?,?,?,?,?)"
+  },
+  {
+    "source": "anonymous unattended-source corpus 56",
+    "sql": "INSERT INTO journal(kind,note,refs) VALUES('watch','redacted','[\"cairn://p/sample/3\"]')"
+  },
+  {
+    "source": "anonymous unattended-source corpus 57",
+    "sql": "INSERT INTO journal(kind, note) VALUES('watch', ?)"
+  },
+  {
+    "source": "anonymous unattended-source corpus 58",
+    "sql": "UPDATE intent SET working = working || 'redacted' WHERE id=1"
+  },
+  {
+    "source": "anonymous unattended-source corpus 59",
+    "sql": "INSERT INTO rss_log(ts, alias, pid, rss_mb, goal) VALUES (?,?,?,?,?),(?,?,?,?,?),(?,?,?,?,?),(?,?,?,?,?),(?,?,?,?,?),(?,?,?,?,?)"
+  },
+  {
+    "source": "anonymous unattended-source corpus 60",
+    "sql": "INSERT INTO journal(kind, note, refs) VALUES('watch', ?, '[\"cairn://p/sample/messages/4\",\"cairn://p/sample/messages/5\"]'); INSERT INTO journal(kind, note, refs) VALUES('queue', ?, '[\"cairn://p/sample/messages/6\"]')"
+  },
+  {
+    "source": "anonymous unattended-source corpus 61",
+    "sql": "INSERT INTO journal(kind, note, refs) VALUES('watch', ?, 'cairn://p/sample/messages/4'); INSERT INTO journal(kind, note, refs) VALUES('queue', ?, 'cairn://p/sample/messages/6')"
+  },
+  {
+    "source": "anonymous unattended-source corpus 62",
+    "sql": "INSERT INTO journal(kind, note, created_at) VALUES('watch', ?, datetime('now')); INSERT INTO journal(kind, note, created_at) VALUES('queue', ?, datetime('now'))"
+  },
+  {
+    "source": "anonymous unattended-source corpus 63",
+    "sql": "UPDATE intent SET working = working || 'redacted' WHERE id=1"
+  },
+  {
+    "source": "anonymous unattended-source corpus 64",
+    "sql": "INSERT INTO journal(kind,note,refs) VALUES('lesson','sample''s text','[\"cairn://p/sample/messages/7\"]')"
+  }
+]

@@ -193,6 +193,11 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("action_configs", "project_id = ?1"),
     spec("skill_configs", "project_id = ?1"),
     spec("threads", "project_id = ?1"),
+    owned("thread_intent", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),
+    owned("thread_journal", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),
+    owned("thread_headlines", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),
+    owned("thread_grant_writes", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),
+    owned("thread_objects", &[owner(OwnerSet::Threads, "thread_id IN {ids}")]),
     spec("search_source_cursors", "project_id = ?1"),
     spec("tenets", "project_id = ?1"),
     spec("tenet_supersessions", "project_id = ?1"),
@@ -604,7 +609,8 @@ async fn sweep_project_rows(
     conn.execute("UPDATE sessions SET replaced_by_id = NULL, parent_session_id = NULL WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ?1)", (project_id,)).await?;
     conn.execute("UPDATE artifacts SET parent_version_id = NULL WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ?1)", (project_id,)).await?;
     for spec in COPY_ORDER.iter().rev() {
-        if spec.table == "projects" || spec.table == "labels" {
+        // A live thread's intent rejects direct deletion; its owner cascades.
+        if matches!(spec.table, "projects" | "labels" | "thread_intent") {
             continue;
         }
         let where_sql = spec.where_sql();
@@ -1252,7 +1258,7 @@ pub(super) mod tests {
         COPY_ORDER
             .iter()
             .map(|spec| spec.table)
-            .filter(|table| *table != "labels")
+            .filter(|table| !matches!(*table, "labels" | "thread_intent"))
             .chain(CHANNEL_KEY_ADDRESSED.iter().map(|spec| spec.table))
             .chain(["operator_notifications"])
             .collect()
@@ -1488,6 +1494,13 @@ pub(super) mod tests {
         let db = migrated_test_db("project-delete-ledgers.db").await;
         seed_complete_project_graph(&db).await;
         seed_owned_row(&db, "runtime_admission_requests").await;
+        db.execute_batch(
+            "INSERT INTO thread_intent(thread_id, id) VALUES ('thread-delete', 1);
+             INSERT INTO thread_journal(thread_id, id, kind, note)
+               VALUES ('thread-delete', 1, 'event', 'test');",
+        )
+        .await
+        .unwrap();
         for table in LEDGERS {
             seed_owned_row(&db, table).await;
             assert_eq!(count_rows(&db, table).await, 1, "{table} was not seeded");
@@ -1508,6 +1521,8 @@ pub(super) mod tests {
         .map(|(table, _)| table)
         .collect();
         assert!(kept.is_empty(), "project deletion kept rows in {kept:?}");
+        assert_eq!(count_rows(&db, "thread_intent").await, 0);
+        assert_eq!(count_rows(&db, "thread_journal").await, 0);
     }
 
     /// Foreign keys into a table the sweep empties that would refuse the

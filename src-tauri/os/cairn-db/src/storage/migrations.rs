@@ -2851,6 +2851,168 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shared_thread_records_preserve_thread_local_behavior() {
+        use cairn_uri::{CairnResource, ThreadHome};
+
+        let temp = tempdir().unwrap();
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("thread-records.db"))
+            .await
+            .unwrap();
+        let (before, tail) = TURSO_MIGRATIONS.split_at(
+            TURSO_MIGRATIONS
+                .iter()
+                .position(|migration| migration.name() == "thread_records")
+                .unwrap(),
+        );
+        MigrationRunner::new(before.to_vec())
+            .run(&db)
+            .await
+            .unwrap();
+        db.execute_script(
+            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES ('p','default','P','alpha','/tmp/alpha',1,1),
+                      ('q','default','Q','beta','/tmp/beta',1,1);
+             INSERT INTO threads(id, project_id, name, created_at, updated_at)
+               VALUES ('parent','p','parent',1,1), ('other','q','probe',1,1);
+             INSERT INTO threads(id, project_id, name, parent_thread_id, created_at, updated_at)
+               VALUES ('child','p','probe','parent',1,1);",
+        )
+        .await
+        .unwrap();
+        MigrationRunner::new(vec![tail[0]]).run(&db).await.unwrap();
+
+        for (thread_id, project, home) in [
+            ("parent", "alpha", ThreadHome::top("parent")),
+            ("child", "alpha", ThreadHome::nested("parent", "probe")),
+            ("other", "beta", ThreadHome::top("probe")),
+        ] {
+            let expected = CairnResource::ThreadDb {
+                project: project.into(),
+                home,
+            }
+            .to_uri();
+            let actual = db
+                .query_opt_text(
+                    "SELECT db_root FROM thread_db_roots WHERE thread_id = ?1 AND project = ?2",
+                    crate::turso::params![thread_id, project],
+                )
+                .await
+                .unwrap();
+            assert_eq!(actual.as_deref(), Some(expected.as_str()));
+        }
+
+        let tables = [
+            "thread_intent",
+            "thread_journal",
+            "thread_headlines",
+            "thread_grant_writes",
+            "thread_objects",
+        ];
+        for table in tables {
+            let sql = format!("SELECT count(*) FROM {table}");
+            assert_eq!(
+                db.query_opt_i64(&sql, ()).await.unwrap(),
+                Some(0),
+                "{table}"
+            );
+        }
+
+        db.execute_script(
+            "INSERT INTO thread_intent(thread_id, id) VALUES ('child',1), ('other',1);
+             INSERT INTO thread_journal(thread_id,id,kind,note)
+               VALUES ('child',1,'watch','child watch'), ('other',1,'watch','other watch');
+             UPDATE thread_intent SET current_intent='changed' WHERE thread_id='child' AND id=1;
+             UPDATE thread_journal SET resolution='done' WHERE thread_id='child' AND id=1;
+             INSERT INTO thread_headlines(thread_id,id,ts,line,ref,until)
+               VALUES ('child',1,'2026-01-01T00:00:00Z','retired','https://example.org','2026-01-01T00:00:00Z');
+             WITH RECURSIVE ids(n) AS (SELECT 2 UNION ALL SELECT n+1 FROM ids WHERE n<11)
+               INSERT INTO thread_headlines(thread_id,id,line,ref,until)
+                 SELECT 'child',n,'live','https://example.org','9999-01-01T00:00:00Z' FROM ids;
+             INSERT INTO thread_headlines(thread_id,id,line,ref)
+               VALUES ('other',1,'other','https://example.org');
+             INSERT INTO thread_grant_writes(thread_id,id,grant_id,issue,node,table_name,action,changed)
+               VALUES ('child',1,'g','i','node','journal','update',1),
+                      ('other',1,'g','i','node','journal','update',1);
+             INSERT INTO thread_objects(thread_id,kind,name)
+               VALUES ('child','table','Notes'), ('other','table','notes');",
+        )
+        .await
+        .unwrap();
+
+        for sql in [
+            "SELECT count(*) FROM thread_intent WHERE thread_id='child' AND updated_at IS NOT NULL",
+            "SELECT count(*) FROM thread_intent WHERE thread_id='other' AND updated_at IS NULL",
+            "SELECT count(*) FROM thread_journal WHERE thread_id='child' AND resolved_at IS NOT NULL",
+            "SELECT count(*) FROM thread_journal WHERE thread_id='other' AND resolved_at IS NULL",
+            "SELECT count(*) FROM thread_objects WHERE thread_id='child' AND name='NOTES'",
+        ] {
+            assert_eq!(query_i64(&db, sql).await.unwrap(), 1, "{sql}");
+        }
+
+        for (sql, message) in [
+            ("DELETE FROM thread_intent WHERE thread_id='child'",
+             "intent is one row: patch cairn:~/db/intent/1 instead"),
+            ("INSERT INTO thread_headlines(thread_id,id,line,ref)
+                VALUES ('child',12,'one too many','https://example.org')",
+             "10 headlines are live: retire one with patch cairn:~/db/headlines/<id> {retire:true}"),
+            ("UPDATE thread_headlines SET ref='cairn:~/db' WHERE thread_id='other'",
+             "a headline ref is one canonical link"),
+            ("UPDATE thread_headlines SET until='tomorrow' WHERE thread_id='other'",
+             "a headline until is UTC to the second"),
+            ("INSERT INTO thread_objects(thread_id,kind,name) VALUES ('child','view','notes')",
+             "UNIQUE constraint failed"),
+        ] {
+            let error = db.execute_script(sql).await.unwrap_err();
+            assert!(error.to_string().contains(message), "{sql}: {error}");
+        }
+
+        let allocate_index = "INSERT INTO thread_objects(thread_id,kind,name,of_table)
+            SELECT thread_id,'index','note_order',n FROM thread_objects
+            WHERE thread_id='child' AND kind='table'";
+        db.execute_script(allocate_index).await.unwrap();
+        let index_number = query_i64(&db, "SELECT n FROM thread_objects WHERE kind='index'")
+            .await
+            .unwrap();
+        db.execute_script("DELETE FROM thread_objects WHERE kind='index'")
+            .await
+            .unwrap();
+        db.execute_script(allocate_index).await.unwrap();
+        let replacement = query_i64(
+            &db,
+            "SELECT attached.n FROM thread_objects attached
+             JOIN thread_objects owner ON owner.n=attached.of_table
+             WHERE owner.name='Notes' AND owner.thread_id='child' AND attached.kind='index'",
+        )
+        .await
+        .unwrap();
+        assert!(replacement > index_number);
+
+        let error = db
+            .execute_script("DELETE FROM threads WHERE id='child'")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("FOREIGN KEY"), "{error}");
+        db.execute_script(
+            "DELETE FROM thread_objects WHERE thread_id='child';
+             DELETE FROM threads WHERE id='child';",
+        )
+        .await
+        .unwrap();
+        for table in tables {
+            for (owner, expected) in [("child", 0), ("other", 1)] {
+                let sql = format!("SELECT count(*) FROM {table} WHERE thread_id=?1");
+                assert_eq!(
+                    db.query_opt_i64(&sql, crate::turso::params![owner])
+                        .await
+                        .unwrap(),
+                    Some(expected),
+                    "{table}: {owner}",
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn pending_withdrawal_migration_deduplicates_deterministically() {
         let temp = tempdir().unwrap();
         let db = LocalDb::open_unsynced_for_test(temp.path().join("pending-migration.db"))

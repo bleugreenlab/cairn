@@ -45,8 +45,9 @@
 //! counters, and per table the row count, largest rowid and a digest of every
 //! row's content in rowid order. It then checks the copy on its own:
 //! `integrity_check` and the migration chain. It reports the tables the
-//! retention registry has no rule for, but a missing rule is not a failure of
-//! the copy; `every_table_has_a_retention_rule` is where that fails.
+//! retention registry has no rule for. Runtime thread objects are copied and
+//! verified like other schema objects; their tables share a retention rule.
+//! A missing rule is not a failure of the copy; `every_table_has_a_retention_rule` is where that fails.
 //!
 //! [`rehearse`] runs every step but the row copy, against a snapshot of the
 //! real database, so the tool can be checked against the production schema in
@@ -877,6 +878,7 @@ struct TableShape {
     /// The table has an INTEGER PRIMARY KEY column, which is the rowid itself:
     /// writing that column writes the rowid, and naming both would conflict.
     rowid_alias: bool,
+    rowid_column: String,
 }
 
 impl TableShape {
@@ -896,14 +898,28 @@ impl TableShape {
             .await?;
         let keys: Vec<&(String, String, i64)> =
             columns.iter().filter(|(_, _, pk)| *pk > 0).collect();
-        let rowid_alias = keys.len() == 1 && keys[0].1.eq_ignore_ascii_case("INTEGER");
+        let key = keys
+            .first()
+            .filter(|key| keys.len() == 1 && key.1.eq_ignore_ascii_case("INTEGER"));
+        let rowid_alias = key.is_some();
         if columns.is_empty() {
             return Err(DbError::internal(format!("table {table} has no columns")));
         }
+        let rowid_column = ["rowid", "_rowid_", "oid"]
+            .into_iter()
+            .find(|candidate| {
+                !columns
+                    .iter()
+                    .any(|(name, _, _)| name.eq_ignore_ascii_case(candidate))
+            })
+            .map(str::to_owned)
+            .or_else(|| key.map(|key| quote(&key.0)))
+            .ok_or_else(|| DbError::internal(format!("table {table} has no addressable rowid")))?;
         Ok(Self {
             name: table.to_string(),
             columns: columns.into_iter().map(|(name, _, _)| name).collect(),
             rowid_alias,
+            rowid_column,
         })
     }
 
@@ -918,11 +934,16 @@ impl TableShape {
     /// The first page's read, and every later page's, which starts after the
     /// last rowid read. Every row comes back as its rowid then its columns.
     fn select_sql(&self, after: bool) -> String {
+        let rowid = &self.rowid_column;
+        let filter = if after {
+            format!("WHERE {rowid} > ?")
+        } else {
+            String::new()
+        };
         format!(
-            "SELECT rowid, {} FROM {} {} ORDER BY rowid LIMIT ?",
+            "SELECT {rowid}, {} FROM {} {filter} ORDER BY {rowid} LIMIT ?",
             self.column_list(),
             quote(&self.name),
-            if after { "WHERE rowid > ?" } else { "" }
         )
     }
 
@@ -931,7 +952,7 @@ impl TableShape {
             (self.column_list(), self.columns.len())
         } else {
             (
-                format!("rowid, {}", self.column_list()),
+                format!("{}, {}", self.rowid_column, self.column_list()),
                 self.columns.len() + 1,
             )
         };

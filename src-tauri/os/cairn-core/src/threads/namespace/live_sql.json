@@ -1,0 +1,510 @@
+{
+  "source": "Engine-backed sqlite_schema reads from all addressable existing thread stores; byte-identical SQL deduplicated with multiplicity. No store identifiers or data values retained.",
+  "storesVisited": 107,
+  "cairnProjectStoresVisited": 38,
+  "unreadableStores": 0,
+  "nullSqlByKind": {
+    "index": 129
+  },
+  "ddl": [
+    {
+      "kind": "index",
+      "occurrences": 107,
+      "sql": "CREATE INDEX _cairn_grant_writes_grant ON _cairn_grant_writes (grant_id, id)"
+    },
+    {
+      "kind": "index",
+      "occurrences": 107,
+      "sql": "CREATE INDEX _cairn_headlines_live ON headlines (until)"
+    },
+    {
+      "kind": "index",
+      "occurrences": 107,
+      "sql": "CREATE INDEX _cairn_journal_open ON journal (kind) WHERE resolved_at IS NULL"
+    },
+    {
+      "kind": "index",
+      "occurrences": 107,
+      "sql": "CREATE INDEX _cairn_journal_ts ON journal (ts)"
+    },
+    {
+      "kind": "index",
+      "occurrences": 1,
+      "sql": "CREATE INDEX coord_children_state ON coord_children (state)"
+    },
+    {
+      "kind": "index",
+      "occurrences": 1,
+      "sql": "CREATE INDEX IF NOT EXISTS bug_reports_notified_idx ON bug_reports (notified, id)"
+    },
+    {
+      "kind": "index",
+      "occurrences": 1,
+      "sql": "CREATE INDEX IF NOT EXISTS commits_by_release ON commits (\"release\", landed_at)"
+    },
+    {
+      "kind": "index",
+      "occurrences": 1,
+      "sql": "CREATE INDEX IF NOT EXISTS idx_fast_pass_items_run_source ON fast_pass_items (run_id, source)"
+    },
+    {
+      "kind": "index",
+      "occurrences": 1,
+      "sql": "CREATE INDEX IF NOT EXISTS idx_fast_pass_items_source_uri ON fast_pass_items (source, canonical_uri)"
+    },
+    {
+      "kind": "index",
+      "occurrences": 1,
+      "sql": "CREATE INDEX IF NOT EXISTS notes_ts ON notes (ts)"
+    },
+    {
+      "kind": "index",
+      "occurrences": 1,
+      "sql": "CREATE INDEX triage_decisions_source_seen ON triage_decisions (source, first_seen)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 107,
+      "engineGenerated": true,
+      "sql": "CREATE TABLE __turso_internal_mvcc_meta (k TEXT, v INTEGER NOT NULL)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 107,
+      "sql": "CREATE TABLE _cairn_arc_imports (id INTEGER PRIMARY KEY CHECK(id = 1), imported_at INTEGER NOT NULL DEFAULT (unixepoch ()), rulings_copied INTEGER NOT NULL DEFAULT 1)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 107,
+      "sql": "CREATE TABLE _cairn_grant_writes (id INTEGER PRIMARY KEY, ts TEXT NOT NULL DEFAULT (strftime ('%Y-%m-%dT%H:%M:%fZ', 'now')), grant_id TEXT NOT NULL, issue TEXT NOT NULL, node TEXT NOT NULL, run_id TEXT, table_name TEXT NOT NULL, \"action\" TEXT NOT NULL CHECK (action IN ('insert','upsert','update','delete')), row_key TEXT, changed INTEGER NOT NULL)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "engineGenerated": true,
+      "sql": "CREATE TABLE \"__turso_internal_seq___turso_internal_autoincrement_run_events\"(value INTEGER PRIMARY KEY,is_called INTEGER,start INTEGER,inc INTEGER,min INTEGER,max INTEGER,cycle INTEGER)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE asks (id INTEGER PRIMARY KEY, ts TEXT NOT NULL DEFAULT (strftime ('%Y-%m-%dT%H:%M:%SZ', 'now')), title TEXT NOT NULL, context TEXT NOT NULL, recommendation TEXT, options TEXT NOT NULL DEFAULT '[]', refs TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','answered','withdrawn')), answer TEXT, answered_at TEXT, handled_at TEXT, outcome TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE attempts (id INTEGER PRIMARY KEY, problem TEXT NOT NULL, code TEXT, result TEXT, created_at INTEGER)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE board_refresh (id INTEGER PRIMARY KEY CHECK (id = 1), refreshed_at INTEGER NOT NULL, newest TEXT, open_count INTEGER, error TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE bots (alias TEXT PRIMARY KEY, account TEXT, segments_done INTEGER, status TEXT, ticks INTEGER, ticks_note TEXT, started TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE bug_reports (id INTEGER PRIMARY KEY, status TEXT NOT NULL, created_at TEXT NOT NULL, title TEXT NOT NULL, category TEXT NOT NULL, agent_type TEXT NOT NULL, tool_name TEXT NOT NULL, cairn_version TEXT NOT NULL, os TEXT NOT NULL, description TEXT NOT NULL, first_seen_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL, notified INTEGER NOT NULL DEFAULT 0 CHECK(notified IN (0, 1)), triage TEXT, triage_ref TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 107,
+      "sql": "CREATE TABLE cairn_schema_migrations (version TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, applied_at INTEGER NOT NULL)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE commits (sha TEXT PRIMARY KEY, subject TEXT NOT NULL, pr INTEGER, issue TEXT, landed_at INTEGER NOT NULL, \"release\" TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE contact_points (id INTEGER PRIMARY KEY, person_id INTEGER NOT NULL REFERENCES people (id), kind TEXT NOT NULL, value TEXT NOT NULL, preferred INTEGER DEFAULT 0)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE coord_children (issue TEXT PRIMARY KEY, title TEXT, state TEXT NOT NULL CHECK (state IN ('building','review','needs-go','held','merged','closed')), head TEXT, gate TEXT, go_ref TEXT, go_head TEXT, held_on TEXT, note TEXT, updated_at TEXT NOT NULL DEFAULT (strftime ('%Y-%m-%dT%H:%M:%SZ', 'now')))"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE coord_journal (id INTEGER PRIMARY KEY, ts TEXT NOT NULL DEFAULT (strftime ('%Y-%m-%dT%H:%M:%SZ', 'now')), kind TEXT NOT NULL, note TEXT NOT NULL, refs TEXT NOT NULL DEFAULT '[]')"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE drafts (id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE, title TEXT NOT NULL, body TEXT NOT NULL, broadcast_post TEXT, updated_at TEXT NOT NULL DEFAULT (datetime ('now')))"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE events (id INTEGER PRIMARY KEY, source_id INTEGER REFERENCES sources (id), person_id INTEGER REFERENCES people (id), org_id INTEGER REFERENCES orgs (id), observed TEXT DEFAULT (datetime ('now')), kind TEXT NOT NULL, title TEXT, url TEXT, summary TEXT, triage TEXT DEFAULT 'new' CHECK (triage IN ('new', 'drafted', 'noted', 'ignored')))"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE fast_pass_items (run_id TEXT NOT NULL, source TEXT NOT NULL, canonical_uri TEXT NOT NULL, observed_at TEXT NOT NULL, payload_json TEXT NOT NULL, PRIMARY KEY (run_id, source, canonical_uri))"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE fast_pass_runs (id TEXT PRIMARY KEY, boundary TEXT NOT NULL, started_at INTEGER NOT NULL, completed_at INTEGER, status TEXT NOT NULL, summary_json TEXT, error TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE flip_episodes (ts TEXT PRIMARY KEY, bots TEXT, stalls INTEGER, outage_s INTEGER, logouts INTEGER, damage TEXT, cost TEXT, evidence TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE fork_branches (name TEXT PRIMARY KEY, head TEXT NOT NULL, base TEXT, disposition TEXT NOT NULL, note TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE gen_gains (id INTEGER PRIMARY KEY, at TEXT NOT NULL, target_bot TEXT NOT NULL, goal TEXT NOT NULL, change TEXT NOT NULL, ref TEXT, est_ticks_saved INTEGER, basis TEXT, status TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE goal_ticks (alias TEXT NOT NULL, goal TEXT NOT NULL, ticks INTEGER NOT NULL, hours REAL, deaths INTEGER, flees INTEGER, parks INTEGER, step_failures INTEGER, escalations INTEGER, stalls INTEGER, revisions TEXT, source TEXT, PRIMARY KEY (alias, goal))"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE goal_ticks (id INTEGER PRIMARY KEY, at TEXT NOT NULL, bot TEXT NOT NULL, goal TEXT NOT NULL, ticks INTEGER, gates TEXT, state TEXT, src TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 107,
+      "sql": "CREATE TABLE headlines (id INTEGER PRIMARY KEY, ts TEXT NOT NULL DEFAULT (strftime ('%Y-%m-%dT%H:%M:%SZ', 'now')), line TEXT NOT NULL CHECK (length(trim(line)) BETWEEN 1 AND 250), ref TEXT NOT NULL CHECK (ref LIKE 'cairn://%' OR ref LIKE 'https://%'), until TEXT NOT NULL DEFAULT (strftime ('%Y-%m-%dT%H:%M:%SZ', 'now', '+3 days')) CHECK (until >= ts))"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE headlines_own (id INTEGER PRIMARY KEY, line TEXT NOT NULL, link TEXT, created_at TEXT NOT NULL DEFAULT (strftime ('%Y-%m-%dT%H:%M:%SZ', 'now')), retired_at TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE held_acceptance (id INTEGER PRIMARY KEY, child TEXT NOT NULL, item TEXT NOT NULL, source TEXT NOT NULL, created_at INTEGER NOT NULL)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE hiscores (rank INTEGER PRIMARY KEY, name TEXT, level TEXT, time TEXT, ticks INTEGER, read_at INTEGER)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 107,
+      "sql": "CREATE TABLE intent (id INTEGER PRIMARY KEY CHECK (id = 1), current_intent TEXT NOT NULL DEFAULT '', working TEXT NOT NULL DEFAULT '', updated_at TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE interactions (id INTEGER PRIMARY KEY, person_id INTEGER NOT NULL REFERENCES people (id), date TEXT NOT NULL, channel TEXT, direction TEXT CHECK (direction IN ('out', 'in', 'meeting')), summary TEXT, promises TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 107,
+      "sql": "CREATE TABLE journal (id INTEGER PRIMARY KEY, ts TEXT NOT NULL DEFAULT (strftime ('%Y-%m-%dT%H:%M:%SZ', 'now')), kind TEXT NOT NULL CHECK (kind IN\n                ('event','decision','lesson','practice','reference','watch','question','queue')), note TEXT NOT NULL CHECK (length(trim(note)) > 0), refs TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(refs) AND json_type(refs) = 'array'), resolution TEXT CHECK (resolution IS NULL OR kind IN ('watch','question','queue')), resolved_at TEXT CHECK (resolved_at IS NULL OR kind IN ('watch','question','queue')))"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE journal_own (id INTEGER PRIMARY KEY, at TEXT NOT NULL, title TEXT NOT NULL, entry TEXT NOT NULL)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE lab_bookings (id INTEGER PRIMARY KEY, host TEXT NOT NULL, holder TEXT NOT NULL, state TEXT NOT NULL CHECK (state IN ('holding','queued','released','void','cancelled')), gate40 TEXT, est TEXT, since TEXT, ref TEXT, notes TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE ledger (id INTEGER PRIMARY KEY, ts TEXT NOT NULL, thread TEXT NOT NULL, event TEXT NOT NULL, source TEXT NOT NULL, checked TEXT NOT NULL DEFAULT 'as reported by the thread, not re-derived')"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE listings (id INTEGER PRIMARY KEY, org_id INTEGER NOT NULL REFERENCES orgs (id), title TEXT, url TEXT, comp TEXT, location TEXT, why TEXT, state TEXT DEFAULT 'open' CHECK (state IN ('open', 'closed', 'applied', 'interviewing', 'offer', 'declined')), first_seen TEXT, last_seen TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE moments (id INTEGER PRIMARY KEY, at_pdt TEXT, title TEXT, kind TEXT, summary TEXT, sources TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE needs (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, item TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'requested', due TEXT, depends_on TEXT, requested_at TEXT NOT NULL DEFAULT (datetime ('now')), resolved_at TEXT, note TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE notes (id INTEGER PRIMARY KEY, ts TEXT NOT NULL DEFAULT (strftime ('%Y-%m-%dT%H:%M:%SZ', 'now')), kind TEXT NOT NULL, note TEXT NOT NULL, refs TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE orgs (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, kind TEXT, url TEXT, notes TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE patches (id INTEGER PRIMARY KEY, series TEXT NOT NULL, fork_commits TEXT NOT NULL, in_current_pin INTEGER NOT NULL, cairn_refs TEXT, upstream_issue TEXT, upstream_pr TEXT, status TEXT NOT NULL CHECK (status IN ('carried','upstreamed','superseded','unclear')), applies_to_upstream_tip TEXT, note TEXT, checked_at TEXT NOT NULL DEFAULT (strftime ('%Y-%m-%dT%H:%M:%SZ', 'now')))"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL, lane TEXT NOT NULL CHECK(lane IN ('compare-notes', 'legacy', 'listing-contact', 'coach', 'other')), org_id INTEGER, role TEXT, why TEXT, cares_about TEXT, personal_notes TEXT, stage TEXT NOT NULL DEFAULT 'target' CHECK(stage IN ('target', 'picked', 'contacted', 'met', 'nurturing', 'dormant')), seed_ref TEXT, added TEXT DEFAULT (date ('now')), tier TEXT NOT NULL DEFAULT 'watch' CHECK(tier IN ('relationship', 'target', 'watch')), found_via TEXT, FOREIGN KEY (org_id) REFERENCES orgs(id))"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE pin_observations (id INTEGER PRIMARY KEY, tool TEXT NOT NULL, upstream TEXT NOT NULL, published TEXT, observed_at INTEGER NOT NULL DEFAULT (unixepoch ()), handled INTEGER NOT NULL DEFAULT 0, UNIQUE (tool, upstream))"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE post_dispositions (post integer PRIMARY KEY, uri text NOT NULL, author text NOT NULL, title text, seen_at integer NOT NULL, disposition text NOT NULL, rung text, routed_to text, why text NOT NULL)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE predictions (id INTEGER PRIMARY KEY, at TEXT NOT NULL, bot TEXT NOT NULL, block TEXT NOT NULL, baseline_bot TEXT, baseline_ticks INTEGER, predicted_ticks INTEGER, rests_on TEXT, note TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE probe_inheritance (note text NOT NULL, written_at integer NOT NULL, via text NOT NULL)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE refusal_loop (id INTEGER PRIMARY KEY, shape_like TEXT NOT NULL, what TEXT NOT NULL, baseline_14d INTEGER NOT NULL, baseline_at TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('fixed','filed','declined','not_ours','unread')), issue TEXT, note TEXT, last_reading INTEGER, last_read_at TEXT, live_since INTEGER)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE refusal_readings (id INTEGER PRIMARY KEY, loop_id INTEGER NOT NULL, at TEXT NOT NULL, n INTEGER NOT NULL, window_start INTEGER NOT NULL)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE relay_lapses (id INTEGER PRIMARY KEY, start_utc TEXT NOT NULL, end_utc TEXT, cause TEXT NOT NULL, i01_live INTEGER NOT NULL, refs TEXT DEFAULT '[]')"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE releases (version TEXT PRIMARY KEY, sha TEXT NOT NULL, released_at INTEGER NOT NULL, previous TEXT, commits INTEGER)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE roster_live (alias TEXT PRIMARY KEY, state TEXT NOT NULL, goal TEXT, commit_sha TEXT, ledger_ticks INTEGER, ledger_hours REAL, base_xp_to_go INTEGER, skills_left TEXT, total_level INTEGER, deaths INTEGER, online INTEGER, note TEXT, updated_at TEXT, checked_at TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE route_rows (row_no INTEGER PRIMARY KEY, \"row\" TEXT NOT NULL, seg INTEGER, step TEXT, skill TEXT, line TEXT, label TEXT, low INTEGER, expected INTEGER, high INTEGER, lab INTEGER, lab_src TEXT, demo INTEGER, demo_src TEXT, outlook INTEGER, outlook_src TEXT, note TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE routing_labels (post INTEGER PRIMARY KEY, post_uri TEXT NOT NULL, candidates TEXT, chosen_threads TEXT NOT NULL, issue_targets TEXT NOT NULL, abstain_reason TEXT CHECK (abstain_reason IN ('owner-authored', 'owner-filed', 'already-owned', 'no-consumer', 'not-actionable')), evidence_used TEXT CHECK (evidence_used IN ('post-only', 'code-read', 'live-check')), outcome TEXT CHECK (outcome IN ('accepted', 'corrected', 'bounced', 'no-reply')), outcome_uri TEXT, charter_as_of INTEGER NOT NULL, source TEXT NOT NULL CHECK (source IN ('backfill', 'live')), CHECK (chosen_threads != '[]' OR issue_targets != '[]' OR abstain_reason IS NOT NULL))"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE rss_log (ts TEXT NOT NULL, alias TEXT NOT NULL, pid INTEGER, rss_mb REAL, goal TEXT, PRIMARY KEY (ts, alias))"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE run_events (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, uri TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE run_gates (id TEXT PRIMARY KEY, ord INTEGER NOT NULL, item TEXT NOT NULL, owner TEXT, status TEXT NOT NULL, detail TEXT, uri TEXT, updated_at TEXT NOT NULL)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE run_lab (id TEXT PRIMARY KEY, at TEXT, gen TEXT, step TEXT, idx INTEGER, of_rows INTEGER, tick INTEGER, slice TEXT, late INTEGER, glued INTEGER, gaps INTEGER, max_ms INTEGER, state TEXT, note TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE run_metrics (k TEXT PRIMARY KEY, ord INTEGER NOT NULL, label TEXT NOT NULL, value TEXT NOT NULL, detail TEXT, tone TEXT, updated_at TEXT NOT NULL)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE runs (id INTEGER PRIMARY KEY, at TEXT, kind TEXT, what TEXT, seg INTEGER, head TEXT, ticks INTEGER, result TEXT, note TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE saved_queries (name TEXT PRIMARY KEY, \"query\" TEXT NOT NULL)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE segments (seg INTEGER PRIMARY KEY, title TEXT NOT NULL, steps TEXT, lab_status TEXT, lab_ref TEXT, demo_status TEXT, demo_ref TEXT, blockers TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE slop (id INTEGER PRIMARY KEY, ts TEXT NOT NULL DEFAULT (strftime ('%Y-%m-%dT%H:%M:%SZ', 'now')), status TEXT NOT NULL DEFAULT 'proposed' CHECK(status IN ('proposed','calibrated','retired')), pattern TEXT NOT NULL, surface TEXT NOT NULL, specimen TEXT, why TEXT NOT NULL, aim TEXT NOT NULL, fix TEXT, signals TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE snapshots (id INTEGER PRIMARY KEY, taken_at TEXT NOT NULL, build_id TEXT NOT NULL, window_label TEXT NOT NULL, category TEXT NOT NULL, metric TEXT NOT NULL, value REAL NOT NULL, unit TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '')"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE sources (id INTEGER PRIMARY KEY, person_id INTEGER, org_id INTEGER, listing_id INTEGER, kind TEXT NOT NULL, url TEXT NOT NULL, access TEXT NOT NULL CHECK(access IN ('plain', 'browser', 'ask')), active INTEGER DEFAULT 1, last_checked TEXT, last_state TEXT, notes TEXT, \"match\" TEXT, link_pattern TEXT, FOREIGN KEY (person_id) REFERENCES people(id), FOREIGN KEY (org_id) REFERENCES orgs(id), FOREIGN KEY (listing_id) REFERENCES listings(id))"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE specs (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, body TEXT NOT NULL, note TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "engineGenerated": true,
+      "sql": "CREATE TABLE sqlite_sequence(name,seq)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE tally (id INTEGER PRIMARY KEY, at TEXT NOT NULL, block TEXT NOT NULL, line TEXT NOT NULL, expected INTEGER, best INTEGER, basis TEXT NOT NULL, source TEXT, note TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE touches (id INTEGER PRIMARY KEY, person_id INTEGER REFERENCES people (id), listing_id INTEGER REFERENCES listings (id), event_id INTEGER REFERENCES events (id), due TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('outreach', 'thank-you-email', 'handwritten-note', 'event-note', 'twitter-reply', 'twice-yearly-update', 'job-announcement', 'application-followup', 'intro-email')), reason TEXT, status TEXT NOT NULL DEFAULT 'planned' CHECK (status IN ('planned', 'drafted', 'sent', 'skipped')), draft TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE tracks (id INTEGER PRIMARY KEY, slug TEXT UNIQUE NOT NULL, title TEXT NOT NULL, area TEXT NOT NULL, audience TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'measured', impact TEXT NOT NULL, effort TEXT NOT NULL, baseline_metric TEXT NOT NULL, current_metric TEXT NOT NULL, target_metric TEXT NOT NULL, issue_uri TEXT, notes TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE triage_decisions (canonical_uri TEXT PRIMARY KEY, source TEXT NOT NULL, first_seen INTEGER NOT NULL DEFAULT (unixepoch ()), verdict TEXT NOT NULL, why TEXT NOT NULL)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE xmas_gifts (id INTEGER PRIMARY KEY, person_id INTEGER NOT NULL REFERENCES xmas_people (id), idea TEXT NOT NULL, price_usd REAL, link TEXT, status TEXT NOT NULL DEFAULT 'idea' CHECK (status IN ('idea','chosen','ordered','arrived','wrapped','given')), ship_by TEXT, notes TEXT, created_at TEXT NOT NULL DEFAULT (strftime ('%Y-%m-%dT%H:%M:%SZ', 'now')))"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE xmas_people (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, relation TEXT, budget_usd REAL, interests TEXT, notes TEXT)"
+    },
+    {
+      "kind": "table",
+      "occurrences": 1,
+      "sql": "CREATE TABLE xmas_wishlist (id INTEGER PRIMARY KEY, item TEXT NOT NULL, slot TEXT NOT NULL DEFAULT 'parents' CHECK (slot IN ('santa','parents','sibling','undecided')), price_usd REAL, link TEXT, why TEXT, status TEXT NOT NULL DEFAULT 'maybe' CHECK (status IN ('maybe','on_list','cut')), created_at TEXT NOT NULL DEFAULT (strftime ('%Y-%m-%dT%H:%M:%SZ', 'now')))"
+    },
+    {
+      "kind": "trigger",
+      "occurrences": 1,
+      "sql": "CREATE TRIGGER _cairn_headlines_cap BEFORE INSERT ON headlines WHEN (SELECT count (*) FROM headlines WHERE until > strftime ('%Y-%m-%dT%H:%M:%SZ', 'now')) >= 10 BEGIN\nSELECT RAISE (ABORT, '10 headlines are live: retire one with patch cairn:~/db/headlines/<id> {retire:true} before adding, or append to cairn:~/db/headlines, which retires the oldest line the operator has read');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "occurrences": 106,
+      "sql": "CREATE TRIGGER _cairn_headlines_cap BEFORE INSERT ON headlines WHEN (SELECT count (*) FROM headlines WHERE until > strftime ('%Y-%m-%dT%H:%M:%SZ', 'now')) >= 10 BEGIN SELECT RAISE (ABORT, '10 headlines are live: retire one with patch cairn:~/db/headlines/<id> {retire:true} before adding, or append to cairn:~/db/headlines, which retires the oldest line the operator has read'); END"
+    },
+    {
+      "kind": "trigger",
+      "occurrences": 1,
+      "sql": "CREATE TRIGGER _cairn_headlines_ref_insert BEFORE INSERT ON headlines WHEN NOT (NEW.ref LIKE 'cairn://%' OR NEW.ref LIKE 'https://%') BEGIN\nSELECT RAISE (ABORT, 'a headline ref is one canonical link, cairn://p/<project>/... or https://...: cairn:~/ and cairn:@/ are relative to the writer, so write the cairn://p/ address they resolve to');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "occurrences": 106,
+      "sql": "CREATE TRIGGER _cairn_headlines_ref_insert BEFORE INSERT ON headlines WHEN NOT (NEW.ref LIKE 'cairn://%' OR NEW.ref LIKE 'https://%') BEGIN SELECT RAISE (ABORT, 'a headline ref is one canonical link, cairn://p/<project>/... or https://...: cairn:~/ and cairn:@/ are relative to the writer, so write the cairn://p/ address they resolve to'); END"
+    },
+    {
+      "kind": "trigger",
+      "occurrences": 1,
+      "sql": "CREATE TRIGGER _cairn_headlines_ref_update BEFORE UPDATE OF ref ON headlines WHEN NOT (NEW.ref LIKE 'cairn://%' OR NEW.ref LIKE 'https://%') BEGIN\nSELECT RAISE (ABORT, 'a headline ref is one canonical link, cairn://p/<project>/... or https://...: cairn:~/ and cairn:@/ are relative to the writer, so write the cairn://p/ address they resolve to');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "occurrences": 106,
+      "sql": "CREATE TRIGGER _cairn_headlines_ref_update BEFORE UPDATE OF ref ON headlines WHEN NOT (NEW.ref LIKE 'cairn://%' OR NEW.ref LIKE 'https://%') BEGIN SELECT RAISE (ABORT, 'a headline ref is one canonical link, cairn://p/<project>/... or https://...: cairn:~/ and cairn:@/ are relative to the writer, so write the cairn://p/ address they resolve to'); END"
+    },
+    {
+      "kind": "trigger",
+      "occurrences": 1,
+      "sql": "CREATE TRIGGER _cairn_headlines_until_insert BEFORE INSERT ON headlines WHEN NEW.until NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z' BEGIN\nSELECT RAISE (ABORT, 'a headline until is UTC to the second, YYYY-MM-DDTHH:MM:SSZ (e.g. 2026-11-14T17:00:00Z)');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "occurrences": 106,
+      "sql": "CREATE TRIGGER _cairn_headlines_until_insert BEFORE INSERT ON headlines WHEN NEW.until NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z' BEGIN SELECT RAISE (ABORT, 'a headline until is UTC to the second, YYYY-MM-DDTHH:MM:SSZ (e.g. 2026-11-14T17:00:00Z)'); END"
+    },
+    {
+      "kind": "trigger",
+      "occurrences": 1,
+      "sql": "CREATE TRIGGER _cairn_headlines_until_update BEFORE UPDATE OF until ON headlines WHEN NEW.until NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z' BEGIN\nSELECT RAISE (ABORT, 'a headline until is UTC to the second, YYYY-MM-DDTHH:MM:SSZ (e.g. 2026-11-14T17:00:00Z)');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "occurrences": 106,
+      "sql": "CREATE TRIGGER _cairn_headlines_until_update BEFORE UPDATE OF until ON headlines WHEN NEW.until NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z' BEGIN SELECT RAISE (ABORT, 'a headline until is UTC to the second, YYYY-MM-DDTHH:MM:SSZ (e.g. 2026-11-14T17:00:00Z)'); END"
+    },
+    {
+      "kind": "trigger",
+      "occurrences": 2,
+      "sql": "CREATE TRIGGER _cairn_intent_singleton BEFORE DELETE ON intent BEGIN\nSELECT RAISE (ABORT, 'intent is one row: patch cairn:~/db/intent/1 instead');\nEND"
+    },
+    {
+      "kind": "trigger",
+      "occurrences": 105,
+      "sql": "CREATE TRIGGER _cairn_intent_singleton BEFORE DELETE ON intent BEGIN SELECT RAISE (ABORT, 'intent is one row: patch cairn:~/db/intent/1 instead'); END"
+    },
+    {
+      "kind": "trigger",
+      "occurrences": 2,
+      "sql": "CREATE TRIGGER _cairn_intent_touch AFTER UPDATE ON intent WHEN NEW.updated_at IS OLD.updated_at BEGIN\nUPDATE intent SET updated_at = strftime ('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = NEW.id;\nEND"
+    },
+    {
+      "kind": "trigger",
+      "occurrences": 105,
+      "sql": "CREATE TRIGGER _cairn_intent_touch AFTER UPDATE ON intent WHEN NEW.updated_at IS OLD.updated_at BEGIN UPDATE intent SET updated_at = strftime ('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = NEW.id; END"
+    },
+    {
+      "kind": "trigger",
+      "occurrences": 2,
+      "sql": "CREATE TRIGGER _cairn_journal_resolve AFTER UPDATE OF resolution ON journal WHEN NEW.resolution IS NOT NULL AND NEW.resolved_at IS NULL BEGIN\nUPDATE journal SET resolved_at = strftime ('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = NEW.id;\nEND"
+    },
+    {
+      "kind": "trigger",
+      "occurrences": 105,
+      "sql": "CREATE TRIGGER _cairn_journal_resolve AFTER UPDATE OF resolution ON journal WHEN NEW.resolution IS NOT NULL AND NEW.resolved_at IS NULL BEGIN UPDATE journal SET resolved_at = strftime ('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = NEW.id; END"
+    }
+  ],
+  "savedQueries": [
+    {
+      "source": "Saved query text, app-SQL target",
+      "sql": "SELECT error_shape, verb, target_kind, count(*) AS n, count(DISTINCT run_id) AS runs, min(error_excerpt) AS example FROM tool_invocations WHERE ts > unixepoch('now') - 1209600 AND error_shape IS NOT NULL GROUP BY error_shape, verb, target_kind ORDER BY n DESC, error_shape, verb, target_kind LIMIT 40"
+    }
+  ]
+}
