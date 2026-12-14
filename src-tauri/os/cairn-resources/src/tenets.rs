@@ -10,7 +10,9 @@ use cairn_uri::{build_project_tenets_uri, build_thread_uri};
 
 use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
 use cairn_core::internal::storage::LocalDb;
-use cairn_core::tenets::{TenetFilter, TenetStatus, TenetView, Verdict};
+use cairn_core::tenets::{
+    RevisionState, TenetFilter, TenetRevision, TenetStatus, TenetView, Verdict,
+};
 
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
@@ -72,17 +74,30 @@ fn thread_link(view: &TenetView) -> String {
     }
 }
 
-/// Each erratum with who wrote it and when, on one line, so a multi-line
-/// correction stays inside its list item.
-fn errata_lines(view: &TenetView) -> impl Iterator<Item = String> + '_ {
-    view.errata.iter().map(|erratum| {
-        format!(
-            "{} ({}, {})",
-            one_line(&erratum.text),
-            erratum.by,
-            cairn_core::internal::clock::age(erratum.at)
-        )
-    })
+/// The revisions after the first that were in force, oldest first: the
+/// amendments a reader compares with what the operator answered.
+fn amendments(view: &TenetView) -> impl Iterator<Item = &TenetRevision> + '_ {
+    view.revisions
+        .iter()
+        .filter(|revision| revision.revision > 1 && revision.state.was_in_force())
+}
+
+/// The verdict line of an answered rewording.
+fn rewording_verdict(revision: &TenetRevision) -> Option<String> {
+    let verdict = match revision.verdict? {
+        Verdict::Yes => "approved: yes",
+        Verdict::YourCall => "approved: your call (the thread's judgment, trusted)",
+        Verdict::No => "declined: no",
+    };
+    Some(format!(
+        "Rewording at revision {} {verdict} — {}, {}",
+        revision.revision,
+        revision.answerer_label.as_deref().unwrap_or("unattributed"),
+        revision
+            .answered_at
+            .map(cairn_core::internal::clock::age)
+            .unwrap_or_else(|| "at an unrecorded time".into())
+    ))
 }
 
 fn summary(view: &TenetView) -> String {
@@ -100,8 +115,18 @@ fn summary(view: &TenetView) -> String {
     if let Some(comment) = &row.comment {
         out.push_str(&format!("- Comment: {comment}\n"));
     }
-    for line in errata_lines(view) {
-        out.push_str(&format!("- Erratum: {line}\n"));
+    let amended = amendments(view).count();
+    if amended > 0 {
+        out.push_str(&format!(
+            "- Amended ×{amended} (revision {})\n",
+            row.revision
+        ));
+    }
+    if let Some(rewording) = &view.rewording {
+        out.push_str(&format!(
+            "- Rewording awaits the operator (revision {}): {}\n",
+            rewording.revision, rewording.statement
+        ));
     }
     out.push_str(&format!("- Thread: {}\n", thread_link(view)));
     if let Some(slug) = &row.slug {
@@ -156,7 +181,7 @@ pub(crate) async fn collection_page(
             .parse::<usize>()
             .map_err(|_| "tenets offset must be a whole number".to_string())?,
     };
-    let (statuses, oldest_first) = cairn_core::tenets::status_filter(value(params, "status"))?;
+    let selection = cairn_core::tenets::status_filter(value(params, "status"))?;
     let project_id = project_id(db, project_key).await?;
     let thread_id = match value(params, "thread") {
         None => None,
@@ -166,13 +191,12 @@ pub(crate) async fn collection_page(
         ),
     };
     let filter = TenetFilter {
-        statuses,
         thread_id,
         slug: value(params, "slug").map(str::to_string),
         search: value(params, "search").map(str::to_string),
-        oldest_first,
         offset,
         limit,
+        ..selection
     };
     let (views, total) = cairn_core::tenets::list_counted(db, &project_id, &filter).await?;
     let page = |body: String, unit_ends: Option<Vec<usize>>| RecordPage {
@@ -270,11 +294,21 @@ async fn entity(
     params: &[QueryParam],
 ) -> Result<String, String> {
     for param in params {
-        if param.key != "format" {
+        if param.key != "format" && param.key != "revision" {
             return Err(format!("Unsupported tenet query parameter: {}", param.key));
         }
     }
     let json = wants_json(params)?;
+    let revision = match value(params, "revision") {
+        None => None,
+        Some(revision) => Some(
+            revision
+                .parse::<i64>()
+                .ok()
+                .filter(|revision| *revision > 0)
+                .ok_or_else(|| "tenet revision must be a positive integer".to_string())?,
+        ),
+    };
     let project_id = project_id(db, project_key).await?;
     let number = cairn_core::tenets::resolve_number(db, &project_id, key)
         .await?
@@ -282,10 +316,185 @@ async fn entity(
     let view = cairn_core::tenets::get(db, &project_id, number)
         .await?
         .ok_or_else(|| format!("No tenet #{number} in project {project_key}."))?;
+    if let Some(revision) = revision {
+        let found = view
+            .revisions
+            .iter()
+            .find(|candidate| candidate.revision == revision)
+            .ok_or_else(|| {
+                format!(
+                    "Tenet #{number} has no revision {revision}; its revisions run 1 to {}.",
+                    view.revisions
+                        .last()
+                        .map(|last| last.revision)
+                        .unwrap_or(view.row.revision)
+                )
+            })?;
+        if json {
+            return serde_json::to_string(found).map_err(|error| error.to_string());
+        }
+        return Ok(render_revision(&view, found));
+    }
     if json {
         return serde_json::to_string(&view).map_err(|error| error.to_string());
     }
     Ok(render_entity(&view))
+}
+
+/// `?revision=N`: one revision whole, under a banner naming the revision in
+/// force.
+fn render_revision(view: &TenetView, revision: &TenetRevision) -> String {
+    let row = &view.row;
+    let standing = match revision.state {
+        RevisionState::Current => "the revision in force".to_string(),
+        RevisionState::Past => format!("was in force; revision {} is now", row.revision),
+        RevisionState::Awaiting => format!(
+            "a rewording awaiting the operator; revision {} is in force",
+            row.revision
+        ),
+        RevisionState::Approved => match view
+            .revisions
+            .iter()
+            .find(|other| other.adopted_revision == Some(revision.revision))
+        {
+            Some(adopting) => format!(
+                "a rewording the operator approved, put in force by revision {}",
+                adopting.revision
+            ),
+            None => "a rewording the operator approved".to_string(),
+        },
+        RevisionState::Declined => format!(
+            "a rewording the operator declined; revision {} is in force",
+            row.revision
+        ),
+        RevisionState::Withdrawn => format!(
+            "a rewording withdrawn by its thread; revision {} is in force",
+            row.revision
+        ),
+    };
+    let mut out = format!(
+        "# Tenet #{} · revision {}\n\n> Revision {} of [#{}]({}): {standing}.\n\n{}\n\n",
+        row.number, revision.revision, revision.revision, row.number, view.uri, revision.statement
+    );
+    if let Some(rationale) = &revision.rationale {
+        out.push_str(&format!("## Rationale\n\n{rationale}\n\n"));
+    }
+    out.push_str(&format!(
+        "## Revision\n\n- Written by {}, {}\n",
+        revision.by,
+        cairn_core::internal::clock::age(revision.at)
+    ));
+    match &revision.reason {
+        Some(reason) => out.push_str(&format!("- Reason: {}\n", one_line(reason))),
+        None => out.push_str("- The proposal as made\n"),
+    }
+    if row.answered_revision == Some(revision.revision) {
+        out.push_str("- The operator's verdict answered this revision\n");
+    }
+    if let Some(line) = rewording_verdict(revision) {
+        out.push_str(&format!("- {line}\n"));
+    }
+    out
+}
+
+/// The diff of `revision` against the in-force revision before it, statement
+/// and rationale each when it changed.
+fn amendment_diff(previous: &TenetRevision, revision: &TenetRevision) -> String {
+    let mut out = String::new();
+    let mut block = |label: &str, from: &str, to: &str| {
+        out.push_str(&format!(
+            "{label}:\n\n~~~diff\n{}~~~\n\n",
+            cairn_core::tenets::revision_diff(from, to, previous.revision, revision.revision)
+        ));
+    };
+    if previous.statement != revision.statement {
+        block("Statement", &previous.statement, &revision.statement);
+    }
+    if previous.rationale != revision.rationale {
+        block(
+            "Rationale",
+            previous.rationale.as_deref().unwrap_or_default(),
+            revision.rationale.as_deref().unwrap_or_default(),
+        );
+    }
+    out
+}
+
+/// `## Amendments`: each revision after the first that was in force, with its
+/// reason and its diff against the one before it, so a removed line always
+/// shows; then any rewording that did not take force.
+fn render_amendments(view: &TenetView, out: &mut String) {
+    let unadopted: Vec<&TenetRevision> = view
+        .revisions
+        .iter()
+        .filter(|revision| {
+            matches!(
+                revision.state,
+                RevisionState::Declined | RevisionState::Withdrawn
+            )
+        })
+        .collect();
+    if amendments(view).next().is_none() && unadopted.is_empty() {
+        return;
+    }
+    out.push_str("## Amendments\n\n");
+    if let Some(answered) = view.row.answered_revision {
+        out.push_str(&format!(
+            "Answered at revision {answered}; in force: revision {}. Read any revision whole at {}?revision=N.\n\n",
+            view.row.revision, view.uri
+        ));
+    } else {
+        out.push_str(&format!(
+            "In force: revision {}. Read any revision whole at {}?revision=N.\n\n",
+            view.row.revision, view.uri
+        ));
+    }
+    let mut previous: Option<&TenetRevision> = view
+        .revisions
+        .iter()
+        .find(|revision| revision.revision == 1);
+    for revision in amendments(view) {
+        out.push_str(&format!(
+            "### Revision {} · {}, {}\n\n",
+            revision.revision,
+            revision.by,
+            cairn_core::internal::clock::age(revision.at)
+        ));
+        if let Some(reason) = &revision.reason {
+            out.push_str(&format!("Reason: {}\n\n", one_line(reason)));
+        }
+        let adopted = revision.adopted_revision.and_then(|adopted| {
+            view.revisions
+                .iter()
+                .find(|other| other.revision == adopted)
+        });
+        if let Some(line) = adopted.and_then(rewording_verdict) {
+            out.push_str(&format!("{line}; this revision put it in force\n\n"));
+        }
+        if let Some(previous) = previous {
+            out.push_str(&amendment_diff(previous, revision));
+        }
+        previous = Some(revision);
+    }
+    for revision in unadopted {
+        let fate = match revision.state {
+            RevisionState::Declined => {
+                rewording_verdict(revision).unwrap_or_else(|| "Rewording declined".to_string())
+            }
+            _ => format!(
+                "Rewording at revision {} withdrawn by its thread",
+                revision.revision
+            ),
+        };
+        out.push_str(&format!(
+            "- {fate}: {} ({}, {}; reason: {})\n",
+            revision.statement,
+            revision.by,
+            cairn_core::internal::clock::age(revision.at),
+            revision.reason.as_deref().map(one_line).unwrap_or_default()
+        ));
+    }
+    out.push('\n');
 }
 
 /// `cairn://p/{project}/tenets/{n}?judgement=<issue URI>`: why tenet `n` was
@@ -368,27 +577,52 @@ fn supersedes_line(status: TenetStatus, previous: &str) -> String {
 fn render_entity(view: &TenetView) -> String {
     let row = &view.row;
     let mut out = format!(
-        "# Tenet #{} · {}\n\n{}\n\n",
+        "# Tenet #{} · {}{}\n\n{}\n\n",
         row.number,
         row.status.as_str(),
+        if view.rewording.is_some() {
+            " · rewording awaits verdict"
+        } else {
+            ""
+        },
         row.statement,
     );
     if let Some(rationale) = &row.rationale {
         out.push_str(&format!("## Rationale\n\n{rationale}\n\n"));
     }
-    if !view.errata.is_empty() {
-        out.push_str("## Errata\n\n");
-        for line in errata_lines(view) {
-            out.push_str(&format!("- {line}\n"));
-        }
-        out.push('\n');
+    if let Some(rewording) = &view.rewording {
+        out.push_str(&format!(
+            "## Rewording awaiting the operator\n\nRevision {} by {}, {}. The approved wording stays in force until the operator answers.\n\n- In force: {}\n- Proposed: {}\n- Reason: {}\n\n",
+            rewording.revision,
+            rewording.by,
+            cairn_core::internal::clock::age(rewording.at),
+            row.statement,
+            rewording.statement,
+            rewording.reason.as_deref().map(one_line).unwrap_or_default()
+        ));
     }
+    render_amendments(view, &mut out);
     out.push_str("## Verdict\n\n");
     if let Some(line) = verdict_line(view) {
         out.push_str(&format!("- {line}\n"));
     }
+    if let Some(answered) = row.answered_revision.filter(|_| row.revision > 1) {
+        out.push_str(&format!("- Answered at revision {answered}\n"));
+    }
     if let Some(comment) = &row.comment {
         out.push_str(&format!("- Comment: {comment}\n"));
+    }
+    for revision in view
+        .revisions
+        .iter()
+        .filter(|revision| revision.verdict.is_some())
+    {
+        if let Some(line) = rewording_verdict(revision) {
+            out.push_str(&format!("- {line}\n"));
+        }
+        if let Some(comment) = &revision.comment {
+            out.push_str(&format!("  Comment: {comment}\n"));
+        }
     }
     out.push_str(&format!("- {}\n\n", view.policy_label));
 

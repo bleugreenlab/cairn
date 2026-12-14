@@ -2138,7 +2138,7 @@ async fn relevance_rank(
     db: &LocalDb,
     input: &TenetSelection<'_>,
 ) -> Result<Option<Vec<RankedTenet>>, String> {
-    use cairn_core::tenets::evidence::vectors::{project_tenet_vectors, resource_vector};
+    use cairn_core::tenets::evidence::vectors::{resource_vector, tenet_vectors_for};
 
     let open_children = db
         .query_all(
@@ -2170,6 +2170,31 @@ async fn relevance_rank(
         return Ok(None);
     }
 
+    let approved = cairn_core::tenets::list(
+        db,
+        input.project_id,
+        &cairn_core::tenets::TenetFilter {
+            statuses: vec![TenetStatus::Approved],
+            ..Default::default()
+        },
+    )
+    .await?;
+    // The tenets ranked: the thread's own approved ones and every other
+    // thread's. Each is compared through a vector of its wording as it reads
+    // now, never one left over from a wording a rewording replaced.
+    let candidates: Vec<TenetView> = input
+        .own
+        .iter()
+        .filter(|view| view.row.status == TenetStatus::Approved)
+        .cloned()
+        .chain(
+            approved
+                .iter()
+                .filter(|view| view.row.proposing_thread_id != input.thread_id)
+                .cloned(),
+        )
+        .collect();
+
     // A piece of work is compared only with tenets embedded in its own space.
     let mut tenet_vectors: Vec<(
         cairn_core::internal::embeddings::VectorKey,
@@ -2179,7 +2204,7 @@ async fn relevance_rank(
         if tenet_vectors.iter().any(|(known, _)| known == key) {
             continue;
         }
-        let vectors = project_tenet_vectors(input.vectors, input.project_key, key)
+        let vectors = tenet_vectors_for(input.vectors, input.project_key, key, &candidates)
             .await
             .map_err(|error| format!("failed to read tenet vectors: {error}"))?;
         tenet_vectors.push((key.clone(), vectors));
@@ -2223,15 +2248,6 @@ async fn relevance_rank(
     }
     scored_own.sort_by(best_first);
 
-    let approved = cairn_core::tenets::list(
-        db,
-        input.project_id,
-        &cairn_core::tenets::TenetFilter {
-            statuses: vec![TenetStatus::Approved],
-            ..Default::default()
-        },
-    )
-    .await?;
     let mut related: Vec<(f32, TenetView)> = approved
         .into_iter()
         .filter(|view| view.row.proposing_thread_id != input.thread_id)
@@ -2323,10 +2339,13 @@ fn render_tenets(projection: &ThreadRecord, ranked: &[RankedTenet]) -> RenderedT
         .iter()
         .filter(|view| view.row.status != TenetStatus::Withdrawn)
         .collect();
+    // The thread's proposals awaiting a verdict, and its rewordings of
+    // approved tenets awaiting one; every other section reads the wording in
+    // force.
     let mut awaiting: Vec<&TenetView> = visible
         .iter()
         .copied()
-        .filter(|view| view.row.status == TenetStatus::Proposed)
+        .filter(|view| view.row.status == TenetStatus::Proposed || view.rewording.is_some())
         .collect();
     awaiting.sort_by_key(|view| view.row.number);
     if !awaiting.is_empty() {
@@ -2422,6 +2441,18 @@ fn tenet_date(at: i64) -> String {
 }
 
 fn render_awaiting_tenet(view: &TenetView) -> String {
+    if let Some(rewording) = view
+        .rewording
+        .as_ref()
+        .filter(|_| view.row.status != TenetStatus::Proposed)
+    {
+        return format!(
+            "- **#{}** rewording (proposed {}) — {}\n",
+            view.row.number,
+            tenet_date(rewording.at),
+            rewording.statement
+        );
+    }
     format!(
         "- **#{}** (proposed {}) — {}\n",
         view.row.number,
@@ -4348,6 +4379,8 @@ mod tests {
             answer_source: answered.then_some(AnswerSource::Device),
             answered_at: answered.then_some(1_700_000_000 + number),
             supersedes: Vec::new(),
+            revision: 1,
+            answered_revision: answered.then_some(1),
             origin: TenetOrigin::Standing,
             legacy: None,
             contradiction_alerted_at: None,
@@ -4368,7 +4401,8 @@ mod tests {
             answerer_label: answered.then(|| "anonymous device d-1".to_string()),
             policy_label: "Releases on: answered".into(),
             gates: Vec::new(),
-            errata: Vec::new(),
+            revisions: Vec::new(),
+            rewording: None,
             evidence: Vec::new(),
             thread_your_calls: 0,
             row,
@@ -6866,6 +6900,36 @@ mod tests {
             rank_with(&db, &stale).await[..3],
             [(2, true), (1, true), (4, true)]
         );
+    }
+
+    /// A vector stored for wording a tenet no longer carries (an embedding of
+    /// the old wording that landed after a rewording was approved) does not
+    /// rank it; one of the wording in force does.
+    #[tokio::test]
+    async fn a_vector_of_replaced_wording_does_not_rank_a_tenet() {
+        let db = relevance_db("seed-relevance-stale.db").await;
+        store_vector(&db, &open_child_uri(&db).await, &[1.0, 0.0, 0.0]).await;
+        other_thread_tenet(&db, 10, "Near rule").await;
+        let store_for = |text: &'static str| {
+            let db = &db;
+            async move {
+                cairn_core::internal::embeddings::queries::upsert_resource_embedding_for_text_async(
+                    db,
+                    "cairn://p/prj/tenets/10",
+                    &cairn_core::internal::embeddings::vector::to_bytes(&[1.0, 0.0, 0.0]),
+                    "cohere-embed-v4",
+                    3,
+                    text,
+                )
+                .await
+                .unwrap();
+            }
+        };
+        let own = vec![tenet(1, TenetStatus::Approved, "One")];
+        store_for("Old rule").await;
+        assert_eq!(rank_with(&db, &own).await, [(1, true)]);
+        store_for("Near rule").await;
+        assert_eq!(rank_with(&db, &own).await, [(1, true), (10, false)]);
     }
 
     #[tokio::test]

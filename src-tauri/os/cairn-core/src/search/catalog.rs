@@ -184,11 +184,6 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
         &["operator_messages"],
     ),
     later(
-        "Tenet errata",
-        "an address for an erratum",
-        &["tenet_errata"],
-    ),
-    later(
         "Inference draft rationale",
         "a small kind",
         &["inference_draft_summaries"],
@@ -204,6 +199,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
         &["resource_notices"],
     ),
     // Never.
+    never("Tenet revisions", Reason::Derived, &["tenet_revisions"]),
     never(
         "Tenet evidence",
         Reason::Derived,

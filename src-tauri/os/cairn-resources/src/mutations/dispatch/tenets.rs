@@ -1,6 +1,6 @@
-//! Tenet mutations: a thread proposes, withdraws, dismisses evidence that
-//! misreads the work, and appends errata to its rationale; nothing here
-//! answers.
+//! Tenet mutations: a thread proposes, amends its tenet in place, withdraws a
+//! pending proposal or rewording, and dismisses evidence that misreads the
+//! work; nothing here answers.
 //!
 //! A resource write carries no verified operator credential, and a request
 //! with no run identity is indistinguishable from an agent shell that dropped
@@ -13,12 +13,24 @@ use super::append_payload;
 use cairn_core::internal::mcp::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
-use cairn_core::tenets::{Proposal, Proposer, TenetOrigin, TenetStatus};
+use cairn_core::tenets::{Amendment, Proposal, Proposer, TenetOrigin, TenetStatus};
 use cairn_uri::{build_project_tenets_uri, CairnResource};
 
-/// Payload keys a tenet patch may carry. Anything else is an attempt to edit
-/// the tenet, which is refused as such rather than as an unknown key.
-const PATCH_KEYS: &[&str] = &["withdraw", "dismiss", "erratum", "verdict", "comment"];
+/// Payload keys a tenet patch may carry. Anything else is refused naming the
+/// keys an amendment takes, rather than as a bare unknown key.
+const PATCH_KEYS: &[&str] = &[
+    "withdraw",
+    "dismiss",
+    "statement",
+    "rationale",
+    "addition",
+    "reason",
+    "verdict",
+    "comment",
+];
+
+/// The keys of an amendment.
+const AMEND_KEYS: &[&str] = &["statement", "rationale", "addition", "reason"];
 
 /// The proposing run: its authenticated principal and its thread lineage, in
 /// the database that owns `project`.
@@ -204,10 +216,76 @@ async fn dismiss(
     ))
 }
 
-/// The proposing thread's erratum on its tenet. A run that acts for no thread
-/// is refused naming the thread that can, as one acting for another thread is.
+/// `payload`'s amendment keys, each a string.
+fn amendment(
+    index: usize,
+    item: &ChangeItem,
+    payload: &serde_json::Value,
+) -> ResourceMutationResult<Amendment> {
+    let text = |key: &str| -> ResourceMutationResult<Option<String>> {
+        match payload.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(value) => value
+                .as_str()
+                .map(|text| Some(text.to_string()))
+                .ok_or_else(|| {
+                    build_failure(
+                        index,
+                        item,
+                        format!(
+                            "payload.{key} must be a string; amend a tenet with {}",
+                            cairn_core::tenets::AMEND_KEYS
+                        ),
+                    )
+                }),
+        }
+    };
+    Ok(Amendment {
+        statement: text("statement")?,
+        rationale: text("rationale")?,
+        addition: text("addition")?,
+        reason: text("reason")?.unwrap_or_default(),
+    })
+}
+
+/// The reply to an amendment, naming what happened.
+fn amended_summary(uri: &str, amended: &cairn_core::tenets::Amended) -> String {
+    let mut parts = Vec::new();
+    if let Some(revision) = amended.applied {
+        parts.push(match (amended.status, amended.reworded) {
+            (TenetStatus::Proposed, true) => format!(
+                "Reworded pending tenet {uri} in place (revision {revision}); the operator answers the wording as it now reads"
+            ),
+            (TenetStatus::Proposed, false) => format!(
+                "Amended the rationale of pending tenet {uri} (revision {revision})"
+            ),
+            _ => format!(
+                "Amended the rationale of tenet {uri} (revision {revision}); no verdict needed"
+            ),
+        });
+    }
+    if let Some(revision) = amended.awaiting {
+        let mut opened = format!(
+            "Opened a rewording of approved tenet {uri} for the operator (revision {revision}); the approved wording stays in force until he answers"
+        );
+        if let Some(replaced) = amended.replaced {
+            opened.push_str(&format!(
+                ". It replaces the rewording at revision {replaced}, now withdrawn"
+            ));
+        }
+        parts.push(opened);
+    }
+    format!(
+        "{}. Every earlier revision stays readable at {uri}?revision=N.",
+        parts.join(". ")
+    )
+}
+
+/// The proposing thread's amendment of its tenet. A run that acts for no
+/// thread is refused naming the thread that can, as one acting for another
+/// thread is.
 #[allow(clippy::too_many_arguments)]
-async fn erratum(
+async fn amend(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     index: usize,
@@ -215,18 +293,12 @@ async fn erratum(
     dry_run: bool,
     project: &str,
     key: &str,
-    value: &serde_json::Value,
+    payload: &serde_json::Value,
 ) -> ResourceMutationResult<String> {
-    let text = value.as_str().ok_or_else(|| {
-        build_failure(
-            index,
-            item,
-            "payload.erratum must be a string: what in the rationale was wrong and what it should say",
-        )
-    })?;
+    let amendment = amendment(index, item, payload)?;
     if dry_run {
         return Ok(format!(
-            "Would append an erratum to tenet {}/{key}",
+            "Would amend tenet {}/{key}",
             build_project_tenets_uri(project)
         ));
     }
@@ -248,11 +320,11 @@ async fn erratum(
             return Err(build_failure(
                 index,
                 item,
-                cairn_core::tenets::erratum_non_proposer_refusal(number, &proposing),
+                cairn_core::tenets::amend_non_proposer_refusal(number, &proposing),
             ));
         }
     };
-    cairn_core::tenets::append_erratum(
+    let amended = cairn_core::tenets::amend(
         &db,
         orch.services.emitter.as_ref(),
         orch.services.clock.now(),
@@ -260,13 +332,13 @@ async fn erratum(
         number,
         &proposer.thread_id,
         &proposer.principal,
-        text,
+        amendment,
     )
     .await
     .map_err(|error| build_failure(index, item, error))?;
-    Ok(format!(
-        "Appended an erratum to tenet {}: it reads beneath the rationale with your thread and the time. The statement and any verdict are unchanged.",
-        cairn_core::tenets::tenet_uri(project, number)
+    Ok(amended_summary(
+        &cairn_core::tenets::tenet_uri(project, number),
+        &amended,
     ))
 }
 
@@ -290,51 +362,30 @@ pub(super) fn retired_shape_refusal(resource: &CairnResource, item: &ChangeItem)
         .then(|| cairn_core::tenets::retired_proposal_shape_refusal("payload."))
 }
 
-/// Why a write to tenet `key` is an edit rather than a withdrawal or an
-/// answer, and what to do instead. Runs before the contract gate so a caller
-/// trying to change a tenet hears that tenets are immutable, not that it used
-/// an unknown key.
-pub(super) async fn edit_refusal(
-    orch: &Orchestrator,
-    resource: &CairnResource,
-    item: &ChangeItem,
-) -> Option<String> {
-    let CairnResource::ProjectTenet { project, key } = resource else {
-        return None;
-    };
-    let edits = match item.mode {
-        ChangeMode::Patch => item
-            .payload
-            .as_ref()
-            .and_then(|payload| payload.as_object())
-            .is_some_and(|map| map.keys().any(|key| !PATCH_KEYS.contains(&key.as_str()))),
-        ChangeMode::Append => false,
-        _ => true,
-    };
-    if !edits {
+/// Why a write to a tenet is neither an act nor an amendment, and what to do
+/// instead. Runs before the contract gate so the caller hears how a tenet is
+/// changed, not only that it used an unknown key or mode: a replace or delete
+/// of the whole tenet, the retired `erratum`, or any other key.
+pub(super) fn edit_refusal(resource: &CairnResource, item: &ChangeItem) -> Option<String> {
+    if !matches!(resource, CairnResource::ProjectTenet { .. }) {
         return None;
     }
-    let db = orch.db.for_project(project).await;
-    let answered =
-        match cairn_core::internal::mcp::handlers::run_context::project_id_by_key(&db, project)
-            .await
-        {
-            Ok(project_id) => match cairn_core::tenets::resolve_number(&db, &project_id, key).await
-            {
-                Ok(Some(number)) => cairn_core::tenets::get(&db, &project_id, number)
-                    .await
-                    .ok()
-                    .flatten()
-                    .filter(|view| view.row.status.has_verdict())
-                    .map(|view| view.row.number),
-                _ => None,
-            },
-            Err(_) => None,
-        };
-    Some(match answered {
-        Some(number) => cairn_core::tenets::successor_refusal(number),
-        None => cairn_core::tenets::IMMUTABLE_REFUSAL.to_string(),
-    })
+    match item.mode {
+        ChangeMode::Append => None,
+        ChangeMode::Patch => {
+            let map = item.payload.as_ref()?.as_object()?;
+            if map.contains_key("erratum") {
+                return Some(cairn_core::tenets::ERRATUM_REFUSAL.to_string());
+            }
+            let unknown: Vec<String> = map
+                .keys()
+                .filter(|key| !PATCH_KEYS.contains(&key.as_str()))
+                .cloned()
+                .collect();
+            (!unknown.is_empty()).then(|| cairn_core::tenets::unknown_keys_refusal(&unknown))
+        }
+        _ => Some(cairn_core::tenets::WHOLE_TENET_REFUSAL.to_string()),
+    }
 }
 
 /// A child thread's tenet proposal (tenet 1510), validated as any proposal is
@@ -448,20 +499,22 @@ pub(super) async fn dispatch(
             if payload.get("verdict").is_some() {
                 return Err(build_failure(index, item, verdict_refusal(project, key)));
             }
-            let acts = ["withdraw", "dismiss", "erratum"]
+            let amends = AMEND_KEYS.iter().any(|key| payload.get(*key).is_some());
+            let acts = ["withdraw", "dismiss"]
                 .into_iter()
                 .filter(|act| payload.get(*act).is_some())
-                .count();
+                .count()
+                + usize::from(amends);
             if acts > 1 {
                 return Err(build_failure(
                     index,
                     item,
-                    "withdraw, dismiss, and erratum are separate acts; send each in its own patch",
+                    "withdraw, dismiss, and an amendment are separate acts; send each in its own patch",
                 ));
             }
-            if let Some(value) = payload.get("erratum") {
+            if amends {
                 let summary =
-                    erratum(orch, request, index, item, dry_run, project, key, value).await?;
+                    amend(orch, request, index, item, dry_run, project, key, payload).await?;
                 return Ok(Some(summary));
             }
             if let Some(value) = payload.get("dismiss") {
@@ -473,7 +526,10 @@ pub(super) async fn dispatch(
                 return Err(build_failure(
                     index,
                     item,
-                    "payload.withdraw must be true, payload.dismiss {source, reason} names an evidence row that misreads the work, or payload.erratum corrects a detail of the rationale; a tenet is otherwise immutable",
+                    format!(
+                        "payload.withdraw must be true, payload.dismiss {{source, reason}} names an evidence row that misreads the work, or the patch amends the tenet with {}",
+                        cairn_core::tenets::AMEND_KEYS
+                    ),
                 ));
             }
             if dry_run {
@@ -485,7 +541,7 @@ pub(super) async fn dispatch(
                 let (proposer, db, project_id) =
                     proposer(orch, request, project, index, item).await?;
                 let number = tenet_number(&db, &project_id, key, index, item).await?;
-                let tenet = cairn_core::tenets::withdraw(
+                let withdrawal = cairn_core::tenets::withdraw(
                     &db,
                     orch.services.emitter.as_ref(),
                     orch.services.clock.now(),
@@ -495,11 +551,16 @@ pub(super) async fn dispatch(
                 )
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
-                debug_assert_eq!(tenet.status, TenetStatus::Withdrawn);
-                format!(
-                    "Withdrew tenet {}. To ask again, propose a new tenet.",
-                    cairn_core::tenets::tenet_uri(project, tenet.number)
-                )
+                let uri = cairn_core::tenets::tenet_uri(project, withdrawal.tenet.number);
+                match withdrawal.rewording {
+                    Some(revision) => format!(
+                        "Withdrew the rewording of tenet {uri} (revision {revision}); the approved wording stands."
+                    ),
+                    None => {
+                        debug_assert_eq!(withdrawal.tenet.status, TenetStatus::Withdrawn);
+                        format!("Withdrew tenet {uri}. To ask again, propose a new tenet.")
+                    }
+                }
             }
         }
         _ => return Ok(None),

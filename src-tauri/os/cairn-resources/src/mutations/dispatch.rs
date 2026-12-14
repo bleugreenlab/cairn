@@ -570,7 +570,7 @@ pub async fn dispatch_resource_change_under_store(
     if let Some(refusal) = tenets::retired_shape_refusal(&resource, item) {
         return Err(build_failure(index, item, refusal));
     }
-    if let Some(refusal) = tenets::edit_refusal(orch, &resource, item).await {
+    if let Some(refusal) = tenets::edit_refusal(&resource, item) {
         return Err(build_failure(index, item, refusal));
     }
     gate_resource_change(index, item, &resource)?;

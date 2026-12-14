@@ -117,6 +117,8 @@ fn view(project_key: &str, tenet: FixtureTenet) -> TenetView {
             answer_source: None,
             answered_at: tenet.answered_at,
             supersedes: Vec::new(),
+            revision: 1,
+            answered_revision: Some(1),
             origin: TenetOrigin::Standing,
             legacy: None,
             contradiction_alerted_at: None,
@@ -138,7 +140,8 @@ fn view(project_key: &str, tenet: FixtureTenet) -> TenetView {
         answerer_label: None,
         policy_label: String::new(),
         gates: Vec::new(),
-        errata: Vec::new(),
+        revisions: Vec::new(),
+        rewording: None,
         evidence: Vec::new(),
         thread_your_calls: 0,
     }

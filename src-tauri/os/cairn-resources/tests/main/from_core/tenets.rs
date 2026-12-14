@@ -48,12 +48,9 @@ async fn a_dismissed_row_reads_with_who_dismissed_it_when_and_why() {
     assert!(row("cairn://p/prj/5314")["dismissal"].is_null());
 }
 
-mod errata {
-    use cairn_core::internal::services::testing::CapturingEmitter;
+mod amendments {
     use cairn_core::tenets::testing::*;
-    use cairn_core::tenets::{
-        append_erratum, Proposal, TenetErratum, Verdict, EMPTY_ERRATUM_REFUSAL,
-    };
+    use cairn_core::tenets::{Amendment, Proposal, Verdict};
 
     const CHANNELS: &str = "t-channels";
 
@@ -64,93 +61,129 @@ mod errata {
         }
     }
 
-    /// An erratum corrects the rationale beneath an approved tenet without
-    /// touching what the operator ruled on, and only the proposing thread writes
-    /// one.
+    async fn read(db: &cairn_core::internal::storage::LocalDb, query: &[(&str, &str)]) -> String {
+        let params: Vec<cairn_common::query::QueryParam> = query
+            .iter()
+            .map(|(key, value)| cairn_common::query::QueryParam {
+                key: (*key).into(),
+                value: (*value).into(),
+            })
+            .collect();
+        cairn_resources::testing::tenets::read_entity(db, "prj", "1", &params)
+            .await
+            .unwrap()
+    }
+
+    /// A rationale amended after the verdict reads as the text in force, with
+    /// what the operator answered and a diff that shows the line taken out;
+    /// the answered revision stays readable whole.
     #[tokio::test]
-    async fn an_erratum_reads_beneath_the_rationale_and_leaves_the_verdict_alone() {
-        let db = fixture("tenets-erratum.db").await;
-        let emitter = CapturingEmitter::new();
+    async fn an_amended_rationale_reads_against_what_was_answered() {
+        let db = fixture("tenets-amended-read.db").await;
         let tenet = propose_ok(
             &db,
             &design(),
-            with_rationale("Measurements run on a schedule.", "Tracked in cairn/8247."),
+            with_rationale(
+                "Measurements run on a schedule.",
+                "Tracked in cairn/8247.\nRULED OUT: ad hoc runs.",
+            ),
         )
         .await;
         answer_with(&db, tenet.number, by(Verdict::Yes, human()))
             .await
             .unwrap();
-        let before = view(&db, tenet.number).await;
 
-        let channels = proposer(CHANNELS, "channels");
-        let refused = append_erratum(
+        let refused = amend_as(&db, 1, CHANNELS, added("It is cairn/8248.", "wrong issue"))
+            .await
+            .unwrap_err();
+        assert!(refused.contains("prj/design"), "names who can: {refused}");
+
+        let amended = amend_as(
             &db,
-            &emitter,
-            40,
-            PROJECT,
-            tenet.number,
-            CHANNELS,
-            &channels.principal,
-            "It is cairn/8248.",
+            1,
+            DESIGN,
+            Amendment {
+                rationale: Some("Tracked in cairn/8248.".into()),
+                reason: "wrong issue number".into(),
+                ..Amendment::default()
+            },
         )
         .await
-        .unwrap_err();
-        assert!(refused.contains("prj/design"), "names who can: {refused}");
-        assert_eq!(
-            append_erratum(
-                &db,
-                &emitter,
-                40,
-                PROJECT,
-                tenet.number,
-                DESIGN,
-                &design().principal,
-                "  "
-            )
-            .await
-            .unwrap_err(),
-            EMPTY_ERRATUM_REFUSAL
-        );
+        .unwrap();
+        assert_eq!((amended.applied, amended.awaiting), (Some(2), None));
 
-        append_erratum(
+        let page = read(&db, &[]).await;
+        let at = |needle: &str| {
+            page.find(needle)
+                .unwrap_or_else(|| panic!("{needle} in {page}"))
+        };
+        assert!(at("## Rationale") < at("## Amendments") && at("## Amendments") < at("## Verdict"));
+        assert!(
+            page.contains("Answered at revision 1; in force: revision 2"),
+            "{page}"
+        );
+        assert!(page.contains("Reason: wrong issue number"), "{page}");
+        assert!(
+            page.contains("-RULED OUT: ad hoc runs."),
+            "a removed line shows: {page}"
+        );
+        assert!(page.contains("+Tracked in cairn/8248."), "{page}");
+        assert!(page.contains("Approved: yes"));
+
+        let first = read(&db, &[("revision", "1")]).await;
+        assert!(first.contains("# Tenet #1 · revision 1"), "{first}");
+        assert!(first.contains("RULED OUT: ad hoc runs."), "{first}");
+        assert!(first.contains("The operator's verdict answered this revision"));
+        assert!(read_err(&db, "9").await.contains("no revision 9"));
+    }
+
+    async fn read_err(db: &cairn_core::internal::storage::LocalDb, revision: &str) -> String {
+        cairn_resources::testing::tenets::read_entity(
+            db,
+            "prj",
+            "1",
+            &[cairn_common::query::QueryParam {
+                key: "revision".into(),
+                value: revision.into(),
+            }],
+        )
+        .await
+        .unwrap_err()
+    }
+
+    /// A rewording of an approved tenet reads beside the wording in force,
+    /// which the page keeps as the statement until the operator answers.
+    #[tokio::test]
+    async fn an_open_rewording_reads_beside_the_wording_in_force() {
+        let db = fixture("tenets-rewording-read.db").await;
+        propose_ok(&db, &design(), proposal("Releases ship from main.")).await;
+        answer_with(&db, 1, by(Verdict::Yes, human()))
+            .await
+            .unwrap();
+        amend_as(
             &db,
-            &emitter,
-            50,
-            PROJECT,
-            tenet.number,
+            1,
             DESIGN,
-            &design().principal,
-            "The scheduled-measurement issue is cairn/8248, not cairn/8247.",
+            reworded("Releases ship from main only.", "tighter"),
         )
         .await
         .unwrap();
 
-        let after = view(&db, tenet.number).await;
-        assert_eq!(
-            after.row, before.row,
-            "statement, rationale, verdict and row untouched"
+        let page = read(&db, &[]).await;
+        assert!(
+            page.starts_with(
+                "# Tenet #1 · approved · rewording awaits verdict\n\nReleases ship from main.\n"
+            ),
+            "{page}"
         );
-        assert_eq!(
-            after.errata,
-            vec![TenetErratum {
-                at: 50,
-                by_thread_id: DESIGN.into(),
-                by: "prj/design".into(),
-                text: "The scheduled-measurement issue is cairn/8248, not cairn/8247.".into(),
-            }]
+        assert!(
+            page.contains("## Rewording awaiting the operator"),
+            "{page}"
         );
-
-        let read = cairn_resources::testing::tenets::read_entity(&db, "prj", "1", &[])
-            .await
-            .unwrap();
-        let at = |needle: &str| {
-            read.find(needle)
-                .unwrap_or_else(|| panic!("{needle} in {read}"))
-        };
-        assert!(at("## Rationale") < at("## Errata") && at("## Errata") < at("## Verdict"));
-        assert!(read.contains(
-            "- The scheduled-measurement issue is cairn/8248, not cairn/8247. (prj/design,"
-        ));
-        assert!(read.contains("Approved: yes"));
+        assert!(
+            page.contains("- Proposed: Releases ship from main only."),
+            "{page}"
+        );
+        assert!(page.contains("- Reason: tighter"), "{page}");
     }
 }

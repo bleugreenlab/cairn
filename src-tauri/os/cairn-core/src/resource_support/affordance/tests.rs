@@ -175,13 +175,13 @@ fn refused_actions_collapse_to_one_line_that_the_full_contract_still_holds() {
     let (stranger, full) = short_and_full(kind, &agent(Some("thread-b")), Some("thread-a"));
     assert!(
         stranger.contains(
-            "not open to you (in the full contract): withdraw an unanswered proposal, dismiss an evidence row that misreads the work, append an erratum correcting the rationale (proposing thread) \u{b7} answer a proposal (operator)\n"
+            "not open to you (in the full contract): withdraw an unanswered proposal or rewording, dismiss an evidence row that misreads the work, amend the tenet in place (proposing thread) \u{b7} answer a proposal (operator)\n"
         ),
         "{stranger}"
     );
     assert!(!stranger.contains("- withdraw"), "{stranger}");
     for refused in [
-        "[withdraw an unanswered proposal (proposing thread only)]",
+        "[withdraw an unanswered proposal or rewording (proposing thread only)]",
         "[answer a proposal (operator only, in the desktop app)]",
     ] {
         assert!(full.contains(refused), "{full}");
@@ -189,7 +189,9 @@ fn refused_actions_collapse_to_one_line_that_the_full_contract_still_holds() {
 
     let (proposer, _) = short_and_full(kind, &agent(Some("thread-a")), Some("thread-a"));
     assert!(
-        proposer.contains("- withdraw an unanswered proposal (proposing thread) \u{b7} patch "),
+        proposer.contains(
+            "- withdraw an unanswered proposal or rewording (proposing thread) \u{b7} patch "
+        ),
         "{proposer}"
     );
     assert!(

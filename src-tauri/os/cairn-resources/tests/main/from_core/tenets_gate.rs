@@ -145,6 +145,17 @@ fn human() -> PrincipalRef {
 }
 
 async fn answer(env: &Env, number: i64, verdict: Verdict, comment: Option<&str>) -> Answered {
+    answer_at(env, number, 1, verdict, comment).await
+}
+
+/// The operator's answer to revision `revision` of tenet `number`.
+async fn answer_at(
+    env: &Env,
+    number: i64,
+    revision: i64,
+    verdict: Verdict,
+    comment: Option<&str>,
+) -> Answered {
     cairn_core::tenets::answer_and_wake(
         &env.orch,
         &env.db,
@@ -154,6 +165,7 @@ async fn answer(env: &Env, number: i64, verdict: Verdict, comment: Option<&str>)
             verdict,
             comment: comment.map(str::to_string),
             principal: human(),
+            revision,
         },
     )
     .await
@@ -602,6 +614,61 @@ async fn an_already_approved_tenet_releases_at_creation_and_comments_once() {
     assert_eq!(
         count(&env, "SELECT COUNT(*) FROM comments WHERE issue_id = 'i2'").await,
         1
+    );
+}
+
+/// A rewording of an approved tenet holds nothing: work already released
+/// stays released, a new filing on the tenet starts at once, and the answer
+/// tells the proposing thread and no gated issue.
+#[tokio::test]
+async fn a_rewording_awaiting_the_operator_leaves_the_gate_released() {
+    let env = env("tenet-gate-rewording.db").await;
+    let tenet = proposed_tenet(&env, None).await;
+    answer(&env, tenet, Verdict::Yes, None).await;
+    file_on(&env, THREAD_RUN, 1, tenet).await;
+    assert_eq!(execution(&env, 1).await.1, "running");
+
+    let amended = cairn_core::tenets::amend(
+        &env.db,
+        env.orch.services.emitter.as_ref(),
+        NOW,
+        "p",
+        tenet,
+        "t-plan",
+        &PrincipalRef::Agent {
+            node: "cairn://p/prj/plan".into(),
+            run_id: Some(THREAD_RUN.into()),
+        },
+        cairn_core::tenets::Amendment {
+            statement: Some("Plan the migration this week.".into()),
+            reason: "a date, not an ordering".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(amended.awaiting, Some(2));
+
+    file_on(&env, THREAD_RUN, 2, tenet).await;
+    sweep_at(&env.orch, NOW).await.unwrap();
+    assert_eq!(execution(&env, 1).await.1, "running");
+    assert_eq!(execution(&env, 2).await.1, "running");
+
+    let comments = || {
+        count(
+            &env,
+            "SELECT COUNT(*) FROM comments WHERE issue_id IN ('i1', 'i2')",
+        )
+    };
+    let before = comments().await;
+    answer_at(&env, tenet, 2, Verdict::Yes, None).await;
+    assert_eq!(comments().await, before, "a rewording releases nothing");
+    let messages = thread_messages(&env).await;
+    assert!(
+        messages
+            .last()
+            .is_some_and(|message| message.contains("approved your rewording of tenet #1")),
+        "{messages:?}"
     );
 }
 

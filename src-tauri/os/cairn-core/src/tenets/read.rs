@@ -19,7 +19,8 @@ use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 const COLUMNS: &str = "t.id, t.project_id, t.number, t.proposing_thread_id, t.slug, t.statement,
     t.status, t.verdict, t.comment, t.answered_by_json, t.answer_source, t.answered_at,
     t.origin, t.legacy_json, t.contradiction_alerted_at,
-    t.proposer_principal_json, t.created_at, t.updated_at, t.rationale";
+    t.proposer_principal_json, t.created_at, t.updated_at, t.rationale, t.revision,
+    t.answered_revision";
 
 /// A `SELECT` of every stored column from `tenets t` under `filter`.
 pub(super) fn select_sql(filter: &str) -> String {
@@ -73,6 +74,8 @@ pub(super) fn decode(row: &cairn_db::turso::Row) -> DbResult<TenetRow> {
         },
         answered_at: row.opt_i64(11)?,
         supersedes: Vec::new(),
+        revision: row.i64(19)?,
+        answered_revision: row.opt_i64(20)?,
         origin: TenetOrigin::parse(&origin)
             .ok_or_else(|| DbError::Row(format!("tenets.origin: unknown {origin}")))?,
         legacy: json_column(row.opt_text(13)?, "legacy_json")?,
@@ -248,8 +251,11 @@ pub struct TenetView {
     /// What this project's tenet gates release on.
     pub policy_label: String,
     pub gates: Vec<TenetGate>,
-    /// The proposing thread's corrections to the rationale, oldest first.
-    pub errata: Vec<super::TenetErratum>,
+    /// Every revision, oldest first: revision 1 is the proposal as made.
+    pub revisions: Vec<super::TenetRevision>,
+    /// The rewording of this approved tenet awaiting the operator, also in
+    /// `revisions`.
+    pub rewording: Option<super::TenetRevision>,
     /// Automatic evidence judgements, newest first.
     pub evidence: Vec<TenetEvidence>,
     /// How many of the proposing thread's tenets the operator answered
@@ -271,24 +277,34 @@ pub fn answerer_label(
     }
 }
 
-/// The statuses a surface's `status` name selects, and whether they read
-/// oldest first. `pending` is the inbox, worked oldest first; `log` is
-/// everything the operator has decided. Every surface spells the filter this
-/// way, the resource's `?status=` and the Tenets tab alike.
-pub fn status_filter(value: Option<&str>) -> Result<(Vec<TenetStatus>, bool), String> {
+/// The filter a surface's `status` name selects: its statuses, whether it
+/// reads oldest first, and whether it takes the rewordings awaiting the
+/// operator. `pending` is the inbox, worked oldest first: unanswered proposals
+/// and rewordings of approved tenets. `log` is everything the operator has
+/// decided. Every surface spells the filter this way, the resource's
+/// `?status=` and the Tenets tab alike.
+pub fn status_filter(value: Option<&str>) -> Result<TenetFilter, String> {
+    let selecting =
+        |statuses: Vec<TenetStatus>, oldest_first: bool, rewordings: bool| TenetFilter {
+            statuses,
+            oldest_first,
+            rewordings,
+            ..TenetFilter::default()
+        };
     match value {
-        None => Ok((Vec::new(), false)),
-        Some("pending") => Ok((vec![TenetStatus::Proposed], true)),
-        Some("log") => Ok((
+        None => Ok(TenetFilter::default()),
+        Some("pending") => Ok(selecting(vec![TenetStatus::Proposed], true, true)),
+        Some("log") => Ok(selecting(
             vec![
                 TenetStatus::Approved,
                 TenetStatus::Declined,
                 TenetStatus::Superseded,
             ],
             false,
+            false,
         )),
         Some(other) => TenetStatus::parse(other)
-            .map(|status| (vec![status], status == TenetStatus::Proposed))
+            .map(|status| selecting(vec![status], status == TenetStatus::Proposed, false))
             .ok_or_else(|| {
                 format!(
                     "unknown tenet status `{other}`: expected proposed, approved, declined, withdrawn, superseded, pending, or log"
@@ -320,11 +336,15 @@ pub async fn thread_for_home(
 pub struct TenetFilter {
     /// Keep only these statuses. Empty keeps every status.
     pub statuses: Vec<TenetStatus>,
+    /// Also keep every tenet with a rewording awaiting the operator, whatever
+    /// `statuses` says.
+    pub rewordings: bool,
     pub thread_id: Option<String>,
     pub slug: Option<String>,
     /// Case-insensitive substring of the statement.
     pub search: Option<String>,
-    /// Oldest first, the order an inbox is worked in. Newest first otherwise.
+    /// Oldest first, the order an inbox is worked in, a rewording by when it
+    /// opened. Newest first by number otherwise.
     pub oldest_first: bool,
     /// Matching tenets skipped, in the order above, before `limit` applies.
     pub offset: usize,
@@ -454,7 +474,8 @@ async fn project_views(
         None => thread_id.to_string(),
     };
     let mut evidence = evidence_by_tenet(db, project_id, thread_label).await?;
-    let mut errata = super::errata::errata_by_tenet(db, project_id, thread_label).await?;
+    let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+    let mut revisions = super::revisions::revisions_by_tenet(db, &ids, thread_label).await?;
     let policy_label = release_label(facts.release);
 
     Ok(rows
@@ -463,6 +484,11 @@ async fn project_views(
             row.supersedes = supersedes.remove(&row.number).unwrap_or_default();
             let uri = tenet_uri(&facts.key, row.number);
             let name = threads.get(&row.proposing_thread_id).cloned();
+            let revisions = revisions.remove(&row.id).unwrap_or_default();
+            let rewording = revisions
+                .iter()
+                .find(|revision| revision.state == super::RevisionState::Awaiting)
+                .cloned();
             TenetView {
                 uri: uri.clone(),
                 project_key: facts.key.clone(),
@@ -476,7 +502,8 @@ async fn project_views(
                 answerer_label: answerer_label(row.answer_source, row.answered_by.as_ref()),
                 policy_label: policy_label.clone(),
                 gates: gates.get(&uri).cloned().unwrap_or_default(),
-                errata: errata.remove(&row.id).unwrap_or_default(),
+                revisions,
+                rewording,
                 evidence: evidence.remove(&row.id).unwrap_or_default(),
                 thread_your_calls: your_calls
                     .get(&row.proposing_thread_id)
@@ -703,8 +730,15 @@ pub async fn list_counted(
 ) -> Result<(Vec<TenetView>, usize), String> {
     let mut rows = load_rows(db, "t.project_id = ?1", project_id.to_string()).await?;
     let search = filter.search.as_deref().map(str::to_lowercase);
+    let awaiting = if filter.rewordings || filter.oldest_first {
+        super::revisions::awaiting_by_tenet(db, project_id).await?
+    } else {
+        HashMap::new()
+    };
     rows.retain(|row| {
-        (filter.statuses.is_empty() || filter.statuses.contains(&row.status))
+        (filter.statuses.is_empty()
+            || filter.statuses.contains(&row.status)
+            || (filter.rewordings && awaiting.contains_key(&row.id)))
             && filter
                 .thread_id
                 .as_deref()
@@ -718,7 +752,15 @@ pub async fn list_counted(
                 .is_none_or(|needle| row.statement.to_lowercase().contains(needle))
     });
     if filter.oldest_first {
-        rows.sort_by_key(|row| row.number);
+        // A rewording joins the inbox when it opened, not when its tenet was
+        // first proposed.
+        rows.sort_by_key(|row| {
+            let opened = match row.status {
+                TenetStatus::Proposed => row.created_at,
+                _ => awaiting.get(&row.id).copied().unwrap_or(row.created_at),
+            };
+            (opened, row.number)
+        });
     } else {
         rows.sort_by_key(|row| std::cmp::Reverse(row.number));
     }
@@ -740,10 +782,13 @@ pub async fn for_thread(db: &LocalDb, thread_id: &str) -> Result<Vec<TenetView>,
     project_views(db, &project_id, rows).await
 }
 
-/// How many of a project's proposals await the operator's verdict.
+/// How many of a project's proposals and rewordings await the operator's
+/// verdict.
 pub async fn pending_count(db: &LocalDb, project_id: &str) -> Result<i64, String> {
     db.query_one(
-        "SELECT COUNT(*) FROM tenets WHERE project_id = ?1 AND status = 'proposed'",
+        "SELECT (SELECT COUNT(*) FROM tenets WHERE project_id = ?1 AND status = 'proposed')
+              + (SELECT COUNT(*) FROM tenet_revisions
+                  WHERE project_id = ?1 AND state = 'awaiting')",
         (project_id.to_string(),),
         |row| row.i64(0),
     )

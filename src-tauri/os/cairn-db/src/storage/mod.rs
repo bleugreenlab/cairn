@@ -28,6 +28,8 @@ mod recipe_rename_migration_tests;
 mod runtime_admission;
 mod search_index;
 mod statement_cache;
+#[cfg(test)]
+mod tenet_revisions_migration_tests;
 pub use statement_cache::StatementCache;
 #[cfg(any(test, feature = "test-utils"))]
 mod test_template;

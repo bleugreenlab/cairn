@@ -186,30 +186,6 @@ pub async fn resource_vector_in_space_async(
     .await
 }
 
-/// Every resource vector under a URI prefix for one model, at `dims` when it
-/// is given, as `(uri, vector)`. The prefix is compared exactly, not as a
-/// LIKE pattern, so a `_` in a project key matches only itself.
-pub async fn resource_embeddings_with_prefix_async(
-    db: &LocalDb,
-    prefix: &str,
-    model: &str,
-    dims: Option<i32>,
-) -> DbResult<Vec<(String, Vec<f32>)>> {
-    db.query_all(
-        "SELECT uri, embedding FROM resource_embeddings
-         WHERE substr(uri, 1, length(?1)) = ?1 AND model = ?2 AND dims > 0
-           AND (?3 IS NULL OR dims = ?3)",
-        params![prefix, model, dims],
-        |row| {
-            Ok((
-                row.text(0)?,
-                crate::embeddings::vector::from_bytes(&row.blob(1)?),
-            ))
-        },
-    )
-    .await
-}
-
 pub async fn delete_resource_embedding_async(db: &LocalDb, uri: &str) -> DbResult<()> {
     let uri = uri.to_string();
     db.execute(
@@ -679,28 +655,6 @@ mod tests {
                 None
             );
         }
-    }
-
-    #[tokio::test]
-    async fn the_prefix_read_returns_only_vectors_of_the_asked_space() {
-        let db = migrated_db().await;
-        let one = crate::embeddings::vector::to_bytes(&[1.0_f32]);
-        for (uri, model, dims, bytes) in [
-            ("cairn://p/k/tenets/1", "m1", 1, one.clone()),
-            ("cairn://p/k/tenets/2", "m2", 1, one.clone()),
-            ("cairn://p/k/tenets/3", "m1", 0, Vec::new()),
-        ] {
-            upsert_resource_embedding_async(&db, uri, &bytes, model, dims)
-                .await
-                .unwrap();
-        }
-        let found = resource_embeddings_with_prefix_async(&db, "cairn://p/k/tenets/", "m1", None)
-            .await
-            .unwrap();
-        assert_eq!(
-            found.into_iter().map(|(uri, _)| uri).collect::<Vec<_>>(),
-            vec!["cairn://p/k/tenets/1".to_string()]
-        );
     }
 
     #[tokio::test]

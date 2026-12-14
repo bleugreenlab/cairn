@@ -1,5 +1,5 @@
 //! Tenet storage and policy, tested without the resource surface. Tests that
-//! read a tenet back through `cairn://` (errata, dismissals) live in
+//! read a tenet back through `cairn://` (amendments, dismissals) live in
 //! cairn-resources' `tests/main/from_core/tenets.rs`.
 
 pub use super::testing::*;
@@ -210,7 +210,8 @@ async fn only_the_proposing_thread_withdraws_and_only_before_a_verdict() {
     let withdrawn = withdraw(&db, &emitter, 30, PROJECT, first.number, DESIGN)
         .await
         .unwrap();
-    assert_eq!(withdrawn.status, TenetStatus::Withdrawn);
+    assert_eq!(withdrawn.tenet.status, TenetStatus::Withdrawn);
+    assert_eq!(withdrawn.rewording, None);
     withdraw(&db, &emitter, 30, PROJECT, first.number, DESIGN)
         .await
         .unwrap_err();
@@ -772,4 +773,408 @@ fn a_filing_gate_origin_still_reads() {
         Some(TenetOrigin::FilingGate)
     );
     assert_eq!(TenetOrigin::FilingGate.as_str(), "filing-gate");
+}
+/// While a tenet awaits its verdict, its thread rewords it in place, and the
+/// operator's answer names the revision he read: an answer to a wording that
+/// changed since is refused, and the one given records what he saw.
+#[tokio::test]
+async fn a_pending_rewording_applies_in_place_and_a_stale_answer_is_refused() {
+    let db = fixture("tenets-pending-reword.db").await;
+    propose_ok(
+        &db,
+        &design(),
+        with_rationale("Ship weekly.", "Why: cadence."),
+    )
+    .await;
+    let amended = amend_as(&db, 1, DESIGN, reworded("Ship every Tuesday.", "be exact"))
+        .await
+        .unwrap();
+    assert_eq!(
+        (amended.applied, amended.awaiting, amended.reworded),
+        (Some(2), None, true)
+    );
+    let pending = view(&db, 1).await;
+    assert_eq!(pending.row.statement, "Ship every Tuesday.");
+    assert_eq!(pending.row.rationale.as_deref(), Some("Why: cadence."));
+    assert_eq!(pending.row.revision, 2);
+    assert_eq!(pending.rewording, None);
+    assert_eq!(
+        pending
+            .revisions
+            .iter()
+            .map(|revision| (revision.revision, revision.state))
+            .collect::<Vec<_>>(),
+        vec![(1, RevisionState::Past), (2, RevisionState::Current)]
+    );
+
+    let stale = answer_with(&db, 1, by(Verdict::Yes, human()))
+        .await
+        .unwrap_err();
+    assert!(stale.contains("reworded while you read it"), "{stale}");
+    assert_eq!(view(&db, 1).await.row.status, TenetStatus::Proposed);
+
+    // A rationale change since the revision he read does not refuse it.
+    amend_as(&db, 1, DESIGN, added("Argued at cairn://p/prj/7.", "cite"))
+        .await
+        .unwrap();
+    answer_with(&db, 1, at_revision(Verdict::Yes, human(), 2))
+        .await
+        .unwrap();
+    let answered = view(&db, 1).await;
+    assert_eq!(answered.row.status, TenetStatus::Approved);
+    assert_eq!(answered.row.answered_revision, Some(2));
+    assert_eq!(answered.row.revision, 3);
+}
+
+/// A rationale amended after the verdict applies at once and asks nothing of
+/// the operator; the revision he answered stays readable.
+#[tokio::test]
+async fn a_rationale_amendment_after_the_verdict_needs_no_answer() {
+    let db = fixture("tenets-rationale-amend.db").await;
+    propose_ok(
+        &db,
+        &design(),
+        with_rationale("Ship weekly.", "Why: cadence."),
+    )
+    .await;
+    answer_with(&db, 1, by(Verdict::YourCall, human()))
+        .await
+        .unwrap();
+    let amended = amend_as(&db, 1, DESIGN, added("New case: hotfixes.", "new case"))
+        .await
+        .unwrap();
+    assert_eq!((amended.applied, amended.awaiting), (Some(2), None));
+    let after = view(&db, 1).await;
+    assert_eq!(after.row.status, TenetStatus::Approved);
+    assert_eq!(after.row.verdict, Some(Verdict::YourCall));
+    assert_eq!(after.row.answered_revision, Some(1));
+    assert_eq!(
+        after.row.rationale.as_deref(),
+        Some("Why: cadence.\n\nNew case: hotfixes.")
+    );
+    assert_eq!(
+        after.revisions[0].rationale.as_deref(),
+        Some("Why: cadence.")
+    );
+    assert_eq!(after.revisions[1].reason.as_deref(), Some("new case"));
+    assert_eq!(after.thread_your_calls, 1);
+    assert_eq!(pending_count(&db, PROJECT).await.unwrap(), 0);
+
+    let refused = amend_as(&db, 1, DESIGN, added("New case: hotfixes.", ""))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("reason"), "{refused}");
+    let refused = amend_as(
+        &db,
+        1,
+        DESIGN,
+        Amendment {
+            rationale: Some("x".into()),
+            addition: Some("y".into()),
+            reason: "both".into(),
+            ..Amendment::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.contains("not both"), "{refused}");
+    let refused = amend_as(&db, 1, CHANNELS, added("Mine.", "theirs"))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("prj/design"), "names the owner: {refused}");
+}
+
+/// A rewording of an approved tenet waits for the operator with the approved
+/// wording in force; approved, it takes force under the same number and drops
+/// the stored vector; declined, it leaves the tenet as it was.
+#[tokio::test]
+async fn an_approved_rewording_waits_for_the_operator_on_the_same_number() {
+    let db = fixture("tenets-approved-reword.db").await;
+    propose_ok(&db, &design(), proposal("Ship weekly.")).await;
+    answer_with(&db, 1, by(Verdict::Yes, human()))
+        .await
+        .unwrap();
+    crate::embeddings::queries::upsert_resource_embedding_async(
+        &db,
+        "cairn://p/prj/tenets/1",
+        &crate::embeddings::vector::to_bytes(&[1.0, 0.0]),
+        "m",
+        2,
+    )
+    .await
+    .unwrap();
+
+    let amended = amend_as(&db, 1, DESIGN, reworded("Ship every Tuesday.", "be exact"))
+        .await
+        .unwrap();
+    assert_eq!((amended.applied, amended.awaiting), (None, Some(2)));
+    let waiting = view(&db, 1).await;
+    assert_eq!(waiting.row.statement, "Ship weekly.");
+    assert_eq!(waiting.row.status, TenetStatus::Approved);
+    assert_eq!(
+        waiting.rewording.as_ref().map(|r| r.statement.as_str()),
+        Some("Ship every Tuesday.")
+    );
+    assert_eq!(pending_count(&db, PROJECT).await.unwrap(), 1);
+    let inbox = list(&db, PROJECT, &status_filter(Some("pending")).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        inbox.iter().map(|v| v.row.number).collect::<Vec<_>>(),
+        vec![1]
+    );
+
+    // Rewording again replaces the waiting one, which stays in the history.
+    let again = amend_as(&db, 1, DESIGN, reworded("Ship on Tuesdays.", "shorter"))
+        .await
+        .unwrap();
+    assert_eq!((again.awaiting, again.replaced), (Some(3), Some(2)));
+    let stale = answer_with(&db, 1, at_revision(Verdict::Yes, human(), 2))
+        .await
+        .unwrap_err();
+    assert!(stale.contains("reworded again"), "{stale}");
+
+    let answered = answer_with(&db, 1, at_revision(Verdict::Yes, human(), 3))
+        .await
+        .unwrap();
+    assert_eq!(answered.rewording, Some(3));
+    let after = view(&db, 1).await;
+    assert_eq!(after.row.statement, "Ship on Tuesdays.");
+    assert_eq!(after.row.revision, 4, "a new revision adopts the rewording");
+    assert_eq!(
+        after.row.answered_revision,
+        Some(1),
+        "the original answer stands"
+    );
+    assert_eq!(after.rewording, None);
+    assert_eq!(
+        after
+            .revisions
+            .iter()
+            .map(|revision| revision.state)
+            .collect::<Vec<_>>(),
+        vec![
+            RevisionState::Past,
+            RevisionState::Withdrawn,
+            RevisionState::Approved,
+            RevisionState::Current
+        ]
+    );
+    assert_eq!(after.revisions[2].verdict, Some(Verdict::Yes));
+    assert_eq!(after.revisions[3].adopted_revision, Some(3));
+    assert_eq!(after.revisions[3].reason.as_deref(), Some("shorter"));
+    assert!(
+        crate::embeddings::queries::get_resource_embedding_async(&db, "cairn://p/prj/tenets/1")
+            .await
+            .unwrap()
+            .is_none(),
+        "the vector of the replaced wording is dropped"
+    );
+
+    // Declined, a rewording leaves the tenet as it was.
+    amend_as(&db, 1, DESIGN, reworded("Ship daily.", "faster"))
+        .await
+        .unwrap();
+    answer_with(&db, 1, at_revision(Verdict::No, human(), 5))
+        .await
+        .unwrap();
+    let declined = view(&db, 1).await;
+    assert_eq!(declined.row.statement, "Ship on Tuesdays.");
+    assert_eq!(declined.row.status, TenetStatus::Approved);
+    assert_eq!(declined.row.revision, 4);
+    assert_eq!(declined.revisions[4].state, RevisionState::Declined);
+    assert_eq!(declined.thread_your_calls, 0);
+
+    // Withdrawing an approved tenet withdraws only its waiting rewording.
+    withdraw(&db, &CapturingEmitter::new(), 40, PROJECT, 1, DESIGN)
+        .await
+        .unwrap_err();
+    amend_as(&db, 1, DESIGN, reworded("Ship hourly.", "faster still"))
+        .await
+        .unwrap();
+    let withdrawal = withdraw(&db, &CapturingEmitter::new(), 40, PROJECT, 1, DESIGN)
+        .await
+        .unwrap();
+    assert_eq!(withdrawal.rewording, Some(6));
+    let after = view(&db, 1).await;
+    assert_eq!(after.row.status, TenetStatus::Approved);
+    assert_eq!(after.rewording, None);
+    assert_eq!(pending_count(&db, PROJECT).await.unwrap(), 0);
+}
+
+/// A statement is reworded only while the tenet is live; a declined,
+/// superseded or withdrawn tenet is told its next step.
+#[tokio::test]
+async fn a_statement_off_a_live_tenet_is_refused_with_the_next_step() {
+    let db = fixture("tenets-reword-refusals.db").await;
+    propose_ok(&db, &design(), proposal("Declined.")).await;
+    answer_with(&db, 1, by(Verdict::No, human())).await.unwrap();
+    let refused = amend_as(&db, 1, DESIGN, reworded("Again.", "retry"))
+        .await
+        .unwrap_err();
+    assert!(
+        refused.contains("propose the new wording as a new tenet"),
+        "{refused}"
+    );
+    amend_as(&db, 1, DESIGN, added("Postscript.", "note"))
+        .await
+        .unwrap();
+
+    propose_ok(&db, &design(), proposal("Old.")).await;
+    answer_with(&db, 2, by(Verdict::Yes, human()))
+        .await
+        .unwrap();
+    propose_ok(&db, &design(), successor("New.", 2)).await;
+    answer_with(&db, 3, by(Verdict::Yes, human()))
+        .await
+        .unwrap();
+    let refused = amend_as(&db, 2, DESIGN, reworded("Older.", "retry"))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("amend its successor #3"), "{refused}");
+
+    propose_ok(&db, &design(), proposal("Gone.")).await;
+    withdraw(&db, &CapturingEmitter::new(), 30, PROJECT, 4, DESIGN)
+        .await
+        .unwrap();
+    let refused = amend_as(&db, 4, DESIGN, added("Late.", "late"))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("withdrawn"), "{refused}");
+}
+
+/// A statement reworded and reworded back still changed while the operator
+/// read it: an answer naming the revision before the round trip is refused.
+#[tokio::test]
+async fn a_pending_statement_changed_and_changed_back_refuses_the_older_answer() {
+    let db = fixture("tenets-pending-revert.db").await;
+    propose_ok(&db, &design(), proposal("Ship weekly.")).await;
+    amend_as(&db, 1, DESIGN, reworded("Ship daily.", "faster"))
+        .await
+        .unwrap();
+    amend_as(&db, 1, DESIGN, reworded("Ship weekly.", "back again"))
+        .await
+        .unwrap();
+    let refused = answer_with(&db, 1, by(Verdict::Yes, human()))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("reworded while you read it"), "{refused}");
+    answer_with(&db, 1, at_revision(Verdict::Yes, human(), 3))
+        .await
+        .unwrap();
+    assert_eq!(view(&db, 1).await.row.answered_revision, Some(3));
+}
+
+/// A rationale amended while a rewording waits takes force before the
+/// rewording does, and the history keeps that order: the rewording's own
+/// snapshot is untouched, and the revision adopting it carries the amended
+/// rationale, so the removed line belongs to the amendment that removed it.
+#[tokio::test]
+async fn a_rationale_amended_while_a_rewording_waits_keeps_its_place_in_history() {
+    let db = fixture("tenets-reword-interleave.db").await;
+    propose_ok(
+        &db,
+        &design(),
+        with_rationale("Ship weekly.", "Why: cadence.\nRULED OUT: daily."),
+    )
+    .await;
+    answer_with(&db, 1, by(Verdict::Yes, human()))
+        .await
+        .unwrap();
+    amend_as(&db, 1, DESIGN, reworded("Ship on Tuesdays.", "exact"))
+        .await
+        .unwrap();
+    amend_as(
+        &db,
+        1,
+        DESIGN,
+        Amendment {
+            rationale: Some("Why: cadence.".into()),
+            reason: "daily is back on the table".into(),
+            ..Amendment::default()
+        },
+    )
+    .await
+    .unwrap();
+    answer_with(&db, 1, at_revision(Verdict::Yes, human(), 2))
+        .await
+        .unwrap();
+
+    let after = view(&db, 1).await;
+    let by_number = |number: i64| {
+        after
+            .revisions
+            .iter()
+            .find(|revision| revision.revision == number)
+            .unwrap()
+    };
+    assert_eq!(
+        by_number(2).rationale.as_deref(),
+        Some("Why: cadence.\nRULED OUT: daily."),
+        "the rewording's snapshot is what it was"
+    );
+    assert_eq!(by_number(2).state, RevisionState::Approved);
+    assert_eq!(by_number(4).adopted_revision, Some(2));
+    assert_eq!(by_number(4).statement, "Ship on Tuesdays.");
+    assert_eq!(by_number(4).rationale.as_deref(), Some("Why: cadence."));
+    assert_eq!(after.row.revision, 4);
+    let in_force: Vec<i64> = after
+        .revisions
+        .iter()
+        .filter(|revision| revision.state.was_in_force())
+        .map(|revision| revision.revision)
+        .collect();
+    assert_eq!(in_force, vec![1, 3, 4]);
+    let removal = revision_diff(
+        by_number(1).rationale.as_deref().unwrap(),
+        by_number(3).rationale.as_deref().unwrap(),
+        1,
+        3,
+    );
+    assert!(removal.contains("-RULED OUT: daily."), "{removal}");
+    assert_eq!(by_number(3).rationale, by_number(4).rationale);
+}
+
+/// Superseding a tenet, by a successor's approval or by the operator's added
+/// supersession, withdraws the rewording still waiting on it.
+#[tokio::test]
+async fn superseding_a_tenet_withdraws_its_waiting_rewording() {
+    let db = fixture("tenets-supersede-rewording.db").await;
+    for statement in ["First.", "Second."] {
+        let tenet = propose_ok(&db, &design(), proposal(statement)).await;
+        answer_with(&db, tenet.number, by(Verdict::Yes, human()))
+            .await
+            .unwrap();
+        amend_as(&db, tenet.number, DESIGN, reworded("Reworded.", "why"))
+            .await
+            .unwrap();
+    }
+    assert_eq!(pending_count(&db, PROJECT).await.unwrap(), 2);
+
+    let successor = propose_ok(&db, &design(), successor("Replacement.", 1)).await;
+    answer_with(&db, successor.number, by(Verdict::Yes, human()))
+        .await
+        .unwrap();
+    let replaced = view(&db, 1).await;
+    assert_eq!(replaced.row.status, TenetStatus::Superseded);
+    assert_eq!(replaced.rewording, None);
+    assert_eq!(replaced.revisions[1].state, RevisionState::Withdrawn);
+
+    add_supersedes(
+        &db,
+        &CapturingEmitter::new(),
+        40,
+        PROJECT,
+        successor.number,
+        &[2],
+        &human(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(view(&db, 2).await.rewording, None);
+    assert_eq!(pending_count(&db, PROJECT).await.unwrap(), 0);
+    assert!(list(&db, PROJECT, &status_filter(Some("pending")).unwrap())
+        .await
+        .unwrap()
+        .is_empty());
 }

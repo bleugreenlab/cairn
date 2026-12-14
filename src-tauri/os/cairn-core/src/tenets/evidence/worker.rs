@@ -37,7 +37,7 @@ use super::events::{
     requeue_unanswerable_events, PendingEvent, RefusalCounts,
 };
 use super::judge::{self, Sign};
-use super::vectors::{project_tenet_vectors, tenet_embed_text, vector_db};
+use super::vectors::{tenet_embed_text, tenet_vectors_for, vector_db};
 use super::{
     stable_id, CONFIDENCE_FLOOR, DIGEST_WAIT_SECS, EMBED_CHUNK, RETIRE_FLOOR, SWEEP_INTERVAL,
 };
@@ -515,7 +515,7 @@ struct StoredVerdict {
 }
 
 /// Why an evaluation produced nothing.
-enum Failure {
+pub(super) enum Failure {
     /// Embedding did not answer; only a refused request is the event's fault.
     Embedding(EmbedFailure),
     /// Anything else: storage, or a failed judgement.
@@ -681,7 +681,7 @@ async fn evaluate(
         MergeLookup::Wait(reason) => return Ok(Evaluation::Wait(reason)),
         MergeLookup::Found(merge) => Some(*merge),
     };
-    let similarity = similarity(deps, db, &project_key, &approved, event).await?;
+    let similarity = similarity(deps, db, &project_key, &approved, event, Store::Save).await?;
     let prepared = prepare(&event.text, &approved, &similarity, merge.as_ref());
     if prepared.candidates.is_empty() {
         return Ok(Evaluation::Skip("no tenet is near enough"));
@@ -727,23 +727,36 @@ async fn evaluate(
     })
 }
 
+/// Whether [`similarity`] saves the tenet vectors it embeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Store {
+    /// Live evaluation: each vector is saved with the hash of its text.
+    Save,
+    /// A historical replay judging tenets as they read then: what it embeds
+    /// is used once and never saved under the live address.
+    Discard,
+}
+
 /// Each approved tenet's cosine similarity to `event`'s prose, by tenet URI.
 ///
 /// Every approved tenet is first given a vector in the space queries are
-/// embedded in now. Each chunk is saved as soon as it returns, so a later
-/// failure keeps what earlier chunks paid for.
-async fn similarity(
+/// embedded in now, of the text the view carries: a stored vector counts only
+/// when it embeds that text ([`tenet_vectors_for`]). Under [`Store::Save`]
+/// each chunk is saved as soon as it returns, so a later failure keeps what
+/// earlier chunks paid for.
+pub(super) async fn similarity(
     deps: &dyn EvidenceDeps,
     db: &LocalDb,
     project_key: &str,
     approved: &[TenetView],
     event: &PendingEvent,
+    store: Store,
 ) -> Result<HashMap<String, f32>, Failure> {
     let key = deps
         .vector_key()
         .ok_or(Failure::Embedding(EmbedFailure::Unconfigured))?;
     let vectors_db = vector_db(db);
-    let mut vectors = project_tenet_vectors(vectors_db, project_key, &key)
+    let mut vectors = tenet_vectors_for(vectors_db, project_key, &key, approved)
         .await
         .map_err(|error| format!("could not load tenet vectors: {error}"))?;
     let missing: Vec<&TenetView> = approved
@@ -757,15 +770,18 @@ async fn similarity(
             .await
             .map_err(Failure::Embedding)?;
         for (view, vector) in chunk.iter().zip(embedded.vectors) {
-            crate::embeddings::queries::upsert_resource_embedding_async(
-                vectors_db,
-                &view.uri,
-                &crate::embeddings::vector::to_bytes(&vector),
-                &embedded.model,
-                embedded.dims as i32,
-            )
-            .await
-            .map_err(|error| format!("could not save a tenet vector: {error}"))?;
+            if store == Store::Save {
+                crate::embeddings::queries::upsert_resource_embedding_for_text_async(
+                    vectors_db,
+                    &view.uri,
+                    &crate::embeddings::vector::to_bytes(&vector),
+                    &embedded.model,
+                    embedded.dims as i32,
+                    &tenet_embed_text(view),
+                )
+                .await
+                .map_err(|error| format!("could not save a tenet vector: {error}"))?;
+            }
             vectors.insert(view.uri.clone(), vector);
         }
     }
@@ -853,7 +869,9 @@ pub async fn judgement(
         }
         MergeLookup::None => None,
     };
-    let similarity = similarity(&deps, db, &project_key, &approved, &event)
+    // The replay judges tenets as they read when the issue resolved, so what
+    // it embeds is not the live wording's and is not saved.
+    let similarity = similarity(&deps, db, &project_key, &approved, &event, Store::Discard)
         .await
         .map_err(|failure| failure.to_string())?;
     let prepared = prepare(&event.text, &approved, &similarity, merge.as_ref());

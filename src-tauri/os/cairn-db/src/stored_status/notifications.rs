@@ -657,7 +657,31 @@ pub async fn tenet_proposed(
     Ok(written)
 }
 
-/// A proposed tenet answered, withdrawn or superseded at `at`.
+/// A rewording of an approved tenet, awaiting a verdict. `cause.source_id` is
+/// the revision's id, and `detail_json` carries the tenet's `number`, the
+/// `revision` and the proposed `statement` the entry renders. The thread's
+/// rollup counts only unanswered proposals, which hold work; a rewording holds
+/// nothing.
+pub async fn tenet_reworded(
+    conn: &TrackedConnection,
+    cause: &Cause<'_>,
+    detail_json: &str,
+) -> DbResult<StatusWritten> {
+    insert(
+        conn,
+        KIND_TENET,
+        cause,
+        false,
+        false,
+        None,
+        detail_json,
+        None,
+    )
+    .await
+}
+
+/// A proposed tenet, or a rewording (by its revision id), answered, withdrawn
+/// or superseded at `at`.
 pub async fn tenet_closed(
     conn: &TrackedConnection,
     tenet_id: &str,

@@ -406,6 +406,29 @@ pub(super) fn tenet_entry(
     )
 }
 
+/// A rewording of approved tenet `number`, as revision `revision`, awaiting
+/// the operator; its entry is its own, beside the tenet's original one.
+pub(super) fn tenet_rewording_entry(
+    project: &ProjectRef,
+    number: i64,
+    revision: i64,
+    statement: &str,
+    created_at: i64,
+    resolved_at: Option<i64>,
+) -> OperatorNotification {
+    let tenet_uri = crate::tenets::tenet_uri(&project.key, number);
+    entry(
+        project,
+        format!("tenet:{}:{number}:r{revision}", project.id),
+        NotificationKind::Tenet,
+        created_at,
+        format!("Tenet {number}: a rewording awaits your verdict: {statement}"),
+        tenet_uri.clone(),
+        resolved_at,
+        Some(NotificationAction::Tenet { number, tenet_uri }),
+    )
+}
+
 pub(super) struct PrRow {
     pub(super) id: String,
     pub(super) owner: String,
@@ -745,6 +768,16 @@ fn render(
             project,
             &row.place,
             row.permission?,
+            resolved_at,
+        )),
+        // A rewording's row is keyed by its revision and carries what it
+        // renders; a proposal's joins its tenet.
+        "tenet" if row.detail.get("revision").is_some() => Some(tenet_rewording_entry(
+            project,
+            row.detail.get("number")?.as_i64()?,
+            row.detail.get("revision")?.as_i64()?,
+            row.detail.get("statement")?.as_str()?,
+            row.at,
             resolved_at,
         )),
         "tenet" => {

@@ -350,8 +350,9 @@ fn names(terms: &[Term], view: &TenetView) -> Vec<(usize, bool)> {
 
 /// The tenets approved when `at` came, out of `tenets` (approved and
 /// superseded): answered by then, and either approved now or superseded by a
-/// successor answered after it. What a judgement replayed at an event's time
-/// is judged against.
+/// successor answered after it. Each reads as it did then: the statement and
+/// rationale of the revision in force at `at`, so a judgement replayed at an
+/// event's time judges the wording that was the rule, not a later rewording.
 pub fn approved_as_of(tenets: &[TenetView], at: i64) -> Vec<TenetView> {
     let answered = |number: i64| {
         tenets
@@ -370,8 +371,25 @@ pub fn approved_as_of(tenets: &[TenetView], at: i64) -> Vec<TenetView> {
                 .is_some_and(|successor| successor > at),
             _ => false,
         })
-        .cloned()
+        .map(|view| as_of(view, at))
         .collect()
+}
+
+/// `view` with the statement and rationale of the revision in force at `at`.
+fn as_of(view: &TenetView, at: i64) -> TenetView {
+    let mut view = view.clone();
+    let then = view
+        .revisions
+        .iter()
+        .filter_map(|revision| Some((revision.in_force_from()?, revision)))
+        .filter(|(from, _)| *from <= at)
+        .max_by_key(|(from, revision)| (*from, revision.revision))
+        .map(|(_, revision)| (revision.statement.clone(), revision.rationale.clone()));
+    if let Some((statement, rationale)) = then {
+        view.row.statement = statement;
+        view.row.rationale = rationale;
+    }
+    view
 }
 
 /// `approved` less the tenets in `retired` (by id): those holding a `retires`

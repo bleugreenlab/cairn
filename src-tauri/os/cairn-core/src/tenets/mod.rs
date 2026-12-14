@@ -10,26 +10,27 @@
 //! argued) goes in the optional rationale beneath it, so a yes records the
 //! rejection without burying the line the verdict is given on.
 //!
-//! A tenet is immutable once proposed. The only transitions are the proposing
-//! thread withdrawing an unanswered proposal, the operator answering one, and a
-//! later approved tenet superseding earlier approved ones. There is no
-//! revise: a changed mind is a withdrawal and a new proposal, or a successor.
-//! A successor names every tenet it ends in `supersedes`; when it missed one,
-//! the operator may add it to the approved successor (`add_supersedes`).
-//! The proposing thread may also dismiss an evidence row that misreads the work
+//! A tenet is amended in place by its proposing thread (`revisions`): every
+//! change is a numbered revision, the earlier ones stay readable, and a
+//! reworded statement on an approved tenet goes to the operator on the same
+//! number, with the approved wording in force until he answers. The status
+//! transitions are the proposing thread withdrawing an unanswered proposal,
+//! the operator answering one, and a later approved tenet superseding earlier
+//! approved ones: a different rule replacing this one is a successor, which
+//! names every tenet it ends in `supersedes`; when it missed one, the operator
+//! may add it to the approved successor (`add_supersedes`). The proposing
+//! thread may also dismiss an evidence row that misreads the work
 //! (`evidence::dismissal`), which records its judgment beside the row and
-//! leaves the tenet itself untouched, and append an erratum correcting a
-//! detail of its rationale (`errata`), which reads beneath the rationale and
-//! changes neither the statement nor the verdict.
+//! leaves the tenet itself untouched.
 //!
 //! This module is the only writer of the `tenets` table. Every write emits a
 //! `db-change` for `tenets` and, when it can change what a held execution's
 //! gate reads, nudges the gate sweep.
 
-mod errata;
 pub mod evidence;
 mod policy;
 mod read;
+mod revisions;
 mod ruling_import;
 mod verdict;
 mod write;
@@ -107,11 +108,53 @@ pub mod testing {
         }
     }
 
+    /// An answer to revision 1, the proposal as made.
     pub fn by(verdict: Verdict, principal: PrincipalRef) -> Answer {
+        at_revision(verdict, principal, 1)
+    }
+
+    pub fn at_revision(verdict: Verdict, principal: PrincipalRef, revision: i64) -> Answer {
         Answer {
             verdict,
             comment: None,
             principal,
+            revision,
+        }
+    }
+
+    /// Amend tenet `number` as `thread`.
+    pub async fn amend_as(
+        db: &LocalDb,
+        number: i64,
+        thread: &str,
+        amendment: Amendment,
+    ) -> Result<Amended, String> {
+        super::amend(
+            db,
+            &CapturingEmitter::new(),
+            30,
+            PROJECT,
+            number,
+            thread,
+            &design().principal,
+            amendment,
+        )
+        .await
+    }
+
+    pub fn reworded(statement: &str, reason: &str) -> Amendment {
+        Amendment {
+            statement: Some(statement.into()),
+            reason: reason.into(),
+            ..Amendment::default()
+        }
+    }
+
+    pub fn added(addition: &str, reason: &str) -> Amendment {
+        Amendment {
+            addition: Some(addition.into()),
+            reason: reason.into(),
+            ..Amendment::default()
         }
     }
 
@@ -212,16 +255,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::services::EventEmitter;
 
-pub use errata::{
-    append_erratum, non_proposer_refusal as erratum_non_proposer_refusal, TenetErratum,
-    EMPTY_ERRATUM_REFUSAL, MAX_ERRATUM_CHARS,
-};
 pub use policy::{
     load_policy, operator_only_policy_refusal, release_label, set_release, TenetPolicy,
     TenetRelease, OPERATOR_ONLY_POLICY_REFUSAL, RATIFIED_REFUSAL,
 };
 /// Whether the thread `acting` may take a proposing-thread act (withdraw,
-/// dismiss, erratum) on a tenet `proposing` proposed: the same decision a
+/// dismiss, amend) on a tenet `proposing` proposed: the same decision a
 /// read's affordance makes when it moves those acts out of a reader's list,
 /// so what a read offers and what a write allows cannot drift.
 pub(crate) fn proposer_may_act(proposing: &str, acting: &str) -> bool {
@@ -243,9 +282,15 @@ pub use read::{
     TenetEvidence, TenetFilter, TenetGate, TenetView,
 };
 pub(crate) use read::{lookup_conn, TenetLookup};
+pub use revisions::{
+    amend, non_proposer_refusal as amend_non_proposer_refusal, revision_diff, Amended, Amendment,
+    RevisionState, TenetRevision, AMEND_KEYS, MAX_REASON_CHARS,
+};
 pub use ruling_import::{import_database, import_thread_rulings, ImportReport, ProjectImport};
 pub(crate) use verdict::ensure_decision_comment;
-pub use write::{add_supersedes, answer, propose, withdraw, Answer, Answered, Proposal, Proposer};
+pub use write::{
+    add_supersedes, answer, propose, withdraw, Answer, Answered, Proposal, Proposer, Withdrawal,
+};
 pub use write::{allocate_number_conn, insert_conn, NewTenet};
 pub(crate) use write::{release_deleted_thread_conn, ReleasedTenets};
 
@@ -276,9 +321,6 @@ pub const MAX_RATIONALE_CHARS: usize = 32 * 1024;
 pub const OVER_LENGTH_REFUSAL: &str = "a tenet statement is one sentence the operator answers at a glance (≤250 chars); put the reasoning, rejected alternatives, and provenance links in `rationale`";
 
 pub const RATIONALE_OVER_LENGTH_REFUSAL: &str = "a tenet's rationale is the argument behind it, not an attached document; this one is past the 32768-character bound, which exists only to stop a runaway payload";
-
-/// The refusal for any attempt to change a tenet's content.
-pub const IMMUTABLE_REFUSAL: &str = "tenets are immutable; withdraw and propose again";
 
 /// Why an agent cannot record a verdict, and where the operator records one.
 pub const AGENT_VERDICT_REFUSAL: &str =
@@ -321,13 +363,25 @@ pub fn filing_tenet_keys_refusal(
     ))
 }
 
-/// The refusal for changing a tenet that already has a verdict: the change is
-/// a new tenet that supersedes it.
-pub fn successor_refusal(number: i64) -> String {
+/// The refusal for a tenet write that is neither an act nor an amendment:
+/// `keys` are the payload keys a tenet takes no part of.
+pub fn unknown_keys_refusal(keys: &[String]) -> String {
     format!(
-        "tenet #{number} already has a verdict; propose a successor with `supersedes: {number}`"
+        "a tenet patch takes no {}: amend a tenet with {}, or send {{withdraw:true}} or {{dismiss:{{source, reason}}}}",
+        keys.iter()
+            .map(|key| format!("`{key}`"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        revisions::AMEND_KEYS
     )
 }
+
+/// The refusal for the retired `erratum` key: a correction to the rationale
+/// is an amendment.
+pub const ERRATUM_REFUSAL: &str = "errata are amendments now: append the correction to the rationale with `{addition: \"...\", reason: \"...\"}`, which keeps every earlier revision readable";
+
+/// The refusal for replacing or deleting a tenet whole.
+pub const WHOLE_TENET_REFUSAL: &str = "a tenet is not replaced or deleted: amend it with a patch carrying `reason` and any of `statement`, `rationale` or `addition`, withdraw a pending proposal with `{withdraw:true}`, or propose a successor with `supersedes` when a different rule replaces it";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -525,6 +579,10 @@ pub struct TenetRow {
     /// The tenets this one replaces, ascending: one `tenet_supersessions` row
     /// each, in effect once this tenet is approved.
     pub supersedes: Vec<i64>,
+    /// The revision in force: 1 until the proposing thread amends the tenet.
+    pub revision: i64,
+    /// The revision the operator's verdict answered.
+    pub answered_revision: Option<i64>,
     pub origin: TenetOrigin,
     /// A migrated ruling's import record: its provenance and the `legacy_key`
     /// the import is idempotent by. Rulings imported before their rationale

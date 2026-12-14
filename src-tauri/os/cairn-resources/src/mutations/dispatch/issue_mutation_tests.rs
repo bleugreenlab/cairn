@@ -3360,7 +3360,7 @@ async fn gate_parity_mismatches(
     // The tenet arm refuses every edit ahead of the gate, with a more
     // instructive message. The exception covers only that exact refusal.
     let pre_gate_refusal = |kind| match kind {
-        cairn_uri::ResourceKind::ProjectTenet => Some(cairn_core::tenets::IMMUTABLE_REFUSAL),
+        cairn_uri::ResourceKind::ProjectTenet => Some(cairn_core::tenets::WHOLE_TENET_REFUSAL),
         _ => None,
     };
     // An artifact `replace` is carried out as the create it means, so with no
@@ -4572,6 +4572,7 @@ async fn a_thread_dismisses_evidence_on_its_tenet_through_a_patch() {
             principal: cairn_common::identity::PrincipalRef::Machine {
                 device_id: "dev".into(),
             },
+            revision: 1,
         },
     )
     .await

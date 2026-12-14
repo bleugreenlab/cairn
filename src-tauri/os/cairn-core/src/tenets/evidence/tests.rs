@@ -2352,3 +2352,154 @@ async fn the_evidence_table_takes_retires_with_detail_and_keeps_its_constraints(
         1
     );
 }
+
+/// A replay judges a reworded tenet by the wording in force then, without
+/// reading or writing the live vector, cold or warm; and an embedding of the
+/// old wording that lands after the rewording is approved is not taken for
+/// the new one.
+#[tokio::test]
+async fn a_replay_embeds_the_old_wording_apart_from_the_live_vector() {
+    let db = fixture("evidence-reworded-vectors.db").await;
+    let emitter = CapturingEmitter::new();
+    let human = cairn_common::identity::PrincipalRef::Human {
+        issuer: "https://auth.example".into(),
+        subject: "alice".into(),
+        organization: None,
+    };
+    let agent = cairn_common::identity::PrincipalRef::Agent {
+        node: "cairn://p/prj/design".into(),
+        run_id: None,
+    };
+    crate::tenets::propose(
+        &db,
+        &emitter,
+        10,
+        &crate::tenets::Proposer {
+            project_id: "p".into(),
+            thread_id: "t-design".into(),
+            principal: agent.clone(),
+        },
+        crate::tenets::Proposal {
+            statement: "OLDRULE stands.".into(),
+            rationale: None,
+            supersedes: Vec::new(),
+            origin: crate::tenets::TenetOrigin::Standing,
+        },
+    )
+    .await
+    .unwrap();
+    let answer = |revision| crate::tenets::Answer {
+        verdict: crate::tenets::Verdict::Yes,
+        comment: None,
+        principal: human.clone(),
+        revision,
+    };
+    crate::tenets::answer(&db, &emitter, 20, "p", 1, answer(1))
+        .await
+        .unwrap();
+    crate::tenets::amend(
+        &db,
+        &emitter,
+        30,
+        "p",
+        1,
+        "t-design",
+        &agent,
+        crate::tenets::Amendment {
+            statement: Some("NEWRULE stands.".into()),
+            reason: "renamed".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    crate::tenets::answer(&db, &emitter, 40, "p", 1, answer(2))
+        .await
+        .unwrap();
+
+    let live = crate::tenets::list(
+        &db,
+        "p",
+        &crate::tenets::TenetFilter {
+            statuses: vec![crate::tenets::TenetStatus::Approved],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let then = candidates::approved_as_of(&live, 25);
+    assert_eq!(then[0].row.statement, "OLDRULE stands.");
+    assert_eq!(live[0].row.statement, "NEWRULE stands.");
+
+    let fake = Fake::new(A, 1_000, &db)
+        .needle("OLDRULE", &[1.0, 0.0, 0.0, 0.0])
+        .needle("NEWRULE", &[0.0, 1.0, 0.0, 0.0])
+        .needle("WORK", &[1.0, 0.0, 0.0, 0.0]);
+    let event = add_event(&db, "9", A, "WORK done").await;
+    let uri = "cairn://p/prj/tenets/1";
+    let near = |views: &[crate::tenets::TenetView], store| {
+        let (fake, db, event) = (&fake, &db, &event);
+        let views = views.to_vec();
+        async move {
+            match worker::similarity(fake, db, "prj", &views, event, store).await {
+                Ok(similarity) => similarity[uri],
+                Err(_) => panic!("similarity failed"),
+            }
+        }
+    };
+    let stored = || count(&db, "SELECT COUNT(*) FROM resource_embeddings");
+
+    // Cold: the replay embeds the old wording and saves nothing.
+    assert!((near(&then, worker::Store::Discard).await - 1.0).abs() < 1e-5);
+    assert_eq!(stored().await, 0);
+    // Live evaluation embeds the wording in force and saves it.
+    assert!(near(&live, worker::Store::Save).await.abs() < 1e-5);
+    assert_eq!(stored().await, 1);
+    // Warm: the replay does not take the live vector for the old wording.
+    assert!((near(&then, worker::Store::Discard).await - 1.0).abs() < 1e-5);
+    let documents = || {
+        fake.embed_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, purpose)| *purpose == Purpose::Document)
+            .count()
+    };
+    let before = documents();
+    assert!(near(&live, worker::Store::Save).await.abs() < 1e-5);
+    assert_eq!(documents(), before, "the live vector stood");
+
+    // An embedding of the old wording landing after the approval is not the
+    // new wording's vector.
+    crate::embeddings::queries::upsert_resource_embedding_for_text_async(
+        &db,
+        uri,
+        &crate::embeddings::vector::to_bytes(&[1.0, 0.0, 0.0, 0.0]),
+        "fake-embed",
+        4,
+        "OLDRULE stands.",
+    )
+    .await
+    .unwrap();
+    assert!(near(&live, worker::Store::Save).await.abs() < 1e-5);
+    assert_eq!(documents(), before + 1, "the stale vector was re-embedded");
+
+    // Another machine's vector from before hashed tenet vectors, of the old
+    // wording, outlives the approval that deleted only the answering
+    // machine's copy: a tenet that was reworded does not take it.
+    crate::embeddings::queries::upsert_resource_embedding_async(
+        &db,
+        uri,
+        &crate::embeddings::vector::to_bytes(&[1.0, 0.0, 0.0, 0.0]),
+        "fake-embed",
+        4,
+    )
+    .await
+    .unwrap();
+    assert!(near(&live, worker::Store::Save).await.abs() < 1e-5);
+    assert_eq!(
+        documents(),
+        before + 2,
+        "a hashless vector of a reworded tenet was re-embedded"
+    );
+}

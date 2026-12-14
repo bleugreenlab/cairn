@@ -91,7 +91,7 @@ Indexed content, by public kind:
 | Issues | `issue`, `cairn://p/P/N` | Title; body is the description and a `labels:` line. Issues keep no status history. |
 | Issue comments | `comment`, `cairn://p/P/N/comments/S` | The comment; title is its author class. Comments attached to a thread rather than an issue are not indexed yet. |
 | Posts and post comments | `post` and `comment`, `cairn://posts/ID` | The post or comment. |
-| Tenets | `tenet`, `cairn://p/P/tenets/N` | Statement, rationale, and once answered the verdict and its comment. Errata and evidence are below. |
+| Tenets | `tenet`, `cairn://p/P/tenets/N` | Statement and rationale in force, and once answered the verdict and its comment. Earlier revisions and evidence are below. |
 | Artifacts | `artifact`, the node's or task's `/artifact` | Every stored version, each its own document at the artifact's one URI. The body is `content`, else title and `body` together (PR bodies, reports), else `summary`, else the title. A ranked read shows one hit per artifact, labelled when the best match is in an earlier version. |
 | Chat transcripts | `chat_turn`, `.../chat/turn/T` | The `content` of `user`, `assistant`, `tool_result` and legacy `text` events, archived history included. Tool inputs, thinking, `user:seed`/`launch`/`continuation` briefings and read results are not indexed. |
 | Messages | `message`, `cairn://p/P/messages/N` | Directs, issue-channel, thread-channel and project-board messages. The title is `from SENDER to RECIPIENTS`; the role is `system` for machine notices (`system`, `main cadence`, `route:*`, camp senders), `operator` for the operator, else `agent`. A message is found from its sender's and every recipient's thread and issue. |
@@ -223,10 +223,10 @@ address given.
 | REPL exchanges | `.../NODE/repl/SLUG` | Later, with chat tool inputs. |
 | Inbound channel text | `cairn://channels/P/C` | Later: operator-typed, but an external channel's visibility is unsettled. |
 | Operator messages | `cairn://operator/messages/N` | Later: the table is unused. |
-| Tenet errata | the tenet | Later: an erratum needs an address. |
 | Inference draft rationale | `cairn://inference/...` | Later: tiny. |
 | Attachments and images | `cairn://p/P/N/images/K` | Later: file names alone are thin; captions or OCR need a design. |
 | Resource notices | the resource they annotate | Later: a small kind for authored standing notices. |
+| Tenet revisions | `cairn://p/P/tenets/N?revision=R` | Never: the revision in force is the tenet's own indexed text, and earlier revisions are its history, read at the tenet. |
 | Tenet evidence | the quoted source documents | Never: evidence quotes documents that are indexed themselves. |
 | Cut-resume ledger and pending pack mappings | The cut turn and its transcript audit events | Never: recovery state is not indexed as a second copy of transcript evidence. |
 | Check bookkeeping | `cairn://p/P/check-observations/N` | Never: audit findings, caches, rosters and lanes are regenerated per observation. |

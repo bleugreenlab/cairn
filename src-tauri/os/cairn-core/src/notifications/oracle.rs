@@ -51,6 +51,7 @@ pub(crate) async fn derive_snapshot(
     entries.extend(questions(db, &project, since).await?);
     entries.extend(permissions(db, &project, since).await?);
     entries.extend(tenets(db, &project, since).await?);
+    entries.extend(tenet_rewordings(db, &project, since).await?);
     entries.extend(pull_requests(db, &project, since).await?);
     entries.extend(agent_failures(db, &project, since).await?);
     entries.extend(awaiting_review(db, &project, now).await?);
@@ -251,6 +252,44 @@ async fn tenets(
                 &statement,
                 created_at,
                 (status != "proposed").then_some(closed_at),
+            )
+        })
+        .collect())
+}
+
+/// Rewordings of approved tenets: open while awaiting, resolved when answered
+/// or withdrawn. A revision that never went to the operator has no
+/// `closed_at` and is no entry.
+async fn tenet_rewordings(
+    db: &LocalDb,
+    project: &ProjectRef,
+    since: i64,
+) -> Result<Vec<OperatorNotification>, String> {
+    let rows = open_and_recent(
+        db,
+        "SELECT t.number, r.revision, r.statement, r.created_at, r.closed_at
+           FROM tenet_revisions r JOIN tenets t ON t.id = r.tenet_id
+          WHERE r.project_id = ?1",
+        "r.state = 'awaiting'",
+        "r.closed_at IS NOT NULL AND r.closed_at >= ?2",
+        &project.id,
+        since,
+        |row| {
+            Ok((
+                row.i64(0)?,
+                row.i64(1)?,
+                row.text(2)?,
+                row.i64(3)?,
+                row.opt_i64(4)?,
+            ))
+        },
+    )
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(number, revision, statement, created_at, closed_at)| {
+            super::derive::tenet_rewording_entry(
+                project, number, revision, &statement, created_at, closed_at,
             )
         })
         .collect())
