@@ -100,7 +100,7 @@ struct FleetTarget {
     shadow_phases: &'static [&'static str],
 }
 
-const FLEET_TARGETS: [FleetTarget; 2] = [
+static FLEET_TARGETS: [FleetTarget; 2] = [
     FleetTarget {
         spec: TargetSpec {
             triple: "aarch64-apple-darwin",
@@ -117,9 +117,34 @@ const FLEET_TARGETS: [FleetTarget; 2] = [
     },
 ];
 
-/// `publish.desktop` at the release commit, checked: every desktop target
-/// named, the fleet building all but Windows, and Windows in GitHub Actions
-/// until its signing moves.
+/// `publish.desktop` at the release commit, checked for `channel`. Every
+/// target named must be known and built where it can be: the fleet for all but
+/// Windows, Windows in GitHub Actions until its signing moves. A stable release
+/// requires every desktop target; a dev release builds darwin alone, so it
+/// requires only darwin on the fleet.
+pub(super) fn validate_settings_for(
+    desktop: Option<&DesktopPublishSettings>,
+    channel: &str,
+) -> Result<(), String> {
+    if channel != "dev" {
+        return validate_settings(desktop);
+    }
+    let darwin = FLEET_TARGETS[0].spec.triple;
+    let declared = desktop.filter(|desktop| !desktop.targets.is_empty());
+    if let Some(desktop) = declared {
+        validate_builders(desktop)?;
+    }
+    match declared.and_then(|desktop| desktop.targets.get(darwin)) {
+        Some(DesktopBuilder::Fleet) => Ok(()),
+        _ => Err(format!(
+            "a dev release builds {darwin} on the fleet, which the release commit's publish.desktop.targets does not declare"
+        )),
+    }
+}
+
+/// `publish.desktop` at the release commit, checked for a stable release:
+/// every desktop target named, the fleet building all but Windows, and Windows
+/// in GitHub Actions until its signing moves.
 pub(super) fn validate_settings(desktop: Option<&DesktopPublishSettings>) -> Result<(), String> {
     let Some(desktop) = desktop.filter(|desktop| !desktop.targets.is_empty()) else {
         return Err(
@@ -127,6 +152,22 @@ pub(super) fn validate_settings(desktop: Option<&DesktopPublishSettings>) -> Res
                 .into(),
         );
     };
+    validate_builders(desktop)?;
+    let missing: Vec<&str> = DESKTOP_TARGETS
+        .into_iter()
+        .filter(|triple| !desktop.targets.contains_key(*triple))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "publish.desktop.targets must name every desktop target, and lacks {}: no release ships without one",
+            missing.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+/// Each declared target is known and built where it can be.
+fn validate_builders(desktop: &DesktopPublishSettings) -> Result<(), String> {
     for (triple, builder) in &desktop.targets {
         if !DESKTOP_TARGETS.contains(&triple.as_str()) {
             return Err(format!(
@@ -148,16 +189,6 @@ pub(super) fn validate_settings(desktop: Option<&DesktopPublishSettings>) -> Res
             }
             _ => {}
         }
-    }
-    let missing: Vec<&str> = DESKTOP_TARGETS
-        .into_iter()
-        .filter(|triple| !desktop.targets.contains_key(*triple))
-        .collect();
-    if !missing.is_empty() {
-        return Err(format!(
-            "publish.desktop.targets must name every desktop target, and lacks {}: no release ships without one",
-            missing.join(", ")
-        ));
     }
     Ok(())
 }
@@ -306,6 +337,22 @@ impl Release<'_> {
         self.publication.mode == "shadow"
     }
 
+    /// A dev release of main: darwin only, to the rolling dev prerelease,
+    /// with no tag pushed, no mirror, and no Windows build (an MSI version must
+    /// be numeric).
+    fn dev(&self) -> bool {
+        self.publication.channel == "dev"
+    }
+
+    /// The fleet targets this release builds: darwin alone on the dev channel.
+    fn fleet_targets(&self) -> &'static [FleetTarget] {
+        if self.dev() {
+            &FLEET_TARGETS[..1]
+        } else {
+            &FLEET_TARGETS
+        }
+    }
+
     fn uri(&self) -> String {
         cairn_uri::build_project_publication_uri(&self.actor.project_key, &self.publication.id)
     }
@@ -397,7 +444,11 @@ impl Release<'_> {
             }
             let published =
                 !self.rehearsal() && document.is_some_and(|document| document["published"] == true);
-            if published {
+            if published && self.dev() {
+                // A dev release pushes no tag: verifying the manifest is all.
+                self.lay_out(&[(ALL_TARGETS, "verify")], 1).await?;
+                self.verify().await?
+            } else if published {
                 self.lay_out(&[(ALL_TARGETS, "tag"), (ALL_TARGETS, "verify")], 1)
                     .await?;
                 self.resume().await?
@@ -433,10 +484,15 @@ impl Release<'_> {
         match stopped {
             None => {
                 if !self.rehearsal() {
+                    let published = if self.dev() {
+                        "published to the dev channel"
+                    } else {
+                        "published as the latest release"
+                    };
                     self.effects
                         .notify(
                             format!(
-                                "Cairn {} is published as the latest release and verified: {}",
+                                "Cairn {} is {published} and verified: {}",
                                 self.version(),
                                 self.uri()
                             ),
@@ -489,7 +545,7 @@ impl Release<'_> {
     fn layout(&self, carried: &[CarriedPublish]) -> Vec<(&'static str, &'static str)> {
         let mut rows = Vec::new();
         if self.rehearsal() {
-            for target in &FLEET_TARGETS {
+            for target in self.fleet_targets() {
                 rows.extend(
                     target
                         .shadow_phases
@@ -497,6 +553,24 @@ impl Release<'_> {
                         .map(|leg| (target.spec.triple, *leg)),
                 );
             }
+            return rows;
+        }
+        if self.dev() {
+            for target in self.fleet_targets() {
+                if carried
+                    .iter()
+                    .any(|carried| carried.target == target.spec.triple)
+                {
+                    rows.push((target.spec.triple, "publish"));
+                } else {
+                    rows.extend(target.phases.iter().map(|leg| (target.spec.triple, *leg)));
+                }
+            }
+            rows.extend(
+                ["combine", "publish", "verify"]
+                    .into_iter()
+                    .map(|leg| (ALL_TARGETS, leg)),
+            );
             return rows;
         }
         rows.push((ALL_TARGETS, "tag"));
@@ -548,7 +622,7 @@ impl Release<'_> {
     async fn legs(&self, carried: &[CarriedPublish]) -> Result<Option<String>, String> {
         if self.rehearsal() {
             let outcomes = futures_util::future::join_all(
-                FLEET_TARGETS
+                self.fleet_targets()
                     .iter()
                     .map(|target| self.fleet_target(target, carried)),
             )
@@ -559,6 +633,17 @@ impl Release<'_> {
                 }
             }
             return Ok(None);
+        }
+        if self.dev() {
+            let mut expectation = BTreeMap::new();
+            for target in self.fleet_targets() {
+                let outcome = self.fleet_target(target, carried).await?;
+                if !outcome.published {
+                    return Ok(Some("a target did not publish".into()));
+                }
+                expectation.insert(target.spec.triple, outcome.assets);
+            }
+            return self.combine_and_verify(&expectation).await;
         }
         if self.tag().await? != LegVerdict::Succeeded {
             return Ok(Some("the tag was not pushed".into()));
@@ -600,7 +685,16 @@ impl Release<'_> {
         if mirror[0] != LegVerdict::Succeeded {
             return Ok(Some("mirror did not succeed".into()));
         }
-        let expectation = serde_json::to_string(&expectation).map_err(|error| error.to_string())?;
+        self.combine_and_verify(&expectation).await
+    }
+
+    /// Compose, sign and publish the manifest over what the targets uploaded,
+    /// then verify it publicly.
+    async fn combine_and_verify<A: serde::Serialize>(
+        &self,
+        expectation: &BTreeMap<&str, A>,
+    ) -> Result<Option<String>, String> {
+        let expectation = serde_json::to_string(expectation).map_err(|error| error.to_string())?;
         let (combined, _) = self
             .place(
                 ALL_TARGETS,
@@ -634,6 +728,9 @@ impl Release<'_> {
         }
         if self.rehearsal() && matches!(leg, "plan" | "build") {
             command.push_str(" --shadow");
+        }
+        if self.dev() {
+            command.push_str(" --channel dev");
         }
         command
     }
@@ -1112,6 +1209,25 @@ mod tests {
             Some("cairn://p/cairn/devops")
         );
         assert_eq!(notify_of(None), None);
+    }
+
+    /// A darwin-only fleet declaration starts a dev release, which builds
+    /// darwin alone, and is refused for a stable one, which ships every target.
+    #[test]
+    fn a_darwin_only_declaration_starts_dev_and_not_stable() {
+        use DesktopBuilder::{Fleet, GithubActions};
+        let darwin_only = settings(&[("aarch64-apple-darwin", Fleet)]);
+        validate_settings_for(Some(&darwin_only), "dev").unwrap();
+        let refusal = validate_settings_for(Some(&darwin_only), "stable").unwrap_err();
+        assert!(refusal.contains("lacks"), "{refusal}");
+        for refused in [
+            None,
+            Some(settings(&[])),
+            Some(settings(&[("x86_64-unknown-linux-gnu", Fleet)])),
+            Some(settings(&[("aarch64-apple-darwin", GithubActions)])),
+        ] {
+            assert!(validate_settings_for(refused.as_ref(), "dev").is_err());
+        }
     }
 
     #[test]

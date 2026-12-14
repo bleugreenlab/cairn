@@ -314,6 +314,15 @@ pub struct DeclaredPublish {
     /// acts frozen before the flag existed encode as they did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rehearsal: bool,
+    /// `dev` for a desktop release of the approved main snapshot to the dev
+    /// channel. Omitted for stable, so earlier acts encode as they did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    /// The concrete version a dev release publishes (`X.Y.Z-dev.N`), derived
+    /// from the snapshot when the act is frozen, so the card the operator
+    /// accepts names the release it starts. Omitted for every other action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_version: Option<String>,
 }
 
 /// A `then` as configuration and frozen acts write it: one value or a list.

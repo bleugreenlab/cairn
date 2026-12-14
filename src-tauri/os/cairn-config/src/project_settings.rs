@@ -814,7 +814,16 @@ pub struct ApprovedCommandPublish {
     /// declaration without it keeps the digest it always had.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rehearsal: bool,
+    /// `channel: dev` publishes the approved main snapshot to the desktop dev
+    /// channel at its dev version (`publications::dev_version`), never the
+    /// public latest release. Only an `action` takes it, with `version: main`.
+    /// Omitted for stable, so a declaration without it keeps its digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
 }
+
+/// The channels a desktop release publishes on; absent means `stable`.
+pub const PUBLISH_CHANNELS: &[&str] = &["stable", "dev"];
 
 /// The publication kinds an approval may start. A desktop release is the only
 /// one a person must approve; executor and tool-pin publications start from
@@ -961,6 +970,27 @@ impl ApprovedCommandSpec {
         }
         if publish.version.trim().is_empty() {
             return Err(format!("`{field}.version` is blank"));
+        }
+        if let Some(channel) = publish.channel.as_deref() {
+            if !PUBLISH_CHANNELS.contains(&channel) {
+                return Err(format!(
+                    "`{field}.channel` must be {}, not `{channel}`",
+                    PUBLISH_CHANNELS.join(" or ")
+                ));
+            }
+            if channel == "dev" {
+                if !is_action {
+                    return Err(format!(
+                        "`{field}.channel` is `dev`, which only an `action` takes: a dev release publishes the approved main snapshot, not a commit a `then` landed"
+                    ));
+                }
+                if publish.version != REHEARSE_MAIN {
+                    return Err(format!(
+                        "`{field}.channel` is `dev`, so `{field}.version` must be `{REHEARSE_MAIN}`: a dev release's version is derived from the snapshot, never declared"
+                    ));
+                }
+                return Ok(());
+            }
         }
         if publish.version == REHEARSE_MAIN {
             if !is_action {
@@ -3713,6 +3743,7 @@ approvedCommands:
                     kind: "desktopRelease".into(),
                     version: "{version}".into(),
                     rehearsal: false,
+                    channel: None,
                 }),
             ]))
         );
@@ -3774,6 +3805,7 @@ approvedCommands:
                 kind: "desktopRelease".into(),
                 version: "{version}".into(),
                 rehearsal: false,
+                channel: None,
             }))
         );
         assert!(release.command.is_empty());
@@ -3846,6 +3878,53 @@ approvedCommands:
         }
     }
 
+    /// A dev release publishes the approved main snapshot at its derived dev
+    /// version: only an `action` takes `channel: dev`, and only at `main`.
+    #[test]
+    fn a_dev_channel_action_publishes_main_and_nothing_else() {
+        let dev =
+            APPROVED_RELEASE.replacen("version: \"{version}\"", "channel: dev, version: main", 1);
+        let release = parse_project_settings(&dev)
+            .unwrap()
+            .0
+            .approved_commands
+            .unwrap()
+            .remove("release")
+            .unwrap();
+        let Some(ApprovedCommandAction::Publish(publish)) = release.action else {
+            panic!("a publish action");
+        };
+        assert_eq!(publish.channel.as_deref(), Some("dev"));
+        assert_eq!(publish.version, REHEARSE_MAIN);
+        let rehearsal = APPROVED_RELEASE.replacen(
+            "version: \"{version}\"",
+            "channel: dev, version: main, rehearsal: true",
+            1,
+        );
+        assert!(parse_project_settings(&rehearsal).is_ok());
+        for (yaml, expected) in [
+            (
+                APPROVED_RELEASE.replacen(
+                    "version: \"{version}\"",
+                    "channel: dev, version: \"{version}\"",
+                    1,
+                ),
+                "must be `main`",
+            ),
+            (
+                APPROVED_RELEASE.replacen(
+                    "version: \"{version}\"",
+                    "channel: nightly, version: main",
+                    1,
+                ),
+                "must be stable or dev",
+            ),
+        ] {
+            let error = parse_project_settings(&yaml).unwrap_err();
+            assert!(error.contains(expected), "{yaml}: {error}");
+        }
+    }
+
     /// `version: main` rehearses the approved main snapshot, so only a
     /// rehearsal `action` may declare it.
     #[test]
@@ -3868,6 +3947,7 @@ approvedCommands:
                 kind: "desktopRelease".into(),
                 version: REHEARSE_MAIN.into(),
                 rehearsal: true,
+                channel: None,
             }))
         );
 

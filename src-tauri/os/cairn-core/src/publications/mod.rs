@@ -123,6 +123,41 @@ pub struct StartRequest {
     /// chain slot or declared action). A start whose key already started a
     /// publication returns that one and starts nothing (`started_by`).
     pub start_key: Option<String>,
+    /// A desktop release's channel: `stable` (the default) or `dev`, an
+    /// accepted release of main at [`dev_version`] to the rolling dev
+    /// prerelease.
+    pub channel: Option<String>,
+}
+
+/// The dev channel's version for a commit of main: the next patch above the
+/// `X.Y.Z` its `package.json` names, with main's first-parent commit count as
+/// the prerelease number. The count strictly increases along main, is
+/// reproducible from history alone, and needs no stored counter, and semver
+/// orders it `X.Y.Z < X.Y.(Z+1)-dev.N < X.Y.(Z+1)`.
+pub fn dev_version(base: &str, first_parent_count: u64) -> Result<String, String> {
+    if !is_release_version(base) {
+        return Err(format!("the base version must be X.Y.Z, not `{base}`"));
+    }
+    let mut parts = base.split('.').map(|part| part.parse::<u64>());
+    let (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch))) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return Err(format!("the base version `{base}` does not parse"));
+    };
+    Ok(format!(
+        "{major}.{minor}.{}-dev.{first_parent_count}",
+        patch + 1
+    ))
+}
+
+/// `X.Y.Z-dev.N`, what the dev channel publishes.
+pub fn is_dev_version(version: &str) -> bool {
+    version.split_once("-dev.").is_some_and(|(core, number)| {
+        is_release_version(core)
+            && !number.is_empty()
+            && number.bytes().all(|b| b.is_ascii_digit())
+            && (number.len() == 1 || !number.starts_with('0'))
+    })
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -221,10 +256,19 @@ fn validate_desktop_release(request: &StartRequest) -> Result<(), String> {
         .version
         .as_deref()
         .ok_or("a desktop release needs `version`")?;
-    if !is_release_version(version) {
-        return Err(format!(
-            "`version` must be X.Y.Z (digits only), not `{version}`"
-        ));
+    match request.channel.as_deref().unwrap_or("stable") {
+        "stable" if !is_release_version(version) => {
+            return Err(format!(
+                "`version` must be X.Y.Z (digits only), not `{version}`"
+            ));
+        }
+        "dev" if !is_dev_version(version) => {
+            return Err(format!(
+                "a dev release's `version` must be X.Y.Z-dev.N, not `{version}`"
+            ));
+        }
+        "stable" | "dev" => {}
+        other => return Err(format!("`channel` must be stable or dev, not `{other}`")),
     }
     if request.tool.is_some() || !request.force.is_empty() {
         return Err("`tool` and `force` do not apply to kind desktopRelease".into());
@@ -295,7 +339,10 @@ async fn resolve_start(
                 &commit,
             )
             .await?;
-            desktop::validate_settings(publish.and_then(|publish| publish.desktop).as_ref())?;
+            desktop::validate_settings_for(
+                publish.and_then(|publish| publish.desktop).as_ref(),
+                request.channel.as_deref().unwrap_or("stable"),
+            )?;
             Vec::new()
         }
         _ => Vec::new(),
@@ -332,6 +379,7 @@ fn new_publication(
         act_id: request.act_id.clone(),
         version: request.version.clone(),
         start_key: request.start_key.clone(),
+        channel: request.channel.clone().unwrap_or_else(|| "stable".into()),
     }
 }
 
@@ -1034,7 +1082,7 @@ async fn run_publication(orch: &Orchestrator, publication: &Publication) -> Resu
             .await?
             .and_then(|publish| publish.desktop);
             if publication.mode != "shadow" {
-                desktop::validate_settings(desktop.as_ref())?;
+                desktop::validate_settings_for(desktop.as_ref(), &publication.channel)?;
             }
             let effects = desktop::FleetEffects {
                 orch: orch.clone(),
@@ -2380,6 +2428,7 @@ mod tests {
                         act_id: None,
                         version: None,
                         start_key: None,
+                        channel: "stable".into(),
                     },
                     "",
                 )
@@ -2822,6 +2871,7 @@ mod tests {
                 act_id: Some("act-1".into()),
                 version: Some("1.2.3".into()),
                 start_key: None,
+                channel: "stable".into(),
             };
             let request = requeue_request(&row("live"));
             assert_eq!(
@@ -3023,6 +3073,7 @@ mod tests {
                         act_id: Some("act-1".into()),
                         version: Some("1.2.3".into()),
                         start_key: Some(format!("chain:{id}:1")),
+                        channel: "stable".into(),
                     },
                     "",
                 )
@@ -3392,6 +3443,7 @@ mod tests {
                     act_id: Some(format!("act-{key}")),
                     version: Some("1.2.4".into()),
                     start_key: Some(format!("action:{key}")),
+                    channel: "stable".into(),
                 };
                 for (id, mode) in [
                     ("rel-b", "live"),
@@ -3525,5 +3577,63 @@ mod tests {
                 assert!(effects.notes().is_empty());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod dev_channel_tests {
+    use super::*;
+
+    #[test]
+    fn the_dev_version_is_the_next_patch_numbered_by_first_parent_count() {
+        assert_eq!(dev_version("0.14.0", 4123).unwrap(), "0.14.1-dev.4123");
+        assert_eq!(dev_version("1.9.9", 0).unwrap(), "1.9.10-dev.0");
+        assert!(dev_version("0.14.0-dev.3", 1).is_err());
+        assert!(dev_version("0.14", 1).is_err());
+        // A later main commit is a later dev release, and every dev release of
+        // a base sorts between it and the next stable release.
+        let parse = |v: &str| semver_like(v);
+        assert!(
+            parse(&dev_version("0.14.0", 5).unwrap()) < parse(&dev_version("0.14.0", 12).unwrap())
+        );
+        assert!(parse("0.14.0") < parse(&dev_version("0.14.0", 5).unwrap()));
+        assert!(parse(&dev_version("0.14.0", 12).unwrap()) < parse("0.14.1"));
+    }
+
+    /// Semver precedence for the two shapes the channels publish: a release
+    /// sorts after every prerelease of its own version.
+    fn semver_like(version: &str) -> (u64, u64, u64, u8, u64) {
+        let (core, dev) = match version.split_once("-dev.") {
+            Some((core, n)) => (core, Some(n.parse::<u64>().unwrap())),
+            None => (version, None),
+        };
+        let parts: Vec<u64> = core.split('.').map(|p| p.parse().unwrap()).collect();
+        (
+            parts[0],
+            parts[1],
+            parts[2],
+            u8::from(dev.is_none()),
+            dev.unwrap_or(0),
+        )
+    }
+
+    #[test]
+    fn each_channel_takes_only_its_own_versions() {
+        let request = |channel: Option<&str>, version: &str| StartRequest {
+            kind: Some(DESKTOP_RELEASE.into()),
+            commit: Some("a".repeat(40)),
+            trigger: "accepted".into(),
+            version: Some(version.into()),
+            act_id: Some("act".into()),
+            channel: channel.map(str::to_string),
+            ..Default::default()
+        };
+        assert!(validate_desktop_release(&request(None, "0.14.1")).is_ok());
+        assert!(validate_desktop_release(&request(Some("dev"), "0.14.1-dev.4")).is_ok());
+        assert!(validate_desktop_release(&request(None, "0.14.1-dev.4")).is_err());
+        assert!(validate_desktop_release(&request(Some("stable"), "0.14.1-dev.4")).is_err());
+        assert!(validate_desktop_release(&request(Some("dev"), "0.14.1")).is_err());
+        assert!(validate_desktop_release(&request(Some("dev"), "0.14.1-dev.04")).is_err());
+        assert!(validate_desktop_release(&request(Some("nightly"), "0.14.1")).is_err());
     }
 }

@@ -1818,6 +1818,19 @@ macro_rules! private_lineage {
     };
 }
 
+/// Every migration this build carries, as the `(version, name)` pairs the
+/// runner records in `cairn_schema_migrations` when it applies each one.
+///
+/// An install's pending database changes are this list minus its ledger, so the
+/// update prompt and the rebuild actor's install mode both read it from the
+/// build (`cairn-orch migrations --json`) rather than trusting a description.
+pub fn migration_lineage() -> Vec<(&'static str, &'static str)> {
+    TURSO_MIGRATIONS
+        .iter()
+        .map(|migration| (migration.version, migration.name))
+        .collect()
+}
+
 pub const TURSO_MIGRATIONS: &[Migration] = private_lineage![
     migration!("0001_initial_schema"),
     migration!("0002_search_outbox"),

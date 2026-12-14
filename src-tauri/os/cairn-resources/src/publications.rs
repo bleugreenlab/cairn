@@ -452,6 +452,7 @@ mod tests {
             act_id: None,
             version: None,
             start_key: None,
+            channel: "stable".into(),
         };
         let leg = PublicationLeg {
             publication_id: "pub-1".into(),

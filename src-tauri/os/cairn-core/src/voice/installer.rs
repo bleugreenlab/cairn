@@ -265,7 +265,14 @@ impl ComponentInstaller {
             .components
             .into_iter()
             .find(|component| component.kind == "engine");
-        let url = format!("{}/v{}/{}", self.release_base, self.app_version, asset);
+        // A dev build's engine is published beside it on the rolling dev
+        // prerelease, which no `v<version>` tag names.
+        let url = format!(
+            "{}/{}/{}",
+            self.release_base,
+            cairn_common::update_channel::release_tag(&self.app_version),
+            asset
+        );
         let checksum_url = format!("{url}.sha256");
         let checksum = self.fetch_small(&checksum_url, MAX_CHECKSUM_BYTES).await?;
         let digest = parse_checksum(&checksum, &asset)?;

@@ -1240,6 +1240,11 @@ pub(crate) const SETTINGS_CHANNELS: KeySpec = KeySpec::new(
     KeyType::Object,
     "workspace external delivery policy; replaces the whole object",
 );
+pub(crate) const SETTINGS_UPDATES: KeySpec = KeySpec::new(
+    "updates",
+    KeyType::Object,
+    "desktop update channel, {channel: stable|dev}; dev installs builds of main",
+);
 
 // --- projects collection + project lifecycle ---
 pub(crate) const PROJECT_KEY: KeySpec =

@@ -396,6 +396,9 @@ pub struct Settings {
     pub log_level: LogLevel,
     /// Number of days to retain daily JSONL logs (minimum one).
     pub log_retention_days: u64,
+    /// Which published desktop builds this install is offered.
+    #[serde(default)]
+    pub updates: cairn_common::update_channel::UpdatesSettings,
     /// OpenRouter provider-routing controls (ZDR + sort). Default = OpenRouter's
     /// normal routing.
     #[serde(default)]
@@ -498,6 +501,8 @@ pub struct UpdateSettings {
     pub log_level: Option<LogLevel>,
     /// Number of days to retain daily JSONL logs.
     pub log_retention_days: Option<u64>,
+    /// The desktop update channel.
+    pub updates: Option<cairn_common::update_channel::UpdatesSettings>,
     /// OpenRouter provider-routing controls (replaces the whole object).
     pub openrouter_routing: Option<OpenRouterRouting>,
     /// Disambiguate a provider-reported Ultra tier; null clears the choice.

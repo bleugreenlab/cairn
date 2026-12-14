@@ -51,6 +51,7 @@ pub(crate) const PREF_KEYS: &[&str] = &[
     "routeCallsViaOpenRouter",
     "privateDedicatedProcessCapacity",
     "channels",
+    "updates",
 ];
 
 /// Request metadata, not persisted preferences or authorization scopes.

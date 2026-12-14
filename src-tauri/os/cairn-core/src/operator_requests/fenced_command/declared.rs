@@ -356,13 +356,16 @@ pub(crate) fn resolve(
             seconds.saturating_mul(1_000)
         });
     let publish = |field: &str, declared: &ApprovedCommandPublish| {
-        // A rehearsal of main keeps `main`: its version is the one the
-        // approved snapshot names, read when the action starts.
-        if field == "action" && declared.rehearsal && declared.version == REHEARSE_MAIN {
+        // A rehearsal of main, and a dev release, keep `main`: the version is
+        // derived from the approved snapshot when the action starts.
+        let dev = declared.channel.as_deref() == Some("dev");
+        if field == "action" && (declared.rehearsal || dev) && declared.version == REHEARSE_MAIN {
             return Ok(DeclaredPublish {
                 kind: declared.kind.clone(),
                 version: REHEARSE_MAIN.to_string(),
-                rehearsal: true,
+                rehearsal: declared.rehearsal,
+                channel: declared.channel.clone(),
+                release_version: None,
             });
         }
         let version = expand(&declared.version, &values);
@@ -373,6 +376,8 @@ pub(crate) fn resolve(
             kind: declared.kind.clone(),
             version,
             rehearsal: declared.rehearsal,
+            channel: declared.channel.clone(),
+            release_version: None,
         })
     };
     let then = spec
@@ -512,13 +517,29 @@ pub(crate) async fn freeze(
     let tip = default_tip_in(orch, &config).await?;
     let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let spec = declaration_at(&config, &jj, &tip.store, &tip.tip, &target.declared)?;
-    let resolved = resolve(
+    let mut resolved = resolve(
         &target.declared,
         &spec,
         &target.params,
         &tip.tip,
         &|path, key| json_key_at(&jj, &tip.store, &tip.tip, path, key),
     )?;
+    // A dev release's version is derived from the snapshot; freeze it into the
+    // act so the card the operator accepts names the release it starts.
+    if let Some(action) = resolved
+        .declaration
+        .action
+        .as_mut()
+        .filter(|action| publishes_dev(action))
+    {
+        let store = tip.store.clone();
+        let commit = tip.tip.clone();
+        action.release_version = Some(
+            tokio::task::spawn_blocking(move || dev_version_in(&store, &commit))
+                .await
+                .map_err(|error| format!("deriving the dev version panicked: {error}"))??,
+        );
+    }
     // An action runs no cell, so no machine is chosen for it: the act binds
     // the operator's own desktop, whose floor the card and acceptance carry
     // as every fenced_command's does.
@@ -567,6 +588,12 @@ pub(crate) fn rehearses_main(action: &DeclaredPublish) -> bool {
     action.rehearsal && action.version == REHEARSE_MAIN
 }
 
+/// Whether a declared action publishes the approved main snapshot to the
+/// desktop dev channel, at the dev version that snapshot derives.
+pub(crate) fn publishes_dev(action: &DeclaredPublish) -> bool {
+    action.channel.as_deref() == Some("dev") && action.version == REHEARSE_MAIN
+}
+
 /// What the declared act's card says it does, beside the command.
 ///
 /// This sentence uses only the frozen act/declaration and the executor's
@@ -579,6 +606,25 @@ pub(crate) fn card_consequence(
     executor: &str,
 ) -> String {
     if let Some(action) = &declared.action {
+        if publishes_dev(action) {
+            let snapshot = format!("{}@{}", act.branch, short(&declared.defined_by_commit));
+            let (what, effect) = if action.rehearsal {
+                (
+                    "a rehearsal of ",
+                    "It builds on Cairn's publisher machines in shadow mode and publishes nothing",
+                )
+            } else {
+                ("", "It publishes only to the dev channel's rolling prerelease and never touches the public latest release")
+            };
+            let release = match &action.release_version {
+                Some(version) => format!("dev release {version}"),
+                None => "a dev release".to_string(),
+            };
+            return format!(
+                "{} Starts {what}{release} of {}'s {} at {snapshot} when you accept, as {}'s `{}` declares at {snapshot}. {effect}; no shell command runs on acceptance.",
+                declared.consequence, act.project_id, action.kind, act.branch, declared.name,
+            );
+        }
         if rehearses_main(action) {
             let snapshot = format!("{}@{}", act.branch, short(&declared.defined_by_commit));
             return format!(
@@ -1022,6 +1068,33 @@ pub(crate) async fn version_at(
     .map_err(|error| format!("reading the snapshot's version panicked: {error}"))?
 }
 
+/// The dev channel's version of `commit`: the next patch above the X.Y.Z its
+/// `package.json` names, numbered by its first-parent commit count
+/// (`publications::dev_version`).
+pub(crate) async fn dev_version_at(
+    orch: &Orchestrator,
+    project_id: &str,
+    commit: &str,
+) -> Result<String, String> {
+    let tip = default_tip(orch, project_id).await?;
+    let commit = commit.to_string();
+    tokio::task::spawn_blocking(move || dev_version_in(&tip.store, &commit))
+        .await
+        .map_err(|error| format!("reading the snapshot's dev version panicked: {error}"))?
+}
+
+/// [`dev_version_at`] over a project store already resolved.
+fn dev_version_in(store: &Path, commit: &str) -> Result<String, String> {
+    let base = manifest_version_at(store, commit)?;
+    let count = store_git_text(store, &["rev-list", "--count", "--first-parent", commit])?;
+    let count: u64 = count
+        .trim()
+        .parse()
+        .map_err(|error| format!("git rev-list --count at {}: {error}", short(commit)))?;
+    crate::publications::dev_version(&base, count)
+        .map_err(|error| format!("package.json at {}: {error}", short(commit)))
+}
+
 /// The default branch's version (`package.json`'s `version` at its tip) and,
 /// once a commit for it landed (its tag, else the accepted bump
 /// [`release_commit`] finds), that commit's time in Unix milliseconds.
@@ -1250,6 +1323,7 @@ mod tests {
             kind: "desktopRelease".into(),
             version: version.into(),
             rehearsal: false,
+            channel: None,
         }
     }
 
@@ -1271,6 +1345,8 @@ mod tests {
                     kind: "desktopRelease".into(),
                     version: "0.13.9".into(),
                     rehearsal: false,
+                    channel: None,
+                    release_version: None,
                 }),
             ]))
         );
@@ -1306,6 +1382,8 @@ mod tests {
                 kind: "desktopRelease".into(),
                 version: "0.14.1".into(),
                 rehearsal: false,
+                channel: None,
+                release_version: None,
             })
         );
         let error = resolve("release", &release, &asked("latest"), "c", &none).unwrap_err();

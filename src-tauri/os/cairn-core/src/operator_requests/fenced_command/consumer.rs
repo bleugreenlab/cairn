@@ -156,6 +156,13 @@ pub(crate) trait ActionEffects: Send + Sync {
         project_id: &str,
         commit: &str,
     ) -> Result<String, String>;
+    /// The dev channel's version of `commit`: what a dev release publishes.
+    async fn dev_version_at(
+        &self,
+        orch: &Orchestrator,
+        project_id: &str,
+        commit: &str,
+    ) -> Result<String, String>;
     /// Starts the publication and answers its address.
     async fn start(
         &self,
@@ -197,6 +204,15 @@ impl ActionEffects for LiveAction {
         commit: &str,
     ) -> Result<String, String> {
         declared::version_at(orch, project_id, commit).await
+    }
+
+    async fn dev_version_at(
+        &self,
+        orch: &Orchestrator,
+        project_id: &str,
+        commit: &str,
+    ) -> Result<String, String> {
+        declared::dev_version_at(orch, project_id, commit).await
     }
 
     async fn start(
@@ -244,13 +260,30 @@ pub(crate) async fn perform_action(
         let action = action(act).ok_or("the act declares no action")?;
         // A rehearsal of main builds the snapshot the card was approved at,
         // at the version it names; a release builds its tag or accepted bump.
-        let (commit, version) = if declared::rehearses_main(action) {
+        let (commit, version) = if declared::publishes_dev(action)
+            || declared::rehearses_main(action)
+        {
             let snapshot = act
                 .declaration
                 .as_ref()
                 .map(|declared| declared.defined_by_commit.clone())
                 .ok_or("the act declares no action")?;
-            let version = effects.version_at(orch, &act.project_id, &snapshot).await?;
+            let version = if declared::publishes_dev(action) {
+                let derived = effects
+                    .dev_version_at(orch, &act.project_id, &snapshot)
+                    .await?;
+                // The card named a release; start exactly that one or none.
+                if let Some(frozen) = action.release_version.as_deref() {
+                    if frozen != derived {
+                        return Err(format!(
+                                "the approved snapshot now derives dev version {derived}, not the {frozen} the card named; nothing was started"
+                            ));
+                    }
+                }
+                derived
+            } else {
+                effects.version_at(orch, &act.project_id, &snapshot).await?
+            };
             (snapshot, version)
         } else {
             let commit = effects
@@ -267,6 +300,7 @@ pub(crate) async fn perform_action(
             requested_by: Some("operator".into()),
             rehearsal: action.rehearsal,
             start_key: Some(key.clone()),
+            channel: action.channel.clone(),
             ..Default::default()
         };
         effects.start(orch, &act.project_id, request).await

@@ -155,6 +155,12 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
         "Closes a pending operator card without authorizing its act",
     ),
     fixed(
+        "install_desktop_update",
+        OperatorCredential,
+        Evidence::Any,
+        "Installs a desktop release the desktop verified, on the operator's click in its prompt",
+    ),
+    fixed(
         "cancel_operator_request",
         OperatorCredential,
         Evidence::Any,

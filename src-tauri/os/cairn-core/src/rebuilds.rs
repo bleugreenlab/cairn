@@ -324,6 +324,10 @@ const REBUILD_PHASES: &[&str] = &[
     "start-runner",
     "verify-runner",
     "desktop-adoption",
+    // Install mode only: the updater's verified bundle is unpacked, then its
+    // migrations are compared with the ones the update prompt showed.
+    "unpack",
+    "migrations",
     "voice-handoff",
     "prune-target",
     "rollback",
@@ -739,11 +743,7 @@ where
         let count = rows.len();
         for row in rows {
             // A launch intent not yet staged has no journal by design.
-            let unstaged = row.events.is_empty()
-                && row
-                    .launch
-                    .as_ref()
-                    .is_some_and(|launch| launch.bootstrap_requested_at.is_none());
+            let unstaged = row.events.is_empty() && row.unlaunched();
             if seen.contains(&row.id) || unstaged {
                 continue;
             }

@@ -70,6 +70,56 @@ pub struct RebuildRecord {
     /// takes seconds; cleared once the journal moves or the actor is gone.
     #[serde(default)]
     pub stall: Option<RebuildStall>,
+    /// The desktop updater install this row carries out; absent for a rebuild.
+    #[serde(default)]
+    pub update: Option<UpdateLaunch>,
+    /// Migrations the act applied that the operator was not shown before it:
+    /// for an update, those missing from the prompt's list; for a rebuild,
+    /// every one, since a rebuild names none. Written once, when the act
+    /// settles.
+    #[serde(default)]
+    pub unshown_migrations: Option<Vec<MigrationRef>>,
+}
+
+/// One database migration, as `cairn_schema_migrations` records it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MigrationRef {
+    pub version: String,
+    pub name: String,
+}
+
+/// What the runner commits to before it stages an updater install: the
+/// operator's consent through the desktop, carrying the update the prompt
+/// showed. No request stands behind it; the desktop operator credential on the
+/// call that started it is the authority.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateLaunch {
+    pub version: String,
+    pub channel: String,
+    /// The version the runner ran when the install began.
+    pub from_version: String,
+    /// The migrations the update's manifest listed, which the actor requires
+    /// the unpacked build to carry exactly; `None` when it listed none.
+    pub expected_migrations: Option<Vec<MigrationRef>>,
+    /// The pending migrations the prompt named before the operator consented.
+    pub shown_pending: Vec<MigrationRef>,
+    pub recorded_at: i64,
+    /// Recorded immediately before `launchctl bootstrap`, as for a request
+    /// launch.
+    pub bootstrap_requested_at: Option<i64>,
+    /// Frozen once the actor is gone and its journal read.
+    pub settled: Option<UpdateSettlement>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateSettlement {
+    /// The journal's outcome, or `failed` when the actor left none.
+    pub outcome: String,
+    pub summary: Option<String>,
+    pub last_phase: Option<String>,
+    pub at: i64,
 }
 
 /// The runner's observation that a live actor has made no journal progress in
@@ -176,7 +226,28 @@ impl RebuildRecord {
             consumer_report: None,
             actor_unloads: vec![],
             stall: None,
+            update: None,
+            unshown_migrations: None,
         }
+    }
+
+    /// Whether the runner asked launchd to start this row's actor, under a
+    /// request launch or an updater install.
+    pub fn bootstrap_requested(&self) -> bool {
+        self.launch
+            .as_ref()
+            .is_some_and(|launch| launch.bootstrap_requested_at.is_some())
+            || self
+                .update
+                .as_ref()
+                .is_some_and(|update| update.bootstrap_requested_at.is_some())
+    }
+
+    /// A row the runner recorded but never bootstrapped: its outcome is the
+    /// runner's refusal, never an actor's death.
+    pub fn unlaunched(&self) -> bool {
+        let recorded = self.launch.is_some() || self.update.is_some();
+        recorded && !self.bootstrap_requested()
     }
 
     fn apply(&mut self, event: &Value) {
@@ -370,11 +441,7 @@ pub async fn ingest(
             let terminal = ledger.row.events.iter().any(|e| e["type"] == "outcome");
             // An attempt never bootstrapped had no actor to die; its outcome is
             // the runner's refusal or the consumer's "stopped before launching".
-            let unlaunched = ledger
-                .row
-                .launch
-                .as_ref()
-                .is_some_and(|launch| launch.bootstrap_requested_at.is_none());
+            let unlaunched = ledger.row.unlaunched();
             if !terminal && actor_absent && !unlaunched {
                 let phase = ledger.row.phases.last().map(|p| p.name.as_str()).unwrap_or("unknown phase");
                 ledger.row.status = "failed".into();
@@ -491,6 +558,187 @@ pub async fn record_launch_intent(
         })
     })
     .await
+}
+
+/// Create the ledger row an updater install acts under. Like a request launch,
+/// an existing row is refused, so no second install can share it.
+pub async fn record_update_launch(
+    db: &LocalDb,
+    id: &str,
+    update: UpdateLaunch,
+) -> DbResult<RebuildRecord> {
+    let id = id.to_string();
+    db.write(move |conn| {
+        let id = id.clone();
+        let update = update.clone();
+        Box::pin(async move {
+            if load(conn, &id).await?.is_some() {
+                return Err(DbError::Row(format!(
+                    "rebuild {id} already has a ledger row; an install is never repeated"
+                )));
+            }
+            let mut row = RebuildRecord::new(id.clone());
+            row.kind = Some("update".into());
+            row.version = Some(update.version.clone());
+            row.update = Some(update);
+            let ledger = Ledger {
+                row,
+                receipts: vec![],
+            };
+            let serialized =
+                serde_json::to_string(&ledger).map_err(|e| DbError::Row(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO rebuilds (id,record_json) VALUES (?1,?2)",
+                params![id.clone(), serialized],
+            )
+            .await?;
+            Ok(load(conn, &id).await?.expect("inserted row").row)
+        })
+    })
+    .await
+}
+
+/// [`mark_bootstrap_requested`] for an updater install.
+pub async fn mark_update_bootstrap_requested(db: &LocalDb, id: &str, at: i64) -> DbResult<()> {
+    let id = id.to_string();
+    db.write(move |conn| {
+        let id = id.clone();
+        Box::pin(async move {
+            let mut ledger = load(conn, &id)
+                .await?
+                .ok_or_else(|| DbError::Row(format!("rebuild {id} has no ledger row")))?;
+            let update =
+                ledger.row.update.as_mut().ok_or_else(|| {
+                    DbError::Row(format!("rebuild {id} is not an update install"))
+                })?;
+            if update.bootstrap_requested_at.is_some() {
+                return Err(DbError::Row(format!(
+                    "update {id} was already bootstrapped; an install is never repeated"
+                )));
+            }
+            update.bootstrap_requested_at = Some(at);
+            save(conn, &id, &ledger).await
+        })
+    })
+    .await
+}
+
+/// Freeze an updater install's settlement once; a second call returns the first.
+pub async fn settle_update(
+    db: &LocalDb,
+    id: &str,
+    settlement: UpdateSettlement,
+) -> DbResult<UpdateSettlement> {
+    let id = id.to_string();
+    db.write(move |conn| {
+        let id = id.clone();
+        let settlement = settlement.clone();
+        Box::pin(async move {
+            let mut ledger = load(conn, &id)
+                .await?
+                .ok_or_else(|| DbError::Row(format!("rebuild {id} has no ledger row")))?;
+            let update =
+                ledger.row.update.as_mut().ok_or_else(|| {
+                    DbError::Row(format!("rebuild {id} is not an update install"))
+                })?;
+            if let Some(existing) = &update.settled {
+                return Ok(existing.clone());
+            }
+            update.settled = Some(settlement.clone());
+            save(conn, &id, &ledger).await?;
+            Ok(settlement)
+        })
+    })
+    .await
+}
+
+/// Record the migrations an act applied unshown, once. Returns whether this
+/// call wrote them, so the act's version-change fact is emitted exactly once.
+pub async fn record_unshown_migrations(
+    db: &LocalDb,
+    id: &str,
+    unshown: Vec<MigrationRef>,
+) -> DbResult<bool> {
+    let id = id.to_string();
+    db.write(move |conn| {
+        let id = id.clone();
+        let unshown = unshown.clone();
+        Box::pin(async move {
+            let mut ledger = load(conn, &id)
+                .await?
+                .ok_or_else(|| DbError::Row(format!("rebuild {id} has no ledger row")))?;
+            if ledger.row.unshown_migrations.is_some() {
+                return Ok(false);
+            }
+            ledger.row.unshown_migrations = Some(unshown);
+            save(conn, &id, &ledger).await?;
+            Ok(true)
+        })
+    })
+    .await
+}
+
+/// The migrations this database recorded applying at or after `since` (unix
+/// seconds), in the order it applied them.
+pub async fn migrations_applied_since(db: &LocalDb, since: i64) -> DbResult<Vec<MigrationRef>> {
+    db.query_all(
+        "SELECT version, name FROM cairn_schema_migrations WHERE applied_at >= ?1 ORDER BY applied_at, version",
+        (since,),
+        |row| {
+            Ok(MigrationRef {
+                version: row.text(0)?,
+                name: row.text(1)?,
+            })
+        },
+    )
+    .await
+}
+
+/// Every migration this database recorded applying.
+pub async fn applied_migrations(db: &LocalDb) -> DbResult<Vec<MigrationRef>> {
+    db.query_all(
+        "SELECT version, name FROM cairn_schema_migrations ORDER BY version",
+        (),
+        |row| {
+            Ok(MigrationRef {
+                version: row.text(0)?,
+                name: row.text(1)?,
+            })
+        },
+    )
+    .await
+}
+
+/// Updater installs the runner bootstrapped or refused whose settlement is not
+/// frozen yet. Request launches carry an attempt; installs carry none.
+pub async fn unsettled_updates(db: &LocalDb) -> DbResult<Vec<RebuildRecord>> {
+    let rows = db
+        .query_all(
+            format!("SELECT {COLUMNS} FROM rebuilds WHERE attempt_id IS NULL AND request_id IS NULL ORDER BY created_at,id"),
+            (),
+            |row| Ok(decode(row)?.row),
+        )
+        .await?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| {
+            row.update
+                .as_ref()
+                .is_some_and(|update| update.settled.is_none())
+        })
+        .collect())
+}
+
+/// The newest updater install, settled or not.
+pub async fn latest_update(db: &LocalDb) -> DbResult<Option<RebuildRecord>> {
+    let rows = db
+        .query_all(
+            format!("SELECT {COLUMNS} FROM rebuilds WHERE attempt_id IS NULL AND request_id IS NULL ORDER BY created_at DESC,id DESC LIMIT 50"),
+            (),
+            |row| Ok(decode(row)?.row),
+        )
+        .await?;
+    Ok(rows.into_iter().find(|row| row.update.is_some()))
 }
 
 /// Record that bootstrap is about to be requested. Written before the call, so
@@ -959,6 +1207,69 @@ mod tests {
             frozen_at: 2,
             acknowledged_at: None,
         }
+    }
+
+    fn update_launch() -> UpdateLaunch {
+        UpdateLaunch {
+            version: "0.14.1-dev.7".into(),
+            channel: "dev".into(),
+            from_version: "0.14.0".into(),
+            expected_migrations: Some(vec![]),
+            shown_pending: vec![],
+            recorded_at: 1,
+            bootstrap_requested_at: None,
+            settled: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_update_row_launches_once_settles_once_and_stays_apart_from_requests() {
+        let db = migrated_test_db("rebuild-update").await;
+        let row = record_update_launch(&db, "update-1", update_launch())
+            .await
+            .unwrap();
+        assert_eq!(row.kind.as_deref(), Some("update"));
+        assert!(row.request_id.is_none() && row.attempt_id.is_none());
+        assert!(record_update_launch(&db, "update-1", update_launch())
+            .await
+            .is_err());
+        assert!(unacknowledged_launches(&db).await.unwrap().is_empty());
+        assert_eq!(unsettled_updates(&db).await.unwrap().len(), 1);
+
+        // Recorded but not bootstrapped: an absent actor is not its death.
+        let report = ingest(&db, "update-1", vec![], vec![], true).await.unwrap();
+        assert_eq!(report.row.status, "acting");
+        mark_update_bootstrap_requested(&db, "update-1", 2)
+            .await
+            .unwrap();
+        assert!(mark_update_bootstrap_requested(&db, "update-1", 3)
+            .await
+            .is_err());
+        let report = ingest(&db, "update-1", vec![], vec![], true).await.unwrap();
+        assert_eq!(report.row.status, "failed");
+
+        let settled = |outcome: &str| UpdateSettlement {
+            outcome: outcome.into(),
+            summary: None,
+            last_phase: None,
+            at: 4,
+        };
+        settle_update(&db, "update-1", settled("failed"))
+            .await
+            .unwrap();
+        let again = settle_update(&db, "update-1", settled("done"))
+            .await
+            .unwrap();
+        assert_eq!(again.outcome, "failed");
+        assert!(unsettled_updates(&db).await.unwrap().is_empty());
+        assert!(record_unshown_migrations(&db, "update-1", vec![])
+            .await
+            .unwrap());
+        assert!(!record_unshown_migrations(&db, "update-1", vec![])
+            .await
+            .unwrap());
+        let latest = latest_update(&db).await.unwrap().unwrap();
+        assert_eq!(latest.unshown_migrations, Some(vec![]));
     }
 
     #[tokio::test]

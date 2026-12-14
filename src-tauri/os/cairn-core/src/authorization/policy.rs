@@ -63,6 +63,9 @@ const CAPABILITY_BEARING_SETTINGS: &[&str] = &[
     // rule.
     "maxConcurrentExecutions",
     "maxPacedExecutions",
+    // The dev channel makes the desktop install unreleased builds of main,
+    // so choosing it decides which code runs as the operator's app.
+    "updates",
 ];
 
 /// Sections that are cosmetic or account-local: they change how this install

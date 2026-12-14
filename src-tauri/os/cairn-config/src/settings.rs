@@ -476,6 +476,10 @@ pub struct SettingsFile {
     /// Age-based retention for shared JSONL logs.
     #[serde(default)]
     log_retention_days: Option<u64>,
+    /// The desktop update channel, read by the desktop host at each check
+    /// (`cairn_platform::updates`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    updates: Option<cairn_common::update_channel::UpdatesSettings>,
     /// Seats in this runner's ordered queue; only active work holds one.
     #[serde(default)]
     max_concurrent_executions: Option<i32>,
@@ -1015,6 +1019,7 @@ impl SettingsFile {
                 .log_retention_days
                 .unwrap_or(cairn_common::logging::DEFAULT_LOG_RETENTION_DAYS)
                 .max(1),
+            updates: self.updates.unwrap_or_default(),
             openrouter_routing: self.openrouter_routing.clone().unwrap_or_default(),
             agy_subscription_tier: self.agy_subscription_tier.clone(),
             agy_plan_choice: self.agy_plan_choice.clone(),
@@ -1061,6 +1066,8 @@ impl SettingsFile {
             transcript_density: Some(settings.transcript_density),
             log_level: Some(settings.log_level),
             log_retention_days: Some(settings.log_retention_days.max(1)),
+            // Omit the default so an all-default settings file stays clean.
+            updates: (settings.updates != Default::default()).then_some(settings.updates),
             max_concurrent_executions: Some(settings.max_concurrent_executions.max(1)),
             max_paced_executions: Some(settings.max_paced_executions.max(0)),
             thread_compact_threshold: Some(clamp_compact_threshold(
@@ -1671,6 +1678,7 @@ const SETTINGS_DTO_KEYS: &[&str] = &[
     "routeCallsViaOpenRouter",
     "channels",
     "privateDedicatedProcessCapacity",
+    "updates",
     // Retired, but must stay listed so an existing YAML key is removed on save.
     "subscriptionFees",
     // Legacy DTO-owned fields are removed once their values have migrated.
@@ -2376,6 +2384,9 @@ fn apply_settings_update(current: &mut Settings, input: UpdateSettings) {
     }
     if let Some(value) = input.log_retention_days {
         current.log_retention_days = value.max(1);
+    }
+    if let Some(value) = input.updates {
+        current.updates = value;
     }
     if let Some(value) = input.agy_plan_choice {
         current.agy_plan_choice = value;

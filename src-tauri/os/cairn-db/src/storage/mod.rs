@@ -112,7 +112,7 @@ pub use migration::{
     integrity_sweep_due, integrity_sweep_since_last, repair_index_entry_drift, run_integrity_sweep,
     IntegritySweepOutcome, Migration, MigrationRunner, MigrationStep,
 };
-pub use migrations::TURSO_MIGRATIONS;
+pub use migrations::{migration_lineage, TURSO_MIGRATIONS};
 pub use posts::PostScope;
 pub use response_invocations::{
     count_response_invocations, get_response_invocation, insert_response_invocation,

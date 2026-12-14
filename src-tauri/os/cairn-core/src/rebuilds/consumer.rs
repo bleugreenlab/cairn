@@ -33,7 +33,8 @@ use cairn_common::requests::{
     RequestAcceptance, RequestAttemptOutcome, RequestFilter, RequestKind, RequestState,
 };
 use cairn_db::storage::rebuilds::{
-    self as ledger, ActorUnload, FrozenReport, LaunchIntent, RebuildRecord,
+    self as ledger, ActorUnload, FrozenReport, LaunchIntent, MigrationRef, RebuildRecord,
+    UpdateLaunch, UpdateSettlement,
 };
 use cairn_db::storage::requests as request_store;
 use serde_json::{json, Value};
@@ -46,6 +47,7 @@ use crate::operator_requests::registry::{
 use crate::operator_requests::{recover_claimed_request, AcceptedRequestContext};
 use crate::orchestrator::Orchestrator;
 use crate::storage::RowExt;
+use crate::updates::UpdateInstall;
 
 pub(crate) const ACTOR_LABEL: &str = "computer.cairn.rebuild";
 /// The actor script, staged per attempt at `<rebuilds>/<id>/rebuild.js`. The
@@ -59,6 +61,18 @@ const ACTOR: &str = "devops.rebuild";
 const COMPILE_CHECK: &str = "rust-tests";
 const VERIFY_TIMEOUT_SECONDS: u64 = 600;
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
+/// Where the desktop writes a verified update payload for the runner to take,
+/// inside the protected floor (cairn/6384): `<rebuilds>/incoming/`.
+pub(crate) const INCOMING: &str = "incoming";
+/// The payload's name once it is moved into its install's directory.
+const UPDATE_PAYLOAD: &str = "update.app.tar.gz";
+
+/// The production consumer, which the runner's `install_update` route reaches.
+static INSTALLED: std::sync::OnceLock<Arc<RebuildConsumer>> = std::sync::OnceLock::new();
+
+pub(crate) fn installed() -> Option<Arc<RebuildConsumer>> {
+    INSTALLED.get().cloned()
+}
 
 /// The protected `~/.cairn/rebuilds` write floor (cairn/6384) is proven to hold
 /// under nested Seatbelt: both `rebuild_floor_*_live` tests ran and passed from
@@ -840,14 +854,19 @@ pub(crate) fn desired_adoption(job: &ActorJob, rows: &[RebuildRecord]) -> Option
     rows.iter()
         .filter(|row| row.outcome.is_none())
         .filter_map(|row| {
-            let launch = row.launch.as_ref()?;
+            // An updater install has no request attempt; its row names it.
+            let (recorded_at, attempt_id) = match (&row.launch, &row.update) {
+                (Some(launch), _) => (launch.recorded_at, launch.attempt_id.clone()),
+                (None, Some(update)) => (update.recorded_at, row.id.clone()),
+                (None, None) => return None,
+            };
             let phase = open_phase(row)?;
             Some((
-                launch.recorded_at,
+                recorded_at,
                 DesiredAdoption {
-                    key: format!("rebuild:{}:{}", launch.attempt_id, phase.name),
+                    key: format!("rebuild:{attempt_id}:{}", phase.name),
                     rebuild_id: row.id.clone(),
-                    attempt_id: launch.attempt_id.clone(),
+                    attempt_id,
                     phase,
                     leader_pid,
                 },
@@ -1141,19 +1160,19 @@ impl RebuildConsumer {
             ActorState::Unknown => Err(format!("refused: launchctl could not say whether {ACTOR_LABEL} is loaded; an unknown actor is never duplicated")),
             ActorState::Exited => {
                 let owner = self.launched_owner(orch, &job).await?;
-                if let Some(owner) = owner.as_ref().filter(|row| row.consumer_report.is_none()) {
+                if let Some(owner) = owner.as_ref().filter(|row| !row_settled(row)) {
                     super::ingest_once(&orch.db.local, &self.host.rebuilds, job.state).await?;
                     let row = ledger::get(&orch.db.local, &owner.id)
                         .await
                         .map_err(|error| error.to_string())?
                         .ok_or("the exited actor's ledger row vanished")?;
-                    if let Err(error) = self.settle(orch, &row, job.state).await {
+                    if let Err(error) = self.settle_any(orch, &row, job.state).await {
                         tracing::warn!(rebuild = %row.id, %error, "rebuild request report deferred");
                     }
                     let frozen = ledger::get(&orch.db.local, &owner.id)
                         .await
                         .map_err(|error| error.to_string())?
-                        .is_some_and(|row| row.consumer_report.is_some());
+                        .is_some_and(|row| row_settled(&row));
                     if !frozen {
                         return Err(format!("refused: the exited actor of cairn://rebuilds/{} still holds {ACTOR_LABEL} and its report could not be frozen; its outcome is never lost to a new launch", owner.id));
                     }
@@ -1171,10 +1190,10 @@ impl RebuildConsumer {
         }
     }
 
-    /// The ledger row of the launched attempt whose staged actor script
-    /// (`<rebuilds>/<id>/rebuild.js`) the definition runs. A definition naming
-    /// no such row (a hand-run rebuild, a stale staging directory) is never
-    /// adopted as any attempt's outcome.
+    /// The ledger row of the launched attempt or updater install whose staged
+    /// actor script (`<rebuilds>/<id>/rebuild.js`) the definition runs. A
+    /// definition naming no such row (a hand-run rebuild, a stale staging
+    /// directory) is never adopted as any act's outcome.
     async fn launched_owner(
         &self,
         orch: &Orchestrator,
@@ -1196,11 +1215,7 @@ impl RebuildConsumer {
         Ok(ledger::get(&orch.db.local, id)
             .await
             .map_err(|error| error.to_string())?
-            .filter(|row| {
-                row.launch
-                    .as_ref()
-                    .is_some_and(|launch| launch.bootstrap_requested_at.is_some())
-            }))
+            .filter(RebuildRecord::bootstrap_requested))
     }
 
     /// Boot an exited definition out, confirm the label is gone, and record
@@ -1251,7 +1266,7 @@ impl RebuildConsumer {
             .actor_unloads
             .iter()
             .any(|unload| unload.reason == "settled");
-        if owner.consumer_report.is_none() || tried {
+        if !row_settled(&owner) || tried {
             return Ok(());
         }
         let unload = self
@@ -1277,22 +1292,7 @@ impl RebuildConsumer {
         bun: &Path,
         script: &Path,
     ) -> Result<PathBuf, String> {
-        let root = &self.host.rebuilds;
-        create_private_dir(root)?;
-        let dir = root.join(id);
-        fs::create_dir(&dir).map_err(|error| {
-            format!(
-                "could not create {}: {error}; a launch is never repeated",
-                dir.display()
-            )
-        })?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-            .map_err(|error| error.to_string())?;
-        // One bun for every rebuild, so the operator's macOS grants to it last.
-        let staged_bun = super::stage_actor_runtime(root, bun)?;
-        let staged_script = dir.join(ACTOR_SCRIPT);
-        fs::copy(script, &staged_script)
-            .map_err(|error| format!("could not stage the actor: {error}"))?;
+        let dir = self.stage_dir(id)?;
         let env_file = source.checkout.join(".env");
         // A reference to the checked attempt, never a bearer: the actor holds no
         // credential, and the protected floor is what makes this file the
@@ -1320,10 +1320,45 @@ impl RebuildConsumer {
                 "factsVersion": acceptance.facts_version,
             },
         });
+        self.stage_actor(id, &dir, &spec, bun, script)
+    }
+
+    /// The install's private directory, `<rebuilds>/<id>`, created fresh.
+    fn stage_dir(&self, id: &str) -> Result<PathBuf, String> {
+        let root = &self.host.rebuilds;
+        create_private_dir(root)?;
+        let dir = root.join(id);
+        fs::create_dir(&dir).map_err(|error| {
+            format!(
+                "could not create {}: {error}; a launch is never repeated",
+                dir.display()
+            )
+        })?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+            .map_err(|error| error.to_string())?;
+        Ok(dir)
+    }
+
+    /// Stage the actor beside `spec` and write the one-shot plist that runs
+    /// it: the parts every act shares, whatever its mode.
+    fn stage_actor(
+        &self,
+        id: &str,
+        dir: &Path,
+        spec: &Value,
+        bun: &Path,
+        script: &Path,
+    ) -> Result<PathBuf, String> {
+        let root = &self.host.rebuilds;
+        // One bun for every rebuild, so the operator's macOS grants to it last.
+        let staged_bun = super::stage_actor_runtime(root, bun)?;
+        let staged_script = dir.join(ACTOR_SCRIPT);
+        fs::copy(script, &staged_script)
+            .map_err(|error| format!("could not stage the actor: {error}"))?;
         let spec_path = dir.join("spec.json");
         write_private(
             &spec_path,
-            format!("{}\n", serde_json::to_string_pretty(&spec).unwrap()).as_bytes(),
+            format!("{}\n", serde_json::to_string_pretty(spec).unwrap()).as_bytes(),
             0o600,
         )?;
         write_private(&root.join(format!("{id}.jsonl")), b"", 0o600)?;
@@ -1341,6 +1376,254 @@ impl RebuildConsumer {
         )
         .map_err(|error| format!("could not write {}: {error}", plist.display()))?;
         Ok(plist)
+    }
+
+    /// Install an update the desktop operator consented to, through the
+    /// actor's install mode. No source store, acceptance or checkout is read:
+    /// the payload the desktop verified is the whole input. Returns the
+    /// install's ledger id; a refusal after its row exists is journalled as
+    /// its outcome too, so the desktop reads it back after any restart.
+    pub(crate) async fn launch_update(
+        &self,
+        orch: &Orchestrator,
+        request: UpdateInstall,
+    ) -> Result<String, String> {
+        crate::updates::validate_update_install(&request)?;
+        let _serial = self.serial.lock().await;
+        self.gate()?;
+        let payload = self.incoming_payload(&request.payload)?;
+        let id = format!("update-{}", uuid::Uuid::new_v4());
+        let from_version = crate::orchestrator::wakes::current_boot()
+            .map(|boot| boot.version.clone())
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        ledger::record_update_launch(
+            &orch.db.local,
+            &id,
+            UpdateLaunch {
+                version: request.version.clone(),
+                channel: request.channel.clone(),
+                from_version,
+                expected_migrations: request.migrations.clone(),
+                shown_pending: request.shown_pending.clone(),
+                recorded_at: now(),
+                bootstrap_requested_at: None,
+                settled: None,
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        if let Err(refusal) = self.bootstrap_update(orch, &id, &request, &payload).await {
+            journal_refusal(&self.host.rebuilds, &id, &refusal)?;
+            if let Err(error) = self.reconcile_locked(orch).await {
+                tracing::warn!(update = %id, %error, "refused update left to the next reconcile");
+            }
+            return Err(refusal);
+        }
+        Ok(id)
+    }
+
+    async fn bootstrap_update(
+        &self,
+        orch: &Orchestrator,
+        id: &str,
+        request: &UpdateInstall,
+        payload: &Path,
+    ) -> Result<(), String> {
+        self.fence(orch, id).await?;
+        let (app, bun, script) = self.host.bundled_actor()?;
+        let dir = self.stage_dir(id)?;
+        let staged_payload = dir.join(UPDATE_PAYLOAD);
+        fs::rename(payload, &staged_payload)
+            .map_err(|error| format!("could not take the update payload: {error}"))?;
+        let spec = json!({
+            "id": id,
+            "mode": "install",
+            "home": self.host.home,
+            "app": app,
+            "payload": staged_payload,
+            "version": request.version,
+            "channel": request.channel,
+            "expectedMigrations": request.migrations,
+            "shownPending": request.shown_pending,
+            "skipBuild": false,
+            "sabotage": false,
+            "allowStranding": false,
+            "verifyTimeoutSeconds": VERIFY_TIMEOUT_SECONDS,
+        });
+        let plist = self.stage_actor(id, &dir, &spec, &bun, &script)?;
+        self.fence(orch, id).await?;
+        ledger::mark_update_bootstrap_requested(&orch.db.local, id, now())
+            .await
+            .map_err(|error| error.to_string())?;
+        if let Err(error) = self.launchd.bootstrap(&plist).await {
+            tracing::warn!(update = id, %error, "update actor bootstrap reported an error");
+        }
+        Ok(())
+    }
+
+    /// The payload must be a regular file the runner's user owns alone,
+    /// directly inside `<rebuilds>/incoming`, with one link and no symlink on
+    /// the way: the floor makes that directory the desktop's and the runner's,
+    /// never an agent's.
+    fn incoming_payload(&self, payload: &Path) -> Result<PathBuf, String> {
+        use std::os::unix::fs::MetadataExt;
+        let incoming = self.host.rebuilds.join(INCOMING);
+        let refuse = |why: String| Err(format!("refused: the update payload {why}"));
+        if payload.parent() != Some(incoming.as_path()) {
+            return refuse(format!(
+                "{} is not directly inside {}",
+                payload.display(),
+                incoming.display()
+            ));
+        }
+        if !payload
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".app.tar.gz") && !name.starts_with('.'))
+        {
+            return refuse(format!("{} is not an .app.tar.gz", payload.display()));
+        }
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        for (path, directory) in [(&incoming, true), (&payload.to_path_buf(), false)] {
+            let metadata = fs::symlink_metadata(path).map_err(|error| {
+                format!("refused: the update payload: {}: {error}", path.display())
+            })?;
+            let mode = metadata.mode() & 0o777;
+            let fault = if metadata.file_type().is_symlink() {
+                Some("is a symlink".to_string())
+            } else if metadata.uid() != uid {
+                Some(format!("is owned by uid {}", metadata.uid()))
+            } else if directory && (!metadata.is_dir() || mode & 0o022 != 0) {
+                Some(format!("is not a private directory (mode {mode:03o})"))
+            } else if !directory && !metadata.is_file() {
+                Some("is not a regular file".to_string())
+            } else if !directory && mode & 0o077 != 0 {
+                Some(format!("is readable by others (mode {mode:03o})"))
+            } else if !directory && metadata.nlink() != 1 {
+                Some(format!("has {} links", metadata.nlink()))
+            } else {
+                None
+            };
+            if let Some(fault) = fault {
+                return refuse(format!("path {} {fault}", path.display()));
+            }
+        }
+        Ok(payload.to_path_buf())
+    }
+
+    async fn settle_any(
+        &self,
+        orch: &Orchestrator,
+        row: &RebuildRecord,
+        actor: ActorState,
+    ) -> Result<bool, String> {
+        if row.update.is_some() {
+            self.settle_update(orch, row, actor).await
+        } else {
+            self.settle(orch, row, actor).await
+        }
+    }
+
+    /// Freeze an updater install's outcome once its actor is gone. Runs under
+    /// `serial`, as `launch_update` does, so a recorded row with no bootstrap
+    /// and no outcome is one an earlier runner abandoned, never one in flight.
+    async fn settle_update(
+        &self,
+        orch: &Orchestrator,
+        row: &RebuildRecord,
+        actor: ActorState,
+    ) -> Result<bool, String> {
+        let update = row.update.as_ref().ok_or("not an update install")?;
+        if update.settled.is_some() {
+            return Ok(false);
+        }
+        let launched = update.bootstrap_requested_at.is_some();
+        if launched && !actor.actor_gone() {
+            return Ok(false);
+        }
+        let last_phase = row.phases.last().map(|phase| phase.name.clone());
+        let (outcome, summary) = match &row.outcome {
+            Some(outcome) => (outcome.clone(), row.summary.clone()),
+            None if launched => (
+                "failed".to_string(),
+                Some(format!(
+                    "the actor exited without an outcome during {}",
+                    last_phase.as_deref().unwrap_or("launch")
+                )),
+            ),
+            None => (
+                "failed".to_string(),
+                Some("the runner stopped before launching the update's actor".to_string()),
+            ),
+        };
+        ledger::settle_update(
+            &orch.db.local,
+            &row.id,
+            UpdateSettlement {
+                outcome: outcome.clone(),
+                summary,
+                last_phase,
+                at: now(),
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        self.record_version_change(
+            orch,
+            &row.id,
+            "update",
+            &update.shown_pending,
+            update.recorded_at,
+            Some(update.from_version.clone()),
+            Some(update.version.clone()),
+            &outcome,
+        )
+        .await;
+        Ok(true)
+    }
+
+    /// Record, once per act, the migrations it applied unshown, and the
+    /// `app_version_changed` fact that carries them.
+    #[allow(clippy::too_many_arguments)]
+    async fn record_version_change(
+        &self,
+        orch: &Orchestrator,
+        id: &str,
+        via: &str,
+        shown: &[MigrationRef],
+        since: i64,
+        from: Option<String>,
+        to: Option<String>,
+        outcome: &str,
+    ) {
+        let applied = match ledger::migrations_applied_since(&orch.db.local, since).await {
+            Ok(applied) => applied,
+            Err(error) => {
+                tracing::warn!(rebuild = id, %error, "could not read the migrations an act applied");
+                return;
+            }
+        };
+        let unshown = unshown_migrations(applied, shown);
+        match ledger::record_unshown_migrations(&orch.db.local, id, unshown.clone()).await {
+            Ok(true) => {
+                use crate::fleet::runner_events::{RunnerEvent, RunnerEventKind};
+                orch.fleet.runner_events().record(
+                    RunnerEvent::new(RunnerEventKind::AppVersionChanged).detail(json!({
+                        "rebuild": id,
+                        "via": via,
+                        "from": from,
+                        "to": to,
+                        "outcome": outcome,
+                        "unshown_migrations": unshown,
+                    })),
+                );
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(rebuild = id, %error, "could not record the migrations an act applied")
+            }
+        }
     }
 
     /// Claims an earlier runner made and never recorded a launch for.
@@ -1404,14 +1687,19 @@ impl RebuildConsumer {
         let job = self.launchd.state().await;
         let actor = job.state;
         super::ingest_once(&orch.db.local, &self.host.rebuilds, actor).await?;
-        let rows = ledger::unacknowledged_launches(&orch.db.local)
+        let mut rows = ledger::unacknowledged_launches(&orch.db.local)
             .await
             .map_err(|error| error.to_string())?;
+        rows.extend(
+            ledger::unsettled_updates(&orch.db.local)
+                .await
+                .map_err(|error| error.to_string())?,
+        );
         self.sync_adoption(orch, &job, &rows).await;
         self.sync_relaunch_hold(orch, &rows).await;
         let mut reported = 0;
         for row in &rows {
-            match self.settle(orch, row, actor).await {
+            match self.settle_any(orch, row, actor).await {
                 Ok(true) => reported += 1,
                 Ok(false) => {}
                 Err(error) => {
@@ -1640,6 +1928,23 @@ impl RebuildConsumer {
                     .map_err(|error| error.to_string())?
             }
         };
+        // A rebuild names no migrations before it runs, so every one it
+        // applied is unshown. The settling runner is the new one, whose boot
+        // recorded the build it replaced.
+        let from = crate::orchestrator::wakes::current_boot()
+            .and_then(|boot| boot.build_change.as_ref())
+            .map(|change| change.from_version.clone());
+        self.record_version_change(
+            orch,
+            &row.id,
+            "rebuild",
+            &[],
+            launch.recorded_at,
+            from,
+            row.version.clone(),
+            row.outcome.as_deref().unwrap_or("failed"),
+        )
+        .await;
         // A replay after a crash before acknowledgement sends the same bytes
         // under the same receipt; the primitive treats it as the ack it missed.
         context
@@ -1659,6 +1964,27 @@ impl RebuildConsumer {
             .map_err(|error| error.to_string())?;
         Ok(true)
     }
+}
+
+/// Whether a row's act has frozen its outcome: a request launch's report, or
+/// an updater install's settlement.
+fn row_settled(row: &RebuildRecord) -> bool {
+    row.consumer_report.is_some()
+        || row
+            .update
+            .as_ref()
+            .is_some_and(|update| update.settled.is_some())
+}
+
+/// The applied migrations the operator was not shown before the act.
+pub(crate) fn unshown_migrations(
+    applied: Vec<MigrationRef>,
+    shown: &[MigrationRef],
+) -> Vec<MigrationRef> {
+    applied
+        .into_iter()
+        .filter(|migration| !shown.contains(migration))
+        .collect()
 }
 
 fn intent(acceptance: &RequestAcceptance, authorization_event_id: &str) -> LaunchIntent {
@@ -2021,6 +2347,7 @@ fn replace_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
 pub(crate) fn install(orch: &Orchestrator) -> Result<(), String> {
     let consumer = Arc::new(RebuildConsumer::production(orch));
     orch.operator_requests.register(consumer.clone())?;
+    let _ = INSTALLED.set(consumer.clone());
     let orch = orch.clone();
     cairn_common::task::spawn(async move {
         let mut ticks = tokio::time::interval(RECONCILE_INTERVAL);

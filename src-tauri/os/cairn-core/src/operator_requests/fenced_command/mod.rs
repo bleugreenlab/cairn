@@ -1275,6 +1275,8 @@ mod tests {
                 kind: "desktopRelease".into(),
                 version: "1.2.4".into(),
                 rehearsal: false,
+                channel: None,
+                release_version: None,
             });
         }
         let consequence = card(&action, &live(&accepted), None).consequence.unwrap();

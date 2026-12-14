@@ -351,7 +351,7 @@ pub(in crate::fleet) const fn runner_event_class(kind: RunnerEventKind) -> Runne
         K::ExecutorDetached => Modeled(M::Detach),
         K::ExecutorDrainChanged => Modeled(M::Drain),
         K::ExecutorSelfUpdate => Modeled(M::SelfUpdate),
-        K::RunnerStarted | K::RunnerHandoff => Ignored(I::RunnerLifecycle),
+        K::RunnerStarted | K::RunnerHandoff | K::AppVersionChanged => Ignored(I::RunnerLifecycle),
         K::RuntimeStall | K::RuntimeRecovered => Ignored(I::RuntimeHealth),
         K::DatabaseWriteStalled
         | K::DatabaseWriteRecovered

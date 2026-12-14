@@ -1323,6 +1323,254 @@ async fn a_runner_outside_an_installed_bundle_cannot_offer_rebuilds() {
     consumer.availability(&f.orch).await.unwrap_err();
 }
 
+/// A stock install has no project, no checkout and no toolchain: an update
+/// install that reached for any of them would fail there, so here it fails
+/// the test.
+struct NoSource;
+
+#[async_trait]
+impl SourceStore for NoSource {
+    async fn resolve(&self, _: &Orchestrator) -> Result<Source, String> {
+        panic!("an update install never resolves a source project")
+    }
+    async fn resolve_commit(
+        &self,
+        _: &Orchestrator,
+        _: &Source,
+        _: &str,
+    ) -> Result<String, CommitRefusal> {
+        panic!("an update install never resolves a commit")
+    }
+    async fn contains(
+        &self,
+        _: &Orchestrator,
+        _: &Source,
+        _: &str,
+        _: &str,
+    ) -> Result<bool, String> {
+        panic!("an update install never reads history")
+    }
+    async fn commits_since(
+        &self,
+        _: &Orchestrator,
+        _: &Source,
+        _: &str,
+    ) -> Result<CommitsSince, String> {
+        panic!("an update install never reads history")
+    }
+    async fn signing_identity(
+        &self,
+        _: &Orchestrator,
+        _: &Source,
+        _: &str,
+    ) -> Result<String, String> {
+        panic!("an update install never reads a checkout's signing identity")
+    }
+    async fn object_repository(&self, _: &Orchestrator, _: &Source) -> Result<PathBuf, String> {
+        panic!("an update install never names a repository")
+    }
+}
+
+/// A stock install: no project seeded, no repository, and the default
+/// adopter, which finds no colocated executor in a test orchestrator.
+async fn stock_fixture(state: ActorState) -> Fixture {
+    let root = tempfile::tempdir().unwrap().keep();
+    let orch = orchestrator(&root).await;
+    let launchd = FakeLaunchd::new(state);
+    let consumer = Arc::new(RebuildConsumer::new(
+        host(&root),
+        launchd.clone(),
+        Arc::new(NoSource),
+    ));
+    Fixture {
+        orch,
+        root,
+        launchd,
+        consumer,
+    }
+}
+
+fn incoming(f: &Fixture, name: &str) -> PathBuf {
+    let incoming = f.host().rebuilds.join(INCOMING);
+    create_private_dir(&f.host().rebuilds).unwrap();
+    create_private_dir(&incoming).unwrap();
+    let payload = incoming.join(name);
+    write_private(&payload, b"verified bundle", 0o600).unwrap();
+    payload
+}
+
+fn migration(version: &str) -> MigrationRef {
+    MigrationRef {
+        version: version.into(),
+        name: format!("change_{version}"),
+    }
+}
+
+fn install(payload: PathBuf) -> UpdateInstall {
+    UpdateInstall {
+        payload,
+        version: "0.14.1-dev.7".into(),
+        channel: "dev".into(),
+        migrations: Some(vec![migration("9001")]),
+        shown_pending: vec![migration("9001")],
+    }
+}
+
+#[tokio::test]
+async fn a_stock_install_stages_an_install_mode_actor_and_settles_without_a_request() {
+    let f = stock_fixture(ActorState::Absent).await;
+    assert!(f.consumer.adopter.generation(&f.orch).is_none());
+    // Everything already applied predates the install.
+    f.orch
+        .db
+        .local
+        .execute("UPDATE cairn_schema_migrations SET applied_at = 0", ())
+        .await
+        .unwrap();
+    let payload = incoming(&f, "cairn.app.tar.gz");
+    let id = f
+        .consumer
+        .launch_update(&f.orch, install(payload.clone()))
+        .await
+        .unwrap();
+    assert!(!payload.exists(), "the payload moves into the install");
+    let dir = f.host().rebuilds.join(&id);
+    assert!(dir.join(UPDATE_PAYLOAD).is_file());
+    let spec: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("spec.json")).unwrap()).unwrap();
+    assert_eq!(spec["mode"], "install");
+    assert_eq!(spec["version"], "0.14.1-dev.7");
+    assert_eq!(spec["payload"], json!(dir.join(UPDATE_PAYLOAD)));
+    assert_eq!(spec["expectedMigrations"], json!([migration("9001")]));
+    for absent in ["origin", "commit", "envFile", "checkoutTarget", "request"] {
+        assert!(spec.get(absent).is_none(), "{absent} is a rebuild's");
+    }
+    assert_eq!(f.launchd.bootstraps(), 1);
+    let row = ledger::get(&f.orch.db.local, &id).await.unwrap().unwrap();
+    assert!(row.request_id.is_none() && row.attempt_id.is_none() && row.launch.is_none());
+    assert_eq!(row.kind.as_deref(), Some("update"));
+    assert!(row.bootstrap_requested());
+
+    // The new runner applied the shown migration and one the prompt never named.
+    for version in ["9001", "9002"] {
+        f.orch
+            .db
+            .local
+            .execute(
+                "INSERT INTO cairn_schema_migrations(version,name,applied_at) VALUES (?1,?2,unixepoch())",
+                (version.to_string(), format!("change_{version}")),
+            )
+            .await
+            .unwrap();
+    }
+    f.append(
+        &id,
+        json!({"type":"phase","name":"unpack","state":"started"}),
+    );
+    assert_eq!(
+        f.consumer.reconcile(&f.orch).await.unwrap(),
+        0,
+        "still acting"
+    );
+    f.append(
+        &id,
+        json!({"type":"phase","name":"unpack","state":"ended","outcome":"ok"}),
+    );
+    f.append(
+        &id,
+        json!({"type":"outcome","outcome":"done","summary":"installed"}),
+    );
+    f.launchd.exited(&staged_script(&f, &id));
+    assert_eq!(f.consumer.reconcile(&f.orch).await.unwrap(), 1);
+    let row = ledger::get(&f.orch.db.local, &id).await.unwrap().unwrap();
+    let settled = row.update.as_ref().unwrap().settled.clone().unwrap();
+    assert_eq!(settled.outcome, "done");
+    assert_eq!(settled.last_phase.as_deref(), Some("unpack"));
+    assert_eq!(row.unshown_migrations, Some(vec![migration("9002")]));
+    assert!(row.consumer_report.is_none(), "no request to report to");
+    assert_eq!(f.launchd.bootouts(), 1, "the settled actor is booted out");
+    assert_eq!(f.consumer.reconcile(&f.orch).await.unwrap(), 0);
+    let last = crate::updates::last_update_install(&f.orch)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(last.id, id);
+    assert_eq!(last.outcome.as_deref(), Some("done"));
+}
+
+#[tokio::test]
+async fn an_update_payload_outside_incoming_or_through_a_symlink_is_refused() {
+    let f = stock_fixture(ActorState::Absent).await;
+    let real = incoming(&f, "cairn.app.tar.gz");
+    let elsewhere = f.root.join("cairn.app.tar.gz");
+    write_private(&elsewhere, b"bundle", 0o600).unwrap();
+    let link = real.with_file_name("link.app.tar.gz");
+    std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+    let shared = real.with_file_name("shared.app.tar.gz");
+    write_private(&shared, b"bundle", 0o644).unwrap();
+    for payload in [elsewhere, link, shared] {
+        let refusal = f
+            .consumer
+            .launch_update(&f.orch, install(payload.clone()))
+            .await
+            .unwrap_err();
+        assert!(
+            refusal.contains("refused"),
+            "{}: {refusal}",
+            payload.display()
+        );
+    }
+    assert_eq!(f.launchd.bootstraps(), 0);
+    assert!(ledger::latest_update(&f.orch.db.local)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn an_update_is_refused_while_the_label_is_loaded_and_the_refusal_settles() {
+    let f = stock_fixture(ActorState::Running).await;
+    let payload = incoming(&f, "cairn.app.tar.gz");
+    let refusal = f
+        .consumer
+        .launch_update(&f.orch, install(payload))
+        .await
+        .unwrap_err();
+    assert!(refusal.contains("already loaded"), "{refusal}");
+    assert_eq!(f.launchd.bootstraps(), 0);
+    let row = ledger::latest_update(&f.orch.db.local)
+        .await
+        .unwrap()
+        .unwrap();
+    let settled = row.update.unwrap().settled.unwrap();
+    assert_eq!(settled.outcome, "failed");
+    assert!(settled.summary.unwrap().contains("already loaded"));
+}
+
+#[tokio::test]
+async fn an_update_without_an_installed_bundle_or_a_valid_version_is_refused() {
+    let f = stock_fixture(ActorState::Absent).await;
+    let mut stable_prerelease = install(incoming(&f, "a.app.tar.gz"));
+    stable_prerelease.channel = "stable".into();
+    assert!(f
+        .consumer
+        .launch_update(&f.orch, stable_prerelease)
+        .await
+        .is_err());
+    let mut host = f.consumer.host.clone();
+    host.app = None;
+    let consumer = RebuildConsumer::new(host, f.launchd.clone(), Arc::new(NoSource));
+    let refusal = consumer
+        .launch_update(&f.orch, install(incoming(&f, "b.app.tar.gz")))
+        .await
+        .unwrap_err();
+    assert!(
+        refusal.contains("not running from an installed Cairn.app"),
+        "{refusal}"
+    );
+    assert_eq!(f.launchd.bootstraps(), 0);
+}
+
 /// A colocated executor that answers every adoption and release, and records
 /// what it was told and what the release taught. It reports a key adopted
 /// only on the link that adopted it: a new generation is an executor that

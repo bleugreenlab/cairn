@@ -5063,6 +5063,8 @@ mod restart_carry {
                 kind: "desktopRelease".into(),
                 version: "1.2.4".into(),
                 rehearsal: false,
+                channel: None,
+                release_version: None,
             }),
         });
         let (card, _) = filed_with(&orch, release).await;
@@ -5297,6 +5299,8 @@ mod chain_processor {
             kind: "desktopRelease".into(),
             version: version.into(),
             rehearsal: false,
+            channel: None,
+            release_version: None,
         })
     }
 
@@ -5305,6 +5309,8 @@ mod chain_processor {
             kind: "desktopRelease".into(),
             version: version.into(),
             rehearsal: true,
+            channel: None,
+            release_version: None,
         })
     }
 
@@ -5636,6 +5642,8 @@ mod chain_processor {
                 kind: "desktopRelease".into(),
                 version: "1.2.4".into(),
                 rehearsal,
+                channel: None,
+                release_version: None,
             });
         }
         FencedCommandAcceptance {
@@ -5674,6 +5682,16 @@ mod chain_processor {
             Ok("1.2.3".into())
         }
 
+        async fn dev_version_at(
+            &self,
+            _: &Orchestrator,
+            _: &str,
+            snapshot: &str,
+        ) -> Result<String, String> {
+            assert_eq!(snapshot, commit('a'));
+            Ok("1.2.4-dev.7".into())
+        }
+
         async fn start(
             &self,
             _: &Orchestrator,
@@ -5686,6 +5704,54 @@ mod chain_processor {
         async fn started_by(&self, _: &Orchestrator, key: &str) -> Result<Option<String>, String> {
             Ok(self.ledger.started_by(key))
         }
+    }
+
+    #[tokio::test]
+    async fn a_dev_action_starts_the_approved_snapshot_at_its_dev_version_on_the_dev_channel() {
+        let orch = fixture().await;
+        let mut accepted = action_act(false);
+        let declared = accepted.act.declaration.as_mut().unwrap();
+        declared.action = Some(DeclaredPublish {
+            kind: "desktopRelease".into(),
+            version: "main".into(),
+            rehearsal: false,
+            channel: Some("dev".into()),
+            release_version: Some("1.2.4-dev.7".into()),
+        });
+        // The card names the frozen release.
+        let card = fenced_command::declared::card_consequence(
+            &accepted.act,
+            accepted.act.declaration.as_ref().unwrap(),
+            "desktop",
+        );
+        assert!(card.contains("dev release 1.2.4-dev.7"), "{card}");
+        let effects = Action::at(Ok(commit('t')));
+        let report =
+            fenced_command::consumer::perform_action(&orch, &accepted, "att-1", &effects).await;
+        assert_eq!(report.outcome, RequestAttemptOutcome::Done);
+        let started = effects.ledger.started.lock().unwrap();
+        assert_eq!(started[0].commit, Some(commit('a')));
+        assert_eq!(started[0].version.as_deref(), Some("1.2.4-dev.7"));
+        assert_eq!(started[0].channel.as_deref(), Some("dev"));
+        assert!(!started[0].rehearsal);
+    }
+
+    #[tokio::test]
+    async fn a_dev_action_whose_snapshot_no_longer_derives_the_frozen_release_starts_nothing() {
+        let orch = fixture().await;
+        let mut accepted = action_act(false);
+        accepted.act.declaration.as_mut().unwrap().action = Some(DeclaredPublish {
+            kind: "desktopRelease".into(),
+            version: "main".into(),
+            rehearsal: false,
+            channel: Some("dev".into()),
+            release_version: Some("1.2.4-dev.6".into()),
+        });
+        let effects = Action::at(Ok(commit('t')));
+        let report =
+            fenced_command::consumer::perform_action(&orch, &accepted, "att-1", &effects).await;
+        assert_eq!(report.outcome, RequestAttemptOutcome::Failed);
+        assert!(effects.ledger.started.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

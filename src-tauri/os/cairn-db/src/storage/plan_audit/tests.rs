@@ -527,9 +527,14 @@ async fn columns_of(db: &LocalDb, table: &str) -> Vec<String> {
 /// keyed delete, or a keyed self-assignment of each `UPDATE OF` column.
 fn firing_statements(firing: &Firing, table: &str, columns: &[String]) -> Vec<String> {
     match firing {
+        // Quoted: a table may name a column after a keyword (`publications.commit`).
         Firing::Insert => vec![format!(
             "INSERT INTO {table} ({}) VALUES ({})",
-            columns.join(", "),
+            columns
+                .iter()
+                .map(|column| format!("\"{column}\""))
+                .collect::<Vec<_>>()
+                .join(", "),
             vec!["?"; columns.len()].join(", ")
         )],
         Firing::Delete => vec![format!("DELETE FROM {table} WHERE rowid = ?")],

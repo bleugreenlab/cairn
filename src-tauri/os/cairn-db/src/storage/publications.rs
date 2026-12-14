@@ -50,6 +50,9 @@ pub struct Publication {
     /// The accepted effect that started it, unique: replaying that effect
     /// finds this row instead of starting another. A re-queue's row has none.
     pub start_key: Option<String>,
+    /// `stable`, or `dev` for a desktop release of main to the rolling dev
+    /// prerelease.
+    pub channel: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -108,6 +111,7 @@ pub struct NewPublication {
     pub act_id: Option<String>,
     pub version: Option<String>,
     pub start_key: Option<String>,
+    pub channel: String,
 }
 
 /// A start's effect: the new publication, and the queued one it replaced.
@@ -164,7 +168,7 @@ fn to_json(value: &impl Serialize) -> DbResult<String> {
     serde_json::to_string(value).map_err(json_err)
 }
 
-const PUBLICATION_COLUMNS: &str = "id,project_id,kind,\"commit\",protocol,trigger,requested_by,force_targets_json,tool,plan_json,mode,state,summary,created_at,ended_at,live_targets_json,act_id,version,start_key";
+const PUBLICATION_COLUMNS: &str = "id,project_id,kind,\"commit\",protocol,trigger,requested_by,force_targets_json,tool,plan_json,mode,state,summary,created_at,ended_at,live_targets_json,act_id,version,start_key,channel";
 
 fn decode_publication(row: &crate::turso::Row) -> DbResult<Publication> {
     Ok(Publication {
@@ -187,6 +191,7 @@ fn decode_publication(row: &crate::turso::Row) -> DbResult<Publication> {
         act_id: row.opt_text(16)?,
         version: row.opt_text(17)?,
         start_key: row.opt_text(18)?,
+        channel: row.text(19)?,
     })
 }
 
@@ -328,7 +333,7 @@ async fn start_in(
         .await?;
     }
     conn.execute(
-        "INSERT INTO publications (id,project_id,kind,\"commit\",trigger,requested_by,force_targets_json,tool,mode,state,created_at,live_targets_json,act_id,version,start_key) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'queued',?10,?11,?12,?13,?14)",
+        "INSERT INTO publications (id,project_id,kind,\"commit\",trigger,requested_by,force_targets_json,tool,mode,state,created_at,live_targets_json,act_id,version,start_key,channel) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'queued',?10,?11,?12,?13,?14,?15)",
         params![
             new.id.clone(),
             new.project_id.clone(),
@@ -343,7 +348,8 @@ async fn start_in(
             to_json(&new.live_targets)?,
             new.act_id.clone(),
             new.version.clone(),
-            new.start_key.clone()
+            new.start_key.clone(),
+            new.channel.clone()
         ],
     )
     .await?;
@@ -638,10 +644,12 @@ pub async fn version_release_state(
         "SELECT
            EXISTS (SELECT 1 FROM publications p JOIN publication_legs l ON l.publication_id = p.id
                     WHERE p.project_id = ?1 AND p.kind = 'desktopRelease' AND p.mode = 'live'
+                      AND p.channel = 'stable'
                       AND p.version = ?2 AND l.target = 'all' AND l.leg = 'verify'
                       AND l.state = 'succeeded'),
            EXISTS (SELECT 1 FROM publications
                     WHERE project_id = ?1 AND kind = 'desktopRelease' AND mode = 'live'
+                      AND channel = 'stable'
                       AND version = ?2 AND state IN ('queued', 'running'))",
         (project_id.to_string(), version.to_string()),
         |row| Ok((row.i64(0)? != 0, row.i64(1)? != 0)),
@@ -910,6 +918,7 @@ mod tests {
             act_id: None,
             version: None,
             start_key: None,
+            channel: "stable".into(),
         }
     }
 
@@ -1288,6 +1297,43 @@ mod tests {
         assert!(raw.unwrap_err().to_string().contains("immutable"));
     }
 
+    /// A stable desktop release is plain X.Y.Z, only a desktop release has a
+    /// dev channel, and the channel is part of a publication's identity.
+    #[tokio::test]
+    async fn the_dev_channel_carries_prereleases_and_stable_never_does() {
+        let db = migrated_test_db("publications-channel").await;
+        let stable_prerelease = desktop("stable-pre", 1, "1.2.4-dev.7");
+        let error = start(&db, stable_prerelease, "").await.unwrap_err();
+        assert!(error.to_string().contains("plain X.Y.Z"), "{error}");
+        let dev_executor = NewPublication {
+            channel: "dev".into(),
+            ..new("dev-executor", 2, "shadow")
+        };
+        let error = start(&db, dev_executor, "").await.unwrap_err();
+        assert!(error.to_string().contains("dev channel"), "{error}");
+        let dev = NewPublication {
+            channel: "dev".into(),
+            ..desktop("dev", 3, "1.2.4-dev.7")
+        };
+        let started = start(&db, dev, "").await.unwrap();
+        assert_eq!(started.publication.channel, "dev");
+        assert_eq!(started.publication.version.as_deref(), Some("1.2.4-dev.7"));
+        let raw = db
+            .execute(
+                "UPDATE publications SET channel='stable' WHERE id='dev'",
+                (),
+            )
+            .await;
+        assert!(raw.unwrap_err().to_string().contains("immutable"));
+        // The lag backstop reads stable releases only.
+        assert_eq!(
+            version_release_state(&db, "p", "1.2.4-dev.7")
+                .await
+                .unwrap(),
+            (false, false)
+        );
+    }
+
     /// The rebuild carries every publication and leg across unchanged, with
     /// no act or version, and keeps the triggers that guard them.
     #[tokio::test]
@@ -1350,6 +1396,11 @@ mod tests {
         );
         assert_eq!(before, after);
         assert_eq!(after.0.len(), 2);
+        // The ledger's own reads name every later column, so migrate on.
+        MigrationRunner::new(TURSO_MIGRATIONS.to_vec())
+            .run(&db)
+            .await
+            .unwrap();
         let rows = list(&db, "p", None, 0).await.unwrap();
         assert_eq!(rows.len(), 2);
         assert!(rows

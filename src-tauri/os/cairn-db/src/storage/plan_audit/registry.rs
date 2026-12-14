@@ -216,6 +216,8 @@ pub const AUDITED_TRIGGERS: &[AuditedTrigger] = &[
         "reads the execution's jobs by idx_jobs_execution_id; deletes their one-shots by idx_wake_subscriptions_job's job_id prefix"),
     trigger("publications_settled_immutable", "publications", IMMUTABLE),
     trigger("publications_identity_immutable", "publications", IMMUTABLE),
+    trigger("publications_dev_channel_desktop_only", "publications", ROW_CHECK),
+    trigger("publications_stable_desktop_version", "publications", ROW_CHECK),
     trigger("publication_legs_terminal_immutable", "publication_legs", IMMUTABLE),
     trigger("publication_legs_mode_immutable", "publication_legs", IMMUTABLE),
     trigger("publication_legs_shadow_never_uploads_insert", "publication_legs", ROW_CHECK),

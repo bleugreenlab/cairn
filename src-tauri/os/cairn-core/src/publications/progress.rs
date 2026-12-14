@@ -335,6 +335,7 @@ mod tests {
                 act_id: None,
                 version: None,
                 start_key: None,
+                channel: "stable".into(),
             },
             "",
         )
@@ -445,6 +446,7 @@ mod tests {
                 act_id: None,
                 version: None,
                 start_key: None,
+                channel: "stable".into(),
             },
             "",
         )

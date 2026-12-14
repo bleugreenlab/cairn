@@ -566,6 +566,12 @@ mod tests {
             // only in the request header; the module forwards its arguments and
             // returns only the runner's payload.
             "src-tauri/src/commands/tenets.rs",
+            // The consented update handover: the desktop stages the payload it
+            // verified and sends `install_desktop_update` through
+            // `runner_client::invoke_as_operator`, so the credential rides only
+            // in the loopback request header; the module returns only the
+            // runner's payload. Its test names the header only to assert it is sent.
+            "src-tauri/src/commands/update_install.rs",
             // The headline read cursor: a main-webview-only proxy shaped like
             // the tenet one. It forwards `mark_headlines_seen` arguments
             // unchanged through `runner_client::invoke_as_operator`, so the

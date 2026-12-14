@@ -234,6 +234,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_lineage_is_exactly_what_the_runner_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_migrated_for_test(dir.path().join("ledger.db"))
+            .await
+            .unwrap();
+        let mut recorded = db
+            .query_all(
+                "SELECT version, name FROM cairn_schema_migrations",
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?)),
+            )
+            .await
+            .unwrap();
+        recorded.sort();
+        let mut lineage: Vec<(String, String)> = crate::storage::migration_lineage()
+            .into_iter()
+            .map(|(version, name)| (version.to_string(), name.to_string()))
+            .collect();
+        lineage.sort();
+        assert_eq!(recorded, lineage);
+    }
+
+    #[tokio::test]
     async fn copies_are_independent_databases() {
         let dir = tempfile::tempdir().unwrap();
         let first = LocalDb::open_migrated_for_test(dir.path().join("first.db"))
